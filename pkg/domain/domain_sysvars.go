@@ -25,7 +25,10 @@ import (
 	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
+<<<<<<< HEAD
 	"github.com/tikv/pd/client/pkg/circuitbreaker"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 )
 
 // initDomainSysVars() is called when a domain is initialized.

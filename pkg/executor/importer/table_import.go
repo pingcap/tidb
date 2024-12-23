@@ -191,8 +191,12 @@ func GetRegionSplitSizeKeys(ctx context.Context) (regionSplitSize int64, regionS
 	}
 	tlsOpt := tls.ToPDSecurityOption()
 	addrs := strings.Split(tidbCfg.Path, ",")
+<<<<<<< HEAD
 	apiContext := keyspace.BuildAPIContext(tidbCfg.KeyspaceName)
 	pdCli, err := NewClientWithAPIContext(ctx, apiContext, caller.Component("tidb-table-importer"), addrs, tlsOpt)
+=======
+	pdCli, err := NewClientWithContext(ctx, caller.Component("tidb-table-importer"), addrs, tlsOpt)
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	if err != nil {
 		return 0, 0, errors.Trace(err)
 	}

@@ -45,7 +45,10 @@ go_library(
         "@com_github_tikv_pd_client//:client",
         "@com_github_tikv_pd_client//clients/router",
         "@com_github_tikv_pd_client//clients/tso",
+<<<<<<< HEAD
         "@com_github_tikv_pd_client//constants",
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
         "@com_github_tikv_pd_client//opt",
         "@com_github_tikv_pd_client//pkg/caller",
         "@com_github_tikv_pd_client//servicediscovery",

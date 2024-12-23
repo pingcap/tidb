@@ -48,8 +48,13 @@ import (
 	"github.com/tikv/client-go/v2/util/async"
 	pd "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
+<<<<<<< HEAD
 	pdmetrics "github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
+=======
+	"github.com/tikv/pd/client/opt"
+	"github.com/tikv/pd/client/pkg/caller"
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
@@ -211,7 +216,26 @@ func (*TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore kv.
 		}
 	}()
 
+<<<<<<< HEAD
 	pdCli, err = driver.newPDClient(pdAddrsInConfigPath, keyspaceName)
+=======
+	pdCli, err = pd.NewClient(caller.Component("tidb-tikv-driver"), etcdAddrs, pd.SecurityOption{
+		CAPath:   d.security.ClusterSSLCA,
+		CertPath: d.security.ClusterSSLCert,
+		KeyPath:  d.security.ClusterSSLKey,
+	},
+		opt.WithGRPCDialOptions(
+			// keep the same with etcd, see
+			// https://github.com/etcd-io/etcd/blob/5704c6148d798ea444db26a966394406d8c10526/server/etcdserver/api/v3rpc/grpc.go#L34
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{
+				Time:    time.Duration(d.tikvConfig.GrpcKeepAliveTime) * time.Second,
+				Timeout: time.Duration(d.tikvConfig.GrpcKeepAliveTimeout) * time.Second,
+			}),
+		),
+		opt.WithCustomTimeoutOption(time.Duration(d.pdConfig.PDServerTimeout)*time.Second),
+		opt.WithForwardingOption(config.GetGlobalConfig().EnableForwarding))
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

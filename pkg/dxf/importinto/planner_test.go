@@ -396,7 +396,11 @@ func TestSplitForOneSubtask(t *testing.T) {
 	t.Cleanup(func() {
 		importer.NewClientWithAPIContext = bak
 	})
+<<<<<<< HEAD:pkg/dxf/importinto/planner_test.go
 	importer.NewClientWithAPIContext = func(_ context.Context, _ pd.APIContext, _ caller.Component, _ []string, _ pd.SecurityOption, _ ...opt.ClientOption) (pd.Client, error) {
+=======
+	importer.NewClientWithContext = func(_ context.Context, _ caller.Component, _ []string, _ pd.SecurityOption, _ ...opt.ClientOption) (pd.Client, error) {
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/disttask/importinto/planner_test.go
 		return nil, errors.New("mock error")
 	}
 

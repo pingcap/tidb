@@ -96,7 +96,10 @@ go_library(
         "@com_github_tikv_client_go_v2//util",
         "@com_github_tikv_pd_client//:client",
         "@com_github_tikv_pd_client//http",
+<<<<<<< HEAD
         "@com_github_tikv_pd_client//opt",
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
         "@com_github_tikv_pd_client//pkg/caller",
         "@com_github_tikv_pd_client//pkg/retry",
         "@io_etcd_go_etcd_client_v3//:client",

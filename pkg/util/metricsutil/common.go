@@ -58,15 +58,45 @@ import (
 
 var componentName = caller.Component("tidb-metrics-util")
 
+<<<<<<< HEAD
 const keyspaceIDLabel = "keyspace_id"
 
 // RegisterMetrics registers metrics with keyspace metadata labels when available.
+=======
+// RegisterMetrics register metrics with const label 'keyspace_id' if keyspaceName set.
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 func RegisterMetrics() error {
 	cfg := config.GetGlobalConfig()
 	if kerneltype.IsNextGen() {
 		metricscommon.SetConstLabels("keyspace_name", cfg.KeyspaceName)
 	}
+<<<<<<< HEAD
 	return registerMetrics()
+=======
+
+	pdAddrs, _, _, err := tikvconfig.ParsePath("tikv://" + cfg.Path)
+	if err != nil {
+		return err
+	}
+
+	timeoutSec := time.Duration(cfg.PDClient.PDServerTimeout) * time.Second
+	pdCli, err := pd.NewClient(componentName, pdAddrs, pd.SecurityOption{
+		CAPath:   cfg.Security.ClusterSSLCA,
+		CertPath: cfg.Security.ClusterSSLCert,
+		KeyPath:  cfg.Security.ClusterSSLKey,
+	}, opt.WithCustomTimeoutOption(timeoutSec))
+	if err != nil {
+		return err
+	}
+	defer pdCli.Close()
+
+	keyspaceMeta, err := getKeyspaceMeta(pdCli, cfg.KeyspaceName)
+	if err != nil {
+		return err
+	}
+
+	return registerMetrics(keyspaceMeta)
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 }
 
 // RegisterMetricsForBR registers metrics with keyspace metadata labels for BR.
@@ -75,6 +105,7 @@ func RegisterMetricsForBR(pdAddrs []string, tls task.TLSConfig, keyspaceName str
 		return registerMetrics()
 	}
 
+<<<<<<< HEAD
 	if kerneltype.IsNextGen() {
 		metricscommon.SetConstLabels("keyspace_name", keyspaceName)
 	}
@@ -92,6 +123,11 @@ func RegisterMetricsForBR(pdAddrs []string, tls task.TLSConfig, keyspaceName str
 		pdClientOptions = append(pdClientOptions, diagclient.PDClientOption())
 	}
 	pdCli, err := pd.NewClient(componentName, pdAddrs, securityOpt, pdClientOptions...)
+=======
+	timeoutSec := 10 * time.Second
+	pdCli, err := pd.NewClient(componentName, pdAddrs, pd.SecurityOption{},
+		opt.WithCustomTimeoutOption(timeoutSec))
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	if err != nil {
 		return err
 	}

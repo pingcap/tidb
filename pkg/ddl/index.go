@@ -94,7 +94,12 @@ import (
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	kvutil "github.com/tikv/client-go/v2/util"
+<<<<<<< HEAD
 	pdhttp "github.com/tikv/pd/client/http"
+=======
+	pdHttp "github.com/tikv/pd/client/http"
+	sd "github.com/tikv/pd/client/servicediscovery"
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -3287,12 +3292,18 @@ func (w *worker) addTableIndex(
 	return errors.Trace(err)
 }
 
+<<<<<<< HEAD
 func checkDuplicateForUniqueIndex(ctx context.Context, t table.Table, reorgInfo *reorgInfo, store kv.Storage) (err error) {
 	var (
 		backendCtx ingest.BackendCtx
 		cfg        *ingestctrl.BackendConfig
 		backend    *ingestctrl.Backend
 	)
+=======
+func checkDuplicateForUniqueIndex(ctx context.Context, t table.Table, reorgInfo *reorgInfo, discovery sd.ServiceDiscovery) error {
+	var bc ingest.BackendCtx
+	var err error
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	defer func() {
 		if backendCtx != nil {
 			backendCtx.Close()

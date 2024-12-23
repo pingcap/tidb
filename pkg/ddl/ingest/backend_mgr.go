@@ -32,13 +32,18 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+<<<<<<< HEAD
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/pd/client/pkg/caller"
+=======
+	sd "github.com/tikv/pd/client/servicediscovery"
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
+<<<<<<< HEAD
 // ResignOwnerForTest is only used for test.
 var ResignOwnerForTest = atomic.NewBool(false)
 
@@ -48,6 +53,97 @@ func NewBackendCtxBuilder(ctx context.Context, store kv.Storage, job *model.Job)
 		ctx:   ctx,
 		store: store,
 		job:   job,
+=======
+// BackendCtxMgr is used to manage the BackendCtx.
+type BackendCtxMgr interface {
+	// CheckMoreTasksAvailable checks if it can run more ingest backfill tasks.
+	CheckMoreTasksAvailable() (bool, error)
+	// Register uses jobID to identify the BackendCtx. If there's already a
+	// BackendCtx with the same jobID, it will be returned. Otherwise, a new
+	// BackendCtx will be created and returned.
+	Register(
+		ctx context.Context,
+		jobID int64,
+		hasUnique bool,
+		etcdClient *clientv3.Client,
+		pdSvcDiscovery sd.ServiceDiscovery,
+		resourceGroupName string,
+		importConc int,
+		maxWriteSpeed int,
+		initTS uint64,
+	) (BackendCtx, error)
+	Unregister(jobID int64)
+	// EncodeJobSortPath encodes the job ID to the local disk sort path.
+	EncodeJobSortPath(jobID int64) string
+	// Load returns the registered BackendCtx with the given jobID.
+	Load(jobID int64) (BackendCtx, bool)
+}
+
+// litBackendCtxMgr manages multiple litBackendCtx for each DDL job. Each
+// litBackendCtx can use some local disk space and memory resource which are
+// controlled by litBackendCtxMgr.
+type litBackendCtxMgr struct {
+	// the lifetime of entries in backends should cover all other resources so it can
+	// be used as a lightweight indicator when interacts with other resources.
+	// Currently, the entry must be created not after disk folder is created and
+	// memory usage is tracked, and vice versa when considering deletion.
+	backends struct {
+		mu sync.RWMutex
+		m  map[int64]*litBackendCtx
+	}
+	// all disk resources of litBackendCtx should be used under path. Currently the
+	// hierarchy is ${path}/${jobID} for each litBackendCtx.
+	path     string
+	memRoot  MemRoot
+	diskRoot DiskRoot
+}
+
+// NewLitBackendCtxMgr creates a new litBackendCtxMgr.
+func NewLitBackendCtxMgr(path string, memQuota uint64) BackendCtxMgr {
+	mgr := &litBackendCtxMgr{
+		path: path,
+	}
+	mgr.backends.m = make(map[int64]*litBackendCtx, 4)
+	mgr.memRoot = NewMemRootImpl(int64(memQuota), mgr)
+	mgr.diskRoot = NewDiskRootImpl(path, mgr)
+	LitMemRoot = mgr.memRoot
+	litDiskRoot = mgr.diskRoot
+	litDiskRoot.UpdateUsage()
+	err := litDiskRoot.StartupCheck()
+	if err != nil {
+		ddllogutil.DDLIngestLogger().Warn("ingest backfill may not be available", zap.Error(err))
+	}
+	return mgr
+}
+
+// CheckMoreTasksAvailable implements BackendCtxMgr.CheckMoreTaskAvailable interface.
+func (m *litBackendCtxMgr) CheckMoreTasksAvailable() (bool, error) {
+	if err := m.diskRoot.PreCheckUsage(); err != nil {
+		ddllogutil.DDLIngestLogger().Info("ingest backfill is not available", zap.Error(err))
+		return false, err
+	}
+	return true, nil
+}
+
+// ResignOwnerForTest is only used for test.
+var ResignOwnerForTest = atomic.NewBool(false)
+
+// Register creates a new backend and registers it to the backend context.
+func (m *litBackendCtxMgr) Register(
+	ctx context.Context,
+	jobID int64,
+	hasUnique bool,
+	etcdClient *clientv3.Client,
+	pdSvcDiscovery sd.ServiceDiscovery,
+	resourceGroupName string,
+	concurrency int,
+	maxWriteSpeed int,
+	initTS uint64,
+) (BackendCtx, error) {
+	bc, exist := m.Load(jobID)
+	if exist {
+		return bc, nil
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	}
 }
 
@@ -198,6 +294,7 @@ func genJobSortPath(jobID int64, checkDup bool) (string, error) {
 	return filepath.Join(sortPath, encodeBackendTag(jobID, checkDup)), nil
 }
 
+<<<<<<< HEAD
 // CreateLocalBackend creates a local backend for adding index.
 func CreateLocalBackend(ctx context.Context, store kv.Storage, job *model.Job, hasUnique, checkDup bool, adjustedWorkerConcurrency int) (*ingestctrl.BackendConfig, *ingestctrl.Backend, error) {
 	ctx = logutil.WithLogger(ctx, logutil.Logger(ctx))
@@ -218,6 +315,13 @@ func CreateLocalBackend(ctx context.Context, store kv.Storage, job *model.Job, h
 		cfg.WorkerConcurrency.Store(int32(adjustedWorkerConcurrency))
 	}
 
+=======
+func createLocalBackend(
+	ctx context.Context,
+	cfg *local.BackendConfig,
+	pdSvcDiscovery sd.ServiceDiscovery,
+) (*local.Backend, error) {
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	tidbCfg := config.GetGlobalConfig()
 	tls, err := common.NewTLS(
 		tidbCfg.Security.ClusterSSLCA,

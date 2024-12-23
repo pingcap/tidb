@@ -34,7 +34,10 @@ import (
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/clients/tso"
+<<<<<<< HEAD
 	"github.com/tikv/pd/client/constants"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
 	sd "github.com/tikv/pd/client/servicediscovery"
@@ -135,6 +138,12 @@ type mockPDServiceClient struct {
 }
 
 func newMockPDServiceClient(addr string) sd.ServiceClient {
+<<<<<<< HEAD
+=======
+	if !strings.HasPrefix(addr, "http") {
+		addr = fmt.Sprintf("%s://%s", "http", addr)
+	}
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	return &mockPDServiceClient{addr: addr}
 }
 
@@ -173,9 +182,19 @@ type mockPDServiceDiscovery struct {
 
 // NewMockPDServiceDiscovery returns a mock PD ServiceDiscovery
 func NewMockPDServiceDiscovery(addrs []string) sd.ServiceDiscovery {
+<<<<<<< HEAD
 	addresses := normalizeMockPDAddrs(addrs)
 	clis := make([]sd.ServiceClient, 0)
 	for _, addr := range addresses {
+=======
+	addresses := make([]string, 0)
+	clis := make([]sd.ServiceClient, 0)
+	for _, addr := range addrs {
+		if check := govalidator.IsURL(addr); !check {
+			continue
+		}
+		addresses = append(addresses, addr)
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 		clis = append(clis, newMockPDServiceClient(addr))
 	}
 	return &mockPDServiceDiscovery{addrs: addresses, clis: clis}
@@ -203,10 +222,13 @@ func (c *mockPDServiceDiscovery) GetClusterID() uint64 { return 0 }
 
 func (c *mockPDServiceDiscovery) GetKeyspaceID() uint32 { return 0 }
 
+<<<<<<< HEAD
 func (c *mockPDServiceDiscovery) GetKeyspaceIdentity() *apipb.KeyspaceIdentity { return nil }
 
 func (c *mockPDServiceDiscovery) SetKeyspaceIdentity(*apipb.KeyspaceIdentity) {}
 
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 func (c *mockPDServiceDiscovery) SetKeyspaceID(uint32) {}
 
 func (c *mockPDServiceDiscovery) GetKeyspaceGroupID() uint32 { return 0 }
@@ -284,6 +306,7 @@ func (c *pdClient) GetOperator(ctx context.Context, regionID uint64) (*pdpb.GetO
 	return &pdpb.GetOperatorResponse{Status: pdpb.OperatorStatus_SUCCESS}, nil
 }
 
+<<<<<<< HEAD
 func (c *pdClient) GetAllMembers(ctx context.Context) (*pdpb.GetMembersResponse, error) {
 	resp := &pdpb.GetMembersResponse{}
 	for i, addr := range c.addrs {
@@ -295,6 +318,40 @@ func (c *pdClient) GetAllMembers(ctx context.Context) (*pdpb.GetMembersResponse,
 		if resp.Leader == nil {
 			resp.Leader = member
 		}
+=======
+func (c *pdClient) GetAllMembers(ctx context.Context) ([]*pdpb.Member, error) {
+	return nil, nil
+}
+
+func (c *pdClient) ScatterRegions(ctx context.Context, regionsID []uint64, opts ...opt.RegionsOption) (*pdpb.ScatterRegionResponse, error) {
+	return nil, nil
+}
+
+func (c *pdClient) SplitRegions(ctx context.Context, splitKeys [][]byte, opts ...opt.RegionsOption) (*pdpb.SplitRegionsResponse, error) {
+	return nil, nil
+}
+
+func (c *pdClient) SplitAndScatterRegions(ctx context.Context, splitKeys [][]byte, opts ...opt.RegionsOption) (*pdpb.SplitAndScatterRegionsResponse, error) {
+	return nil, nil
+}
+
+func (c *pdClient) GetRegionFromMember(ctx context.Context, key []byte, memberURLs []string, opts ...opt.GetRegionOption) (*router.Region, error) {
+	return nil, nil
+}
+
+func (c *pdClient) UpdateOption(option opt.DynamicOption, value any) error {
+	return nil
+}
+
+func (c *pdClient) GetAllKeyspaces(ctx context.Context, startID uint32, limit uint32) ([]*keyspacepb.KeyspaceMeta, error) {
+	return nil, nil
+}
+
+// LoadKeyspace loads and returns target keyspace's metadata.
+func (c *pdClient) LoadKeyspace(ctx context.Context, name string) (*keyspacepb.KeyspaceMeta, error) {
+	if keyspaceMeta, exists := c.keyspaceNameMap[name]; exists {
+		return &keyspaceMeta, nil
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	}
 	return resp, nil
 }
@@ -398,6 +455,7 @@ func (c *pdClient) WatchGCSafePointV2(ctx context.Context, revision int64) (chan
 func (c *pdClient) WithCallerComponent(component caller.Component) pd.Client {
 	return c
 }
+<<<<<<< HEAD
 
 type mockKeyspaceManager struct {
 	mu               sync.RWMutex
@@ -492,3 +550,5 @@ func (m *mockKeyspaceManager) GetAllKeyspaces(ctx context.Context, startID uint3
 
 	return result, nil
 }
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
