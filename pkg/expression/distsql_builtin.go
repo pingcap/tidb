@@ -1158,6 +1158,7 @@ func getSignatureByPB(ctx BuildContext, sigCode tipb.ScalarFuncSig, tp *tipb.Fie
 		f = &builtinVecL2NormSig{base}
 	case tipb.ScalarFuncSig_FTSMatchWord:
 		f = &builtinFtsMatchWordSig{base}
+<<<<<<< HEAD
 	case tipb.ScalarFuncSig_FTSMatchExpression:
 		// NOTE: builtinFtsMysqlMatchAgainstSig.modifier is not serialized in the
 		// protobuf encoding because the tipb schema has no FTS metadata message.
@@ -1165,6 +1166,8 @@ func getSignatureByPB(ctx BuildContext, sigCode tipb.ScalarFuncSig, tp *tipb.Fie
 		// (FulltextSearchModifierNaturalLanguageMode). TiFlash must derive the
 		// search mode from other context when executing this expression.
 		f = &builtinFtsMysqlMatchAgainstSig{baseBuiltinFunc: base}
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	default:
 		e = ErrFunctionNotExists.GenWithStackByArgs("FUNCTION", sigCode)
 		return nil, e

@@ -135,6 +135,7 @@ import (
 // 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title)", "Full text search can be only executed in a columnar storage")
 // }
 
+<<<<<<< HEAD
 func skipIfNotStarterForFTS(t *testing.T) {
 	if !deploymode.IsStarter() {
 		t.Skip("full text search is only supported in starter deployment mode")
@@ -144,6 +145,9 @@ func skipIfNotStarterForFTS(t *testing.T) {
 func TestFTSParser(t *testing.T) {
 	skipIfNotStarterForFTS(t)
 
+=======
+func TestFTSParser(t *testing.T) {
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -192,8 +196,11 @@ func TestFTSParser(t *testing.T) {
 }
 
 func TestFTSSyntax(t *testing.T) {
+<<<<<<< HEAD
 	skipIfNotStarterForFTS(t)
 
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -223,18 +230,25 @@ func TestFTSSyntax(t *testing.T) {
 	// tk.MustContainErrMsg("select * from t where (fts_match_word('hello', title)) > 0", "Currently 'FTS_MATCH_WORD()' must be used alone")
 	// tk.MustContainErrMsg("select (fts_match_word('hello', title)) AS score from t where fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' cannot be used in SELECT fields")
 	tk.MustContainErrMsg("select * from t where match() against ('hello')", `You have an error in your SQL syntax`)
+<<<<<<< HEAD
 	// Test MATCH...AGAINST with alternative plans - LIKE fallback competes on cost
 	tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans=ON")
 	tk.MustQuery("select * from t where match(title) against ('hello' in boolean mode)")
 	tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans=OFF")
+=======
+	tk.MustContainErrMsg("select * from t where match(title) against ('hello' in boolean mode)", `UnknownType: *ast.MatchAgainst`)
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	tk.MustContainErrMsg("select * from t where fts_match_word(title, body)", `match against a non-constant string`)
 	tk.MustContainErrMsg("select * from t where fts_match_word(45.67, body)", `match against a non-constant string`)
 	tk.MustContainErrMsg("select * from t where fts_match_word('hello', title, body)", `Incorrect parameter count in the call to native function`)
 }
 
 func TestFTSIndexSyntax(t *testing.T) {
+<<<<<<< HEAD
 	skipIfNotStarterForFTS(t)
 
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

@@ -50,7 +50,11 @@ go_test(
     ],
     embed = [":schematracker"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 17,
+=======
+    shard_count = 15,
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
     deps = [
         "//pkg/executor",
         "//pkg/infoschema",

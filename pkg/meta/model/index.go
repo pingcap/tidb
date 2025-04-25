@@ -15,12 +15,17 @@
 package model
 
 import (
+<<<<<<< HEAD
 	"fmt"
 	"strings"
 	"sync/atomic"
 
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/parser"
+=======
+	"strings"
+
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
@@ -269,6 +274,7 @@ func (c ColumnarIndexType) SQLName() string {
 // It corresponds to the statement `CREATE INDEX Name ON Table (Column);`
 // See https://dev.mysql.com/doc/refman/5.7/en/create-index.html
 type IndexInfo struct {
+<<<<<<< HEAD
 	ID                  int64              `json:"id"`
 	Name                ast.CIStr          `json:"idx_name"` // Index name.
 	Table               ast.CIStr          `json:"tbl_name"` // Table name.
@@ -295,6 +301,24 @@ type IndexInfo struct {
 	// 2=v2 with partition ID in key only (TODO).
 	GlobalIndexVersion uint8              `json:"global_index_version,omitempty"`
 	RegionSplitPolicy  *RegionSplitPolicy `json:"region_split_policy,omitempty"` // RegionSplitPolicy is the persistent split policy.
+=======
+	ID            int64              `json:"id"`
+	Name          ast.CIStr          `json:"idx_name"` // Index name.
+	Table         ast.CIStr          `json:"tbl_name"` // Table name.
+	Columns       []*IndexColumn     `json:"idx_cols"` // Index columns.
+	State         SchemaState        `json:"state"`
+	BackfillState BackfillState      `json:"backfill_state"`
+	Comment       string             `json:"comment"`         // Comment
+	Tp            ast.IndexType      `json:"index_type"`      // Index type: Btree, Hash, Rtree, Vector, Inverted, Fulltext
+	Unique        bool               `json:"is_unique"`       // Whether the index is unique.
+	Primary       bool               `json:"is_primary"`      // Whether the index is primary key.
+	Invisible     bool               `json:"is_invisible"`    // Whether the index is invisible.
+	Global        bool               `json:"is_global"`       // Whether the index is global.
+	MVIndex       bool               `json:"mv_index"`        // Whether the index is multivalued index.
+	VectorInfo    *VectorIndexInfo   `json:"vector_index"`    // VectorInfo is the vector index information.
+	InvertedInfo  *InvertedIndexInfo `json:"inverted_index"`  // InvertedInfo is the inverted index information.
+	FullTextInfo  *FullTextIndexInfo `json:"full_text_index"` // FullTextInfo is the FULLTEXT index information.
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 }
 
 // Hash64 implement HashEquals interface.

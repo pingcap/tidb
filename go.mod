@@ -108,9 +108,14 @@ require (
 	github.com/pingcap/metering_sdk v0.0.0-20260814062708-9e3b68cd9adf
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20211011031125-9b13dc409c5e
+<<<<<<< HEAD
 	github.com/pingcap/tipb v0.0.0-20261015020031-7adb3bb014c4
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.23.2
+=======
+	github.com/pingcap/tipb v0.0.0-20250401143359-775c2379cbc7
+	github.com/prometheus/client_golang v1.22.0
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	github.com/prometheus/client_model v0.6.2
 	github.com/prometheus/common v0.67.5
 	github.com/prometheus/prometheus v0.311.3
@@ -352,8 +357,12 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 	google.golang.org/grpc/examples v0.0.0-20250407062114-b368379ef8f6 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
+<<<<<<< HEAD
 	gopkg.in/ini.v1 v1.67.1 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
+=======
+	gopkg.in/natefinch/lumberjack.v2 v2.2.1
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	k8s.io/apimachinery v0.35.3 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
