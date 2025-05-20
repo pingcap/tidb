@@ -1415,9 +1415,9 @@ Projection	10000.00	root		planner__core__grouped_ranges_order_by.t_im_outer.k, p
   │ └─IndexFullScan	10000.00	cop[tikv]	table:o, index:idx_k(k)	keep order:true, stats:pseudo
   └─MaxOneRow(Probe)	10000.00	root		
     └─IndexMerge	10000.00	root		type: union, limit embedded(offset:0, count:1)
-      ├─Limit(Build)	1523.81	cop[tikv]		offset:0, count:1
-      │ └─Selection	1523.81	cop[tikv]		eq(planner__core__grouped_ranges_order_by.t_im_in.a, planner__core__grouped_ranges_order_by.t_im_outer.k)
-      │   └─IndexRangeScan	9142.86	cop[tikv]	table:i, index:idx_a_c(a, c)	range:[1,1], [4,4], [6,6], keep order:true
+      ├─Limit(Build)	1625.24	cop[tikv]		offset:0, count:1
+      │ └─Selection	1625.24	cop[tikv]		eq(planner__core__grouped_ranges_order_by.t_im_in.a, planner__core__grouped_ranges_order_by.t_im_outer.k)
+      │   └─IndexRangeScan	9751.43	cop[tikv]	table:i, index:idx_a_c(a, c)	range:[1,1], [4,4], [6,6], keep order:true
       ├─Limit(Build)	9142.86	cop[tikv]		offset:0, count:1
       │ └─IndexRangeScan	9142.86	cop[tikv]	table:i, index:idx_b_c(b, c)	range:[2,2], [5,5], keep order:true
       └─TableRowIDScan(Probe)	10000.00	cop[tikv]	table:i	keep order:false

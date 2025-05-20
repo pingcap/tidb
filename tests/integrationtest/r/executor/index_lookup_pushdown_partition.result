@@ -11,8 +11,8 @@ id	estRows	task	access object	operator info
 IndexLookUp_14	3.00	root	partition:all	limit embedded(offset:0, count:3)
 ├─LocalIndexLookUp_16(Build)	3.00	cop[tikv]		index handle offsets:[1]
 │ ├─Limit_13(Build)	3.00	cop[tikv]		offset:0, count:3
-│ │ └─Selection_12	3.00	cop[tikv]		gt(executor__index_lookup_pushdown_partition.tp1.a, 1)
-│ │   └─IndexRangeScan_10	9.00	cop[tikv]	table:tp1, index:b(b)	range:[-inf,10), keep order:false, stats:pseudo
+│ │ └─Selection_12	14.05	cop[tikv]		gt(executor__index_lookup_pushdown_partition.tp1.a, 1)
+│ │   └─IndexRangeScan_10	42.14	cop[tikv]	table:tp1, index:b(b)	range:[-inf,10), keep order:false, stats:pseudo
 │ └─TableRowIDScan_15(Probe)	3.00	cop[tikv]	table:tp1	keep order:false, stats:pseudo
 └─TableRowIDScan_11(Probe)	0.00	cop[tikv]	table:tp1	keep order:false, stats:pseudo
 select /*+ index_lookup_pushdown(tp1, b) */ * from tp1 where b < 10 and a > 1 limit 3;
