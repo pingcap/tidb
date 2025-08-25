@@ -2516,7 +2516,7 @@ func TestPessimisticAutoCommitTxn(t *testing.T) {
 	require.Regexp(t, ".*SelectLock.*", explain)
 	rows = tk.MustQuery("explain update t set i = -i where i = -1").Rows()
 	explain = fmt.Sprintf("%v", rows[1])
-	require.Regexp(t, ".*handle:-1, lock.*", explain)
+	require.Regexpf(t, ".*handle:-1, lock.*", explain, "rows: %v", rows)
 	rows = tk.MustQuery("explain update t set i = -i where i in (-1, 1)").Rows()
 	explain = fmt.Sprintf("%v", rows[1])
 	require.Regexp(t, ".*handle:\\[-1 1\\].*, lock.*", explain)
@@ -2613,6 +2613,37 @@ func TestPessimisticAutoCommitStatementTypes(t *testing.T) {
 	// EXECUTE with SELECT should use optimistic mode
 	tk.MustExec("SET @id4 = 1")
 	checkTxnMode("EXECUTE select_stmt USING @id4", false, "EXECUTE SELECT with pessimistic-auto-commit enabled")
+
+	t.Run("native shared reads in autocommit", func(t *testing.T) {
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		tk.MustExec("insert into t values (10,100)")
+		tk.MustExec("drop table if exists shared_sink")
+		tk.MustExec("create table shared_sink (id int primary key)")
+		defer tk.MustExec("drop table shared_sink")
+		tk.MustExec("prepare ins_share from 'insert into shared_sink select id from t where id=? for share nowait'")
+		tk.MustExec("set @id=10")
+
+		peer := testkit.NewTestKit(t, store)
+		t.Cleanup(peer.Session().Close)
+		peer.MustExec("begin pessimistic")
+		defer peer.MustExec("rollback")
+		peer.MustQuery("select id from test.t where id=10 for update").Check(testkit.Rows("10"))
+
+		for _, enabled := range []bool{false, true} {
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.PessimisticTxn.PessimisticAutoCommit.Store(enabled)
+			})
+			// Standalone autocommit reads skip locking even when another transaction holds X.
+			tk.MustQuery("select id from t where id=10 for share nowait").Check(testkit.Rows("10"))
+			want := mysql.ErrNotSupportedYet
+			if enabled {
+				want = errno.ErrLockAcquireFailAndNoWaitSet
+			}
+			tk.MustGetErrCode("insert into shared_sink select id from t where id=10 for share nowait", want)
+			tk.MustGetErrCode("execute ins_share using @id", want)
+			tk.MustQuery("select count(*) from shared_sink").Check(testkit.Rows("0"))
+		}
+	})
 }
 
 func TestPessimisticLockOnPartition(t *testing.T) {

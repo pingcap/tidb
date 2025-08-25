@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,12 +30,14 @@ import (
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/tests/realtikvtest"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
 )
 
 func TestInTxnPSProtoPointGet(t *testing.T) {
@@ -642,4 +645,119 @@ func TestTxnScopeAndValidateReadTs(t *testing.T) {
 	tk.MustExec("create table t1 (id int primary key);")
 	time.Sleep(time.Second)
 	tk.MustQuery("select * from t1 AS OF TIMESTAMP NOW() where id = 1;").Check(testkit.Rows())
+}
+
+func TestIssue62775(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.PessimisticTxn.PessimisticAutoCommit.Store(true)
+	})
+
+	store := realtikvtest.CreateMockStoreAndSetup(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	testForSetup := func(createTable string, prepare string, query string, expectedData [][]any) {
+		tk.MustExec(createTable)
+		defer tk.MustExec("drop table if exists t")
+		tk.MustExec(prepare)
+
+		s, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		defer s.Close()
+		// A GC worker executes internal SQL with a zero connection ID.
+		s.GetSessionVars().CommonGlobalLoaded = true
+		s.GetSessionVars().InRestrictedSQL = true
+		s.SetConnectionID(0)
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnGC)
+		_, err = s.ExecuteInternal(ctx, "use test")
+		require.NoError(t, err)
+
+		var prewriteSeen atomic.Bool
+		ctx = interceptor.WithRPCInterceptor(ctx, interceptor.NewRPCInterceptor("observe-prewrite", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+			return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+				if req.Type == tikvrpc.CmdPrewrite {
+					prewriteSeen.Store(true)
+				}
+				return next(target, req)
+			}
+		}))
+		recordSet, err := s.ExecuteInternal(ctx, query)
+		require.NoError(t, err)
+		require.NotNil(t, recordSet)
+		rs := tk.ResultSetToResultWithCtx(ctx, recordSet, "failed to drain record set after query")
+		rs.Check(expectedData)
+		require.False(t, prewriteSeen.Load(), "a standalone internal locking read must stay read-only")
+
+		// A genuine write on the same internal session must reach prewrite.
+		_, err = s.ExecuteInternal(ctx, "update t set v = v + 1")
+		require.NoError(t, err)
+		require.True(t, prewriteSeen.Load())
+	}
+
+	// The following sub-cases covers the combination of:
+	// * Where clause:
+	//   * int PK (PKIsHandle == true)
+	//   * varchar PK, clustered (PKIsHandle == false; IsCommonHandle == ture)
+	//   * varchar PK, non-clustered
+	//   * Scan
+	// * Query:
+	//   * Columns without parentheses
+	//   * Columns with parentheses (affects the expression type)
+
+	testForSetup(
+		`create table t (id int primary key, v int)`,
+		`insert into t values (1, 10)`,
+		`select v from t where id = 1 for update`,
+		testkit.Rows("10"),
+	)
+
+	testForSetup(
+		`create table t (id varchar(64) primary key clustered, v int)`,
+		`insert into t values ("a", 10)`,
+		`select v from t where id = "a" for update`,
+		testkit.Rows("10"),
+	)
+
+	testForSetup(
+		`create table t (id varchar(64) primary key nonclustered, v int)`,
+		`insert into t values ("a", 10)`,
+		`select v from t where id = "a" for update`,
+		testkit.Rows("10"),
+	)
+
+	testForSetup(
+		`create table t (id int primary key, v int)`,
+		`insert into t values (1, 10), (2, 20)`,
+		`select v from t for update`,
+		testkit.Rows("10", "20"),
+	)
+
+	testForSetup(
+		`create table t (id int primary key, v int)`,
+		`insert into t values (1, 10)`,
+		`select (v) from t where id = 1 for update`,
+		testkit.Rows("10"),
+	)
+
+	testForSetup(
+		`create table t (id varchar(64) primary key clustered, v int)`,
+		`insert into t values ("a", 10)`,
+		`select (v) from t where id = "a" for update`,
+		testkit.Rows("10"),
+	)
+
+	testForSetup(
+		`create table t (id varchar(64) primary key nonclustered, v int)`,
+		`insert into t values ("a", 10)`,
+		`select (v) from t where id = "a" for update`,
+		testkit.Rows("10"),
+	)
+
+	testForSetup(
+		`create table t (id int primary key, v int)`,
+		`insert into t values (1, 10), (2, 20)`,
+		`select (v) from t for update`,
+		testkit.Rows("10", "20"),
+	)
 }
