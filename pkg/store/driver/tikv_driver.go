@@ -238,6 +238,7 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 		pdClient,
 		spkv,
 		&injectTraceClient{Client: rpcClient},
+		tikv.WithPool(newStorePool(config.GetGlobalConfig().CommitterConcurrency)),
 		tikv.WithPDHTTPClient(
 			"tikv-driver",
 			pdAddrs,
