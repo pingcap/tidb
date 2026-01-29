@@ -1033,6 +1033,7 @@ func calculateRightOverlapPercent(l, r, histR, boundR, histWidth float64) float6
 	return (leftRange - rightRange) / histWidthSq
 }
 
+<<<<<<< HEAD
 // OutOfRangeShape holds the count-independent geometry of an out-of-range
 // estimate: everything OutOfRangeRowCount derives from the histogram and the
 // queried range alone, with no dependence on realtimeRowCount or modifyCount.
@@ -1058,6 +1059,8 @@ type OutOfRangeShape struct {
 	MaxTotalPercent float64
 }
 
+=======
+>>>>>>> 62e3fca48dd (statistics: refactor out of range percent calculations (#65857))
 // OutOfRangeRowCount estimate the row count of part of [lDatum, rDatum] which is out of range of the histogram.
 // It is the composition of OutOfRangeShape (the count-independent geometry)
 // and ScaleOutOfRangeShape (which applies realtimeRowCount/modifyCount).
@@ -1160,6 +1163,7 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 	boundL := histL - histWidth
 	boundR := histR + histWidth
 
+<<<<<<< HEAD
 	// Calculate the width of the predicate
 	// TODO: If predWidth == 0, it may be because the common prefix is too large.
 	// In future - out of range for equal predicates should also use this logic
@@ -1176,6 +1180,13 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 		// and return the max as worst case.
 		histWidth = 0
 	}
+=======
+	// Calculate left overlap percentage if the range overlaps with (boundL, histL)
+	leftPercent := calculateLeftOverlapPercent(l, r, boundL, histL, histWidth)
+
+	// Calculate right overlap percentage if the range overlaps with (histR, boundR)
+	rightPercent := calculateRightOverlapPercent(l, r, histR, boundR, histWidth)
+>>>>>>> 62e3fca48dd (statistics: refactor out of range percent calculations (#65857))
 
 	// Calculate the out of range percentages
 	// Calculate left overlap percentage if the range overlaps with (boundL, histL)
@@ -1226,7 +1237,18 @@ func (hg *Histogram) ScaleOutOfRangeShape(
 	// but deleted from the other, resulting in qualifying out of range rows even though
 	// realtimeRowCount is less than histogram count
 	addedRows := hg.AbsRowCountDifference(realtimeRowCount)
+<<<<<<< HEAD
 	maxAddedRows := addedRows
+=======
+	// percentInHist is the percentage of rows that were included in the histogram.
+	// This is used to scale back the out-of-range estimate.
+	percentInHist := hg.NotNullCount() / hg.TotalRowCount()
+	addedOutOfRangePct := min(1.0-percentInHist, 0.5)
+	totalPercent := min(leftPercent*0.5+rightPercent*0.5, 1.0)
+	// Assume on average, half of newly added rows are within the histogram range, and the other
+	// half are distributed out of range according to the diagram in the function description.
+	avgRowCount := (addedRows * addedOutOfRangePct) * totalPercent
+>>>>>>> 62e3fca48dd (statistics: refactor out of range percent calculations (#65857))
 
 	// Calculate the estimated rows
 	estRows := oneValue
