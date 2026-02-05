@@ -1909,6 +1909,7 @@ func TestIssue39593(t *testing.T) {
 	require.NoError(t, err)
 	// estimated row count after mock modify on the table, use range to reduce test flakiness
 	require.InDelta(t, float64(5400), countResult.Est, float64(1))
+<<<<<<< HEAD
 }
 
 func TestIndexRangeEstimationWithAppendedHandleColumn(t *testing.T) {
@@ -2102,6 +2103,8 @@ func TestIndexRangeEstimationWithPrefixedCommonHandle(t *testing.T) {
 	require.Contains(t, opInfo, `range:[5 "pp",5 +inf], (5,+inf]`, "the handle range must use the stored prefix")
 	require.Equal(t, "50.00", estRows)
 	require.Len(t, tk.MustQuery(sql).Rows(), 44)
+=======
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 }
 
 func TestDeriveTablePathStatsNoAccessConds(t *testing.T) {
