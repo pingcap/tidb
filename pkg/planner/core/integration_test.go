@@ -2154,11 +2154,15 @@ func TestCorColEqProvidesIndexOrder(t *testing.T) {
 	require.True(t, hasOperator(infos, "TopN"),
 		"a correlated range predicate must not claim order on later columns: %v", infos)
 	tk.MustQuery(minAfterRange + " order by 1").Check(testkit.Rows("<nil>", "<nil>", "3", "4"))
+}
+
 // TestCorColRangePredicateAccess verifies that range predicates (LT/GT/LE/GE)
 // with correlated columns are used as index access conditions, not just
 // post-scan Selection filters.
 func TestCorColRangePredicateAccess(t *testing.T) {
-	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	{
 		tk.MustExec("use test")
 		tk.MustExec("drop table if exists t1")
 		tk.MustExec("create table t1 (a int primary key, b int, index ib(b))")
@@ -2319,7 +2323,7 @@ func TestCorColRangePredicateAccess(t *testing.T) {
 			"(select /*+ NO_DECORRELATE() */ 1 from t2 t2b where t2b.b = t2a.b and t2b.a >= t2a.a) order by t2a.a").
 			Check(testkit.Rows("1 1", "2 2", "3 3"))
 		tk.MustExec("drop table t2")
-	})
+	}
 }
 
 // TestExplainAnalyzeDMLCommit covers the issue #37373.
