@@ -72,6 +72,13 @@ func TestIndexMergeWithOrderProperty(t *testing.T) {
 		// Expect no warnings.
 		tk.MustQuery("show warnings").Check(testkit.Rows())
 	}
+
+	// Pruning the clustered primary key from the output must keep it available
+	// as the handle for merging the two ordered index scans.
+	tk.MustExec("create table cm(id int primary key clustered, a int, b int, k int, key ia(a,k), key ib(b,k))")
+	tk.MustExec("insert into cm values (1,1,1,3),(2,1,0,2),(3,0,1,1)")
+	tk.MustQuery("select /*+ use_index_merge(cm, ia, ib) */ k from cm where a=1 or b=1 order by k limit 2").Check(testkit.Rows("1", "2"))
+	require.True(t, tk.HasPlanForLastExecution("IndexMerge"))
 }
 
 func TestHintForIntersectionIndexMerge(t *testing.T) {
@@ -186,4 +193,21 @@ func TestHintForIntersectionIndexMerge(t *testing.T) {
 		// Expect no warnings.
 		tk.MustQuery("show warnings").Check(testkit.Rows())
 	}
+
+	tk.MustExec("drop table if exists t_issue_65791")
+	tk.MustExec(`create table t_issue_65791 (
+  id bigint not null,
+  a bigint not null,
+  b bigint not null,
+  c varchar(32) not null,
+  primary key (id) clustered,
+  key ia(a)
+)`)
+	tk.MustExec("insert into t_issue_65791 values (1, 10, 100, 'x'), (2, 20, 200, 'y'), (3, 30, 300, 'z')")
+	tk.MustExec("analyze table t_issue_65791 all columns")
+	tk.MustExec("set tidb_enable_index_merge=1")
+	sql := "select /*+ use_index_merge(t_issue_65791, primary, ia) */ * from t_issue_65791 where id = 1 or a = 20"
+	tk.MustQuery(sql).Sort().Check(testkit.Rows("1 10 100 x", "2 20 200 y"))
+	require.True(t, tk.HasPlanForLastExecution("IndexMerge"))
+	tk.MustQuery("show warnings").Check(testkit.Rows())
 }
