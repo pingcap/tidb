@@ -2187,7 +2187,7 @@ func TestCorColRangePredicateAccess(t *testing.T) {
 				break
 			}
 		}
-		require.True(t, foundRangeAccess, caller+": LT correlated predicate should be in index access conditions")
+		require.True(t, foundRangeAccess, "LT correlated predicate should be in index access conditions")
 
 		// Correctness: rows where exists another row with same b but smaller a.
 		// (1,1) -> no row with b=1 and a<1 -> excluded
@@ -2217,7 +2217,7 @@ func TestCorColRangePredicateAccess(t *testing.T) {
 				break
 			}
 		}
-		require.True(t, foundRangeAccess, caller+": GT correlated predicate should be in index access conditions")
+		require.True(t, foundRangeAccess, "GT correlated predicate should be in index access conditions")
 
 		// Correctness for GT.
 		// (1,1) -> exists (10,1) with b=1, a=10 > 1 -> included
@@ -2239,7 +2239,7 @@ func TestCorColRangePredicateAccess(t *testing.T) {
 				break
 			}
 		}
-		require.True(t, foundRangeAccess, caller+": LE correlated predicate should be in index access conditions")
+		require.True(t, foundRangeAccess, "LE correlated predicate should be in index access conditions")
 
 		// Correctness for LE.
 		// (1,1) -> exists (1,1) with b=1, a=1 <= 1 -> included (self-match)
@@ -2264,7 +2264,7 @@ func TestCorColRangePredicateAccess(t *testing.T) {
 				break
 			}
 		}
-		require.True(t, foundRangeAccess, caller+": GE correlated predicate should be in index access conditions")
+		require.True(t, foundRangeAccess, "GE correlated predicate should be in index access conditions")
 
 		// Correctness for GE.
 		// (1,1) -> exists (1,1) with b=1, a=1 >= 1 -> included (self-match)
@@ -2291,7 +2291,7 @@ func TestCorColRangePredicateAccess(t *testing.T) {
 				break
 			}
 		}
-		require.True(t, foundRangeAccess, caller+": reversed-arg LT correlated predicate should be in index access conditions")
+		require.True(t, foundRangeAccess, "reversed-arg LT correlated predicate should be in index access conditions")
 
 		// NULL outer correlated value: col > NULL is NULL (not true), so
 		// the correlated range must not produce false-positive matches.
