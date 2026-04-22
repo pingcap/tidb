@@ -2072,7 +2072,7 @@ func (a *ExecStmt) SummaryStmt(succ bool) {
 	var tikvExecDetail util.ExecDetails
 	tikvExecDetailRaw := a.GoCtx.Value(util.ExecDetailsKey)
 	if tikvExecDetailRaw != nil {
-		tikvExecDetail = *(tikvExecDetailRaw.(*util.ExecDetails))
+		tikvExecDetail = execdetails.LoadTiKVExecDetails(tikvExecDetailRaw.(*util.ExecDetails))
 	}
 	var ruDetail *util.RUDetails
 	if ruDetailRaw := a.GoCtx.Value(util.RUDetailsCtxKey); ruDetailRaw != nil {

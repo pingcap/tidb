@@ -285,9 +285,10 @@ func kvExecDetailFormat(buf *bytes.Buffer, kvExecDetail *util.ExecDetails) {
 		writeSlowLogItem(buf, SlowLogBackoffTotal, zeroStr)
 		return
 	}
-	writeSlowLogItem(buf, SlowLogKVTotal, strconv.FormatFloat(time.Duration(kvExecDetail.WaitKVRespDuration).Seconds(), 'f', -1, 64))
-	writeSlowLogItem(buf, SlowLogPDTotal, strconv.FormatFloat(time.Duration(kvExecDetail.WaitPDRespDuration).Seconds(), 'f', -1, 64))
-	writeSlowLogItem(buf, SlowLogBackoffTotal, strconv.FormatFloat(time.Duration(kvExecDetail.BackoffDuration).Seconds(), 'f', -1, 64))
+	snapshot := execdetails.LoadTiKVExecDetails(kvExecDetail)
+	writeSlowLogItem(buf, SlowLogKVTotal, strconv.FormatFloat(time.Duration(snapshot.WaitKVRespDuration).Seconds(), 'f', -1, 64))
+	writeSlowLogItem(buf, SlowLogPDTotal, strconv.FormatFloat(time.Duration(snapshot.WaitPDRespDuration).Seconds(), 'f', -1, 64))
+	writeSlowLogItem(buf, SlowLogBackoffTotal, strconv.FormatFloat(time.Duration(snapshot.BackoffDuration).Seconds(), 'f', -1, 64))
 }
 
 // SlowLogFormat uses for formatting slow log.
@@ -579,7 +580,8 @@ func makeKVExecDetailAccessor(parse func(string) (any, error),
 			if items.KVExecDetail == nil {
 				tikvExecDetailRaw := ctx.Value(util.ExecDetailsKey)
 				if tikvExecDetailRaw != nil {
-					items.KVExecDetail = tikvExecDetailRaw.(*util.ExecDetails)
+					snapshot := execdetails.LoadTiKVExecDetails(tikvExecDetailRaw.(*util.ExecDetails))
+					items.KVExecDetail = &snapshot
 				}
 			}
 		},

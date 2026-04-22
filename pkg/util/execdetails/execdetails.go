@@ -47,6 +47,20 @@ type ExecDetails struct {
 	RequestCount         int
 }
 
+// LoadTiKVExecDetails snapshots the counters that client-go RPCs can update
+// concurrently, including asynchronous rollbacks after statement completion.
+func LoadTiKVExecDetails(detail *util.ExecDetails) util.ExecDetails {
+	if detail == nil {
+		return util.ExecDetails{}
+	}
+	return util.ExecDetails{
+		BackoffCount:       atomic.LoadInt64(&detail.BackoffCount),
+		BackoffDuration:    atomic.LoadInt64(&detail.BackoffDuration),
+		WaitKVRespDuration: atomic.LoadInt64(&detail.WaitKVRespDuration),
+		WaitPDRespDuration: atomic.LoadInt64(&detail.WaitPDRespDuration),
+	}
+}
+
 // DetailsNeedP90 contains execution detail information which need calculate P90.
 type DetailsNeedP90 struct {
 	BackoffSleep  map[string]time.Duration

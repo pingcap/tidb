@@ -153,7 +153,9 @@ func TestMatchSpecialTypeConditions(t *testing.T) {
 		childCtx := context.WithValue(context.Background(), util.ExecDetailsKey, &tikvExecDetail)
 		accessor := variable.SlowLogRuleFieldAccessors[strings.ToLower(variable.SlowLogKVTotal)]
 		accessor.Setter(childCtx, nil, items)
-		checkRet(true, slowlogrule.SlowLogCondition{Field: variable.SlowLogKVTotal, Threshold: 0.00000001})
+		// An RPC may finish after the statement's slow-log fields are collected.
+		tikvExecDetail.WaitKVRespDuration = 0
+		checkRet(true, slowlogrule.SlowLogCondition{Field: variable.SlowLogKVTotal, Threshold: 10.0})
 		checkRet(true, slowlogrule.SlowLogCondition{Field: variable.SlowLogKVTotal, Threshold: 0.0})
 	})
 

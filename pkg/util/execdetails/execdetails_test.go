@@ -17,6 +17,7 @@ package execdetails
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,33 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/util"
 )
+
+func TestLoadTiKVExecDetails(t *testing.T) {
+	require.Equal(t, util.ExecDetails{}, LoadTiKVExecDetails(nil))
+
+	var live util.ExecDetails
+	const updates = 32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range updates {
+			atomic.AddInt64(&live.BackoffCount, 1)
+			atomic.AddInt64(&live.BackoffDuration, 2)
+			atomic.AddInt64(&live.WaitKVRespDuration, 3)
+			atomic.AddInt64(&live.WaitPDRespDuration, 4)
+		}
+	}()
+	for range updates {
+		_ = LoadTiKVExecDetails(&live)
+	}
+	<-done
+	require.Equal(t, util.ExecDetails{
+		BackoffCount:       updates,
+		BackoffDuration:    2 * updates,
+		WaitKVRespDuration: 3 * updates,
+		WaitPDRespDuration: 4 * updates,
+	}, LoadTiKVExecDetails(&live))
+}
 
 func TestString(t *testing.T) {
 	detail := &ExecDetails{
