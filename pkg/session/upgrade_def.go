@@ -483,6 +483,16 @@ const (
 	version255 = 255
 	// version256 introduces tidb_plan_cache_skip_stats_on_binding.
 	version256 = 256
+
+	// ...
+	// [version257, version276] is the version range reserved for release-nextgen-202603.
+	// ...
+
+	// version257
+	// Backfill tidb_default_string_match_selectivity for upgraded clusters where the row in
+	// mysql.global_variables was never materialized when the variable was introduced.
+	// On master this is version281.
+	version257 = 257
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -496,7 +506,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version256
+var currentBootstrapVersion int64 = version257
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -677,6 +687,7 @@ var (
 		{version: version254, fn: upgradeToVer254},
 		{version: version255, fn: upgradeToVer255},
 		{version: version256, fn: upgradeToVer256},
+		{version: version257, fn: upgradeToVer257},
 	}
 )
 
@@ -2081,4 +2092,9 @@ func upgradeToVer255(s sessionapi.Session, _ int64) {
 
 func upgradeToVer256(s sessionapi.Session, _ int64) {
 	initGlobalVariableIfNotExists(s, vardef.TiDBPlanCacheSkipStatsOnBinding, vardef.On)
+}
+
+func upgradeToVer257(s sessionapi.Session, _ int64) {
+	// the prior default behavior is "0.8", keep it for compatibility for old clusters.
+	initGlobalVariableIfNotExists(s, vardef.TiDBDefaultStrMatchSelectivity, "0.8")
 }
