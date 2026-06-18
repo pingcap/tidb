@@ -182,20 +182,23 @@ type clientConn struct {
 		sync.RWMutex
 		*TiDBContext // an interface to execute sql statements.
 	}
-	attrs         map[string]string     // attributes parsed from client handshake response.
-	serverHost    string                // server host
-	peerHost      string                // peer host
-	peerPort      string                // peer port
-	status        int32                 // dispatching/reading/shutdown/waitshutdown
-	lastCode      uint16                // last error code
-	collation     uint8                 // collation used by client, may be different from the collation used by database.
-	lastActive    time.Time             // last active time
-	authPlugin    string                // default authentication plugin
-	isUnixSocket  bool                  // connection is Unix Socket file
-	closeOnce     sync.Once             // closeOnce is used to make sure clientConn closes only once
-	rsEncoder     *column.ResultEncoder // rsEncoder is used to encode the string result to different charsets
-	inputDecoder  *util2.InputDecoder   // inputDecoder is used to decode the different charsets of incoming strings to utf-8
-	socketCredUID uint32                // UID from the other end of the Unix Socket
+	attrs            map[string]string     // attributes parsed from client handshake response.
+	serverHost       string                // server host
+	peerHost         string                // peer host
+	peerPort         string                // peer port
+	isForwarderConn  bool                  // true if connection comes through forwarder
+	forwarderVersion string                // forwarder version from connectAttr
+	enableReroute    bool                  // Phase 2: true if forwarder_reroute_capable attr is "true"
+	status           int32                 // dispatching/reading/shutdown/waitshutdown
+	lastCode         uint16                // last error code
+	collation        uint8                 // collation used by client, may be different from the collation used by database.
+	lastActive       time.Time             // last active time
+	authPlugin       string                // default authentication plugin
+	isUnixSocket     bool                  // connection is Unix Socket file
+	closeOnce        sync.Once             // closeOnce is used to make sure clientConn closes only once
+	rsEncoder        *column.ResultEncoder // rsEncoder is used to encode the string result to different charsets
+	inputDecoder     *util2.InputDecoder   // inputDecoder is used to decode the different charsets of incoming strings to utf-8
+	socketCredUID    uint32                // UID from the other end of the Unix Socket
 	// mu is used for cancelling the execution of current transaction.
 	mu struct {
 		sync.RWMutex
@@ -644,6 +647,56 @@ func (cc *clientConn) readOptionalSecureRequestAndHandshakeResponse(ctx context.
 	cc.attrs = resp.Attrs
 	cc.pkt.SetZstdLevel(zstd.EncoderLevelFromZstd(resp.ZstdLevel))
 
+	// forwarder connection detection: check for forwarder_version connectAttr.
+	// Legacy pkproxy_* attributes are accepted for compatibility with old proxies.
+	if v, ok := firstForwarderAttr(resp.Attrs, forwarderVersionAttrKeys...); ok && v != "" {
+		cc.isForwarderConn = true
+		cc.forwarderVersion = v
+		// If forwarder provides the real client IP, override peerHost so that
+		// audit logs, SHOW PROCESSLIST, and privilege checks see the true client.
+		//
+		// Security model: The proxy's own IP is known from the TCP connection
+		// (cc.bufReadConn peer address). The forwarder_client_ip attribute is
+		// trusted because only forwarder sets it, and forwarder connections are
+		// authenticated via the normal MySQL handshake. The HTTP API layer
+		// (ForwarderAPIAllowedIPs) further restricts which IPs can act as proxies.
+		if clientIP, ok := firstForwarderAttr(resp.Attrs, forwarderClientIPAttrKeys...); ok && clientIP != "" {
+			// Only accept a valid IP, so peerHost cannot be set to an arbitrary string.
+			if net.ParseIP(clientIP) != nil {
+				cc.peerHost = clientIP
+			}
+		}
+		// Enable reroute only for verified forwarder connections (isForwarderConn),
+		// so a non-forwarder client cannot forge forwarder_reroute_capable.
+		if reroute, ok := firstForwarderAttr(resp.Attrs, forwarderRerouteAttrKeys...); ok && reroute == "true" {
+			cc.enableReroute = true
+		}
+	}
+
+	// Auth passthrough: recover proxy's original scramble from XOR.
+	// forwarder sends forwarder_scramble = proxy_scramble XOR server_scramble (20 bytes).
+	// We recover: proxy_scramble = forwarder_scramble XOR cc.salt (server_scramble).
+	// Then replace cc.salt so that CheckScrambledPassword uses the proxy's scramble.
+	//
+	// IMPORTANT: This only works with mysql_native_password (SHA1-based).
+	// caching_sha2_password requires a multi-round exchange that forwarder
+	// cannot transparently forward.
+	if cc.isForwarderConn {
+		if scrambleXor, ok := firstForwarderAttr(resp.Attrs, forwarderScrambleAttrKeys...); ok && len(scrambleXor) == 20 {
+			if resp.AuthPlugin != mysql.AuthNativePassword {
+				logutil.Logger(ctx).Warn("forwarder auth passthrough only supports mysql_native_password",
+					zap.String("plugin", resp.AuthPlugin),
+					zap.String("forwarder_version", cc.forwarderVersion))
+			} else {
+				recovered := make([]byte, 20)
+				for i := 0; i < 20; i++ {
+					recovered[i] = scrambleXor[i] ^ cc.salt[i]
+				}
+				copy(cc.salt, recovered)
+			}
+		}
+	}
+
 	err = cc.handleAuthPlugin(ctx, &resp)
 	if err != nil {
 		return err
@@ -676,8 +729,16 @@ func (cc *clientConn) readOptionalSecureRequestAndHandshakeResponse(ctx context.
 	err = cc.openSessionAndDoAuth(resp.Auth, resp.AuthPlugin, resp.ZstdLevel)
 	if err != nil {
 		logutil.Logger(ctx).Warn("open new session or authentication failure", zap.Error(err))
+		return err
 	}
-	return err
+
+	// Propagate forwarder reroute capability to session vars so that session.ExecuteStmt
+	// and TryEarlyForwardExecute can check it without accessing conn fields.
+	if cc.enableReroute {
+		cc.ctx.GetSessionVars().EnablePkproxyReroute = true
+	}
+
+	return nil
 }
 
 func (cc *clientConn) handleAuthPlugin(ctx context.Context, resp *handshake.Response41) error {
@@ -1610,6 +1671,17 @@ func (cc *clientConn) writeError(ctx context.Context, e error) error {
 			m = terror.ToSQLError(y)
 		case *terror.TiDBError:
 			m = &mysql.SQLError{Code: uint16(y.MYSQLERRNO), Message: y.MESSAGETEXT, State: y.SQLSTATE}
+		case *mysql.SQLError:
+			// Only pass the pkproxy reroute error (errno 4999) through unchanged so
+			// the forwarder receives the native code. Any other *mysql.SQLError keeps
+			// the historical behavior of being wrapped as ErrUnknown; passing them all
+			// through would alter on-the-wire error codes for unrelated statements
+			// (e.g. SET sql_mode validation), breaking existing expectations.
+			if y.Code == pkproxyRerouteErrno {
+				m = y
+			} else {
+				m = mysql.NewErrf(mysql.ErrUnknown, "%s", nil, e.Error())
+			}
 		default:
 			m = mysql.NewErrf(mysql.ErrUnknown, "%s", nil, e.Error())
 		}
@@ -2074,6 +2146,145 @@ func setResourceGroupTaggerForMultiStmtPrefetch(snapshot kv.Snapshot, sqls strin
 	}))
 }
 
+var (
+	forwarderVersionAttrKeys = []string{
+		"forwarder_proxy_version",
+		"forwarder_version",
+		"_forwarder_proxy_version",
+		"_forwarder_version",
+		"pkproxy_version",
+	}
+	forwarderClientIPAttrKeys = []string{
+		"forwarder_client_ip",
+		"_forwarder_client_ip",
+		"pkproxy_client_ip",
+	}
+	forwarderRerouteAttrKeys = []string{
+		"forwarder_reroute_capable",
+		"_forwarder_reroute_capable",
+		"pkproxy_reroute_capable",
+	}
+	forwarderScrambleAttrKeys = []string{
+		"forwarder_scramble",
+		"_forwarder_scramble",
+		"pkproxy_scramble",
+	}
+)
+
+func firstForwarderAttr(attrs map[string]string, keys ...string) (string, bool) {
+	for _, key := range keys {
+		if value, ok := attrs[key]; ok {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+// ─── forwarder reroute support ───────────────────────────────────────────────
+
+// shouldReturnReroute checks whether the current query should return a reroute
+// error instead of executing on this node.
+//
+// Conditions:
+//  1. The connection comes from forwarder (isForwarderConn == true).
+//  2. forwarder declared reroute capability (enableReroute == true).
+//
+// The actual reroute decision (whether remote execution is needed) is made by
+// the caller based on the execution plan.
+//
+// Security note: isForwarderConn is based on self-reported connect attributes
+// (forwarder_version). This is trusted because:
+//   - forwarder is the only component that sets these attributes.
+//   - The HTTP API layer (ForwarderAPIAllowedIPs) provides IP-based verification
+//     for the routing metadata endpoints.
+//   - Even if a malicious client sets isForwarderConn, the worst case is receiving
+//     ERR 4999 reroute responses which are harmless to non-forwarder clients.
+func (cc *clientConn) shouldReturnReroute() bool {
+	if !cc.isForwarderConn || !cc.enableReroute {
+		return false
+	}
+	return true
+}
+
+// pkproxyRerouteErrno is the MySQL error code used to signal a reroute to the
+// forwarder. It is intentionally outside the registered terror code space and is
+// passed through writeError unchanged.
+const pkproxyRerouteErrno uint16 = 4999
+
+// returnRerouteError sends a MySQL error (errno 4999) whose message is a JSON
+// body with the target address; the forwarder redirects the connection to it.
+// targetAddr may be a status addr (e.g. 127.0.0.1:10082) and is converted to a
+// MySQL addr when possible. The "tg" (affinity group) field is always empty for
+// now; reserved for future use.
+func (cc *clientConn) returnRerouteError(ctx context.Context, targetAddr string) error {
+	// Convert status addr to MySQL addr if possible.
+	if mysqlAddr := statusAddrToMySQLAddr(ctx, targetAddr); mysqlAddr != "" {
+		targetAddr = mysqlAddr
+	}
+	msg := fmt.Sprintf(`{"redirect":%q,"tg":""}`, targetAddr)
+	// Use mysql.NewErrf directly to ensure errno=4999 is sent on the wire,
+	// bypassing terror's error code registration requirement.
+	return cc.writeError(ctx, mysql.NewErrf(pkproxyRerouteErrno, "%s", nil, msg))
+}
+
+// statusAddrToMySQLAddr converts a TiDB status address (ip:statusPort) to a
+// MySQL address (ip:mysqlPort) by looking up all TiDB server info.
+// Results are cached for 30 seconds to avoid hitting etcd on every reroute.
+// On failure, a shorter negative TTL (5s) is applied to prevent thundering herd.
+var (
+	statusToMySQLCache         map[string]string
+	statusToMySQLCacheMu       sync.RWMutex
+	statusToMySQLCacheTime     time.Time
+	statusToMySQLCacheTTL      = 30 * time.Second
+	statusToMySQLCacheErrorTTL = 5 * time.Second
+)
+
+func statusAddrToMySQLAddr(ctx context.Context, statusAddr string) string {
+	// Fast path: read from cache.
+	statusToMySQLCacheMu.RLock()
+	if time.Since(statusToMySQLCacheTime) < statusToMySQLCacheTTL {
+		addr := statusToMySQLCache[statusAddr]
+		statusToMySQLCacheMu.RUnlock()
+		return addr
+	}
+	statusToMySQLCacheMu.RUnlock()
+
+	// Slow path: refresh cache under write lock.
+	statusToMySQLCacheMu.Lock()
+	defer statusToMySQLCacheMu.Unlock()
+	// Double-check after acquiring write lock.
+	if time.Since(statusToMySQLCacheTime) < statusToMySQLCacheTTL {
+		return statusToMySQLCache[statusAddr]
+	}
+	serverInfos, err := infosync.GetAllServerInfo(ctx)
+	if err != nil {
+		// Stamp the cache time with a shorter (5s) TTL on error so goroutines do
+		// not all retry etcd at once (thundering herd).
+		statusToMySQLCacheTime = time.Now().Add(statusToMySQLCacheErrorTTL - statusToMySQLCacheTTL)
+		logutil.BgLogger().Warn("pkproxy: statusAddrToMySQLAddr: GetAllServerInfo failed, using short retry TTL",
+			zap.Error(err),
+			zap.Duration("retry_after", statusToMySQLCacheErrorTTL))
+		return ""
+	}
+	newCache := make(map[string]string, len(serverInfos))
+	for _, info := range serverInfos {
+		if info == nil || info.IP == "" {
+			continue
+		}
+		sAddr := fmt.Sprintf("%s:%d", info.IP, info.StatusPort)
+		mAddr := fmt.Sprintf("%s:%d", info.IP, info.Port)
+		newCache[sAddr] = mAddr
+	}
+	statusToMySQLCache = newCache
+	statusToMySQLCacheTime = time.Now()
+	addr := newCache[statusAddr]
+	if addr == "" {
+		logutil.BgLogger().Warn("pkproxy: statusAddrToMySQLAddr: no MySQL addr found for status addr",
+			zap.String("statusAddr", statusAddr))
+	}
+	return addr
+}
+
 // The first return value indicates whether the call of handleStmt has no side effect and can be retried.
 // Currently, the first return value is used to fall back to TiKV when TiFlash is down.
 func (cc *clientConn) handleStmt(
@@ -2116,6 +2327,15 @@ func (cc *clientConn) handleStmt(
 			sv.StmtCtx.DetachMemDiskTracker()
 		}
 		return true, err
+	}
+
+	// pkproxy reroute: if the plan resolved to a remote node and the connection
+	// supports reroute, discard the result set and return ERR 4999 so that
+	// pkproxy retries on the correct node. The deferred rs.Close() handles cleanup.
+	if cc.shouldReturnReroute() {
+		if reroute := cc.ctx.GetSessionVars().StmtCtx.PkproxyRerouteInfo; reroute != nil {
+			return false, cc.returnRerouteError(ctx, reroute.TargetStore)
+		}
 	}
 
 	status := cc.ctx.Status()

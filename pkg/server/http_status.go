@@ -258,6 +258,9 @@ func (s *Server) startHTTPServer() {
 	// HTTP path for get server info.
 	router.Handle("/info", tikvhandler.NewServerInfoHandler(tikvHandlerTool)).Name("Info")
 	router.Handle("/info/all", tikvhandler.NewAllServerInfoHandler(tikvHandlerTool)).Name("InfoALL")
+
+	s.registerForwarderRoutingMetadataRoutes(router)
+
 	// HTTP path for get db and table info that is related to the tableID.
 	router.Handle("/db-table/{tableID}", tikvhandler.NewDBTableHandler(tikvHandlerTool))
 	// HTTP path for get table tiflash replica info.
@@ -490,6 +493,45 @@ func (s *Server) startHTTPServer() {
 	serverMux := http.NewServeMux()
 	serverMux.Handle("/", router)
 	s.startStatusServerAndRPCServer(serverMux)
+}
+
+func (s *Server) registerForwarderRoutingMetadataRoutes(router *mux.Router) {
+	routes := []struct {
+		path          string
+		handler       http.HandlerFunc
+		forwarderName string
+		legacyName    string
+	}{
+		{
+			path:          "/routing-metadata",
+			handler:       s.handlePkproxyRoutingMetadata,
+			forwarderName: "ForwarderRoutingMetadata",
+			legacyName:    "PkproxyRoutingMetadata",
+		},
+		{
+			path:          "/tablegroup-locations",
+			handler:       s.handlePkproxyLocations,
+			forwarderName: "ForwarderLocations",
+			legacyName:    "PkproxyLocations",
+		},
+		{
+			path:          "/table-name-to-id",
+			handler:       s.handlePkproxyTableNameToID,
+			forwarderName: "ForwarderTableNameToID",
+			legacyName:    "PkproxyTableNameToID",
+		},
+		{
+			path:          "/partition-info",
+			handler:       s.handlePkproxyPartitionInfo,
+			forwarderName: "ForwarderPartitionInfo",
+			legacyName:    "PkproxyPartitionInfo",
+		},
+	}
+	for _, route := range routes {
+		wrapped := s.pkproxyIPMiddleware(route.handler)
+		router.HandleFunc("/forwarder"+route.path, wrapped).Name(route.forwarderName)
+		router.HandleFunc("/pkproxy"+route.path, wrapped).Name(route.legacyName)
+	}
 }
 
 func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {

@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/types"
@@ -535,6 +536,8 @@ func TryEarlyForwardExecute(ctx context.Context, sctx sessionctx.Context, execSt
 	// By default we skip forwarding inside transactions to avoid correctness issues (e.g. read-your-writes).
 	// When enabled, we only allow forwarding for read-only prepared statements and only when the referenced
 	// tables are clean (no dirty writes in the current txn).
+	// NOTE: this check MUST come before the pkproxy reroute check below, because
+	// rerouting mid-transaction would break isolation guarantees (locks, StartTS).
 	inTxn := !vars.IsAutocommit() || vars.InTxn()
 	if inTxn {
 		if !forceRemotePlan {
@@ -592,6 +595,19 @@ func TryEarlyForwardExecute(ctx context.Context, sctx sessionctx.Context, execSt
 				return nil, false, nil
 			}
 		}
+	}
+
+	// pkproxy reroute: when the connection supports reroute, short-circuit gRPC forward.
+	// This check is placed AFTER the transaction safety check above — rerouting
+	// mid-transaction would break isolation guarantees (locks, StartTS).
+	if vars.EnablePkproxyReroute {
+		vars.StmtCtx.PkproxyRerouteInfo = &stmtctx.PkproxyRerouteInfo{
+			TargetStore: planLocation.TargetStore,
+		}
+		GlobalForwardingStats.RecordSkipped()
+		logutil.Logger(ctx).Debug("[remote] TryEarlyForwardExecute: pkproxy reroute - skipping gRPC forward",
+			zap.String("targetStore", planLocation.TargetStore))
+		return nil, true, nil
 	}
 
 	// Resolve params for request payload if we haven't done it yet.

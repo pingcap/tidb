@@ -1918,6 +1918,12 @@ func (do *Domain) getLocalStatusAddr() string {
 // This is set by the planner/core package to avoid import cycles
 var SetGlobalLocationResolver func(resolver any)
 
+// TableGroupLocationResolverInstance returns the TableGroupLocationResolver.
+// Used by pkproxy HTTP API handlers to build routing metadata responses.
+func (do *Domain) TableGroupLocationResolverInstance() *TableGroupLocationResolver {
+	return do.locationResolver
+}
+
 // GetSchemaLease return the schema lease.
 func (do *Domain) GetSchemaLease() time.Duration {
 	return do.schemaLease

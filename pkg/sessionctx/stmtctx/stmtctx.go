@@ -205,8 +205,14 @@ func (s *stmtCache) reset() *stmtCache {
 	return s
 }
 
-// StatementContext contains variables for a statement.
-// It should be reset before executing a statement.
+// PkproxyRerouteInfo holds the reroute target when the query plan resolves to a remote node.
+// It is defined here instead of planner/core to avoid circular dependencies.
+type PkproxyRerouteInfo struct {
+	// TargetStore is the MySQL address of the node that owns the data.
+	TargetStore string
+}
+
+// StatementContext is used to store statement-related variables.
 type StatementContext struct {
 	// NoCopy indicates that this struct cannot be copied because
 	// copying this object will make the copied TypeCtx field to refer a wrong `AppendWarnings` func.
@@ -500,6 +506,12 @@ type StatementContext struct {
 
 	// TableDeltaMap record table modify delta info.
 	TableDeltaMap map[int64]TableDelta
+
+	// PkproxyRerouteInfo stores the reroute decision made during plan compilation.
+	// Set by session.ExecuteStmt or TryEarlyForwardExecute when the plan is PhyPlanRemote
+	// and the connection supports pkproxy reroute. Read by conn.go/conn_stmt.go to
+	// return ERR 4999 instead of executing locally.
+	PkproxyRerouteInfo *PkproxyRerouteInfo
 }
 
 // DefaultStmtErrLevels is the default error levels for statement

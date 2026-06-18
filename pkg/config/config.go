@@ -821,6 +821,12 @@ type Status struct {
 	GRPCInitialWindowSize int `toml:"grpc-initial-window-size" json:"grpc-initial-window-size"`
 	// Set maximum message length in bytes that gRPC can send. `-1` means unlimited. The default value is 10MB.
 	GRPCMaxSendMsgSize int `toml:"grpc-max-send-msg-size" json:"grpc-max-send-msg-size"`
+	// ForwarderAPIAllowedIPs is an optional IP whitelist for /forwarder/* HTTP APIs.
+	// Empty means no restriction. Supports individual IPs (e.g. "10.0.0.1").
+	ForwarderAPIAllowedIPs []string `toml:"forwarder-api-allowed-ips" json:"forwarder-api-allowed-ips"`
+	// PkproxyAPIAllowedIPs is the legacy name for ForwarderAPIAllowedIPs.
+	// Deprecated: use forwarder-api-allowed-ips.
+	PkproxyAPIAllowedIPs []string `toml:"pkproxy-api-allowed-ips" json:"pkproxy-api-allowed-ips"`
 }
 
 // Performance is the performance section of the config.

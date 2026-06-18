@@ -2243,6 +2243,31 @@ func (s *session) ExecuteStmt(ctx context.Context, stmtNode ast.StmtNode) (sqlex
 		}
 	}
 
+	// pkproxy reroute: after compile, extract location info and store in StmtCtx.
+	// If PhyPlanRemote is detected, return early WITHOUT executing the statement.
+	// conn.go/conn_stmt.go will check StmtCtx.PkproxyRerouteInfo and return ERR 4999.
+	// This matches OceanBase's approach: check_need_reroute() runs after compile, before execute.
+	//
+	// Do not reroute inside a transaction, matching the txn guard in remote.go
+	// TryEarlyForwardExecute: rerouting mid-txn would break isolation (locks, StartTS).
+	if sessVars.EnablePkproxyReroute {
+		inTxn := !sessVars.IsAutocommit() || sessVars.InTxn()
+		if !inTxn {
+			locationInfo := plannercore.ExtractTableLocationInfo(stmt.Plan)
+			if locationInfo != nil {
+				planLoc := locationInfo.DetermineLocationWithParams(
+					s.GetPlanCtx(), sessiontxn.GetTxnManager(s).GetTxnInfoSchema(), nil)
+				if planLoc != nil && planLoc.PlanType.ShouldForward() {
+					sessVars.StmtCtx.PkproxyRerouteInfo = &stmtctx.PkproxyRerouteInfo{
+						TargetStore: planLoc.TargetStore,
+					}
+					// Return early — skip execution. The DML has not been applied.
+					return nil, nil
+				}
+			}
+		}
+	}
+
 	// Execute the physical plan.
 	logStmt(stmt, s)
 

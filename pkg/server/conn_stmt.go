@@ -325,6 +325,13 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 		return true, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
 	}
 
+	// pkproxy reroute: same check as handleStmt — return ERR 4999 for remote plans.
+	if cc.shouldReturnReroute() {
+		if reroute := cc.ctx.GetSessionVars().StmtCtx.PkproxyRerouteInfo; reroute != nil {
+			return false, cc.returnRerouteError(ctx, reroute.TargetStore)
+		}
+	}
+
 	if rs == nil {
 		if useCursor {
 			vars.SetStatusFlag(mysql.ServerStatusCursorExists, false)

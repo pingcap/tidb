@@ -1753,6 +1753,9 @@ type SessionVars struct {
 
 	// EnableLazyCursorFetch defines whether to enable the lazy cursor fetch.
 	EnableLazyCursorFetch bool
+	// EnablePkproxyReroute indicates the connection is from pkproxy and supports reroute.
+	// When true, PhyPlanRemote plans return ERR 4999 instead of gRPC forwarding.
+	EnablePkproxyReroute bool
 	// EnableRemotePlan routes eligible prepared plans to a remote TiDB node for execution.
 	EnableRemotePlan bool
 	// EnableRemotePlanInTxnRead routes eligible read-only prepared plans to a remote TiDB node for execution
