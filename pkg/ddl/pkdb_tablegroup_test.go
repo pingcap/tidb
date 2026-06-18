@@ -5,12 +5,16 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
+	pdhttp "github.com/tikv/pd/client/http"
 )
 
 func TestCreateTableGroupMeta(t *testing.T) {
@@ -313,4 +317,41 @@ func TestCreateTableGroupError(t *testing.T) {
 			require.EqualError(t, err, ca.err, ca.sql)
 		}
 	}
+}
+
+func TestBuildTableGroupAffinityRangesWithKeyspaceCodec(t *testing.T) {
+	codecV2, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Id:   1,
+		Name: "test_keyspace",
+	})
+	require.NoError(t, err)
+
+	expectedStart, expectedEnd := codecV2.EncodeRegionRange(
+		tablecodec.EncodeTablePrefix(42),
+		tablecodec.EncodeTablePrefix(43),
+	)
+	expectedRange := pdhttp.AffinityGroupKeyRange{
+		StartKey: expectedStart,
+		EndKey:   expectedEnd,
+	}
+
+	_, groups := ddl.BuildTableGroupAffinityGroupsForTest(codecV2, "tg", [][]model.PhysicalTableInfo{{
+		{
+			TableName:       model.TableName{DB: "test", Table: "t"},
+			PhysicalTableID: 42,
+		},
+	}})
+	require.Equal(t, []pdhttp.AffinityGroupKeyRange{expectedRange}, groups["_tidb_tg_tg"])
+
+	tgInfo := &model.TableGroupInfo{
+		AffinityGroups: []model.AffinityGroupInfo{{
+			Name: "_tidb_tg_tg",
+			Tables: []model.PhysicalTableInfo{{
+				TableName:       model.TableName{DB: "test", Table: "t"},
+				PhysicalTableID: 42,
+			}},
+		}},
+	}
+	groupsToRemove := ddl.BuildTableGroupAffinityGroupsToRemoveForTest(codecV2, tgInfo, []model.TableName{{DB: "test", Table: "t"}})
+	require.Equal(t, []pdhttp.AffinityGroupKeyRange{expectedRange}, groupsToRemove["_tidb_tg_tg"])
 }

@@ -124,7 +124,7 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 		// tables can be flashed back or recovered, therefore it moved to doGCPlacementRules in gc_worker.go.
 		if !tblInfo.IsSequence() && !tblInfo.IsView() {
 			// update tablegroup
-			if e := updateTableGroupWhenDropTable(jobCtx.ctx, metaMut, jobCtx.infoCache, tblInfo, job.SchemaID); e != nil {
+			if e := updateTableGroupWhenDropTable(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, tblInfo, job.SchemaID); e != nil {
 				logutil.DDLLogger().Error("updateTableGroupWhenDropTable fails", zap.Error(e))
 			}
 
@@ -575,7 +575,7 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 		return 0, errors.Wrapf(err, "failed to notify PD the placement rules")
 	}
 
-	err = updateTableGroupWhenTruncateTable(jobCtx.ctx, metaMut, jobCtx.infoCache, tblInfo, schemaID)
+	err = updateTableGroupWhenTruncateTable(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, tblInfo, schemaID)
 	if err != nil {
 		logutil.DDLLogger().Error("updateTableGroupWhenTruncateTable fails", zap.Error(err))
 	}

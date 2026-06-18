@@ -26,10 +26,9 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
-	"github.com/pingcap/tidb/pkg/tablecodec"
-	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	"github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
@@ -69,7 +68,7 @@ func onCreateTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ error)
 			}
 			physicalTables = append(physicalTables, getPhysicalTableInfos(tn.DB, tbInfo))
 		}
-		agInfos, affinityGroups := buildAffinityGroups(tgInfo.Name.L, physicalTables)
+		agInfos, affinityGroups := buildAffinityGroups(jobCtx.store.GetCodec(), tgInfo.Name.L, physicalTables)
 		state, err := infosync.CreateAffinityGroup(jobCtx.ctx, affinityGroups)
 		if err != nil {
 			job.State = model.JobStateCancelled
@@ -95,7 +94,7 @@ func onCreateTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ error)
 	}
 }
 
-func buildAffinityGroups(groupName string, physicalTables [][]model.PhysicalTableInfo) ([]model.AffinityGroupInfo, map[string][]pdhttp.AffinityGroupKeyRange) {
+func buildAffinityGroups(regionKeyCodec tikv.Codec, groupName string, physicalTables [][]model.PhysicalTableInfo) ([]model.AffinityGroupInfo, map[string][]pdhttp.AffinityGroupKeyRange) {
 	if len(physicalTables) == 0 {
 		return nil, nil
 	}
@@ -117,10 +116,7 @@ func buildAffinityGroups(groupName string, physicalTables [][]model.PhysicalTabl
 		}
 		ranges := make([]pdhttp.AffinityGroupKeyRange, 0, len(groupTables))
 		for _, tb := range groupTables {
-			ranges = append(ranges, pdhttp.AffinityGroupKeyRange{
-				StartKey: codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tb.PhysicalTableID)),
-				EndKey:   codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tb.PhysicalTableID+1)),
-			})
+			ranges = append(ranges, buildAffinityGroupKeyRange(regionKeyCodec, tb.PhysicalTableID))
 		}
 		agInfos = append(agInfos, model.AffinityGroupInfo{
 			Name:   name,
@@ -131,7 +127,7 @@ func buildAffinityGroups(groupName string, physicalTables [][]model.PhysicalTabl
 	return agInfos, affinityGroups
 }
 
-func buildAffinityGroupsToRemove(tgInfo *model.TableGroupInfo, tables []model.TableName) map[string][]pdhttp.AffinityGroupKeyRange {
+func buildAffinityGroupsToRemove(regionKeyCodec tikv.Codec, tgInfo *model.TableGroupInfo, tables []model.TableName) map[string][]pdhttp.AffinityGroupKeyRange {
 	if len(tables) == 0 {
 		return nil
 	}
@@ -148,10 +144,7 @@ func buildAffinityGroupsToRemove(tgInfo *model.TableGroupInfo, tables []model.Ta
 		for _, physicalTable := range ag.Tables {
 			_, exist := tablesToRemove[physicalTable.TableName]
 			if exist {
-				ranges = append(ranges, pdhttp.AffinityGroupKeyRange{
-					StartKey: codec.EncodeBytes(nil, tablecodec.GenTablePrefix(physicalTable.PhysicalTableID)),
-					EndKey:   codec.EncodeBytes(nil, tablecodec.GenTablePrefix(physicalTable.PhysicalTableID+1)),
-				})
+				ranges = append(ranges, buildAffinityGroupKeyRange(regionKeyCodec, physicalTable.PhysicalTableID))
 			} else {
 				newPhysicalTables = append(newPhysicalTables, physicalTable)
 			}
@@ -160,6 +153,16 @@ func buildAffinityGroupsToRemove(tgInfo *model.TableGroupInfo, tables []model.Ta
 		tgInfo.AffinityGroups[i].Tables = newPhysicalTables
 	}
 	return affinityGroupsToRemove
+}
+
+// BuildTableGroupAffinityGroupsForTest is exported for testing.
+func BuildTableGroupAffinityGroupsForTest(regionKeyCodec tikv.Codec, groupName string, physicalTables [][]model.PhysicalTableInfo) ([]model.AffinityGroupInfo, map[string][]pdhttp.AffinityGroupKeyRange) {
+	return buildAffinityGroups(regionKeyCodec, groupName, physicalTables)
+}
+
+// BuildTableGroupAffinityGroupsToRemoveForTest is exported for testing.
+func BuildTableGroupAffinityGroupsToRemoveForTest(regionKeyCodec tikv.Codec, tgInfo *model.TableGroupInfo, tables []model.TableName) map[string][]pdhttp.AffinityGroupKeyRange {
+	return buildAffinityGroupsToRemove(regionKeyCodec, tgInfo, tables)
 }
 
 func getPhysicalTableInfos(dbName string, tbInfo *model.TableInfo) []model.PhysicalTableInfo {
@@ -288,13 +291,13 @@ func onAlterTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ error) 
 	switch args.Option {
 	case ast.AlterTableGroupOptionAddTables:
 		is := jobCtx.infoCache.GetLatest()
-		err = handleTableGroupAddTables(jobCtx.ctx, is, tgInfo, args.Tables...)
+		err = handleTableGroupAddTables(jobCtx.ctx, jobCtx.store.GetCodec(), is, tgInfo, args.Tables...)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
 	case ast.AlterTableGroupOptionDropTables:
-		handleTableGroupDropTables(jobCtx.ctx, tgInfo, args.Tables...)
+		handleTableGroupDropTables(jobCtx.ctx, jobCtx.store.GetCodec(), tgInfo, args.Tables...)
 	}
 
 	err = metaMut.UpdateTableGroup(tgInfo)
@@ -310,16 +313,16 @@ func onAlterTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ error) 
 	return ver, errors.Trace(err)
 }
 
-func updateTableGroupWhenDropTable(ctx context.Context, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, tbInfo *model.TableInfo, schemaID int64) error {
+func updateTableGroupWhenDropTable(ctx context.Context, regionKeyCodec tikv.Codec, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, tbInfo *model.TableInfo, schemaID int64) error {
 	is := infoCache.GetLatest()
 	dbInfo, ok := is.SchemaByID(schemaID)
 	if !ok {
 		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs("")
 	}
-	return updateTableGroupWhenDropTableInDB(ctx, metaMut, infoCache, dbInfo, tbInfo)
+	return updateTableGroupWhenDropTableInDB(ctx, regionKeyCodec, metaMut, infoCache, dbInfo, tbInfo)
 }
 
-func updateTableGroupWhenDropTableInDB(ctx context.Context, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, dbInfo *model.DBInfo, tbInfo *model.TableInfo) error {
+func updateTableGroupWhenDropTableInDB(ctx context.Context, regionKeyCodec tikv.Codec, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, dbInfo *model.DBInfo, tbInfo *model.TableInfo) error {
 	is := infoCache.GetLatest()
 	tn := model.TableName{DB: dbInfo.Name.L, Table: tbInfo.Name.L}
 	tg, ok := is.TableGroupByTableName(tn)
@@ -330,11 +333,11 @@ func updateTableGroupWhenDropTableInDB(ctx context.Context, metaMut *meta.Mutato
 	if err != nil {
 		return errors.Trace(err)
 	}
-	handleTableGroupDropTables(ctx, tgInfo, tn)
+	handleTableGroupDropTables(ctx, regionKeyCodec, tgInfo, tn)
 	return metaMut.UpdateTableGroup(tgInfo)
 }
 
-func updateTableGroupWhenTruncateTable(ctx context.Context, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, tbInfo *model.TableInfo, schemaID int64) error {
+func updateTableGroupWhenTruncateTable(ctx context.Context, regionKeyCodec tikv.Codec, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, tbInfo *model.TableInfo, schemaID int64) error {
 	is := infoCache.GetLatest()
 	schema, ok := is.SchemaByID(schemaID)
 	if !ok {
@@ -357,18 +360,12 @@ func updateTableGroupWhenTruncateTable(ctx context.Context, metaMut *meta.Mutato
 		for j, tableInGroup := range ag.Tables {
 			if tableInGroup.TableName == tn {
 				affinityGroupsToRemove[ag.Name] = []pdhttp.AffinityGroupKeyRange{
-					{
-						StartKey: codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tableInGroup.PhysicalTableID)),
-						EndKey:   codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tableInGroup.PhysicalTableID+1)),
-					},
+					buildAffinityGroupKeyRange(regionKeyCodec, tableInGroup.PhysicalTableID),
 				}
 				if i < len(newPhysicalTables) {
 					newPhysicalID := newPhysicalTables[i].PhysicalTableID
 					affinityGroupsToAdd[ag.Name] = []pdhttp.AffinityGroupKeyRange{
-						{
-							StartKey: codec.EncodeBytes(nil, tablecodec.GenTablePrefix(newPhysicalID)),
-							EndKey:   codec.EncodeBytes(nil, tablecodec.GenTablePrefix(newPhysicalID+1)),
-						},
+						buildAffinityGroupKeyRange(regionKeyCodec, newPhysicalID),
 					}
 					tgInfo.AffinityGroups[i].Tables[j].PhysicalTableID = newPhysicalID
 				}
@@ -388,7 +385,7 @@ func updateTableGroupWhenTruncateTable(ctx context.Context, metaMut *meta.Mutato
 	return metaMut.UpdateTableGroup(tgInfo)
 }
 
-func updateTableGroupWhenTruncatePartitions(ctx context.Context, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, tbInfo *model.TableInfo, schemaID int64, oldIDs, newIDs []int64) error {
+func updateTableGroupWhenTruncatePartitions(ctx context.Context, regionKeyCodec tikv.Codec, metaMut *meta.Mutator, infoCache *infoschema.InfoCache, tbInfo *model.TableInfo, schemaID int64, oldIDs, newIDs []int64) error {
 	is := infoCache.GetLatest()
 	schema, ok := is.SchemaByID(schemaID)
 	if !ok {
@@ -413,17 +410,11 @@ func updateTableGroupWhenTruncatePartitions(ctx context.Context, metaMut *meta.M
 				if tableInGroup.TableName == tn && tableInGroup.PhysicalTableID == oldID {
 					found = true
 					affinityGroupsToRemove[ag.Name] = []pdhttp.AffinityGroupKeyRange{
-						{
-							StartKey: codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tableInGroup.PhysicalTableID)),
-							EndKey:   codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tableInGroup.PhysicalTableID+1)),
-						},
+						buildAffinityGroupKeyRange(regionKeyCodec, tableInGroup.PhysicalTableID),
 					}
 					newPhysicalID := newIDs[idx]
 					affinityGroupsToAdd[ag.Name] = []pdhttp.AffinityGroupKeyRange{
-						{
-							StartKey: codec.EncodeBytes(nil, tablecodec.GenTablePrefix(newPhysicalID)),
-							EndKey:   codec.EncodeBytes(nil, tablecodec.GenTablePrefix(newPhysicalID+1)),
-						},
+						buildAffinityGroupKeyRange(regionKeyCodec, newPhysicalID),
 					}
 					tgInfo.AffinityGroups[i].Tables[j].PhysicalTableID = newPhysicalID
 					break
@@ -446,7 +437,7 @@ func updateTableGroupWhenTruncatePartitions(ctx context.Context, metaMut *meta.M
 	return metaMut.UpdateTableGroup(tgInfo)
 }
 
-func handleTableGroupDropTables(ctx context.Context, tgInfo *model.TableGroupInfo, tables ...model.TableName) {
+func handleTableGroupDropTables(ctx context.Context, regionKeyCodec tikv.Codec, tgInfo *model.TableGroupInfo, tables ...model.TableName) {
 	needDrop := make(map[model.TableName]struct{}, len(tables))
 	for _, tn := range tables {
 		needDrop[tn] = struct{}{}
@@ -461,7 +452,7 @@ func handleTableGroupDropTables(ctx context.Context, tgInfo *model.TableGroupInf
 			tablesNeedRemove = append(tablesNeedRemove, tn)
 		}
 	}
-	affinityGroups := buildAffinityGroupsToRemove(tgInfo, tablesNeedRemove)
+	affinityGroups := buildAffinityGroupsToRemove(regionKeyCodec, tgInfo, tablesNeedRemove)
 	state, err := infosync.RemoveAffinityGroupKeyRanges(ctx, affinityGroups)
 	if err != nil {
 		logutil.DDLLogger().Error("RemoveAffinityGroupKeyRanges fails", zap.Error(err))
@@ -471,7 +462,7 @@ func handleTableGroupDropTables(ctx context.Context, tgInfo *model.TableGroupInf
 	tgInfo.Tables = newTables
 }
 
-func handleTableGroupAddTables(ctx context.Context, is infoschema.InfoSchema, tgInfo *model.TableGroupInfo, tables ...model.TableName) error {
+func handleTableGroupAddTables(ctx context.Context, regionKeyCodec tikv.Codec, is infoschema.InfoSchema, tgInfo *model.TableGroupInfo, tables ...model.TableName) error {
 	newTables := make([]model.TableName, 0, len(tables))
 	physicalTables := make([][]model.PhysicalTableInfo, 0, len(tgInfo.Tables))
 	for _, tn := range tables {
@@ -482,7 +473,7 @@ func handleTableGroupAddTables(ctx context.Context, is infoschema.InfoSchema, tg
 		physicalTables = append(physicalTables, getPhysicalTableInfos(tn.DB, tbInfo))
 		newTables = append(newTables, tn)
 	}
-	agInfos, affinityGroups := buildAffinityGroups(tgInfo.Name.L, physicalTables)
+	agInfos, affinityGroups := buildAffinityGroups(regionKeyCodec, tgInfo.Name.L, physicalTables)
 	state, err := infosync.AddAffinityGroupKeyRanges(ctx, affinityGroups)
 	if err != nil {
 		return errors.Trace(err)

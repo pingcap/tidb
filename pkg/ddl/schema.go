@@ -198,7 +198,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			return ver, errors.Trace(err)
 		}
 		for _, tblInfo := range tables {
-			err = updateTableGroupWhenDropTableInDB(jobCtx.ctx, metaMut, jobCtx.infoCache, dbInfo, tblInfo)
+			err = updateTableGroupWhenDropTableInDB(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, dbInfo, tblInfo)
 			if err != nil {
 				logutil.DDLLogger().Error("updateTableGroupWhenDropTableInDB failed",
 					zap.String("db", dbInfo.Name.L),

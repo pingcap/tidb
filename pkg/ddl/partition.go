@@ -2425,7 +2425,7 @@ func replaceTruncatePartitions(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		return nil, nil, err
 	}
 
-	if err := updateTableGroupWhenTruncatePartitions(jobCtx.ctx, t, jobCtx.infoCache, tblInfo, job.SchemaID, oldIDs, newIDs); err != nil {
+	if err := updateTableGroupWhenTruncatePartitions(jobCtx.ctx, jobCtx.store.GetCodec(), t, jobCtx.infoCache, tblInfo, job.SchemaID, oldIDs, newIDs); err != nil {
 		logutil.DDLLogger().Error("updateTableGroupWhenTruncatePartitions fails", zap.Error(err))
 	}
 	return oldDefinitions, newDefinitions, nil
