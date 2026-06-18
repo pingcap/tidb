@@ -549,6 +549,20 @@ func TestAdminStmt(t *testing.T) {
 		{"admin alter ddl jobs 1 max_write_speed = _UTF8MB4'4MiB'", true, "ADMIN ALTER DDL JOBS 1 max_write_speed = _UTF8MB4'4MiB'"},
 		{"admin alter ddl jobs 1 max_write_speed = ", false, ""},
 		{"admin alter ddl jobs 1 max_write_speed", false, ""},
+		// for ADMIN REBALANCE AFFINITY
+		{"admin rebalance affinity", true, "ADMIN REBALANCE AFFINITY"},
+		{"admin rebalance affinity weight 'region'", true, "ADMIN REBALANCE AFFINITY WEIGHT 'region'"},
+		{"admin rebalance affinity weight 'group'", true, "ADMIN REBALANCE AFFINITY WEIGHT 'group'"},
+		{"admin rebalance affinity isolation_level 'zone'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'zone'"},
+		{"admin rebalance affinity isolation_level 'zone' weight 'region'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'zone' WEIGHT 'region'"},
+		{"admin rebalance affinity weight 'range' isolation_level 'az'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'az' WEIGHT 'range'"},
+		// duplicate clauses rejected at parse time
+		{"admin rebalance affinity weight 'region' weight 'range'", false, ""},
+		{"admin rebalance affinity isolation_level 'zone' isolation_level 'az'", false, ""},
+		// no '=' allowed between option and value
+		{"admin rebalance affinity weight = 'region'", false, ""},
+		// value must be a string literal, not a bare identifier
+		{"admin rebalance affinity weight region", false, ""},
 	}
 	RunTest(t, table, false)
 }

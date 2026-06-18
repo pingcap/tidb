@@ -18,10 +18,15 @@ import (
 	"context"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
+
+// errAffinityPDUnavailable is returned by Rebalance when no PD HTTP client has
+// been initialized (e.g., mockstore / unistore deployments).
+var errAffinityPDUnavailable = errors.New("ADMIN REBALANCE AFFINITY requires a real PD cluster")
 
 const (
 	// maxRetryTimes is the max retry times for affinity group operations
@@ -102,6 +107,20 @@ func GetAllGroupStates(ctx context.Context) (map[string]*pdhttp.AffinityGroupSta
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return pdClient.GetAllAffinityGroups(ctx)
+}
+
+// Rebalance re-computes leader/voter placement for every affinity group via
+// the shared helper in pd/client/http. Used by ADMIN REBALANCE AFFINITY so the
+// executor doesn't reach into pdhttp.Client directly.
+//
+// When pdClient is nil (mockstore, unistore, or any non-PD-backed store) the
+// call is rejected with a clear error instead of silently no-oping — the
+// statement has no meaningful behavior without a real PD cluster.
+func Rebalance(ctx context.Context, opts pdhttp.RebalanceOptions) ([]pdhttp.AffinityRebalanceResult, error) {
+	if pdClient == nil {
+		return nil, errAffinityPDUnavailable
+	}
+	return pdhttp.RebalanceAffinityGroups(ctx, pdClient, opts)
 }
 
 // SetPDClientForTest sets the PD client for testing.

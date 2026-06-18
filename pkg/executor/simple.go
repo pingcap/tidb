@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/distsql"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
@@ -71,6 +72,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/pingcap/tidb/pkg/util/tls"
 	"github.com/pingcap/tipb/go-tipb"
+	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
 
@@ -194,7 +196,7 @@ func (e *SimpleExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 	case *ast.ShutdownStmt:
 		err = e.executeShutdown()
 	case *ast.AdminStmt:
-		err = e.executeAdmin(x)
+		err = e.executeAdmin(ctx, x)
 	case *ast.SetResourceGroupStmt:
 		err = e.executeSetResourceGroupName(x)
 	case *ast.AlterRangeStmt:
@@ -2952,7 +2954,7 @@ func (e *SimpleExec) executeSetSessionStates(ctx context.Context, s *ast.SetSess
 	return e.Ctx().DecodeSessionStates(ctx, e.Ctx(), &sessionStates)
 }
 
-func (e *SimpleExec) executeAdmin(s *ast.AdminStmt) error {
+func (e *SimpleExec) executeAdmin(ctx context.Context, s *ast.AdminStmt) error {
 	switch s.Tp {
 	case ast.AdminReloadStatistics:
 		return e.executeAdminReloadStatistics(s)
@@ -2964,6 +2966,45 @@ func (e *SimpleExec) executeAdmin(s *ast.AdminStmt) error {
 		return e.executeAdminUnsetBDRRole()
 	case ast.AdminLBACEnable:
 		return e.executeAdminLBACEnable(s)
+	case ast.AdminRebalanceAffinity:
+		return e.executeAdminRebalanceAffinity(ctx, s)
+	}
+	return nil
+}
+
+func (e *SimpleExec) executeAdminRebalanceAffinity(ctx context.Context, s *ast.AdminStmt) error {
+	if s.Tp != ast.AdminRebalanceAffinity {
+		return errors.New("This AdminStmt is not ADMIN REBALANCE AFFINITY")
+	}
+	var (
+		isolationLevel string
+		weight         string
+	)
+	if s.AffinityRebalance != nil {
+		isolationLevel = s.AffinityRebalance.IsolationLevel
+		weight = s.AffinityRebalance.Weight
+	}
+	opts := pdhttp.RebalanceOptions{
+		IsolationLevel: isolationLevel,
+		Weight:         pdhttp.AffinityRebalanceWeight(weight),
+	}
+	results, err := affinity.Rebalance(ctx, opts)
+	sc := e.Ctx().GetSessionVars().StmtCtx
+	for _, r := range results {
+		voters := make([]string, len(r.VoterStoreIDs))
+		for i, id := range r.VoterStoreIDs {
+			voters[i] = strconv.FormatUint(id, 10)
+		}
+		sc.AppendNote(errors.NewNoStackErrorf(
+			"rebalanced affinity group=%s leader=%d voters=[%s]",
+			r.GroupID, r.LeaderStoreID, strings.Join(voters, ","),
+		))
+	}
+	if err != nil {
+		return errors.Annotate(err, "admin rebalance affinity")
+	}
+	if len(results) == 0 {
+		sc.AppendNote(errors.NewNoStackError("no affinity groups found"))
 	}
 	return nil
 }

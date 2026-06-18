@@ -1984,6 +1984,8 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 		}
 	case ast.AdminLBACEnable:
 		ret = &Simple{Statement: as}
+	case ast.AdminRebalanceAffinity:
+		ret = &Simple{Statement: as}
 	default:
 		ret, err = b.pkdbBuildAdmin(ctx, as)
 		if err != nil {

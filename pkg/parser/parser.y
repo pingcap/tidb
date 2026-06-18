@@ -512,6 +512,7 @@ type likeEscapeSpec struct {
 	io                         "IO"
 	ipc                        "IPC"
 	isolation                  "ISOLATION"
+	isolationLevel             "ISOLATION_LEVEL"
 	issuer                     "ISSUER"
 	jsonType                   "JSON"
 	keyBlockSize               "KEY_BLOCK_SIZE"
@@ -619,6 +620,7 @@ type likeEscapeSpec struct {
 	quick                      "QUICK"
 	rateLimit                  "RATE_LIMIT"
 	reads                      "READS"
+	rebalance                  "REBALANCE"
 	rebuild                    "REBUILD"
 	recommend                  "RECOMMEND"
 	recover                    "RECOVER"
@@ -770,6 +772,7 @@ type likeEscapeSpec struct {
 	waitTiflashReady           "WAIT_TIFLASH_READY"
 	warnings                   "WARNINGS"
 	week                       "WEEK"
+	weight                     "WEIGHT"
 	weightString               "WEIGHT_STRING"
 	without                    "WITHOUT"
 	withSysTable               "WITH_SYS_TABLE"
@@ -1217,6 +1220,8 @@ type likeEscapeSpec struct {
 	AdminShowSlow                          "Admin Show Slow statement"
 	AdminStmtLimitOpt                      "Admin show ddl jobs limit option"
 	LikeOrIlikeEscapeOpt                   "like or ilike escape option"
+	AffinityRebalanceOpts                  "ADMIN REBALANCE AFFINITY option list"
+	AffinityRebalanceOpt                   "ADMIN REBALANCE AFFINITY single option"
 	AllOrPartitionNameList                 "All or partition name list"
 	AlgorithmClause                        "Alter table algorithm"
 	AlterJobOptionList                     "Alter job option list"
@@ -7204,6 +7209,7 @@ UnReservedKeyword:
 |	"PROXY"
 |	"QUICK"
 |	"READS"
+|	"REBALANCE"
 |	"REBUILD"
 |	"RECOMMEND"
 |	"REDUNDANT"
@@ -7254,6 +7260,7 @@ UnReservedKeyword:
 |	"YEAR"
 |	"MODE"
 |	"WEEK"
+|	"WEIGHT"
 |	"WEIGHT_STRING"
 |	"ANY"
 |	"SOME"
@@ -7277,6 +7284,7 @@ UnReservedKeyword:
 |	"TRIGGERS"
 |	"DELAY_KEY_WRITE"
 |	"ISOLATION"
+|	"ISOLATION_LEVEL"
 |	"JSON"
 |	"REPEATABLE"
 |	"RESPECT"
@@ -12054,6 +12062,48 @@ AdminStmt:
 			Tp:              ast.AdminActivateStandby,
 			ActivateStandby: $2.(*ast.ActivateStandby),
 		}
+	}
+|	"ADMIN" "REBALANCE" "AFFINITY" AffinityRebalanceOpts
+	{
+		$$ = &ast.AdminStmt{
+			Tp:                ast.AdminRebalanceAffinity,
+			AffinityRebalance: $4.(*ast.AffinityRebalanceSpec),
+		}
+	}
+
+AffinityRebalanceOpts:
+	{
+		$$ = &ast.AffinityRebalanceSpec{}
+	}
+|	AffinityRebalanceOpts AffinityRebalanceOpt
+	{
+		spec := $1.(*ast.AffinityRebalanceSpec)
+		opt := $2.(*ast.AffinityRebalanceSpec)
+		if opt.IsolationLevel != "" {
+			if spec.IsolationLevel != "" {
+				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE AFFINITY: duplicate ISOLATION_LEVEL clause"))
+				return 1
+			}
+			spec.IsolationLevel = opt.IsolationLevel
+		}
+		if opt.Weight != "" {
+			if spec.Weight != "" {
+				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE AFFINITY: duplicate WEIGHT clause"))
+				return 1
+			}
+			spec.Weight = opt.Weight
+		}
+		$$ = spec
+	}
+
+AffinityRebalanceOpt:
+	"ISOLATION_LEVEL" stringLit
+	{
+		$$ = &ast.AffinityRebalanceSpec{IsolationLevel: $2}
+	}
+|	"WEIGHT" stringLit
+	{
+		$$ = &ast.AffinityRebalanceSpec{Weight: $2}
 	}
 
 AlterJobOptionList:

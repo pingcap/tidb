@@ -2571,6 +2571,7 @@ const (
 	AdminSwitchOverPrimary
 	AdminSwitchOverAsPrimary
 	AdminActivateStandby
+	AdminRebalanceAffinity
 )
 
 // HandleRange represents a range where handle value >= Begin and < End.
@@ -2697,6 +2698,9 @@ type AdminStmt struct {
 	BDRRole         BDRRole
 	AlterJobOptions []*AlterJobOption
 
+	// AffinityRebalance holds options for ADMIN REBALANCE AFFINITY.
+	AffinityRebalance *AffinityRebalanceSpec
+
 	// pkdb
 	CreateLogReplication *CreateLogReplication
 	AlterLogReplication  *AlterLogReplication
@@ -2706,6 +2710,15 @@ type AdminStmt struct {
 	SwitchOverPrimary    *SwitchOverPrimary
 	SwitchOverAsPrimary  *SwitchOverAsPrimary
 	ActivateStandby      *ActivateStandby
+}
+
+// AffinityRebalanceSpec captures the option clauses of ADMIN REBALANCE AFFINITY.
+// Both fields are optional (empty == default). Weight is carried as a plain
+// string; the executor converts it to pdhttp.AffinityRebalanceWeight at the
+// boundary so the AST package does not depend on pd/client/http.
+type AffinityRebalanceSpec struct {
+	IsolationLevel string
+	Weight         string
 }
 
 // Restore implements Node interface.
@@ -2912,6 +2925,18 @@ func (n *AdminStmt) Restore(ctx *format.RestoreCtx) error {
 	case AdminActivateStandby:
 		if err := n.ActivateStandby.Restore(ctx); err != nil {
 			return errors.Annotate(err, "An error occurred while restore AdminStmt.ActivateStandby")
+		}
+	case AdminRebalanceAffinity:
+		ctx.WriteKeyWord("REBALANCE AFFINITY")
+		if n.AffinityRebalance != nil {
+			if n.AffinityRebalance.IsolationLevel != "" {
+				ctx.WriteKeyWord(" ISOLATION_LEVEL ")
+				ctx.WriteString(n.AffinityRebalance.IsolationLevel)
+			}
+			if n.AffinityRebalance.Weight != "" {
+				ctx.WriteKeyWord(" WEIGHT ")
+				ctx.WriteString(n.AffinityRebalance.Weight)
+			}
 		}
 	default:
 		return errors.New("Unsupported AdminStmt type")
