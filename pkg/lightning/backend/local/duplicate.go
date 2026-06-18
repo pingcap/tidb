@@ -621,7 +621,15 @@ func RetrieveKeyAndValueFromErrFoundDuplicateKeys(err error) ([]byte, []byte, er
 
 // newErrFoundConflictRecords generate an error ErrFoundDataConflictRecords / ErrFoundIndexConflictRecords
 // according to key and value.
-func newErrFoundConflictRecords(key []byte, value []byte, tbl table.Table) error {
+func newErrFoundConflictRecords(key []byte, value []byte, tbl table.Table, codec tikv.Codec) error {
+	// Strip the keyspace prefix from the key under API V2. DecodeKey is a no-op
+	// for API V1, so this is always safe. Without it tablecodec.DecodeRowKey /
+	// DecodeIndexKey below fail with "invalid key" on keyspace-prefixed keys.
+	key, err := codec.DecodeKey(key)
+	if err != nil {
+		return errors.Trace(err)
+	}
+
 	sessionOpts := encode.SessionOptions{
 		SQLMode: mysql.ModeStrictAllTables,
 	}
@@ -682,13 +690,13 @@ func newErrFoundIndexConflictRecords(key []byte, value []byte, tbl table.Table, 
 
 // ConvertToErrFoundConflictRecords converts ErrFoundDuplicateKeys
 // to ErrFoundDataConflictRecords or ErrFoundIndexConflictRecords error.
-func ConvertToErrFoundConflictRecords(originalErr error, tbl table.Table) error {
+func ConvertToErrFoundConflictRecords(originalErr error, tbl table.Table, codec tikv.Codec) error {
 	rawKey, rawValue, err := RetrieveKeyAndValueFromErrFoundDuplicateKeys(originalErr)
 	if err != nil {
 		return errors.Trace(err)
 	}
 
-	return newErrFoundConflictRecords(rawKey, rawValue, tbl)
+	return newErrFoundConflictRecords(rawKey, rawValue, tbl, codec)
 }
 
 // BuildDuplicateTaskForTest is only used for test.

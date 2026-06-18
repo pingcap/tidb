@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
@@ -35,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func TestBuildDupTask(t *testing.T) {
@@ -219,12 +221,12 @@ func TestConvertToErrFoundConflictRecordsSingleColumnsIndex(t *testing.T) {
 
 	originalErr := common.ErrFoundDuplicateKeys.FastGenByArgs(data2RowKey, data2RowValue)
 
-	newErr := local.ConvertToErrFoundConflictRecords(originalErr, tbl)
+	newErr := local.ConvertToErrFoundConflictRecords(originalErr, tbl, keyspace.CodecV1)
 	require.EqualError(t, newErr, "[Lightning:Restore:ErrFoundDataConflictRecords]found data conflict records in table a, primary key is '2', row data is '(2, 6, \"2.csv\", 102)'")
 
 	originalErr = common.ErrFoundDuplicateKeys.FastGenByArgs(data3IndexKey, data3IndexValue)
 
-	newErr = local.ConvertToErrFoundConflictRecords(originalErr, tbl)
+	newErr = local.ConvertToErrFoundConflictRecords(originalErr, tbl, keyspace.CodecV1)
 	require.EqualError(t, newErr, "[Lightning:Restore:ErrFoundIndexConflictRecords]found index conflict records in table a, index name is 'a.key_b', unique key is '[7]', primary key is '3'")
 }
 
@@ -242,11 +244,41 @@ func TestConvertToErrFoundConflictRecordsMultipleColumnsIndex(t *testing.T) {
 
 	originalErr := common.ErrFoundDuplicateKeys.FastGenByArgs(data2RowKey, data2RowValue)
 
-	newErr := local.ConvertToErrFoundConflictRecords(originalErr, tbl)
+	newErr := local.ConvertToErrFoundConflictRecords(originalErr, tbl, keyspace.CodecV1)
 	require.EqualError(t, newErr, "[Lightning:Restore:ErrFoundDataConflictRecords]found data conflict records in table a, primary key is '2', row data is '(2, 6, \"2.csv\", 102)'")
 
 	originalErr = common.ErrFoundDuplicateKeys.FastGenByArgs(data3IndexKey, data3IndexValue)
 
-	newErr = local.ConvertToErrFoundConflictRecords(originalErr, tbl)
+	newErr = local.ConvertToErrFoundConflictRecords(originalErr, tbl, keyspace.CodecV1)
 	require.EqualError(t, newErr, "[Lightning:Restore:ErrFoundIndexConflictRecords]found index conflict records in table a, index name is 'a.key_bd', unique key is '[7 103]', primary key is '3'")
+}
+
+// TestConvertToErrFoundConflictRecordsKeyspace verifies that keys carrying an
+// API V2 keyspace prefix are stripped before decoding, instead of crashing with
+// "invalid key" (xeval:8221). Regression test for the keyspace-prefixed
+// ErrFoundDuplicateKeys -> ErrFoundConflictRecords conversion path.
+func TestConvertToErrFoundConflictRecordsKeyspace(t *testing.T) {
+	p := parser.New()
+	node, _, err := p.ParseSQL("create table a (a int primary key, b int not null, c text, d int, unique key key_b(b));")
+	require.NoError(t, err)
+
+	tbl, kvPairs := buildTableForTestConvertToErrFoundConflictRecords(t, node)
+
+	codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{Id: 1})
+	require.NoError(t, err)
+
+	// Prefix the raw keys with the keyspace prefix, as they would appear in the
+	// duplicate error raised by the local backend under API V2.
+	data2RowKey := codec.EncodeKey(kvPairs.Pairs[2].Key)
+	data2RowValue := kvPairs.Pairs[2].Val
+	data3IndexKey := codec.EncodeKey(kvPairs.Pairs[5].Key)
+	data3IndexValue := kvPairs.Pairs[5].Val
+
+	originalErr := common.ErrFoundDuplicateKeys.FastGenByArgs(data2RowKey, data2RowValue)
+	newErr := local.ConvertToErrFoundConflictRecords(originalErr, tbl, codec)
+	require.EqualError(t, newErr, "[Lightning:Restore:ErrFoundDataConflictRecords]found data conflict records in table a, primary key is '2', row data is '(2, 6, \"2.csv\", 102)'")
+
+	originalErr = common.ErrFoundDuplicateKeys.FastGenByArgs(data3IndexKey, data3IndexValue)
+	newErr = local.ConvertToErrFoundConflictRecords(originalErr, tbl, codec)
+	require.EqualError(t, newErr, "[Lightning:Restore:ErrFoundIndexConflictRecords]found index conflict records in table a, index name is 'a.key_b', unique key is '[7]', primary key is '3'")
 }
