@@ -27,7 +27,7 @@ ENV GOPROXY ${GOPROXY}
 RUN make server
 
 
-FROM rockylinux:9-minimal
+FROM rockylinux:9-minimal@sha256:a406c7ac6e6e07e390e3168ba5ec5a76de7c35e9c8ba23331a78ed684f6c6097
 
 COPY --from=builder /tidb/bin/tidb-server /tidb-server
 

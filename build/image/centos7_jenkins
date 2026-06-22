@@ -33,5 +33,5 @@ RUN mkdir -p /data/tikv1 /data/tikv2 /data/tikv3 /data/pd && \
 # Switch to the non-root user jenkins and set the working directory
 USER jenkins
 WORKDIR /home/jenkins
-RUN go install github.com/hawkingrei/bazel_collect@latest && \
+RUN go install github.com/hawkingrei/bazel_collect@89393073f416d5a8106d4393d918c7f6d4d9e308 && \
     go install github.com/bazelbuild/bazel-gazelle/cmd/gazelle@latest
