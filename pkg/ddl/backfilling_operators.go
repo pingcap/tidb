@@ -943,7 +943,14 @@ func (s *indexWriteResultSink) flush() error {
 	failpoint.Inject("mockFlushError", func(_ failpoint.Value) {
 		failpoint.Return(errors.New("mock flush error"))
 	})
-	return s.backendCtx.Ingest(s.ctx)
+	flushed, imported, err := s.backendCtx.Flush(s.ctx)
+	if err != nil {
+		return err
+	}
+	if !flushed {
+		return nil
+	}
+	return s.backendCtx.AdvanceWatermark(imported)
 }
 
 func (s *indexWriteResultSink) Close() error {

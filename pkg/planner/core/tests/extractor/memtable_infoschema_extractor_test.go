@@ -453,6 +453,11 @@ func TestMemtableInfoschemaExtractorPart4(t *testing.T) {
 			prepareData:  prepareDataStatistics,
 			cleanData:    cleanDataStatistics,
 		},
+		{
+			memTableName: infoschema.TableTiDBSPFreshIndexStatus,
+			prepareData:  prepareDataStatistics,
+			cleanData:    cleanDataStatistics,
+		},
 	}
 	testMemtableInfoschemaExtractor(t, tcs)
 }

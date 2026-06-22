@@ -52,6 +52,8 @@ var (
 
 	// ErrUnsupportedAddVectorIndex means add vector index is unsupported
 	ErrUnsupportedAddVectorIndex = ClassDDL.NewStdErr(mysql.ErrUnsupportedDDLOperation, parser_mysql.Message(fmt.Sprintf(mysql.MySQLErrName[mysql.ErrUnsupportedDDLOperation].Raw, "add vector index: %s"), nil))
+	// ErrUnsupportedSPFreshVectorIndexPartitionedTable means SPFresh vector index is unsupported on partitioned tables.
+	ErrUnsupportedSPFreshVectorIndexPartitionedTable = ClassDDL.NewStdErr(mysql.ErrUnsupportedDDLOperation, parser_mysql.Message("SPFresh vector index does not support partitioned tables", nil))
 	// ErrUnsupportedAddColumnarIndex means add columnar index is unsupported
 	ErrUnsupportedAddColumnarIndex = ClassDDL.NewStdErr(mysql.ErrUnsupportedDDLOperation, parser_mysql.Message(fmt.Sprintf(mysql.MySQLErrName[mysql.ErrUnsupportedDDLOperation].Raw, "add columnar index: %s"), nil))
 	// ErrEngineAttributeInvalidFormat is returned when meeting invalid format of engine attribute.

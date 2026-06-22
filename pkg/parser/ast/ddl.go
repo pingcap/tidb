@@ -874,6 +874,7 @@ type IndexOption struct {
 	PrimaryKeyTp               model.PrimaryKeyType
 	Global                     bool
 	AddColumnarReplicaOnDemand int
+	VectorIndexParam           *string
 }
 
 // IsEmpty is true if only default options are given
@@ -886,6 +887,7 @@ func (n *IndexOption) IsEmpty() bool {
 		n.Comment != "" ||
 		n.Global ||
 		n.AddColumnarReplicaOnDemand > 0 ||
+		n.VectorIndexParam != nil ||
 		n.Visibility != IndexVisibilityDefault {
 		return false
 	}
@@ -945,6 +947,15 @@ func (n *IndexOption) Restore(ctx *format.RestoreCtx) error {
 		hasPrevOption = true
 	}
 
+	if n.VectorIndexParam != nil {
+		if hasPrevOption {
+			ctx.WritePlain(" ")
+		}
+		ctx.WriteKeyWord("VECTOR_INDEX_PARAM ")
+		ctx.WriteString(*n.VectorIndexParam)
+		hasPrevOption = true
+	}
+
 	if n.Global {
 		if hasPrevOption {
 			ctx.WritePlain(" ")
@@ -998,7 +1009,8 @@ const (
 	ConstraintFulltext
 	ConstraintCheck
 	// ConstraintVector is only used in AST.
-	// It will be rewritten into ConstraintColumnar after preprocessor phase.
+	// It will be rewritten into ConstraintColumnar for HNSW/default (TiFlash columnar vector index),
+	// but kept as ConstraintVector for SPFresh (non-columnar vector index stored in KV layer).
 	ConstraintVector
 	ConstraintColumnar
 )
@@ -3279,6 +3291,7 @@ const (
 	AlterTableImportTablespace
 	AlterTableDiscardTablespace
 	AlterTableIndexInvisible
+	AlterTableSetVectorIndexParam
 	// TODO: Add more actions
 	AlterTableOrderByColumns
 	// AlterTableSetTiFlashReplica uses to set the table TiFlash replica.
@@ -3398,6 +3411,7 @@ type AlterTableSpec struct {
 	AttributesSpec   *AttributesSpec
 	StatsOptionsSpec *StatsOptionsSpec
 	EngineAttribute  string
+	VectorIndexParam *string
 }
 
 type TiFlashReplicaSpec struct {
@@ -3965,6 +3979,15 @@ func (n *AlterTableSpec) Restore(ctx *format.RestoreCtx) error {
 			ctx.WriteKeyWord(" VISIBLE")
 		case IndexVisibilityInvisible:
 			ctx.WriteKeyWord(" INVISIBLE")
+		}
+	case AlterTableSetVectorIndexParam:
+		ctx.WriteKeyWord("ALTER INDEX ")
+		ctx.WriteName(n.IndexName.O)
+		ctx.WriteKeyWord(" SET VECTOR_INDEX_PARAM ")
+		if n.VectorIndexParam != nil {
+			ctx.WriteString(*n.VectorIndexParam)
+		} else {
+			ctx.WriteString("")
 		}
 	case AlterTableAttributes:
 		spec := n.AttributesSpec

@@ -267,6 +267,9 @@ func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
 	case model.ActionAlterIndexVisibility:
 		idxName := job.JobArgs.(*model.AlterIndexVisibilityArgs).IndexName
 		info.AlterIndexes = append(info.AlterIndexes, idxName)
+	case model.ActionAlterVectorIndexParam:
+		idxName := job.JobArgs.(*model.AlterVectorIndexParamArgs).IndexName
+		info.AlterIndexes = append(info.AlterIndexes, idxName)
 	case model.ActionRebaseAutoID, model.ActionModifyTableComment, model.ActionModifyTableCharsetAndCollate, model.ActionModifyEngineAttribute:
 	case model.ActionAddForeignKey:
 		fkInfo := job.JobArgs.(*model.AddForeignKeyArgs).FkInfo
@@ -341,6 +344,33 @@ func checkOperateSameColAndIdx(info *model.MultiSchemaInfo) error {
 		return err
 	}
 	return checkIndexes(info.AlterIndexes, true)
+}
+
+func isSPFreshAddIndexArg(indexArg *model.IndexArg) bool {
+	return indexArg != nil &&
+		indexArg.IndexOption != nil &&
+		indexArg.IndexOption.Tp == pmodel.IndexTypeSPFresh
+}
+
+func checkMultiSchemaAddSPFreshIndex(info *model.MultiSchemaInfo) error {
+	addIndexArgCnt := 0
+	hasSPFresh := false
+	for _, subJob := range info.SubJobs {
+		if subJob.Type != model.ActionAddIndex {
+			continue
+		}
+		args := subJob.JobArgs.(*model.ModifyIndexArgs)
+		for _, indexArg := range args.IndexArgs {
+			addIndexArgCnt++
+			if isSPFreshAddIndexArg(indexArg) {
+				hasSPFresh = true
+			}
+		}
+	}
+	if hasSPFresh && addIndexArgCnt > 1 {
+		return dbterror.ErrUnsupportedIndexType.FastGen("SPFresh vector index cannot be added together with other ADD INDEX clauses; split them into separate ALTER TABLE statements")
+	}
+	return nil
 }
 
 func mergeAddIndex(info *model.MultiSchemaInfo) {
@@ -442,6 +472,10 @@ func checkOperateDropIndexUseByForeignKey(info *model.MultiSchemaInfo, t table.T
 func checkMultiSchemaInfo(info *model.MultiSchemaInfo, t table.Table) error {
 	err := checkOperateSameColAndIdx(info)
 	if err != nil {
+		return err
+	}
+
+	if err := checkMultiSchemaAddSPFreshIndex(info); err != nil {
 		return err
 	}
 

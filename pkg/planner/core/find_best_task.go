@@ -55,6 +55,11 @@ import (
 // PlanCounterDisabled is the default value of PlanCounterTp, indicating that optimizer needn't force a plan.
 var PlanCounterDisabled base.PlanCounterTp = -1
 
+const (
+	spfreshVectorIndexStaleReadWarning   = "SPFresh search does not support specified read timestamp"
+	spfreshVectorIndexExplicitTxnWarning = "SPFresh search does not support repeatable reads in explicit transactions"
+)
+
 // GetPropByOrderByItems will check if this sort property can be pushed or not. In order to simplify the problem, we only
 // consider the case that all expression are columns.
 func GetPropByOrderByItems(items []*util.ByItems) (*property.PhysicalProperty, bool) {
@@ -888,7 +893,8 @@ func isMatchProp(ds *logicalop.DataSource, path *util.AccessPath, prop *property
 			return false
 		}
 
-		if model.IndexableFnNameToDistanceMetric[prop.VectorProp.DistanceFnName.L] != path.Index.VectorInfo.DistanceMetric {
+		distanceMetric, ok := model.VectorIndexDistanceMetricByFnName(path.Index.VectorInfo.Kind, prop.VectorProp.DistanceFnName.L)
+		if !ok || distanceMetric != path.Index.VectorInfo.DistanceMetric {
 			return false
 		}
 		return true
@@ -1235,12 +1241,27 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 		if path.IsTablePath() {
 			currentCandidate = getTableCandidate(ds, path, prop)
 		} else {
-			if !(len(path.AccessConds) > 0 || !prop.IsSortItemEmpty() || path.Forced || path.IsSingleScan) {
+			// SPFresh is a root-only ANN access path. It cannot satisfy regular
+			// non-vector queries, so it must not participate in generic index
+			// candidate pruning or it can incorrectly displace the table path.
+			if path.Index != nil &&
+				path.Index.IsSPFreshIndex() &&
+				prop.VectorProp.VectorHelper == nil {
+				continue
+			}
+			// VectorProp encodes a vector-distance order-by requirement, but it does not populate SortItems.
+			// For vector TopK queries, keep vector-index paths as candidates even when:
+			// - there is no access condition, and
+			// - the index is not covering (IsSingleScan==false).
+			//
+			// Otherwise, SPFresh/TiFlash vector indexes won't be explored unless forced by USE_INDEX.
+			hasVectorProp := prop.VectorProp.VectorHelper != nil && path.Index != nil && path.Index.VectorInfo != nil
+			if !(len(path.AccessConds) > 0 || !prop.IsSortItemEmpty() || path.Forced || path.IsSingleScan || hasVectorProp) {
 				continue
 			}
 			// We will use index to generate physical plan if any of the following conditions is satisfied:
 			// 1. This path's access cond is not nil.
-			// 2. We have a non-empty prop to match.
+			// 2. We have a non-empty prop (SortItems / VectorProp) to match.
 			// 3. This index is forced to choose.
 			// 4. The needed columns are all covered by index columns(and handleCol).
 			currentCandidate = getIndexCandidate(ds, path, prop)
@@ -1767,6 +1788,9 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 	if prop.IsFlashProp() || prop.TaskTp == property.CopSingleReadTaskType {
 		return base.InvalidTask, nil
 	}
+	if prop.VectorProp.VectorHelper != nil {
+		return base.InvalidTask, nil
+	}
 	// lift the limitation of that double read can not build index merge **COP** task with intersection.
 	// that means we can output a cop task here without encapsulating it as root task, for the convenience of attaching limit to its table side.
 
@@ -2189,6 +2213,45 @@ func (ts *PhysicalTableScan) appendExtraHandleCol(ds *logicalop.DataSource) (*ex
 // convertToIndexScan converts the DataSource to index scan with idx.
 func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalProperty,
 	candidate *candidatePath, _ *optimizetrace.PhysicalOptimizeOp) (task base.Task, err error) {
+	// SPFresh vector index is not a normal KV index. It must not be used as a regular IndexScan.
+	// The proper read path is a RootTask-only executor calling /spfresh/search.
+	if candidate.path.Index != nil && candidate.path.Index.IsSPFreshIndex() {
+		if prop.VectorProp.VectorHelper == nil {
+			return base.InvalidTask, nil
+		}
+		if !candidate.isMatchProp {
+			return base.InvalidTask, nil
+		}
+		if prop.TaskTp != property.RootTaskType {
+			return base.InvalidTask, nil
+		}
+		if !config.EnableRemoteBackend() {
+			return base.InvalidTask, nil
+		}
+		// Reject any filters for now.
+		if hasDataSourceFilters(ds) {
+			return base.InvalidTask, nil
+		}
+		appendSPFreshVectorIndexReadWarnings(ds.SCtx())
+
+		stats := util.DeriveLimitStats(ds.StatsInfo(), float64(prop.VectorProp.TopK))
+		scan := PhysicalSPFreshVectorScan{
+			Table:            ds.TableInfo,
+			Columns:          util.CloneColInfos(ds.Columns),
+			DBName:           ds.DBName,
+			TableAsName:      ds.TableAsName,
+			Index:            candidate.path.Index,
+			TopK:             prop.VectorProp.TopK,
+			QueryVec:         prop.VectorProp.Vec,
+			isPartition:      ds.PartitionDefIdx != nil,
+			physicalTableID:  ds.PhysicalTableID,
+			SPFreshQueryInfo: &struct{}{},
+		}.Init(ds.SCtx(), stats, ds.QueryBlockOffset())
+		scan.SetSchema(ds.Schema().Clone())
+		rt := &RootTask{}
+		rt.SetPlan(scan)
+		return rt, nil
+	}
 	if candidate.path.Index.MVIndex {
 		// MVIndex is special since different index rows may return the same _row_id and this can break some assumptions of IndexReader.
 		// Currently only support using IndexMerge to access MVIndex instead of IndexReader.
@@ -2202,6 +2265,9 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		}
 	} else if prop.TaskTp == property.CopMultiReadTaskType {
 		// If it's parent requires double read task, return max cost.
+		return base.InvalidTask, nil
+	}
+	if prop.VectorProp.VectorHelper != nil {
 		return base.InvalidTask, nil
 	}
 	if !prop.IsSortItemEmpty() && !candidate.isMatchProp {
@@ -2267,7 +2333,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 			}
 		}
 	}
-	if candidate.isMatchProp {
+	if isMatchSortProp(prop, candidate.isMatchProp) {
 		cop.keepOrder = true
 		if cop.tablePlan != nil && !ds.TableInfo.IsCommonHandle {
 			col, isNew := cop.tablePlan.(*PhysicalTableScan).appendExtraHandleCol(ds)
@@ -2314,6 +2380,29 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		return base.InvalidTask, nil
 	}
 	return task, nil
+}
+
+func appendSPFreshVectorIndexReadWarnings(ctx base.PlanContext) {
+	sessionVars := ctx.GetSessionVars()
+	if sessionVars.StmtCtx.IsStaleness ||
+		sessionVars.TxnCtx.IsStaleness ||
+		sessionVars.SnapshotTS != 0 ||
+		sessionVars.TxnReadTS.PeakTxnReadTS() != 0 {
+		appendSPFreshVectorIndexWarning(ctx, spfreshVectorIndexStaleReadWarning)
+	}
+	if !sessionVars.IsAutocommit() || sessionVars.InTxn() || sessionVars.TxnCtx.IsExplicit {
+		appendSPFreshVectorIndexWarning(ctx, spfreshVectorIndexExplicitTxnWarning)
+	}
+}
+
+func appendSPFreshVectorIndexWarning(ctx base.PlanContext, warning string) {
+	stmtCtx := ctx.GetSessionVars().StmtCtx
+	for _, warn := range stmtCtx.GetWarnings() {
+		if warn.Err.Error() == warning {
+			return
+		}
+	}
+	stmtCtx.AppendWarning(errors.NewNoStackError(warning))
 }
 
 func (is *PhysicalIndexScan) getScanRowSize() float64 {
@@ -2666,6 +2755,9 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	if prop.TaskTp == property.CopMultiReadTaskType {
 		return base.InvalidTask, nil
 	}
+	if prop.VectorProp.VectorHelper != nil && !isMatchVectorProp(prop, candidate.path, candidate.isMatchProp) {
+		return base.InvalidTask, nil
+	}
 	if !prop.IsSortItemEmpty() && !candidate.isMatchProp {
 		return base.InvalidTask, nil
 	}
@@ -2689,7 +2781,11 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	canMppConvertToRoot := prop.TaskTp == property.RootTaskType && ds.SCtx().GetSessionVars().IsMPPAllowed() && isTiFlashPath
 	canMppConvertToRootForDisaggregatedTiFlash := config.GetGlobalConfig().DisaggregatedTiFlash && canMppConvertToRoot
 	canMppConvertToRootForWhenTiFlashCopIsBanned := ds.SCtx().GetSessionVars().IsTiFlashCopBanned() && canMppConvertToRoot
-	if prop.TaskTp == property.MppTaskType || canMppConvertToRootForDisaggregatedTiFlash || canMppConvertToRootForWhenTiFlashCopIsBanned {
+	canUseMppTask := prop.TaskTp == property.MppTaskType || canMppConvertToRootForDisaggregatedTiFlash || canMppConvertToRootForWhenTiFlashCopIsBanned
+	if prop.VectorProp.VectorHelper != nil && !canUseMppTask {
+		return base.InvalidTask, nil
+	}
+	if canUseMppTask {
 		if ts.KeepOrder {
 			return base.InvalidTask, nil
 		}
@@ -2701,9 +2797,15 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 			return base.InvalidTask, nil
 		}
 		if candidate.path.Index != nil && candidate.path.Index.VectorInfo != nil {
+			if prop.VectorProp.TopK > math.MaxUint32 {
+				return base.InvalidTask, nil
+			}
 			// Only the corresponding index can generate a valid task.
 			intest.Assert(ts.Table.Columns[candidate.path.Index.Columns[0].Offset].ID == prop.VectorProp.Column.ID, "The passed vector column is not matched with the index")
-			distanceMetric := model.IndexableFnNameToDistanceMetric[prop.VectorProp.DistanceFnName.L]
+			distanceMetric, ok := model.VectorIndexDistanceMetricByFnName(candidate.path.Index.VectorInfo.Kind, prop.VectorProp.DistanceFnName.L)
+			if !ok {
+				return base.InvalidTask, nil
+			}
 			distanceMetricPB := tipb.VectorDistanceMetric_value[string(distanceMetric)]
 			intest.Assert(distanceMetricPB != 0, "unexpected distance metric")
 
@@ -2712,10 +2814,10 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 				PushDownQueryInfo: &tipb.ANNQueryInfo{
 					QueryType:      tipb.ANNQueryType_OrderBy,
 					DistanceMetric: tipb.VectorDistanceMetric(distanceMetricPB),
-					TopK:           prop.VectorProp.TopK,
+					TopK:           uint32(prop.VectorProp.TopK),
 					ColumnName:     ts.Table.Columns[candidate.path.Index.Columns[0].Offset].Name.L,
 					IndexId:        candidate.path.Index.ID,
-					RefVecF32:      prop.VectorProp.Vec.SerializeTo(nil),
+					RefVecF32:      prop.VectorProp.Vec.ZeroCopySerialize(),
 					Column:         *tidbutil.ColumnToProto(prop.VectorProp.Column.ToInfo(), true, false),
 				},
 			}
@@ -2790,7 +2892,7 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	}
 	ts.PlanPartInfo = copTask.physPlanPartInfo
 	var task base.Task = copTask
-	if candidate.isMatchProp {
+	if isMatchSortProp(prop, candidate.isMatchProp) {
 		copTask.keepOrder = true
 		if ds.TableInfo.GetPartitionInfo() != nil {
 			// TableScan on partition table on TiFlash can't keep order.
@@ -2825,10 +2927,13 @@ func convertToSampleTable(ds *logicalop.DataSource, prop *property.PhysicalPrope
 	if prop.TaskTp == property.CopMultiReadTaskType {
 		return base.InvalidTask, nil
 	}
+	if prop.VectorProp.VectorHelper != nil {
+		return base.InvalidTask, nil
+	}
 	if !prop.IsSortItemEmpty() && !candidate.isMatchProp {
 		return base.InvalidTask, nil
 	}
-	if candidate.isMatchProp {
+	if isMatchSortProp(prop, candidate.isMatchProp) {
 		// Disable keep order property for sample table path.
 		return base.InvalidTask, nil
 	}
@@ -2836,7 +2941,7 @@ func convertToSampleTable(ds *logicalop.DataSource, prop *property.PhysicalPrope
 		TableSampleInfo: ds.SampleInfo,
 		TableInfo:       ds.Table,
 		PhysicalTableID: ds.PhysicalTableID,
-		Desc:            candidate.isMatchProp && prop.SortItems[0].Desc,
+		Desc:            isMatchSortPropDesc(prop, candidate.isMatchProp),
 	}.Init(ds.SCtx(), ds.QueryBlockOffset())
 	p.schema = ds.Schema()
 	rt := &RootTask{}
@@ -2845,6 +2950,9 @@ func convertToSampleTable(ds *logicalop.DataSource, prop *property.PhysicalPrope
 }
 
 func convertToPointGet(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath) base.Task {
+	if prop.VectorProp.VectorHelper != nil {
+		return base.InvalidTask
+	}
 	if !prop.IsSortItemEmpty() && !candidate.isMatchProp {
 		return base.InvalidTask
 	}
@@ -2920,6 +3028,9 @@ func convertToPointGet(ds *logicalop.DataSource, prop *property.PhysicalProperty
 }
 
 func convertToBatchPointGet(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath) base.Task {
+	if prop.VectorProp.VectorHelper != nil {
+		return base.InvalidTask
+	}
 	if !prop.IsSortItemEmpty() && !candidate.isMatchProp {
 		return base.InvalidTask
 	}
@@ -3079,7 +3190,7 @@ func getOriginalPhysicalTableScan(ds *logicalop.DataSource, prop *property.Physi
 	if (prop.ExpectedCnt + cost.ToleranceFactor) < ds.StatsInfo().RowCount {
 		rowCount = cardinality.AdjustRowCountForTableScanByLimit(ds.SCtx(),
 			ds.StatsInfo(), ds.TableStats, ds.StatisticTable,
-			path, prop.ExpectedCnt, isMatchProp && prop.SortItems[0].Desc)
+			path, prop.ExpectedCnt, isMatchSortPropDesc(prop, isMatchProp))
 	}
 	// We need NDV of columns since it may be used in cost estimation of join. Precisely speaking,
 	// we should track NDV of each histogram bucket, and sum up the NDV of buckets we actually need
@@ -3091,11 +3202,23 @@ func getOriginalPhysicalTableScan(ds *logicalop.DataSource, prop *property.Physi
 	if usedStats != nil && usedStats.GetUsedInfo(ts.physicalTableID) != nil {
 		ts.usedStatsInfo = usedStats.GetUsedInfo(ts.physicalTableID)
 	}
-	if isMatchProp && prop.VectorProp.VectorHelper == nil {
+	if isMatchSortProp(prop, isMatchProp) {
 		ts.Desc = prop.SortItems[0].Desc
 		ts.KeepOrder = true
 	}
 	return ts, rowCount
+}
+
+func isMatchSortProp(prop *property.PhysicalProperty, isMatchProp bool) bool {
+	return isMatchProp && prop.VectorProp.VectorHelper == nil && len(prop.SortItems) > 0
+}
+
+func isMatchSortPropDesc(prop *property.PhysicalProperty, isMatchProp bool) bool {
+	return isMatchSortProp(prop, isMatchProp) && prop.SortItems[0].Desc
+}
+
+func isMatchVectorProp(prop *property.PhysicalProperty, path *util.AccessPath, isMatchProp bool) bool {
+	return prop.VectorProp.VectorHelper != nil && path.Index != nil && path.Index.VectorInfo != nil && isMatchProp
 }
 
 func getOriginalPhysicalIndexScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, isMatchProp bool, isSingleScan bool) *PhysicalIndexScan {
@@ -3132,7 +3255,7 @@ func getOriginalPhysicalIndexScan(ds *logicalop.DataSource, prop *property.Physi
 	if (isMatchProp || prop.IsSortItemEmpty()) && prop.ExpectedCnt < ds.StatsInfo().RowCount && !ignoreExpectedCnt {
 		rowCount = cardinality.AdjustRowCountForIndexScanByLimit(ds.SCtx(),
 			ds.StatsInfo(), ds.TableStats, ds.StatisticTable,
-			path, prop.ExpectedCnt, isMatchProp && prop.SortItems[0].Desc)
+			path, prop.ExpectedCnt, isMatchSortPropDesc(prop, isMatchProp))
 	}
 	// ScaleByExpectCnt only allows to scale the row count smaller than the table total row count.
 	// But for MV index, it's possible that the IndexRangeScan row count is larger than the table total row count.
@@ -3146,7 +3269,7 @@ func getOriginalPhysicalIndexScan(ds *logicalop.DataSource, prop *property.Physi
 	if usedStats != nil && usedStats.GetUsedInfo(is.physicalTableID) != nil {
 		is.usedStatsInfo = usedStats.GetUsedInfo(is.physicalTableID)
 	}
-	if isMatchProp {
+	if isMatchSortProp(prop, isMatchProp) {
 		is.Desc = prop.SortItems[0].Desc
 		is.KeepOrder = true
 	}

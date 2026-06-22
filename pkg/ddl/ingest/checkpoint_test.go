@@ -22,9 +22,11 @@ import (
 	"testing"
 
 	"github.com/ngaut/pools"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/tikvapi"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
@@ -150,6 +152,102 @@ func TestCheckpointManagerUpdateReorg(t *testing.T) {
 	require.EqualValues(t, expectedTS, reorgMeta.Checkpoint.TS)
 }
 
+func TestCheckpointManagerRemoteTaskOwnerPersistsAndReloads(t *testing.T) {
+	restore := config.RestoreFunc()
+	defer restore()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVAPIServiceAddrs = []string{
+			"http://worker-0:19000",
+			"http://worker-1:19000",
+			"http://worker-2:19000",
+		}
+	})
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("insert into mysql.tidb_ddl_reorg (job_id, ele_id, ele_type) values (1, 1, '_idx_');")
+	rs := pools.NewResourcePool(func() (pools.Resource, error) {
+		newTk := testkit.NewTestKit(t, store)
+		return newTk.Session(), nil
+	}, 8, 8, 0)
+	ctx := context.Background()
+	sessPool := session.NewSessionPool(rs)
+	tmpFolder := t.TempDir()
+	createDummyFile(t, tmpFolder)
+
+	taskID := "0-1-11-101"
+	endpoints, err := tikvapi.NormalizeEndpoints(config.GetGlobalConfig().TiKVAPIServiceAddrs, true)
+	require.NoError(t, err)
+	expectedOwner, err := tikvapi.SelectRendezvousEndpoint(taskID, endpoints)
+	require.NoError(t, err)
+
+	mgr, err := ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, &mockGetTSClient{pts: 12, lts: 34})
+	require.NoError(t, err)
+	owner, err := mgr.RemoteTaskOwner(taskID)
+	require.NoError(t, err)
+	require.Equal(t, expectedOwner, owner)
+
+	reorgMeta := readReorgMeta(t, tk, 1)
+	require.Equal(t, map[string]string{taskID: expectedOwner}, reorgMeta.Checkpoint.RemoteTaskOwners)
+	mgr.Close()
+
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVAPIServiceAddrs = []string{"http://different-worker:19000"}
+	})
+	mgr2, err := ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, nil)
+	require.NoError(t, err)
+	defer mgr2.Close()
+	owner, err = mgr2.RemoteTaskOwner(taskID)
+	require.NoError(t, err)
+	require.Equal(t, expectedOwner, owner)
+}
+
+func TestCheckpointManagerRemoteTaskOwnerRollbackOnPersistenceFailure(t *testing.T) {
+	restore := config.RestoreFunc()
+	defer restore()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVAPIServiceAddrs = []string{"http://worker-0:19000"}
+	})
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("insert into mysql.tidb_ddl_reorg (job_id, ele_id, ele_type) values (1, 1, '_idx_');")
+	rs := pools.NewResourcePool(func() (pools.Resource, error) {
+		newTk := testkit.NewTestKit(t, store)
+		return newTk.Session(), nil
+	}, 8, 8, 0)
+	ctx := context.Background()
+	sessPool := session.NewSessionPool(rs)
+	tmpFolder := t.TempDir()
+	createDummyFile(t, tmpFolder)
+
+	mgr, err := ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, &mockGetTSClient{pts: 12, lts: 34})
+	require.NoError(t, err)
+
+	sessPool.Close()
+	owner, err := mgr.RemoteTaskOwner("0-1-11-101")
+	require.Error(t, err)
+	require.Empty(t, owner)
+
+	reorgMeta := readReorgMeta(t, tk, 1)
+	require.Empty(t, reorgMeta.Checkpoint.RemoteTaskOwners)
+	mgr.Close()
+
+	rs = pools.NewResourcePool(func() (pools.Resource, error) {
+		newTk := testkit.NewTestKit(t, store)
+		return newTk.Session(), nil
+	}, 8, 8, 0)
+	sessPool = session.NewSessionPool(rs)
+	mgr, err = ingest.NewCheckpointManager(ctx, sessPool, 1, 1, tmpFolder, nil)
+	require.NoError(t, err)
+	defer mgr.Close()
+	owner, err = mgr.RemoteTaskOwner("0-1-11-101")
+	require.NoError(t, err)
+	require.Equal(t, "http://worker-0:19000", owner)
+}
+
 func TestCheckpointManagerResumeReorg(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -197,4 +295,20 @@ func TestCheckpointManagerResumeReorg(t *testing.T) {
 	require.Equal(t, 100, localCnt)
 	require.EqualValues(t, []byte{'2', '9'}, globalNextKey)
 	require.EqualValues(t, 123456, mgr2.GetTS())
+}
+
+func readReorgMeta(t *testing.T, tk *testkit.TestKit, jobID int64) *ingest.JobReorgMeta {
+	t.Helper()
+	r, err := tk.Exec("select reorg_meta from mysql.tidb_ddl_reorg where job_id = ? and ele_id = 1;", jobID)
+	require.NoError(t, err)
+	req := r.NewChunk(nil)
+	err = r.Next(context.Background(), req)
+	require.NoError(t, err)
+	row := req.GetRow(0)
+	require.Equal(t, 1, row.Len())
+	reorgMetaRaw := row.GetBytes(0)
+	reorgMeta := &ingest.JobReorgMeta{}
+	require.NoError(t, json.Unmarshal(reorgMetaRaw, reorgMeta))
+	require.NoError(t, r.Close())
+	return reorgMeta
 }

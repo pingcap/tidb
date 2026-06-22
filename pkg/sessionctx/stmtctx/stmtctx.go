@@ -452,6 +452,10 @@ type StatementContext struct {
 	// results to the client, the transaction should be committed first. See issue #37373 for more details.
 	IsExplainAnalyzeDML bool
 
+	// Note: These VectorSearch fields will also set in a valid EXPLAIN (ANALYZE) statement.
+	VectorSearchIsANNQuery bool
+	VectorSearchTopK       uint64
+
 	// InHandleForeignKeyTrigger indicates currently are handling foreign key trigger.
 	InHandleForeignKeyTrigger bool
 

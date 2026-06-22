@@ -359,6 +359,9 @@ type Config struct {
 	// CSE is the config collection for the cloud storage engine.
 	CSE CSE `toml:"cse" json:"cse"`
 
+	// TiKVAPIServiceAddrs are TiKV API service worker endpoints used by multi-worker routing.
+	TiKVAPIServiceAddrs []string `toml:"tikv-api-service-addrs" json:"tikv-api-service-addrs"`
+
 	// TiDBMaxReuseChunk indicates max cached chunk num
 	TiDBMaxReuseChunk uint32 `toml:"tidb-max-reuse-chunk" json:"tidb-max-reuse-chunk"`
 	// TiDBMaxReuseColumn indicates max cached column num
@@ -1742,4 +1745,18 @@ func ContainHiddenConfig(s string) bool {
 // from config file or command line.
 func GetGlobalKeyspaceName() string {
 	return GetGlobalConfig().KeyspaceName
+}
+
+func hasNonEmptyTiKVAPIServiceAddrs(addrs []string) bool {
+	for _, addr := range addrs {
+		if strings.TrimSpace(addr) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// EnableRemoteBackend returns true when TiKV API service is configured.
+func EnableRemoteBackend() bool {
+	return hasNonEmptyTiKVAPIServiceAddrs(GetGlobalConfig().TiKVAPIServiceAddrs)
 }

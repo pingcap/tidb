@@ -60,6 +60,45 @@ func TestAtomicBoolUnmarshal(t *testing.T) {
 	require.EqualError(t, err, "toml: line 1 (last key \"ab\"): Invalid value for bool type: 1")
 }
 
+func TestTiKVAPIServiceAddrsConfigKey(t *testing.T) {
+	var conf Config
+	_, err := toml.Decode(`tikv-api-service-addrs = ["http://worker-0:19000", "worker-1:19000"]`, &conf)
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://worker-0:19000", "worker-1:19000"}, conf.TiKVAPIServiceAddrs)
+
+	err = json.Unmarshal([]byte(`{"tikv-api-service-addrs":["http://worker-2:19000"]}`), &conf)
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://worker-2:19000"}, conf.TiKVAPIServiceAddrs)
+}
+
+func TestTiKVAPIServiceAddrConfigKeyRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tidb.toml")
+	err := os.WriteFile(path, []byte(`tikv-api-service-addr = "http://worker-0:19000"`), 0o644)
+	require.NoError(t, err)
+
+	var conf Config
+	err = conf.Load(path)
+	require.Error(t, err)
+	validationErr, ok := err.(*ErrConfigValidationFailed)
+	require.Truef(t, ok, "Config.Load() error type = %T, want *ErrConfigValidationFailed", err)
+	require.Equal(t, []string{"tikv-api-service-addr"}, validationErr.UndecodedItems)
+}
+
+func TestEnableRemoteBackendWithTiKVAPIServiceAddrs(t *testing.T) {
+	restore := RestoreFunc()
+	defer restore()
+
+	UpdateGlobal(func(conf *Config) {
+		conf.TiKVAPIServiceAddrs = []string{"http://worker-0:19000"}
+	})
+	require.True(t, EnableRemoteBackend())
+
+	UpdateGlobal(func(conf *Config) {
+		conf.TiKVAPIServiceAddrs = []string{"", " "}
+	})
+	require.False(t, EnableRemoteBackend())
+}
+
 func TestNullableBoolUnmarshal(t *testing.T) {
 	var nb = nullableBool{false, false}
 	data, err := json.Marshal(nb)

@@ -184,15 +184,16 @@ func (pq *AnalysisPriorityQueue) handleAddIndexEvent(
 		return nil
 	}
 
-	intest.AssertFunc(func() bool {
-		// Columnar index has a separate job type. We should not see columnar index here.
-		for _, idx := range idxes {
-			if idx.IsColumnarIndex() {
-				return false
-			}
+	hasSupportedIndex := false
+	for _, idx := range idxes {
+		if statsutil.IsIndexSupportedForAnalyze(idx) {
+			hasSupportedIndex = true
+			break
 		}
-		return true
-	})
+	}
+	if !hasSupportedIndex {
+		return nil
+	}
 
 	parameters := exec.GetAutoAnalyzeParameters(sctx)
 	autoAnalyzeRatio := exec.ParseAutoAnalyzeRatio(parameters[variable.TiDBAutoAnalyzeRatio])

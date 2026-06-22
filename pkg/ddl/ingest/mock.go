@@ -52,6 +52,7 @@ type MockBackendCtx struct {
 	mu            sync.Mutex
 	jobID         int64
 	checkpointMgr *CheckpointManager
+	flushCalls    int
 }
 
 // Register implements BackendCtx.Register interface.
@@ -109,6 +110,12 @@ func (m *MockBackendCtx) Ingest(_ context.Context) error {
 		return m.checkpointMgr.AdvanceWatermark(true)
 	}
 	return nil
+}
+
+// Flush implements BackendCtx.Flush interface.
+func (m *MockBackendCtx) Flush(_ context.Context) (bool, bool, error) {
+	m.flushCalls++
+	return true, true, nil
 }
 
 // NextStartKey implements CheckpointOperator interface.

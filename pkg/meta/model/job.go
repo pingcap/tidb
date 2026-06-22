@@ -124,6 +124,7 @@ const (
 	ActionDropTableGroup        ActionType = 206
 	ActionAlterTableGroup       ActionType = 207
 	ActionModifyEngineAttribute ActionType = 208
+	ActionAlterVectorIndexParam ActionType = 209
 )
 
 // ActionMap is the map of DDL ActionType to string.
@@ -209,6 +210,7 @@ var ActionMap = map[ActionType]string{
 	ActionCreateProcedure:               "create procedure",
 	ActionDropProcedure:                 "drop procedure",
 	ActionAlterProcedure:                "alter procedure",
+	ActionAlterVectorIndexParam:         "alter vector index param",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.

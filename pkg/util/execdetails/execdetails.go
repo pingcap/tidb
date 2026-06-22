@@ -1021,6 +1021,8 @@ const (
 	TpFKCascadeRuntimeStats
 	// TpRURuntimeStats is the tp for RURuntimeStats
 	TpRURuntimeStats
+	// TpVectorSearchRuntimeStats is the tp for VectorSearchRuntimeStats
+	TpVectorSearchRuntimeStats
 	// TpAuditLogRuntimeStat is the tp for TpAuditLogRuntimeStat
 	TpAuditLogRuntimeStat
 )

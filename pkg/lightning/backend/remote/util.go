@@ -17,14 +17,20 @@ package remote
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
@@ -53,9 +59,11 @@ var (
 )
 
 const (
-	maxDuplicateBatchSize = 4 << 20
-	taskExitsMsg          = "task exists"
-	taskExceedMaxSizeMsg  = "exceeds max data size"
+	maxDuplicateBatchSize           = 4 << 20
+	maxResponseBodyLogBytes         = 4 << 10
+	maxSPFreshControlErrorBodyBytes = 4 << 10
+	taskExitsMsg                    = "task exists"
+	taskExceedMaxSizeMsg            = "exceeds max data size"
 
 	sleepDuration = 3 * time.Second
 	retryCount    = 6000 // 3s * 6000 = 5h
@@ -63,14 +71,36 @@ const (
 	updateFlushedChunkDuration = 10 * time.Second
 )
 
-func genLoadDataTaskID(keyspaceID uint32, cfg *backend.EngineConfig) string {
-	return fmt.Sprintf("%d-%d-%d-%d", keyspaceID, cfg.TaskID, cfg.TableInfo.ID, cfg.EngineID)
+var (
+	shortOwnerBoundRetryDelay = jitterOwnerBoundRetryDelay
+	longOwnerBoundRetryDelay  = func(int) time.Duration {
+		return sleepDuration
+	}
+)
+
+var ownerBoundRetryJitter = struct {
+	sync.Mutex
+	rng *rand.Rand
+}{
+	rng: rand.New(rand.NewSource(newOwnerBoundRetryJitterSeed())),
 }
 
-func retryableHTTPStatusCode(statusCode int) bool {
-	return statusCode == http.StatusServiceUnavailable || // 503
-		statusCode == http.StatusInternalServerError || // 500
-		statusCode == http.StatusRequestTimeout // 408
+func genLoadDataTaskID(keyspaceID uint32, cfg *backend.EngineConfig) string {
+	return backend.RemoteTaskID(keyspaceID, cfg)
+}
+
+func retryableOwnerBoundHTTPStatusCode(statusCode int) bool {
+	switch statusCode {
+	case http.StatusRequestTimeout, // 408
+		http.StatusTooManyRequests,     // 429
+		http.StatusInternalServerError, // 500
+		http.StatusBadGateway,          // 502
+		http.StatusServiceUnavailable,  // 503
+		http.StatusGatewayTimeout:      // 504
+		return true
+	default:
+		return false
+	}
 }
 
 // readResponseBodyForLog reads the response body and returns it as a byte slice.
@@ -83,7 +113,7 @@ func readResponseBodyForLog(ctx context.Context, resp *http.Response) []byte {
 	logger := log.FromContext(ctx)
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyLogBytes))
 	if err != nil {
 		logger.Warn("failed to read response body", zap.Error(err))
 		return nil
@@ -91,55 +121,197 @@ func readResponseBodyForLog(ctx context.Context, resp *http.Response) []byte {
 	return body
 }
 
-func sendRequestWithRetry(ctx context.Context, httpClient *http.Client,
-	method, url string, data []byte, retryCounter prometheus.Counter) (*http.Response, error) {
+func jitterOwnerBoundRetryDelay(attempt int) time.Duration {
+	backoffs := [...]time.Duration{
+		100 * time.Millisecond,
+		300 * time.Millisecond,
+		time.Second,
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(backoffs) {
+		attempt = len(backoffs) - 1
+	}
+	base := backoffs[attempt]
+	jitter := base / 5
+	if jitter <= 0 {
+		return base
+	}
+	ownerBoundRetryJitter.Lock()
+	n := ownerBoundRetryJitter.rng.Int63n(int64(2*jitter) + 1)
+	ownerBoundRetryJitter.Unlock()
+	return base - jitter + time.Duration(n)
+}
+
+func newOwnerBoundRetryJitterSeed() int64 {
+	var seedBytes [8]byte
+	if _, err := cryptorand.Read(seedBytes[:]); err == nil {
+		return int64(binary.LittleEndian.Uint64(seedBytes[:]))
+	}
+	return time.Now().UnixNano()
+}
+
+func sendOwnerBoundRequestWithRetryInternal(
+	ctx context.Context,
+	httpClient *http.Client,
+	method, url string,
+	data []byte,
+	headers map[string]string,
+	retryCounter prometheus.Counter,
+	maxAttempts int,
+	retryDelay func(int) time.Duration,
+) (*http.Response, error) {
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+
+	client := *httpClient
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	httpClient = &client
+
 	var lastErr error
-	for retry := 0; retry < retryCount; retry++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(data))
 		if err != nil {
 			return nil, err
 		}
-
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-		} else if retryableHTTPStatusCode(resp.StatusCode) {
-			lastErr = errors.Errorf("http request failed with status code: %d", resp.StatusCode)
-		} else {
-			// Success case - return immediately
-			return resp, nil
+		for k, v := range headers {
+			req.Header.Set(k, v)
 		}
 
-		// Log the failure
+		resp, err := httpClient.Do(req)
+		if err == nil && !retryableOwnerBoundHTTPStatusCode(resp.StatusCode) {
+			return resp, nil
+		}
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			lastErr = err
+		} else {
+			lastErr = errors.Errorf("http request failed with status code: %d", resp.StatusCode)
+		}
+
 		statusCode := 0
 		var body []byte
 		if resp != nil {
 			statusCode = resp.StatusCode
 			body = readResponseBodyForLog(ctx, resp)
 		}
-		log.FromContext(ctx).Warn("failed to send http request", zap.Error(lastErr),
-			zap.Int("status code", statusCode), zap.ByteString("response body", body),
-			zap.String("method", method), zap.String("url", url))
+		log.FromContext(ctx).Warn("failed to send owner-bound http request",
+			zap.Error(lastErr),
+			zap.Int("status code", statusCode),
+			zap.ByteString("response body", body),
+			zap.String("method", method),
+			zap.String("url", url),
+			zap.Int("attempt", attempt+1))
 
-		// Check if context is done or sleep before retry
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(sleepDuration):
-			if retryCounter != nil {
-				retryCounter.Inc()
+		if attempt == maxAttempts-1 {
+			break
+		}
+		if retryCounter != nil {
+			retryCounter.Inc()
+		}
+		delay := retryDelay(attempt)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return nil, ctx.Err()
+			case <-timer.C:
 			}
 		}
 	}
 
-	// Exceeded max retry count - lastErr is guaranteed to be non-nil now
-	return nil, errors.Wrap(lastErr, "exceeded max retry count")
+	return nil, errors.Wrap(lastErr, "exceeded owner-bound remote request retry attempts")
 }
 
-func sendRequest(ctx context.Context, httpClient *http.Client,
-	method, url string, data []byte, retryCounter prometheus.Counter) ([]byte, error) {
+func sendShortOwnerBoundRequestWithRetry(ctx context.Context, httpClient *http.Client,
+	method, url string, data []byte, retryCounter prometheus.Counter) (*http.Response, error) {
+	const maxAttempts = 3
+	return sendOwnerBoundRequestWithRetryInternal(
+		ctx,
+		httpClient,
+		method,
+		url,
+		data,
+		nil,
+		retryCounter,
+		maxAttempts,
+		shortOwnerBoundRetryDelay,
+	)
+}
 
-	resp, err := sendRequestWithRetry(ctx, httpClient, method, url, data, retryCounter)
+func sendShortOwnerBoundRequestWithRetryWithHeaders(
+	ctx context.Context,
+	httpClient *http.Client,
+	method, url string,
+	data []byte,
+	headers map[string]string,
+	retryCounter prometheus.Counter,
+) (*http.Response, error) {
+	const maxAttempts = 3
+	return sendOwnerBoundRequestWithRetryInternal(
+		ctx,
+		httpClient,
+		method,
+		url,
+		data,
+		headers,
+		retryCounter,
+		maxAttempts,
+		shortOwnerBoundRetryDelay,
+	)
+}
+
+func sendLongOwnerBoundRequestWithRetry(ctx context.Context, httpClient *http.Client,
+	method, url string, data []byte, retryCounter prometheus.Counter) (*http.Response, error) {
+	return sendOwnerBoundRequestWithRetryInternal(
+		ctx,
+		httpClient,
+		method,
+		url,
+		data,
+		nil,
+		retryCounter,
+		retryCount,
+		longOwnerBoundRetryDelay,
+	)
+}
+
+func sendLongOwnerBoundRequestWithRetryWithHeaders(
+	ctx context.Context,
+	httpClient *http.Client,
+	method, url string,
+	data []byte,
+	headers map[string]string,
+	retryCounter prometheus.Counter,
+) (*http.Response, error) {
+	return sendOwnerBoundRequestWithRetryInternal(
+		ctx,
+		httpClient,
+		method,
+		url,
+		data,
+		headers,
+		retryCounter,
+		retryCount,
+		longOwnerBoundRetryDelay,
+	)
+}
+
+func sendLongOwnerBoundRequest(ctx context.Context, httpClient *http.Client,
+	method, url string, data []byte, retryCounter prometheus.Counter) ([]byte, error) {
+	resp, err := sendLongOwnerBoundRequestWithRetry(ctx, httpClient, method, url, data, retryCounter)
 	if err != nil {
 		return nil, err
 	}
@@ -149,4 +321,79 @@ func sendRequest(ctx context.Context, httpClient *http.Client,
 		return nil, errors.Errorf("failed to send request to remote worker, url: %s, status code: %s", url, resp.Status)
 	}
 	return io.ReadAll(resp.Body)
+}
+
+func postSPFreshControlRequest(
+	ctx context.Context,
+	httpClient *http.Client,
+	workerURL string,
+	clusterID uint64,
+	path string,
+	body []byte,
+	headers map[string]string,
+	operation string,
+) error {
+	if httpClient == nil {
+		return errors.Errorf("spfresh %s requires http client", operation)
+	}
+	addr := strings.TrimSuffix(workerURL, "/")
+	if addr == "" {
+		return errors.Errorf("spfresh %s requires worker URL", operation)
+	}
+
+	url := fmt.Sprintf("%s%s?cluster_id=%d", addr, path, clusterID)
+	resp, err := sendLongOwnerBoundRequestWithRetryWithHeaders(ctx, httpClient, http.MethodPost, url, body, headers, nil)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusOK {
+		_ = resp.Body.Close()
+		return nil
+	}
+	return spfreshControlRequestError(resp, operation)
+}
+
+// SPFreshControlRequestError describes a non-OK SPFresh lifecycle response.
+type SPFreshControlRequestError struct {
+	Operation  string
+	Status     string
+	StatusCode int
+	Body       string
+	cause      error
+}
+
+func (e *SPFreshControlRequestError) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	if e.Body != "" {
+		return dbterror.ErrIngestFailed.FastGenByArgs(e.Body).Error()
+	}
+	return fmt.Sprintf("failed to %s SPFresh index, status: %s", e.Operation, e.Status)
+}
+
+func (e *SPFreshControlRequestError) Unwrap() error {
+	return e.cause
+}
+
+// Cause returns the underlying TiDB error for pingcap/errors compatibility.
+func (e *SPFreshControlRequestError) Cause() error {
+	return e.cause
+}
+
+func spfreshControlRequestError(resp *http.Response, operation string) error {
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxSPFreshControlErrorBodyBytes))
+	_ = resp.Body.Close()
+	trimmed := strings.TrimSpace(string(msg))
+	var cause error
+	if trimmed != "" {
+		cause = dbterror.ErrIngestFailed.FastGenByArgs(trimmed)
+	}
+	return errors.WithStack(&SPFreshControlRequestError{
+		Operation:  operation,
+		Status:     resp.Status,
+		StatusCode: resp.StatusCode,
+		Body:       trimmed,
+		cause:      cause,
+	})
 }

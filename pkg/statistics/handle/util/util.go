@@ -357,3 +357,12 @@ func IsSpecialGlobalIndex(idx *model.IndexInfo, tblInfo *model.TableInfo) bool {
 	}
 	return false
 }
+
+// IsIndexSupportedForAnalyze reports whether TiDB statistics can collect
+// index-level statistics for idx through ANALYZE.
+func IsIndexSupportedForAnalyze(idx *model.IndexInfo) bool {
+	if idx == nil {
+		return false
+	}
+	return idx.VectorInfo == nil && !idx.IsColumnarIndex()
+}

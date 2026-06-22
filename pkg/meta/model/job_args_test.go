@@ -586,6 +586,26 @@ func TestGetAlterIndexVisibilityArgs(t *testing.T) {
 	}
 }
 
+func TestGetAlterVectorIndexParamArgs(t *testing.T) {
+	readOnly := true
+	inArgs := &AlterVectorIndexParamArgs{
+		IndexName: model.NewCIStr("index-name"),
+		SearchConfig: &SPFreshVectorSearchConfig{
+			SearchBeamSize:   64,
+			OversampleFactor: 1.25,
+			ReadOnly:         &readOnly,
+		},
+	}
+
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionAlterVectorIndexParam)))
+		args, err := GetAlterVectorIndexParamArgs(j2)
+		require.NoError(t, err)
+		require.Equal(t, inArgs, args)
+	}
+}
+
 func TestGetAddForeignKeyArgs(t *testing.T) {
 	inArgs := &AddForeignKeyArgs{
 		FkInfo: &FKInfo{

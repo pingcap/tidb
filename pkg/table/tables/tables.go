@@ -304,6 +304,19 @@ func asIndex(idx table.Index) *index {
 	return idx.(*index)
 }
 
+func shouldSkipLocalIndexMutation(idx table.Index) bool {
+	return shouldSkipLocalIndexInfo(idx.Meta())
+}
+
+func shouldSkipLocalIndexInfo(idxInfo *model.IndexInfo) bool {
+	if idxInfo.IsColumnarIndex() {
+		return true
+	}
+	// SPFresh indexes are maintained through the remote backend path instead of
+	// normal table index KV mutations.
+	return idxInfo.IsSPFreshIndex()
+}
+
 func initTableCommonWithIndices(t *TableCommon, tblInfo *model.TableInfo, physicalTableID int64, cols []*table.Column, allocs autoid.Allocators, constraints []*table.Constraint) error {
 	initTableCommon(t, tblInfo, physicalTableID, cols, allocs, constraints)
 	return initTableIndices(t)
@@ -317,15 +330,17 @@ func (t *TableCommon) Indices() []table.Index {
 // GetWritableIndexByName gets the index meta from the table by the index name.
 func GetWritableIndexByName(idxName string, t table.Table) table.Index {
 	for _, idx := range t.Indices() {
+		idxInfo := idx.Meta()
+		if idxName != idxInfo.Name.L {
+			continue
+		}
 		if !IsIndexWritable(idx) {
 			continue
 		}
-		if idx.Meta().IsColumnarIndex() {
+		if shouldSkipLocalIndexInfo(idxInfo) {
 			continue
 		}
-		if idxName == idx.Meta().Name.L {
-			return idx
-		}
+		return idx
 	}
 	return nil
 }
@@ -568,7 +583,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 		if t.meta.IsCommonHandle && idx.Meta().Primary {
 			continue
 		}
-		if idx.Meta().IsColumnarIndex() {
+		if shouldSkipLocalIndexMutation(idx) {
 			continue
 		}
 		for _, ic := range idx.Meta().Columns {
@@ -590,7 +605,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 		if !IsIndexWritable(idx) {
 			continue
 		}
-		if idx.Meta().IsColumnarIndex() {
+		if shouldSkipLocalIndexMutation(idx) {
 			continue
 		}
 		if t.meta.IsCommonHandle && idx.Meta().Primary {
@@ -959,7 +974,7 @@ func (t *TableCommon) addIndices(sctx table.MutateContext, recordID kv.Handle, r
 		if !IsIndexWritable(v) {
 			continue
 		}
-		if v.Meta().IsColumnarIndex() {
+		if shouldSkipLocalIndexMutation(v) {
 			continue
 		}
 		if t.meta.IsCommonHandle && v.Meta().Primary {
@@ -1222,7 +1237,7 @@ func (t *TableCommon) removeRowIndices(ctx table.MutateContext, txn kv.Transacti
 		if v.Meta().Primary && (t.Meta().IsCommonHandle || t.Meta().PKIsHandle) {
 			continue
 		}
-		if v.Meta().IsColumnarIndex() {
+		if shouldSkipLocalIndexMutation(v) {
 			continue
 		}
 		var vals []types.Datum

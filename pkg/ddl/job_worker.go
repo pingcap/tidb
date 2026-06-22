@@ -1031,6 +1031,8 @@ func (w *worker) runOneJobStep(
 		ver, err = w.onAlterProcedure(jobCtx, job)
 	case model.ActionAlterIndexVisibility:
 		ver, err = onAlterIndexVisibility(jobCtx, job)
+	case model.ActionAlterVectorIndexParam:
+		ver, err = onAlterVectorIndexParam(jobCtx, job)
 	case model.ActionAlterSequence:
 		ver, err = onAlterSequence(jobCtx, job)
 	case model.ActionRenameTables:

@@ -330,6 +330,11 @@ func TestDeniedByBDR(t *testing.T) {
 		{ast.BDRRoleSecondary, model.ActionAlterIndexVisibility, true},
 		{ast.BDRRoleNone, model.ActionAlterIndexVisibility, false},
 
+		// Roles for ActionAlterVectorIndexParam
+		{ast.BDRRolePrimary, model.ActionAlterVectorIndexParam, false},
+		{ast.BDRRoleSecondary, model.ActionAlterVectorIndexParam, true},
+		{ast.BDRRoleNone, model.ActionAlterVectorIndexParam, false},
+
 		// Roles for ActionExchangeTablePartition
 		{ast.BDRRolePrimary, model.ActionExchangeTablePartition, true},
 		{ast.BDRRoleSecondary, model.ActionExchangeTablePartition, true},

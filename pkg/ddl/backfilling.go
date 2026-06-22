@@ -801,16 +801,20 @@ func (dc *ddlCtx) addIndexWithLocalIngest(
 		bd  *local.Backend
 		err error
 	)
-	if config.GetGlobalConfig().Store == "tikv" {
+	useRemoteBackend := hasSPFreshIndex(indexInfos)
+	if config.GetGlobalConfig().Store == "tikv" && !useRemoteBackend {
 		cfg, bd, err = ingest.CreateLocalBackend(ctx, dc.store, job, hasUnique, false, 0)
 		if err != nil {
 			return errors.Trace(err)
 		}
 		defer bd.Close()
 	}
-	bcCtx, err := ingest.NewBackendCtxBuilder(ctx, dc.store, job).
-		WithCheckpointManagerParam(sessPool, reorgInfo.PhysicalTableID).
-		Build(cfg, bd)
+	builder := ingest.NewBackendCtxBuilder(ctx, dc.store, job).
+		WithCheckpointManagerParam(sessPool, reorgInfo.PhysicalTableID)
+	if useRemoteBackend {
+		builder = builder.WithRemoteBackend(hasUnique, 0)
+	}
+	bcCtx, err := builder.Build(cfg, bd)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -888,11 +892,11 @@ func adjustWorkerCntAndMaxWriteSpeed(ctx context.Context, pipe *operator.AsyncPi
 			failpoint.InjectCall("onUpdateJobParam")
 			reorgInfo.UpdateConfigFromSysTbl(ctx)
 			maxWriteSpeed := reorgInfo.ReorgMeta.GetMaxWriteSpeedOrDefault()
-			if maxWriteSpeed != bcCtx.GetLocalBackend().GetWriteSpeedLimit() {
-				bcCtx.GetLocalBackend().UpdateWriteSpeedLimit(maxWriteSpeed)
+			if localBackend := bcCtx.GetLocalBackend(); localBackend != nil && maxWriteSpeed != localBackend.GetWriteSpeedLimit() {
+				localBackend.UpdateWriteSpeedLimit(maxWriteSpeed)
 				logutil.DDLIngestLogger().Info("adjust ddl job config success",
 					zap.Int64("jobID", reorgInfo.ID),
-					zap.Int("max write speed", bcCtx.GetLocalBackend().GetWriteSpeedLimit()))
+					zap.Int("max write speed", localBackend.GetWriteSpeedLimit()))
 			}
 
 			concurrency := reorgInfo.ReorgMeta.GetConcurrencyOrDefault(int(variable.GetDDLReorgWorkerCounter()))

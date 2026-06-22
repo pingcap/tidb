@@ -738,6 +738,25 @@ func GetAlterIndexVisibilityArgs(job *Job) (*AlterIndexVisibilityArgs, error) {
 	return getOrDecodeArgs[*AlterIndexVisibilityArgs](&AlterIndexVisibilityArgs{}, job)
 }
 
+// AlterVectorIndexParamArgs is the arguments for ActionAlterVectorIndexParam ddl.
+type AlterVectorIndexParamArgs struct {
+	IndexName    pmodel.CIStr               `json:"index_name,omitempty"`
+	SearchConfig *SPFreshVectorSearchConfig `json:"search_config,omitempty"`
+}
+
+func (a *AlterVectorIndexParamArgs) getArgsV1(*Job) []any {
+	return []any{a.IndexName, a.SearchConfig}
+}
+
+func (a *AlterVectorIndexParamArgs) decodeV1(job *Job) error {
+	return errors.Trace(job.decodeArgs(&a.IndexName, &a.SearchConfig))
+}
+
+// GetAlterVectorIndexParamArgs gets the args for AlterVectorIndexParam ddl.
+func GetAlterVectorIndexParamArgs(job *Job) (*AlterVectorIndexParamArgs, error) {
+	return getOrDecodeArgs[*AlterVectorIndexParamArgs](&AlterVectorIndexParamArgs{}, job)
+}
+
 // AddForeignKeyArgs is the arguments for ActionAddForeignKey ddl.
 type AddForeignKeyArgs struct {
 	FkInfo  *FKInfo `json:"fk_info,omitempty"`

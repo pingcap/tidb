@@ -17,7 +17,10 @@ package admintest
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strconv"
 	"testing"
@@ -25,6 +28,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	mysql "github.com/pingcap/tidb/pkg/errno"
@@ -902,6 +906,67 @@ func TestAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 	require.NoError(t, err)
 	err = tk.ExecToErr("admin check table t")
 	require.Error(t, err)
+}
+
+func mockSPFreshAdminBootstrapEndpoint(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/spfresh/bootstrap" {
+			http.Error(w, "unexpected SPFresh bootstrap request", http.StatusBadRequest)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func TestAdminSPFreshIndexUnsupportedLocalIndexOperations(t *testing.T) {
+	spfreshBootstrapURL := mockSPFreshAdminBootstrapEndpoint(t)
+	restoreConfig := config.RestoreFunc()
+	t.Cleanup(restoreConfig)
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVAPIServiceAddrs = []string{spfreshBootstrapURL}
+	})
+
+	store, _ := testkit.CreateMockStoreAndDomain(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t_spfresh_admin")
+	tk.MustExec("create table t_spfresh_admin(id int primary key, vec vector(3), vector index idx_spfresh((vec_cosine_distance(vec))) using spfresh)")
+	tk.MustExec("insert into t_spfresh_admin values (1, '[1,2,3]'), (2, '[2,3,4]')")
+
+	tk.MustExec("admin check table t_spfresh_admin")
+
+	tests := []struct {
+		sql     string
+		wantErr string
+	}{
+		{
+			sql:     "admin check index t_spfresh_admin idx_spfresh",
+			wantErr: `SPFresh index "idx_spfresh" is not supported for admin check index`,
+		},
+		{
+			sql:     "admin recover index t_spfresh_admin idx_spfresh",
+			wantErr: `SPFresh index "idx_spfresh" is not supported for admin recover index`,
+		},
+		{
+			sql:     "admin cleanup index t_spfresh_admin idx_spfresh",
+			wantErr: `SPFresh index "idx_spfresh" is not supported for admin cleanup index`,
+		},
+		{
+			sql:     "admin check index t_spfresh_admin idx_spfresh (0, 10)",
+			wantErr: `SPFresh index "idx_spfresh" is not supported for admin check index range`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.sql, func(t *testing.T) {
+			err := tk.ExecToErr(tt.sql)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 func TestAdminCheckPartitionTableFailed(t *testing.T) {

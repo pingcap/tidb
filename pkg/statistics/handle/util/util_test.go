@@ -19,6 +19,8 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	metamodel "github.com/pingcap/tidb/pkg/meta/model"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -57,6 +59,55 @@ func TestIsSpecialGlobalIndex(t *testing.T) {
 		}
 	}
 	require.Equal(t, cnt, len(tblInfo.Indices))
+}
+
+func TestIsIndexSupportedForAnalyze(t *testing.T) {
+	tests := []struct {
+		name string
+		idx  *metamodel.IndexInfo
+		want bool
+	}{
+		{
+			name: "regular index",
+			idx:  &metamodel.IndexInfo{},
+			want: true,
+		},
+		{
+			name: "fulltext index",
+			idx: &metamodel.IndexInfo{
+				FullTextInfo: &pmodel.FullTextIndexInfo{},
+			},
+			want: false,
+		},
+		{
+			name: "columnar vector index",
+			idx: &metamodel.IndexInfo{
+				Tp:         pmodel.IndexTypeVector,
+				VectorInfo: &metamodel.VectorIndexInfo{},
+			},
+			want: false,
+		},
+		{
+			name: "spfresh vector index",
+			idx: &metamodel.IndexInfo{
+				Tp:         pmodel.IndexTypeSPFresh,
+				VectorInfo: &metamodel.VectorIndexInfo{Kind: metamodel.VectorIndexKindSPFresh},
+			},
+			want: false,
+		},
+		{
+			name: "nil index",
+			idx:  nil,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := util.IsIndexSupportedForAnalyze(tt.idx)
+			require.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func TestCallSCtxFailed(t *testing.T) {

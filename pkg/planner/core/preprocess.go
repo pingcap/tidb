@@ -1352,12 +1352,15 @@ func isTableAliasDuplicate(node ast.ResultSetNode, tableAliases map[string]any) 
 	return nil
 }
 
-func checkIndexOptions(isColumnar bool, indexOptions *ast.IndexOption) error {
+func checkIndexOptions(isColumnar, isVector bool, indexOptions *ast.IndexOption) error {
 	if isColumnar && indexOptions == nil {
 		return dbterror.ErrUnsupportedIndexType.FastGen("COLUMNAR INDEX must specify 'USING <index_type>'")
 	}
 	if indexOptions == nil {
 		return nil
+	}
+	if indexOptions.VectorIndexParam != nil && (!isVector || indexOptions.Tp != pmodel.IndexTypeSPFresh) {
+		return dbterror.ErrUnsupportedIndexType.FastGen("VECTOR_INDEX_PARAM can be only used in SPFresh VECTOR INDEX")
 	}
 	if isColumnar {
 		switch indexOptions.Tp {
@@ -1386,7 +1389,13 @@ func checkIndexOptions(isColumnar bool, indexOptions *ast.IndexOption) error {
 		}
 		switch indexOptions.Tp {
 		case pmodel.IndexTypeHNSW:
-			return dbterror.ErrUnsupportedIndexType.FastGen("'USING HNSW' can be only used for VECTOR INDEX")
+			if !isVector {
+				return dbterror.ErrUnsupportedIndexType.FastGen("'USING HNSW' can be only used for VECTOR INDEX")
+			}
+		case pmodel.IndexTypeSPFresh:
+			if !isVector {
+				return dbterror.ErrUnsupportedIndexType.FastGen("'USING SPFresh' can be only used for VECTOR INDEX")
+			}
 		case pmodel.IndexTypeVector /* , model.IndexTypeInverted */, pmodel.IndexTypeFulltext:
 			return dbterror.ErrUnsupportedIndexType.FastGen("'USING %s' can be only used for COLUMNAR INDEX", indexOptions.Tp)
 		default:
@@ -1402,7 +1411,7 @@ func checkIndexSpecs(indexOptions *ast.IndexOption, partSpecs []*ast.IndexPartSp
 		return nil
 	}
 	switch indexOptions.Tp {
-	case pmodel.IndexTypeVector:
+	case pmodel.IndexTypeSPFresh, pmodel.IndexTypeVector:
 		if len(partSpecs) != 1 || partSpecs[0].Expr == nil {
 			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("VECTOR INDEX must specify an expression like ((VEC_XX_DISTANCE(<COLUMN>)))")
 		}
@@ -1463,14 +1472,16 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 		return
 	}
 
-	// Rewrite CREATE VECTOR INDEX into CREATE COLUMNAR INDEX
-	if stmt.KeyType == ast.IndexKeyTypeVector {
-		if stmt.IndexOption.Tp != pmodel.IndexTypeInvalid && stmt.IndexOption.Tp != pmodel.IndexTypeHNSW {
-			p.err = dbterror.ErrUnsupportedIndexType.FastGen("'USING %s' is not supported for VECTOR INDEX", stmt.IndexOption.Tp)
+	isVector := stmt.KeyType == ast.IndexKeyTypeVector
+	if isVector {
+		shouldUseColumnar, err := normalizeVectorIndexOption(&stmt.IndexOption)
+		if err != nil {
+			p.err = err
 			return
 		}
-		stmt.KeyType = ast.IndexKeyTypeColumnar
-		stmt.IndexOption.Tp = pmodel.IndexTypeVector
+		if shouldUseColumnar {
+			stmt.KeyType = ast.IndexKeyTypeColumnar
+		}
 	}
 	// Rewrite CREATE FULLTEXT INDEX into CREATE COLUMNAR INDEX
 	if stmt.KeyType == ast.IndexKeyTypeFulltext {
@@ -1482,7 +1493,7 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 		stmt.IndexOption.Tp = pmodel.IndexTypeFulltext
 	}
 
-	p.err = checkIndexOptions(stmt.KeyType == ast.IndexKeyTypeColumnar, stmt.IndexOption)
+	p.err = checkIndexOptions(stmt.KeyType == ast.IndexKeyTypeColumnar, stmt.KeyType == ast.IndexKeyTypeVector, stmt.IndexOption)
 	if p.err != nil {
 		return
 	}
@@ -1490,14 +1501,16 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 }
 
 func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
-	// Rewrite VECTOR INDEX into COLUMNAR INDEX
-	if stmt.Tp == ast.ConstraintVector {
-		if stmt.Option.Tp != pmodel.IndexTypeInvalid && stmt.Option.Tp != pmodel.IndexTypeHNSW {
-			p.err = dbterror.ErrUnsupportedIndexType.FastGen("'USING %s' is not supported for VECTOR INDEX", stmt.Option.Tp)
+	isVector := stmt.Tp == ast.ConstraintVector
+	if isVector {
+		shouldUseColumnar, err := normalizeVectorIndexOption(&stmt.Option)
+		if err != nil {
+			p.err = err
 			return
 		}
-		stmt.Tp = ast.ConstraintColumnar
-		stmt.Option.Tp = pmodel.IndexTypeVector
+		if shouldUseColumnar {
+			stmt.Tp = ast.ConstraintColumnar
+		}
 	}
 	// Rewrite FULLTEXT INDEX into COLUMNAR INDEX
 	if stmt.Tp == ast.ConstraintFulltext {
@@ -1509,11 +1522,36 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 		stmt.Option.Tp = pmodel.IndexTypeFulltext
 	}
 
-	p.err = checkIndexOptions(stmt.Tp == ast.ConstraintColumnar, stmt.Option)
+	p.err = checkIndexOptions(stmt.Tp == ast.ConstraintColumnar, stmt.Tp == ast.ConstraintVector, stmt.Option)
 	if p.err != nil {
 		return
 	}
 	p.err = checkIndexSpecs(stmt.Option, stmt.Keys)
+}
+
+func normalizeVectorIndexOption(option **ast.IndexOption) (shouldUseColumnar bool, err error) {
+	if *option == nil {
+		*option = &ast.IndexOption{Tp: pmodel.IndexTypeInvalid}
+	}
+	shouldUseColumnar, indexType, err := rewriteVectorIndexType((*option).Tp)
+	if err != nil {
+		return false, err
+	}
+	(*option).Tp = indexType
+	return shouldUseColumnar, nil
+}
+
+func rewriteVectorIndexType(indexType pmodel.IndexType) (shouldUseColumnar bool, rewritten pmodel.IndexType, err error) {
+	switch indexType {
+	case pmodel.IndexTypeInvalid:
+		return true, pmodel.IndexTypeVector, nil
+	case pmodel.IndexTypeHNSW:
+		return true, pmodel.IndexTypeVector, nil
+	case pmodel.IndexTypeSPFresh:
+		return false, pmodel.IndexTypeSPFresh, nil
+	default:
+		return false, pmodel.IndexTypeInvalid, dbterror.ErrUnsupportedIndexType.FastGen("'USING %s' is not supported for VECTOR INDEX", indexType)
+	}
 }
 
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {

@@ -48,6 +48,12 @@ func InjectMockBackendCtx(t *testing.T, store kv.Storage) (restore func()) {
 	}
 }
 
+// InjectMockBackendMgr keeps backward-compatible tests compiling while sharing
+// the same mocked ingest backend setup as InjectMockBackendCtx.
+func InjectMockBackendMgr(t *testing.T, store kv.Storage) (restore func()) {
+	return InjectMockBackendCtx(t, store)
+}
+
 // CheckIngestLeakageForTest is only used in test.
 func CheckIngestLeakageForTest(exitCode int) {
 	if exitCode == 0 {

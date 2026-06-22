@@ -699,6 +699,7 @@ var Keywords = []KeywordsType{
 	{"VALUE", false, "unreserved"},
 	{"VARIABLES", false, "unreserved"},
 	{"VECTOR", false, "unreserved"},
+	{"VECTOR_INDEX_PARAM", false, "unreserved"},
 	{"VIEW", false, "unreserved"},
 	{"VISIBLE", false, "unreserved"},
 	{"WAIT", false, "unreserved"},

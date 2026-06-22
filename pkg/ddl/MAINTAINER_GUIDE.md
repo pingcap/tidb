@@ -260,6 +260,18 @@ When touching ingest paths, be explicit about:
 - checkpointing and resume
 - fallback rules (ingest -> non-ingest) and their persistence implications
 
+SPFresh remote read-index subtasks are intentionally non-idempotent:
+- a remote-sort add-index task may contain exactly one SPFresh index and no other indexes
+- multi-schema `ALTER TABLE` rejects an SPFresh `ADD INDEX` mixed with any other `ADD INDEX` before
+  `mergeAddIndex` can combine them into one add-index job
+- once `SPFreshBuildRoutePlan` is persisted in task meta, scheduler/executor recovery must use it as the
+  only durable remote-sort marker and endpoint list instead of recomputing from current TiKV API service config
+- failed SPFresh read-index subtasks surface a non-retryable DDL terror through the existing reorg retry rules
+- a SPFresh read-index subtask left `running` after executor crash/owner transfer is failed instead of rerun
+- rollback/delete-range is the correctness path for failed SPFresh builds
+- worker-local SPFresh build shard cleanup during rollback is best-effort and uses the route plan persisted in task meta
+- this exception must not change retry behavior for non-SPFresh backfill subtasks
+
 ## 7. Operation-Specific Sharp Edges (Add Index, Modify Column, Partition DDL)
 
 This section lists invariants that have historically produced correctness bugs when misunderstood.
@@ -375,6 +387,18 @@ Placement rules / label rules / TiFlash:
 Good starting tests:
 - `pkg/ddl/partition_test.go`
 - `pkg/ddl/notifier/testkit_test.go`
+
+### 7.4 Recover / Flashback
+
+`RECOVER TABLE`, `RECOVER TABLE BY JOB`, and `FLASHBACK TABLE` all build a
+`model.RecoverTableInfo` and submit `ActionRecoverTable` through `pkg/ddl/executor.go:RecoverTable`.
+Validate unsupported table metadata before job submission when it can be detected there, but keep worker-side
+validation in `pkg/ddl/table.go:onRecoverTable` because already-persisted jobs can still be resumed after owner
+transfer or rolling upgrade.
+
+SPFresh vector indexes are not recoverable through table/schema recover or flashback paths. Reject table-level
+recover/flashback before submitting the DDL job, and keep the schema-recover checks in both the preloaded-table
+and load-on-execute paths.
 
 ## 8. Concurrency, Ordering, Idempotency, Cancellation
 

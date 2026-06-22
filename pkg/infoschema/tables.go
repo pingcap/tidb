@@ -230,6 +230,8 @@ const (
 	TableKeywords = "KEYWORDS"
 	// TableTiDBIndexUsage is a table to show the usage stats of indexes in the current instance.
 	TableTiDBIndexUsage = "TIDB_INDEX_USAGE"
+	// TableTiDBSPFreshIndexStatus is a table to show persisted SPFresh index status.
+	TableTiDBSPFreshIndexStatus = "TIDB_SPFRESH_INDEX_STATUS"
 	// TableTiDBPlanCache is the plan cache table.
 	TableTiDBPlanCache = "TIDB_PLAN_CACHE"
 	// TableTableGroups is a table to show the tablegroup information.
@@ -373,6 +375,7 @@ var tableIDMap = map[string]int64{
 	ClusterTableTiDBPlanCache:            autoid.InformationSchemaDBID + 97,
 	TableTableGroups:                     autoid.InformationSchemaDBID + 98,
 	TableTableGroupStatus:                autoid.InformationSchemaDBID + 99,
+	TableTiDBSPFreshIndexStatus:          autoid.InformationSchemaDBID + 100,
 	// PingKaiDB tables.
 	TableRegions: autoid.InformationSchemaDBID + 5003,
 }
@@ -1842,6 +1845,23 @@ var tableTiDBIndexUsage = []columnInfo{
 	{name: "LAST_ACCESS_TIME", tp: mysql.TypeDatetime, size: 21},
 }
 
+var tableTiDBSPFreshIndexStatus = []columnInfo{
+	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64},
+	{name: "TABLE_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "INDEX_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "KEYSPACE_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "TABLE_ID", tp: mysql.TypeLonglong, size: 21},
+	{name: "INDEX_ID", tp: mysql.TypeLonglong, size: 21},
+	{name: "DIMENSIONS", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "DISTANCE_METRIC", tp: mysql.TypeVarchar, size: 32},
+	{name: "APPLIED_BASE_TS", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "LAG_SECONDS", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "INDEX_STATE", tp: mysql.TypeVarchar, size: 32},
+	{name: "IS_READY", tp: mysql.TypeTiny, size: 1, flag: mysql.NotNullFlag, deflt: 0},
+	{name: "OWNER_LEASE_EXPIRE_TS", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "OBSERVED_AT", tp: mysql.TypeTimestamp, size: 26, decimal: 6},
+}
+
 var tablePlanCache = []columnInfo{
 	{name: "SQL_DIGEST", tp: mysql.TypeVarchar, size: 64},
 	{name: "SQL_TEXT", tp: mysql.TypeLongBlob, size: types.UnspecifiedLength},
@@ -2533,6 +2553,7 @@ var tableNameToColumns = map[string][]columnInfo{
 	TableTiDBCheckConstraints:               tableTiDBCheckConstraintsCols,
 	TableKeywords:                           tableKeywords,
 	TableTiDBIndexUsage:                     tableTiDBIndexUsage,
+	TableTiDBSPFreshIndexStatus:             tableTiDBSPFreshIndexStatus,
 	TableTiDBPlanCache:                      tablePlanCache,
 	TableUserLoginHistory:                   tableUserLoginHistoryCols,
 	TableTableGroups:                        tablegroupsCols,

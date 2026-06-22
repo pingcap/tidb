@@ -282,6 +282,8 @@ func (b *executorBuilder) build(p base.Plan) exec.Executor {
 		return b.buildProjection(v)
 	case *plannercore.PhysicalMemTable:
 		return b.buildMemTable(v)
+	case *plannercore.PhysicalSPFreshVectorScan:
+		return b.buildSPFreshVectorSearch(v)
 	case *plannercore.PhysicalTableDual:
 		return b.buildTableDual(v)
 	case *plannercore.PhysicalApply:
@@ -530,7 +532,7 @@ func buildIndexLookUpChecker(b *executorBuilder, p *plannercore.PhysicalIndexLoo
 func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Executor {
 	noMVIndexOrPrefixIndexOrVectorIndex := true
 	for _, idx := range v.IndexInfos {
-		if idx.MVIndex || idx.IsColumnarIndex() {
+		if idx.MVIndex || idx.IsColumnarIndex() || idx.IsSPFreshIndex() {
 			noMVIndexOrPrefixIndexOrVectorIndex = false
 			break
 		}
@@ -631,6 +633,10 @@ func (b *executorBuilder) buildRecoverIndex(v *plannercore.RecoverIndex) exec.Ex
 		return nil
 	}
 	idxName := strings.ToLower(v.IndexName)
+	if idxInfo := t.Meta().FindIndexByName(idxName); idxInfo != nil && idxInfo.IsSPFreshIndex() {
+		b.err = errors.Errorf("SPFresh index %q is not supported for admin recover index", v.IndexName)
+		return nil
+	}
 	index := tables.GetWritableIndexByName(idxName, t)
 	if index == nil {
 		b.err = errors.Errorf("secondary index `%v` is not found in table `%v`", v.IndexName, v.Table.Name.O)
@@ -691,12 +697,17 @@ func (b *executorBuilder) buildCleanupIndex(v *plannercore.CleanupIndex) exec.Ex
 		return nil
 	}
 	idxName := strings.ToLower(v.IndexName)
+	if idxInfo := t.Meta().FindIndexByName(idxName); idxInfo != nil && idxInfo.IsSPFreshIndex() {
+		b.err = errors.Errorf("SPFresh index %q is not supported for admin cleanup index", v.IndexName)
+		return nil
+	}
 	var index table.Index
 	for _, idx := range t.Indices() {
-		if idx.Meta().State != model.StatePublic {
+		idxInfo := idx.Meta()
+		if idxInfo.State != model.StatePublic {
 			continue
 		}
-		if idxName == idx.Meta().Name.L {
+		if idxName == idxInfo.Name.L {
 			index = idx
 			break
 		}
@@ -738,9 +749,14 @@ func (b *executorBuilder) buildCheckIndexRange(v *plannercore.CheckIndexRange) e
 		is:           b.is,
 	}
 	idxName := strings.ToLower(v.IndexName)
+	if idxInfo := tb.Meta().FindIndexByName(idxName); idxInfo != nil && idxInfo.IsSPFreshIndex() {
+		b.err = errors.Errorf("SPFresh index %q is not supported for admin check index range", v.IndexName)
+		return nil
+	}
 	for _, idx := range tb.Indices() {
-		if idx.Meta().Name.L == idxName {
-			e.index = idx.Meta()
+		idxInfo := idx.Meta()
+		if idxInfo.Name.L == idxName {
+			e.index = idxInfo
 			e.startKey = make([]types.Datum, len(e.index.Columns))
 			break
 		}
@@ -2183,6 +2199,13 @@ func (b *executorBuilder) buildTableDual(v *plannercore.PhysicalTableDual) exec.
 	return e
 }
 
+func (b *executorBuilder) buildSPFreshVectorSearch(v *plannercore.PhysicalSPFreshVectorScan) exec.Executor {
+	return &SPFreshVectorSearchExec{
+		BaseExecutor: exec.NewBaseExecutor(b.ctx, v.Schema(), v.ID()),
+		plan:         v,
+	}
+}
+
 // `getSnapshotTS` returns for-update-ts if in insert/update/delete/lock statement otherwise the isolation read ts
 // Please notice that in RC isolation, the above two ts are the same
 func (b *executorBuilder) getSnapshotTS() (ts uint64, err error) {
@@ -2399,6 +2422,7 @@ func (b *executorBuilder) buildMemTable(v *plannercore.PhysicalMemTable) exec.Ex
 			strings.ToLower(infoschema.TableTiDBCheckConstraints),
 			strings.ToLower(infoschema.TableKeywords),
 			strings.ToLower(infoschema.TableTiDBIndexUsage),
+			strings.ToLower(infoschema.TableTiDBSPFreshIndexStatus),
 			strings.ToLower(infoschema.TableTiDBPlanCache),
 			strings.ToLower(infoschema.ClusterTableTiDBPlanCache),
 			strings.ToLower(infoschema.ClusterTableTiDBIndexUsage),

@@ -157,6 +157,15 @@ func TestCheckIndexesNeedAnalyze(t *testing.T) {
 						State:      model.StatePublic,
 						VectorInfo: &model.VectorIndexInfo{},
 					},
+					{
+						ID:    3,
+						Name:  pmodel.NewCIStr("spfresh_index1"),
+						State: model.StatePublic,
+						Tp:    pmodel.IndexTypeSPFresh,
+						VectorInfo: &model.VectorIndexInfo{
+							Kind: model.VectorIndexKindSPFresh,
+						},
+					},
 				},
 			},
 			tblStats: &statistics.Table{
@@ -405,6 +414,15 @@ func TestCheckNewlyAddedIndexesNeedAnalyzeForPartitionedTable(t *testing.T) {
 				Name:       pmodel.NewCIStr("index3"),
 				State:      model.StatePublic,
 				VectorInfo: &model.VectorIndexInfo{},
+			},
+			{
+				ID:    4,
+				Name:  pmodel.NewCIStr("index4"),
+				State: model.StatePublic,
+				Tp:    pmodel.IndexTypeSPFresh,
+				VectorInfo: &model.VectorIndexInfo{
+					Kind: model.VectorIndexKindSPFresh,
+				},
 			},
 		},
 		Columns: []*model.ColumnInfo{

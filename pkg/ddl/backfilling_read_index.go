@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/disttask/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/disttask/operator"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/backend/external"
 	"github.com/pingcap/tidb/pkg/lightning/backend/local"
 	lightningmetric "github.com/pingcap/tidb/pkg/lightning/metric"
@@ -41,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -54,8 +56,10 @@ type readIndexStepExecutor struct {
 	ptbl    table.PhysicalTable
 	jc      *ReorgContext
 
-	avgRowSize      int
-	cloudStorageURI string
+	avgRowSize       int
+	cloudStorageURI  string
+	remoteSort       bool
+	spfreshRoutePlan *backend.SPFreshBuildRoutePlan
 
 	curRowCount *atomic.Int64
 
@@ -79,16 +83,20 @@ func newReadIndexExecutor(
 	jc *ReorgContext,
 	cloudStorageURI string,
 	avgRowSize int,
+	remoteSort bool,
+	spfreshRoutePlan *backend.SPFreshBuildRoutePlan,
 ) (*readIndexStepExecutor, error) {
 	return &readIndexStepExecutor{
-		d:               d,
-		job:             job,
-		indexes:         indexes,
-		ptbl:            ptbl,
-		jc:              jc,
-		cloudStorageURI: cloudStorageURI,
-		avgRowSize:      avgRowSize,
-		curRowCount:     &atomic.Int64{},
+		d:                d,
+		job:              job,
+		indexes:          indexes,
+		ptbl:             ptbl,
+		jc:               jc,
+		cloudStorageURI:  cloudStorageURI,
+		avgRowSize:       avgRowSize,
+		remoteSort:       remoteSort || spfreshRoutePlan != nil,
+		spfreshRoutePlan: spfreshRoutePlan.Clone(),
+		curRowCount:      &atomic.Int64{},
 	}, nil
 }
 
@@ -101,10 +109,19 @@ func hasUniqueIndex(indexes []*model.IndexInfo) bool {
 	return false
 }
 
+func hasSPFreshIndex(indexes []*model.IndexInfo) bool {
+	for _, idx := range indexes {
+		if isSPFreshVectorIndex(idx) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *readIndexStepExecutor) Init(ctx context.Context) error {
 	logutil.DDLLogger().Info("read index executor init subtask exec env")
 	cfg := config.GetGlobalConfig()
-	if cfg.Store == "tikv" {
+	if cfg.Store == "tikv" && !hasSPFreshIndex(r.indexes) {
 		cfg, bd, err := ingest.CreateLocalBackend(ctx, r.d.store, r.job, hasUniqueIndex(r.indexes), false, 0)
 		if err != nil {
 			return errors.Trace(err)
@@ -145,12 +162,15 @@ func (r *readIndexStepExecutor) runLocalPipeline(
 	sm *BackfillSubTaskMeta,
 	concurrency int,
 ) error {
+	if r.isRemoteSort() {
+		if _, err := singleSPFreshReadIndex(r.indexes); err != nil {
+			return err
+		}
+	}
 	// TODO(tangenta): support checkpoint manager that interact with subtask table.
 	metric := metrics.RegisterLightningCommonMetricsForDDL(r.job.ID)
 	ctx = lightningmetric.WithCommonMetric(ctx, metric)
-	bCtx, err := ingest.NewBackendCtxBuilder(ctx, r.d.store, r.job).
-		WithImportDistributedLock(r.d.etcdCli, sm.TS).
-		Build(r.backendCfg, r.backend)
+	bCtx, err := r.buildLocalBackendCtx(ctx, subtask, sm)
 	if err != nil {
 		return err
 	}
@@ -165,13 +185,20 @@ func (r *readIndexStepExecutor) runLocalPipeline(
 	}()
 	err = executeAndClosePipeline(wctx, pipe, nil, nil, r.avgRowSize)
 	if err != nil {
-		// For dist task local based ingest, checkpoint is unsupported.
-		// If there is an error we should keep local sort dir clean.
-		err1 := bCtx.FinishAndUnregisterEngines(ingest.OptCleanData)
+		cleanupOpt := ingest.OptCleanData
+		if r.isRemoteSort() {
+			// Keep flushed remote-backend task state for the later write&ingest step.
+			cleanupOpt = ingest.OptCloseEngines
+		}
+		err1 := bCtx.FinishAndUnregisterEngines(cleanupOpt)
 		if err1 != nil {
 			logutil.DDLLogger().Warn("read index executor unregister engine failed", zap.Error(err1))
 		}
 		return err
+	}
+
+	if r.isRemoteSort() {
+		return r.finishRemoteSortReadIndex(ctx, subtask, sm, bCtx)
 	}
 
 	if err = bCtx.FinishAndUnregisterEngines(ingest.OptCleanData | ingest.OptCheckDup); err != nil {
@@ -180,9 +207,33 @@ func (r *readIndexStepExecutor) runLocalPipeline(
 	return r.onFinished(ctx, subtask)
 }
 
-func (r *readIndexStepExecutor) RunSubtask(ctx context.Context, subtask *proto.Subtask) error {
+func (r *readIndexStepExecutor) buildLocalBackendCtx(
+	ctx context.Context,
+	subtask *proto.Subtask,
+	sm *BackfillSubTaskMeta,
+) (ingest.BackendCtx, error) {
+	builder := ingest.NewBackendCtxBuilder(ctx, r.d.store, r.job)
+	if !r.isRemoteSort() {
+		builder = builder.WithImportDistributedLock(r.d.etcdCli, sm.TS)
+	}
+	if hasSPFreshIndex(r.indexes) {
+		if r.spfreshRoutePlan == nil {
+			return nil, errors.New("SPFresh remote read-index requires build route plan")
+		}
+		builder = builder.WithRemoteBackend(hasUniqueIndex(r.indexes), 0)
+		builder = builder.WithSPFreshReadSubtaskOrdinal(int64(subtask.Ordinal))
+		builder = builder.WithSPFreshBuildRoutePlan(r.spfreshRoutePlan)
+	}
+	return builder.Build(r.backendCfg, r.backend)
+}
+
+func (r *readIndexStepExecutor) RunSubtask(ctx context.Context, subtask *proto.Subtask) (retErr error) {
 	logutil.DDLLogger().Info("read index executor run subtask",
-		zap.Bool("use cloud", r.isGlobalSort()))
+		zap.Bool("use cloud", r.isGlobalSort()),
+		zap.Bool("use remote", r.isRemoteSort()))
+	defer func() {
+		retErr = r.runSubtaskResult(retErr)
+	}()
 
 	r.subtaskSummary.Store(subtask.ID, &readIndexSummary{
 		metaGroups: make([]*external.SortedKVMeta, len(r.indexes)),
@@ -208,6 +259,15 @@ func (r *readIndexStepExecutor) RunSubtask(ctx context.Context, subtask *proto.S
 		return r.runGlobalPipeline(ctx, wctx, subtask, sm, concurrency)
 	}
 	return r.runLocalPipeline(ctx, wctx, subtask, sm, concurrency)
+}
+
+func (r *readIndexStepExecutor) runSubtaskResult(err error) error {
+	if err != nil && r.isRemoteSort() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			"SPFresh remote read-index retry after failure: remote build PUT is not idempotent; original error: " + err.Error(),
+		)
+	}
+	return err
 }
 
 func (r *readIndexStepExecutor) RealtimeSummary() *execute.SubtaskSummary {
@@ -307,8 +367,102 @@ func (r *readIndexStepExecutor) onFinished(ctx context.Context, subtask *proto.S
 	return nil
 }
 
+type spfreshBuildReadSummaryProvider interface {
+	SPFreshBuildReadSummaryForIndex(indexID int64) (ingest.SPFreshBuildReadSummary, bool)
+}
+
+func (r *readIndexStepExecutor) finishRemoteSortReadIndex(
+	ctx context.Context,
+	subtask *proto.Subtask,
+	sm *BackfillSubTaskMeta,
+	backendCtx ingest.BackendCtx,
+) error {
+	if _, err := singleSPFreshReadIndex(r.indexes); err != nil {
+		return err
+	}
+	if err := backendCtx.FinishAndUnregisterEngines(ingest.OptCloseEngines); err != nil {
+		return errors.Trace(err)
+	}
+	if r.spfreshRoutePlan == nil {
+		return nil
+	}
+	return r.onRemoteSortFinished(ctx, subtask, sm, backendCtx)
+}
+
+func (r *readIndexStepExecutor) onRemoteSortFinished(
+	ctx context.Context,
+	subtask *proto.Subtask,
+	sm *BackfillSubTaskMeta,
+	backendCtx ingest.BackendCtx,
+) error {
+	index, err := singleSPFreshReadIndex(r.indexes)
+	if err != nil {
+		return err
+	}
+	provider, ok := backendCtx.(spfreshBuildReadSummaryProvider)
+	if !ok {
+		return errors.New("SPFresh build read summary is unavailable")
+	}
+	summary, ok := provider.SPFreshBuildReadSummaryForIndex(index.ID)
+	if !ok {
+		return errors.Errorf("SPFresh build read summary is missing for index %d", index.ID)
+	}
+	buildShards, err := r.finishedSPFreshBuildShards(summary)
+	if err != nil {
+		return err
+	}
+	sm.SPFreshBuildRead = &SPFreshBuildReadRef{
+		IndexBuildID:       summary.IndexBuildID,
+		ReadSubtaskOrdinal: summary.ReadSubtaskOrdinal,
+		KeyspaceID:         summary.KeyspaceID,
+		JobID:              summary.JobID,
+		PhysicalTableID:    summary.PhysicalTableID,
+		IndexID:            summary.IndexID,
+		BaseSnapshotTS:     summary.BaseSnapshotTS,
+		PutChunks:          summary.PutChunks,
+		PutBytes:           summary.PutBytes,
+		BuildShards:        buildShards,
+	}
+	meta, err := sm.Marshal()
+	if err != nil {
+		return err
+	}
+	subtask.Meta = meta
+	return nil
+}
+
+func (r *readIndexStepExecutor) finishedSPFreshBuildShards(
+	summary ingest.SPFreshBuildReadSummary,
+) ([]SPFreshBuildShardOwner, error) {
+	if summary.PutChunks == 0 && summary.PutBytes == 0 {
+		return nil, nil
+	}
+	if len(summary.BuildShards) == 0 {
+		return nil, errors.Errorf(
+			"SPFresh build %s read subtask %d wrote %d chunks but has no shard owners",
+			summary.IndexBuildID, summary.ReadSubtaskOrdinal, summary.PutChunks,
+		)
+	}
+	return cloneSPFreshBuildShardOwners(summary.BuildShards), nil
+}
+
+func singleSPFreshReadIndex(indexes []*model.IndexInfo) (*model.IndexInfo, error) {
+	if len(indexes) != 1 {
+		return nil, errors.New("read-index SPFresh build metadata supports one SPFresh index and no other indexes")
+	}
+	index := indexes[0]
+	if !isSPFreshVectorIndex(index) {
+		return nil, errors.New("read-index SPFresh build metadata requires an SPFresh index")
+	}
+	return index, nil
+}
+
 func (r *readIndexStepExecutor) isGlobalSort() bool {
 	return len(r.cloudStorageURI) > 0
+}
+
+func (r *readIndexStepExecutor) isRemoteSort() bool {
+	return r.remoteSort || r.spfreshRoutePlan != nil
 }
 
 func (r *readIndexStepExecutor) getTableStartEndKey(sm *BackfillSubTaskMeta) (

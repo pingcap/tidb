@@ -20,6 +20,7 @@ go_library(
         "backfilling_merge_sort.go",
         "backfilling_operators.go",
         "backfilling_read_index.go",
+        "backfilling_remote_ingest.go",
         "backfilling_scheduler.go",
         "bdr.go",
         "cluster.go",
@@ -215,6 +216,7 @@ go_test(
     srcs = [
         "attributes_sql_test.go",
         "backfilling_dist_scheduler_test.go",
+        "backfilling_remote_ingest_test.go",
         "backfilling_test.go",
         "bdr_test.go",
         "bench_test.go",

@@ -57,9 +57,11 @@ type chunksState struct {
 type chunkTask struct {
 	// For flush, resp is used to notify the completion of the flush.
 	// For put chunk, resp is used to receive chunkID allocated by chunkSenderLoop.
-	resp  chan uint64
-	flush bool
-	data  []byte
+	resp         chan uint64
+	flush        bool
+	data         []byte
+	onPutSuccess func()
+	err          error
 }
 
 func newChunkTask(data []byte, flush bool) *chunkTask {
@@ -123,10 +125,15 @@ func newChunkSender(ctx context.Context, id uint64, engine *engine, chunksCache 
 }
 
 func (c *chunkSender) putChunk(ctx context.Context, data []byte) (uint64, error) {
+	return c.putChunkWithCallback(ctx, data, nil)
+}
+
+func (c *chunkSender) putChunkWithCallback(ctx context.Context, data []byte, onPutSuccess func()) (uint64, error) {
 	data0 := make([]byte, len(data))
 	copy(data0, data)
 
 	task := newChunkTask(data0, false)
+	task.onPutSuccess = onPutSuccess
 	select {
 	case <-ctx.Done():
 		return 0, ctx.Err()
@@ -165,6 +172,7 @@ func (c *chunkSender) flush(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-task.resp:
+		return task.err
 	case <-c.loopDoneChan:
 		return c.err
 	}
@@ -180,8 +188,29 @@ func (c *chunkSender) getLastChunkID() uint64 {
 	return c.nextChunkID.Load()
 }
 
+func (c *chunkSender) loadState() *chunksState {
+	return c.state.Load().(*chunksState)
+}
+
 func (c *chunkSender) getFlushedChunkID() uint64 {
-	return c.state.Load().(*chunksState).FlushedChunkID
+	return c.loadState().FlushedChunkID
+}
+
+func (c *chunkSender) storeState(flushedChunkID, handledChunkID uint64) {
+	c.state.Store(&chunksState{
+		FlushedChunkID: flushedChunkID,
+		HandledChunkID: handledChunkID,
+	})
+}
+
+func (c *chunkSender) cleanChunkCache(state *chunksState, flushedChunkID uint64) {
+	for chunkID := state.FlushedChunkID + 1; chunkID <= flushedChunkID; chunkID++ {
+		if err := c.chunksCache.clean(chunkID); err != nil {
+			c.e.logger.Info("failed to clean chunk cache",
+				zap.Uint64("chunkID", chunkID),
+				zap.Error(err))
+		}
+	}
 }
 
 func (c *chunkSender) chunkSenderLoop(ctx context.Context) {
@@ -217,18 +246,25 @@ func (c *chunkSender) chunkSenderLoop(ctx context.Context) {
 						zap.Error(c.err))
 					return
 				}
+				if task.onPutSuccess != nil {
+					task.onPutSuccess()
+				}
 			} else {
-				c.err = c.sendFlushToRemote(ctx)
-				if c.err != nil {
+				if err := c.sendFlushToRemote(ctx); err != nil {
 					c.e.logger.Error("flush chunk error",
 						zap.Uint64("sender", c.id),
-						zap.Error(c.err))
-					return
+						zap.Error(err))
+					task.err = err
+					task.done(0)
+					continue
 				}
 				task.done(0)
 			}
 		case <-ticker.C:
 			// Periodically send empty chunks to update the flushed chunkID.
+			if c.e.taskType != taskTypeLoadData {
+				continue
+			}
 			if c.getFlushedChunkID() == c.getLastChunkID() {
 				continue
 			}
@@ -244,6 +280,9 @@ func (c *chunkSender) chunkSenderLoop(ctx context.Context) {
 }
 
 func (c *chunkSender) putEmptyChunk(ctx context.Context) error {
+	if c.e.taskType != taskTypeLoadData {
+		return fmt.Errorf("putEmptyChunk is not supported for task type %v", c.e.taskType)
+	}
 	chunk := &chunk{id: c.getLastChunkID(), data: nil}
 	return c.putChunkToRemote(ctx, chunk)
 }
@@ -257,38 +296,56 @@ func (c *chunkSender) putChunkToRemote(ctx context.Context, chunk *chunk) error 
 		}
 	}
 
-	url := fmt.Sprintf("%s/load_data?cluster_id=%d&task_id=%s&writer_id=%d&chunk_id=%d",
-		c.e.addr, c.e.clusterID, c.e.loadDataTaskID, c.id, chunk.id)
-
-	data, err := sendRequest(ctx, c.httpClient, "PUT", url, chunk.data, c.e.retryCounter)
+	result, err := c.sendPutChunk(ctx, chunk.id, chunk.data)
 	if err != nil {
 		return err
 	}
-	result := new(PutChunkResult)
-	err = json.Unmarshal(data, result)
-	if err != nil {
-		return err
-	}
-
-	err = c.handlePutChunkResult(ctx, result, chunk.id)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return c.handlePutChunkResult(ctx, result, chunk.id)
 }
 
-func (c *chunkSender) handlePutChunkResult(ctx context.Context, result *PutChunkResult, expectChunkID uint64) error {
+func (c *chunkSender) sendPutChunk(ctx context.Context, chunkID uint64, data []byte) (*PutChunkResult, error) {
+	path := "/load_data"
+	if c.e.taskType == taskTypeSPFreshBuild {
+		path = "/spfresh/build"
+	}
+	url := fmt.Sprintf("%s%s?cluster_id=%d&task_id=%s&writer_id=%d&chunk_id=%d",
+		c.e.addr, path, c.e.clusterID, c.e.loadDataTaskID, c.id, chunkID)
+	body, err := sendLongOwnerBoundRequest(ctx, c.httpClient, "PUT", url, data, c.e.retryCounter)
+	if err != nil {
+		return nil, err
+	}
+	result := new(PutChunkResult)
+	err = json.Unmarshal(body, result)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *chunkSender) checkPutChunkTaskState(result *PutChunkResult) (bool, error) {
 	if result.Canceled {
 		c.e.logger.Error("failed to put chunk, task is canceled",
 			zap.String("error", result.Error))
-		return ErrTaskCanceled
+		return false, ErrTaskCanceled
 	}
 
 	if result.Finished {
 		c.e.logger.Error("failed to put chunk, task is finished",
 			zap.String("error", result.Error))
-		return nil
+		return true, nil
+	}
+	if c.e.taskType == taskTypeSPFreshBuild && result.Error != "" {
+		c.e.logger.Error("failed to put SPFresh build chunk",
+			zap.String("error", result.Error))
+		return false, fmt.Errorf("failed to put SPFresh build chunk: %s", result.Error)
+	}
+	return false, nil
+}
+
+func (c *chunkSender) handlePutChunkResult(ctx context.Context, result *PutChunkResult, expectChunkID uint64) error {
+	done, err := c.checkPutChunkTaskState(result)
+	if err != nil || done {
+		return err
 	}
 
 	if result.HandledChunkID != expectChunkID {
@@ -300,9 +357,6 @@ func (c *chunkSender) handlePutChunkResult(ctx context.Context, result *PutChunk
 
 		nextChunkID := result.HandledChunkID + 1
 		for nextChunkID <= expectChunkID {
-			url := fmt.Sprintf("%s/load_data?cluster_id=%d&task_id=%s&writer_id=%d&chunk_id=%d",
-				c.e.addr, c.e.clusterID, c.e.loadDataTaskID, c.id, nextChunkID)
-
 			buf, err := c.chunksCache.get(nextChunkID)
 			if err != nil {
 				return err
@@ -311,54 +365,73 @@ func (c *chunkSender) handlePutChunkResult(ctx context.Context, result *PutChunk
 				zap.Uint64("sender", c.id),
 				zap.Uint64("chunkID", nextChunkID))
 
-			data, err := sendRequest(ctx, c.httpClient, "PUT", url, buf, c.e.retryCounter)
+			result, err = c.sendPutChunk(ctx, nextChunkID, buf)
 			if err != nil {
 				return err
 			}
-			result = new(PutChunkResult)
-			err = json.Unmarshal(data, result)
-			if err != nil {
+			done, err = c.checkPutChunkTaskState(result)
+			if err != nil || done {
 				return err
-			}
-			if result.Canceled {
-				c.e.logger.Error("failed to put chunk, task is canceled",
-					zap.String("error", result.Error))
-				return ErrTaskCanceled
-			}
-			if result.Finished {
-				c.e.logger.Error("failed to put chunk, task is finished",
-					zap.String("error", result.Error))
-				return nil
 			}
 			nextChunkID = result.HandledChunkID + 1
 		}
 	}
 
-	state := c.state.Load().(*chunksState)
-	lastFlushedChunkID := state.FlushedChunkID + 1
-	for lastFlushedChunkID <= result.FlushedChunkID {
-		err := c.chunksCache.clean(lastFlushedChunkID)
-		if err != nil {
-			c.e.logger.Info("failed to clean chunk cache",
-				zap.Uint64("chunkID", lastFlushedChunkID),
-				zap.Error(err))
-		}
-		lastFlushedChunkID += 1
+	state := c.loadState()
+	handledChunkID := max(state.HandledChunkID, result.HandledChunkID)
+	if c.e.taskType == taskTypeSPFreshBuild {
+		// SPFresh build PUT reports in-memory ingest progress. Only POST flush
+		// forces a checkpoint, so keep cached chunks until flush commits them.
+		c.storeState(state.FlushedChunkID, handledChunkID)
+		return nil
 	}
 
-	c.state.Store(&chunksState{
-		FlushedChunkID: result.FlushedChunkID,
-		HandledChunkID: result.HandledChunkID,
-	})
+	flushedChunkID := max(state.FlushedChunkID, result.FlushedChunkID)
+	c.cleanChunkCache(state, flushedChunkID)
+	c.storeState(flushedChunkID, handledChunkID)
+	return nil
+}
+
+func (c *chunkSender) resendChunks(ctx context.Context, startChunkID, endChunkID uint64) error {
+	if startChunkID == 0 {
+		startChunkID = 1
+	}
+	for chunkID := startChunkID; chunkID <= endChunkID; {
+		buf, err := c.chunksCache.get(chunkID)
+		if err != nil {
+			return err
+		}
+		c.e.logger.Info("retry to put chunk",
+			zap.Uint64("sender", c.id),
+			zap.Uint64("chunkID", chunkID))
+
+		result, err := c.sendPutChunk(ctx, chunkID, buf)
+		if err != nil {
+			return err
+		}
+		if err := c.handlePutChunkResult(ctx, result, chunkID); err != nil {
+			return err
+		}
+		nextChunkID := result.HandledChunkID + 1
+		if nextChunkID <= chunkID {
+			nextChunkID = chunkID + 1
+		}
+		chunkID = nextChunkID
+	}
 	return nil
 }
 
 func (c *chunkSender) sendFlushToRemote(ctx context.Context) error {
 	for {
+		lastChunkID := c.getLastChunkID()
 		url := fmt.Sprintf("%s/load_data?cluster_id=%d&task_id=%s&flush=true&writer_id=%d",
 			c.e.addr, c.e.clusterID, c.e.loadDataTaskID, c.id)
+		if c.e.taskType == taskTypeSPFreshBuild {
+			url = fmt.Sprintf("%s/spfresh/build?cluster_id=%d&task_id=%s&flush=true&writer_id=%d&target_chunk_id=%d",
+				c.e.addr, c.e.clusterID, c.e.loadDataTaskID, c.id, lastChunkID)
+		}
 
-		data, err := sendRequest(ctx, c.httpClient, "POST", url, nil, c.e.retryCounter)
+		data, err := sendLongOwnerBoundRequest(ctx, c.httpClient, "POST", url, nil, c.e.retryCounter)
 		if err != nil {
 			c.e.logger.Error("failed to flush", zap.Error(err))
 			return err
@@ -370,38 +443,40 @@ func (c *chunkSender) sendFlushToRemote(ctx context.Context) error {
 			return err
 		}
 
-		if result.Canceled || result.Error != "" {
+		if result.Canceled {
+			c.e.logger.Error("failed to flush, task is canceled",
+				zap.String("error", result.Error))
+			return ErrTaskCanceled
+		}
+		if result.Error != "" {
 			c.e.logger.Error("failed to flush",
-				zap.Bool("canceled", result.Canceled),
 				zap.String("error", result.Error))
 			return ErrFlushRemoteWorker
 		}
 
 		if result.Finished {
-			c.e.logger.Info("loadDataTask finished", zap.String("taskID", c.e.loadDataTaskID))
+			c.e.logger.Info("remote task finished", zap.String("taskID", c.e.loadDataTaskID))
 			return nil
 		}
 
 		// make sure all chunks are flushed
 		flushedChunkID := result.FlushedChunkIDs[c.id]
-		if flushedChunkID == c.getLastChunkID() {
+		if flushedChunkID >= lastChunkID {
 			// all chunks are flushed, clean cache and update state
-			state := c.state.Load().(*chunksState)
-			lastFlushedChunkID := state.FlushedChunkID + 1
-			for lastFlushedChunkID <= flushedChunkID {
-				c.chunksCache.clean(lastFlushedChunkID)
-				lastFlushedChunkID += 1
-			}
-			state.FlushedChunkID = flushedChunkID
-
-			c.state.Store(state)
+			state := c.loadState()
+			committedChunkID := min(flushedChunkID, lastChunkID)
+			c.cleanChunkCache(state, committedChunkID)
+			c.storeState(committedChunkID, max(state.HandledChunkID, committedChunkID))
 			return nil
 		}
 
 		// the flushed chunkID is not equal to the last sent chunkID,
 		// because the remote worker may restart, retry to put chunk.
-		err = c.putEmptyChunk(ctx)
-		if err != nil {
+		if c.e.taskType == taskTypeSPFreshBuild {
+			if err = c.resendChunks(ctx, flushedChunkID+1, lastChunkID); err != nil {
+				return err
+			}
+		} else if err = c.putEmptyChunk(ctx); err != nil {
 			return err
 		}
 	}

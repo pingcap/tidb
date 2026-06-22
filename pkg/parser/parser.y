@@ -766,6 +766,7 @@ type likeEscapeSpec struct {
 	value                      "VALUE"
 	variables                  "VARIABLES"
 	vectorType                 "VECTOR"
+	vectorIndexParam           "VECTOR_INDEX_PARAM"
 	view                       "VIEW"
 	visible                    "VISIBLE"
 	wait                       "WAIT"
@@ -840,6 +841,7 @@ type likeEscapeSpec struct {
 	metadata              "METADATA"
 	min                   "MIN"
 	hnsw                  "HNSW"
+	spfresh               "SPFRESH"
 	next_row_id           "NEXT_ROW_ID"
 	now                   "NOW"
 	optRuleBlacklist      "OPT_RULE_BLACKLIST"
@@ -2933,6 +2935,15 @@ AlterTableSpec:
 			Tp:         ast.AlterTableIndexInvisible,
 			IndexName:  model.NewCIStr($3),
 			Visibility: $4.(ast.IndexVisibility),
+		}
+	}
+|	"ALTER" "INDEX" Identifier "SET" "VECTOR_INDEX_PARAM" stringLit
+	{
+		param := $6
+		$$ = &ast.AlterTableSpec{
+			Tp:               ast.AlterTableSetVectorIndexParam,
+			IndexName:        model.NewCIStr($3),
+			VectorIndexParam: &param,
 		}
 	}
 // 	Support caching or non-caching a table in memory for tidb, It can be found in the official Oracle document, see: https://docs.oracle.com/database/121/SQLRF/statements_3001.htm
@@ -6958,6 +6969,8 @@ IndexOptionList:
 				opt1.PrimaryKeyTp = opt2.PrimaryKeyTp
 			} else if opt2.AddColumnarReplicaOnDemand > 0 {
 				opt1.AddColumnarReplicaOnDemand = opt2.AddColumnarReplicaOnDemand
+			} else if opt2.VectorIndexParam != nil {
+				opt1.VectorIndexParam = opt2.VectorIndexParam
 			} else if opt2.Global {
 				opt1.Global = true
 			}
@@ -6994,6 +7007,13 @@ IndexOption:
 	{
 		$$ = &ast.IndexOption{
 			Comment: $2,
+		}
+	}
+|	"VECTOR_INDEX_PARAM" stringLit
+	{
+		param := $2
+		$$ = &ast.IndexOption{
+			VectorIndexParam: &param,
 		}
 	}
 |	IndexInvisible
@@ -7090,6 +7110,10 @@ IndexTypeName:
 |	"HNSW"
 	{
 		$$ = model.IndexTypeHNSW
+	}
+|	"SPFRESH"
+	{
+		$$ = model.IndexTypeSPFresh
 	}
 
 IndexInvisible:
@@ -7518,6 +7542,7 @@ UnReservedKeyword:
 |	"OLTP_WRITE_ONLY"
 |	"VECTOR"
 |	"COLUMNAR"
+|	"VECTOR_INDEX_PARAM"
 |	"TPCH_10"
 |	"WITH_SYS_TABLE"
 |	"WAIT_TIFLASH_READY"
@@ -7637,6 +7662,7 @@ NotKeywordToken:
 |	"GET_FORMAT"
 |	"GROUP_CONCAT"
 |	"HNSW"
+|	"SPFRESH"
 |	"INPLACE"
 |	"INSTANT"
 |	"INTERNAL"

@@ -1,0 +1,17 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "tikvapi",
+    srcs = ["endpoints.go"],
+    importpath = "github.com/pingcap/tidb/pkg/util/tikvapi",
+    visibility = ["//visibility:public"],
+    deps = ["//pkg/util"],
+)
+
+go_test(
+    name = "tikvapi_test",
+    timeout = "short",
+    srcs = ["endpoints_test.go"],
+    embed = [":tikvapi"],
+    deps = ["@com_github_stretchr_testify//require"],
+)

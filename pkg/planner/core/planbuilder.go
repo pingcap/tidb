@@ -1865,6 +1865,13 @@ func (b *PlanBuilder) buildPrepare(x *ast.PrepareStmt) base.Plan {
 	return p
 }
 
+func rejectSPFreshAdminIndex(idxInfo *model.IndexInfo, indexName, adminOp string) error {
+	if idxInfo == nil || !idxInfo.IsSPFreshIndex() {
+		return nil
+	}
+	return errors.Errorf("SPFresh index %q is not supported for %s", indexName, adminOp)
+}
+
 func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.Plan, error) {
 	var ret base.Plan
 	var err error
@@ -1876,11 +1883,19 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 		}
 	case ast.AdminRecoverIndex:
 		tnW := b.resolveCtx.GetTableName(as.Tables[0])
+		idxInfo := tnW.TableInfo.FindIndexByName(strings.ToLower(as.Index))
+		if err := rejectSPFreshAdminIndex(idxInfo, as.Index, "admin recover index"); err != nil {
+			return nil, err
+		}
 		p := &RecoverIndex{Table: tnW, IndexName: as.Index}
 		p.setSchemaAndNames(buildRecoverIndexFields())
 		ret = p
 	case ast.AdminCleanupIndex:
 		tnW := b.resolveCtx.GetTableName(as.Tables[0])
+		idxInfo := tnW.TableInfo.FindIndexByName(strings.ToLower(as.Index))
+		if err := rejectSPFreshAdminIndex(idxInfo, as.Index, "admin cleanup index"); err != nil {
+			return nil, err
+		}
 		p := &CleanupIndex{Table: tnW, IndexName: as.Index}
 		p.setSchemaAndNames(buildCleanupIndexFields())
 		ret = p
@@ -2175,6 +2190,9 @@ func (b *PlanBuilder) buildPhysicalIndexLookUpReaders(ctx context.Context, dbNam
 			// Skip checking clustered index.
 			continue
 		}
+		if idxInfo.IsSPFreshIndex() {
+			continue
+		}
 		if idxInfo.State != model.StatePublic {
 			logutil.Logger(ctx).Info("build physical index lookup reader, the index isn't public",
 				zap.String("index", idxInfo.Name.O),
@@ -2259,6 +2277,9 @@ func (b *PlanBuilder) buildAdminCheckTable(ctx context.Context, as *ast.AdminStm
 		if idx.Meta().State != model.StatePublic {
 			return nil, errors.Errorf("index %s state %s isn't public", as.Index, idx.Meta().State)
 		}
+		if err := rejectSPFreshAdminIndex(idx.Meta(), as.Index, "admin check index"); err != nil {
+			return nil, err
+		}
 		p.CheckIndex = true
 		readerPlans, indexInfos, err = b.buildPhysicalIndexLookUpReaders(ctx, tblName.Schema, tbl, []table.Index{idx})
 	} else {
@@ -2279,6 +2300,7 @@ func (b *PlanBuilder) buildAdminCheckTable(ctx context.Context, as *ast.AdminStm
 func (b *PlanBuilder) buildCheckIndexSchema(tn *ast.TableName, indexName string) (*expression.Schema, types.NameSlice, error) {
 	schema := expression.NewSchema()
 	var names types.NameSlice
+	originalIndexName := indexName
 	indexName = strings.ToLower(indexName)
 	tnW := b.resolveCtx.GetTableName(tn)
 	indicesInfo := tnW.TableInfo.Indices
@@ -2286,6 +2308,9 @@ func (b *PlanBuilder) buildCheckIndexSchema(tn *ast.TableName, indexName string)
 	for _, idxInfo := range indicesInfo {
 		if idxInfo.Name.L != indexName {
 			continue
+		}
+		if err := rejectSPFreshAdminIndex(idxInfo, originalIndexName, "admin check index range"); err != nil {
+			return nil, nil, err
 		}
 		for _, idxCol := range idxInfo.Columns {
 			col := cols[idxCol.Offset]
@@ -2478,7 +2503,7 @@ func (b *PlanBuilder) getMustAnalyzedColumns(tbl *resolve.TableNameW, cols *calc
 				// for an index in state WriteReorg, we can only analyze it under variable EnableDDLAnalyze is on.
 				indexStateAnalyzable := idx.State == model.StatePublic ||
 					(idx.State == model.StateWriteReorganization && b.ctx.GetSessionVars().EnableDDLAnalyzeExecOpt)
-				if idx.MVIndex || idx.IsColumnarIndex() || !indexStateAnalyzable {
+				if idx.MVIndex || !handleutil.IsIndexSupportedForAnalyze(idx) || !indexStateAnalyzable {
 					continue
 				}
 				for _, idxCol := range idx.Columns {
@@ -2764,20 +2789,16 @@ func getModifiedIndexesInfoForAnalyze(
 		if !indexStateAnalyzable {
 			continue
 		}
+		if !handleutil.IsIndexSupportedForAnalyze(originIdx) {
+			appendUnsupportedAnalyzeIndexWarning(sCtx, originIdx)
+			continue
+		}
 		if handleutil.IsSpecialGlobalIndex(originIdx, tblInfo) {
 			specialGlobalIdxsInfo = append(specialGlobalIdxsInfo, originIdx)
 			continue
 		}
 		if originIdx.MVIndex {
 			independentIdxsInfo = append(independentIdxsInfo, originIdx)
-			continue
-		}
-		if originIdx.VectorInfo != nil {
-			sCtx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing vector index is not supported, skip %s", originIdx.Name.L))
-			continue
-		}
-		if originIdx.IsColumnarIndex() {
-			sCtx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing columnar index is not supported, skip %s", originIdx.Name.L))
 			continue
 		}
 		if allColumns {
@@ -2794,6 +2815,14 @@ func getModifiedIndexesInfoForAnalyze(
 		idxsInfo = append(idxsInfo, idx)
 	}
 	return idxsInfo, independentIdxsInfo, specialGlobalIdxsInfo
+}
+
+func appendUnsupportedAnalyzeIndexWarning(sCtx base.PlanContext, idx *model.IndexInfo) {
+	indexKind := "columnar"
+	if idx.VectorInfo != nil {
+		indexKind = "vector"
+	}
+	sCtx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing %s index is not supported, skip %s", indexKind, idx.Name.L))
 }
 
 // filterSkipColumnTypes filters out columns whose types are in the skipTypes list.
@@ -3258,8 +3287,8 @@ func (b *PlanBuilder) buildAnalyzeTable(as *ast.AnalyzeTableStmt, opts map[ast.A
 				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing multi-valued indexes is not supported, skip %s", idx.Name.L))
 				continue
 			}
-			if idx.IsColumnarIndex() {
-				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing columnar index is not supported, skip %s", idx.Name.L))
+			if !handleutil.IsIndexSupportedForAnalyze(idx) {
+				appendUnsupportedAnalyzeIndexWarning(b.ctx, idx)
 				continue
 			}
 			p.IdxTasks = append(p.IdxTasks, generateIndexTasks(idx, as, tnW.TableInfo, partitionNames, physicalIDs, version)...)
@@ -3338,8 +3367,8 @@ func (b *PlanBuilder) buildAnalyzeIndex(as *ast.AnalyzeTableStmt, opts map[ast.A
 			b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing multi-valued indexes is not supported, skip %s", idx.Name.L))
 			continue
 		}
-		if idx.IsColumnarIndex() {
-			b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing columnar index is not supported, skip %s", idx.Name.L))
+		if !handleutil.IsIndexSupportedForAnalyze(idx) {
+			appendUnsupportedAnalyzeIndexWarning(b.ctx, idx)
 			continue
 		}
 		p.IdxTasks = append(p.IdxTasks, generateIndexTasks(idx, as, tblInfo, names, physicalIDs, version)...)
@@ -3372,8 +3401,8 @@ func (b *PlanBuilder) buildAnalyzeAllIndex(as *ast.AnalyzeTableStmt, opts map[as
 				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing multi-valued indexes is not supported, skip %s", idx.Name.L))
 				continue
 			}
-			if idx.IsColumnarIndex() {
-				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing columnar index is not supported, skip %s", idx.Name.L))
+			if !handleutil.IsIndexSupportedForAnalyze(idx) {
+				appendUnsupportedAnalyzeIndexWarning(b.ctx, idx)
 				continue
 			}
 

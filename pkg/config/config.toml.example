@@ -99,6 +99,9 @@ skip-register-to-dashboard = false
 # See PingCAP privacy policy for details: https://pingcap.com/en/privacy-policy/
 enable-telemetry = false
 
+# TiKV API service worker endpoints for remote backend and SPFresh APIs.
+# tikv-api-service-addrs = ["http://127.0.0.1:19000"]
+
 # deprecate-integer-display-length is used to be compatible with MySQL 8.0 in which the integer declared with display length will be returned with
 # a warning like `Integer display width is deprecated and will be removed in a future release`.
 deprecate-integer-display-length = true

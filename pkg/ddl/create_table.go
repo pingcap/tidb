@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/backend/remote"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
@@ -49,8 +50,10 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/set"
+	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
 )
 
@@ -246,9 +249,139 @@ func (w *worker) onCreateTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 		return ver, errors.Trace(err)
 	}
 
+	if err = bootstrapInlineSPFreshIndexesOnCreateTable(tbInfo, job, jobCtx); err != nil {
+		return ver, errors.Trace(err)
+	}
+
 	// Finish this job.
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tbInfo)
 	return ver, errors.Trace(err)
+}
+
+var bootstrapSPFreshReadyIndexes = func(
+	ctx context.Context,
+	store kv.Storage,
+	workerAddr string,
+	tbInfo *model.TableInfo,
+	indexIDs []int64,
+	baseSnapshotTS uint64,
+) error {
+	if workerAddr == "" {
+		return errors.New("create table SPFresh bootstrap requires TiKV API service address")
+	}
+	targets, err := resolveSPFreshWorkerTargets(ctx, store)
+	if err != nil {
+		return err
+	}
+	return remote.BootstrapReadySPFreshIndexes(
+		ctx,
+		util.InternalHTTPClient(),
+		workerAddr,
+		targets.clusterID,
+		targets.keyspaceID,
+		tbInfo,
+		indexIDs,
+		baseSnapshotTS,
+	)
+}
+
+func bootstrapInlineSPFreshIndexesOnCreateTable(tbInfo *model.TableInfo, job *model.Job, jobCtx *jobContext) error {
+	indexIDs := collectInlineSPFreshVectorIndexes(tbInfo)
+	if len(indexIDs) == 0 {
+		return nil
+	}
+	if jobCtx == nil || jobCtx.store == nil {
+		return errors.New("create table SPFresh bootstrap requires job context store")
+	}
+	if _, ok := jobCtx.store.(tikv.Storage); !ok {
+		return errors.New("create table SPFresh bootstrap requires TiKV storage")
+	}
+	ctx := jobCtx.stepCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return bootstrapInlineSPFreshIndexes(ctx, jobCtx.store, tbInfo, job, indexIDs)
+}
+
+func prepareSPFreshBootstrapJob(job *model.Job) *model.Job {
+	if job == nil {
+		return nil
+	}
+
+	jobCopy := *job
+	if jobCopy.Type != model.ActionAddIndex &&
+		jobCopy.Type != model.ActionAddPrimaryKey &&
+		jobCopy.Type != model.ActionModifyColumn {
+		jobCopy.Type = model.ActionAddIndex
+	}
+
+	var reorgMeta model.DDLReorgMeta
+	if jobCopy.ReorgMeta != nil {
+		reorgMeta = *jobCopy.ReorgMeta
+	}
+	if reorgMeta.Version == 0 {
+		reorgMeta.Version = model.CurrentReorgMetaVersion
+	}
+	jobCopy.ReorgMeta = &reorgMeta
+
+	return &jobCopy
+}
+
+func bootstrapInlineSPFreshIndexes(
+	ctx context.Context,
+	store kv.Storage,
+	tbInfo *model.TableInfo,
+	job *model.Job,
+	indexIDs []int64,
+) (err error) {
+	if len(indexIDs) == 0 {
+		return nil
+	}
+	job = prepareSPFreshBootstrapJob(job)
+	if job == nil {
+		return errors.New("create table SPFresh bootstrap requires job metadata")
+	}
+	baseSnapshotTS := job.RealStartTS
+	if tbInfo.UpdateTS != 0 {
+		baseSnapshotTS = tbInfo.UpdateTS
+	}
+	if !config.EnableRemoteBackend() {
+		return dbterror.ErrUnsupportedIndexType.FastGen("SPFresh vector index requires remote backend; set tikv-api-service-addrs")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	failpoint.Inject("MockBootstrapInlineSPFreshIndexes", func(val failpoint.Value) {
+		if val.(bool) {
+			failpoint.Return(nil)
+		}
+	})
+	workerAddr, err := selectSPFreshBootstrapOwnerForTable(store, tbInfo, indexIDs)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(bootstrapSPFreshReadyIndexes(
+		ctx,
+		store,
+		workerAddr,
+		tbInfo,
+		indexIDs,
+		baseSnapshotTS,
+	))
+}
+
+func collectInlineSPFreshVectorIndexes(tbInfo *model.TableInfo) []int64 {
+	if tbInfo == nil {
+		return nil
+	}
+	indexIDs := make([]int64, 0, len(tbInfo.Indices))
+	for _, idx := range tbInfo.Indices {
+		if !isSPFreshVectorIndex(idx) {
+			continue
+		}
+		indexIDs = append(indexIDs, idx.ID)
+	}
+	return indexIDs
 }
 
 func (w *worker) createTableWithForeignKeys(jobCtx *jobContext, job *model.Job, args *model.CreateTableArgs) (ver int64, err error) {
@@ -288,6 +421,9 @@ func (w *worker) createTableWithForeignKeys(jobCtx *jobContext, job *model.Job, 
 		createTableEvent := notifier.NewCreateTableEvent(tbInfo)
 		err = asyncNotifyEvent(jobCtx, createTableEvent, job, noSubJob, w.sess)
 		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		if err = bootstrapInlineSPFreshIndexesOnCreateTable(tbInfo, job, jobCtx); err != nil {
 			return ver, errors.Trace(err)
 		}
 
@@ -346,6 +482,13 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 		createTableEvent := notifier.NewCreateTableEvent(tableInfos[i])
 		err = asyncNotifyEvent(jobCtx, createTableEvent, job, int64(i), w.sess)
 		if err != nil {
+			return ver, errors.Trace(err)
+		}
+	}
+	for i := range tableInfos {
+		stubJob.TableID = tableInfos[i].ID
+		if err = bootstrapInlineSPFreshIndexesOnCreateTable(tableInfos[i], stubJob, jobCtx); err != nil {
+			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
 	}
@@ -707,6 +850,9 @@ func checkTableInfoValidExtra(ec errctx.Context, store kv.Storage, dbName pmodel
 		return errors.Trace(err)
 	}
 	if err := checkGlobalIndexes(ec, tbInfo); err != nil {
+		return errors.Trace(err)
+	}
+	if err := checkTableInfoForSPFreshVectorIndex(tbInfo); err != nil {
 		return errors.Trace(err)
 	}
 	if err := checkColumnarIndexIfNeedTiFlashReplica(store, dbName, tbInfo); err != nil {
@@ -1156,7 +1302,8 @@ func setEmptyConstraintName(namesMap map[string]bool, constr *ast.Constraint) {
 		var colName string
 		for _, keyPart := range constr.Keys {
 			if keyPart.Expr != nil {
-				colName = getAnonymousIndexPrefix(constr.Option != nil && constr.Option.Tp == pmodel.IndexTypeVector)
+				isVector := constr.Tp == ast.ConstraintVector || (constr.Option != nil && constr.Option.Tp == pmodel.IndexTypeVector)
+				colName = getAnonymousIndexPrefix(isVector)
 			}
 		}
 		if colName == "" {
@@ -1417,7 +1564,7 @@ func BuildTableInfo(
 	for _, constr := range constraints {
 		var hiddenCols []*model.ColumnInfo
 		shardIndexVersion := model.ShardIndexVersionLegacy
-		if constr.Tp != ast.ConstraintColumnar {
+		if constr.Tp != ast.ConstraintColumnar && constr.Tp != ast.ConstraintVector {
 			// Build hidden columns if necessary.
 			hiddenCols, shardIndexVersion, err = buildHiddenColumnInfoWithCheck(ctx, constr.Keys, pmodel.NewCIStr(constr.Name), tbInfo, tblColumns, isUniqueIndexConstraint(constr.Tp))
 			if err != nil {
@@ -1499,6 +1646,9 @@ func BuildTableInfo(
 			indexName = mysql.PrimaryKeyName
 		case ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex:
 			unique = true
+		case ast.ConstraintVector:
+			// SPFresh VECTOR INDEX is stored in KV layer (non-columnar).
+			// Keep ColumnarIndexType as NA to avoid TiFlash-specific behavior.
 		case ast.ConstraintColumnar:
 			switch constr.Option.Tp {
 			case pmodel.IndexTypeVector:

@@ -16,6 +16,8 @@ package model
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -36,10 +38,7 @@ const (
 	DistanceMetricL2 DistanceMetric = "L2"
 	// DistanceMetricCosine is cosine distance.
 	DistanceMetricCosine DistanceMetric = "COSINE"
-	// DistanceMetricInnerProduct is inner product.
-	// Currently this distance metric is not supported. It is placed here only for
-	// reminding what's the desired naming convension (UPPER_UNDER_SCORE) if this
-	// is going to be implemented.
+	// DistanceMetricInnerProduct is negative inner product distance.
 	DistanceMetricInnerProduct DistanceMetric = "INNER_PRODUCT"
 
 	// changingIndexPrefix the prefix is used to initialize new index name created in modify column.
@@ -92,29 +91,173 @@ type VectorIndexKind string
 const (
 	// VectorIndexKindHNSW is HNSW index.
 	VectorIndexKindHNSW VectorIndexKind = "HNSW"
+	// VectorIndexKindSPFresh is SPFresh index.
+	VectorIndexKindSPFresh VectorIndexKind = "SPFresh"
 )
 
-// IndexableFnNameToDistanceMetric maps a distance function name to the distance metric.
-// Only indexable distance functions should be listed here!
+// IndexableFnNameToDistanceMetric maps an indexable distance function name to
+// the persisted distance metric. Use VectorIndexDistanceMetricByFnName when
+// the target vector index kind is known.
 var IndexableFnNameToDistanceMetric = map[string]DistanceMetric{
-	ast.VecCosineDistance: DistanceMetricCosine,
-	ast.VecL2Distance:     DistanceMetricL2,
+	ast.VecCosineDistance:       DistanceMetricCosine,
+	ast.VecL2Distance:           DistanceMetricL2,
+	ast.VecNegativeInnerProduct: DistanceMetricInnerProduct,
 }
 
 // IndexableDistanceMetricToFnName maps a distance metric to the distance function name.
 var IndexableDistanceMetricToFnName = map[DistanceMetric]string{
-	DistanceMetricCosine: ast.VecCosineDistance,
-	DistanceMetricL2:     ast.VecL2Distance,
+	DistanceMetricCosine:       ast.VecCosineDistance,
+	DistanceMetricL2:           ast.VecL2Distance,
+	DistanceMetricInnerProduct: ast.VecNegativeInnerProduct,
+}
+
+// VectorIndexDistanceMetricByFnName returns the vector distance metric for a
+// distance function under the target vector index kind.
+func VectorIndexDistanceMetricByFnName(kind VectorIndexKind, fnName string) (DistanceMetric, bool) {
+	metric, ok := IndexableFnNameToDistanceMetric[fnName]
+	if ok && kind == VectorIndexKindHNSW && metric == DistanceMetricInnerProduct {
+		return metric, false
+	}
+	return metric, ok
 }
 
 // VectorIndexInfo is the information of vector index of a column.
 type VectorIndexInfo struct {
-	// Kind is the kind of vector index. Currently only HNSW is supported.
+	// Kind is the kind of vector index.
 	Kind VectorIndexKind `json:"kind"`
 	// Dimension is the dimension of the vector.
 	Dimension uint64 `json:"dimension"`
 	// DistanceMetric is the distance metric used by the index.
 	DistanceMetric DistanceMetric `json:"distance_metric"`
+	// SearchConfig is the search-time configuration for SPFresh vector indexes.
+	SearchConfig *SPFreshVectorSearchConfig `json:"search_config,omitempty"`
+}
+
+// SPFreshVectorSearchConfig is the index-level SPFresh search-time config.
+type SPFreshVectorSearchConfig struct {
+	// SearchBeamSize is sent to TiKV as BaseBeamSize. Zero means unset.
+	SearchBeamSize uint32 `json:"search_beam_size,omitempty"`
+	// OversampleFactor is sent to TiKV as OversampleFactor. Zero means unset.
+	OversampleFactor float64 `json:"oversample_factor,omitempty"`
+	// ReadOnly is sent to TiKV as ReadOnly when non-nil. Nil means unset.
+	ReadOnly *bool `json:"read_only,omitempty"`
+}
+
+const (
+	spfreshVectorSearchParamSearchBeamSize   = "search_beam_size"
+	spfreshVectorSearchParamOversampleFactor = "oversample_factor"
+	spfreshVectorSearchParamReadOnly         = "read_only"
+	maxSPFreshVectorSearchOversampleFactor   = 16
+)
+
+// ParseSPFreshVectorSearchConfig parses a VECTOR_INDEX_PARAM value into
+// structured SPFresh search config. Empty or whitespace-only input clears the
+// config and returns nil.
+func ParseSPFreshVectorSearchConfig(param string) (*SPFreshVectorSearchConfig, error) {
+	param = strings.TrimSpace(param)
+	if param == "" {
+		return nil, nil
+	}
+
+	cfg := &SPFreshVectorSearchConfig{}
+	seen := make(map[string]struct{}, 3)
+	for _, rawItem := range strings.Split(param, ",") {
+		item := strings.TrimSpace(rawItem)
+		if item == "" {
+			return nil, fmt.Errorf("VECTOR_INDEX_PARAM contains an empty item")
+		}
+		rawKey, rawValue, ok := strings.Cut(item, "=")
+		if !ok {
+			return nil, fmt.Errorf("VECTOR_INDEX_PARAM item %q must use key=value syntax", item)
+		}
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		value := strings.TrimSpace(rawValue)
+		if key == "" || value == "" {
+			return nil, fmt.Errorf("VECTOR_INDEX_PARAM item %q must use non-empty key and value", item)
+		}
+		if _, ok := seen[key]; ok {
+			return nil, fmt.Errorf("duplicate VECTOR_INDEX_PARAM key %q", key)
+		}
+		seen[key] = struct{}{}
+
+		switch key {
+		case spfreshVectorSearchParamSearchBeamSize:
+			beamSize, err := strconv.ParseUint(value, 10, 32)
+			if err != nil || beamSize == 0 {
+				return nil, fmt.Errorf("search_beam_size must be an unsigned integer in [1, %d]", uint64(math.MaxUint32))
+			}
+			cfg.SearchBeamSize = uint32(beamSize)
+		case spfreshVectorSearchParamOversampleFactor:
+			oversampleFactor, err := strconv.ParseFloat(value, 64)
+			if err != nil ||
+				math.IsNaN(oversampleFactor) ||
+				math.IsInf(oversampleFactor, 0) ||
+				oversampleFactor < 1 ||
+				oversampleFactor > maxSPFreshVectorSearchOversampleFactor {
+				return nil, fmt.Errorf("oversample_factor must be finite and in [1, %d]", maxSPFreshVectorSearchOversampleFactor)
+			}
+			cfg.OversampleFactor = oversampleFactor
+		case spfreshVectorSearchParamReadOnly:
+			switch value {
+			case "true":
+				readOnly := true
+				cfg.ReadOnly = &readOnly
+			case "false":
+				readOnly := false
+				cfg.ReadOnly = &readOnly
+			default:
+				return nil, fmt.Errorf("read_only must be true or false")
+			}
+		default:
+			return nil, fmt.Errorf("unknown VECTOR_INDEX_PARAM key %q", key)
+		}
+	}
+
+	if cfg.IsEmpty() {
+		return nil, nil
+	}
+	return cfg, nil
+}
+
+// Clone returns a deep copy of cfg.
+func (cfg *SPFreshVectorSearchConfig) Clone() *SPFreshVectorSearchConfig {
+	if cfg == nil {
+		return nil
+	}
+	cloned := *cfg
+	if cfg.ReadOnly != nil {
+		readOnly := *cfg.ReadOnly
+		cloned.ReadOnly = &readOnly
+	}
+	return &cloned
+}
+
+// IsEmpty returns true when no SPFresh search config fields are set.
+func (cfg *SPFreshVectorSearchConfig) IsEmpty() bool {
+	return cfg == nil ||
+		(cfg.SearchBeamSize == 0 &&
+			cfg.OversampleFactor == 0 &&
+			cfg.ReadOnly == nil)
+}
+
+// String returns the canonical VECTOR_INDEX_PARAM string for cfg.
+func (cfg *SPFreshVectorSearchConfig) String() string {
+	if cfg.IsEmpty() {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if cfg.SearchBeamSize != 0 {
+		parts = append(parts, fmt.Sprintf("%s=%d", spfreshVectorSearchParamSearchBeamSize, cfg.SearchBeamSize))
+	}
+	if cfg.OversampleFactor != 0 {
+		parts = append(parts, fmt.Sprintf("%s=%s",
+			spfreshVectorSearchParamOversampleFactor,
+			strconv.FormatFloat(cfg.OversampleFactor, 'f', -1, 64)))
+	}
+	if cfg.ReadOnly != nil {
+		parts = append(parts, fmt.Sprintf("%s=%t", spfreshVectorSearchParamReadOnly, *cfg.ReadOnly))
+	}
+	return strings.Join(parts, ",")
 }
 
 // IndexInfo provides meta data describing a DB index.
@@ -128,7 +271,7 @@ type IndexInfo struct {
 	State         SchemaState              `json:"state"`
 	BackfillState BackfillState            `json:"backfill_state"`
 	Comment       string                   `json:"comment"`         // Comment
-	Tp            model.IndexType          `json:"index_type"`      // Index type: Btree, Hash, Rtree or HNSW
+	Tp            model.IndexType          `json:"index_type"`      // Index type: Btree, Hash, Rtree, HNSW or SPFresh
 	Unique        bool                     `json:"is_unique"`       // Whether the index is unique.
 	Primary       bool                     `json:"is_primary"`      // Whether the index is primary key.
 	Invisible     bool                     `json:"is_invisible"`    // Whether the index is invisible.
@@ -156,6 +299,14 @@ func (index *IndexInfo) Clone() *IndexInfo {
 	ni.Columns = make([]*IndexColumn, len(index.Columns))
 	for i := range index.Columns {
 		ni.Columns[i] = index.Columns[i].Clone()
+	}
+	if index.VectorInfo != nil {
+		ni.VectorInfo = &VectorIndexInfo{
+			Kind:           index.VectorInfo.Kind,
+			Dimension:      index.VectorInfo.Dimension,
+			DistanceMetric: index.VectorInfo.DistanceMetric,
+			SearchConfig:   index.VectorInfo.SearchConfig.Clone(),
+		}
 	}
 	return &ni
 }
@@ -217,10 +368,21 @@ func (index *IndexInfo) IsPublic() bool {
 	return index.State == StatePublic
 }
 
+// IsSPFreshIndex reports whether the index is a remote SPFresh vector index.
+func (index *IndexInfo) IsSPFreshIndex() bool {
+	return index.Tp == model.IndexTypeSPFresh &&
+		index.VectorInfo != nil &&
+		index.VectorInfo.Kind == VectorIndexKindSPFresh
+}
+
 // IsColumnarIndex checks whether the index is a columnar index.
 // Columnar index only exists in TiFlash, no actual index data need to be written to KV layer.
 func (index *IndexInfo) IsColumnarIndex() bool {
-	return index.VectorInfo != nil || index.FullTextInfo != nil
+	// SPFresh vector index is not a columnar index; it is stored in KV layer.
+	if index.FullTextInfo != nil || (index.VectorInfo != nil && !index.IsSPFreshIndex()) {
+		return true
+	}
+	return false
 }
 
 // IsTiFlashLocalIndex checks whether the index is stored locally in TiFlash instead of TiKV.
