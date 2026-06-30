@@ -799,6 +799,10 @@ func (do *Domain) Reload() error {
 	do.m.Lock()
 	defer do.m.Unlock()
 
+	return do.reload()
+}
+
+func (do *Domain) reload() error {
 	startTime := time.Now()
 	var version uint64
 	if pkdbrepl.IsStandbyMode() {
@@ -865,6 +869,19 @@ func (do *Domain) Reload() error {
 	}
 
 	return nil
+}
+
+// ResetInfoSchemaForRestart clears in-memory schema state before a TiDBX
+// restart-equivalent reload.
+func (do *Domain) ResetInfoSchemaForRestart() error {
+	do.m.Lock()
+	defer do.m.Unlock()
+
+	// TiDBX keeps serving existing sessions during this restart-equivalent
+	// reload, so the latest InfoSchema must remain visible to readers.
+	do.infoCache.ResetKeepLatest(int(variable.SchemaVersionCacheLimit.Load()))
+	do.SchemaValidator.Reset()
+	return do.reload()
 }
 
 // LogSlowQuery keeps topN recent slow queries in domain.
@@ -1724,11 +1741,17 @@ func (do *Domain) Init(
 	// TODO(lance6716): find a more representative place for subscriber
 	failpoint.InjectCall("afterDDLNotifierCreated", do.ddlNotifier)
 
+	logReplEtcdCli := do.unprefixedEtcdCli
+	if logReplEtcdCli == nil {
+		logReplEtcdCli = do.etcdClient
+	}
+
 	d := do.ddl
 	eBak := do.ddlExecutor
 	do.ddl, do.ddlExecutor = ddl.NewDDL(
 		ctx,
 		ddl.WithEtcdClient(do.etcdClient),
+		ddl.WithLogReplEtcdClient(logReplEtcdCli),
 		ddl.WithStore(do.store),
 		ddl.WithAutoIDClient(do.autoidClient),
 		ddl.WithInfoCache(do.infoCache),
@@ -1753,8 +1776,8 @@ func (do *Domain) Init(
 	// special step for log replication. Must use correct standby mode before any
 	// actions, because TiKV may have inconsistent data and we must use min resolved
 	// TS to read inside standby mode even for the first read.
-	pkdbrepl.InitStandby(do.ctx, do.etcdClient)
-	go pkdbrepl.WatchRestart(do.etcdClient, do.exit, do)
+	pkdbrepl.InitStandby(do.ctx, logReplEtcdCli)
+	go pkdbrepl.WatchRestart(logReplEtcdCli, do.exit, do)
 
 	// step 1: prepare the info/schema syncer which domain reload needed.
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
@@ -1860,7 +1883,11 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	do.wg.Run(do.auditComponentsLoop, "auditComponentsLoop")
 	do.wg.Run(do.requestUnitsWriterLoop, "requestUnitsWriterLoop")
 	do.wg.Run(func() {
-		pkdbrepl.WatchStandby(do.ctx, do.etcdClient)
+		logReplEtcdCli := do.unprefixedEtcdCli
+		if logReplEtcdCli == nil {
+			logReplEtcdCli = do.etcdClient
+		}
+		pkdbrepl.WatchStandby(do.ctx, logReplEtcdCli)
 	}, "WatchStandby")
 	skipRegisterToDashboard := gCfg.SkipRegisterToDashboard
 	if !skipRegisterToDashboard {

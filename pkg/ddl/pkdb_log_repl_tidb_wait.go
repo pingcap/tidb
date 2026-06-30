@@ -12,6 +12,7 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/debugpb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/logreplicationpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
@@ -38,8 +39,6 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
-
-const logReplStateCf = "lr-state"
 
 const replicaClusterIDLabelKey = "replica_cluster_id"
 
@@ -177,11 +176,7 @@ func (j waitRegionsInit) wait(
 	clusterID uint64,
 ) error {
 	cfg := config.GetGlobalConfig()
-	kvCli, err := rawkv.NewClient(
-		runCtx,
-		strings.Split(cfg.Path, ","),
-		cfg.Security.ClusterSecurity(),
-	)
+	kvCli, err := newLogReplStateClient(runCtx, strings.Split(cfg.Path, ","))
 	if err != nil {
 		return err
 	}
@@ -256,11 +251,7 @@ func (w waitDataSync) checkAndWait(ctx context.Context, newJobBytes []byte, last
 
 func (w waitDataSync) wait(runCtx context.Context, sourcePDAddrs []string) error {
 	cfg := config.GetGlobalConfig()
-	cli, err := rawkv.NewClient(
-		runCtx,
-		strings.Split(cfg.Path, ","),
-		cfg.Security.ClusterSecurity(),
-	)
+	cli, err := newLogReplStateClient(runCtx, strings.Split(cfg.Path, ","))
 	if err != nil {
 		return err
 	}
@@ -571,13 +562,17 @@ func getRegionCommitIndexesFromBatch(
 					}
 				}
 
-				raftLocalState := resp.GetRaftLocalState()
-				if raftLocalState == nil || raftLocalState.HardState == nil {
-					return errors.Errorf("region %d got nil raft local state from store %s", task.regionID, storeAddr)
+				commitIndex := resp.GetRaftApplyState().GetAppliedIndex()
+				if commitIndex == 0 {
+					raftLocalState := resp.GetRaftLocalState()
+					if raftLocalState == nil || raftLocalState.HardState == nil {
+						return errors.Errorf("region %d got nil raft local state from store %s", task.regionID, storeAddr)
+					}
+					commitIndex = raftLocalState.GetHardState().GetCommit()
 				}
 				result[task.idx] = regionCommitIndex{
 					region:      batch[task.idx].Meta,
-					commitIndex: raftLocalState.GetHardState().GetCommit(),
+					commitIndex: commitIndex,
 				}
 			}
 			return nil
@@ -589,12 +584,284 @@ func getRegionCommitIndexesFromBatch(
 	return result, nil
 }
 
-type rawKVScanClient interface {
-	Scan(ctx context.Context, startKey, endKey []byte, limit int, options ...rawkv.RawOption) (keys [][]byte, values [][]byte, err error)
-	ReverseScan(ctx context.Context, startKey, endKey []byte, limit int, options ...rawkv.RawOption) (keys [][]byte, values [][]byte, err error)
+type logReplStateScanClient interface {
+	ScanLogReplStates(ctx context.Context, startKey, endKey []byte, limit int) ([]*logreplicationpb.LogReplicationState, error)
 }
 
-func isSynced(ctx context.Context, cli rawKVScanClient, commitIndexes []regionCommitIndex) (bool, error) {
+type logReplStateCleanupClient interface {
+	logReplStateScanClient
+	DeleteLogReplStates(ctx context.Context, startKey, endKey []byte) error
+}
+
+type logReplStateClient struct {
+	pdCli       pd.Client
+	regionCache *tikv.RegionCache
+	dialOptions []grpc.DialOption
+
+	conns map[string]*grpc.ClientConn
+}
+
+func newLogReplStateClient(ctx context.Context, pdAddrs []string) (*logReplStateClient, error) {
+	pdCli, err := pd.NewClientWithContext(ctx, pdAddrs, pkdbPDSecurityOption())
+	if err != nil {
+		return nil, err
+	}
+	dialOptions, err := pkdbDebugDialOptions()
+	if err != nil {
+		pdCli.Close()
+		return nil, err
+	}
+	return &logReplStateClient{
+		pdCli:       pdCli,
+		regionCache: tikv.NewRegionCache(pdCli),
+		dialOptions: dialOptions,
+		conns:       make(map[string]*grpc.ClientConn),
+	}, nil
+}
+
+func (c *logReplStateClient) Close() {
+	c.regionCache.Close()
+	c.pdCli.Close()
+	for _, conn := range c.conns {
+		_ = conn.Close()
+	}
+}
+
+func (c *logReplStateClient) ScanLogReplStates(
+	ctx context.Context,
+	startKey, endKey []byte,
+	limit int,
+) ([]*logreplicationpb.LogReplicationState, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+
+	var states []*logreplicationpb.LogReplicationState
+	scanKey := bytes.Clone(startKey)
+	for len(states) < limit {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		if len(endKey) > 0 && bytes.Compare(scanKey, endKey) >= 0 {
+			break
+		}
+
+		bo, loc, rpcCtx, err := c.locateRegion(ctx, scanKey)
+		if err != nil {
+			logutil.BgLogger().Warn(
+				"log replication state client failed to locate target region, retrying",
+				zap.Error(err),
+				zap.String("startKey", redact.Key(scanKey)),
+			)
+			sleep(ctx, tidbWaitDataSyncScanRetryWaitDuration)
+			continue
+		}
+
+		cli, err := c.client(ctx, rpcCtx.Addr)
+		if err != nil {
+			c.regionCache.OnSendFail(bo, rpcCtx, true, err)
+			logutil.BgLogger().Warn(
+				"log replication state client failed to connect target store, retrying",
+				zap.Error(err),
+				zap.String("storeAddr", rpcCtx.Addr),
+			)
+			sleep(ctx, tidbWaitDataSyncScanRetryWaitDuration)
+			continue
+		}
+
+		scanEndKey := loc.EndKey
+		if len(endKey) > 0 && (len(scanEndKey) == 0 || bytes.Compare(endKey, scanEndKey) < 0) {
+			scanEndKey = endKey
+		}
+		batch, err := c.scanRegionStates(ctx, bo, cli, rpcCtx, scanKey, scanEndKey, limit-len(states))
+		if err != nil {
+			logutil.BgLogger().Warn(
+				"log replication state client failed to scan target store, retrying",
+				zap.Error(err),
+				zap.Uint64("regionID", rpcCtx.Meta.GetId()),
+				zap.String("storeAddr", rpcCtx.Addr),
+			)
+			sleep(ctx, tidbWaitDataSyncScanRetryWaitDuration)
+			continue
+		}
+		states = append(states, batch...)
+		if len(states) >= limit {
+			break
+		}
+
+		if len(loc.EndKey) == 0 || len(endKey) > 0 && bytes.Compare(loc.EndKey, endKey) >= 0 {
+			break
+		}
+		scanKey = bytes.Clone(loc.EndKey)
+	}
+	return states, nil
+}
+
+func (c *logReplStateClient) DeleteLogReplStates(
+	ctx context.Context,
+	startKey, endKey []byte,
+) error {
+	scanKey := bytes.Clone(startKey)
+	for {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if len(endKey) > 0 && bytes.Compare(scanKey, endKey) >= 0 {
+			return nil
+		}
+
+		bo, loc, rpcCtx, err := c.locateRegion(ctx, scanKey)
+		if err != nil {
+			logutil.BgLogger().Warn(
+				"log replication state client failed to locate target region for cleanup, retrying",
+				zap.Error(err),
+				zap.String("startKey", redact.Key(scanKey)),
+			)
+			sleep(ctx, tidbWaitDataSyncScanRetryWaitDuration)
+			continue
+		}
+
+		cli, err := c.client(ctx, rpcCtx.Addr)
+		if err != nil {
+			c.regionCache.OnSendFail(bo, rpcCtx, true, err)
+			logutil.BgLogger().Warn(
+				"log replication state client failed to connect target store for cleanup, retrying",
+				zap.Error(err),
+				zap.String("storeAddr", rpcCtx.Addr),
+			)
+			sleep(ctx, tidbWaitDataSyncScanRetryWaitDuration)
+			continue
+		}
+
+		if err := c.deleteRegionLogReplState(ctx, bo, cli, rpcCtx); err != nil {
+			logutil.BgLogger().Warn(
+				"log replication state client failed to cleanup target store, retrying",
+				zap.Error(err),
+				zap.Uint64("regionID", rpcCtx.Meta.GetId()),
+				zap.String("storeAddr", rpcCtx.Addr),
+			)
+			sleep(ctx, tidbWaitDataSyncScanRetryWaitDuration)
+			continue
+		}
+
+		if len(loc.EndKey) == 0 || len(endKey) > 0 && bytes.Compare(loc.EndKey, endKey) >= 0 {
+			return nil
+		}
+		scanKey = bytes.Clone(loc.EndKey)
+	}
+}
+
+func (c *logReplStateClient) locateRegion(
+	ctx context.Context,
+	key []byte,
+) (*tikv.Backoffer, *tikv.KeyLocation, *tikv.RPCContext, error) {
+	bo := tikv.NewBackofferWithVars(ctx, 20000, nil)
+	loc, err := c.regionCache.LocateKey(bo, key)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	rpcCtx, err := c.regionCache.GetTiKVRPCContext(bo, loc.Region, tikvstore.ReplicaReadLeader, 0)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if rpcCtx == nil {
+		return nil, nil, nil, errors.Errorf("target region %d has no RPC context", loc.Region.GetID())
+	}
+	if rpcCtx.Meta == nil {
+		return nil, nil, nil, errors.Errorf("target region %d has nil meta", loc.Region.GetID())
+	}
+	if rpcCtx.Peer == nil || rpcCtx.Peer.GetStoreId() == 0 {
+		return nil, nil, nil, errors.Errorf("target region %d has no leader store", rpcCtx.Meta.GetId())
+	}
+	return bo, loc, rpcCtx, nil
+}
+
+func (c *logReplStateClient) client(ctx context.Context, addr string) (logreplicationpb.LogReplicationClient, error) {
+	if conn := c.conns[addr]; conn != nil {
+		return logreplicationpb.NewLogReplicationClient(conn), nil
+	}
+	conn, err := grpc.DialContext(ctx, addr, c.dialOptions...)
+	if err != nil {
+		return nil, err
+	}
+	c.conns[addr] = conn
+	return logreplicationpb.NewLogReplicationClient(conn), nil
+}
+
+func (c *logReplStateClient) closeStoreClient(addr string) {
+	_ = c.conns[addr].Close()
+	delete(c.conns, addr)
+}
+
+func (c *logReplStateClient) scanRegionStates(
+	ctx context.Context,
+	bo *tikv.Backoffer,
+	cli logreplicationpb.LogReplicationClient,
+	rpcCtx *tikv.RPCContext,
+	startKey, endKey []byte,
+	limit int,
+) ([]*logreplicationpb.LogReplicationState, error) {
+	req := &logreplicationpb.ScanLogReplStateRequest{
+		Context: &kvrpcpb.Context{
+			RegionId:    rpcCtx.Meta.GetId(),
+			RegionEpoch: rpcCtx.Meta.GetRegionEpoch(),
+			Peer:        rpcCtx.Peer,
+		},
+		StartKey: startKey,
+		EndKey:   endKey,
+		Limit:    uint32(limit),
+	}
+	resp, err := cli.ScanLogReplState(ctx, req)
+	if err != nil {
+		c.closeStoreClient(rpcCtx.Addr)
+		c.regionCache.OnSendFail(bo, rpcCtx, true, err)
+		return nil, err
+	}
+	if resp.GetError() != "" {
+		c.closeStoreClient(rpcCtx.Addr)
+		return nil, errors.New(resp.GetError())
+	}
+	if resp.GetRegionError() != nil {
+		c.closeStoreClient(rpcCtx.Addr)
+		c.regionCache.InvalidateCachedRegion(rpcCtx.Region)
+		return nil, errors.Errorf("target region %d returned region error: %s", rpcCtx.Meta.GetId(), resp.GetRegionError())
+	}
+	return resp.GetStates(), nil
+}
+
+func (c *logReplStateClient) deleteRegionLogReplState(
+	ctx context.Context,
+	bo *tikv.Backoffer,
+	cli logreplicationpb.LogReplicationClient,
+	rpcCtx *tikv.RPCContext,
+) error {
+	req := &logreplicationpb.DeleteLogReplStateRequest{
+		Context: &kvrpcpb.Context{
+			RegionId:    rpcCtx.Meta.GetId(),
+			RegionEpoch: rpcCtx.Meta.GetRegionEpoch(),
+			Peer:        rpcCtx.Peer,
+		},
+	}
+	resp, err := cli.DeleteLogReplState(ctx, req)
+	if err != nil {
+		c.closeStoreClient(rpcCtx.Addr)
+		c.regionCache.OnSendFail(bo, rpcCtx, true, err)
+		return err
+	}
+	if resp.GetError() != "" {
+		c.closeStoreClient(rpcCtx.Addr)
+		return errors.New(resp.GetError())
+	}
+	if resp.GetRegionError() != nil {
+		c.closeStoreClient(rpcCtx.Addr)
+		c.regionCache.InvalidateCachedRegion(rpcCtx.Region)
+		return errors.Errorf("target region %d returned region error: %s", rpcCtx.Meta.GetId(), resp.GetRegionError())
+	}
+	return nil
+}
+
+func isSynced(ctx context.Context, cli logReplStateScanClient, commitIndexes []regionCommitIndex) (bool, error) {
 	if len(commitIndexes) == 0 {
 		return true, nil
 	}
@@ -647,8 +914,12 @@ func isSynced(ctx context.Context, cli rawKVScanClient, commitIndexes []regionCo
 				)
 				return false, nil
 			}
-			if firstState.Region.RegionEpoch.Version < region.RegionEpoch.Version ||
-				firstState.Region.RegionEpoch.Version == region.RegionEpoch.Version && firstState.AppliedIndex < commitIndex {
+			stateEpoch := firstState.GetRegion().GetRegionEpoch()
+			regionEpoch := region.GetRegionEpoch()
+			if stateEpoch.GetVersion() < regionEpoch.GetVersion() ||
+				stateEpoch.GetVersion() == regionEpoch.GetVersion() &&
+					(stateEpoch.GetConfVer() < regionEpoch.GetConfVer() ||
+						stateEpoch.GetConfVer() == regionEpoch.GetConfVer() && firstState.GetAppliedIndex() < commitIndex) {
 				logutil.BgLogger().Info(
 					"region not synced yet during wait for standby sync",
 					zap.Uint64("regionID", region.Id),
@@ -726,16 +997,30 @@ func (w waitCleanupTiKV) checkAndWait(
 		return version, nil
 	}
 	cfg := config.GetGlobalConfig()
-	cli, err := rawkv.NewClient(
-		ctx,
-		strings.Split(cfg.Path, ","),
-		cfg.Security.ClusterSecurity(),
-	)
+	cli, err := newLogReplStateClient(ctx, strings.Split(cfg.Path, ","))
 	if err != nil {
 		return 0, err
 	}
 	defer cli.Close()
-	return version, cli.DeleteRange(ctx, nil, nil, rawkv.SetColumnFamily(logReplStateCf))
+	if err := cleanupLogReplStates(ctx, cli); err != nil {
+		return 0, err
+	}
+	return version, nil
+}
+
+func cleanupLogReplStates(ctx context.Context, cli logReplStateCleanupClient) error {
+	if err := cli.DeleteLogReplStates(ctx, nil, nil); err != nil {
+		return err
+	}
+
+	states, err := cli.ScanLogReplStates(ctx, nil, nil, 1)
+	if err != nil {
+		return err
+	}
+	if len(states) > 0 {
+		return errors.New("log replication state cleanup did not remove all states")
+	}
+	return nil
 }
 
 type waitFlashback struct{}
@@ -851,20 +1136,16 @@ func (r resetTS) checkAndWait(
 	}
 
 	cfg := config.GetGlobalConfig()
-	rawCli, err := rawkv.NewClient(
-		ctx,
-		strings.Split(cfg.Path, ","),
-		cfg.Security.ClusterSecurity(),
-	)
+	cli, err := newLogReplStateClient(ctx, strings.Split(cfg.Path, ","))
 	if err != nil {
 		return 0, err
 	}
-	defer rawCli.Close()
+	defer cli.Close()
 
 	// TODO(lance6716): We only need max_ts, but scanReplStates materializes all
 	// states in memory. This can OOM on large-region clusters; consider scanning
 	// in a streaming fashion and only keeping the running max.
-	states, err := scanReplStates(ctx, rawCli)
+	states, err := scanReplStates(ctx, cli)
 	if err != nil {
 		return 0, err
 	}
@@ -1370,7 +1651,7 @@ func backoffWait(ctx context.Context, f func() (bool, error)) error {
 
 func checkInited(
 	ctx context.Context,
-	cli rawKVScanClient,
+	cli logReplStateScanClient,
 	resumeKey []byte,
 ) (allDone bool, nextResumeKey []byte, err error) {
 	// resumeKey is also the end key of the last continuous state prefix obtained
@@ -1396,59 +1677,25 @@ func checkInited(
 	}
 
 	for {
-		keys, values, err := cli.Scan(ctx, currResumeKey, nil, pkdbDefaultScanPageSize, rawkv.SetColumnFamily(logReplStateCf))
+		states, err := cli.ScanLogReplStates(ctx, currResumeKey, nil, pkdbDefaultScanPageSize)
 		if err != nil {
 			return false, nil, err
 		}
 
-		if len(keys) == 0 || !bytes.Equal(keys[0], currResumeKey) {
-			if len(currResumeKey) == 0 {
-				gapEnd := "infinity"
-				if len(keys) > 0 {
-					gapEnd = redact.Key(keys[0])
-				}
-				logutil.BgLogger().Info(
-					"range gap found during wait for standby init",
-					zap.String("from", "min-key"),
-					zap.String("to", gapEnd),
-				)
-				return false, bytes.Clone(currResumeKey), nil
+		if len(currResumeKey) == 0 && (len(states) == 0 || bytes.Compare(states[0].StartKey, currResumeKey) > 0) {
+			gapEnd := "infinity"
+			if len(states) > 0 {
+				gapEnd = redact.Key(states[0].StartKey)
 			}
-
-			// Between two scans, the state whose start key equals scanKey may have been
-			// removed due to region merge. Reverse-scan one KV to see if a previous state
-			// now covers scanKey.
-			_, prevValues, err := cli.ReverseScan(ctx, currResumeKey, nil, 1, rawkv.SetColumnFamily(logReplStateCf))
-			if err != nil {
-				return false, nil, err
-			}
-			if len(prevValues) == 0 {
-				logutil.BgLogger().Info(
-					"range gap found during wait for standby init",
-					zap.String("from", "(unknown prev key)"),
-					zap.String("to", redact.Key(currResumeKey)),
-				)
-				return false, bytes.Clone(currResumeKey), nil
-			}
-
-			prev := &logreplicationpb.LogReplicationState{}
-			if err := prev.Unmarshal(prevValues[0]); err != nil {
-				return false, nil, err
-			}
-			allDone, gap := advanceWithState(prev)
-			if gap {
-				return false, bytes.Clone(currResumeKey), nil
-			}
-			if allDone {
-				return true, nil, nil
-			}
+			logutil.BgLogger().Info(
+				"range gap found during wait for standby init",
+				zap.String("from", "min-key"),
+				zap.String("to", gapEnd),
+			)
+			return false, bytes.Clone(currResumeKey), nil
 		}
 
-		for _, v := range values {
-			state := &logreplicationpb.LogReplicationState{}
-			if err := state.Unmarshal(v); err != nil {
-				return false, nil, err
-			}
+		for _, state := range states {
 			allDone, gap := advanceWithState(state)
 			if gap {
 				return false, bytes.Clone(currResumeKey), nil
@@ -1459,7 +1706,7 @@ func checkInited(
 		}
 
 		// continue next scan if we have some progress
-		if len(keys) == pkdbDefaultScanPageSize {
+		if len(states) == pkdbDefaultScanPageSize {
 			continue
 		}
 		logutil.BgLogger().Info(
@@ -1505,7 +1752,7 @@ func (t *standbyInitProgressTracker) estimateTotalRegionCnt(ctx context.Context)
 
 func (t *standbyInitProgressTracker) checkInitedAndUpdateProgress(
 	ctx context.Context,
-	cli rawKVScanClient,
+	cli logReplStateScanClient,
 	estRegionCnt int,
 ) (bool, error) {
 	allDone, resumeKey, err := checkInited(ctx, cli, t.resumeKey)
@@ -1568,8 +1815,8 @@ func (*standbyInitProgressTracker) percentage(learnerCnt, estRegionCnt int) floa
 	return percentage
 }
 
-func scanReplStates(ctx context.Context, cli rawKVScanClient) ([]*logreplicationpb.LogReplicationState, error) {
-	// TODO(lance6716): This scans the whole lr-state CF and materializes all
+func scanReplStates(ctx context.Context, cli logReplStateScanClient) ([]*logreplicationpb.LogReplicationState, error) {
+	// TODO(lance6716): This scans all CSE log replication states and materializes all
 	// states into memory. In log replication workflows this may be invoked in
 	// retry loops (e.g. resetTS), so a large region count can cause
 	// repeated large allocations and OOM. Consider a streaming scan API that
@@ -1579,55 +1826,37 @@ func scanReplStates(ctx context.Context, cli rawKVScanClient) ([]*logreplication
 
 // scanReplStatesInRange returns the covering log replication states for
 // [startKey, endKey). It does not guarantee the returned states are continuous,
-// but different call sites may have enough knowledge to know that. For startKey
-// which is not minKey(""), it will prepend one previous state to covers startKey
-// to avoid false "gap" reports.
+// but different call sites may have enough knowledge to know that. The CSE
+// state scan API returns states overlapping the requested range, so a state
+// starting before startKey can still be included when it covers startKey.
 func scanReplStatesInRange(
 	ctx context.Context,
-	cli rawKVScanClient,
+	cli logReplStateScanClient,
 	startKey, endKey []byte,
 ) ([]*logreplicationpb.LogReplicationState, error) {
 	var states []*logreplicationpb.LogReplicationState
 
 	scanKey := startKey
 	for {
-		keys, values, err := cli.Scan(ctx, scanKey, endKey, pkdbDefaultScanPageSize, rawkv.SetColumnFamily(logReplStateCf))
+		batch, err := cli.ScanLogReplStates(ctx, scanKey, endKey, pkdbDefaultScanPageSize)
 		if err != nil {
 			return nil, err
 		}
-		if len(keys) == 0 {
+		if len(batch) == 0 {
 			break
 		}
-		for _, v := range values {
-			pb := &logreplicationpb.LogReplicationState{}
-			err := pb.Unmarshal(v)
-			if err != nil {
-				return nil, err
-			}
-			states = append(states, pb)
+		states = append(states, batch...)
+		last := batch[len(batch)-1]
+		if len(last.EndKey) == 0 || len(endKey) > 0 && bytes.Compare(last.EndKey, endKey) >= 0 {
+			break
 		}
-		scanKey = keys[len(keys)-1]
-		scanKey = append(scanKey, 0)
-	}
-
-	// The lr-state CF is usually keyed by range start key, but a state whose key
-	// is < startKey can still cover startKey (e.g. after split/merge changes). If
-	// the first scanned state starts after startKey, include one previous state
-	// to avoid false "gap" reports.
-	if len(startKey) > 0 && (len(states) == 0 || bytes.Compare(states[0].StartKey, startKey) > 0) {
-		_, prevValues, err := cli.ReverseScan(ctx, startKey, nil, 1, rawkv.SetColumnFamily(logReplStateCf))
-		if err != nil {
-			return nil, err
+		if len(batch) < pkdbDefaultScanPageSize {
+			break
 		}
-		if len(prevValues) > 0 {
-			prev := &logreplicationpb.LogReplicationState{}
-			if err := prev.Unmarshal(prevValues[0]); err != nil {
-				return nil, err
-			}
-			if len(prev.EndKey) == 0 || bytes.Compare(prev.EndKey, startKey) > 0 {
-				states = append([]*logreplicationpb.LogReplicationState{prev}, states...)
-			}
+		if bytes.Compare(last.EndKey, scanKey) <= 0 {
+			return nil, errors.New("log replication state scan returned non-progressing end key")
 		}
+		scanKey = bytes.Clone(last.EndKey)
 	}
 	return states, nil
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -46,7 +47,7 @@ func TestScanReplStateCF(t *testing.T) {
 	t.Logf("minSafeTs = %d", minSafeTs)
 }
 
-func TestValidateTiKVConfigEnabledForLogReplication(t *testing.T) {
+func TestValidateLogReplicationStoreConfig(t *testing.T) {
 	cases := []struct {
 		name        string
 		cluster     string
@@ -72,6 +73,22 @@ func TestValidateTiKVConfigEnabledForLogReplication(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:      "cse store",
+			cluster:   "current",
+			instances: []string{"cse-1", "cse-2"},
+			configs: map[string]map[string]bool{
+				tikvConfigReplicatorEnabledKey: {
+					"cse-1": true,
+					"cse-2": true,
+				},
+				cseConfigRfEngineMarkerKey: {
+					"cse-1": true,
+					"cse-2": true,
+				},
+			},
+			wantErr: false,
+		},
+		{
 			name:      "disabled config",
 			cluster:   "current",
 			instances: []string{"tikv-1", "tikv-2"},
@@ -90,6 +107,7 @@ func TestValidateTiKVConfigEnabledForLogReplication(t *testing.T) {
 				"current cluster",
 				tikvConfigReplicatorEnabledKey,
 				tikvConfigLogArchiveEnabledKey,
+				cseConfigRfEngineMarkerKey,
 			},
 		},
 		{
@@ -106,13 +124,14 @@ func TestValidateTiKVConfigEnabledForLogReplication(t *testing.T) {
 				"source cluster",
 				tikvConfigReplicatorEnabledKey,
 				tikvConfigLogArchiveEnabledKey,
+				cseConfigRfEngineMarkerKey,
 			},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateTiKVConfigEnabled(tc.cluster, tc.instances, tc.configs)
+			err := validateLogReplicationStoreConfig(tc.cluster, tc.instances, tc.configs)
 			if tc.wantErr {
 				require.Error(t, err)
 				for _, contain := range tc.wantContain {
@@ -123,6 +142,11 @@ func TestValidateTiKVConfigEnabledForLogReplication(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestActivateStandbyFlashbackUnsupported(t *testing.T) {
+	err := (&ActivateStandbyExec{Mode: ast.ActivateStandbyModeFlashback}).Open(context.Background())
+	require.EqualError(t, err, "ADMIN ACTIVATE STANDBY MODE = FLASHBACK is not supported for CSE")
 }
 
 type mockWorkflowListResult struct {
@@ -229,7 +253,7 @@ func (m mockStoreLister) GetAllStores(context.Context, ...pd.GetStoreOption) ([]
 
 func TestFetchTiKVConfigFromPD(t *testing.T) {
 	tikv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"replicator":{"enable":true},"raft-engine":{"enable-log-archive":true}}`))
+		_, _ = w.Write([]byte(`{"replicator":{"enable":true},"raft-engine":{"enable-log-archive":true},"rfengine":{"target-file-size":"67108864"}}`))
 	}))
 	defer tikv1.Close()
 
@@ -264,6 +288,10 @@ func TestFetchTiKVConfigFromPD(t *testing.T) {
 		tikvConfigLogArchiveEnabledKey: {
 			"tikv-1:20160": true,
 			"tikv-2:20160": true,
+		},
+		cseConfigRfEngineMarkerKey: {
+			"tikv-1:20160": true,
+			"tikv-2:20160": false,
 		},
 	}, configValues)
 }

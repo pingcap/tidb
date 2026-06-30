@@ -92,7 +92,7 @@ require (
 	github.com/pingcap/errors v0.11.5-0.20250523034308-74f78ae071ee
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
 	github.com/pingcap/fn v1.0.0
-	github.com/pingcap/kvproto v0.0.0-20260615070108-5e194658aed9
+	github.com/pingcap/kvproto v0.0.0-20260629085803-8a1f60f74a7c
 	github.com/pingcap/log v1.1.1-0.20250917021125-19901e015dc9
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20211011031125-9b13dc409c5e
@@ -115,7 +115,7 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/tdakkota/asciicheck v0.2.0
 	github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2
-	github.com/tikv/client-go/v2 v2.0.8-0.20260112052152-1d3c5ec76bf8
+	github.com/tikv/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d
 	github.com/tikv/pd/client v0.0.0-20251219084741-029eb6e7d5d0
 	github.com/timakin/bodyclose v0.0.0-20240125160201-f835fa56326a
 	github.com/twmb/murmur3 v1.1.6
@@ -343,9 +343,9 @@ replace (
 )
 
 replace (
-	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20260615070108-5e194658aed9
-	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260617054701-a8103c00c26a
-	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260618040036-91ff15f8f35d
+	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c
+	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d
+	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260623030310-99ca0081c513
 )
 
 replace github.com/ihciah/rust2go => git.pingcap.net/pingkai/rust2go v0.0.0-20260116050154-68094297cea8

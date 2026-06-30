@@ -41,13 +41,20 @@ const (
 
 	tikvConfigReplicatorEnabledKey = "replicator.enable"
 	tikvConfigLogArchiveEnabledKey = "raft-engine.enable-log-archive"
+	cseConfigRfEngineMarkerKey     = "rfengine.target-file-size"
 )
 
 var (
-	requiredTiKVConfigKeysMessage = fmt.Sprintf("'%s' and '%s'", tikvConfigReplicatorEnabledKey, tikvConfigLogArchiveEnabledKey)
-	requiredTiKVConfigKeys        = []string{
+	requiredLogReplicationConfigMessage = fmt.Sprintf(
+		"'%s' and either '%s' or CSE '%s'",
 		tikvConfigReplicatorEnabledKey,
 		tikvConfigLogArchiveEnabledKey,
+		cseConfigRfEngineMarkerKey,
+	)
+	logReplicationConfigCheckKeys = []string{
+		tikvConfigReplicatorEnabledKey,
+		tikvConfigLogArchiveEnabledKey,
+		cseConfigRfEngineMarkerKey,
 	}
 )
 
@@ -365,6 +372,10 @@ type ActivateStandbyExec struct {
 
 // Open implements the Executor Open interface.
 func (e *ActivateStandbyExec) Open(ctx context.Context) error {
+	if e.Mode == ast.ActivateStandbyModeFlashback {
+		return errors.New("ADMIN ACTIVATE STANDBY MODE = FLASHBACK is not supported for CSE")
+	}
+
 	do := domain.GetDomain(e.Ctx())
 	pdCli := do.GetPDClient()
 
@@ -468,7 +479,7 @@ func validateLogReplicationTiKVConfig(
 	if err != nil {
 		return err
 	}
-	if err := validateTiKVConfigEnabled("current", instances, configValues); err != nil {
+	if err := validateLogReplicationStoreConfig("current", instances, configValues); err != nil {
 		return err
 	}
 
@@ -482,17 +493,17 @@ func validateLogReplicationTiKVConfig(
 	if err != nil {
 		return err
 	}
-	return validateTiKVConfigEnabled("source", instances, configValues)
+	return validateLogReplicationStoreConfig("source", instances, configValues)
 }
 
-func validateTiKVConfigEnabled(cluster string, instances []string, configValues map[string]map[string]bool) error {
+func validateLogReplicationStoreConfig(cluster string, instances []string, configValues map[string]map[string]bool) error {
 	invalidCount := 0
 	for _, instance := range instances {
-		for _, key := range requiredTiKVConfigKeys {
-			if !configValues[key][instance] {
-				invalidCount++
-				break
-			}
+		replicatorEnabled := configValues[tikvConfigReplicatorEnabledKey][instance]
+		logArchiveEnabled := configValues[tikvConfigLogArchiveEnabledKey][instance]
+		cseStore := configValues[cseConfigRfEngineMarkerKey][instance]
+		if !replicatorEnabled || (!logArchiveEnabled && !cseStore) {
+			invalidCount++
 		}
 	}
 	if invalidCount == 0 {
@@ -500,7 +511,7 @@ func validateTiKVConfigEnabled(cluster string, instances []string, configValues 
 	}
 	return errors.Errorf(
 		"log replication requires %s enabled on all TiKV nodes in %s cluster (%d nodes not enabled)",
-		requiredTiKVConfigKeysMessage,
+		requiredLogReplicationConfigMessage,
 		cluster,
 		invalidCount,
 	)
@@ -601,7 +612,7 @@ func fetchTiKVConfigFromPD(
 	httpCli.Timeout = defaultHTTPTimeout
 
 	instances := make([]string, 0, len(stores))
-	configValues := make(map[string]map[string]bool, len(requiredTiKVConfigKeys))
+	configValues := make(map[string]map[string]bool, len(logReplicationConfigCheckKeys))
 	for _, store := range stores {
 		if engine.IsTiFlash(store) || engine.IsReplicator(store) {
 			continue
@@ -629,18 +640,30 @@ func fetchTiKVConfigFromPD(
 			)
 		}
 		instances = append(instances, instance)
-		for _, key := range requiredTiKVConfigKeys {
+		for _, key := range logReplicationConfigCheckKeys {
 			configByKey := configValues[key]
 			if configByKey == nil {
 				configByKey = make(map[string]bool)
 				configValues[key] = configByKey
 			}
-			enabled, _ := strconv.ParseBool(strings.TrimSpace(fmt.Sprint(flatConfig[key])))
-			configByKey[instance] = enabled
+			value, ok := flatConfig[key]
+			configByKey[instance] = logReplicationConfigEnabled(key, value, ok)
 		}
 	}
 	slices.Sort(instances)
 	return instances, configValues, nil
+}
+
+func logReplicationConfigEnabled(key string, value any, ok bool) bool {
+	if !ok {
+		return false
+	}
+	raw := strings.TrimSpace(fmt.Sprint(value))
+	if key == cseConfigRfEngineMarkerKey {
+		return raw != ""
+	}
+	enabled, _ := strconv.ParseBool(raw)
+	return enabled
 }
 
 func fetchTiKVFlattenedConfigFromStatusAddr(

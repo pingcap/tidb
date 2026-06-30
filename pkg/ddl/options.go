@@ -30,6 +30,7 @@ type Option func(*Options)
 // Options represents all the options of the DDL module needs
 type Options struct {
 	EtcdCli           *clientv3.Client
+	LogReplEtcdCli    *clientv3.Client
 	Store             kv.Storage
 	AutoIDClient      *autoid.ClientDiscover
 	InfoCache         *infoschema.InfoCache
@@ -42,6 +43,13 @@ type Options struct {
 func WithEtcdClient(client *clientv3.Client) Option {
 	return func(options *Options) {
 		options.EtcdCli = client
+	}
+}
+
+// WithLogReplEtcdClient specifies the etcd client used by log replication cluster-level keys.
+func WithLogReplEtcdClient(client *clientv3.Client) Option {
+	return func(options *Options) {
+		options.LogReplEtcdCli = client
 	}
 }
 

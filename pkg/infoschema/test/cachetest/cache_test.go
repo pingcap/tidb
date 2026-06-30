@@ -338,3 +338,32 @@ func TestCacheEmptySchemaVersion(t *testing.T) {
 		require.True(t, ok)
 	}
 }
+
+func TestResetKeepLatest(t *testing.T) {
+	ic := infoschema.NewCache(nil, 16)
+	for i := 1; i <= 3; i++ {
+		ic.Insert(infoschema.MockInfoSchemaWithSchemaVer(nil, int64(i)), uint64(i))
+	}
+	ic.InsertEmptySchemaVersion(2)
+
+	ic.ResetKeepLatest(16)
+
+	latest := ic.GetLatest()
+	require.NotNil(t, latest)
+	require.Equal(t, int64(3), latest.SchemaMetaVersion())
+	require.Equal(t, 1, ic.Size())
+	require.Nil(t, ic.GetByVersion(2))
+	require.Empty(t, ic.GetEmptySchemaVersions())
+}
+
+func TestResetKeepLatestWithZeroCapacity(t *testing.T) {
+	ic := infoschema.NewCache(nil, 16)
+	ic.Insert(infoschema.MockInfoSchemaWithSchemaVer(nil, 3), 3)
+
+	ic.ResetKeepLatest(0)
+
+	latest := ic.GetLatest()
+	require.NotNil(t, latest)
+	require.Equal(t, int64(3), latest.SchemaMetaVersion())
+	require.Equal(t, 1, ic.Size())
+}

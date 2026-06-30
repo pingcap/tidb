@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/util/intest"
+	"github.com/pingcap/tidb/pkg/util/versioninfo"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/pd/client/constants"
 	"go.etcd.io/etcd/tests/v3/integration"
@@ -30,7 +31,10 @@ import (
 
 type testRestartDomain struct {
 	closeOnce sync.Once
+	resetOnce sync.Once
 	closedCh  chan struct{}
+	resetCh   chan struct{}
+	resetErr  error
 }
 
 func (d *testRestartDomain) Close() {
@@ -38,6 +42,11 @@ func (d *testRestartDomain) Close() {
 }
 
 func (*testRestartDomain) InitDistTaskLoop() error { return nil }
+
+func (d *testRestartDomain) ResetInfoSchemaForRestart() error {
+	d.resetOnce.Do(func() { close(d.resetCh) })
+	return d.resetErr
+}
 
 func TestWatchRestartCompactedMissedPut(t *testing.T) {
 	if !intest.InTest {
@@ -71,7 +80,7 @@ func TestWatchRestartCompactedMissedPut(t *testing.T) {
 		closeProceedCh()
 	}()
 
-	domain := &testRestartDomain{closedCh: make(chan struct{})}
+	domain := &testRestartDomain{closedCh: make(chan struct{}), resetCh: make(chan struct{})}
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 
@@ -128,6 +137,51 @@ func TestWatchRestartCompactedMissedPut(t *testing.T) {
 			return false
 		}
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestWatchRestartResetsInfoSchemaInTiDBXMode(t *testing.T) {
+	if !intest.InTest {
+		t.Skip("requires --tags=intest")
+	}
+
+	integration.BeforeTestExternal(t)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+	etcdCli := cluster.RandClient()
+
+	_, err := etcdCli.Delete(context.Background(), constants.PkdbRestartTiDBKey)
+	require.NoError(t, err)
+
+	originTiDBXMode := versioninfo.TiDBXMode
+	versioninfo.TiDBXMode = true
+	defer func() { versioninfo.TiDBXMode = originTiDBXMode }()
+
+	readyCh := make(chan struct{})
+	var readyOnce sync.Once
+	oldHook := watchRestartAfterCreateWatch
+	watchRestartAfterCreateWatch = func() {
+		readyOnce.Do(func() { close(readyCh) })
+	}
+	defer func() { watchRestartAfterCreateWatch = oldHook }()
+
+	domain := &testRestartDomain{closedCh: make(chan struct{}), resetCh: make(chan struct{})}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		WatchRestart(etcdCli, stopCh, domain)
+		close(doneCh)
+	}()
+
+	<-readyCh
+	_, err = etcdCli.Put(context.Background(), constants.PkdbRestartTiDBKey, "1")
+	require.NoError(t, err)
+
+	checkChanClosed(t, domain.resetCh)
+	checkChanNotClosed(t, domain.closedCh)
+	checkChanNotClosed(t, doneCh)
+
+	close(stopCh)
+	checkChanClosed(t, doneCh)
 }
 
 type testBlockingRestartDomain struct {

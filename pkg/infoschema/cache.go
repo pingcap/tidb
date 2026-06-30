@@ -113,6 +113,36 @@ func (h *InfoCache) Reset(capacity int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.cache = make([]schemaAndTimestamp, 0, capacity)
+	h.emptySchemaVersions = make(map[int64]struct{})
+	h.firstKnownSchemaVersion = 0
+	h.lastCheckVersion = 0
+	h.lastCheckTime = time.Time{}
+}
+
+// ResetKeepLatest resets the cache history but keeps the latest InfoSchema
+// visible to concurrent readers.
+func (h *InfoCache) ResetKeepLatest(capacity int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if capacity < 1 {
+		capacity = 1
+	}
+	var latest *schemaAndTimestamp
+	if len(h.cache) > 0 && h.cache[0].infoschema != nil {
+		latest = &h.cache[0]
+	}
+
+	h.cache = make([]schemaAndTimestamp, 0, capacity)
+	h.emptySchemaVersions = make(map[int64]struct{})
+	h.firstKnownSchemaVersion = 0
+	h.lastCheckVersion = 0
+	h.lastCheckTime = time.Time{}
+
+	if latest != nil {
+		h.cache = append(h.cache, *latest)
+		h.firstKnownSchemaVersion = latest.infoschema.SchemaMetaVersion()
+	}
 }
 
 // Upsert is Resert and Insert combined, used during infoschema v1 v2 switch.

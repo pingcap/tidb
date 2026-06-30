@@ -377,8 +377,10 @@ type ddlCtx struct {
 	statsHandle  *handle.Handle
 	tableLockCkr util.DeadTableLockChecker
 	etcdCli      *clientv3.Client
-	autoidCli    *autoid.ClientDiscover
-	schemaLoader SchemaLoader
+	// logReplEtcdCli is used by cluster-level log replication control keys.
+	logReplEtcdCli *clientv3.Client
+	autoidCli      *autoid.ClientDiscover
+	schemaLoader   SchemaLoader
 
 	// reorgCtx is used for reorganization.
 	reorgCtx reorgContexts
@@ -787,6 +789,10 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	if opt.InfoCache == nil {
 		panic("infoCache should not be nil")
 	}
+	logReplEtcdCli := opt.LogReplEtcdCli
+	if logReplEtcdCli == nil {
+		logReplEtcdCli = opt.EtcdCli
+	}
 
 	ddlCtx := &ddlCtx{
 		uuid:              id,
@@ -798,6 +804,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		infoCache:         opt.InfoCache,
 		tableLockCkr:      deadLockCkr,
 		etcdCli:           opt.EtcdCli,
+		logReplEtcdCli:    logReplEtcdCli,
 		autoidCli:         opt.AutoIDClient,
 		schemaLoader:      opt.SchemaLoader,
 	}

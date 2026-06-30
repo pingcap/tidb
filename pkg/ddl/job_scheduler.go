@@ -132,17 +132,17 @@ func (l *ownerListener) OnBecomeOwner() {
 		l.ddl.store,
 	)
 	l.unsafeDestroyMgr.start()
-	// in unistore, there's no etcdCli.
-	if l.ddl.etcdCli != nil {
+	// in unistore, there's no logReplEtcdCli.
+	if l.ddl.logReplEtcdCli != nil {
 		l.logReplJobManager = newTiDBWaitJobManager(
 			ctx,
 			l.ddl.store,
-			l.ddl.etcdCli,
+			l.ddl.logReplEtcdCli,
 		)
 		l.logReplJobManager.start()
 	}
 
-	pkdbrepl.TryResolveLocksIfNeeded(ctx, l.ddl.store, l.ddl.etcdCli)
+	pkdbrepl.TryResolveLocksIfNeeded(ctx, l.ddl.store, l.ddl.logReplEtcdCli)
 }
 
 func (l *ownerListener) OnRetireOwner() {

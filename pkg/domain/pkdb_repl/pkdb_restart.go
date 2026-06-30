@@ -10,6 +10,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/versioninfo"
 	"github.com/tikv/pd/client/constants"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
@@ -134,6 +135,28 @@ func closeDomainBeforeRestart(domain domainCloser) {
 // CloseDDLOwnerMgr is set by pkg/ddl/owner_mgr.go.
 var CloseDDLOwnerMgr func()
 
+type tidbxRestartDomain interface {
+	ResetInfoSchemaForRestart() error
+}
+
+// handleRestartRequest returns true when the watcher should keep running.
+func handleRestartRequest(stopCh <-chan struct{}, domain domainCloser) bool {
+	if !waitRestartHold(stopCh) {
+		return false
+	}
+	if versioninfo.TiDBXMode {
+		logutil.BgLogger().Info("reset infoschema for TiDBX restart")
+		if d, ok := domain.(tidbxRestartDomain); ok {
+			if err := d.ResetInfoSchemaForRestart(); err != nil {
+				logutil.BgLogger().Warn("failed to reset infoschema for TiDBX restart", zap.Error(err))
+			}
+		}
+		return true
+	}
+	go restartProcess(domain)
+	return false
+}
+
 type restartKeySnapshot struct {
 	// key modification revision
 	modRevision int64
@@ -223,11 +246,9 @@ func WatchRestart(etcdCli *clientv3.Client, stopCh <-chan struct{}, domain domai
 					return
 				}
 				if snapshot.modRevision != newSnapshot.modRevision {
-					if !waitRestartHold(stopCh) {
+					if !handleRestartRequest(stopCh, domain) {
 						return
 					}
-					go restartProcess(domain)
-					return
 				}
 
 				snapshot = newSnapshot
@@ -240,12 +261,16 @@ func WatchRestart(etcdCli *clientv3.Client, stopCh <-chan struct{}, domain domai
 				continue
 			}
 			// restartProcess calls Domain.Close(), but this goroutine is also created by
-			// Domain, so schedule the restart on another goroutine and let WatchRestart exit.
-			if !waitRestartHold(stopCh) {
+			// Domain, so schedule the restart on another goroutine for regular TiDB.
+			if !handleRestartRequest(stopCh, domain) {
 				return
 			}
-			go restartProcess(domain)
-			return
+			snapshot, shouldStop = getRestartKeySnapshotWithRetry(ctx, etcdCli, stopCh)
+			if shouldStop {
+				return
+			}
+			nextRev = snapshot.revision + 1
+			watchCh = createRestartWatch(ctx, etcdCli, nextRev)
 		}
 	}
 }
