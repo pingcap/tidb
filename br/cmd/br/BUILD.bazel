@@ -6,6 +6,7 @@ go_library(
         "backup.go",
         "cmd.go",
         "debug.go",
+        "keyspace.go",
         "main.go",
         "operator.go",
         "restore.go",
@@ -45,9 +46,13 @@ go_library(
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_kvproto//pkg/brpb",
         "@com_github_pingcap_kvproto//pkg/import_sstpb",
+        "@com_github_pingcap_kvproto//pkg/keyspacepb",
         "@com_github_pingcap_log//:log",
         "@com_github_spf13_cobra//:cobra",
+        "@com_github_tikv_pd_client//:client",
         "@com_sourcegraph_sourcegraph_appdash//:appdash",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
         "@org_uber_go_zap//:zap",
     ],
 )
@@ -61,11 +66,19 @@ go_binary(
 go_test(
     name = "br_test",
     timeout = "short",
-    srcs = ["main_test.go"],
+    srcs = [
+        "keyspace_test.go",
+        "main_test.go",
+    ],
     embed = [":br_lib"],
     flaky = True,
     deps = [
+        "//br/pkg/task",
+        "@com_github_pingcap_kvproto//pkg/keyspacepb",
+        "@com_github_tikv_pd_client//:client",
         "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
         "@org_uber_go_goleak//:goleak",
     ],
 )

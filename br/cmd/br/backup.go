@@ -28,6 +28,12 @@ func runBackupCommand(command *cobra.Command, cmdName string) error {
 	}
 	overrideDefaultBackupConfigIfNeeded(&cfg, command)
 
+	if cfg.FullBackupType != task.FullBackupTypeEBS && cfg.FullBackupType != task.FullBackupTypeIDC {
+		if err := autoDetectKeyspaceName(GetDefaultContext(), &cfg.Config); err != nil {
+			return errors.Trace(err)
+		}
+	}
+
 	if err := metricsutil.RegisterMetricsForBR(cfg.PD, cfg.TLS, cfg.KeyspaceName); err != nil {
 		return errors.Trace(err)
 	}
