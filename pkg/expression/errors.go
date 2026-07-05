@@ -61,6 +61,10 @@ var (
 	errJSONInBooleanContext          = dbterror.ClassExpression.NewStd(mysql.ErrJSONInBooleanContext)
 	errBadNull                       = dbterror.ClassExpression.NewStd(mysql.ErrBadNull)
 
+	errSM4SelfTest = dbterror.ClassExpression.NewStd(mysql.ErrSM4SelfTest)
+	errSM3SelfTest = dbterror.ClassExpression.NewStd(mysql.ErrSM3SelfTest)
+	errSM2SelfTest = dbterror.ClassExpression.NewStd(mysql.ErrSM2SelfTest)
+
 	// Sequence usage privilege check.
 	errSequenceAccessDenied      = dbterror.ClassExpression.NewStd(mysql.ErrTableaccessDenied)
 	errUnsupportedJSONComparison = dbterror.ClassExpression.NewStdErr(mysql.ErrNotSupportedYet,

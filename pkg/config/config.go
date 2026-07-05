@@ -369,6 +369,11 @@ type Config struct {
 	// TiDBEnableExitCheck indicates whether exit-checking in domain for background process
 	TiDBEnableExitCheck bool `toml:"tidb-enable-exit-check" json:"tidb-enable-exit-check"`
 
+	SDFSM3KeyUsed  uint         `toml:"sdf-sm3-key-used" json:"sdf-sm3-key-used"`
+	SM3SignatureID string       `toml:"sm3-signature-id" json:"sm3-signature-id"`
+	SM3Pubkey      string       `toml:"sm3-public-key" json:"sm3-public-key"`
+	PasswordCard   PasswordCard `toml:"password-card" json:"password-card"`
+
 	// InMemSlowQueryTopNNum indicates the number of TopN slow queries stored in memory.
 	InMemSlowQueryTopNNum int `toml:"in-mem-slow-query-topn-num" json:"in-mem-slow-query-topn-num"`
 	// InMemSlowQueryRecentNum indicates the number of recent slow queries stored in memory.
@@ -437,6 +442,21 @@ func (c *CSE) Valid() bool {
 		return false
 	}
 	return true
+}
+
+// PasswordCard is test password card of the config.
+type PasswordCard struct {
+	SM3Information          string `toml:"sm3-information" json:"sm3-information"`
+	SM3Output               string `toml:"sm3-output" json:"sm3-output"`
+	SM4Key                  string `toml:"sm4-key" json:"sm4-key"`
+	SM4PlainText            string `toml:"sm4-plain-text" json:"sm4-plain-text"`
+	SM4Ciphertext           string `toml:"sm4-ciphertext" json:"sm4-ciphertext"`
+	SM2PublicKey            string `toml:"sm2-public-key" json:"sm2-public-key"`
+	SM2Privatey             string `toml:"sm2-private-key" json:"sm2-private-key"`
+	SM2SignInput            string `toml:"sm2-sign-input" json:"sm2-sign-input"`
+	SM2SignIntermediateData string `toml:"sm2-sign-intermediate-data" json:"sm2-sign-intermediate-data"`
+	SM2PlainText            string `toml:"sm2-plain-text" json:"sm2-plain-text"`
+	SM2Ciphertext           string `toml:"sm2-ciphertext" json:"sm2-ciphertext"`
 }
 
 // UpdateTempStoragePath is to update the `TempStoragePath` if port/statusPort was changed
@@ -1207,6 +1227,19 @@ var defaultConf = Config{
 		TidbEnableDutySeparationMode: false,
 		EnableWhiteListPlugin:        false,
 	},
+	PasswordCard: PasswordCard{
+		SM3Information:          "1234444444",
+		SM3Output:               "270125DB8ED7CD4B7EF1956D9A118AF1CD4C334E60ECA64DE88A4A77583200D0",
+		SM4Key:                  "4BDDC36D43E2493898AA0C4679567919",
+		SM4PlainText:            "saswweacadasdfasfasfe",
+		SM4Ciphertext:           "7DA8D9A910BCAEA5F1097E9238FB8F7058207ECB1DA91482D4C927E2CF3AA719",
+		SM2PublicKey:            "000100000000000000000000000000000000000000000000000000000000000000000000AD8A0717BD104374BDBF00D80262337CEB8369584F9CA6355794FADCE2D7059900000000000000000000000000000000000000000000000000000000000000000114A6EF18CE57776083D884783C1A022076FAEE2178B8E265ABA86D8C9BD258",
+		SM2Privatey:             "000100000000000000000000000000000000000000000000000000000000000000000000A200E337037A77E6841F648C230DCCEDEC6B49CD5698156D695016CBE623A21E",
+		SM2SignInput:            "31323334353637383132333435363738",
+		SM2SignIntermediateData: "0000000000000000000000000000000000000000000000000000000000000000D536EF73CFE089CAB4775F2D0F028AB02A61ABAF637413599961166E273540EA0000000000000000000000000000000000000000000000000000000000000000872854F50B537BFE131C48B682650EE8C58591B378821E37C6B859816B07B514",
+		SM2PlainText:            "55551482268",
+		SM2Ciphertext:           "0000000000000000000000000000000000000000000000000000000000000000612c08cc9468045e2ae948df8a533f214f25b63df19451d419a84cd591ffdaf4000000000000000000000000000000000000000000000000000000000000000032b1a45b58bd728ab0ce99ee818f67b62561fbe0ef5a4dd6b43444b27d576b970676cffca0bac286d1907dfc32ef7644f488b963dcd1b55717f6ff6e8374eb9d0b000000429db924cfc771d0310d6e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+	},
 	DeprecateIntegerDisplayWidth:         true,
 	EnableEnumLengthLimit:                true,
 	StoresRefreshInterval:                defTiKVCfg.StoresRefreshInterval,
@@ -1236,6 +1269,9 @@ var defaultConf = Config{
 	TiDBMaxReuseChunk:                   64,
 	TiDBMaxReuseColumn:                  256,
 	TiDBEnableExitCheck:                 false,
+	SDFSM3KeyUsed:                       1,
+	SM3SignatureID:                      "111111111",
+	SM3Pubkey:                           "000100000000000000000000000000000000000000000000000000000000000000000000150F909DC5628ADB09BBC70A2CD717362DE57173C5F041026B42CA3FAAF05B42000000000000000000000000000000000000000000000000000000000000000007FB2F97049D1F88F3D226208569DBE66D58CAB5CE55391145E3BBF641E20488",
 	InMemSlowQueryTopNNum:               30,
 	InMemSlowQueryRecentNum:             500,
 	LowerCaseTableNamesOnFirstBootstrap: 2,

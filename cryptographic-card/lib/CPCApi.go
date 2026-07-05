@@ -1,0 +1,309 @@
+//go:build linux && arm64 && cgo && cryptographic_card
+// +build linux,arm64,cgo,cryptographic_card
+
+package sdfapi
+
+//revive:disable
+
+/*
+#cgo CFLAGS: -I ${SRCDIR}/include/
+#cgo LDFLAGS: -L ${SRCDIR}/lib -lfmpcie7api -lsgd
+#include "fm_def.h"
+#include "fm_cpc_pub.h"
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#define ROUNDUP 16
+unsigned int fm_cpc_open_dev(void** g_hDev) {
+	FM_U8 u8DevID = 0;
+	FM_U32 g_u32DevType = FM_DEV_TYPE_PCIE_7_0X;
+	return  FM_CPC_OpenDevice(&u8DevID, g_u32DevType, FM_OPEN_MULTIPROCESS | FM_OPEN_MULTITHREAD , g_hDev);
+}
+
+int sdf_encrypt(FM_HANDLE g_hDev,FM_U32 u32KeyID,FM_U32 u32Alg,FM_U32 u32WorkMode,char *input, int input_len,
+	void **output,int *out_len,char *uk,int uk_len,char *au8I, int au8I_len) {
+	unsigned char* encrypt_input = NULL;
+	bool need_free = false;
+	unsigned int modfiy_len = input_len/ROUNDUP;
+	if (input_len%ROUNDUP > 0) {
+		++modfiy_len;
+		modfiy_len = modfiy_len*ROUNDUP;
+		unsigned char* modfiy_input = (unsigned char*) malloc(modfiy_len*sizeof(unsigned char));
+		if (modfiy_input == NULL)
+		{
+				return -1;
+		}
+		memset(modfiy_input,0,modfiy_len);
+		memcpy(modfiy_input,input,input_len);
+		encrypt_input = modfiy_input;
+		need_free = true;
+	} else {
+		modfiy_len = modfiy_len*ROUNDUP;
+		encrypt_input = input;
+	}
+	(*output) = (unsigned char*) malloc(modfiy_len*sizeof(unsigned char));
+	if ((*output) == NULL) {
+		if (need_free) {
+			free(encrypt_input);
+		}
+		return -1;
+	}
+	int u32Ret = FM_CPC_Encrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, encrypt_input,
+        modfiy_len, (*output), out_len, uk, uk_len,
+        au8I, au8I_len);
+	if (need_free) {
+		free(encrypt_input);
+	}
+	return u32Ret;
+}
+
+int sdf_decrypt(FM_HANDLE g_hDev,FM_U32 u32KeyID,FM_U32 u32Alg,FM_U32 u32WorkMode,char *input, int input_len,
+	void **output,int *out_len,char *uk,int uk_len,char *au8I, int au8I_len) {
+	unsigned char* decrypt_input = NULL;
+	bool need_free = false;
+	unsigned int modfiy_len = input_len/ROUNDUP;
+	if (input_len%ROUNDUP > 0) {
+		++modfiy_len;
+		modfiy_len = modfiy_len*ROUNDUP;
+		unsigned char* modfiy_input = (unsigned char*) malloc(modfiy_len*sizeof(unsigned char));
+		if (modfiy_input == NULL)
+		{
+				return -1;
+		}
+		memset(modfiy_input,0,modfiy_len);
+		memcpy(modfiy_input,input,input_len);
+		decrypt_input = modfiy_input;
+		need_free = true;
+	} else {
+		modfiy_len = modfiy_len*ROUNDUP;
+		decrypt_input = input;
+	}
+	(*output) = (unsigned char*) malloc(modfiy_len*sizeof(unsigned char));
+	if ((*output) == NULL) {
+		if (need_free) {
+			free(decrypt_input);
+		}
+		return -1;
+	}
+	int u32Ret = FM_CPC_Decrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, decrypt_input,
+        modfiy_len, (*output), out_len, uk, uk_len,
+        au8I, au8I_len);
+	if (need_free) {
+			free(decrypt_input);
+	}
+	*out_len = strlen(*output);
+	return u32Ret;
+}
+
+int sdf_FM_CPD_Exportkey(FM_HANDLE g_hDev,FM_U32 u32KeyID,void **output,int *out_len) {
+	(*output) = (unsigned char*) malloc((*out_len)*sizeof(unsigned char));
+	if (*output == NULL)
+		return -1;
+	return FM_CPC_ExportKey(g_hDev, (FM_HKEY)(FM_UP)u32KeyID,*output, out_len);
+}
+
+int read_file_at_root(FM_HANDLE g_hDev, char *fileName, void **output, int out_len) {
+	(*output) = (unsigned char*) malloc((out_len)*sizeof(unsigned char));
+	if (*output == NULL)
+		return -1;
+    char root[] = "\\root";
+	return FM_CPC_FILE_ReadFile(g_hDev, root, fileName, 0, out_len, *output);
+}
+
+int write_file_at_root(FM_HANDLE g_hDev, char *fileName, char *data, int data_len) {
+	char root[] = "\\root";
+	return FM_CPC_FILE_WriteFile(g_hDev, root, fileName, 0, data_len, data);
+}
+
+int ecc_verify(FM_HANDLE g_hDev, char *data, char *sign) {
+	FM_ECC_Signature to_verify;
+	memcpy(&to_verify, sign, sizeof(FM_ECC_Signature));
+
+	FM_U32 u32Alg = FM_ALG_SM2_1;
+    return FM_CPC_ECCVerify(g_hDev, u32Alg, 0, NULL, data, 32, &to_verify);
+}
+*/
+import "C"
+import (
+	"unsafe"
+
+	"github.com/pingcap/errors"
+)
+
+var (
+	FM_ALG_SM1 = (uint)(C.FM_ALG_SM1)
+	FM_ALG_SM4 = (uint)(C.FM_ALG_SM4)
+
+	FM_ALGMODE_ECB = (uint)(C.FM_ALGMODE_ECB)
+	FM_ALGMODE_CBC = (uint)(C.FM_ALGMODE_CBC)
+	FM_ALGMODE_CFB = (uint)(C.FM_ALGMODE_CFB)
+	FM_ALGMODE_OFB = (uint)(C.FM_ALGMODE_OFB)
+	// from FM_HKEY_FROM_HOST; void * cannot cast to uint
+	FM_USE_IMPORT_KEY = (uint)(0x02ffffff)
+)
+
+func OpenCpCDev() (unsafe.Pointer, error) {
+	phDevice := unsafe.Pointer(nil)
+	res := C.fm_cpc_open_dev(&phDevice)
+	if res != 0 {
+		return nil, errors.Errorf("FM_CPC_OpenDevice error, rv = %x\n", res)
+	}
+	return phDevice, nil
+}
+
+func CloseCpCDev(phDevice unsafe.Pointer) error {
+	res := C.FM_CPC_CloseDevice(phDevice)
+	if res != 0 {
+		return errors.Errorf("FM_CPC_CloseDevice error, rv = %x\n", res)
+	}
+	return nil
+}
+
+func checkParameterLegality(algorithmType uint, workMode uint, pubkey []byte, IVkey string) error {
+	if algorithmType != FM_ALG_SM1 && algorithmType != FM_ALG_SM4 {
+		return errors.Errorf("unspoort ALG type %d", algorithmType)
+	}
+	if workMode != FM_ALGMODE_ECB && workMode != FM_ALGMODE_CBC && workMode != FM_ALGMODE_CFB && workMode != FM_ALGMODE_OFB {
+		return errors.Errorf("unspoort work mode %d", workMode)
+	}
+	if len(pubkey) > 16 {
+		return errors.Errorf("FM_CPC_Encrypt public key too length,max len 16")
+	}
+	if len(IVkey) != 16 && len(IVkey) != 0 {
+		return errors.Errorf("FM_CPC_Encrypt IV data error,must 16 or 0")
+	}
+	return nil
+}
+
+func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (string, error) {
+	var outdataLen int
+	err := checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
+	if err != nil {
+		return "", err
+	}
+
+	cinput := C.CString(input)
+	defer C.free(unsafe.Pointer(cinput))
+	inputLen := len(input)
+	cpubkey := C.CString(string(pubkey))
+	defer C.free(unsafe.Pointer(cpubkey))
+	cIVkey := C.CString(IVkey)
+	defer C.free(unsafe.Pointer(cIVkey))
+
+	outdata := unsafe.Pointer(nil)
+	res := C.sdf_encrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), cinput, C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), cpubkey,
+		C.int(len(string(pubkey))), cIVkey, C.int(len(IVkey)))
+	if res != 0 {
+		if outdata != nil {
+			C.free(unsafe.Pointer(outdata))
+		}
+		if res == -1 {
+			return "", errors.Errorf("FM_CPC_Encrypt failed to apply for memory")
+		}
+		return "", errors.Errorf("FM_CPC_Encrypt error, rv = %x\n", res)
+	}
+	encData := C.GoStringN((*C.char)(unsafe.Pointer(outdata)), C.int(outdataLen))
+	C.free(unsafe.Pointer(outdata))
+	return encData, nil
+}
+
+func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (string, error) {
+	var outdataLen int
+	err := checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
+	if err != nil {
+		return "", err
+	}
+	cinput := C.CString(input)
+	defer C.free(unsafe.Pointer(cinput))
+	inputLen := len(input)
+	cpubkey := C.CString(string(pubkey))
+	defer C.free(unsafe.Pointer(cpubkey))
+	cIVkey := C.CString(IVkey)
+	defer C.free(unsafe.Pointer(cIVkey))
+
+	outdata := unsafe.Pointer(nil)
+	res := C.sdf_decrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), cinput, C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), cpubkey,
+		C.int(len(string(pubkey))), cIVkey, C.int(len(IVkey)))
+	if res != 0 {
+		if outdata != nil {
+			C.free(unsafe.Pointer(outdata))
+		}
+		if res == -1 {
+			return "", errors.Errorf("FM_CPC_Decrypt failed to apply for memory")
+		}
+		return "", errors.Errorf("FM_CPC_Decrypt error, rv = %x\n", res)
+	}
+	encData := C.GoStringN((*C.char)(unsafe.Pointer(outdata)), C.int(outdataLen))
+	C.free(unsafe.Pointer(outdata))
+	return encData, nil
+}
+
+func FMCPCExportKey(phDevice unsafe.Pointer, keyID uint) (string, error) {
+	var outdataLen int
+	outdata := unsafe.Pointer(nil)
+	outdataLen = 32
+	res := C.sdf_FM_CPD_Exportkey(phDevice, C.uint(keyID), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)))
+	if res != 0 {
+		if outdata != nil {
+			C.free(unsafe.Pointer(outdata))
+		}
+		if res == -1 {
+			return "", errors.Errorf("FM_CPC_ExportKey failed to apply for memory")
+		}
+		return "", errors.Errorf("FM_CPC_ExportKey error, rv = %x\n", res)
+	}
+	encData := C.GoStringN((*C.char)(unsafe.Pointer(outdata)), C.int(outdataLen))
+	C.free(unsafe.Pointer(outdata))
+	return encData, nil
+}
+
+func FMCPCReadFileAtRoot(phDevice unsafe.Pointer, fileName string, readSize int) ([]byte, error) {
+	outdata := unsafe.Pointer(nil)
+	name := C.CString(fileName)
+	defer C.free(unsafe.Pointer(name))
+	res := C.read_file_at_root(phDevice, name, &outdata, C.int(readSize))
+	if res != 0 {
+		if outdata != nil {
+			C.free(outdata)
+		}
+		if res == -1 {
+			return nil, errors.Errorf("FM_CPC_FILE_ReadFile failed to apply for memory")
+		}
+		return nil, errors.Errorf("FM_CPC_FILE_ReadFile error, rv = %x\n", res)
+	}
+	data := C.GoBytes(outdata, C.int(readSize))
+	C.free(outdata)
+	return data, nil
+}
+
+func FMCPCWriteFileAtRoot(phDevice unsafe.Pointer, fileName string, data []byte) error {
+	name := C.CString(fileName)
+	defer C.free(unsafe.Pointer(name))
+	cdata := C.CBytes(data)
+	defer C.free(cdata)
+	res := C.write_file_at_root(phDevice, name, (*C.char)(cdata), C.int(len(data)))
+	if res != 0 {
+		return errors.Errorf("FM_CPC_FILE_WriteFile error, rv = %x\n", res)
+	}
+	return nil
+}
+
+func FMCPCECCVerify(phDevice unsafe.Pointer, data []byte, sign []byte) error {
+	if len(data) != 32 {
+		return errors.Errorf("FM_CPC_ECC_Verify data length must be 32 bytes")
+	}
+	if len(sign) != 64 {
+		return errors.Errorf("FM_CPC_ECC_Verify sign length must be 64 bytes")
+	}
+	cdata := C.CBytes(data)
+	defer C.free(cdata)
+	csign := C.CBytes(sign)
+	defer C.free(csign)
+
+	res := C.ecc_verify(phDevice, (*C.char)(cdata), (*C.char)(csign))
+	if res != 0 {
+		return errors.Errorf("FM_CPC_ECC_Verify error, rv = %x\n", res)
+	}
+	return nil
+}

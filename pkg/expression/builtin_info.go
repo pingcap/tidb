@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -41,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/encrypt"
+	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/printer"
@@ -101,6 +103,8 @@ var (
 	_ builtinFunc = &builtinSetValSig{}
 	_ builtinFunc = &builtinFormatBytesSig{}
 	_ builtinFunc = &builtinFormatNanoTimeSig{}
+
+	selfSuccessRes = "self encryption check success"
 )
 
 type databaseFunctionClass struct {
@@ -595,6 +599,56 @@ func (b *builtinTiDBVersionSig) Clone() builtinFunc {
 // This will show git hash and build time for tidb-server.
 func (b *builtinTiDBVersionSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	return printer.GetTiDBInfo(), false, nil
+}
+
+type tidbEncryptionSelfTestFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *tidbEncryptionSelfTestFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString)
+	if err != nil {
+		return nil, err
+	}
+	bf.tp.SetFlen(len(selfSuccessRes))
+	sig := &builtinEncryptionSelfTestSig{bf}
+	return sig, nil
+}
+
+type builtinEncryptionSelfTestSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinEncryptionSelfTestSig) Clone() builtinFunc {
+	newSig := &builtinEncryptionSelfTestSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinEncryptionSelfTestSig) evalString(ctx EvalContext, _ chunk.Row) (string, bool, error) {
+	err := encryptionselfcheck.CheckSM2AndRandomEffective()
+	if err != nil {
+		newErr := errSM2SelfTest.FastGenByArgs(fmt.Sprintf("check SM2 failed,%s", err.Error()))
+		return "sm2 check fail", true, newErr
+	}
+
+	// check sm3
+	err = encryptionselfcheck.CheckSM3Effective()
+	if err != nil {
+		newErr := errSM3SelfTest.FastGenByArgs(fmt.Sprintf("check SM3 effective failed,%s", err.Error()))
+		return "sm3 check fail", true, newErr
+	}
+
+	//check sm4
+	err = encryptionselfcheck.CheckSM4EncryptionAndDecryption()
+	if err != nil {
+		newErr := errSM4SelfTest.FastGenByArgs(fmt.Sprintf("check SM4 effective failed,%s", err.Error()))
+		return "sm4 check fail", true, newErr
+	}
+	return selfSuccessRes, false, nil
 }
 
 type dataOpAuditFunctionClass struct {

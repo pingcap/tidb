@@ -669,6 +669,7 @@ elt
 embed_text
 encode
 encrypt
+encryption_self_check
 eq
 exp
 export_set

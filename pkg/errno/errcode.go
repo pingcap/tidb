@@ -1205,4 +1205,8 @@ const (
 	ErrTiFlashServerTimeout      = 9012
 	ErrTiFlashServerBusy         = 9013
 	ErrTiFlashBackfillIndex      = 9014
+
+	ErrSM4SelfTest = 9501
+	ErrSM3SelfTest = 9502
+	ErrSM2SelfTest = 9503
 )

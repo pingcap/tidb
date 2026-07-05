@@ -403,6 +403,8 @@ const (
 	LastVal = "lastval"
 	SetVal  = "setval"
 
+	EncryptionSelfCheck = "encryption_self_check"
+
 	// procedure variable function
 	SetProcedureVar = "setprocedurevar"
 	GetProcedureVar = "getprocedurevar"
