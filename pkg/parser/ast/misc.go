@@ -3916,7 +3916,7 @@ func RedactURL(str string) string {
 				values[k] = []string{"xxxxxx"}
 			}
 		}
-		// In go1.25.5, url.Values.Encode() will sort the keys.
+		// In Go 1.25, url.Values.Encode sorts the keys.
 		u.RawQuery = values.Encode()
 	}
 	return u.String()

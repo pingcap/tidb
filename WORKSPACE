@@ -85,7 +85,7 @@ go_download_sdk(
         "https://mirrors.aliyun.com/golang/{}",
         "https://dl.google.com/go/{}",
     ],
-    version = "1.24.11",
+    version = "1.25.8",
 )
 
 go_register_toolchains(
