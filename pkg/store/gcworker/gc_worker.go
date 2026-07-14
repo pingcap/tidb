@@ -399,7 +399,9 @@ func (w *GCWorker) leaderTick(ctx context.Context) error {
 	// If `keyspace-name` is set, the TiDB node will only do its own delete range, and will not calculate gc safe point and resolve locks.
 	// Note that when `keyspace-name` is set, `checkLeader` will be done within the key space.
 	// Therefore only one TiDB node in each key space will be responsible to do delete range.
-	if w.store.GetCodec().GetKeyspace() != nil {
+	// Exception: the ultra single-keyspace deployment runs the full global GC
+	// from the keyspace GC leader — see useKeyspaceScopedGC.
+	if useKeyspaceScopedGC(w.store.GetCodec()) {
 		err = w.runKeyspaceGCJob(ctx, concurrency)
 		if err != nil {
 			return errors.Trace(err)
@@ -524,6 +526,12 @@ func (w *GCWorker) checkPrepare(ctx context.Context) (bool, uint64, error) {
 }
 
 func (w *GCWorker) calcGlobalMinStartTS(ctx context.Context) (uint64, error) {
+	// Note: min-start-ts is intentionally reported through the UNPREFIXED
+	// etcd client (infosync.storeMinStartTS uses unprefixedEtcdCli, see the
+	// keyspace RFC pingcap/tidb#39685), i.e. to the global etcd namespace
+	// regardless of keyspace. So reading through the (global) safe point KV
+	// here is correct for both the null-keyspace GC leader and the ultra
+	// single-keyspace GC leader.
 	kvs, err := w.tikvStore.GetSafePointKV().GetWithPrefix(infosync.ServerMinStartTSPath)
 	if err != nil {
 		return 0, err
@@ -703,6 +711,13 @@ func (w *GCWorker) calcNewSafePoint(ctx context.Context, now time.Time) (*time.T
 
 	safePointValue := w.calcSafePointByMinStartTS(ctx, oracle.GoTimeToTS(now.Add(-*lifeTime)))
 	safePointValue, err = w.setGCWorkerServiceSafePoint(ctx, safePointValue)
+	if err != nil {
+		return nil, 0, errors.Trace(err)
+	}
+	// Ultra single-keyspace GC: also clamp by keyspace-level (v2) service
+	// safe points (used by next-gen tools such as TiCDC) — see
+	// clampSafePointForUltraKeyspace.
+	safePointValue, err = w.clampSafePointForUltraKeyspace(ctx, safePointValue)
 	if err != nil {
 		return nil, 0, errors.Trace(err)
 	}
