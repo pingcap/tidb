@@ -619,6 +619,17 @@ func TestSetSysVar(t *testing.T) {
 	planReplayerFileRetentionTimeVar := variable.GetSysVar(vardef.TiDBPlanReplayerFileRetentionTime)
 	require.NotNil(t, planReplayerFileRetentionTimeVar)
 	require.Equal(t, (7 * 24 * time.Hour).String(), planReplayerFileRetentionTimeVar.Value)
+
+	originalEnableConnectionEventLog := vardef.EnableConnectionEventLog.Load()
+	t.Cleanup(func() {
+		vardef.EnableConnectionEventLog.Store(originalEnableConnectionEventLog)
+	})
+	mock := variable.NewMockGlobalAccessor4Tests()
+	require.NoError(t, variable.GetSysVar(vardef.TiDBEnableConnectionEventLog).SetGlobalFromHook(context.Background(), mock.SessionVars, vardef.On, false))
+	require.True(t, vardef.EnableConnectionEventLog.Load())
+
+	require.NoError(t, variable.GetSysVar(vardef.TiDBEnableConnectionEventLog).SetGlobalFromHook(context.Background(), mock.SessionVars, vardef.Off, false))
+	require.False(t, vardef.EnableConnectionEventLog.Load())
 }
 
 func TestSkipSysvarCache(t *testing.T) {
