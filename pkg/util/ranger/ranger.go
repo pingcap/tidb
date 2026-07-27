@@ -805,21 +805,26 @@ func UnionRanges(sctx *rangerctx.RangerContext, ranges Ranges, mergeConsecutive 
 		if (mergeConsecutive && bytes.Compare(lastRange.encodedEnd, objects[i].encodedStart) >= 0) ||
 			(!mergeConsecutive && bytes.Compare(lastRange.encodedEnd, objects[i].encodedStart) > 0) {
 			next := objects[i]
-			if !detached {
-				lastRange.originalValue = lastRange.originalValue.Clone()
-				detached = true
-			}
-			if next.originalValue.lowUnbounded && bytes.Equal(lastRange.encodedStart, next.encodedStart) {
-				lastRange.originalValue.lowUnbounded = true
-			}
+			mergeLowUnbounded := next.originalValue.lowUnbounded && bytes.Equal(lastRange.encodedStart, next.encodedStart)
 			endCmp := bytes.Compare(lastRange.encodedEnd, next.encodedEnd)
-			if endCmp < 0 {
-				lastRange.encodedEnd = next.encodedEnd
-				lastRange.originalValue.HighVal = next.originalValue.HighVal
-				lastRange.originalValue.HighExclude = next.originalValue.HighExclude
-				lastRange.originalValue.highUnbounded = next.originalValue.highUnbounded
-			} else if endCmp == 0 && next.originalValue.highUnbounded {
-				lastRange.originalValue.highUnbounded = true
+			extend := endCmp < 0
+			mergeHighUnbounded := endCmp == 0 && next.originalValue.highUnbounded
+			if mergeLowUnbounded || extend || mergeHighUnbounded {
+				if !detached {
+					lastRange.originalValue = lastRange.originalValue.Clone()
+					detached = true
+				}
+				if mergeLowUnbounded {
+					lastRange.originalValue.lowUnbounded = true
+				}
+				if extend {
+					lastRange.encodedEnd = next.encodedEnd
+					lastRange.originalValue.HighVal = next.originalValue.HighVal
+					lastRange.originalValue.HighExclude = next.originalValue.HighExclude
+					lastRange.originalValue.highUnbounded = next.originalValue.highUnbounded
+				} else if mergeHighUnbounded {
+					lastRange.originalValue.highUnbounded = true
+				}
 			}
 		} else {
 			ranges = append(ranges, lastRange.originalValue)
