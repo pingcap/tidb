@@ -16,6 +16,8 @@ package util
 
 import (
 	"bufio"
+	"bytes"
+	"io"
 	"net"
 )
 
@@ -26,6 +28,21 @@ const DefaultReaderSize = 16 * 1024
 type BufferedReadConn struct {
 	net.Conn
 	rb *bufio.Reader
+}
+
+// NewBufferedReadConnWithPrefix creates a connection that consumes prefix
+// before reading from conn. It is used when routing has already consumed bytes
+// before transferring transport ownership.
+func NewBufferedReadConnWithPrefix(conn net.Conn, prefix []byte) *BufferedReadConn {
+	return &BufferedReadConn{
+		Conn: conn,
+		rb:   bufio.NewReaderSize(io.MultiReader(bytes.NewReader(prefix), conn), DefaultReaderSize),
+	}
+}
+
+// Buffered returns bytes currently held by the read buffer.
+func (conn BufferedReadConn) Buffered() int {
+	return conn.rb.Buffered()
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.

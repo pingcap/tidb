@@ -183,23 +183,24 @@ type clientConn struct {
 		sync.RWMutex
 		*TiDBContext // an interface to execute sql statements.
 	}
-	attrs            map[string]string     // attributes parsed from client handshake response.
-	serverHost       string                // server host
-	peerHost         string                // peer host
-	peerPort         string                // peer port
-	isForwarderConn  bool                  // true if connection comes through forwarder
-	forwarderVersion string                // forwarder version from connectAttr
-	enableReroute    bool                  // Phase 2: true if forwarder_reroute_capable attr is "true"
-	status           int32                 // dispatching/reading/shutdown/waitshutdown
-	lastCode         uint16                // last error code
-	collation        uint8                 // collation used by client, may be different from the collation used by database.
-	lastActive       time.Time             // last active time
-	authPlugin       string                // default authentication plugin
-	isUnixSocket     bool                  // connection is Unix Socket file
-	closeOnce        sync.Once             // closeOnce is used to make sure clientConn closes only once
-	rsEncoder        *column.ResultEncoder // rsEncoder is used to encode the string result to different charsets
-	inputDecoder     *util2.InputDecoder   // inputDecoder is used to decode the different charsets of incoming strings to utf-8
-	socketCredUID    uint32                // UID from the other end of the Unix Socket
+	attrs                 map[string]string     // attributes parsed from client handshake response.
+	serverHost            string                // server host
+	peerHost              string                // peer host
+	peerPort              string                // peer port
+	isForwarderConn       bool                  // true if connection comes through forwarder
+	forwarderVersion      string                // forwarder version from connectAttr
+	enableReroute         bool                  // Phase 2: true if forwarder_reroute_capable attr is "true"
+	status                int32                 // dispatching/reading/shutdown/waitshutdown
+	lastCode              uint16                // last error code
+	collation             uint8                 // collation used by client, may be different from the collation used by database.
+	lastActive            time.Time             // last active time
+	authPlugin            string                // default authentication plugin
+	isUnixSocket          bool                  // connection is Unix Socket file
+	dispatcherControlConn net.Conn              // lifecycle channel retained after fd handoff
+	closeOnce             sync.Once             // closeOnce is used to make sure clientConn closes only once
+	rsEncoder             *column.ResultEncoder // rsEncoder is used to encode the string result to different charsets
+	inputDecoder          *util2.InputDecoder   // inputDecoder is used to decode the different charsets of incoming strings to utf-8
+	socketCredUID         uint32                // UID from the other end of the Unix Socket
 	// mu is used for cancelling the execution of current transaction.
 	mu struct {
 		sync.RWMutex
@@ -415,6 +416,11 @@ func closeConn(cc *clientConn) error {
 				// We need to expect connection might have already disconnected.
 				// This is because closeConn() might be called after a connection read-timeout.
 				logutil.Logger(context.Background()).Debug("could not close connection", zap.Error(err))
+			}
+		}
+		if cc.dispatcherControlConn != nil {
+			if controlErr := cc.dispatcherControlConn.Close(); err == nil {
+				err = controlErr
 			}
 		}
 
@@ -2757,6 +2763,15 @@ func (cc *clientConn) setConn(conn net.Conn) {
 		cc.pkt = internal.NewPacketIO(cc.bufReadConn)
 	} else {
 		// Preserve current sequence number.
+		cc.pkt.SetBufferedReadConn(cc.bufReadConn)
+	}
+}
+
+func (cc *clientConn) setConnWithPrefix(conn net.Conn, prefix []byte) {
+	cc.bufReadConn = util2.NewBufferedReadConnWithPrefix(conn, prefix)
+	if cc.pkt == nil {
+		cc.pkt = internal.NewPacketIO(cc.bufReadConn)
+	} else {
 		cc.pkt.SetBufferedReadConn(cc.bufReadConn)
 	}
 }

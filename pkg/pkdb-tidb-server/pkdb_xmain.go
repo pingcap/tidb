@@ -245,6 +245,14 @@ func initFlagSet(args []string) *flag.FlagSet {
 // ExistSignalHandleFunc is used in fusion mode
 var ExistSignalHandleFunc = func(singal os.Signal) {}
 
+var sqlDispatcherSocketOnly bool
+
+// EnableSQLDispatcherSocketOnly enables the fusion-only Go fallback contract.
+// It must be called before RunTiDBServer.
+func EnableSQLDispatcherSocketOnly() {
+	sqlDispatcherSocketOnly = true
+}
+
 // RunTiDBServer is the entry point of tidb-server in fusion mode
 func RunTiDBServer(args []string) {
 	fset := initFlagSet(args)
@@ -312,7 +320,21 @@ func RunTiDBServer(args []string) {
 	executor.Start()
 	resourcemanager.InstanceResourceManager.Start()
 	storage, dom := createStoreDDLOwnerMgrAndDomain(keyspaceName)
+	if sqlDispatcherSocketOnly {
+		cfg := config.GetGlobalConfig()
+		if cfg.Host != "" || cfg.Port != 0 || cfg.Socket == "" {
+			log.Fatal("SQL Dispatcher requires a socket-only Go SQL transport")
+		}
+		server.EnableSQLDispatcherFDHandoff()
+	}
 	svr := createServer(storage, dom)
+	if sqlDispatcherSocketOnly {
+		// The public Rust frontend advertises this response-shape bit. TiDB's
+		// prepared statement path already supports multi-result responses, but
+		// the standalone default capability does not advertise the bit.
+		svr.BitwiseOrAssignCapability(mysql.ClientPSMultiResults)
+		log.Info("SQL Dispatcher socket-only Go SQL transport is configured")
+	}
 
 	exited := make(chan struct{})
 	if !versioninfo.TiDBXMode {

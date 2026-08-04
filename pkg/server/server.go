@@ -347,6 +347,11 @@ func (s *Server) initTiDBListener() (err error) {
 		if s.socket, err = net.Listen("unix", s.cfg.Socket); err != nil {
 			return errors.Trace(err)
 		}
+		if err = secureSQLDispatcherSocket(s.cfg.Socket); err != nil {
+			_ = s.socket.Close()
+			s.socket = nil
+			return errors.Annotate(err, "secure SQL Dispatcher socket")
+		}
 		logutil.BgLogger().Info("server is running MySQL protocol", zap.String("socket", s.cfg.Socket))
 	}
 
@@ -783,6 +788,14 @@ func (s *Server) onConn(conn *clientConn) {
 		}
 		terror.Log(conn.Close())
 		return
+	}
+	if conn.wantsDispatcherFDHandoff() {
+		if err := conn.adoptDispatcherFD(); err != nil {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Warn("SQL Dispatcher fd handoff failed", zap.Error(err))
+			terror.Log(conn.Close())
+			return
+		}
 	}
 
 	logutil.Logger(ctx).Debug("new connection", zap.String("remoteAddr", conn.bufReadConn.RemoteAddr().String()))
