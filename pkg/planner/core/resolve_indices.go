@@ -184,6 +184,62 @@ func (p *PhysicalHashJoin) ResolveIndices() (err error) {
 }
 
 // ResolveIndices implements Plan interface.
+func (p *PhysicalOneLineJoin) ResolveIndices() (err error) {
+	err = p.physicalSchemaProducer.ResolveIndices()
+	if err != nil {
+		return err
+	}
+	return p.ResolveIndicesItself()
+}
+
+// ResolveIndicesItself resolves indices for PhysicalOneLineJoin itself.
+func (p *PhysicalOneLineJoin) ResolveIndicesItself() error {
+	lSchema := p.Children()[0].Schema()
+	rSchema := p.Children()[1].Schema()
+	mergedSchema := expression.MergeSchema(lSchema, rSchema)
+
+	// Avoid sharing the column slice with another candidate physical plan.
+	shallowColSlice := make([]*expression.Column, p.schema.Len())
+	copy(shallowColSlice, p.schema.Columns)
+	p.schema = expression.NewSchema(shallowColSlice...)
+
+	// Join output columns are not guaranteed to follow the child schema order.
+	marked := make([]bool, mergedSchema.Len())
+	foundCnt := 0
+	for i := 0; i < p.schema.Len(); i++ {
+		findIdx := -1
+		for j := 0; j < len(mergedSchema.Columns); j++ {
+			if !p.schema.Columns[i].EqualColumn(mergedSchema.Columns[j]) || marked[j] {
+				continue
+			}
+			findIdx = j
+			break
+		}
+		if findIdx == -1 {
+			continue
+		}
+		p.schema.Columns[i] = p.schema.Columns[i].Clone().(*expression.Column)
+		p.schema.Columns[i].Index = findIdx
+		marked[findIdx] = true
+		foundCnt++
+	}
+	if foundCnt < p.schema.Len() {
+		return errors.Errorf("Some columns of %v cannot find the reference from its child(ren)", p.ExplainID().String())
+	}
+	p.LeftUsedCols = []int{}
+	p.RightUsedCols = []int{}
+	leftSchemaLen := lSchema.Len()
+	for _, col := range p.schema.Columns {
+		if col.Index < leftSchemaLen {
+			p.LeftUsedCols = append(p.LeftUsedCols, col.Index)
+			continue
+		}
+		p.RightUsedCols = append(p.RightUsedCols, col.Index-leftSchemaLen)
+	}
+	return nil
+}
+
+// ResolveIndices implements Plan interface.
 func (p *PhysicalMergeJoin) ResolveIndices() (err error) {
 	err = p.physicalSchemaProducer.ResolveIndices()
 	if err != nil {

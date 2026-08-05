@@ -55,6 +55,8 @@ const (
 	TypeLimit = "Limit"
 	// TypeHashJoin is the type of hash join.
 	TypeHashJoin = "HashJoin"
+	// TypeOneLineJoin is the type of one-line join.
+	TypeOneLineJoin = "OneLineJoin"
 	// TypeExchangeSender is the type of mpp exchanger sender.
 	TypeExchangeSender = "ExchangeSender"
 	// TypeExchangeReceiver is the type of mpp exchanger receiver.
@@ -210,6 +212,7 @@ const (
 	TypeScalarSubQueryID      int = 60
 	typeLocalIndexLookUpID    int = 61
 	typeSPFreshVectorScanID   int = 62
+	typeOneLineJoinID         int = 63
 )
 
 // TypeStringToPhysicalID converts the plan type string to plan id.
@@ -253,6 +256,8 @@ func TypeStringToPhysicalID(tp string) int {
 		return typeLimitID
 	case TypeHashJoin:
 		return typeHashJoinID
+	case TypeOneLineJoin:
+		return typeOneLineJoinID
 	case TypeMergeJoin:
 		return typeMergeJoinID
 	case TypeIndexJoin:
@@ -385,6 +390,8 @@ func PhysicalIDToTypeString(id int) string {
 		return TypeLimit
 	case typeHashJoinID:
 		return TypeHashJoin
+	case typeOneLineJoinID:
+		return TypeOneLineJoin
 	case typeMergeJoinID:
 		return TypeMergeJoin
 	case typeIndexJoinID:

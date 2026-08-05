@@ -22,10 +22,11 @@ Hard rule:
 2. Responsibility Boundaries (Where Changes Belong)
 3. Planning Mental Model (Statement Scope + Hidden State)
 4. Plan Cache Invariants (Prepared / Non-Prepared / Instance)
-5. Optimizer Engine Invariants (Volcano vs Cascades)
-6. Debugging Anchors And Common Failure Modes
-7. Maintainer Playbooks (Common Change Types)
-8. Glossary
+5. PingKaiDB OneLineJoin Fast Path
+6. Optimizer Engine Invariants (Volcano vs Cascades)
+7. Debugging Anchors And Common Failure Modes
+8. Maintainer Playbooks (Common Change Types)
+9. Glossary
 
 ## 1. Scope And Non-Negotiable Invariants
 
@@ -320,7 +321,56 @@ Operational notes:
 - `admin flush instance plan_cache` uses a domain-level invalidation timestamp;
   sessions observe it lazily during preprocess and clear their local cache.
 
-## 5. Optimizer Engine Invariants (Volcano vs Cascades)
+## 5. PingKaiDB OneLineJoin Fast Path
+
+`PhysicalOneLineJoin` replaces a root `PhysicalHashJoin` after its children are
+attached to root tasks. It avoids HashJoin build/probe overhead while preserving
+parallel PointGet storage requests.
+
+Eligibility (`pkg/planner/core/pkdb_one_line_join.go`):
+- the join targets TiKV, is an inner join, and has exactly two children
+- both children are `PointGetPlan`
+- all join conditions, join keys, null-equality flags, default values, and other
+  residual conditions are empty
+
+Semantic invariants:
+- Each child returns at most one row; if either PointGet misses, the result is
+  empty.
+- `LeftUsedCols` and `RightUsedCols` preserve the physical join output order. A
+  non-nil empty slice means that side contributes no output columns.
+
+Plan-cache invariants:
+- `Clone` and the generated `CloneForPlanCache` MUST deep-copy `LeftUsedCols`
+  and `RightUsedCols`; an instance-cache entry MUST NOT share these mutable
+  slices with an execution.
+- `PhysicalOneLineJoin` MUST remain in the plan-cache clone generator.
+- PointGet child ranges are execution-specific and MUST be rebuilt for current
+  parameters by the normal cached-plan rebuild path.
+
+Concurrency invariants (`pkg/executor/pkdb_one_line_join.go`):
+- `Open` opens the two children sequentially.
+- The first `Next` call runs both child `Next` calls concurrently, waits for
+  both, and emits at most one joined row.
+- Both PointGet executors still share the statement's session and transaction.
+  The `kv.Transaction` interface in `pkg/kv/kv.go` does not provide a general
+  thread-safety guarantee; read-only SQL syntax alone is not a thread-safety
+  guarantee for this concurrent region.
+- For a multi-table `SELECT ... FOR UPDATE`, `PhysicalLock` remains above the
+  join and `SelectLockExec` locks both row handles after the join produces them.
+  It does not serialize the two PointGet `Next` calls.
+
+Maintainer rules:
+- Do not widen this fast path to arbitrary child executors.
+- Any transaction or session-state mutation added to the concurrent region
+  requires an explicit concurrency audit and focused race/stress coverage.
+- Keep the `disableOneLineJoin` failpoint as the test and benchmark fallback to
+  HashJoin.
+
+Test surfaces:
+- OneLineJoin behavior and cache coverage:
+  `pkg/executor/test/jointest/hashjoin/pkdb_one_line_join_test.go`
+
+## 6. Optimizer Engine Invariants (Volcano vs Cascades)
 
 TiDB has two planning engines behind a switch (`EnableCascadesPlanner`):
 - Volcano: rule-based logical optimize + cost-based physical selection.
@@ -340,7 +390,7 @@ Workflow tip:
   and ensure the other engine has an equivalent semantic behavior (or is gated
   with explicit justification + tests).
 
-## 6. Debugging Anchors And Common Failure Modes
+## 7. Debugging Anchors And Common Failure Modes
 
 Where to look first (planner-specific):
 - Only fails on 2nd execution / after "hit": start at `pkg/planner/core/plan_cache.go`
@@ -359,30 +409,30 @@ Test surfaces that should catch most regressions:
 - SQL integration tests for planner behavior: `tests/integrationtest/t/planner/`
 - sysvar surface coverage: `tests/integrationtest/t/sessionctx/setvar.test`
 
-## 7. Maintainer Playbooks (Common Change Types)
+## 8. Maintainer Playbooks (Common Change Types)
 
-### 7.1 Changing Cache Key Inputs
+### 8.1 Changing Cache Key Inputs
 
 Checklist:
 - Decide whether the input changes plan meaning; if yes, key it or ban caching.
 - Add a test that executes twice and proves "old key would be wrong".
 - For schema-related keying, add coverage with "execute -> DDL -> execute".
 
-### 7.2 Changing Cacheability Rules
+### 8.2 Changing Cacheability Rules
 
 Checklist:
 - Keep the rules conservative; widen only with targeted coverage.
 - Ensure both prepared and non-prepared checkers are updated when applicable.
 - Add at least one semantic test, not only plan-shape tests.
 
-### 7.3 Changing Hit Adjustment / Range Rebuild
+### 8.3 Changing Hit Adjustment / Range Rebuild
 
 Checklist:
 - Verify param typing extraction for both protocols (binary and text-protocol).
 - Add a test that hits the cache with different param values and validates
   ranges are rebuilt (or validate via result set difference).
 
-### 7.4 Changing Instance Cache Behavior
+### 8.4 Changing Instance Cache Behavior
 
 Checklist:
 - Audit clone paths: on miss (store) and on hit (execute).
@@ -390,13 +440,13 @@ Checklist:
 - Watch for any newly stored per-plan data that could carry session pointers or
   mutable slices.
 
-### 7.5 Changing Privilege / Table-Lock Semantics Around Cached Plans
+### 8.5 Changing Privilege / Table-Lock Semantics Around Cached Plans
 
 Checklist:
 - Validate normal hit path and PointGet-executor reuse path explicitly.
 - Add a regression test that changes privileges between executes.
 
-## 8. Glossary
+## 9. Glossary
 
 - InfoSchema: the per-statement schema snapshot used for name resolution and planning.
 - MDL: metadata lock used to fence schema changes vs plan reuse.

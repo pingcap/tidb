@@ -66,6 +66,7 @@ var (
 
 	ExecutorCounterMergeJoinExec            prometheus.Counter
 	ExecutorCountHashJoinExec               prometheus.Counter
+	ExecutorCounterOneLineJoinExec          prometheus.Counter
 	ExecutorCounterHashAggExec              prometheus.Counter
 	ExecutorStreamAggExec                   prometheus.Counter
 	ExecutorCounterSortExec                 prometheus.Counter
@@ -165,6 +166,7 @@ func InitMetricsVars() {
 
 	ExecutorCounterMergeJoinExec = metrics.ExecutorCounter.WithLabelValues("MergeJoinExec")
 	ExecutorCountHashJoinExec = metrics.ExecutorCounter.WithLabelValues("HashJoinExec")
+	ExecutorCounterOneLineJoinExec = metrics.ExecutorCounter.WithLabelValues("OneLineJoinExec")
 	ExecutorCounterHashAggExec = metrics.ExecutorCounter.WithLabelValues("HashAggExec")
 	ExecutorStreamAggExec = metrics.ExecutorCounter.WithLabelValues("StreamAggExec")
 	ExecutorCounterSortExec = metrics.ExecutorCounter.WithLabelValues("SortExec")

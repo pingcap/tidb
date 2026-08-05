@@ -670,6 +670,39 @@ func (p *PhysicalHashJoin) GetPlanCostVer2(taskType property.TaskType, option *o
 	return p.PlanCostVer2, nil
 }
 
+// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+// plan-cost = left-child-cost + right-child-cost + start-cost + append-cost
+func (p *PhysicalOneLineJoin) GetPlanCostVer2(taskType property.TaskType, option *optimizetrace.PlanCostOption) (costusage.CostVer2, error) {
+	if p.PlanCostInit && !hasCostFlag(option.CostFlag, costusage.CostFlagRecalculate) {
+		return p.PlanCostVer2, nil
+	}
+
+	left, right := p.Children()[0], p.Children()[1]
+	outputRows := min(1, getCardinality(left, option.CostFlag), getCardinality(right, option.CostFlag))
+	outputCols := max(1, float64(p.Schema().Len()))
+	cpuFactor := getTaskCPUFactorVer2(p, taskType)
+	startCost := costusage.NewCostVer2(option, cpuFactor, cpuFactor.Value,
+		func() string { return fmt.Sprintf("cpu(one-line-start*%v)", cpuFactor) })
+	appendCost := costusage.NewCostVer2(option, cpuFactor,
+		outputRows*outputCols*cpuFactor.Value,
+		func() string {
+			return fmt.Sprintf("cpu(rows(%v)*cols(%v)*%v)", outputRows, outputCols, cpuFactor)
+		})
+
+	leftChildCost, err := left.GetPlanCostVer2(taskType, option)
+	if err != nil {
+		return costusage.ZeroCostVer2, err
+	}
+	rightChildCost, err := right.GetPlanCostVer2(taskType, option)
+	if err != nil {
+		return costusage.ZeroCostVer2, err
+	}
+
+	p.PlanCostVer2 = costusage.SumCostVer2(startCost, leftChildCost, rightChildCost, appendCost)
+	p.PlanCostInit = true
+	return p.PlanCostVer2, nil
+}
+
 func (p *PhysicalIndexJoin) getIndexJoinCostVer2(taskType property.TaskType, option *optimizetrace.PlanCostOption, indexJoinType int) (costusage.CostVer2, error) {
 	if p.PlanCostInit && !hasCostFlag(option.CostFlag, costusage.CostFlagRecalculate) {
 		return p.PlanCostVer2, nil

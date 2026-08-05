@@ -185,6 +185,22 @@ func (op *PhysicalHashJoin) CloneForPlanCache(newCtx base.PlanContext) (base.Pla
 }
 
 // CloneForPlanCache implements the base.Plan interface.
+func (op *PhysicalOneLineJoin) CloneForPlanCache(newCtx base.PlanContext) (base.Plan, bool) {
+	cloned := new(PhysicalOneLineJoin)
+	*cloned = *op
+	basePlan, baseOK := op.basePhysicalJoin.cloneForPlanCacheWithSelf(newCtx, cloned)
+	if !baseOK {
+		return nil, false
+	}
+	cloned.basePhysicalJoin = *basePlan
+	cloned.LeftUsedCols = make([]int, len(op.LeftUsedCols))
+	copy(cloned.LeftUsedCols, op.LeftUsedCols)
+	cloned.RightUsedCols = make([]int, len(op.RightUsedCols))
+	copy(cloned.RightUsedCols, op.RightUsedCols)
+	return cloned, true
+}
+
+// CloneForPlanCache implements the base.Plan interface.
 func (op *PhysicalMergeJoin) CloneForPlanCache(newCtx base.PlanContext) (base.Plan, bool) {
 	cloned := new(PhysicalMergeJoin)
 	*cloned = *op
