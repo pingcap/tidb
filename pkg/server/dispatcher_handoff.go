@@ -10,6 +10,8 @@ import (
 const (
 	dispatcherTransportAttr = "tidbx_transport"
 	dispatcherFDHandoffV1   = "fd_handoff_v1"
+	dispatcherEngineAttr    = "tidbx_execution_engine"
+	dispatcherEngineV1      = "v1"
 )
 
 var dispatcherFDHandoffEnabled atomic.Bool
@@ -31,4 +33,11 @@ func (cc *clientConn) wantsDispatcherFDHandoff() bool {
 	return dispatcherFDHandoffEnabled.Load() &&
 		cc.isUnixSocket &&
 		cc.attrs[dispatcherTransportAttr] == dispatcherFDHandoffV1
+}
+
+func (cc *clientConn) isDispatcherV1Session() bool {
+	return dispatcherFDHandoffEnabled.Load() &&
+		(cc.isUnixSocket || cc.dispatcherControlConn != nil) &&
+		cc.attrs[dispatcherTransportAttr] == dispatcherFDHandoffV1 &&
+		cc.attrs[dispatcherEngineAttr] == dispatcherEngineV1
 }

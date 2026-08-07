@@ -1507,6 +1507,9 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 			data = data[:len(data)-1]
 			dataStr = string(hack.String(data))
 		}
+		if handled, err := cc.handleDispatcherEngineQuery(ctx, dataStr); handled {
+			return err
+		}
 		return cc.handleQuery(ctx, dataStr)
 	case mysql.ComFieldList:
 		return cc.handleFieldList(ctx, dataStr)
