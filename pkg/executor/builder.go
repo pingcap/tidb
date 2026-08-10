@@ -262,6 +262,8 @@ func (b *executorBuilder) build(p base.Plan) exec.Executor {
 		return b.buildUpdate(v)
 	case *plannercore.PhysicalUnionScan:
 		return b.buildUnionScanExec(v)
+	case *plannercore.PhysicalOneLineJoin:
+		return b.buildOneLineJoin(v)
 	case *plannercore.PhysicalHashJoin:
 		return b.buildHashJoin(v)
 	case *plannercore.PhysicalMergeJoin:
@@ -1541,6 +1543,34 @@ func (us *UnionScanExec) handleCachedTable(b *executorBuilder, x bypassDataSourc
 				cachedTable.UpdateLockForRead(context.Background(), store, startTS, leaseDuration)
 			}
 		}
+	}
+}
+
+// buildOneLineJoin builds a OneLineJoinExecutor.
+func (b *executorBuilder) buildOneLineJoin(v *plannercore.PhysicalOneLineJoin) exec.Executor {
+	children := v.Children()
+	leftExec := b.build(children[0])
+	if b.err != nil {
+		return nil
+	}
+	rightExec := b.build(children[1])
+	if b.err != nil {
+		return nil
+	}
+
+	leftUsed, rightUsed := v.LeftUsedCols, v.RightUsedCols
+	if leftUsed == nil || rightUsed == nil || len(leftUsed)+len(rightUsed) != v.Schema().Len() {
+		childrenUsedSchema := markChildrenUsedCols(v.Schema().Columns, children[0].Schema(), children[1].Schema())
+		leftUsed, rightUsed = childrenUsedSchema[0], childrenUsedSchema[1]
+	}
+	base := exec.NewBaseExecutor(b.ctx, v.Schema(), v.ID(), leftExec, rightExec)
+	base.SetInitCap(1)
+	base.SetMaxChunkSize(1)
+	executor_metrics.ExecutorCounterOneLineJoinExec.Inc()
+	return &OneLineJoinExecutor{
+		BaseExecutor: base,
+		leftUsed:     leftUsed,
+		rightUsed:    rightUsed,
 	}
 }
 

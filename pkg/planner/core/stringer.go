@@ -133,6 +133,13 @@ func toString(in base.Plan, strs []string, idxs []int) ([]string, []int) {
 			r := eq.GetArgs()[1].StringWithCtx(ectx, perrors.RedactLogDisable)
 			str += fmt.Sprintf("(%s,%s)", l, r)
 		}
+	case *PhysicalOneLineJoin:
+		last := len(idxs) - 1
+		idx := idxs[last]
+		children := strs[idx:]
+		strs = strs[:idx]
+		idxs = idxs[:last]
+		str = "OneLineJoin{" + strings.Join(children, "->") + "}"
 	case *PhysicalMergeJoin:
 		last := len(idxs) - 1
 		idx := idxs[last]

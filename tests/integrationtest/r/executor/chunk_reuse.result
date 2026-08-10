@@ -127,9 +127,9 @@ select @@last_sql_use_alloc;
 0
 explain format='brief' select t1.id1 from t1,t2 where t1.id1 = 1 and t2.id1 = 1;
 id	estRows	task	access object	operator info
-HashJoin	1.00	root		CARTESIAN inner join
-├─Point_Get(Build)	1.00	root	table:t2	handle:1
-└─Point_Get(Probe)	1.00	root	table:t1	handle:1
+OneLineJoin	1.00	root		CARTESIAN inner join
+├─Point_Get	1.00	root	table:t1	handle:1
+└─Point_Get	1.00	root	table:t2	handle:1
 select t1.id1 from t1,t2 where t1.id1 = 1 and t2.id1 = 1;
 id1
 1

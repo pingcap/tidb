@@ -215,6 +215,10 @@ func (p *PhysicalHashJoin) Attach2Task(tasks ...base.Task) base.Task {
 	rTask := tasks[1].ConvertToRootTask(p.SCtx())
 	p.SetChildren(lTask.Plan(), rTask.Plan())
 	task := &RootTask{}
+	if oneLineJoin := tryConvertToOneLineJoin(p); oneLineJoin != nil {
+		task.SetPlan(oneLineJoin)
+		return task
+	}
 	task.SetPlan(p)
 	return task
 }

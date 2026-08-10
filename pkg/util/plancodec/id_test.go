@@ -83,6 +83,7 @@ func TestPlanIDChanged(t *testing.T) {
 		{typeShuffleReceiverID, 55},
 		{typeImportIntoID, 59},
 		{typeLocalIndexLookUpID, 61},
+		{typeOneLineJoinID, 63},
 	}
 
 	for _, testcase := range testCases {
@@ -91,7 +92,7 @@ func TestPlanIDChanged(t *testing.T) {
 }
 
 func TestReverse(t *testing.T) {
-	for i := 1; i <= 61; i++ {
+	for i := 1; i <= 63; i++ {
 		require.Equal(t, TypeStringToPhysicalID(PhysicalIDToTypeString(i)), i)
 	}
 }

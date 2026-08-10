@@ -952,6 +952,32 @@ func (p *PhysicalHashJoin) GetPlanCostVer1(taskType property.TaskType, option *o
 	return p.PlanCost, nil
 }
 
+// GetPlanCostVer1 calculates the cost of the plan if it has not been calculated yet and returns the cost.
+func (p *PhysicalOneLineJoin) GetPlanCostVer1(taskType property.TaskType, option *optimizetrace.PlanCostOption) (float64, error) {
+	costFlag := option.CostFlag
+	if p.PlanCostInit && !hasCostFlag(costFlag, costusage.CostFlagRecalculate) {
+		return p.PlanCost, nil
+	}
+	p.PlanCost = 0
+	for _, child := range p.Children() {
+		childCost, err := child.GetPlanCostVer1(taskType, option)
+		if err != nil {
+			return 0, err
+		}
+		p.PlanCost += childCost
+	}
+
+	left, right := p.Children()[0], p.Children()[1]
+	outputRows := min(1, getCardinality(left, costFlag), getCardinality(right, costFlag))
+	sessVars := p.SCtx().GetSessionVars()
+	cpuCost := outputRows * max(1, float64(p.Schema().Len())) * sessVars.GetCPUFactor()
+	// Cost of the additional goroutine fetching the second child.
+	cpuCost += sessVars.GetConcurrencyFactor()
+	p.PlanCost += cpuCost
+	p.PlanCostInit = true
+	return p.PlanCost, nil
+}
+
 // GetCost computes cost of stream aggregation considering CPU/memory.
 func (p *PhysicalStreamAgg) GetCost(inputRows float64, isRoot, _ bool, costFlag uint64) float64 {
 	aggFuncFactor := p.getAggFuncCostFactor(false)
