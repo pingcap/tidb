@@ -2001,6 +2001,8 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 		ret = &Simple{Statement: as}
 	case ast.AdminRebalanceAffinity:
 		ret = &Simple{Statement: as}
+	case ast.AdminRebalanceDatabase, ast.AdminRebalanceTables:
+		ret = &Simple{Statement: as, ResolveCtx: b.resolveCtx}
 	default:
 		ret, err = b.pkdbBuildAdmin(ctx, as)
 		if err != nil {

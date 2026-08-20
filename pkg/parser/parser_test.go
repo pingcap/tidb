@@ -556,6 +556,10 @@ func TestAdminStmt(t *testing.T) {
 		{"admin rebalance affinity isolation_level 'zone'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'zone'"},
 		{"admin rebalance affinity isolation_level 'zone' weight 'region'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'zone' WEIGHT 'region'"},
 		{"admin rebalance affinity weight 'range' isolation_level 'az'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'az' WEIGHT 'range'"},
+		{"admin rebalance database db1", true, "ADMIN REBALANCE DATABASE `db1`"},
+		{"admin rebalance database db1 weight 'region' isolation_level 'zone'", true, "ADMIN REBALANCE DATABASE `db1` ISOLATION_LEVEL 'zone' WEIGHT 'region'"},
+		{"admin rebalance tables t1, db2.t2", true, "ADMIN REBALANCE TABLES `t1`, `db2`.`t2`"},
+		{"admin rebalance tables t1 weight 'group'", true, "ADMIN REBALANCE TABLES `t1` WEIGHT 'group'"},
 		// duplicate clauses rejected at parse time
 		{"admin rebalance affinity weight 'region' weight 'range'", false, ""},
 		{"admin rebalance affinity isolation_level 'zone' isolation_level 'az'", false, ""},

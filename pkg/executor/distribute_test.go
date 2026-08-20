@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -40,7 +42,51 @@ var schedulerName = "balance-range-scheduler"
 type MockDistributePDCli struct {
 	pdhttp.Client
 	mock.Mock
-	jobs []map[string]any
+	jobs   []map[string]any
+	groups map[string]*pdhttp.AffinityGroupState
+	events []string
+}
+
+func (cli *MockDistributePDCli) GetAffinityGroups(
+	_ context.Context, ids []string,
+) (map[string]*pdhttp.AffinityGroupState, error) {
+	groups := make(map[string]*pdhttp.AffinityGroupState, len(ids))
+	for _, id := range ids {
+		if group, ok := cli.groups[id]; ok {
+			groups[id] = group
+		}
+	}
+	return groups, nil
+}
+
+func (cli *MockDistributePDCli) GetAllAffinityGroups(
+	_ context.Context,
+) (map[string]*pdhttp.AffinityGroupState, error) {
+	return cli.groups, nil
+}
+
+func (*MockDistributePDCli) GetStores(context.Context) (*pdhttp.StoresInfo, error) {
+	return &pdhttp.StoresInfo{Stores: []pdhttp.StoreInfo{
+		{Store: pdhttp.MetaStore{ID: 1}},
+		{Store: pdhttp.MetaStore{ID: 2}},
+		{Store: pdhttp.MetaStore{ID: 3}},
+	}}, nil
+}
+
+func (*MockDistributePDCli) GetReplicateConfig(
+	context.Context,
+) (map[string]any, error) {
+	return map[string]any{}, nil
+}
+
+func (cli *MockDistributePDCli) UpdateAffinityGroupPeers(
+	_ context.Context, groupID string, leader uint64, voters []uint64,
+) (*pdhttp.AffinityGroupState, error) {
+	cli.events = append(cli.events, "affinity:"+groupID)
+	group := cli.groups[groupID]
+	group.LeaderStoreID = leader
+	group.VoterStoreIDs = voters
+	return group, nil
 }
 
 func (cli *MockDistributePDCli) GetSchedulerConfig(ctx context.Context, schedulerName string) (any, error) {
@@ -66,10 +112,14 @@ func (cli *MockDistributePDCli) CancelSchedulerJob(ctx context.Context, schedule
 
 func (cli *MockDistributePDCli) CreateSchedulerWithInput(ctx context.Context, name string, input map[string]any) error {
 	args := cli.Called(ctx, name, input)
+	if err := args.Error(0); err != nil {
+		return err
+	}
 	input["job-id"] = uint64(len(cli.jobs) + 1)
 	input["status"] = "pending"
 	cli.jobs = append(cli.jobs, input)
-	return args.Error(0)
+	cli.events = append(cli.events, "job:"+input["rule"].(string))
+	return nil
 }
 
 func (cli *MockDistributePDCli) GetRegionDistributionByKeyRange(ctx context.Context, keyRange *pdhttp.KeyRange, engine string) (*pdhttp.RegionDistributions, error) {
@@ -216,6 +266,110 @@ func TestDistributeTable(t *testing.T) {
 		"[planner:1210]Incorrect arguments to engine must be tikv or tiflash")
 	tk.MustGetErrMsg(fmt.Sprintf("distribute table %s rule='witness' engine='tikv'", table),
 		"[planner:1210]Incorrect arguments to rule must be leader-scatter, peer-scatter or learner-scatter")
+}
+
+func TestAdminRebalanceTablesCreatesOrderedJobs(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (id int)")
+	cli := &MockDistributePDCli{}
+	restore := infosync.SetPDHttpCliForTest(cli)
+	defer restore()
+	cli.On("GetSchedulerConfig", mock.Anything, schedulerName).Return(nil, nil)
+	cli.On(
+		"CreateSchedulerWithInput", mock.Anything, schedulerName, mock.Anything,
+	).Return(nil).Twice()
+	tk.MustExec("admin rebalance tables t1")
+	warnings := fmt.Sprint(tk.MustQuery("show warnings").Rows())
+	require.Contains(t, warnings, "peer-scatter job_id=1")
+	require.Contains(t, warnings, "leader-scatter job_id=2")
+	require.Len(t, cli.jobs, 2)
+	require.Equal(t, "peer-scatter", cli.jobs[0]["rule"])
+	require.Equal(t, "leader-scatter", cli.jobs[1]["rule"])
+	require.Equal(t, cli.jobs[0]["start-key"], cli.jobs[1]["start-key"])
+	require.Equal(t, cli.jobs[0]["end-key"], cli.jobs[1]["end-key"])
+	peerAlias := strings.Split(cli.jobs[0]["alias"].(string), ".")
+	leaderAlias := strings.Split(cli.jobs[1]["alias"].(string), ".")
+	require.Len(t, peerAlias, 3)
+	require.Len(t, leaderAlias, 3)
+	require.Equal(t, []string{"__admin_rebalance_v1__", peerAlias[1], ""}, peerAlias)
+	require.Equal(t, []string{"__admin_rebalance_v1__", leaderAlias[1], ""}, leaderAlias)
+	require.True(t, strings.HasSuffix(peerAlias[1], "-peer"))
+	require.True(t, strings.HasSuffix(leaderAlias[1], "-leader"))
+	for _, job := range cli.jobs {
+		job["timeout"] = float64(0)
+	}
+	tk.MustQuery("show distribution job 1").Check(testkit.Rows(fmt.Sprintf(
+		"1 __admin_rebalance_v1__ %s <nil> tikv peer-scatter pending 0s <nil> <nil> <nil>",
+		peerAlias[1],
+	)))
+	tk.MustQuery("show distribution job 2").Check(testkit.Rows(fmt.Sprintf(
+		"2 __admin_rebalance_v1__ %s <nil> tikv leader-scatter pending 0s <nil> <nil> <nil>",
+		leaderAlias[1],
+	)))
+	err := tk.ExecToErr("admin rebalance tables t1 weight 'region'")
+	require.ErrorContains(t, err, "require an affinity target")
+	require.Len(t, cli.jobs, 2)
+}
+
+func TestAdminRebalanceTablesLeaderFailureKeepsPeerNote(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (id int)")
+	cli := &MockDistributePDCli{}
+	restore := infosync.SetPDHttpCliForTest(cli)
+	defer restore()
+	cli.On("GetSchedulerConfig", mock.Anything, schedulerName).Return(nil, nil)
+	cli.On(
+		"CreateSchedulerWithInput", mock.Anything, schedulerName, mock.Anything,
+	).Return(nil).Once()
+	cli.On(
+		"CreateSchedulerWithInput", mock.Anything, schedulerName, mock.Anything,
+	).Return(errors.New("injected leader failure")).Once()
+	err := tk.ExecToErr("admin rebalance tables t1")
+	require.ErrorContains(t, err, "admin rebalance leader phase")
+	require.Len(t, cli.jobs, 1)
+	require.Equal(t, "peer-scatter", cli.jobs[0]["rule"])
+	warnings := fmt.Sprint(tk.MustQuery("show warnings").Rows())
+	require.Contains(t, warnings, "peer-scatter job_id=1")
+	require.NotContains(t, warnings, "leader-scatter job_id")
+}
+
+func TestAdminRebalanceTablesMixedOrder(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table a (id int) affinity = 'table'")
+	tk.MustExec("create table n (id int)")
+	tbl, err := tk.Session().GetDomainInfoSchema().TableInfoByName(
+		pmodel.NewCIStr("test"), pmodel.NewCIStr("a"),
+	)
+	require.NoError(t, err)
+	groupID := ddl.GetTableAffinityGroupID(tbl.ID)
+	cli := &MockDistributePDCli{groups: map[string]*pdhttp.AffinityGroupState{
+		groupID: {
+			AffinityGroup: pdhttp.AffinityGroup{
+				ID: groupID, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3},
+			},
+			RegionCount: 1,
+		},
+	}}
+	restoreHTTP := infosync.SetPDHttpCliForTest(cli)
+	defer restoreHTTP()
+	restoreAffinity := affinity.SetPDClientForTest(cli)
+	defer restoreAffinity()
+	cli.On("GetSchedulerConfig", mock.Anything, schedulerName).Return(nil, nil)
+	cli.On(
+		"CreateSchedulerWithInput", mock.Anything, schedulerName, mock.Anything,
+	).Return(nil).Twice()
+	tk.MustExec("admin rebalance tables n, a weight 'group'")
+	require.Equal(t, []string{
+		"affinity:" + groupID,
+		"job:peer-scatter",
+		"job:leader-scatter",
+	}, cli.events)
 }
 
 func TestShowTableDistributions(t *testing.T) {

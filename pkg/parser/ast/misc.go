@@ -2572,6 +2572,8 @@ const (
 	AdminSwitchOverAsPrimary
 	AdminActivateStandby
 	AdminRebalanceAffinity
+	AdminRebalanceDatabase
+	AdminRebalanceTables
 )
 
 // HandleRange represents a range where handle value >= Begin and < End.
@@ -2698,8 +2700,10 @@ type AdminStmt struct {
 	BDRRole         BDRRole
 	AlterJobOptions []*AlterJobOption
 
-	// AffinityRebalance holds options for ADMIN REBALANCE AFFINITY.
+	// AffinityRebalance holds options for ADMIN REBALANCE statements.
 	AffinityRebalance *AffinityRebalanceSpec
+	// RebalanceDatabase is the database target of ADMIN REBALANCE DATABASE.
+	RebalanceDatabase model.CIStr
 
 	// pkdb
 	CreateLogReplication *CreateLogReplication
@@ -2712,7 +2716,7 @@ type AdminStmt struct {
 	ActivateStandby      *ActivateStandby
 }
 
-// AffinityRebalanceSpec captures the option clauses of ADMIN REBALANCE AFFINITY.
+// AffinityRebalanceSpec captures the option clauses of ADMIN REBALANCE.
 // Both fields are optional (empty == default). Weight is carried as a plain
 // string; the executor converts it to pdhttp.AffinityRebalanceWeight at the
 // boundary so the AST package does not depend on pd/client/http.
@@ -2928,20 +2932,34 @@ func (n *AdminStmt) Restore(ctx *format.RestoreCtx) error {
 		}
 	case AdminRebalanceAffinity:
 		ctx.WriteKeyWord("REBALANCE AFFINITY")
-		if n.AffinityRebalance != nil {
-			if n.AffinityRebalance.IsolationLevel != "" {
-				ctx.WriteKeyWord(" ISOLATION_LEVEL ")
-				ctx.WriteString(n.AffinityRebalance.IsolationLevel)
-			}
-			if n.AffinityRebalance.Weight != "" {
-				ctx.WriteKeyWord(" WEIGHT ")
-				ctx.WriteString(n.AffinityRebalance.Weight)
-			}
+		n.restoreAffinityRebalanceOptions(ctx)
+	case AdminRebalanceDatabase:
+		ctx.WriteKeyWord("REBALANCE DATABASE ")
+		ctx.WriteName(n.RebalanceDatabase.O)
+		n.restoreAffinityRebalanceOptions(ctx)
+	case AdminRebalanceTables:
+		ctx.WriteKeyWord("REBALANCE TABLES ")
+		if err := restoreTables(); err != nil {
+			return err
 		}
+		n.restoreAffinityRebalanceOptions(ctx)
 	default:
 		return errors.New("Unsupported AdminStmt type")
 	}
 	return nil
+}
+
+func (n *AdminStmt) restoreAffinityRebalanceOptions(ctx *format.RestoreCtx) {
+	if n.AffinityRebalance != nil {
+		if n.AffinityRebalance.IsolationLevel != "" {
+			ctx.WriteKeyWord(" ISOLATION_LEVEL ")
+			ctx.WriteString(n.AffinityRebalance.IsolationLevel)
+		}
+		if n.AffinityRebalance.Weight != "" {
+			ctx.WriteKeyWord(" WEIGHT ")
+			ctx.WriteString(n.AffinityRebalance.Weight)
+		}
+	}
 }
 
 // Accept implements Node Accept interface.

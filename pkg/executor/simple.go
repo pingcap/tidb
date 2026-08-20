@@ -2968,6 +2968,8 @@ func (e *SimpleExec) executeAdmin(ctx context.Context, s *ast.AdminStmt) error {
 		return e.executeAdminLBACEnable(s)
 	case ast.AdminRebalanceAffinity:
 		return e.executeAdminRebalanceAffinity(ctx, s)
+	case ast.AdminRebalanceDatabase, ast.AdminRebalanceTables:
+		return e.executeAdminRebalanceTarget(ctx, s)
 	}
 	return nil
 }
@@ -2989,17 +2991,8 @@ func (e *SimpleExec) executeAdminRebalanceAffinity(ctx context.Context, s *ast.A
 		Weight:         pdhttp.AffinityRebalanceWeight(weight),
 	}
 	results, err := affinity.Rebalance(ctx, opts)
+	e.appendAffinityResultNotes(results)
 	sc := e.Ctx().GetSessionVars().StmtCtx
-	for _, r := range results {
-		voters := make([]string, len(r.VoterStoreIDs))
-		for i, id := range r.VoterStoreIDs {
-			voters[i] = strconv.FormatUint(id, 10)
-		}
-		sc.AppendNote(errors.NewNoStackErrorf(
-			"rebalanced affinity group=%s leader=%d voters=[%s]",
-			r.GroupID, r.LeaderStoreID, strings.Join(voters, ","),
-		))
-	}
 	if err != nil {
 		return errors.Annotate(err, "admin rebalance affinity")
 	}

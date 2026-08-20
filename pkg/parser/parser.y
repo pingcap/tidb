@@ -12096,6 +12096,22 @@ AdminStmt:
 			AffinityRebalance: $4.(*ast.AffinityRebalanceSpec),
 		}
 	}
+|	"ADMIN" "REBALANCE" "DATABASE" DBName AffinityRebalanceOpts
+	{
+		$$ = &ast.AdminStmt{
+			Tp:                ast.AdminRebalanceDatabase,
+			RebalanceDatabase: model.NewCIStr($4),
+			AffinityRebalance: $5.(*ast.AffinityRebalanceSpec),
+		}
+	}
+|	"ADMIN" "REBALANCE" "TABLES" TableNameList AffinityRebalanceOpts
+	{
+		$$ = &ast.AdminStmt{
+			Tp:                ast.AdminRebalanceTables,
+			Tables:            $4.([]*ast.TableName),
+			AffinityRebalance: $5.(*ast.AffinityRebalanceSpec),
+		}
+	}
 
 AffinityRebalanceOpts:
 	{
@@ -12107,14 +12123,14 @@ AffinityRebalanceOpts:
 		opt := $2.(*ast.AffinityRebalanceSpec)
 		if opt.IsolationLevel != "" {
 			if spec.IsolationLevel != "" {
-				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE AFFINITY: duplicate ISOLATION_LEVEL clause"))
+				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE: duplicate ISOLATION_LEVEL clause"))
 				return 1
 			}
 			spec.IsolationLevel = opt.IsolationLevel
 		}
 		if opt.Weight != "" {
 			if spec.Weight != "" {
-				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE AFFINITY: duplicate WEIGHT clause"))
+				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE: duplicate WEIGHT clause"))
 				return 1
 			}
 			spec.Weight = opt.Weight
