@@ -85,6 +85,25 @@ func TestTiKVAPIServiceAddrConfigKeyRejected(t *testing.T) {
 	require.Equal(t, []string{"tikv-api-service-addr"}, validationErr.UndecodedItems)
 }
 
+func TestLoadAcceptsOpaqueTiDBXConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tidb.toml")
+	content := []byte(`
+[tidbx]
+port = 4100
+server-id = 2
+future-option = "checked-by-rust"
+
+[tidbx.sql-dispatcher]
+enabled = true
+go-socket = "/run/tidbx/go.sock"
+future-nested-option = 42
+`)
+	require.NoError(t, os.WriteFile(path, content, 0o644))
+
+	var conf Config
+	require.NoError(t, conf.Load(path))
+}
+
 func TestEnableRemoteBackendWithTiKVAPIServiceAddrs(t *testing.T) {
 	restore := RestoreFunc()
 	defer restore()

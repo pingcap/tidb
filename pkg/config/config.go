@@ -1473,9 +1473,15 @@ func (c *Config) Load(confFile string) error {
 	if len(undecoded) > 0 {
 		var undecodedItems []string
 		for _, item := range undecoded {
+			// Rust owns and validates the opaque [tidbx] namespace.
+			if len(item) > 0 && item[0] == "tidbx" {
+				continue
+			}
 			undecodedItems = append(undecodedItems, item.String())
 		}
-		err = &ErrConfigValidationFailed{confFile, undecodedItems}
+		if len(undecodedItems) > 0 {
+			err = &ErrConfigValidationFailed{confFile, undecodedItems}
+		}
 	}
 
 	for _, section := range sectionMovedToInstance {
