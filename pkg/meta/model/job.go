@@ -120,6 +120,9 @@ const (
 	ActionCreateMaskingPolicy                   ActionType = 81
 	ActionAlterMaskingPolicy                    ActionType = 82
 	ActionDropMaskingPolicy                     ActionType = 83
+
+	// Downstream actions use [200, 256) to avoid conflicts with upstream v8.5 actions.
+	ActionAddFullTextIndex ActionType = 200
 )
 
 // ActionMap is the map of DDL ActionType to string.
@@ -201,6 +204,7 @@ var ActionMap = map[ActionType]string{
 	ActionCreateMaskingPolicy:                   "create masking policy",
 	ActionAlterMaskingPolicy:                    "alter masking policy",
 	ActionDropMaskingPolicy:                     "drop masking policy",
+	ActionAddFullTextIndex:                      "add fulltext index",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.
