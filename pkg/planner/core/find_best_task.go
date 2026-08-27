@@ -1052,6 +1052,9 @@ func hasV0NewCollationStringHandle(ds *logicalop.DataSource) bool {
 }
 
 func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) property.PhysicalPropMatchResult {
+	if logicalop.IsExactFTSPath(ds, path) {
+		return property.PropNotMatched
+	}
 	if ds.Table.Type().IsClusterTable() && !prop.IsSortItemEmpty() {
 		// TableScan with cluster table can't keep order.
 		return property.PropNotMatched
