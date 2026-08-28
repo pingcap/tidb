@@ -74,6 +74,16 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		tk.MustQuery(tt).Check(testkit.Rows(output[i].Plan...))
 		require.Equal(t, output[i].Warn, testdata.ConvertSQLWarnToStrings(tk.Session().GetSessionVars().StmtCtx.GetWarnings()))
 	}
+
+	t.Run("match_against_non_prepared_plan_cache", func(t *testing.T) {
+		tk.MustExec("set @@session.tidb_enable_non_prepared_plan_cache=1")
+		tk.MustQuery(`explain format='plan_cache'
+			select id from t1 where match(title) against('alpha beta')`).CheckContain("textSearch:(alpha beta IN test.t1.title)")
+		tk.MustQuery("show warnings").Check(testkit.Rows(
+			"Warning 1105 skip non-prepared plan-cache: query has MATCH ... AGAINST expression",
+		))
+		tk.MustExec("set @@session.tidb_enable_non_prepared_plan_cache=0")
+	})
 }
 
 func TestTiFlashFTSIndexTopN(t *testing.T) {
@@ -119,6 +129,21 @@ func TestTiFlashFTSIndexTopN(t *testing.T) {
 		tk.MustQuery(tt).Check(testkit.Rows(output[i].Plan...))
 		require.Equal(t, output[i].Warn, testdata.ConvertSQLWarnToStrings(tk.Session().GetSessionVars().StmtCtx.GetWarnings()))
 	}
+
+	t.Run("match_against_natural_language_mode", func(t *testing.T) {
+		explain := func(sql string) []string {
+			tk.Session().GetSessionVars().PlanID.Store(0)
+			tk.Session().GetSessionVars().PlanColumnID.Store(0)
+			return testdata.ConvertRowsToStrings(tk.MustQuery("explain format='brief' " + sql).Rows())
+		}
+		matchSQL := `select match(title) against('alpha beta' in natural language mode) from t1
+			where match(title) against('alpha beta')
+			order by match(title) against('alpha beta' in natural language mode) desc limit 5 offset 2`
+		canonicalSQL := `select fts_match_word('alpha beta', title) from t1
+			where fts_match_word('alpha beta', title)
+			order by fts_match_word('alpha beta', title) desc limit 5 offset 2`
+		require.Equal(t, explain(canonicalSQL), explain(matchSQL))
+	})
 }
 
 func TestTiFlashFTSIndexJoin(t *testing.T) {

@@ -285,6 +285,9 @@ Invariants:
   active statement context, not only to the pre-execution pointer.
 - Non-prepared cacheability rules MUST remain conservative; widen only with
   dedicated semantic coverage.
+- `MATCH ... AGAINST` MUST be rejected before non-prepared parameterization;
+  its literal-only raw-AST validation would otherwise see an internal parameter
+  marker instead of the original query string.
 - The per-session `PlanCacheStmt` for non-prepared cache is keyed by the
   parameterized SQL; it is a different object from the cached plan values.
 
