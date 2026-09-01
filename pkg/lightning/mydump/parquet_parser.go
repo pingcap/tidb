@@ -174,8 +174,7 @@ func (it *columnIterator[T, R]) Next(d *types.Datum) error {
 
 	value := it.values[it.valueOffset]
 	it.valueOffset++
-	it.setter(value, d)
-	return nil
+	return it.setter(value, d)
 }
 
 func createColumnIterator(tp parquet.Type, converted *convertedType, loc *time.Location, batchSize int) iterator {
@@ -207,8 +206,16 @@ type convertedType struct {
 	converted   schema.ConvertedType
 	decimalMeta schema.DecimalMetadata
 
-	// See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#temporal-types
+	// See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#temporal-types.
+	// When true, an epoch value is an instant and must be rendered in the
+	// parser location. When false, it is an "as-if UTC" local wall clock and
+	// must not receive a location conversion.
 	IsAdjustedToUTC bool
+
+	// sparkRebaseMicros is populated for files written with Spark's legacy
+	// Julian/Gregorian calendar semantics. The lookup is shared by DATE,
+	// TIMESTAMP, and INT96 conversion for the column.
+	sparkRebaseMicros sparkRebaseMicrosLookup
 }
 
 // parquetFileWrapper is a wrapper for storage.ReadSeekCloser
@@ -538,10 +545,13 @@ func ReadParquetFileRowCountByFile(
 		return 0, errors.Trace(err)
 	}
 
-	reader, err := file.NewParquetReader(&parquetFileWrapper{ReadSeekCloser: r})
+	wrapper := &parquetFileWrapper{ReadSeekCloser: r}
+	reader, err := file.NewParquetReader(wrapper)
 	if err != nil {
+		_ = wrapper.Close()
 		return 0, errors.Trace(err)
 	}
+	defer func() { _ = reader.Close() }()
 
 	return reader.MetaData().NumRows, nil
 }
@@ -553,7 +563,7 @@ func NewParquetParser(
 	r storage.ReadSeekCloser,
 	path string,
 	meta ParquetFileMeta,
-) (*ParquetParser, error) {
+) (parser *ParquetParser, retErr error) {
 	logger := logutil.Logger(ctx)
 	wrapper, ok := r.(*parquetFileWrapper)
 	if !ok {
@@ -573,21 +583,58 @@ func NewParquetParser(
 
 	reader, err := file.NewParquetReader(wrapper, file.WithReadProps(prop))
 	if err != nil {
+		_ = wrapper.Close()
 		return nil, errors.Trace(err)
 	}
+	openedReaders := []*file.Reader{reader}
+	// The parser owns the supplied reader. Close every reader acquired during
+	// construction unless ownership is transferred to the returned parser.
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		for _, openedReader := range openedReaders {
+			_ = openedReader.Close()
+		}
+	}()
 
-	fileSchema := reader.MetaData().Schema
+	fileMeta := reader.MetaData()
+	fileSchema := fileMeta.Schema
 	colTypes := make([]convertedType, fileSchema.NumColumns())
 	colNames := make([]string, 0, fileSchema.NumColumns())
+	effectiveLoc := meta.Loc
+	if effectiveLoc == nil {
+		effectiveLoc = timeutil.SystemLocation()
+	}
 
 	for i := range colTypes {
-		desc := reader.MetaData().Schema.Column(i)
+		desc := fileSchema.Column(i)
 		colNames = append(colNames, strings.ToLower(desc.Name()))
 
 		logicalType := desc.LogicalType()
 		if logicalType.IsValid() {
 			colTypes[i].converted, colTypes[i].decimalMeta = logicalType.ToConvertedType()
-			if t, ok := logicalType.(*schema.TimeLogicalType); ok {
+			if t, ok := logicalType.(schema.TimestampLogicalType); ok {
+				// ToConvertedType returns None for local-semantics timestamps;
+				// preserve their unit so conversion does not fall back to INT64.
+				switch t.TimeUnit() {
+				case schema.TimeUnitMillis:
+					colTypes[i].converted = schema.ConvertedTypes.TimestampMillis
+				case schema.TimeUnitMicros:
+					colTypes[i].converted = schema.ConvertedTypes.TimestampMicros
+				default:
+					return nil, errors.Errorf("unsupported timestamp time unit %d", t.TimeUnit())
+				}
+				colTypes[i].IsAdjustedToUTC = t.IsAdjustedToUTC()
+			} else if t, ok := logicalType.(schema.TimeLogicalType); ok {
+				switch t.TimeUnit() {
+				case schema.TimeUnitMillis:
+					colTypes[i].converted = schema.ConvertedTypes.TimeMillis
+				case schema.TimeUnitMicros:
+					colTypes[i].converted = schema.ConvertedTypes.TimeMicros
+				default:
+					return nil, errors.Errorf("unsupported time time unit %d", t.TimeUnit())
+				}
 				colTypes[i].IsAdjustedToUTC = t.IsAdjustedToUTC()
 			} else {
 				colTypes[i].IsAdjustedToUTC = true
@@ -601,6 +648,32 @@ func NewParquetParser(
 
 		if _, ok := unsupportedParquetTypes[colTypes[i].converted]; ok {
 			return nil, errors.Errorf("unsupported parquet logical type %s", colTypes[i].converted.String())
+		}
+
+		switch desc.PhysicalType() {
+		case parquet.Types.Int32:
+			if colTypes[i].converted == schema.ConvertedTypes.Date {
+				colTypes[i].sparkRebaseMicros, err = sparkRebaseMicrosFromMetadata(
+					fileMeta, sparkDatetimeRebaseCutoff, sparkLegacyDateTimeMetadataKey, effectiveLoc)
+				if err != nil {
+					return nil, errors.Trace(err)
+				}
+			}
+		case parquet.Types.Int64:
+			if colTypes[i].converted == schema.ConvertedTypes.TimestampMillis ||
+				colTypes[i].converted == schema.ConvertedTypes.TimestampMicros {
+				colTypes[i].sparkRebaseMicros, err = sparkRebaseMicrosFromMetadata(
+					fileMeta, sparkDatetimeRebaseCutoff, sparkLegacyDateTimeMetadataKey, effectiveLoc)
+				if err != nil {
+					return nil, errors.Trace(err)
+				}
+			}
+		case parquet.Types.Int96:
+			colTypes[i].sparkRebaseMicros, err = sparkRebaseMicrosFromMetadata(
+				fileMeta, sparkINT96RebaseCutoff, sparkLegacyINT96MetadataKey, effectiveLoc)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
 		}
 	}
 
@@ -619,8 +692,12 @@ func NewParquetParser(
 			file.WithMetadata(reader.MetaData()),
 		)
 		if err != nil {
+			if closer, ok := newWrapper.(io.Closer); ok {
+				_ = closer.Close()
+			}
 			return nil, errors.Trace(err)
 		}
+		openedReaders = append(openedReaders, reader)
 		subreaders = append(subreaders, reader)
 	}
 
@@ -629,7 +706,7 @@ func NewParquetParser(
 		return make([]types.Datum, numColumns)
 	})
 
-	parser := &ParquetParser{
+	parser = &ParquetParser{
 		readers:  subreaders,
 		colTypes: colTypes,
 		colNames: colNames,
@@ -637,7 +714,7 @@ func NewParquetParser(
 		logger:   log.Logger{Logger: logger},
 		rowPool:  &pool,
 	}
-	if err := parser.Init(meta.Loc); err != nil {
+	if err := parser.Init(effectiveLoc); err != nil {
 		return nil, errors.Trace(err)
 	}
 

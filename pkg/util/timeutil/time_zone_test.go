@@ -133,6 +133,32 @@ func TestParseTimeZone(t *testing.T) {
 	}
 }
 
+func TestZoneName(t *testing.T) {
+	// Scenario: serialize both IANA and unnamed fixed-offset locations, then
+	// parse the result and verify it preserves the intended zone semantics.
+	testCases := []struct {
+		name     string
+		location *time.Location
+		expected string
+	}{
+		{name: "iana", location: time.UTC, expected: "UTC"},
+		{name: "positive offset", location: time.FixedZone("", 8*3600+30*60), expected: "+08:30"},
+		{name: "negative offset", location: time.FixedZone("", -6*3600-15*60), expected: "-06:15"},
+		{name: "zero offset", location: time.FixedZone("", 0), expected: "+00:00"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			encoded := ZoneName(testCase.location)
+			require.Equal(t, testCase.expected, encoded)
+			decoded, err := ParseTimeZone(encoded)
+			require.NoError(t, err)
+			_, wantOffset := Zone(testCase.location)
+			_, gotOffset := Zone(decoded)
+			require.Equal(t, wantOffset, gotOffset)
+		})
+	}
+}
+
 func TestConstructTimeZone(t *testing.T) {
 	secondsEastOfUTC := int((8 * time.Hour).Seconds())
 	loc, err := ConstructTimeZone("", secondsEastOfUTC)
