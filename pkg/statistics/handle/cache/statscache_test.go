@@ -17,7 +17,9 @@ package cache
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/statistics/handle/cache/internal/testutil"
 	handle_metrics "github.com/pingcap/tidb/pkg/statistics/handle/metrics"
 	promtestutils "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -134,4 +136,33 @@ func resetHealthyGauges() {
 	for _, gauge := range handle_metrics.StatsHealthyGauges {
 		gauge.Set(0)
 	}
+}
+
+// TestUpdateDropsPendingTableUpdate records the current behavior of the LFU cache: a table which is
+// updated right after it was added is dropped, and Get keeps returning the first table, because
+// Ristretto admits new keys asynchronously and rejects a Put of the same key that arrives before
+// the admission finishes. This is the pattern of sync stats loading: the loaded column is written
+// back to a table that the stats cache Update just added.
+func TestUpdateDropsPendingTableUpdate(t *testing.T) {
+	sc, err := newStatsCache()
+	require.NoError(t, err)
+	defer sc.Close()
+
+	const tableID = int64(1)
+	added := testutil.NewMockStatisticsTable(1, 1, true, false, false)
+	added.PhysicalID = tableID
+	sc.Update([]*statistics.Table{added}, nil, false)
+	// Simulate sync loading that writes the loaded column back immediately.
+	updated := added.CopyAs(statistics.ColumnMapWritable)
+	updated.SetCol(2, &statistics.Column{
+		Info:              &model.ColumnInfo{ID: 2},
+		StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+	})
+	sc.Update([]*statistics.Table{updated}, nil, false)
+	sc.WaitForAsyncUpdates()
+
+	got, ok := sc.Get(tableID)
+	require.True(t, ok)
+	require.Same(t, added, got)
+	require.Nil(t, got.GetCol(2))
 }
