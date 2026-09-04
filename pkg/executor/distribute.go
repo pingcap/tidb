@@ -29,12 +29,31 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/pd/client/errs"
 	pdhttp "github.com/tikv/pd/client/http"
 )
 
 var schedulerName = "balance-range-scheduler"
+
+func encodeTableRegionRange(regionCodec tikv.Codec, physicalID int64) *pdhttp.KeyRange {
+	startKey, endKey := regionCodec.EncodeRegionRange(
+		tablecodec.GenTablePrefix(physicalID), tablecodec.GenTablePrefix(physicalID+1))
+	return pdhttp.NewKeyRange(startKey, endKey)
+}
+
+func buildTableRegionKeyRanges(regionCodec tikv.Codec, physicalIDs []int64) []*pdhttp.KeyRange {
+	slices.Sort(physicalIDs)
+	ranges := make([]*pdhttp.KeyRange, 0, len(physicalIDs))
+	for i, pid := range physicalIDs {
+		if i == 0 || physicalIDs[i] != physicalIDs[i-1]+1 {
+			ranges = append(ranges, encodeTableRegionRange(regionCodec, pid))
+		} else {
+			ranges[len(ranges)-1].EndKey = encodeTableRegionRange(regionCodec, pid).EndKey
+		}
+	}
+	return ranges
+}
 
 func createDistributionJob(
 	ctx context.Context, alias, rule, engine, timeout string,
@@ -205,20 +224,7 @@ func (e *DistributeTableExec) getKeyRanges() ([]*pdhttp.KeyRange, error) {
 			}
 		}
 	}
-	slices.Sort(physicalIDs)
-
-	ranges := make([]*pdhttp.KeyRange, 0, len(physicalIDs))
-	for i, pid := range physicalIDs {
-		if i == 0 || physicalIDs[i] != physicalIDs[i-1]+1 {
-			startKey := codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid))
-			endKey := codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid+1))
-			r := pdhttp.NewKeyRange(startKey, endKey)
-			ranges = append(ranges, r)
-		} else {
-			ranges[len(ranges)-1].EndKey = codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid+1))
-		}
-	}
-	return ranges, nil
+	return buildTableRegionKeyRanges(e.Ctx().GetStore().GetCodec(), physicalIDs), nil
 }
 
 // CancelDistributionJobExec represents a cancel distribution job executor.

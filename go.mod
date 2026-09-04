@@ -346,7 +346,7 @@ replace (
 replace (
 	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c
 	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d
-	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260623030310-99ca0081c513
+	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260901100039-f0e5aa3c5335
 )
 
 replace github.com/ihciah/rust2go => git.pingcap.net/pingkai/rust2go v0.0.0-20260116050154-68094297cea8
