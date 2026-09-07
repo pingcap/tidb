@@ -108,10 +108,13 @@ type jobContext struct {
 	stepCtxCancel        context.CancelCauseFunc
 	reorgTimeoutOccurred bool
 	inInnerRunOneJobStep bool // Only used for multi-schema change DDL job.
+<<<<<<< HEAD
 	// DXF propagates add-index reorganization RU v2 through recordDistTaskRU ->
 	// reorgCtx.ru -> reorgFnResult.ru -> stageReorgResultRU -> pendingReorgRU ->
 	// accountPendingReorgRU -> Job.RU, reading the workload from the task meta.
 	pendingReorgRU float64
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	// Keep storage-class history changes pending until a batched multi-schema
 	// step is known to commit its TableInfo changes.
 	deferStorageClassTransitionStaging bool
@@ -721,10 +724,13 @@ func (w *worker) transitOneJobStep(
 	// If running job meets error, we will save this error in job Error and retry
 	// later if the job is not cancelled.
 	restoreStorageClassTransitionStep := checkpointStorageClassTransitionStep(w.sess, txn, job)
+<<<<<<< HEAD
 	jobCtx.pendingReorgRU = 0
 	defer func() {
 		jobCtx.pendingReorgRU = 0
 	}()
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	schemaVer, updateRawArgs, runJobErr := w.runOneJobStep(jobCtx, job)
 	if restoreStorageClassTransitionStep != nil {
 		var stagingErr *storageClassTransitionStagingError
@@ -1187,7 +1193,11 @@ func (w *worker) runOneJobStep(
 		ver, err = onDropCheckConstraint(jobCtx, job)
 	case model.ActionAlterCheckConstraint:
 		ver, err = w.onAlterCheckConstraint(jobCtx, job)
+<<<<<<< HEAD
 	case model.ActionModifyEngineAttribute, model.ActionRecalculateStorageClassInterval:
+=======
+	case model.ActionModifyEngineAttribute:
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 		ver, err = w.onModifyTableEngineAttribute(jobCtx, job)
 	case model.ActionRefreshMeta:
 		ver, err = onRefreshMeta(jobCtx, job)

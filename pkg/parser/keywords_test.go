@@ -42,7 +42,11 @@ func TestKeywords(t *testing.T) {
 }
 
 func TestKeywordsLength(t *testing.T) {
+<<<<<<< HEAD
 	require.Equal(t, 698, len(parser.Keywords))
+=======
+	require.Equal(t, 691, len(parser.Keywords))
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 
 	reservedNr := 0
 	for _, kw := range parser.Keywords {

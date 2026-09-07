@@ -38,7 +38,11 @@ go_test(
     ],
     embed = [":helper"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 12,
+=======
+    shard_count = 11,
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
     deps = [
         "//pkg/config/kerneltype",
         "//pkg/infoschema/context",

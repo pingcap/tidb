@@ -345,6 +345,11 @@ var (
 	systemTablesOfStorageClassTransitionNextGenVersion = []TableBasicInfo{
 		{ID: metadef.TiDBStorageClassTransitionHistoryTableID, Name: metadef.TiDBStorageClassTransitionHistoryTableName, SQL: metadef.CreateTiDBStorageClassTransitionHistoryTable},
 	}
+	// systemTablesOfStorageClassTransitionNextGenVersion contains the durable
+	// operation table used by the NextGen storage-class transition poller.
+	systemTablesOfStorageClassTransitionNextGenVersion = []TableBasicInfo{
+		{ID: metadef.TiDBStorageClassTransitionHistoryTableID, Name: "tidb_storage_class_transition_history", SQL: metadef.CreateTiDBStorageClassTransitionHistoryTable},
+	}
 )
 
 type versionedBootstrapSchema struct {
@@ -364,6 +369,12 @@ var versionedBootstrapSchemas = []versionedBootstrapSchema{
 	{ver: meta.MaskingPolicyNextGenBootTableVersion, databases: []DatabaseBasicInfo{
 		{ID: metadef.SystemDatabaseID, Name: mysql.SystemDB, Tables: systemTablesOfMaskingPolicyNextGenVersion},
 	}},
+<<<<<<< HEAD
+=======
+	{ver: meta.MaterializedViewNextGenBootTableVersion, databases: []DatabaseBasicInfo{
+		{ID: metadef.SystemDatabaseID, Name: mysql.SystemDB, Tables: systemTablesOfMaterializedViewNextGenVersion},
+	}},
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	{ver: meta.StorageClassTransitionNextGenBootTableVersion, databases: []DatabaseBasicInfo{
 		{ID: metadef.SystemDatabaseID, Name: mysql.SystemDB, Tables: systemTablesOfStorageClassTransitionNextGenVersion},
 	}, nextGenOnly: true},

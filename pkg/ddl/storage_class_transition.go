@@ -256,7 +256,10 @@ func setStorageClassTransitionTargets(operation *storageClassTransitionOperation
 func stageStorageClassTransitions(
 	ctx context.Context,
 	se *sess.Session,
+<<<<<<< HEAD
 	manager *storageClassTransitionManager,
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	tblInfo *model.TableInfo,
 	old map[int64]physicalStorageClass,
 	schemaVersion int64,
@@ -278,7 +281,11 @@ func stageStorageClassTransitions(
 		if !storageClassTransitionTouches(operation, changed) {
 			continue
 		}
+<<<<<<< HEAD
 		superseded, err := supersedeStorageClassTransition(ctx, se, manager, operation, finishTime)
+=======
+		superseded, err := supersedeStorageClassTransition(ctx, se, operation, finishTime)
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -330,6 +337,7 @@ func storageClassTransitionTouches(
 func supersedeStorageClassTransition(
 	ctx context.Context,
 	se *sess.Session,
+<<<<<<< HEAD
 	manager *storageClassTransitionManager,
 	operation *storageClassTransitionOperation,
 	finishTime time.Time,
@@ -342,18 +350,30 @@ func supersedeStorageClassTransition(
 		totalReplicas = observed.TotalReplicas
 		completedReplicas = observed.CompletedReplicas
 	}
+=======
+	operation *storageClassTransitionOperation,
+	finishTime time.Time,
+) (bool, error) {
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	duration := finishTime.Sub(operation.StartTime)
 	if duration < 0 {
 		duration = 0
 	}
 	_, err := se.Execute(ctx,
 		`UPDATE mysql.tidb_storage_class_transition_history
+<<<<<<< HEAD
 		 SET state = %?, total_replicas = %?, completed_replicas = %?, finish_time = %?, duration = %?
 		 WHERE table_id = %? AND start_ts = %? AND direction = %? AND state = %?`,
 		"supersede-storage-class-transition",
 		storageClassTransitionStateSuperseded,
 		totalReplicas,
 		completedReplicas,
+=======
+		 SET state = %?, finish_time = %?, duration = %?
+		 WHERE table_id = %? AND start_ts = %? AND direction = %? AND state = %?`,
+		"supersede-storage-class-transition",
+		storageClassTransitionStateSuperseded,
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 		finishTime,
 		uint64(duration/time.Second),
 		operation.TableID,
@@ -555,7 +575,10 @@ func storageClassTransitionTopologyIsStable(tblInfo *model.TableInfo) bool {
 func reconcileStorageClassTransitionTopology(
 	ctx context.Context,
 	se *sess.Session,
+<<<<<<< HEAD
 	manager *storageClassTransitionManager,
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	tblInfo *model.TableInfo,
 	operation *storageClassTransitionOperation,
 	schemaVersion int64,
@@ -570,7 +593,11 @@ func reconcileStorageClassTransitionTopology(
 		}
 	}()
 
+<<<<<<< HEAD
 	superseded, err := supersedeStorageClassTransition(ctx, se, manager, operation, time.Now())
+=======
+	superseded, err := supersedeStorageClassTransition(ctx, se, operation, time.Now())
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -743,6 +770,7 @@ func sameStorageClassTransitionStatus(a, b StorageClassTransitionStatus) bool {
 		slices.Equal(a.PhysicalTableIDs, b.PhysicalTableIDs)
 }
 
+<<<<<<< HEAD
 func (m *storageClassTransitionManager) cachedObservation(
 	operation *storageClassTransitionOperation,
 ) (StorageClassTransitionStatus, bool) {
@@ -758,6 +786,8 @@ func (m *storageClassTransitionManager) cachedObservation(
 	return observed, true
 }
 
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 func (m *storageClassTransitionManager) setActive(
 	activeOperations map[storageClassTransitionKey]*storageClassTransitionOperation,
 ) {
@@ -977,7 +1007,11 @@ func (m *storageClassTransitionManager) poll(
 		}
 		tbl, exists := is.TableByID(ctx, operation.TableID)
 		if !exists {
+<<<<<<< HEAD
 			if _, err := supersedeStorageClassTransition(ctx, se, m, operation, time.Now()); err != nil {
+=======
+			if _, err := supersedeStorageClassTransition(ctx, se, operation, time.Now()); err != nil {
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 				logutil.DDLLogger().Warn("supersede orphaned storage class transition failed",
 					zap.Int64("tableID", key.tableID), zap.Uint64("startTS", key.startTS), zap.String("direction", key.direction), zap.Error(err))
 				continue
@@ -985,6 +1019,7 @@ func (m *storageClassTransitionManager) poll(
 			delete(active, key)
 			continue
 		}
+<<<<<<< HEAD
 		if storageClassTransitionTargetsExist(tbl.Meta(), operation) {
 			eligible[key] = operation
 			continue
@@ -995,11 +1030,22 @@ func (m *storageClassTransitionManager) poll(
 			continue
 		}
 		if err := reconcileStorageClassTransitionTopology(ctx, se, m, tbl.Meta(), operation, latestSchemaVersion); err != nil {
+=======
+		eligible[key] = operation
+		if storageClassTransitionTargetsExist(tbl.Meta(), operation) || !storageClassTransitionTopologyIsStable(tbl.Meta()) {
+			continue
+		}
+		if err := reconcileStorageClassTransitionTopology(ctx, se, tbl.Meta(), operation, latestSchemaVersion); err != nil {
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 			logutil.DDLLogger().Warn("reconcile storage class transition topology failed",
 				zap.Int64("tableID", key.tableID), zap.Uint64("startTS", key.startTS), zap.String("direction", key.direction), zap.Error(err))
 			continue
 		}
 		delete(active, key)
+<<<<<<< HEAD
+=======
+		delete(eligible, key)
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	}
 	m.setActive(active)
 	if len(eligible) == 0 {

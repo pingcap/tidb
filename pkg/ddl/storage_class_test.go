@@ -18,11 +18,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+<<<<<<< HEAD
 	"net/http"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
+=======
+	"sync/atomic"
+	"testing"
+
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlsess "github.com/pingcap/tidb/pkg/ddl/session"
@@ -940,10 +946,13 @@ func stringPtr(s string) *string {
 }
 
 func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
+<<<<<<< HEAD
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.EnableStorageClass = true
 	})
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	if !kerneltype.IsNextGen() {
 		t.Skip("storage class transition history is NextGen-only")
 	}
@@ -961,6 +970,7 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 			tk.MustExec("CREATE TABLE t (id INT PRIMARY KEY)")
 			tk.MustExec("ALTER TABLE t STORAGE_CLASS IA")
 
+<<<<<<< HEAD
 			var failObservation atomic.Bool
 			mockStorageClassTransitionStores(t, func(w http.ResponseWriter, _ *http.Request) {
 				if failObservation.Load() {
@@ -974,6 +984,8 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 			require.NoError(t, err)
 			failObservation.Store(true)
 
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 			// Read durable metadata and history before the failed step is retried.
 			checkTK := testkit.NewTestKit(t, store)
 			var retryTable *model.TableInfo
@@ -992,8 +1004,12 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 				defer func() { _ = txn.Rollback() }()
 				retryTable, retryErr = meta.NewMutator(txn).GetTable(job.SchemaID, job.TableID)
 				retrySchemaVersion = job.LastSchemaVersion
+<<<<<<< HEAD
 				retryHistory = checkTK.MustQuery(`SELECT direction, state, total_replicas, completed_replicas
 					FROM mysql.tidb_storage_class_transition_history
+=======
+				retryHistory = checkTK.MustQuery(`SELECT direction, state FROM mysql.tidb_storage_class_transition_history
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 					WHERE table_name = 't' ORDER BY start_ts`).Rows()
 			})
 
@@ -1004,25 +1020,38 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 			require.NotNil(t, retryTable)
 			require.Equal(t, model.StorageClassTierIA, retryTable.StorageClassTier)
 			require.Zero(t, retrySchemaVersion)
+<<<<<<< HEAD
 			require.Equal(t, testkit.Rows("TO_IA RUNNING <nil> <nil>"), retryHistory)
+=======
+			require.Equal(t, testkit.Rows("TO_IA RUNNING"), retryHistory)
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 			for _, column := range retryTable.Columns {
 				if column.Name.L == "c" {
 					require.NotEqual(t, model.StatePublic, column.State)
 				}
 			}
+<<<<<<< HEAD
 			tk.MustQuery(`SELECT direction, state, total_replicas, completed_replicas
 				FROM mysql.tidb_storage_class_transition_history
 				WHERE table_name = 't' ORDER BY start_ts`).Check(testkit.Rows(
 				"TO_IA SUPERSEDED 4 3", "TO_STANDARD RUNNING <nil> <nil>"))
+=======
+			tk.MustQuery(`SELECT direction, state FROM mysql.tidb_storage_class_transition_history
+				WHERE table_name = 't' ORDER BY start_ts`).Check(testkit.Rows(
+				"TO_IA SUPERSEDED", "TO_STANDARD RUNNING"))
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 		})
 	}
 }
 
 func TestStorageClassTransitionHistorySecondInsertionRetry(t *testing.T) {
+<<<<<<< HEAD
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.EnableStorageClass = true
 	})
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	if !kerneltype.IsNextGen() {
 		t.Skip("storage class transition history is NextGen-only")
 	}
@@ -1053,10 +1082,13 @@ func TestStorageClassTransitionHistorySecondInsertionRetry(t *testing.T) {
 }
 
 func TestStorageClassTransitionHistoryInsertionCancellation(t *testing.T) {
+<<<<<<< HEAD
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.EnableStorageClass = true
 	})
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	if !kerneltype.IsNextGen() {
 		t.Skip("storage class transition history is NextGen-only")
 	}
@@ -1099,10 +1131,13 @@ func TestStorageClassTransitionHistoryInsertionCancellation(t *testing.T) {
 }
 
 func TestStorageClassTransitionUsesSystemTableState(t *testing.T) {
+<<<<<<< HEAD
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.EnableStorageClass = true
 	})
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("USE test")
@@ -1122,6 +1157,7 @@ func TestStorageClassTransitionUsesSystemTableState(t *testing.T) {
 	))
 	tk.MustQuery("SHOW COLUMNS FROM mysql.tidb_storage_class_transition_history LIKE 'progress'").Check(testkit.Rows())
 
+<<<<<<< HEAD
 	// A replacement DDL reads the owner's last observation and writes its
 	// counters together with SUPERSEDED, without periodic history updates.
 	var failObservation atomic.Bool
@@ -1140,6 +1176,8 @@ func TestStorageClassTransitionUsesSystemTableState(t *testing.T) {
 	tk.MustQuery(`SELECT total_replicas, completed_replicas
 		FROM mysql.tidb_storage_class_transition_history WHERE state = 'RUNNING'`).Check(testkit.Rows("<nil> <nil>"))
 	failObservation.Store(true)
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	tk.MustExec("ALTER TABLE t STORAGE_CLASS STANDARD")
 	tk.MustQuery(`SELECT direction, state, COUNT(*)
 		FROM mysql.tidb_storage_class_transition_history
@@ -1147,6 +1185,7 @@ func TestStorageClassTransitionUsesSystemTableState(t *testing.T) {
 		"TO_IA SUPERSEDED 1",
 		"TO_STANDARD RUNNING 1",
 	))
+<<<<<<< HEAD
 	tk.MustQuery(`SELECT total_replicas, completed_replicas, finish_time IS NOT NULL, duration IS NOT NULL
 		FROM mysql.tidb_storage_class_transition_history WHERE state = 'SUPERSEDED'`).Check(testkit.Rows("4 3 1 1"))
 	tk.MustQuery(`SELECT total_replicas, completed_replicas
@@ -1156,6 +1195,8 @@ func TestStorageClassTransitionUsesSystemTableState(t *testing.T) {
 	tk.MustQuery(`SELECT state, total_replicas, completed_replicas
 		FROM mysql.tidb_storage_class_transition_history WHERE direction = 'TO_STANDARD'`).Check(
 		testkit.Rows("SUPERSEDED <nil> <nil>"))
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 
 	// Replacing a physical partition ends the old operation and starts a new
 	// one for every current physical target configured for the same tier.
@@ -1242,7 +1283,11 @@ func TestStorageClassTransitionUsesSystemTableState(t *testing.T) {
 		 start_time, physical_targets)
 		VALUES ('test', 'not_published', 90001, 'TO_IA', 'RUNNING', %d, 90001,
 		 '2020-01-01 00:00:00', '[{"physical_id":90001}]')`, currentSchemaVersion+1))
+<<<<<<< HEAD
 	_, err = ddl.PollStorageClassTransitionsForTest(
+=======
+	_, err := ddl.PollStorageClassTransitionsForTest(
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 		context.Background(), domain.GetDomain(tk.Session()).DDL(), se)
 	require.NoError(t, err)
 	tk.MustQuery(`SELECT state FROM mysql.tidb_storage_class_transition_history
