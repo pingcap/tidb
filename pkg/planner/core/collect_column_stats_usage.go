@@ -169,6 +169,9 @@ func (c *columnStatsUsageCollector) collectPredicateColumnsForJoin(p *logicalop.
 	}
 	// Currently, join predicates only need meta info like NDV.
 	c.addPredicateColumnsFromExpressions(exprs, false)
+	for _, col := range p.PairedCorrelatedRangeStatsColumns() {
+		c.addPredicateColumn(col, true)
+	}
 }
 
 func (c *columnStatsUsageCollector) collectPredicateColumnsForUnionAll(p *logicalop.LogicalUnionAll) {

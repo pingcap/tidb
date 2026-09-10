@@ -626,13 +626,33 @@ func (p *LogicalJoin) DeriveStats(childStats []*property.StatsInfo, selfSchema *
 		return p.StatsInfo(), nil
 	}
 	leftProfile, rightProfile := childStats[0], childStats[1]
-	leftJoinKeys, rightJoinKeys, _, _ := p.GetJoinKeys()
+	leftJoinKeys, rightJoinKeys, _, hasNullEQ := p.GetJoinKeys()
 	p.EqualCondOutCnt = cardinality.EstimateFullJoinRowCount(p.SCtx(),
 		0 == len(p.EqualConditions),
 		leftProfile, rightProfile,
 		leftJoinKeys, rightJoinKeys,
 		childSchema[0], childSchema[1],
 		nil, nil)
+	finalOutCount := p.EqualCondOutCnt
+	children := p.Children()
+	// Cascades derives statistics from memo groups after detaching the original
+	// logical children. These narrow adjustments require DataSource metadata,
+	// so leave the existing estimate unchanged when the children are unavailable.
+	if p.JoinType == InnerJoin && len(children) == 2 {
+		if pairedRangeOutCount, ok := cardinality.EstimatePairedCorrelatedRangeJoinRowCount(
+			p.SCtx(), p.EqualCondOutCnt, p.OtherConditions, childStats, childSchema,
+			[]bool{pairedRangeChildMaxOneRow(children[0]), pairedRangeChildMaxOneRow(children[1])},
+		); ok {
+			finalOutCount = pairedRangeOutCount
+		}
+		// A nullable unique key does not bound null-safe equality because it may
+		// contain multiple rows whose key includes NULL.
+		if !hasNullEQ {
+			finalOutCount = capInnerJoinCardinalityByUniqueKey(
+				finalOutCount, children, childStats, leftJoinKeys, rightJoinKeys,
+			)
+		}
+	}
 	if p.JoinType == SemiJoin || p.JoinType == AntiSemiJoin {
 		p.SetStats(&property.StatsInfo{
 			RowCount: leftProfile.RowCount * cost.SelectionFactor,
@@ -655,7 +675,7 @@ func (p *LogicalJoin) DeriveStats(childStats []*property.StatsInfo, selfSchema *
 		p.StatsInfo().GroupNDVs = p.getGroupNDVs(colGroups, childStats)
 		return p.StatsInfo(), nil
 	}
-	count := p.EqualCondOutCnt
+	count := finalOutCount
 	if p.JoinType == LeftOuterJoin {
 		count = math.Max(count, leftProfile.RowCount)
 	} else if p.JoinType == RightOuterJoin {
@@ -674,6 +694,39 @@ func (p *LogicalJoin) DeriveStats(childStats []*property.StatsInfo, selfSchema *
 	})
 	p.StatsInfo().GroupNDVs = p.getGroupNDVs(colGroups, childStats)
 	return p.StatsInfo(), nil
+}
+
+func pairedRangeChildMaxOneRow(child base.LogicalPlan) bool {
+	if child.MaxOneRow() {
+		return true
+	}
+	dataSource, ok := child.(*DataSource)
+	if !ok {
+		return false
+	}
+	schema := dataSource.Schema().Clone()
+	dataSource.BuildKeyInfo(schema, nil)
+	equalConstantColumns := make(map[int64]struct{}, len(dataSource.AllConds))
+	for _, condition := range dataSource.AllConds {
+		scalar, ok := condition.(*expression.ScalarFunction)
+		if !ok || scalar.FuncName.L != ast.EQ || len(scalar.GetArgs()) != 2 {
+			continue
+		}
+		for index, argument := range scalar.GetArgs() {
+			column, isColumn := argument.(*expression.Column)
+			if !isColumn {
+				continue
+			}
+			other := scalar.GetArgs()[1-index]
+			_, isConstant := other.(*expression.Constant)
+			_, isCorrelatedColumn := other.(*expression.CorrelatedColumn)
+			if isConstant || isCorrelatedColumn {
+				equalConstantColumns[column.UniqueID] = struct{}{}
+			}
+			break
+		}
+	}
+	return ruleutil.CheckMaxOneRowCond(equalConstantColumns, schema)
 }
 
 // ExtractColGroups implements the base.LogicalPlan.<12th> interface.

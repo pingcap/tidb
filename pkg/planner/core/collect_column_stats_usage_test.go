@@ -368,6 +368,39 @@ func TestCollectHistNeededColumns(t *testing.T) {
 			res: []string{"t.b meta", "t.c full", "t2.a full", "t2.b meta"},
 		},
 		{
+			// The paired correlated-range estimator needs the inner range
+			// column's full stats. The NOT NULL outer bound only needs meta.
+			sql: "select * from t join t2 on t.a >= t2.b - 20 and t.a < t2.b where t2.a = 1",
+			res: []string{"t.a full", "t2.a full", "t2.b meta"},
+		},
+		{
+			// A nullable outer bound also needs full stats so the estimator can
+			// discount NULL bounds.
+			sql: "select * from t join t2 on t2.b >= t.e - 20 and t2.b < t.e where t.a = 1",
+			res: []string{"t.a full", "t.e full", "t2.b full"},
+		},
+		{
+			// Child order does not determine which range column is the inner one.
+			sql: "select * from t2 join t on t2.b >= t.b - 20 and t2.b < t.b where t.a = 1",
+			res: []string{"t.a full", "t.b meta", "t2.b full"},
+		},
+		{
+			// A multi-row outer child cannot enter the paired estimator.
+			sql: "select * from t join t2 on t.a >= t2.b - 20 and t.a < t2.b",
+			res: []string{"t.a meta", "t2.b meta"},
+		},
+		{
+			// Outer joins are outside the estimator's deliberately narrow scope.
+			sql: "select * from t left join t2 on t.a >= t2.b - 20 and t.a < t2.b and t2.a = 1",
+			res: []string{"t.a meta", "t2.a full", "t2.b meta"},
+		},
+		{
+			// Semi joins remain metadata-only even when their outer side is
+			// statically limited to one row.
+			sql: "select * from t where t.a = 1 and exists (select 1 from t2 where t2.b >= t.b - 20 and t2.b < t.b)",
+			res: []string{"t.a full", "t.b meta", "t2.b meta"},
+		},
+		{
 			sql: "select * from t2 where t2.b > all(select b from t where t.c > 2)",
 			res: []string{"t.b meta", "t.c full", "t2.b meta"},
 		},
@@ -438,6 +471,29 @@ func TestCollectHistNeededColumns(t *testing.T) {
 		}
 		checkColumnStatsUsageForStatsLoad(t, s.is, lp, tt.res, expectedParts, comment)
 	}
+}
+
+func TestCollectHistNeededColumnsRejectsSameChildPairedRange(t *testing.T) {
+	s := createPlannerSuite()
+	defer s.Close()
+
+	const sql = "select * from t join t2 on t.a >= t.b - 20 and t.a < t.b"
+	stmt, err := s.p.ParseOneStmt(sql, "", "")
+	require.NoError(t, err)
+	nodeW := resolve.NewNodeW(stmt)
+	err = Preprocess(context.Background(), s.sctx, nodeW, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: s.is}))
+	require.NoError(t, err)
+	builder, _ := NewPlanBuilder().Init(s.ctx, s.is, hint.NewQBHintHandler(nil))
+	p, err := builder.Build(context.Background(), nodeW)
+	require.NoError(t, err)
+	lp, ok := p.(base.LogicalPlan)
+	require.True(t, ok)
+
+	// Check the join collector before predicate pushdown turns these same-child
+	// predicates into ordinary DataSource filters, which independently require
+	// full statistics.
+	checkColumnStatsUsageForStatsLoad(t, s.is, lp,
+		[]string{"t.a meta", "t.b meta"}, nil, sql)
 }
 
 func TestCollectHistNeededColumnsForSingleSelectedPartitionStats(t *testing.T) {
