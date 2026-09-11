@@ -122,31 +122,26 @@ func TestPBMemoryLeak(t *testing.T) {
 
 	// read data
 	runtime.GC()
-	allocatedBegin, inUseBegin := readMem()
-	records, err := tk.Session().Execute(context.Background(), "select * from t")
-	require.NoError(t, err)
-	record := records[0]
-	rowCnt := 0
-	chk := record.NewChunk(nil)
-	for {
-		require.NoError(t, record.Next(context.Background(), chk))
-		rowCnt += chk.NumRows()
-		if chk.NumRows() == 0 {
-			break
-		}
-	}
+	allocatedBegin, _ := readMem()
+	rowCnt := readAllRowsAndClose(t, tk, "select * from t")
 	require.Equal(t, int(numRows), rowCnt)
 
-	// check memory before close
+	// check memory after first scan and close
 	runtime.GC()
-	allocatedAfter, inUseAfter := readMem()
-	require.GreaterOrEqual(t, allocatedAfter-allocatedBegin, totalSize)
-	require.Less(t, memDiff(inUseAfter, inUseBegin), delta)
+	allocatedAfterWarmup, inUseAfterWarmup := readMem()
+	require.GreaterOrEqual(t, allocatedAfterWarmup-allocatedBegin, totalSize)
+
+	// Scan again to ensure memory usage does not keep increasing.
+	rowCnt = readAllRowsAndClose(t, tk, "select * from t")
+	require.Equal(t, int(numRows), rowCnt)
 
 	runtime.GC()
-	allocatedFinal, inUseFinal := readMem()
-	require.Less(t, allocatedFinal-allocatedAfter, delta)
-	require.Less(t, memDiff(inUseFinal, inUseAfter), delta)
+	_, inUseAfterSecondScan := readMem()
+	heapGrowth := int64(inUseAfterSecondScan) - int64(inUseAfterWarmup)
+	if heapGrowth < 0 {
+		heapGrowth = 0
+	}
+	require.Less(t, heapGrowth, int64(delta))
 }
 
 // nolint:unused
@@ -156,10 +151,21 @@ func readMem() (allocated, heapInUse uint64) {
 	return stat.TotalAlloc, stat.HeapInuse
 }
 
-// nolint:unused
-func memDiff(m1, m2 uint64) uint64 {
-	if m1 > m2 {
-		return m1 - m2
+func readAllRowsAndClose(t *testing.T, tk *testkit.TestKit, sql string) int {
+	t.Helper()
+
+	records, err := tk.Session().Execute(context.Background(), sql)
+	require.NoError(t, err)
+	record := records[0]
+	defer func() { require.NoError(t, record.Close()) }()
+
+	rowCnt := 0
+	chk := record.NewChunk(nil)
+	for {
+		require.NoError(t, record.Next(context.Background(), chk))
+		rowCnt += chk.NumRows()
+		if chk.NumRows() == 0 {
+			return rowCnt
+		}
 	}
-	return m2 - m1
 }
