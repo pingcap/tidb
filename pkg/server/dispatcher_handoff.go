@@ -14,6 +14,11 @@ const (
 	dispatcherEngineV1      = "v1"
 )
 
+// SQLDispatcherSocketOnly disables the Go SQL TCP listener while preserving
+// the configured address for service discovery. The fusion launcher sets it
+// before starting TiDB; it must not change while the server is running.
+var SQLDispatcherSocketOnly bool
+
 var dispatcherFDHandoffEnabled atomic.Bool
 
 // EnableSQLDispatcherFDHandoff enables command-phase TCP descriptor adoption
