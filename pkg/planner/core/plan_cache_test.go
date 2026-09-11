@@ -1754,3 +1754,49 @@ func TestPreparedPlanCacheWorkWithoutMetadataLock(t *testing.T) {
 	tk.MustQuery(`execute stmt using @a`).Check(testkit.Rows())
 	tk.MustQuery(`select @@last_plan_from_binding, @@last_plan_from_cache`).Check(testkit.Rows("0 1"))
 }
+
+func TestPreparedPointGetMayLock(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@autocommit = 1")
+	tk.MustExec("set @@tidb_txn_mode = 'pessimistic'")
+	vars := tk.Session().GetSessionVars()
+
+	origPessimisticAutoCommit := config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load()
+	defer config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(origPessimisticAutoCommit)
+
+	readOnlyStmt := &plannercore.PlanCacheStmt{PreparedAst: &ast.Prepared{IsReadOnly: true}}
+	lockClauseStmt := &plannercore.PlanCacheStmt{PreparedAst: &ast.Prepared{IsReadOnly: false}}
+	pointGet := &plannercore.PointGetPlan{}
+	lockedPointGet := &plannercore.PointGetPlan{Lock: true}
+	batchPointGet := &plannercore.BatchPointGetPlan{}
+	lockedBatchPointGet := &plannercore.BatchPointGetPlan{Lock: true}
+
+	// A plan carrying Lock is always treated as locking.
+	config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(false)
+	require.True(t, plannercore.PreparedPointGetMayLock(vars, readOnlyStmt, lockedPointGet))
+	require.True(t, plannercore.PreparedPointGetMayLock(vars, readOnlyStmt, lockedBatchPointGet))
+	require.True(t, plannercore.PreparedPointGetMayLock(vars, lockClauseStmt, lockedPointGet))
+
+	// Without pessimistic-auto-commit, an autocommit SELECT ... FOR UPDATE does not lock.
+	require.False(t, vars.PessimisticLockEligible())
+	require.False(t, plannercore.PreparedPointGetMayLock(vars, readOnlyStmt, pointGet))
+	require.False(t, plannercore.PreparedPointGetMayLock(vars, lockClauseStmt, pointGet))
+	require.False(t, plannercore.PreparedPointGetMayLock(vars, lockClauseStmt, batchPointGet))
+
+	// With pessimistic-auto-commit, a statement with a lock clause locks even if
+	// the cached plan was built without Lock.
+	config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(true)
+	require.True(t, vars.PessimisticLockEligible())
+	require.False(t, plannercore.PreparedPointGetMayLock(vars, readOnlyStmt, pointGet))
+	require.True(t, plannercore.PreparedPointGetMayLock(vars, lockClauseStmt, pointGet))
+	require.True(t, plannercore.PreparedPointGetMayLock(vars, lockClauseStmt, batchPointGet))
+
+	// Inside an explicit transaction the session is always lock-eligible.
+	config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(false)
+	tk.MustExec("begin")
+	require.True(t, vars.PessimisticLockEligible())
+	require.False(t, plannercore.PreparedPointGetMayLock(vars, readOnlyStmt, pointGet))
+	require.True(t, plannercore.PreparedPointGetMayLock(vars, lockClauseStmt, pointGet))
+	tk.MustExec("rollback")
+}

@@ -270,9 +270,13 @@ func GetPlanFromPlanCache(ctx context.Context, sctx sessionctx.Context,
 		}
 		if hit {
 			if plan, ok, err := AdjustCachedPlan(ctx, sctx, plan, stmtHints, isNonPrepared, skipPrivCheck, binding, is, stmt); err != nil || ok {
+				// StmtPlan is consumed by the lazy prepared PointGet fast path,
+				// which must not run point gets that acquire pessimistic locks.
 				switch v := plan.(type) {
 				case *PointGetPlan, *BatchPointGetPlan:
-					stmt.StmtPlan.SetCachedPlan(v, stmtHints)
+					if !PreparedPointGetMayLock(sctx.GetSessionVars(), stmt, v) {
+						stmt.StmtPlan.SetCachedPlan(v, stmtHints)
+					}
 				}
 				return plan, outputCols, err
 			}
@@ -483,4 +487,32 @@ func IsSafeToReusePointGetExecutor(sctx sessionctx.Context, is infoschema.InfoSc
 		return false
 	}
 	return true
+}
+
+// PreparedPointGetMayLock reports whether executing the given PointGet or
+// BatchPointGet plan of the prepared statement may acquire pessimistic locks in
+// the current session context. Such plans must go through the normal statement
+// lifecycle instead of the prepared point-get fast paths, because those paths
+// invalidate the session transaction before the returned record set is consumed.
+//
+// A plan carrying Lock is always treated as locking. A statement with a lock
+// clause (thus not read-only) is also treated as locking whenever the session is
+// currently eligible for pessimistic locking, so that a cached plan whose Lock
+// flag was decided under a different pessimistic-auto-commit setting is never
+// trusted to skip locking.
+func PreparedPointGetMayLock(vars *variable.SessionVars, stmt *PlanCacheStmt, plan base.Plan) bool {
+	switch p := plan.(type) {
+	case *PointGetPlan:
+		if p.Lock {
+			return true
+		}
+	case *BatchPointGetPlan:
+		if p.Lock {
+			return true
+		}
+	}
+	if stmt == nil || stmt.PreparedAst == nil || stmt.PreparedAst.IsReadOnly {
+		return false
+	}
+	return vars.PessimisticLockEligible()
 }

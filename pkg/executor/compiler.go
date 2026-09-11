@@ -131,7 +131,11 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 	// Use cached plan if possible.
 	if preparedObj != nil && plannercore.IsSafeToReusePointGetExecutor(c.Ctx, is, preparedObj) {
 		if exec, isExec := finalPlan.(*plannercore.Execute); isExec {
-			if pointPlan, isPointPlan := exec.Plan.(*plannercore.PointGetPlan); isPointPlan {
+			// The short path invalidates the session transaction before the
+			// returned record set is consumed, so point gets that may acquire
+			// pessimistic locks must use the normal statement lifecycle.
+			if pointPlan, isPointPlan := exec.Plan.(*plannercore.PointGetPlan); isPointPlan &&
+				!plannercore.PreparedPointGetMayLock(c.Ctx.GetSessionVars(), preparedObj, pointPlan) {
 				stmt.PsStmt, stmt.Plan = preparedObj, pointPlan // notify to re-use the cached plan
 			}
 		}

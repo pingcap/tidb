@@ -303,6 +303,14 @@ point-get fast path.
 Sharp edge:
 - In the PointGet-executor reuse path, `GetPlanFromPlanCache` can skip the usual
   per-execution privilege check.
+- The prepared PointGet fast paths (the lazy `TryFastExecutePreparedPointGet`
+  path and the `ExecStmt.PointGet` short path) invalidate the session
+  transaction before the returned record set is consumed. They are therefore
+  restricted to PointGet and BatchPointGet plans that will not acquire
+  pessimistic locks, as decided by `PreparedPointGetMayLock`: a plan with
+  `Lock` set, or a statement with a lock clause while the session is eligible
+  for pessimistic locking, must use the normal statement lifecycle to activate
+  the transaction before locking.
 
 Maintainer rule:
 - If you touch privilege semantics, point-get executor reuse, or the fencing

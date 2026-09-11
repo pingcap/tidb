@@ -460,6 +460,9 @@ func (txn *LazyTxn) LockKeys(ctx context.Context, lockCtx *kv.LockCtx, keys ...k
 
 // LockKeysFunc Wrap the inner transaction's `LockKeys` to record the status
 func (txn *LazyTxn) LockKeysFunc(ctx context.Context, lockCtx *kv.LockCtx, fn func(), keys ...kv.Key) error {
+	if !txn.Valid() {
+		return errors.AddStack(kv.ErrInvalidTxn)
+	}
 	failpoint.Inject("beforeLockKeys", func() {})
 	t := time.Now()
 

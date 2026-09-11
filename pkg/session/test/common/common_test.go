@@ -16,12 +16,16 @@ package common
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/types"
@@ -95,6 +99,102 @@ func TestPrepare(t *testing.T) {
 	rs, err = tk.Session().ExecutePreparedStmt(ctx, id, expression.Args2Expressions4Test(2))
 	require.NoError(t, err)
 	require.NoError(t, rs.Close())
+}
+
+func TestPreparedPointGetForUpdateDoesNotUseFastPath(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_fast_path_for_update (id int primary key, value varchar(20))")
+	tk.MustExec("insert into t_fast_path_for_update values (1, 'value')")
+	tk.MustExec("set @@autocommit = 1")
+	tk.MustExec("set @@tidb_txn_mode = 'pessimistic'")
+
+	originalFastPath := variable.EnableFastPath.Load()
+	variable.EnableFastPath.Store(true)
+	defer variable.EnableFastPath.Store(originalFastPath)
+	originalPessimisticAutoCommit := config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load()
+	config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(true)
+	defer config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(originalPessimisticAutoCommit)
+	require.True(t, tk.Session().GetSessionVars().PessimisticLockEligible())
+
+	stmtID, _, _, err := tk.Session().PrepareStmt("select id, value from t_fast_path_for_update where id = ? for update")
+	require.NoError(t, err)
+	preparedStmt, err := tk.Session().GetSessionVars().GetPreparedStmtByID(stmtID)
+	require.NoError(t, err)
+	stmt := preparedStmt.(*plannercore.PlanCacheStmt)
+	require.False(t, stmt.PreparedAst.IsReadOnly)
+
+	for range 2 {
+		rs, err := tk.Session().ExecutePreparedStmt(context.Background(), stmtID, expression.Args2Expressions4Test(1))
+		require.NoError(t, err)
+		req := rs.NewChunk(nil)
+		require.NoError(t, rs.Next(context.Background(), req))
+		require.Equal(t, 1, req.NumRows())
+		require.Equal(t, int64(1), req.GetRow(0).GetInt64(0))
+		require.Equal(t, "value", req.GetRow(0).GetString(1))
+		require.NoError(t, rs.Close())
+	}
+
+	// Locking plans must not be retained in the PointGet fast-path cache slot.
+	require.Nil(t, stmt.StmtPlan.Plan)
+}
+
+func TestPreparedPointGetForUpdateKeepsFastPathWithoutPessimisticAutoCommit(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_fast_path_for_update_nolock (id int primary key, value varchar(20))")
+	tk.MustExec("insert into t_fast_path_for_update_nolock values (1, 'value')")
+	tk.MustExec("set @@autocommit = 1")
+	tk.MustExec("set @@tidb_txn_mode = 'pessimistic'")
+
+	originalFastPath := variable.EnableFastPath.Load()
+	variable.EnableFastPath.Store(true)
+	defer variable.EnableFastPath.Store(originalFastPath)
+	originalPessimisticAutoCommit := config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load()
+	config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(false)
+	defer config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(originalPessimisticAutoCommit)
+	require.False(t, tk.Session().GetSessionVars().PessimisticLockEligible())
+
+	stmtID, _, _, err := tk.Session().PrepareStmt("select id, value from t_fast_path_for_update_nolock where id = ? for update")
+	require.NoError(t, err)
+	preparedStmt, err := tk.Session().GetSessionVars().GetPreparedStmtByID(stmtID)
+	require.NoError(t, err)
+	stmt := preparedStmt.(*plannercore.PlanCacheStmt)
+	require.False(t, stmt.PreparedAst.IsReadOnly)
+
+	execute := func() string {
+		rs, err := tk.Session().ExecutePreparedStmt(context.Background(), stmtID, expression.Args2Expressions4Test(1))
+		require.NoError(t, err)
+		req := rs.NewChunk(nil)
+		require.NoError(t, rs.Next(context.Background(), req))
+		require.Equal(t, 1, req.NumRows())
+		require.Equal(t, int64(1), req.GetRow(0).GetInt64(0))
+		require.Equal(t, "value", req.GetRow(0).GetString(1))
+		require.NoError(t, rs.Close())
+		return fmt.Sprintf("%T", rs)
+	}
+
+	// Without pessimistic-auto-commit an autocommit SELECT ... FOR UPDATE does
+	// not lock, so it keeps using the point-get fast paths: the 1st execution
+	// takes the executor-reuse short path, the 2nd fills the fast-path plan slot
+	// on a plan cache hit and the 3rd runs the lazy fast path.
+	execute()
+	require.NotNil(t, stmt.PointGet.Executor)
+	execute()
+	plan, ok := stmt.StmtPlan.Plan.(*plannercore.PointGetPlan)
+	require.True(t, ok)
+	require.False(t, plan.Lock)
+	require.Equal(t, "*executor.fastPointGetRecordSet", execute())
+
+	// Turning on pessimistic-auto-commit makes the same statement lock, so the
+	// non-locking plan left in the fast-path slot must not be used any more and
+	// the statement has to run through the normal statement lifecycle.
+	config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Store(true)
+	require.True(t, tk.Session().GetSessionVars().PessimisticLockEligible())
+	require.Equal(t, "*session.execStmtResult", execute())
+	require.Equal(t, "*session.execStmtResult", execute())
 }
 
 func TestIndexColumnLength(t *testing.T) {
