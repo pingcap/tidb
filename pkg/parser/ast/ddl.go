@@ -2404,6 +2404,7 @@ type ResourceUnitType int
 const (
 	// RU mode
 	ResourceRURate ResourceUnitType = iota
+	ResourceMinRURate
 	ResourcePriority
 	// Raw mode
 	ResourceUnitCPU
@@ -2426,6 +2427,10 @@ func (n *ResourceGroupOption) Restore(ctx *format.RestoreCtx) error {
 		} else {
 			ctx.WritePlainf("%d", n.UintValue)
 		}
+	case ResourceMinRURate:
+		ctx.WriteKeyWord("MIN_RU_PER_SEC ")
+		ctx.WritePlain("= ")
+		ctx.WritePlainf("%d", n.UintValue)
 	case ResourcePriority:
 		ctx.WriteKeyWord("PRIORITY ")
 		ctx.WritePlain("= ")

@@ -94,3 +94,40 @@ func TestInsertLoginHistoryTable(t *testing.T) {
 	rows = tk.MustQuery("SELECT * FROM mysql.login_history").Rows()
 	require.Len(t, rows, 1)
 }
+
+func TestQueryLoginRecordsFailedAttempts(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	sv := CreateMockServer(t, store)
+	sv.SetDomain(dom)
+	defer sv.Close()
+
+	conn := CreateMockConn(t, sv)
+	c, ok := conn.(*mockConn)
+	require.True(t, ok)
+	tk := testkit.NewTestKitWithSession(t, store, c.ctx.Session)
+	user := c.ctx.GetSessionVars().User
+	require.NotNil(t, user)
+	user.AuthUsername, user.AuthHostname = user.Username, user.Hostname
+
+	tk.MustExec("DELETE FROM mysql.login_history")
+	tk.MustExec(`INSERT INTO mysql.login_history
+		(Time, Server_host, User, User_host, DB, Connection_id, Result, Client_host, Detail) VALUES
+		('2026-08-28 10:00:00', 'server', ?, ?, '', 1, 'success', 'client', ''),
+		('2026-08-28 09:00:00', 'server', ?, ?, '', 2, 'fail', 'client', ''),
+		('2026-08-28 11:00:00', 'server', ?, ?, '', 3, 'fail', 'client', ''),
+		('2026-08-28 12:00:00', 'server', ?, ?, '', 4, 'fail', 'client', ''),
+		('2026-08-28 13:00:00', 'server', 'other_user', ?, '', 5, 'fail', 'client', ''),
+		('2026-08-28 14:00:00', 'server', ?, 'other_host', '', 6, 'fail', 'client', '')`,
+		user.AuthUsername, user.AuthHostname,
+		user.AuthUsername, user.AuthHostname,
+		user.AuthUsername, user.AuthHostname,
+		user.AuthUsername, user.AuthHostname,
+		user.AuthHostname,
+		user.AuthUsername)
+
+	require.NoError(t, queryLoginRecords(context.Background(), c.clientConn))
+	loginHistory := c.ctx.GetSessionVars().LogHistory
+	require.Contains(t, loginHistory, "[Last Success Login] 2026-08-28 10:00:00")
+	require.Contains(t, loginHistory, "[Last Fail Login] 2026-08-28 12:00:00")
+	require.Contains(t, loginHistory, "[Failed Login Attempts Since Last Success] 2")
+}

@@ -1206,6 +1206,11 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		if spec.AuthOpt != nil && spec.AuthOpt.AuthPlugin != "" {
 			authPlugin = spec.AuthOpt.AuthPlugin
 		}
+		if !s.IsCreateRole && spec.AuthOpt != nil && spec.AuthOpt.ByAuthString && mysql.IsAuthPluginClearText(authPlugin) {
+			if err := pwdValidator.ValidatePasswordNotSameAsUserName(spec.User.Username, spec.AuthOpt.AuthString); err != nil {
+				return err
+			}
+		}
 		// Validate the strength of the password if necessary
 		if e.isValidatePasswordEnabled() && !s.IsCreateRole && mysql.IsAuthPluginClearText(authPlugin) {
 			pwd := ""
@@ -1914,9 +1919,14 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 					break
 				}
 			}
-			if e.isValidatePasswordEnabled() && spec.AuthOpt.ByAuthString && mysql.IsAuthPluginClearText(spec.AuthOpt.AuthPlugin) {
-				if err := pwdValidator.ValidatePassword(e.Ctx().GetSessionVars(), spec.AuthOpt.AuthString); err != nil {
+			if spec.AuthOpt.ByAuthString && mysql.IsAuthPluginClearText(spec.AuthOpt.AuthPlugin) {
+				if err := pwdValidator.ValidatePasswordNotSameAsUserName(spec.User.Username, spec.AuthOpt.AuthString); err != nil {
 					return err
+				}
+				if e.isValidatePasswordEnabled() {
+					if err := pwdValidator.ValidatePassword(e.Ctx().GetSessionVars(), spec.AuthOpt.AuthString); err != nil {
+						return err
+					}
 				}
 			}
 			pwd, ok := encodePassword(spec, authPluginImpl)
@@ -2619,6 +2629,11 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 	authplugin, err := privilege.GetPrivilegeManager(e.Ctx()).GetAuthPlugin(u, h)
 	if err != nil {
 		return err
+	}
+	if mysql.IsAuthPluginClearText(authplugin) {
+		if err := pwdValidator.ValidatePasswordNotSameAsUserName(u, s.Password); err != nil {
+			return err
+		}
 	}
 	if e.isValidatePasswordEnabled() {
 		if err := pwdValidator.ValidatePassword(e.Ctx().GetSessionVars(), s.Password); err != nil {

@@ -400,6 +400,20 @@ SPFresh vector indexes are not recoverable through table/schema recover or flash
 recover/flashback before submitting the DDL job, and keep the schema-recover checks in both the preloaded-table
 and load-on-execute paths.
 
+### 7.5 Resource Group Quotas
+
+`MIN_RU_PER_SEC` is persisted in `ResourceGroupSettings`. `ResourceGroupArgs` separately persists whether
+`RU_PER_SEC` or `MIN_RU_PER_SEC` was specified because zero and unlimited values cannot represent that intent.
+
+Quota validation reads all resource groups. Create and alter jobs that change a quota therefore include both the
+target resource group and a shared `InvolvingAll` resource-group entry in `InvolvingSchemaInfo`; the shared entry
+serializes quota-changing jobs while the target entry preserves ordering with other operations on that group.
+
+The `JobVersion1` decoder accepts legacy create arguments (`ResourceGroupInfo`, compatibility boolean) and legacy
+alter arguments (`ResourceGroupInfo`); newly added booleans default to false. During a mixed-version rolling upgrade,
+submit `MIN_RU_PER_SEC` statements only after all TiDB nodes are upgraded because older owners do not preserve the
+new setting.
+
 ## 8. Concurrency, Ordering, Idempotency, Cancellation
 
 ### 8.1 Concurrency Model

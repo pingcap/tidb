@@ -79,7 +79,7 @@ drop table executor__grant.testatomic;
 
 # TestIssue2654
 DROP USER IF EXISTS 'test'@'%';
-CREATE USER 'test'@'%' IDENTIFIED BY 'test';
+CREATE USER 'test'@'%' IDENTIFIED BY 'test_password';
 GRANT SELECT ON executor__grant.* to 'test';
 SELECT user,host FROM mysql.user WHERE user='test' and host='%';
 

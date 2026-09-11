@@ -860,6 +860,7 @@ type likeEscapeSpec struct {
 	ru                    "RU"
 	running               "RUNNING"
 	ruRate                "RU_PER_SEC"
+	minRURate             "MIN_RU_PER_SEC"
 	s3                    "S3"
 	schedule              "SCHEDULE"
 	similar               "SIMILAR"
@@ -2110,6 +2111,10 @@ DirectResourceGroupOption:
 |	"RU_PER_SEC" EqOpt "UNLIMITED"
 	{
 		$$ = &ast.ResourceGroupOption{Tp: ast.ResourceRURate, BoolValue: true}
+	}
+|	"MIN_RU_PER_SEC" EqOpt LengthNum
+	{
+		$$ = &ast.ResourceGroupOption{Tp: ast.ResourceMinRURate, UintValue: $3.(uint64)}
 	}
 |	"PRIORITY" EqOpt ResourceGroupPriorityOption
 	{
@@ -7739,6 +7744,7 @@ NotKeywordToken:
 |	"IO_READ_BANDWIDTH"
 |	"IO_WRITE_BANDWIDTH"
 |	"RU_PER_SEC"
+|	"MIN_RU_PER_SEC"
 |	"PRIORITY"
 |	"HIGH"
 |	"MEDIUM"

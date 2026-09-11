@@ -7057,22 +7057,26 @@ func (e *executor) AddResourceGroup(ctx sessionctx.Context, stmt *ast.CreateReso
 	if err := checkResourceGroupValidation(groupInfo); err != nil {
 		return err
 	}
+	checkRURate, checkMinRURate, ruRateIsUnlimited := resourceGroupQuotaOptions(stmt.ResourceGroupOptionList)
 
 	logutil.DDLLogger().Debug("create resource group", zap.String("name", groupName.O), zap.Stringer("resource group settings", groupInfo.ResourceGroupSettings))
 
 	job := &model.Job{
-		Version:        model.GetJobVerInUse(),
-		SchemaName:     groupName.L,
-		FullSchemaName: groupName,
-		Type:           model.ActionCreateResourceGroup,
-		BinlogInfo:     &model.HistoryInfo{},
-		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-		InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{
-			ResourceGroup: groupInfo.Name.L,
-		}},
-		SQLMode: ctx.GetSessionVars().SQLMode,
+		Version:             model.GetJobVerInUse(),
+		SchemaName:          groupName.L,
+		FullSchemaName:      groupName,
+		Type:                model.ActionCreateResourceGroup,
+		BinlogInfo:          &model.HistoryInfo{},
+		CDCWriteSource:      ctx.GetSessionVars().CDCWriteSource,
+		InvolvingSchemaInfo: resourceGroupInvolvingSchemaInfo(groupInfo.Name.L, checkRURate || checkMinRURate),
+		SQLMode:             ctx.GetSessionVars().SQLMode,
 	}
-	args := &model.ResourceGroupArgs{RGInfo: groupInfo}
+	args := &model.ResourceGroupArgs{
+		RGInfo:            groupInfo,
+		CheckRURate:       checkRURate,
+		CheckMinRURate:    checkMinRURate,
+		RURateIsUnlimited: ruRateIsUnlimited,
+	}
 	err = e.doDDLJob2(ctx, job, args)
 	return err
 }
@@ -7146,25 +7150,38 @@ func (e *executor) AlterResourceGroup(ctx sessionctx.Context, stmt *ast.AlterRes
 	if err := checkResourceGroupValidation(newGroupInfo); err != nil {
 		return err
 	}
+	checkRURate, checkMinRURate, ruRateIsUnlimited := resourceGroupQuotaOptions(stmt.ResourceGroupOptionList)
 
 	logutil.DDLLogger().Debug("alter resource group", zap.String("name", groupName.L), zap.Stringer("new resource group settings", newGroupInfo.ResourceGroupSettings))
 
 	job := &model.Job{
-		Version:        model.GetJobVerInUse(),
-		SchemaID:       newGroupInfo.ID,
-		SchemaName:     newGroupInfo.Name.L,
-		FullSchemaName: newGroupInfo.Name,
-		Type:           model.ActionAlterResourceGroup,
-		BinlogInfo:     &model.HistoryInfo{},
-		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-		InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{
-			ResourceGroup: newGroupInfo.Name.L,
-		}},
-		SQLMode: ctx.GetSessionVars().SQLMode,
+		Version:             model.GetJobVerInUse(),
+		SchemaID:            newGroupInfo.ID,
+		SchemaName:          newGroupInfo.Name.L,
+		FullSchemaName:      newGroupInfo.Name,
+		Type:                model.ActionAlterResourceGroup,
+		BinlogInfo:          &model.HistoryInfo{},
+		CDCWriteSource:      ctx.GetSessionVars().CDCWriteSource,
+		InvolvingSchemaInfo: resourceGroupInvolvingSchemaInfo(newGroupInfo.Name.L, checkRURate || checkMinRURate),
+		SQLMode:             ctx.GetSessionVars().SQLMode,
 	}
-	args := &model.ResourceGroupArgs{RGInfo: newGroupInfo}
+	args := &model.ResourceGroupArgs{
+		RGInfo:            newGroupInfo,
+		CheckRURate:       checkRURate,
+		CheckMinRURate:    checkMinRURate,
+		RURateIsUnlimited: ruRateIsUnlimited,
+	}
 	err = e.doDDLJob2(ctx, job, args)
 	return err
+}
+
+func resourceGroupInvolvingSchemaInfo(groupName string, checkQuota bool) []model.InvolvingSchemaInfo {
+	involving := []model.InvolvingSchemaInfo{{ResourceGroup: groupName}}
+	if checkQuota {
+		// Quota checks read all resource groups, so serialize quota-changing jobs.
+		involving = append(involving, model.InvolvingSchemaInfo{ResourceGroup: model.InvolvingAll})
+	}
+	return involving
 }
 
 func (e *executor) CreatePlacementPolicy(ctx sessionctx.Context, stmt *ast.CreatePlacementPolicyStmt) (err error) {

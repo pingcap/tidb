@@ -612,15 +612,17 @@ func GetRenameTableArgs(job *Job) (*RenameTableArgs, error) {
 // ResourceGroupArgs is the arguments for resource group job.
 type ResourceGroupArgs struct {
 	// for DropResourceGroup we only use it to store the name, other fields are invalid.
-	RGInfo *ResourceGroupInfo `json:"rg_info,omitempty"`
+	RGInfo            *ResourceGroupInfo `json:"rg_info,omitempty"`
+	CheckRURate       bool               `json:"check_ru_rate,omitempty"`
+	CheckMinRURate    bool               `json:"check_min_ru_rate,omitempty"`
+	RURateIsUnlimited bool               `json:"ru_rate_is_unlimited,omitempty"`
 }
 
 func (a *ResourceGroupArgs) getArgsV1(job *Job) []any {
 	if job.Type == ActionCreateResourceGroup {
-		// what's the second parameter for? we keep it for compatibility.
-		return []any{a.RGInfo, false}
+		return []any{a.RGInfo, a.CheckRURate, a.CheckMinRURate, a.RURateIsUnlimited}
 	} else if job.Type == ActionAlterResourceGroup {
-		return []any{a.RGInfo}
+		return []any{a.RGInfo, a.CheckRURate, a.CheckMinRURate, a.RURateIsUnlimited}
 	} else if job.Type == ActionDropResourceGroup {
 		// it's not used anywhere.
 		return []any{a.RGInfo.Name}
@@ -631,7 +633,7 @@ func (a *ResourceGroupArgs) getArgsV1(job *Job) []any {
 func (a *ResourceGroupArgs) decodeV1(job *Job) error {
 	a.RGInfo = &ResourceGroupInfo{}
 	if job.Type == ActionCreateResourceGroup || job.Type == ActionAlterResourceGroup {
-		return errors.Trace(job.decodeArgs(a.RGInfo))
+		return errors.Trace(job.decodeArgs(a.RGInfo, &a.CheckRURate, &a.CheckMinRURate, &a.RURateIsUnlimited))
 	} else if job.Type == ActionDropResourceGroup {
 		return errors.Trace(job.decodeArgs(&a.RGInfo.Name))
 	}

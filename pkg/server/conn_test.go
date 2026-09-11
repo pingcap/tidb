@@ -280,6 +280,11 @@ func TestIssue1768(t *testing.T) {
 
 func TestInitialHandshake(t *testing.T) {
 	store := testkit.CreateMockStore(t)
+	originalEnableEAL := variable.EnableEAL.Load()
+	variable.EnableEAL.Store(false)
+	t.Cleanup(func() {
+		variable.EnableEAL.Store(originalEnableEAL)
+	})
 
 	var outBuffer bytes.Buffer
 	cfg := serverutil.NewTestConfig()
@@ -318,6 +323,17 @@ func TestInitialHandshake(t *testing.T) {
 	expected.WriteString("mysql_native_password")                                                        // Authentication Plugin
 	expected.WriteByte(0x00)                                                                             // NULL
 	require.Equal(t, expected.Bytes(), outBuffer.Bytes()[4:])
+
+	outBuffer.Reset()
+	cc.pkt = internal.NewPacketIOForTest(bufio.NewWriter(&outBuffer))
+	variable.EnableEAL.Store(true)
+	require.NoError(t, cc.writeInitialHandshake(context.TODO()))
+	handshake := outBuffer.Bytes()[4:]
+	version := handshake[1:]
+	versionEnd := bytes.IndexByte(version, 0)
+	require.NotEqual(t, -1, versionEnd)
+	require.Equal(t, mysql.ServerEALVersion, string(version[:versionEnd]))
+	require.Equal(t, 1, bytes.Count(version[:versionEnd], []byte("平凯数据库企业版软件V9.1")))
 }
 
 type dispatchInput struct {

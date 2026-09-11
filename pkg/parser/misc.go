@@ -507,6 +507,7 @@ var tokenMap = map[string]int{
 	"ITERATE":                        iterate,
 	"IO":                             io,
 	"RU_PER_SEC":                     ruRate,
+	"MIN_RU_PER_SEC":                 minRURate,
 	"PRIORITY":                       priority,
 	"HIGH":                           high,
 	"MEDIUM":                         medium,

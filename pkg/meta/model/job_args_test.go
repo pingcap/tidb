@@ -499,7 +499,10 @@ func TestRenameTablesArgs(t *testing.T) {
 
 func TestResourceGroupArgs(t *testing.T) {
 	inArgs := &ResourceGroupArgs{
-		RGInfo: &ResourceGroupInfo{ID: 100, Name: model.NewCIStr("rg_name")},
+		RGInfo:            &ResourceGroupInfo{ID: 100, Name: model.NewCIStr("rg_name")},
+		CheckRURate:       true,
+		CheckMinRURate:    true,
+		RURateIsUnlimited: true,
 	}
 	for _, tp := range []ActionType{ActionCreateResourceGroup, ActionAlterResourceGroup, ActionDropResourceGroup} {
 		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
@@ -511,6 +514,25 @@ func TestResourceGroupArgs(t *testing.T) {
 				require.EqualValues(t, inArgs.RGInfo.Name, args.RGInfo.Name)
 			} else {
 				require.EqualValues(t, inArgs, args)
+			}
+
+			if v == JobVersion1 && tp != ActionDropResourceGroup {
+				// Simulate jobs persisted before the quota-check arguments were added.
+				legacyArgCount := 1
+				if tp == ActionCreateResourceGroup {
+					legacyArgCount = 2
+					args.CheckRURate = false
+				}
+				j2.args = j2.args[:legacyArgCount]
+				bytes, err := j2.Encode(true)
+				require.NoError(t, err)
+				require.NoError(t, j2.Decode(bytes))
+				legacyArgs, err := GetResourceGroupArgs(j2)
+				require.NoError(t, err)
+				require.EqualValues(t, inArgs.RGInfo, legacyArgs.RGInfo)
+				require.False(t, legacyArgs.CheckRURate)
+				require.False(t, legacyArgs.CheckMinRURate)
+				require.False(t, legacyArgs.RURateIsUnlimited)
 			}
 		}
 	}

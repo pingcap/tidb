@@ -85,14 +85,14 @@ func TestUserWithSetNames(t *testing.T) {
 	tk.MustExec("set names gbk;")
 
 	tk.MustExec("drop user if exists '\xd2\xbb'@'localhost';")
-	tk.MustExec("create user '\xd2\xbb'@'localhost' IDENTIFIED BY '\xd2\xbb';")
+	tk.MustExec("create user '\xd2\xbb'@'localhost' IDENTIFIED BY '\xd2\xbb\xd2\xbb';")
 
 	result := tk.MustQuery("SELECT authentication_string FROM mysql.User WHERE User='\xd2\xbb' and Host='localhost';")
-	result.Check(testkit.Rows(auth.EncodePassword("一")))
-
-	tk.MustExec("ALTER USER '\xd2\xbb'@'localhost' IDENTIFIED BY '\xd2\xbb\xd2\xbb';")
-	result = tk.MustQuery("SELECT authentication_string FROM mysql.User WHERE User='\xd2\xbb' and Host='localhost';")
 	result.Check(testkit.Rows(auth.EncodePassword("一一")))
+
+	tk.MustExec("ALTER USER '\xd2\xbb'@'localhost' IDENTIFIED BY '\xd2\xbb\xd2\xbb\xd2\xbb';")
+	result = tk.MustQuery("SELECT authentication_string FROM mysql.User WHERE User='\xd2\xbb' and Host='localhost';")
+	result.Check(testkit.Rows(auth.EncodePassword("一一一")))
 
 	tk.MustExec("RENAME USER '\xd2\xbb'@'localhost' to '\xd2\xbb'")
 
@@ -504,6 +504,23 @@ func TestSetPwd(t *testing.T) {
 	require.NoError(t, tk2.Session().Auth(&auth.UserIdentity{Username: "u2", Hostname: "localhost"}, nil, nil, nil))
 	// Should have the correct error message saying u2 does not have enough privileges.
 	tk2.MustContainErrMsg("set password for 'u1'='randompassword'", "[executor:1044]Access denied for user 'u2'")
+}
+
+func TestPasswordMustDifferFromTargetUserName(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("SET GLOBAL validate_password.enable = OFF")
+
+	tk.MustGetErrCode("CREATE USER 'same_name'@'localhost' IDENTIFIED BY 'same_name'", mysql.ErrNotValidPassword)
+	tk.MustExec("CREATE USER 'same_name'@'localhost' IDENTIFIED BY 'Same_Name'")
+	tk.MustGetErrCode("ALTER USER 'same_name'@'localhost' IDENTIFIED BY 'same_name'", mysql.ErrNotValidPassword)
+	tk.MustGetErrCode("SET PASSWORD FOR 'same_name'@'localhost' = 'same_name'", mysql.ErrNotValidPassword)
+
+	tk.MustExec("CREATE USER 'hash_user'@'localhost' IDENTIFIED WITH 'mysql_native_password' AS '*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9'")
+	tk.MustExec("CREATE USER 'without_password'@'localhost'")
+
+	tk.MustGetErrCode("CREATE USER 'safe_user'@'localhost' IDENTIFIED BY 'safe_password', 'bad_user'@'localhost' IDENTIFIED BY 'bad_user'", mysql.ErrNotValidPassword)
+	tk.MustQuery("SELECT COUNT(*) FROM mysql.user WHERE User IN ('safe_user', 'bad_user')").Check(testkit.Rows("0"))
 }
 
 func TestFlushPrivilegesPanic(t *testing.T) {
