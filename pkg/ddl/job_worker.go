@@ -121,6 +121,9 @@ type jobContext struct {
 	pendingStorageClassTransitions     []pendingStorageClassTransition
 	sharedMultiSchemaVersion           int64
 	stepOutcome                        *stepOutcome
+	// rollbackResourceGroupAlter restores the PD resource-group state when an
+	// ALTER RESOURCE GROUP step does not commit its metadata transaction.
+	rollbackResourceGroupAlter func()
 
 	metaMut *meta.Mutator
 	// decoded JobArgs, we store it here to avoid decoding it multiple times and
@@ -712,6 +715,8 @@ func (w *worker) transitOneJobStep(
 	defer r.End()
 
 	job := jobW.Job
+	jobCtx.rollbackResourceGroupAlter = nil
+	defer jobCtx.compensateResourceGroupAlter()
 	txn, err := w.prepareTxn(job)
 	if err != nil {
 		return 0, err
@@ -807,6 +812,9 @@ func (w *worker) commitActiveJobStep(
 	}
 	err = w.updateDDLJob(jobCtx, job, updateRawArgs)
 	failpoint.InjectCall("afterUpdateJobToTable", job, &err)
+	if err != nil {
+		jobCtx.compensateResourceGroupAlter()
+	}
 	handledErr, err := w.handleUpdateJobError(jobCtx, jobW, rawArgsBeforeUpdate, err, updateRawArgs)
 	if err != nil {
 		w.sess.Rollback()
@@ -814,8 +822,17 @@ func (w *worker) commitActiveJobStep(
 	}
 	// reset the SQL digest to make topsql work right.
 	w.sess.GetSessionVars().StmtCtx.ResetSQLDigest(job.Query)
+	rollbackResourceGroupAlter := jobCtx.rollbackResourceGroupAlter
+	jobCtx.rollbackResourceGroupAlter = nil
 	err = w.sess.Commit(w.workCtx)
 	if err != nil {
+		// A retryable commit error guarantees that this transaction was not
+		// committed, so it is safe to restore the external PD state. For an
+		// undetermined commit result, compensating could instead undo metadata
+		// that was committed successfully.
+		if kv.IsTxnRetryableError(err) && rollbackResourceGroupAlter != nil {
+			rollbackResourceGroupAlter()
+		}
 		return 0, err
 	}
 	// Do not hold the global schema version lock during the retry sleep.

@@ -333,6 +333,7 @@ func (w *worker) applyStepOutcome(
 	}
 
 	if outcome.discardWrites {
+		jobCtx.compensateResourceGroupAlter()
 		if err := sp.discardWrites(w, jobCtx, jobW); err != nil {
 			return 0, err
 		}
