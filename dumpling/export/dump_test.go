@@ -454,3 +454,41 @@ func TestDumpTableMetaExportTiDBRowID(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateKeyspaceName(t *testing.T) {
+	queryErr := errors.New("query failed")
+	testCases := []struct {
+		serverType version.ServerType
+		queryErr   error
+	}{
+		{serverType: version.ServerTypeUnknown},
+		{serverType: version.ServerTypeMySQL},
+		{serverType: version.ServerTypeMariaDB},
+		{serverType: version.ServerTypeTiDB, queryErr: queryErr},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.serverType.String(), func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			if testCase.queryErr != nil {
+				mock.ExpectQuery("show config where Type = 'tidb' and name = 'keyspace-name'").
+					WillReturnError(testCase.queryErr)
+			}
+
+			tctx, cancel := tcontext.Background().WithLogger(appLogger).WithCancel()
+			d := &Dumper{
+				tctx:     tctx,
+				conf:     DefaultConfig(),
+				dbHandle: db,
+			}
+			d.conf.ServerInfo.ServerType = testCase.serverType
+
+			require.ErrorIs(t, updateKeyspaceName(d), testCase.queryErr)
+			require.NoError(t, mock.ExpectationsWereMet())
+			cancel()
+			mock.ExpectClose()
+			require.NoError(t, db.Close())
+		})
+	}
+}
