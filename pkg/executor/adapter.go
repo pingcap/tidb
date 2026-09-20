@@ -234,6 +234,11 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 
 	err = a.stmt.next(ctx, a.executor, req)
 	if err != nil {
+		if cause := errors.Cause(err); cause == context.Canceled || cause == context.DeadlineExceeded {
+			if killErr := a.stmt.Ctx.GetSessionVars().SQLKiller.HandleSignal(); killErr != nil {
+				err = killErr
+			}
+		}
 		a.lastErrs = append(a.lastErrs, err)
 		return err
 	}
