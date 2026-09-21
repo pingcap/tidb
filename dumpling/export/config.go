@@ -380,7 +380,7 @@ func (*Config) DefineFlags(flags *pflag.FlagSet) {
 		"Options: 'off' (default) or 'int-pk-auto-inc'. 'int-pk-auto-inc' exports '_tidb_rowid' only for tables with "+
 		"a single INT-family PRIMARY KEY with AUTO_INCREMENT, using the PK value as '_tidb_rowid' if it does not exist in the table.")
 
-	flags.String(flagPDAddr, "pd", "cluster PD address")
+	flags.String(flagPDAddr, "", "cluster PD address")
 	flags.String(flagKeyspaceName, "", "keyspace name is used to start service gc safe point with certain keyspace")
 }
 

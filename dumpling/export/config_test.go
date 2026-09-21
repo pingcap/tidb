@@ -8,6 +8,7 @@ import (
 
 	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,4 +68,13 @@ func TestParseExportTiDBRowIDMode(t *testing.T) {
 
 	_, err = ParseExportTiDBRowIDMode("not-a-mode")
 	require.Error(t, err)
+}
+
+func TestPDAddrDefault(t *testing.T) {
+	flags := pflag.NewFlagSet("dumpling", pflag.ContinueOnError)
+	DefaultConfig().DefineFlags(flags)
+
+	pdAddr, err := flags.GetString(flagPDAddr)
+	require.NoError(t, err)
+	require.Empty(t, pdAddr)
 }

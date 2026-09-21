@@ -145,24 +145,33 @@ func NewDumper(ctx context.Context, conf *Config) (*Dumper, error) {
 	return d, err
 }
 
-// updateKeyspaceName queries TiDB-specific configuration and must run after detectServerInfo.
+// updateKeyspaceName gets the keyspace used by the connected TiDB server.
+// It must run after detectServerInfo so non-TiDB databases are skipped.
 func updateKeyspaceName(d *Dumper) error {
 	if d.conf.ServerInfo.ServerType != version.ServerTypeTiDB {
 		return nil
 	}
-	keyspaceName, err := utils.GetKeyspaceNameFromTiDB(d.dbHandle)
+
+	conn, err := d.dbHandle.Conn(d.tctx)
 	if err != nil {
 		return errors.Trace(err)
 	}
+	defer conn.Close()
+
+	tidbConfig, err := getTiDBConfig(conn)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	keyspaceName := tidbConfig.KeyspaceName
 	if d.conf.KeyspaceName != "" && keyspaceName != d.conf.KeyspaceName {
 		return errors.New("the keyspace name from the configuration file is different from the one from TiDB")
 	}
 	if keyspaceName != "" {
+		d.conf.KeyspaceName = keyspaceName
 		config.UpdateGlobal(func(conf *config.Config) {
 			conf.KeyspaceName = keyspaceName
 		})
-		d.tctx.L().Info("dumpling using api v2",
-			zap.String("keyspace-name", keyspaceName))
+		d.tctx.L().Info("dumpling using api v2", zap.String("keyspace-name", keyspaceName))
 	}
 	return nil
 }
@@ -177,10 +186,6 @@ func (d *Dumper) RemoveServiceSafepoint(gcSafePointKeeperCancel context.CancelFu
 	d.tctx.L().Info("start to remove service safe point keeper", zap.Object("safePoint", d.serviceSafePoint), zap.String("keyspace-name", keyspaceName))
 	// close the gc safe point keeper at first
 	gcSafePointKeeperCancel()
-	if d.tidbPDClientForGC == nil {
-		d.tctx.L().Warn("no pd client for gc safe point, skip removing service safe point")
-		return
-	}
 	// set the ttl to 0 to remove the gc-safe-point
 	d.serviceSafePoint.TTL = -1
 	if err := utils.UpdateServiceSafePoint(d.tctx, d.tidbPDClientForGC, d.serviceSafePoint, keyspaceName); err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/util/promutil"
 	"github.com/stretchr/testify/require"
@@ -456,39 +457,42 @@ func TestDumpTableMetaExportTiDBRowID(t *testing.T) {
 }
 
 func TestUpdateKeyspaceName(t *testing.T) {
-	queryErr := errors.New("query failed")
-	testCases := []struct {
-		serverType version.ServerType
-		queryErr   error
-	}{
-		{serverType: version.ServerTypeUnknown},
-		{serverType: version.ServerTypeMySQL},
-		{serverType: version.ServerTypeMariaDB},
-		{serverType: version.ServerTypeTiDB, queryErr: queryErr},
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() {
+		mock.ExpectClose()
+		require.NoError(t, db.Close())
+		require.NoError(t, mock.ExpectationsWereMet())
+	}()
+
+	d := &Dumper{
+		tctx:     tcontext.Background().WithLogger(appLogger),
+		conf:     DefaultConfig(),
+		dbHandle: db,
 	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.serverType.String(), func(t *testing.T) {
-			db, mock, err := sqlmock.New()
-			require.NoError(t, err)
-			if testCase.queryErr != nil {
-				mock.ExpectQuery("show config where Type = 'tidb' and name = 'keyspace-name'").
-					WillReturnError(testCase.queryErr)
-			}
-
-			tctx, cancel := tcontext.Background().WithLogger(appLogger).WithCancel()
-			d := &Dumper{
-				tctx:     tctx,
-				conf:     DefaultConfig(),
-				dbHandle: db,
-			}
-			d.conf.ServerInfo.ServerType = testCase.serverType
-
-			require.ErrorIs(t, updateKeyspaceName(d), testCase.queryErr)
-			require.NoError(t, mock.ExpectationsWereMet())
-			cancel()
-			mock.ExpectClose()
-			require.NoError(t, db.Close())
-		})
+	for _, serverType := range []version.ServerType{
+		version.ServerTypeUnknown,
+		version.ServerTypeMySQL,
+		version.ServerTypeMariaDB,
+	} {
+		d.conf.ServerInfo.ServerType = serverType
+		require.NoError(t, updateKeyspaceName(d), serverType.String())
 	}
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	restoreConfig := config.RestoreFunc()
+	defer restoreConfig()
+	mock.ExpectQuery("SELECT @@tidb_config;").
+		WillReturnRows(sqlmock.NewRows([]string{"@@tidb_config"}).
+			AddRow(`{"keyspace-name":"default_ultra"}`))
+	d.conf.ServerInfo.ServerType = version.ServerTypeTiDB
+	require.NoError(t, updateKeyspaceName(d))
+	require.Equal(t, "default_ultra", d.conf.KeyspaceName)
+	require.Equal(t, "default_ultra", config.GetGlobalConfig().KeyspaceName)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	mock.ExpectQuery("SELECT @@tidb_config;").
+		WillReturnError(errors.New("query failed"))
+	require.Error(t, updateKeyspaceName(d))
+	require.NoError(t, mock.ExpectationsWereMet())
 }
