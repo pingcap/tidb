@@ -3631,6 +3631,9 @@ var defaultSysVars = []*SysVar{
 				return nil
 			}
 			if strings.EqualFold(lowerVal, "bulk") {
+				if err := checkBulkDMLSupport(); err != nil {
+					return err
+				}
 				s.BulkDMLEnabled = true
 				return nil
 			}

@@ -411,6 +411,11 @@ Where to look first (planner-specific):
   discipline or session-pointer leakage.
 - "ignored hint" / binding unexpected: start at `pkg/planner/optimize.go` and
   binding match logic; validate AST restore.
+- In fusion builds, `SET_VAR(tidb_dml_type=bulk)` must fail the statement,
+  including hints supplied by bindings. Do not downgrade this unsupported
+  execution mode to a warning or execute the write in standard mode. The
+  variable setter rejects the mode before changing session state; failed
+  statements must not populate a reusable plan-cache entry.
 - Volcano vs Cascades divergence: search for engine-specific code paths under
   `pkg/planner/core/optimizer.go`.
 

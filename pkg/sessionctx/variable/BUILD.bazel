@@ -6,6 +6,8 @@ go_library(
         "error.go",
         "mock_globalaccessor.go",
         "noop.go",
+        "pkdb_bulk_dml_fusion.go",
+        "pkdb_bulk_dml_nonfusion.go",
         "pkdb_procedure_session.go",
         "pkdb_tidb_vars.go",
         "removed.go",
@@ -99,6 +101,7 @@ go_test(
     srcs = [
         "main_test.go",
         "mock_globalaccessor_test.go",
+        "pkdb_bulk_dml_nonfusion_test.go",
         "pkdb_procedure_session_test.go",
         "removed_test.go",
         "session_test.go",
