@@ -84,19 +84,18 @@ func TestRun(t *testing.T) {
 	}
 	err = lightning.run(ctx, &cfgCheckpoint, o)
 	require.EqualError(t, err, "[Lightning:Checkpoint:ErrUnknownCheckpointDriver]unknown checkpoint driver 'invalid'")
-	mock.ExpectQuery("show config").WillReturnError(errors.New("lack privilege"))
+	mock.ExpectQuery("SELECT @@tidb_config").WillReturnError(errors.New("lack privilege"))
 	cfgKeyspaceName := config.NewConfig()
 	cfgKeyspaceName.TikvImporter.Backend = config.BackendLocal
 	cfgKeyspaceName.TikvImporter.LocalWriterMemCacheSize = config.SplitRegionSize
 	cfgKeyspaceName.Mydumper = cfgCheckpoint.Mydumper
 	cfgKeyspaceName.Checkpoint = cfgCheckpoint.Checkpoint
 	err = lightning.run(ctx, cfgKeyspaceName, o)
-	require.EqualError(t, err, "[Lightning:Checkpoint:ErrUnknownCheckpointDriver]unknown checkpoint driver 'invalid'")
-	require.Contains(t, buffer.String(), `"acquired keyspace name","keyspaceName":""`)
+	require.EqualError(t, err, "failed to get keyspace name: lack privilege")
 
-	mock.ExpectQuery("show config").WillReturnRows(sqlmock.NewRows(
-		[]string{"Type", "Instance", "Name", "Value"},
-	).AddRow("tidb", "127.0.0.1:4000", "keyspace-name", "a"))
+	mock.ExpectQuery("SELECT @@tidb_config").WillReturnRows(sqlmock.NewRows(
+		[]string{"@@tidb_config"},
+	).AddRow(`{"keyspace-name":"a"}`))
 	buffer.Reset()
 	err = lightning.run(ctx, cfgKeyspaceName, o)
 	require.EqualError(t, err, "[Lightning:Checkpoint:ErrUnknownCheckpointDriver]unknown checkpoint driver 'invalid'")
@@ -248,4 +247,65 @@ func TestCheckSchemaConflict(t *testing.T) {
 	cfg.Checkpoint.Driver = config.CheckpointDriverFile
 	err = checkSchemaConflict(cfg, dbMetas)
 	require.NoError(t, err)
+}
+
+func TestGetKeyspaceName(t *testing.T) {
+	tests := []struct {
+		name      string
+		configure func(sqlmock.Sqlmock)
+		want      string
+		wantErr   string
+	}{
+		{
+			name: "reads keyspace from tidb config",
+			configure: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT @@tidb_config").WillReturnRows(sqlmock.NewRows(
+					[]string{"@@tidb_config"},
+				).AddRow(`{"keyspace-name":"default_ultra"}`))
+			},
+			want: "default_ultra",
+		},
+		{
+			name: "returns query error",
+			configure: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT @@tidb_config").WillReturnError(errors.New("access denied"))
+			},
+			wantErr: "access denied",
+		},
+		{
+			name: "returns malformed config error",
+			configure: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT @@tidb_config").WillReturnRows(sqlmock.NewRows(
+					[]string{"@@tidb_config"},
+				).AddRow("not-json"))
+			},
+			wantErr: "invalid character",
+		},
+		{
+			name: "allows empty keyspace for non-ultra clusters",
+			configure: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT @@tidb_config").WillReturnRows(sqlmock.NewRows(
+					[]string{"@@tidb_config"},
+				).AddRow(`{"store":"tikv"}`))
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			tt.configure(mock)
+
+			got, err := getKeyspaceName(db)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tt.want, got)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

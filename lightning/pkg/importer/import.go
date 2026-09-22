@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -434,7 +435,7 @@ func NewImportControllerWithPauser(
 			log.L().Error("fail to create remote backend", zap.Error(err))
 			return nil, common.NormalizeOrWrapErr(common.ErrUnknown, err)
 		}
-		err = verifyLocalFile(ctx, cpdb, cfg.TikvImporter.SortedKVDir)
+		err = VerifyLocalFile(ctx, cpdb, cfg.TikvImporter.SortedKVDir)
 		if err != nil {
 			return nil, err
 		}
@@ -756,12 +757,17 @@ func verifyCheckpoint(cfg *config.Config, taskCp *checkpoints.TaskCheckpoint) er
 	return nil
 }
 
-// for local backend, we should check if local SST exists in disk, otherwise we'll lost data
-func verifyLocalFile(ctx context.Context, cpdb checkpoints.DB, dir string) error {
+// VerifyLocalFile checks that all local engine directories required by the checkpoint exist.
+func VerifyLocalFile(ctx context.Context, cpdb checkpoints.DB, dir string) error {
 	targetTables, err := cpdb.GetLocalStoringTables(ctx)
 	if err != nil {
 		return errors.Trace(err)
 	}
+	return verifyLocalFiles(ctx, targetTables, dir)
+}
+
+func verifyLocalFiles(ctx context.Context, targetTables map[string][]int32, dir string) error {
+	var missing []string
 	for tableName, engineIDs := range targetTables {
 		for _, engineID := range engineIDs {
 			_, eID := backend.MakeUUID(tableName, int64(engineID))
@@ -772,13 +778,17 @@ func verifyLocalFile(ctx context.Context, cpdb checkpoints.DB, dir string) error
 					zap.String("table name", tableName),
 					zap.Int32("engine ID", engineID))
 				if os.IsNotExist(err) {
-					err = common.ErrCheckLocalFile.GenWithStackByArgs(tableName, dir)
+					missing = append(missing, fmt.Sprintf("%s (engine %d)", tableName, engineID))
 				} else {
 					err = common.ErrCheckLocalFile.Wrap(err).GenWithStackByArgs(tableName, dir)
+					return err
 				}
-				return err
 			}
 		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return common.ErrCheckLocalFile.GenWithStackByArgs(strings.Join(missing, ", "), dir)
 	}
 	return nil
 }
