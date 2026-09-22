@@ -115,11 +115,12 @@ func getLogReplOptsMap(opts []*ast.LogReplicationOpt) (map[ast.LogReplicationOpt
 
 func validateProtectionMode(mode ast.ProtectionMode) error {
 	switch mode {
-	case ast.ProtectionModeMaximumPerformance, ast.ProtectionModeMaximumProtection,
-		ast.ProtectionModeMaximumAvailability:
+	// Keep only the synchronous protection mode available to SQL users while
+	// the other log replication modes are temporarily disabled.
+	case ast.ProtectionModeMaximumProtection:
 		return nil
 	default:
-		return errors.Errorf("invalid PROTECTION_MODE value: %d, expected one of 0, 1, 2", mode)
+		return errors.Errorf("invalid PROTECTION_MODE value: %d, only MAXIMUM_PROTECTION is supported", mode)
 	}
 }
 
@@ -235,6 +236,11 @@ func (*PlanBuilder) buildAdminSwitchOverAsPrimary(_ context.Context, _ *ast.Swit
 }
 
 func (*PlanBuilder) buildAdminActivateStandby(_ context.Context, a *ast.ActivateStandby) (base.Plan, error) {
+	// Flashback activation is temporarily unavailable for log replication SQL
+	// users; reject it before constructing an executor plan.
+	if a.Mode == ast.ActivateStandbyModeFlashback {
+		return nil, errors.New("ADMIN ACTIVATE STANDBY MODE = FLASHBACK is not supported")
+	}
 	p := &ActivateStandby{Mode: a.Mode}
 	return p, nil
 }

@@ -90,7 +90,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptProtectionMode, UintValue: uint64(ast.ProtectionModeMaximumAvailability)},
 				},
 			},
-			errMsg: "DEGRADE_TIMEOUT is required when PROTECTION_MODE is MAXIMUM_AVAILABILITY",
+			errMsg: "only MAXIMUM_PROTECTION is supported",
 		},
 		{
 			name: "invalid-protection-mode",
@@ -100,7 +100,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptProtectionMode, UintValue: 3},
 				},
 			},
-			errMsg: "invalid PROTECTION_MODE value: 3, expected one of 0, 1, 2",
+			errMsg: "invalid PROTECTION_MODE value: 3, only MAXIMUM_PROTECTION is supported",
 		},
 		{
 			name: "invalid-degrade-timeout-value",
@@ -111,7 +111,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptDegradeTimeout, Value: "bad-duration"},
 				},
 			},
-			errMsg: "invalid DEGRADE_TIMEOUT value: bad-duration",
+			errMsg: "only MAXIMUM_PROTECTION is supported",
 		},
 		{
 			name: "non-positive-degrade-timeout",
@@ -122,7 +122,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptDegradeTimeout, Value: "0s"},
 				},
 			},
-			errMsg: "DEGRADE_TIMEOUT must be greater than 0",
+			errMsg: "only MAXIMUM_PROTECTION is supported",
 		},
 	}
 
@@ -167,7 +167,7 @@ func TestIllegalCreateLogReplication(t *testing.T) {
 		},
 	})
 	require.Nil(t, p)
-	require.ErrorContains(t, err, "invalid PROTECTION_MODE value: 3, expected one of 0, 1, 2")
+	require.ErrorContains(t, err, "invalid PROTECTION_MODE value: 3, only MAXIMUM_PROTECTION is supported")
 }
 
 func TestParseDegradeTimeoutOption(t *testing.T) {
