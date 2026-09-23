@@ -20,13 +20,23 @@ type dispatcherEngineStatement uint8
 
 const (
 	dispatcherEngineNotControl dispatcherEngineStatement = iota
-	dispatcherEngineSetV1
-	dispatcherEngineSetV2
-	dispatcherEngineUnsupported
 	dispatcherEngineSelect
 	dispatcherEngineShow
 )
 
+// handleDispatcherEngineQuery answers the session read surfaces of
+// tidbx_execution_engine on a Go-owned (`v1` handoff) connection.
+//
+// The dispatcher answers reads only. A Go-owned connection is owned by `v1` by
+// construction, while its Go session resolves `@@SESSION.tidbx_execution_engine`
+// from the persisted GLOBAL row, so the canonical read shapes are answered with
+// the connection's real owner (design §2.1). Every write reaches the normal query
+// path instead, where the sysvar descriptor is the single authority for the
+// engine owner on every connection: only the GLOBAL half is writable and the
+// session half is read only, so `SET SESSION tidbx_execution_engine` is refused
+// with 1238 and an unknown GLOBAL value with 1231, exactly as it is on a session
+// that the dispatcher does not govern. The dispatcher therefore owns no second
+// value whitelist and no second scope policy.
 func (cc *clientConn) handleDispatcherEngineQuery(ctx context.Context, sql string) (bool, error) {
 	if !cc.isDispatcherV1Session() ||
 		!couldBeDispatcherEngineQuery(sql) {
@@ -44,6 +54,10 @@ func (cc *clientConn) handleDispatcherEngineQuery(ctx context.Context, sql strin
 		return false, nil
 	}
 	if len(statements) != 1 {
+		// A compound statement cannot be answered from the connection's owner: the
+		// Go session would resolve the variable it reads from the persisted GLOBAL
+		// row. Refusing keeps the dispatcher from reporting an owner that is not the
+		// one this connection runs with.
 		for _, statement := range statements {
 			if classifyDispatcherEngineStatement(statement) != dispatcherEngineNotControl {
 				if err := executor.ResetContextOfStmt(cc.ctx, statement); err != nil {
@@ -55,28 +69,13 @@ func (cc *clientConn) handleDispatcherEngineQuery(ctx context.Context, sql strin
 		return false, nil
 	}
 
-	classification := classifyDispatcherEngineStatement(statements[0])
-	if classification == dispatcherEngineSetV1 || classification == dispatcherEngineSetV2 ||
-		classification == dispatcherEngineUnsupported {
-		if err := executor.ResetContextOfStmt(cc.ctx, statements[0]); err != nil {
-			return true, err
-		}
-	}
-	switch classification {
-	case dispatcherEngineNotControl:
-		return false, nil
-	case dispatcherEngineSetV1:
-		return true, cc.writeOK(ctx)
-	case dispatcherEngineSetV2:
-		return true, dispatcherEngineError("V1 to V2 engine switch")
-	case dispatcherEngineUnsupported:
-		return true, dispatcherEngineError("non-canonical tidbx_execution_engine statement")
+	switch classifyDispatcherEngineStatement(statements[0]) {
 	case dispatcherEngineSelect:
 		return true, cc.handleQuery(ctx, "SELECT 'v1' AS `@@SESSION.tidbx_execution_engine`")
 	case dispatcherEngineShow:
 		return true, cc.handleQuery(ctx, "SELECT 'tidbx_execution_engine' AS `Variable_name`, 'v1' AS `Value`")
 	default:
-		panic("unreachable dispatcher engine statement")
+		return false, nil
 	}
 }
 
@@ -84,7 +83,7 @@ func couldBeDispatcherEngineQuery(sql string) bool {
 	return containsASCIIEqualFold(sql, dispatcherEngineAttr)
 }
 
-func containsASCIIEqualFold(haystack, needle string) bool {
+func containsASCIIEqualFold(haystack string, needle string) bool {
 	if len(needle) == 0 || len(haystack) < len(needle) {
 		return len(needle) == 0
 	}
@@ -109,8 +108,6 @@ func asciiLower(value byte) byte {
 
 func classifyDispatcherEngineStatement(statement ast.StmtNode) dispatcherEngineStatement {
 	switch statement := statement.(type) {
-	case *ast.SetStmt:
-		return classifyDispatcherEngineSet(statement)
 	case *ast.SelectStmt:
 		if isDispatcherEngineSelect(statement) {
 			return dispatcherEngineSelect
@@ -121,43 +118,6 @@ func classifyDispatcherEngineStatement(statement ast.StmtNode) dispatcherEngineS
 		}
 	}
 	return dispatcherEngineNotControl
-}
-
-func classifyDispatcherEngineSet(statement *ast.SetStmt) dispatcherEngineStatement {
-	selectorCount := 0
-	for _, assignment := range statement.Variables {
-		if strings.EqualFold(assignment.Name, dispatcherEngineAttr) {
-			selectorCount++
-		}
-	}
-	if selectorCount == 0 {
-		return dispatcherEngineNotControl
-	}
-	if selectorCount != 1 || len(statement.Variables) != 1 {
-		return dispatcherEngineUnsupported
-	}
-	assignment := statement.Variables[0]
-	if !assignment.IsSystem || assignment.IsGlobal || assignment.CanSPVariable ||
-		assignment.ExtendValue != nil {
-		return dispatcherEngineUnsupported
-	}
-	literal, ok := assignment.Value.(ast.ValueExpr)
-	if !ok || literal.GetType().GetFlag()&mysql.UnderScoreCharsetFlag != 0 &&
-		literal.GetType().GetCharset() != mysql.DefaultCharset {
-		return dispatcherEngineUnsupported
-	}
-	value, ok := literal.GetValue().(string)
-	if !ok {
-		return dispatcherEngineUnsupported
-	}
-	switch {
-	case strings.EqualFold(value, dispatcherEngineV1):
-		return dispatcherEngineSetV1
-	case strings.EqualFold(value, "v2"):
-		return dispatcherEngineSetV2
-	default:
-		return dispatcherEngineUnsupported
-	}
 }
 
 func isDispatcherEngineSelect(statement *ast.SelectStmt) bool {

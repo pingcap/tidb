@@ -540,7 +540,11 @@ func TestSkipInitIsUsed(t *testing.T) {
 				CharacterSetConnection,
 				CharacterSetServer,
 				TiDBOptTiFlashConcurrencyFactor,
-				TiDBOptSeekFactor:
+				TiDBOptSeekFactor,
+				// GLOBAL writable with a read only session half: the SetSession hook is
+				// the statement-time refusal, so it must not run during session init.
+				// See pkg/sessionctx/variable/pkdb_tidbx_execution_engine.go.
+				TiDBXExecutionEngine:
 				continue
 			}
 			require.Equal(t, false, sv.skipInit, fmt.Sprintf("skipInit should not be set on new system variables. variable %s is in violation", sv.Name))

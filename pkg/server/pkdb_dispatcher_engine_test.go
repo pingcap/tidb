@@ -13,6 +13,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/server/internal"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -21,22 +22,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestClassifyDispatcherEngineStatement pins what the dispatcher interprets. Only
+// the session read surfaces are classified: they cannot be answered by the Go
+// session, because that session resolves the variable from the persisted GLOBAL
+// row while the connection is owned by `v1`. Every write is left to the normal
+// query path, where the sysvar descriptor is the single authority for the engine
+// owner on every connection - an unknown value is 1231 and a session scope write
+// is 1238 - so the dispatcher owns no second value whitelist.
 func TestClassifyDispatcherEngineStatement(t *testing.T) {
 	parser := parser.New()
-	// Keep this matrix in lockstep with Rust
-	// `explicit_engine_control_fixture_matrix_matches_go`.
 	tests := []struct {
 		sql      string
 		expected dispatcherEngineStatement
 	}{
-		{"SET SESSION tidbx_execution_engine = 'v1'", dispatcherEngineSetV1},
-		{"SET @@LOCAL.tidbx_execution_engine = 'V1'", dispatcherEngineSetV1},
-		{"SET SESSION tidbx_execution_engine = 'v2'", dispatcherEngineSetV2},
-		{"SET GLOBAL tidbx_execution_engine = 'v1'", dispatcherEngineUnsupported},
-		{"SET SESSION tidbx_execution_engine = N'v1'", dispatcherEngineUnsupported},
-		{"SET SESSION tidbx_execution_engine = _utf8'v1'", dispatcherEngineUnsupported},
-		{"SET tidbx_execution_engine = CONCAT('v', '1')", dispatcherEngineUnsupported},
-		{"SET tidbx_execution_engine = 'v1', autocommit = 0", dispatcherEngineUnsupported},
 		{"SELECT @@SESSION.tidbx_execution_engine", dispatcherEngineSelect},
 		{"SELECT @@tidbx_execution_engine", dispatcherEngineSelect},
 		{"SELECT @@GLOBAL.tidbx_execution_engine", dispatcherEngineNotControl},
@@ -50,6 +48,25 @@ func TestClassifyDispatcherEngineStatement(t *testing.T) {
 		{"SHOW GLOBAL VARIABLES LIKE 'tidbx_execution_engine'", dispatcherEngineNotControl},
 		{"SHOW SESSION VARIABLES LIKE N'tidbx_execution_engine'", dispatcherEngineNotControl},
 		{"SHOW SESSION VARIABLES WHERE Variable_name = 'tidbx_execution_engine'", dispatcherEngineNotControl},
+		// Writes, canonical or not, are always delegated to the normal query path.
+		{"SET SESSION tidbx_execution_engine = 'v1'", dispatcherEngineNotControl},
+		{"SET @@LOCAL.tidbx_execution_engine = 'V1'", dispatcherEngineNotControl},
+		{"SET SESSION tidbx_execution_engine = 'v2'", dispatcherEngineNotControl},
+		{"SET SESSION tidbx_execution_engine = N'v1'", dispatcherEngineNotControl},
+		{"SET SESSION tidbx_execution_engine = _utf8'v1'", dispatcherEngineNotControl},
+		{"SET SESSION tidbx_execution_engine = 'bogus'", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = 'v1'", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = 'V2'", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = 'auto'", dispatcherEngineNotControl},
+		{"SET @@GLOBAL.tidbx_execution_engine = 'v1'", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = 'bogus'", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = N'v1'", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = _utf8'v1'", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = CONCAT('v', '1')", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = 1", dispatcherEngineNotControl},
+		{"SET GLOBAL tidbx_execution_engine = 'v1', autocommit = 0", dispatcherEngineNotControl},
+		{"SET tidbx_execution_engine = CONCAT('v', '1')", dispatcherEngineNotControl},
+		{"SET tidbx_execution_engine = 'v1', autocommit = 0", dispatcherEngineNotControl},
 		{"SET autocommit = 1", dispatcherEngineNotControl},
 	}
 	for _, test := range tests {
@@ -126,31 +143,55 @@ func TestHandleDispatcherEngineQuery(t *testing.T) {
 	}
 	connection.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
 	ctx := context.Background()
+	var (
+		handled bool
+		err     error
+	)
 
-	handled, err := connection.handleDispatcherEngineQuery(ctx, "SET SESSION tidbx_execution_engine = 'v1'")
+	// The dispatcher never answers a write, on any connection: every `SET` reaches the
+	// normal query path, where the sysvar descriptor owns the value whitelist and the
+	// read only session half. This is what makes a Go-owned connection refuse
+	// `SET SESSION` exactly like a session the dispatcher does not govern.
+	for _, sql := range []string{
+		"SET SESSION tidbx_execution_engine = 'v1'",
+		"SET @@LOCAL.tidbx_execution_engine = 'V1'",
+		"SET SESSION tidbx_execution_engine = 'v2'",
+		"SET SESSION tidbx_execution_engine = N'v1'",
+		"SET SESSION tidbx_execution_engine = 'v1'; SELECT 1",
+		"SET GLOBAL tidbx_execution_engine = 'v1'",
+	} {
+		handled, err := connection.handleDispatcherEngineQuery(ctx, sql)
+		require.False(t, handled, sql)
+		require.NoError(t, err, sql)
+	}
+
+	err = connection.handleQuery(ctx, "SET SESSION tidbx_execution_engine = 'v1'")
+	require.True(t, variable.ErrIncorrectScope.Equal(err), err)
+	require.Contains(t, err.Error(), "[variable:1238]")
+	require.Contains(t, err.Error(), "read only")
+
+	// The GLOBAL half stays writable and persisted, so the connection can still move
+	// the owner of newly created connections.
+	require.NoError(t, connection.handleQuery(ctx, "SET GLOBAL tidbx_execution_engine = 'v2'"))
+	tk.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("v2"))
+
+	// The canonical read shapes are answered from the connection's real owner rather
+	// than from the persisted GLOBAL row above.
+	handled, err = connection.handleDispatcherEngineQuery(ctx, "SELECT @@SESSION.tidbx_execution_engine")
 	require.True(t, handled)
 	require.NoError(t, err)
 	require.NotEmpty(t, output.Bytes())
 
-	handled, err = connection.handleDispatcherEngineQuery(ctx, "SET SESSION tidbx_execution_engine = 'v2'")
-	require.True(t, handled)
-	require.True(t, plannererrors.ErrNotSupportedYet.Equal(err))
-
-	handled, err = connection.handleDispatcherEngineQuery(ctx, "SET SESSION tidbx_execution_engine = N'v1'")
-	require.True(t, handled)
-	require.True(t, plannererrors.ErrNotSupportedYet.Equal(err))
-
-	handled, err = connection.handleDispatcherEngineQuery(ctx, "SET SESSION tidbx_execution_engine = 'v1'; SELECT 1")
-	require.True(t, handled)
-	require.True(t, plannererrors.ErrNotSupportedYet.Equal(err))
-
-	handled, err = connection.handleDispatcherEngineQuery(ctx, "SELECT @@SESSION.tidbx_execution_engine")
-	require.True(t, handled)
-	require.NoError(t, err)
-
 	handled, err = connection.handleDispatcherEngineQuery(ctx, "SHOW SESSION VARIABLES LIKE 'tidbx_execution_engine'")
 	require.True(t, handled)
 	require.NoError(t, err)
+
+	// A compound statement would be resolved by the Go session from the persisted
+	// GLOBAL row, so it is refused instead of reporting an owner this connection does
+	// not run with.
+	handled, err = connection.handleDispatcherEngineQuery(ctx, "SELECT @@SESSION.tidbx_execution_engine; SELECT 1")
+	require.True(t, handled)
+	require.True(t, plannererrors.ErrNotSupportedYet.Equal(err))
 
 	handled, err = connection.handleDispatcherEngineQuery(ctx, "SELECT 'tidbx_execution_engine'")
 	require.False(t, handled)

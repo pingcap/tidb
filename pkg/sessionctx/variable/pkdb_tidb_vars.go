@@ -31,6 +31,9 @@ const (
 	TiDBXEnableIndexLookUpPushDown = "tidbx_enable_index_lookup_push_down"
 	// TiDBXEnableSingleStoreTxn1PC indicates whether to enable single store transaction 1PC optimization.
 	TiDBXEnableSingleStoreTxn1PC = "tidbx_enable_single_store_txn_1pc"
+	// TiDBXExecutionEngine is the persistent execution owner used by connections
+	// created after the value is written.
+	TiDBXExecutionEngine = "tidbx_execution_engine"
 	// PKDBEnableWhitelist indicates whether to enable the whitelist feature.
 	PKDBEnableWhitelist = "pkdb_whitelist"
 	// PKDBExtraDataType indicates whether to enable extra data types.
@@ -61,6 +64,7 @@ const (
 	DefTiDBXFastPath                   = false
 	DefTiDBXEnableIndexLookUpPushDown  = false
 	DefTiDBXEnableSingleStoreTxn1PC    = false
+	DefTiDBXExecutionEngine            = "auto"
 	DefTiDBAlterSyncMaxLagSeconds      = 10
 	DefPKDBEnableWhitelist             = false
 	DefPKDBExtraDataType               = false
