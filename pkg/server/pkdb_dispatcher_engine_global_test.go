@@ -8,6 +8,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/server/internal"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -17,6 +18,39 @@ import (
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTiDBXDisabledExecutionEngineWritesNormalizeToV1(t *testing.T) {
+	if !intest.InTest {
+		t.Skip("requires --tags=intest")
+	}
+	originalConfig := config.GetGlobalConfig()
+	t.Cleanup(func() { config.StoreGlobalConfig(originalConfig) })
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("SET GLOBAL tidbx_execution_engine = 'v2'")
+
+	disabledConfig := *originalConfig
+	disabledConfig.TiDBX.Enable = false
+	config.StoreGlobalConfig(&disabledConfig)
+
+	goOnlySession := testkit.NewTestKit(t, store)
+	goOnlySession.MustQuery("SELECT @@SESSION.tidbx_execution_engine").Check(testkit.Rows("v2"))
+	goOnlySession.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("v2"))
+	for _, value := range []string{"'v2'", "'auto'", "DEFAULT"} {
+		goOnlySession.MustExec("SET GLOBAL tidbx_execution_engine = " + value)
+		goOnlySession.MustQuery("SHOW WARNINGS").Check(testkit.Rows("Warning 1105 tidbx is disabled; execution engine is set to v1"))
+		goOnlySession.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("v1"))
+		goOnlySession.MustQuery("SELECT variable_value FROM mysql.global_variables WHERE variable_name = 'tidbx_execution_engine'").Check(testkit.Rows("v1"))
+	}
+	goOnlySession.MustExec("SET GLOBAL tidbx_execution_engine = 'v1'")
+	goOnlySession.MustQuery("SHOW WARNINGS").Check(testkit.Rows())
+
+	err := goOnlySession.ExecToErr("SET GLOBAL tidbx_execution_engine = 'bogus'")
+	require.True(t, variable.ErrWrongValueForVar.Equal(err), err)
+	err = goOnlySession.ExecToErr("SET SESSION tidbx_execution_engine = 'v2'")
+	require.True(t, variable.ErrIncorrectScope.Equal(err), err)
+}
 
 // TestDispatcherEngineGlobalSwitchOnGoOwnedConnection covers the GLOBAL half of
 // tidbx_execution_engine on a Go-owned (`v1` handoff) connection: the dispatcher

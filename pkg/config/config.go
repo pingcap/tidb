@@ -212,6 +212,11 @@ var (
 	TikvConfigLock sync.Mutex
 )
 
+// TiDBXConfig controls TiDBX integration owned by the Go TiDB process.
+type TiDBXConfig struct {
+	Enable bool `toml:"enable" json:"enable"`
+}
+
 // Config contains configuration options.
 type Config struct {
 	Host             string `toml:"host" json:"host"`
@@ -237,6 +242,7 @@ type Config struct {
 	KeyspaceName               string                  `toml:"keyspace-name" json:"keyspace-name"`
 	Log                        Log                     `toml:"log" json:"log"`
 	Instance                   Instance                `toml:"instance" json:"instance"`
+	TiDBX                      TiDBXConfig             `toml:"tidbx" json:"tidbx"`
 	Security                   Security                `toml:"security" json:"security"`
 	Status                     Status                  `toml:"status" json:"status"`
 	Performance                Performance             `toml:"performance" json:"performance"`
@@ -1092,6 +1098,9 @@ var defaultConf = Config{
 	TiDBEdition:                  "",
 	VersionComment:               "",
 	TiDBReleaseVersion:           "",
+	TiDBX: TiDBXConfig{
+		Enable: true,
+	},
 	Log: Log{
 		Level:               "info",
 		Format:              "text",
@@ -1473,7 +1482,8 @@ func (c *Config) Load(confFile string) error {
 	if len(undecoded) > 0 {
 		var undecodedItems []string
 		for _, item := range undecoded {
-			// Rust owns and validates the opaque [tidbx] namespace.
+			// Go consumes tidbx.enable. Rust owns and validates the remaining
+			// opaque [tidbx] options.
 			if len(item) > 0 && item[0] == "tidbx" {
 				continue
 			}

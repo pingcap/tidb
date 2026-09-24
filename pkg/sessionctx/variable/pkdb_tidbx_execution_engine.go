@@ -2,7 +2,12 @@
 
 package variable
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config"
+)
 
 // TiDBXExecutionEngines are the execution owners accepted by
 // TiDBXExecutionEngine. They mirror the Rust `Validation::TidbxExecutionEngine`
@@ -58,9 +63,13 @@ var tidbxExecutionEngineSysVar = &SysVar{
 	Name:  TiDBXExecutionEngine,
 	Value: DefTiDBXExecutionEngine,
 	Type:  TypeStr,
-	Validation: func(_ *SessionVars, normalizedValue string, originalValue string, _ ScopeFlag) (string, error) {
+	Validation: func(vars *SessionVars, normalizedValue string, originalValue string, scope ScopeFlag) (string, error) {
 		for _, engine := range TiDBXExecutionEngines {
 			if strings.EqualFold(normalizedValue, engine) {
+				if scope == ScopeGlobal && !config.GetGlobalConfig().TiDBX.Enable && engine != "v1" {
+					vars.StmtCtx.AppendWarning(errors.NewNoStackError("tidbx is disabled; execution engine is set to v1"))
+					return "v1", nil
+				}
 				return engine, nil
 			}
 		}

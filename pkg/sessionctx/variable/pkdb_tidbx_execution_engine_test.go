@@ -6,6 +6,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -55,6 +56,37 @@ func TestTiDBXExecutionEngineGlobalHalfIsWritable(t *testing.T) {
 		_, err := sv.Validate(vars, value, ScopeGlobal)
 		require.True(t, ErrWrongValueForVar.Equal(err), value)
 	}
+}
+
+func TestTiDBXExecutionEngineDisabledNormalizesGlobalWritesToV1(t *testing.T) {
+	originalConfig := config.GetGlobalConfig()
+	disabledConfig := *originalConfig
+	disabledConfig.TiDBX.Enable = false
+	config.StoreGlobalConfig(&disabledConfig)
+	t.Cleanup(func() { config.StoreGlobalConfig(originalConfig) })
+
+	sv := GetSysVar(TiDBXExecutionEngine)
+	require.NotNil(t, sv)
+	vars := NewSessionVars(nil)
+	for _, value := range []string{"v2", "auto"} {
+		normalized, err := sv.Validate(vars, value, ScopeGlobal)
+		require.NoError(t, err, value)
+		require.Equal(t, "v1", normalized, value)
+		warnings := vars.StmtCtx.GetWarnings()
+		require.Len(t, warnings, 1)
+		require.Equal(t, "tidbx is disabled; execution engine is set to v1", warnings[0].Err.Error())
+		vars.StmtCtx.SetWarnings(nil)
+	}
+
+	normalized, err := sv.Validate(vars, "v1", ScopeGlobal)
+	require.NoError(t, err)
+	require.Equal(t, "v1", normalized)
+	require.Empty(t, vars.StmtCtx.GetWarnings())
+
+	normalized, err = sv.Validate(vars, "v2", ScopeSession)
+	require.NoError(t, err)
+	require.Equal(t, "v2", normalized)
+	require.Empty(t, vars.StmtCtx.GetWarnings())
 }
 
 // TestTiDBXExecutionEngineSessionHalfIsReadOnly pins the session half: readable, never

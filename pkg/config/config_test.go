@@ -89,6 +89,7 @@ func TestLoadAcceptsOpaqueTiDBXConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tidb.toml")
 	content := []byte(`
 [tidbx]
+enable = false
 port = 4100
 server-id = 2
 future-option = "checked-by-rust"
@@ -100,8 +101,10 @@ future-nested-option = 42
 `)
 	require.NoError(t, os.WriteFile(path, content, 0o644))
 
-	var conf Config
+	conf := NewConfig()
 	require.NoError(t, conf.Load(path))
+	require.False(t, conf.TiDBX.Enable)
+	require.True(t, NewConfig().TiDBX.Enable)
 }
 
 func TestEnableRemoteBackendWithTiKVAPIServiceAddrs(t *testing.T) {
