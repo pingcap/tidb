@@ -20,7 +20,7 @@ func TestTiDBXExecutionEngineSysVar(t *testing.T) {
 	require.Equal(t, "tidbx_execution_engine", sv.Name)
 	require.Equal(t, ScopeGlobal|ScopeSession, sv.Scope)
 	require.Equal(t, TypeStr, sv.Type)
-	require.Equal(t, "auto", sv.Value)
+	require.Equal(t, "v1", sv.Value)
 	require.Equal(t, DefTiDBXExecutionEngine, sv.Value)
 	require.Equal(t, []string{"v1", "v2", "auto"}, TiDBXExecutionEngines)
 	require.True(t, sv.HasGlobalScope())

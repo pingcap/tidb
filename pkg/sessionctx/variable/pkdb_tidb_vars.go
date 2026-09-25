@@ -64,7 +64,7 @@ const (
 	DefTiDBXFastPath                   = false
 	DefTiDBXEnableIndexLookUpPushDown  = false
 	DefTiDBXEnableSingleStoreTxn1PC    = false
-	DefTiDBXExecutionEngine            = "auto"
+	DefTiDBXExecutionEngine            = "v1"
 	DefTiDBAlterSyncMaxLagSeconds      = 10
 	DefPKDBEnableWhitelist             = false
 	DefPKDBExtraDataType               = false

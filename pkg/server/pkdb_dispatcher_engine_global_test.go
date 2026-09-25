@@ -37,14 +37,17 @@ func TestTiDBXDisabledExecutionEngineWritesNormalizeToV1(t *testing.T) {
 	goOnlySession := testkit.NewTestKit(t, store)
 	goOnlySession.MustQuery("SELECT @@SESSION.tidbx_execution_engine").Check(testkit.Rows("v2"))
 	goOnlySession.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("v2"))
-	for _, value := range []string{"'v2'", "'auto'", "DEFAULT"} {
+	for _, value := range []string{"'v2'", "'auto'"} {
 		goOnlySession.MustExec("SET GLOBAL tidbx_execution_engine = " + value)
 		goOnlySession.MustQuery("SHOW WARNINGS").Check(testkit.Rows("Warning 1105 tidbx is disabled; execution engine is set to v1"))
 		goOnlySession.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("v1"))
 		goOnlySession.MustQuery("SELECT variable_value FROM mysql.global_variables WHERE variable_name = 'tidbx_execution_engine'").Check(testkit.Rows("v1"))
 	}
-	goOnlySession.MustExec("SET GLOBAL tidbx_execution_engine = 'v1'")
-	goOnlySession.MustQuery("SHOW WARNINGS").Check(testkit.Rows())
+	for _, value := range []string{"DEFAULT", "'v1'"} {
+		goOnlySession.MustExec("SET GLOBAL tidbx_execution_engine = " + value)
+		goOnlySession.MustQuery("SHOW WARNINGS").Check(testkit.Rows())
+		goOnlySession.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("v1"))
+	}
 
 	err := goOnlySession.ExecToErr("SET GLOBAL tidbx_execution_engine = 'bogus'")
 	require.True(t, variable.ErrWrongValueForVar.Equal(err), err)
@@ -85,10 +88,10 @@ func TestDispatcherEngineGlobalSwitchOnGoOwnedConnection(t *testing.T) {
 	require.False(t, handled)
 	require.NoError(t, err)
 
-	// The factory default owner is `auto` and it is visible through both GLOBAL
+	// The factory default owner is `v1` and it is visible through both GLOBAL
 	// read surfaces.
-	tk.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("auto"))
-	tk.MustQuery("SHOW GLOBAL VARIABLES LIKE 'tidbx_execution_engine'").Check(testkit.Rows("tidbx_execution_engine auto"))
+	tk.MustQuery("SELECT @@GLOBAL.tidbx_execution_engine").Check(testkit.Rows("v1"))
+	tk.MustQuery("SHOW GLOBAL VARIABLES LIKE 'tidbx_execution_engine'").Check(testkit.Rows("tidbx_execution_engine v1"))
 
 	require.NoError(t, connection.handleQuery(ctx, "SET GLOBAL tidbx_execution_engine = 'v2'"))
 	tk.MustQuery("SELECT variable_value FROM mysql.global_variables WHERE variable_name = 'tidbx_execution_engine'").Check(testkit.Rows("v2"))
