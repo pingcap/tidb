@@ -473,3 +473,9 @@ Checklist:
 - Instance plan cache: node-level plan cache shared across sessions; requires cloning.
 - Volcano: rule-based optimizer pipeline with cost-based physical selection.
 - Cascades: memo-based optimizer pipeline (normalize -> explore -> implement).
+
+## Physical replication SQL support
+
+- The current SQL surface exposes only `MAXIMUM_PROTECTION`. CREATE and ALTER plans must initialize that mode explicitly, including when the option is omitted; the enum zero value is not a supported SQL default.
+- Reject PAUSE, RESUME and CHANGE SOURCE before constructing executable plans, because their current PD workflows can select an unsupported protection mode. Keep lower-level machinery separate from advertised SQL support.
+- ACTIVATE requires an explicit mode in the SQL grammar; FORCE_COMMIT is the supported mode and FLASHBACK remains unavailable. Tests must cover omitted CREATE options and explicit unsupported operations so the planner cannot bypass the synchronous-only contract.

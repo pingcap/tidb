@@ -129,8 +129,11 @@ func (*PlanBuilder) buildAdminCreateLogReplication(_ context.Context, as *ast.Cr
 	if err != nil {
 		return nil, err
 	}
+	// The omitted SQL option must not fall through to the enum's zero value:
+	// SQL currently exposes only synchronous physical replication.
 	p := &CreateLogReplication{
-		Name: as.Name,
+		Name:           as.Name,
+		ProtectionMode: ast.ProtectionModeMaximumProtection,
 	}
 	if opt, ok := optsMap[ast.LogReplicationOptSourceHost]; ok {
 		p.Host = opt.Value
@@ -171,18 +174,16 @@ func (*PlanBuilder) buildAdminAlterLogReplication(_ context.Context, as *ast.Alt
 		if len(as.Opts) != 0 {
 			return nil, errors.New("ALTER LOG REPLICATION CHANGE SOURCE cannot be combined with option list")
 		}
-		p := &AlterLogReplication{
-			Name:               as.Name,
-			NewSourceClusterID: *as.NewSourceClusterID,
-		}
-		return p, nil
+		return nil, errors.New("ADMIN ALTER LOG REPLICATION CHANGE SOURCE is not supported")
 	}
 	optsMap, err := getLogReplOptsMap(as.Opts)
 	if err != nil {
 		return nil, err
 	}
+	// Empty/default options must not select an unsupported protection mode.
 	p := &AlterLogReplication{
-		Name: as.Name,
+		Name:           as.Name,
+		ProtectionMode: ast.ProtectionModeMaximumProtection,
 	}
 	if opt, ok := optsMap[ast.LogReplicationOptProtectionMode]; ok {
 		p.ProtectionMode = ast.ProtectionMode(opt.UintValue)
@@ -202,18 +203,14 @@ func (*PlanBuilder) buildAdminAlterLogReplication(_ context.Context, as *ast.Alt
 	return p, nil
 }
 
-func (*PlanBuilder) buildAdminPauseLogReplication(_ context.Context, as *ast.PauseLogReplication) (base.Plan, error) {
-	p := &PauseLogReplication{
-		Name: as.Name,
-	}
-	return p, nil
+// PAUSE/RESUME currently change the protection mode in PD. Reject these SQL
+// paths until they can preserve the synchronous-only product contract.
+func (*PlanBuilder) buildAdminPauseLogReplication(_ context.Context, _ *ast.PauseLogReplication) (base.Plan, error) {
+	return nil, errors.New("ADMIN PAUSE LOG REPLICATION is not supported")
 }
 
-func (*PlanBuilder) buildAdminResumeLogReplication(_ context.Context, as *ast.ResumeLogReplication) (base.Plan, error) {
-	p := &ResumeLogReplication{
-		Name: as.Name,
-	}
-	return p, nil
+func (*PlanBuilder) buildAdminResumeLogReplication(_ context.Context, _ *ast.ResumeLogReplication) (base.Plan, error) {
+	return nil, errors.New("ADMIN RESUME LOG REPLICATION is not supported")
 }
 
 func (*PlanBuilder) buildAdminDropLogReplication(_ context.Context, as *ast.DropLogReplication) (base.Plan, error) {

@@ -30,17 +30,7 @@ func (e *memtableRetriever) setDataForLogReplStatusGlobal(ctx context.Context, s
 		row[1].SetUint64(status.ReplicaClusterId)                 // REPLICA_CLUSTER_ID
 		row[2].SetUint64(status.SourceClusterId)                  // SOURCE_CLUSTER_ID
 
-		var protectionModeEnum types.Enum
-		switch status.GetProtectionMode() {
-		case pdpb.ProtectionMode_MaximumPerformance:
-			protectionModeEnum = infoschema.ProtectionModeMaximumPerformanceEnum
-		case pdpb.ProtectionMode_MaximumProtection:
-			protectionModeEnum = infoschema.ProtectionModeMaximumProtectionEnum
-		case pdpb.ProtectionMode_MaximumAvailability:
-			protectionModeEnum = infoschema.ProtectionModeMaximumAvailabilityEnum
-		default:
-			protectionModeEnum = infoschema.ProtectionModeMaximumUnknownEnum
-		}
+		protectionModeEnum := logReplProtectionModeEnum(status)
 		row[3].SetMysqlEnum(protectionModeEnum, mysql.DefaultCollationName) // PROTECTION_MODE
 
 		if status.GetProtectionMode() == pdpb.ProtectionMode_MaximumAvailability {
@@ -275,4 +265,22 @@ func buildLogReplStatusLocalRow(localStatus *pdpb.LogReplicationLocalStatus) ([]
 	row[16].SetFloat32(status.GetInitializingProgress())           // INITIALIZING_PROGRESS
 
 	return row, nil
+}
+
+// logReplProtectionModeEnum does not interpret an uninitialized heartbeat's
+// protobuf zero value as an asynchronously configured replication link.
+func logReplProtectionModeEnum(status *pdpb.LogReplicationStatus) types.Enum {
+	if status.GetSourceClusterId() == 0 {
+		return infoschema.ProtectionModeMaximumUnknownEnum
+	}
+	switch status.GetProtectionMode() {
+	case pdpb.ProtectionMode_MaximumPerformance:
+		return infoschema.ProtectionModeMaximumPerformanceEnum
+	case pdpb.ProtectionMode_MaximumProtection:
+		return infoschema.ProtectionModeMaximumProtectionEnum
+	case pdpb.ProtectionMode_MaximumAvailability:
+		return infoschema.ProtectionModeMaximumAvailabilityEnum
+	default:
+		return infoschema.ProtectionModeMaximumUnknownEnum
+	}
 }
