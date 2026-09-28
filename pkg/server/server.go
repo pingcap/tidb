@@ -1075,11 +1075,15 @@ func (s *Server) KillSysProcesses() {
 func (s *Server) KillAllConnections() {
 	logutil.BgLogger().Info("kill all connections.", zap.String("category", "server"))
 
-	s.rwlock.RLock()
-	defer s.rwlock.RUnlock()
-	for _, conn := range s.clients {
+	// Detach under the exclusive map lock. Closing sessions can block, so do
+	// that outside the lock while process-list readers and new connections proceed.
+	s.rwlock.Lock()
+	clients := s.clients
+	s.clients = make(map[uint64]*clientConn)
+	s.rwlock.Unlock()
+	for _, conn := range clients {
 		conn.setStatus(connStatusShutdown)
-		if err := conn.closeWithoutLock(); err != nil {
+		if err := closeConn(conn); err != nil {
 			terror.Log(err)
 		}
 		killQuery(conn, false, false)

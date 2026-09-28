@@ -27,10 +27,10 @@ import (
 	"go.uber.org/zap"
 )
 
-// InfoCache handles information schema, including getting and setting.
+// infoCacheHistory contains one cluster history, shared by its pinned loaders.
 // The cache behavior, however, is transparent and under automatic management.
 // It only promised to cache the infoschema, if it is newer than all the cached.
-type InfoCache struct {
+type infoCacheHistory struct {
 	mu sync.RWMutex
 	// cache is sorted by both SchemaVersion and timestamp in descending order, assume they have same order
 	cache []schemaAndTimestamp
@@ -39,7 +39,7 @@ type InfoCache struct {
 	emptySchemaVersions map[int64]struct{}
 
 	r    autoid.Requirement
-	Data *Data
+	data *Data
 
 	// first known schema version records the first known schema version, all schemas between [firstKnownSchemaVersion, latest)
 	// are known as long as we keep the DDL history correctly.
@@ -57,12 +57,15 @@ type schemaAndTimestamp struct {
 // NewCache creates a new InfoCache.
 func NewCache(r autoid.Requirement, capacity int) *InfoCache {
 	infoData := NewData()
-	return &InfoCache{
+	history := &infoCacheHistory{
 		cache:               make([]schemaAndTimestamp, 0, capacity),
 		emptySchemaVersions: make(map[int64]struct{}),
 		r:                   r,
-		Data:                infoData,
+		data:                infoData,
 	}
+	cache := &InfoCache{}
+	cache.history.Store(history)
+	return cache
 }
 
 // GetAndResetRecentInfoSchemaTS provides the min start ts for infosync.InfoSyncer.
@@ -78,14 +81,20 @@ func NewCache(r autoid.Requirement, capacity int) *InfoCache {
 // Some corner cases might happen: the caller take an InfoSchemaV2 instance and not use it immediately.
 // Seveval rounds later, that InfoSchema is used and its TS is reported to block GC safepoint advancing.
 // But that's too late, the GC has been done, "GC life time is shorter than transaction duration" error still happen.
-func (h *InfoCache) GetAndResetRecentInfoSchemaTS(now uint64) uint64 {
-	ret := h.Data.recentMinTS.Load()
-	h.Data.recentMinTS.Store(now)
+func (c *InfoCache) GetAndResetRecentInfoSchemaTS(now uint64) uint64 {
+	h := c.history.Load()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ret := h.data.recentMinTS.Load()
+	h.data.recentMinTS.Store(now)
 	return ret
 }
 
 // ReSize re-size the cache.
-func (h *InfoCache) ReSize(capacity int) {
+func (c *InfoCache) ReSize(capacity int) {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	h := c.history.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if cap(h.cache) == capacity {
@@ -102,14 +111,16 @@ func (h *InfoCache) ReSize(capacity int) {
 }
 
 // Size returns the size of the cache, export for test.
-func (h *InfoCache) Size() int {
+func (c *InfoCache) Size() int {
+	h := c.history.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.cache)
 }
 
 // Reset resets the cache.
-func (h *InfoCache) Reset(capacity int) {
+func (c *InfoCache) Reset(capacity int) {
+	h := c.history.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.cache = make([]schemaAndTimestamp, 0, capacity)
@@ -121,7 +132,8 @@ func (h *InfoCache) Reset(capacity int) {
 
 // ResetKeepLatest resets the cache history but keeps the latest InfoSchema
 // visible to concurrent readers.
-func (h *InfoCache) ResetKeepLatest(capacity int) {
+func (c *InfoCache) ResetKeepLatest(capacity int) {
+	h := c.history.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -146,7 +158,8 @@ func (h *InfoCache) ResetKeepLatest(capacity int) {
 }
 
 // Upsert is Resert and Insert combined, used during infoschema v1 v2 switch.
-func (h *InfoCache) Upsert(is InfoSchema, schemaTS uint64) func() {
+func (c *InfoCache) Upsert(is InfoSchema, schemaTS uint64) func() {
+	h := c.history.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -176,7 +189,8 @@ func (h *InfoCache) Upsert(is InfoSchema, schemaTS uint64) func() {
 }
 
 // GetLatest gets the newest information schema.
-func (h *InfoCache) GetLatest() InfoSchema {
+func (c *InfoCache) GetLatest() InfoSchema {
+	h := c.history.Load()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	infoschema_metrics.GetLatestCounter.Inc()
@@ -189,16 +203,18 @@ func (h *InfoCache) GetLatest() InfoSchema {
 }
 
 // Len returns the size of the cache
-func (h *InfoCache) Len() int {
+func (c *InfoCache) Len() int {
+	h := c.history.Load()
 	return len(h.cache)
 }
 
 // GetEmptySchemaVersions returns emptySchemaVersions, exports for testing.
-func (h *InfoCache) GetEmptySchemaVersions() map[int64]struct{} {
+func (c *InfoCache) GetEmptySchemaVersions() map[int64]struct{} {
+	h := c.history.Load()
 	return h.emptySchemaVersions
 }
 
-func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (InfoSchema, bool) {
+func (h *infoCacheHistory) getSchemaByTimestampNoLock(ts uint64) (InfoSchema, bool) {
 	logutil.BgLogger().Debug("SCHEMA CACHE get schema", zap.Uint64("timestamp", ts))
 	// search one by one instead of binary search, because the timestamp of a schema could be 0
 	// this is ok because the size of h.cache is small (currently set to 16)
@@ -251,13 +267,14 @@ func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (InfoSchema, bool) {
 }
 
 // GetByVersion gets the information schema based on schemaVersion. Returns nil if it is not loaded.
-func (h *InfoCache) GetByVersion(version int64) InfoSchema {
+func (c *InfoCache) GetByVersion(version int64) InfoSchema {
+	h := c.history.Load()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.getByVersionNoLock(version)
 }
 
-func (h *InfoCache) getByVersionNoLock(version int64) InfoSchema {
+func (h *infoCacheHistory) getByVersionNoLock(version int64) InfoSchema {
 	infoschema_metrics.GetVersionCounter.Inc()
 	i := sort.Search(len(h.cache), func(i int) bool {
 		return h.cache[i].infoschema.SchemaMetaVersion() <= version
@@ -314,7 +331,8 @@ func (h *InfoCache) getByVersionNoLock(version int64) InfoSchema {
 // GetBySnapshotTS gets the information schema based on snapshotTS.
 // It searches the schema cache and find the schema with max schema ts that equals or smaller than given snapshot ts
 // Where the schema ts is the commitTs of the txn creates the schema diff
-func (h *InfoCache) GetBySnapshotTS(snapshotTS uint64) InfoSchema {
+func (c *InfoCache) GetBySnapshotTS(snapshotTS uint64) InfoSchema {
+	h := c.history.Load()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -332,7 +350,8 @@ const gcCheckInterval = 128
 // It only promised to cache the newest infoschema.
 // It returns 'true' if it is cached, 'false' otherwise.
 // schemaTs is the commitTs of the txn creates the schema diff, which indicates since when the schema version is taking effect
-func (h *InfoCache) Insert(is InfoSchema, schemaTS uint64) bool {
+func (c *InfoCache) Insert(is InfoSchema, schemaTS uint64) bool {
+	h := c.history.Load()
 	logutil.BgLogger().Debug("INSERT SCHEMA", zap.Uint64("schema ts", schemaTS), zap.Int64("schema version", is.SchemaMetaVersion()))
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -398,7 +417,8 @@ func (h *InfoCache) Insert(is InfoSchema, schemaTS uint64) bool {
 }
 
 // InsertEmptySchemaVersion inserts empty schema version into a map. If exceeded the cache capacity, remove the oldest version.
-func (h *InfoCache) InsertEmptySchemaVersion(version int64) {
+func (c *InfoCache) InsertEmptySchemaVersion(version int64) {
+	h := c.history.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -419,7 +439,12 @@ func (h *InfoCache) InsertEmptySchemaVersion(version int64) {
 	}
 }
 
-func (h *InfoCache) gcOldVersion() {
+func (h *infoCacheHistory) gcOldVersion() {
+	// Keep GC on one history even if replication publishes a replacement while
+	// fetching the safepoint. Do not hold the cache lock across storage I/O.
+	h.mu.RLock()
+	data, lastCheckVersion := h.data, h.lastCheckVersion
+	h.mu.RUnlock()
 	tikvStore, ok := h.r.Store().(helper.Storage)
 	if !ok {
 		return
@@ -432,9 +457,9 @@ func (h *InfoCache) gcOldVersion() {
 		return
 	}
 	start := time.Now()
-	deleted, total := h.Data.GCOldVersion(version)
+	deleted, total := data.GCOldVersion(version)
 	logutil.BgLogger().Info("GC compact old schema version",
-		zap.Int64("current version", h.lastCheckVersion),
+		zap.Int64("current version", lastCheckVersion),
 		zap.Int64("oldest version", version),
 		zap.Int("deleted", deleted),
 		zap.Int64("total", total),

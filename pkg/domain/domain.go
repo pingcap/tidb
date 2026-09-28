@@ -280,14 +280,14 @@ func (do *Domain) EtcdClient() *clientv3.Client {
 	return do.etcdClient
 }
 
-// loadInfoSchema loads infoschema at startTS.
+// loadInfoSchemaInCache loads infoschema at startTS into the selected history.
 // It returns:
 // 1. the needed infoschema
 // 2. cache hit indicator
 // 3. currentSchemaVersion(before loading)
 // 4. the changed table IDs if it is not full load
 // 5. an error if any
-func (do *Domain) loadInfoSchema(startTS uint64, isSnapshot bool) (infoschema.InfoSchema, bool, int64, *transaction.RelatedSchemaChange, error) {
+func (do *Domain) loadInfoSchemaInCache(startTS uint64, isSnapshot bool, cache *infoschema.InfoCache) (infoschema.InfoSchema, bool, int64, *transaction.RelatedSchemaChange, error) {
 	beginTime := time.Now()
 	defer func() {
 		infoschema_metrics.LoadSchemaDurationTotal.Observe(time.Since(beginTime).Seconds())
@@ -310,12 +310,12 @@ func (do *Domain) loadInfoSchema(startTS uint64, isSnapshot bool) (infoschema.In
 
 	enableV2 := variable.SchemaCacheSize.Load() > 0
 	currentSchemaVersion := int64(0)
-	oldInfoSchema := do.infoCache.GetLatest()
+	oldInfoSchema := cache.GetLatest()
 	if oldInfoSchema != nil {
 		currentSchemaVersion = oldInfoSchema.SchemaMetaVersion()
 	}
 	useV2, isV1V2Switch := shouldUseV2(enableV2, oldInfoSchema, isSnapshot)
-	if is := do.infoCache.GetByVersion(neededSchemaVersion); is != nil {
+	if is := cache.GetByVersion(neededSchemaVersion); is != nil {
 		isV2, raw := infoschema.IsV2(is)
 		if isV2 {
 			// Copy the infoschema V2 instance and update its ts.
@@ -328,7 +328,7 @@ func (do *Domain) loadInfoSchema(startTS uint64, isSnapshot bool) (infoschema.In
 
 		// try to insert here as well to correct the schemaTs if previous is wrong
 		// the insert method check if schemaTs is zero
-		do.infoCache.Insert(is, schemaTs)
+		cache.Insert(is, schemaTs)
 
 		if !isV1V2Switch {
 			return is, true, 0, nil, nil
@@ -344,11 +344,11 @@ func (do *Domain) loadInfoSchema(startTS uint64, isSnapshot bool) (infoschema.In
 	// 4. No regenerated schema diff.
 	startTime := time.Now()
 	if !isV1V2Switch && currentSchemaVersion != 0 && neededSchemaVersion > currentSchemaVersion && neededSchemaVersion-currentSchemaVersion < LoadSchemaDiffVersionGapThreshold {
-		is, relatedChanges, diffTypes, err := do.tryLoadSchemaDiffs(useV2, m, currentSchemaVersion, neededSchemaVersion, isSnapshot, startTS)
+		is, relatedChanges, diffTypes, err := do.tryLoadSchemaDiffs(cache, useV2, m, currentSchemaVersion, neededSchemaVersion, isSnapshot, startTS)
 		if err == nil {
 			infoschema_metrics.LoadSchemaDurationLoadDiff.Observe(time.Since(startTime).Seconds())
 			isV2, _ := infoschema.IsV2(is)
-			do.infoCache.Insert(is, schemaTs)
+			cache.Insert(is, schemaTs)
 			logutil.BgLogger().Info("diff load InfoSchema success",
 				zap.Bool("isV2", isV2),
 				zap.Int64("currentSchemaVersion", currentSchemaVersion),
@@ -395,7 +395,7 @@ func (do *Domain) loadInfoSchema(startTS uint64, isSnapshot bool) (infoschema.In
 	}
 	infoschema_metrics.LoadSchemaDurationLoadAll.Observe(time.Since(startTime).Seconds())
 
-	data := do.infoCache.Data
+	data := cache.GetData()
 	if isSnapshot {
 		// Use a NewData() to avoid adding the snapshot schema to the infoschema history.
 		// Why? imagine that the current schema version is [103 104 105 ...]
@@ -421,11 +421,11 @@ func (do *Domain) loadInfoSchema(startTS uint64, isSnapshot bool) (infoschema.In
 
 	if isV1V2Switch && schemaTs > 0 {
 		// Reset the whole info cache to avoid co-existing of both v1 and v2, causing the memory usage doubled.
-		fn := do.infoCache.Upsert(is, schemaTs)
+		fn := cache.Upsert(is, schemaTs)
 		do.deferFn.add(fn, time.Now().Add(10*time.Minute))
 		logutil.BgLogger().Info("infoschema v1/v2 switch")
 	} else {
-		do.infoCache.Insert(is, schemaTs)
+		cache.Insert(is, schemaTs)
 	}
 	return is, false, currentSchemaVersion, nil, nil
 }
@@ -615,7 +615,7 @@ func shouldUseV2(enableV2 bool, old infoschema.InfoSchema, isSnapshot bool) (use
 // Return true if the schema is loaded successfully.
 // Return false if the schema can not be loaded by schema diff, then we need to do full load.
 // The second returned value is the delta updated table and partition IDs.
-func (do *Domain) tryLoadSchemaDiffs(useV2 bool, m meta.Reader, usedVersion, newVersion int64, isSnapshot bool, startTS uint64) (infoschema.InfoSchema, *transaction.RelatedSchemaChange, []string, error) {
+func (do *Domain) tryLoadSchemaDiffs(cache *infoschema.InfoCache, useV2 bool, m meta.Reader, usedVersion, newVersion int64, isSnapshot bool, startTS uint64) (infoschema.InfoSchema, *transaction.RelatedSchemaChange, []string, error) {
 	var diffs []*model.SchemaDiff
 	for usedVersion < newVersion {
 		usedVersion++
@@ -627,7 +627,7 @@ func (do *Domain) tryLoadSchemaDiffs(useV2 bool, m meta.Reader, usedVersion, new
 			// Empty diff means the txn of generating schema version is committed, but the txn of `runDDLJob` is not or fail.
 			// It is safe to skip the empty diff because the infoschema is new enough and consistent.
 			logutil.BgLogger().Info("diff load InfoSchema get empty schema diff", zap.Int64("version", usedVersion))
-			do.infoCache.InsertEmptySchemaVersion(usedVersion)
+			cache.InsertEmptySchemaVersion(usedVersion)
 			continue
 		}
 		diffs = append(diffs, diff)
@@ -650,9 +650,9 @@ func (do *Domain) tryLoadSchemaDiffs(useV2 bool, m meta.Reader, usedVersion, new
 		}
 	})
 
-	builder := infoschema.NewBuilder(do, do.sysFacHack, do.infoCache.Data, useV2).
+	builder := infoschema.NewBuilder(do, do.sysFacHack, cache.GetData(), useV2).
 		WithLoadableFunctionReload(!isSnapshot)
-	err := builder.InitWithOldInfoSchema(do.infoCache.GetLatest())
+	err := builder.InitWithOldInfoSchema(cache.GetLatest())
 	if err != nil {
 		return nil, nil, nil, errors.Trace(err)
 	}
@@ -701,11 +701,13 @@ func (do *Domain) InfoSchema() infoschema.InfoSchema {
 
 // GetSnapshotInfoSchema gets a snapshot information schema.
 func (do *Domain) GetSnapshotInfoSchema(snapshotTS uint64) (infoschema.InfoSchema, error) {
+	cache := do.infoCache.PinHistory()
+	failpoint.InjectCall("afterSnapshotHistoryPinned", cache)
 	// if the snapshotTS is new enough, we can get infoschema directly through snapshotTS.
-	if is := do.infoCache.GetBySnapshotTS(snapshotTS); is != nil {
+	if is := cache.GetBySnapshotTS(snapshotTS); is != nil {
 		return is, nil
 	}
-	is, _, _, _, err := do.loadInfoSchema(snapshotTS, true)
+	is, _, _, _, err := do.loadInfoSchemaInCache(snapshotTS, true, cache)
 	infoschema_metrics.LoadSchemaCounterSnapshot.Inc()
 	return is, err
 }
@@ -803,6 +805,10 @@ func (do *Domain) Reload() error {
 }
 
 func (do *Domain) reload() error {
+	return do.reloadWithCache(do.infoCache.PinHistory())
+}
+
+func (do *Domain) reloadWithCache(cache *infoschema.InfoCache) error {
 	startTime := time.Now()
 	var version uint64
 	if pkdbrepl.IsStandbyMode() {
@@ -824,12 +830,12 @@ func (do *Domain) reload() error {
 		version = ver.Ver
 	}
 
-	is, hitCache, oldSchemaVersion, changes, err := do.loadInfoSchema(version, false)
+	is, hitCache, oldSchemaVersion, changes, err := do.loadInfoSchemaInCache(version, false, cache)
 	if err != nil {
 		if version = getFlashbackStartTSFromErrorMsg(err); version != 0 {
 			// use the latest available version to create domain
 			version--
-			is, hitCache, oldSchemaVersion, changes, err = do.loadInfoSchema(version, false)
+			is, hitCache, oldSchemaVersion, changes, err = do.loadInfoSchemaInCache(version, false, cache)
 		}
 	}
 	if err != nil {
@@ -869,19 +875,6 @@ func (do *Domain) reload() error {
 	}
 
 	return nil
-}
-
-// ResetInfoSchemaForRestart clears in-memory schema state before a TiDBX
-// restart-equivalent reload.
-func (do *Domain) ResetInfoSchemaForRestart() error {
-	do.m.Lock()
-	defer do.m.Unlock()
-
-	// TiDBX keeps serving existing sessions during this restart-equivalent
-	// reload, so the latest InfoSchema must remain visible to readers.
-	do.infoCache.ResetKeepLatest(int(variable.SchemaVersionCacheLimit.Load()))
-	do.SchemaValidator.Reset()
-	return do.reload()
 }
 
 // LogSlowQuery keeps topN recent slow queries in domain.
