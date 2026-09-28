@@ -838,8 +838,8 @@ dmitri.shuralyov.com/gpu/mtl v0.0.0-20190408044501-666a987793e9/go.mod h1:H6x//7
 filippo.io/edwards25519 v1.1.1 h1:YpjwWWlNmGIDyXOn8zLzqiD+9TyIlPhGFG96P39uBpw=
 filippo.io/edwards25519 v1.1.1/go.mod h1:BxyFTGdWcka3PhytdK4V28tE5sGfRvvvRV7EaN4VDT4=
 gioui.org v0.0.0-20210308172011-57750fc8a0a6/go.mod h1:RSH6KIUZ0p2xy5zHDxgAM4zumjgTw83q2ge/PI+yyw8=
-git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260924112815-c4073c8e5c24 h1:ZmaUyf/kznbEjg5JE39RNmDu+l7DwulvXSI1Cec2+uQ=
-git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260924112815-c4073c8e5c24/go.mod h1:kAX3RdQcMazoETFyShdqN0nunARaNSrQQfmwkIXseEA=
+git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260928012458-64dbb7e34ff2 h1:fv5pUrTSQGVnDEU4tMfp91f+wDr66s+4CRngffNZbEE=
+git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260928012458-64dbb7e34ff2/go.mod h1:kAX3RdQcMazoETFyShdqN0nunARaNSrQQfmwkIXseEA=
 git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c h1:DtDrfJYPuzqZC7Se9cImOFNaSvpH2x8VOJBtN0kBhSk=
 git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c/go.mod h1:RlL/AApg0eiItGiSKuGfzK1mjpRgU8tRA7G/pJBMZWU=
 git.pingcap.net/pingkai/pd/client v0.0.0-20260901100039-f0e5aa3c5335 h1:4eettjckWMdN7eTzsJ1/mOQUm7UwgFBC5ayrkwScyOQ=
