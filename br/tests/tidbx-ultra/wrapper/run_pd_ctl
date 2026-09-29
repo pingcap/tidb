@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tools_dir="${PROBE_ROOT:-/tmp/tidbx_ultra_br_lightning_ci}/tools"
+mkdir -p "$tools_dir"
+
+pd_ctl="${PD_CTL_BINPATH:-}"
+if [[ -n "$pd_ctl" && ! -x "$pd_ctl" ]]; then
+  echo "pd-ctl not executable: $pd_ctl" >&2
+  exit 127
+fi
+
+if [[ -z "$pd_ctl" ]]; then
+  pd_ctl="$(find "$tools_dir" -type f -name pd-ctl -perm -111 2>/dev/null | head -1 || true)"
+fi
+if [[ -z "$pd_ctl" ]]; then
+  pd_ctl="$(command -v pd-ctl 2>/dev/null || true)"
+fi
+if [[ -z "$pd_ctl" ]]; then
+  tarball="$(find "${PACKAGE_DIR:-/home/cs/code/package}" -maxdepth 1 -type f -name 'pd-ctl*.tar.gz' | head -1 || true)"
+  if [[ -n "$tarball" ]]; then
+    tar -xzf "$tarball" -C "$tools_dir"
+    pd_ctl="$(find "$tools_dir" -type f -name pd-ctl -perm -111 2>/dev/null | head -1 || true)"
+  fi
+fi
+
+if [[ -z "$pd_ctl" ]]; then
+  echo "pd-ctl not found" >&2
+  exit 127
+fi
+
+input="${*//https:\/\//http://}"
+echo "$input" | "$pd_ctl"

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p "${COV_DIR:?}"
+
+args=()
+is_help=false
+has_keyspace_name=false
+primary_cmd=
+secondary_cmd=
+for arg in "$@"; do
+  case "$arg" in
+    --help|-h|help)
+      is_help=true
+      ;;
+    --keyspace-name|--keyspace-name=*)
+      has_keyspace_name=true
+      ;;
+  esac
+  case "$arg" in
+    backup|restore|abort|debug|log)
+      if [[ -z "$primary_cmd" ]]; then
+        primary_cmd="$arg"
+      elif [[ -z "$secondary_cmd" ]]; then
+        secondary_cmd="$arg"
+      fi
+      ;;
+  esac
+  args+=("${arg//https:\/\//http://}")
+done
+
+needs_keyspace=false
+case "$primary_cmd" in
+  backup|restore)
+    needs_keyspace=true
+    ;;
+  abort)
+    [[ "$secondary_cmd" == "restore" ]] && needs_keyspace=true
+    ;;
+esac
+
+if [[ -n "${TIDBX_KEYSPACE_NAME:-}" && "$is_help" != true && "$has_keyspace_name" != true && "$needs_keyspace" == true ]]; then
+  args+=(--keyspace-name "$TIDBX_KEYSPACE_NAME")
+fi
+
+exec br.test -test.coverprofile="$COV_DIR/cov.$TEST_NAME.$$.out.log" DEVEL "${args[@]}" -L info

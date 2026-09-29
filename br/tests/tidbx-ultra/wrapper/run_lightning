@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p "${COV_DIR:?}"
+mkdir -p "${TEST_DIR:?}"
+echo "[$(date)] <<<<<< RUNNING TEST FOR: $TESTS_ROOT/$TEST_NAME $* >>>>>>" >> "$TEST_DIR/lightning.log"
+
+base_config="$TESTS_ROOT/$TEST_NAME/config.toml"
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config|-c)
+      base_config="$2"
+      shift 2
+      ;;
+    --config=*)
+      base_config="${1#--config=}"
+      shift
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+prepare_config() {
+  local source_config="$1"
+  local out
+  out="$(mktemp "$TEST_DIR/${TEST_NAME}.lightning.XXXXXX.toml")"
+  if [[ -f "$source_config" ]]; then
+    cp "$source_config" "$out"
+  else
+    : > "$out"
+  fi
+
+  if [[ -n "${TIDBX_KEYSPACE_NAME:-}" ]]; then
+    if grep -Eq '^[[:space:]]*keyspace-name[[:space:]]*=' "$out"; then
+      sed -i "s/^[[:space:]]*keyspace-name[[:space:]]*=.*/keyspace-name = \"${TIDBX_KEYSPACE_NAME}\"/" "$out"
+    elif grep -Eq '^\[tikv-importer\]' "$out"; then
+      awk -v keyspace="$TIDBX_KEYSPACE_NAME" '
+        /^\[tikv-importer\]/ && !done {
+          print
+          print "keyspace-name = \"" keyspace "\""
+          done = 1
+          next
+        }
+        { print }
+      ' "$out" > "$out.tmp"
+      mv "$out.tmp" "$out"
+    else
+      {
+        printf '\n[tikv-importer]\n'
+        printf 'keyspace-name = "%s"\n' "$TIDBX_KEYSPACE_NAME"
+      } >> "$out"
+    fi
+  fi
+  printf '%s\n' "$out"
+}
+
+config_file="$(prepare_config "$base_config")"
+
+exec tidb-lightning.test -test.coverprofile="$COV_DIR/cov.$TEST_NAME.$$.out" DEVEL \
+  --log-file "$TEST_DIR/lightning.log" \
+  --tidb-port "${TIDB_PORT:-4000}" \
+  --tidb-status "${TIDB_STATUS_ADDR##*:}" \
+  --pd-urls "${PD_ADDR:-127.0.0.1:2379}" \
+  --config "$config_file" \
+  -d "$TESTS_ROOT/$TEST_NAME/data" \
+  --sorted-kv-dir "$TEST_DIR/$TEST_NAME.sorted" \
+  --enable-checkpoint=0 \
+  --check-requirements=0 \
+  "${args[@]}"

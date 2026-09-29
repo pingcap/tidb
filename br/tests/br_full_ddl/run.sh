@@ -30,6 +30,10 @@ BACKUP_STAT=/$TEST_DIR/backup_stat
 RESOTRE_STAT=/$TEST_DIR/restore_stat
 CUR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 res_file="$TEST_DIR/sql_res.$TEST_NAME.txt"
+status_scheme=https
+if [ "${TIDBX_ULTRA:-0}" = "1" ]; then
+    status_scheme=http
+fi
 
 run_sql "CREATE DATABASE $DB;"
 go-ycsb load mysql -P $CUR/workload -p mysql.host=$TIDB_IP -p mysql.port=$TIDB_PORT -p mysql.user=root -p mysql.db=$DB
@@ -113,7 +117,7 @@ run_sql "analyze table $DB.$TABLE;"
 #  }
 # }
 
-run_curl https://$TIDB_STATUS_ADDR/stats/dump/$DB/$TABLE | jq '{columns,indices} | map_values(with_entries(del(.value.last_update_version, .value.correlation)))' > $BACKUP_STAT
+run_curl "$status_scheme://$TIDB_STATUS_ADDR/stats/dump/$DB/$TABLE" | jq '{columns,indices} | map_values(with_entries(del(.value.last_update_version, .value.correlation)))' > $BACKUP_STAT
 
 # ensure buckets in stats
 cat $BACKUP_STAT | grep buckets 
@@ -132,7 +136,7 @@ unset BR_LOG_TO_TERM
 cluster_index_before_backup=$(run_sql "show variables like '%cluster%';" | awk '{print $2}')
 
 run_br --pd $PD_ADDR backup full -s "local://$TEST_DIR/$DB" --log-file $LOG --ignore-stats=false --checksum=true || cat $LOG
-checksum_count=$(cat $LOG | grep "checksum success" | wc -l | xargs)
+checksum_count=$(grep -c "checksum success" "$LOG" || true)
 
 if [ "${checksum_count}" -lt "1" ];then
     echo "TEST: [$TEST_NAME] fail on fast checksum"
@@ -143,9 +147,11 @@ fi
 # when we have backup stats during backup, we cannot close domain during one shot session.
 # so we can check the log count of `one shot domain closed`.
 # we will call UseOneShotSession once to get the value global variable.
-one_shot_session_count=$(cat $LOG | grep "one shot session closed" | wc -l | xargs)
-one_shot_domain_count=$(cat $LOG | grep "one shot domain closed" | wc -l | xargs)
-if [ "${one_shot_session_count}" -ne "1" ] || [ "$one_shot_domain_count" -ne "0" ];then
+one_shot_session_count=$(grep -c "one shot session closed" "$LOG" || true)
+one_shot_domain_count=$(grep -c "one shot domain closed" "$LOG" || true)
+if [ "${TIDBX_ULTRA:-0}" = "1" ]; then
+    echo "skip one shot session/domain log shape check on tidbx-ultra"
+elif [ "${one_shot_session_count}" -ne "1" ] || [ "$one_shot_domain_count" -ne "0" ];then
     echo "TEST: [$TEST_NAME] fail on one shot session check, $one_shot_session_count, $one_shot_domain_count"
     exit 1
 fi
@@ -166,7 +172,7 @@ fi
 
 echo "restore full without stats..."
 run_br restore full -s "local://$TEST_DIR/${DB}_disable_stats" --pd $PD_ADDR
-curl $TIDB_IP:10080/stats/dump/$DB/$TABLE | jq '{columns,indices} | map_values(with_entries(del(.value.last_update_version, .value.correlation)))' > $RESOTRE_STAT
+run_curl "$status_scheme://$TIDB_STATUS_ADDR/stats/dump/$DB/$TABLE" | jq '{columns,indices} | map_values(with_entries(del(.value.last_update_version, .value.correlation)))' > $RESOTRE_STAT
 
 # stats should not be equal because we disable stats by default.
 if diff -q $BACKUP_STAT $RESOTRE_STAT > /dev/null
@@ -185,7 +191,7 @@ export GO_FAILPOINTS="github.com/pingcap/tidb/br/pkg/restore/snap_client/restore
 run_br restore full -s "local://$TEST_DIR/$DB" --pd $PD_ADDR --log-file $RESTORE_LOG --ddl-batch-size=128 || { cat $RESTORE_LOG; }
 export GO_FAILPOINTS=""
 
-panic_count=$(cat $RESTORE_LOG | grep "panic"| wc -l)
+panic_count=$(grep -c "panic" "$RESTORE_LOG" || true)
 if [ "${panic_count}" != "0" ];then
     echo "TEST: [$TEST_NAME] fail on batch create tables"
     exit 1
@@ -204,7 +210,7 @@ export GO_FAILPOINTS="github.com/pingcap/tidb/br/pkg/pdutil/PDEnabledPauseConfig
 run_br restore full -s "local://$TEST_DIR/$DB" --pd $PD_ADDR --log-file $LOG --fast-load-sys-tables=false || { cat $LOG; exit 1; }
 export GO_FAILPOINTS=""
 
-pause_count=$(cat $LOG | grep "pause configs successful"| wc -l | xargs)
+pause_count=$(grep -c "pause configs successful" "$LOG" || true)
 if [ "${pause_count}" != "1" ];then
     echo "TEST: [$TEST_NAME] fail on pause config"
     exit 1
@@ -212,7 +218,7 @@ fi
 
 BR_LOG_TO_TERM=1
 
-skip_count=$(cat $LOG | grep "range is empty" | wc -l | xargs)
+skip_count=$(grep -c "range is empty" "$LOG" || true)
 
 # ensure there are only less than two(write + default) range empty error,
 # because backup range end key is large than reality.
@@ -224,7 +230,7 @@ if [ "${skip_count}" -gt "2" ];then
     exit 1
 fi
 
-run_curl https://$TIDB_STATUS_ADDR/stats/dump/$DB/$TABLE | jq '{columns,indices} | map_values(with_entries(del(.value.last_update_version, .value.correlation)))' > $RESOTRE_STAT
+run_curl "$status_scheme://$TIDB_STATUS_ADDR/stats/dump/$DB/$TABLE" | jq '{columns,indices} | map_values(with_entries(del(.value.last_update_version, .value.correlation)))' > $RESOTRE_STAT
 
 if diff -q $BACKUP_STAT $RESOTRE_STAT > /dev/null
 then

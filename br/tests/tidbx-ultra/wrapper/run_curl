@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+url="${1//https:\/\//http://}"
+if [[ -z "${2-}" ]]; then
+  wget -q -O - "$url"
+else
+  wget -q -O - --post-data "$2" "$url"
+fi
