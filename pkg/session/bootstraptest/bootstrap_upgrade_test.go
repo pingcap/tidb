@@ -25,6 +25,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -1057,4 +1058,17 @@ func TestUpgradeWithAnalyzeColumnOptions(t *testing.T) {
 		require.Equal(t, "PREDICATE", row.GetString(0))
 		domCurrent.Close()
 	})
+}
+
+func TestSecureBootstrapRootPasswordNeverExpires(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Security.SecureBootstrap = true
+	})
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustQuery("SELECT Host, plugin, Password_lifetime FROM mysql.user WHERE User = 'root'").Check(
+		testkit.Rows("localhost auth_socket 0"),
+	)
 }

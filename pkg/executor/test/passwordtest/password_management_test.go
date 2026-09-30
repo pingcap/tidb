@@ -100,9 +100,18 @@ func TestValidatePassword(t *testing.T) {
 		tk.MustExec("SET GLOBAL validate_password.dictionary = ''")
 		tk.MustExec("ALTER USER testuser IDENTIFIED BY '!Abc1234567'")
 
-		// "IDENTIFIED AS 'xxx'" is not affected by validation
-		tk.MustExec(fmt.Sprintf("ALTER USER testuser IDENTIFIED WITH '%s' AS ''", authPlugin))
+		// Empty password hashes are validated as empty passwords.
+		tk.MustGetErrCode(fmt.Sprintf("ALTER USER testuser IDENTIFIED WITH '%s' AS ''", authPlugin), errno.ErrNotValidPassword)
 	}
+	const nativePasswordHash = "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9"
+	tk.MustExec("ALTER USER testuser IDENTIFIED WITH 'mysql_native_password' AS '" + nativePasswordHash + "'")
+	tk.MustQuery("SELECT plugin, authentication_string FROM mysql.user WHERE User = 'testuser'").
+		Check(testkit.Rows("mysql_native_password " + nativePasswordHash))
+	const sha2PasswordHashHex = "24412430303524255B03496C662C1055127B3B654A2F04207D01485276703644704B76303247474564416A516662346C5868646D32764C6B514F43585A473779565947514F34"
+	tk.MustExec("ALTER USER testuser IDENTIFIED WITH 'caching_sha2_password' AS 0x" + sha2PasswordHashHex)
+	tk.MustQuery("SELECT plugin, HEX(authentication_string) FROM mysql.user WHERE User = 'testuser'").
+		Check(testkit.Rows("caching_sha2_password " + sha2PasswordHashHex))
+	tk.MustGetErrCode("ALTER USER testuser IDENTIFIED WITH 'mysql_native_password'", errno.ErrNotValidPassword)
 	tk.MustGetErrCode("CREATE USER 'testuser1'@'localhost'", errno.ErrNotValidPassword)
 	tk.MustGetErrCode("CREATE USER 'testuser1'@'localhost' IDENTIFIED WITH 'caching_sha2_password'", errno.ErrNotValidPassword)
 	tk.MustGetErrCode("CREATE USER 'testuser1'@'localhost' IDENTIFIED WITH 'caching_sha2_password' AS ''", errno.ErrNotValidPassword)

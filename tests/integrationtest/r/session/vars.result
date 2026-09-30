@@ -320,10 +320,10 @@ select @@global.warning_count;
 Error 1238 (HY000): Variable 'warning_count' is a SESSION variable
 select @@max_connections;
 @@max_connections
-0
+5000
 select @@global.max_connections;
 @@global.max_connections
-0
+5000
 select @@session.max_connections;
 Error 1238 (HY000): Variable 'max_connections' is a GLOBAL variable
 select @@local.max_connections;

@@ -838,3 +838,59 @@ func TestSelectWhereInvalidDSTTime(t *testing.T) {
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'",
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'"))
 }
+
+func TestDefaultAuthenticationPluginForNewUsers(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec("SET GLOBAL default_authentication_plugin = 'mysql_native_password'")
+	tk.MustExec("CREATE USER existing_user IDENTIFIED BY 'StrongPassword1!'")
+	tk.MustExec("SET GLOBAL default_authentication_plugin = 'caching_sha2_password'")
+
+	tk.MustExec("CREATE USER default_plugin_user IDENTIFIED BY 'StrongPassword1!'")
+	tk.MustQuery("SELECT plugin, LEFT(authentication_string, 7), LENGTH(authentication_string) FROM mysql.user WHERE User = 'default_plugin_user'").
+		Check(testkit.Rows("caching_sha2_password $A$005$ 70"))
+
+	tk.MustExec("CREATE USER explicit_native_user IDENTIFIED WITH mysql_native_password BY 'StrongPassword1!'")
+	tk.MustQuery("SELECT plugin, LEFT(authentication_string, 1), LENGTH(authentication_string) FROM mysql.user WHERE User = 'explicit_native_user'").
+		Check(testkit.Rows("mysql_native_password * 41"))
+
+	tk.MustExec("CREATE ROLE default_plugin_role")
+	tk.MustQuery("SELECT plugin FROM mysql.user WHERE User = 'default_plugin_role'").
+		Check(testkit.Rows("mysql_native_password"))
+
+	tk.MustQuery("SELECT plugin FROM mysql.user WHERE User = 'existing_user'").
+		Check(testkit.Rows("mysql_native_password"))
+
+	tk.MustExec("ALTER USER default_plugin_user IDENTIFIED BY 'AnotherStrongPassword2!'")
+	tk.MustQuery("SELECT plugin, LEFT(authentication_string, 7), LENGTH(authentication_string) FROM mysql.user WHERE User = 'default_plugin_user'").
+		Check(testkit.Rows("caching_sha2_password $A$005$ 70"))
+
+	tk.MustExec("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_AUTO_CREATE_USER', '')")
+	tk.MustExec("GRANT USAGE ON *.* TO grant_created_user IDENTIFIED BY 'StrongPassword1!'")
+	tk.MustQuery("SELECT plugin, LEFT(authentication_string, 7), LENGTH(authentication_string) FROM mysql.user WHERE User = 'grant_created_user'").
+		Check(testkit.Rows("caching_sha2_password $A$005$ 70"))
+}
+
+func TestCreateUserWithPasswordHashWhenValidationEnabled(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("SET GLOBAL validate_password.enable = ON")
+
+	const nativePasswordHash = "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9"
+	tk.MustExec("CREATE USER native_hash_user IDENTIFIED WITH 'mysql_native_password' AS '" + nativePasswordHash + "'")
+	tk.MustQuery("SELECT plugin, authentication_string FROM mysql.user WHERE User = 'native_hash_user'").
+		Check(testkit.Rows("mysql_native_password " + nativePasswordHash))
+
+	const sha2PasswordHashHex = "24412430303524255B03496C662C1055127B3B654A2F04207D01485276703644704B76303247474564416A516662346C5868646D32764C6B514F43585A473779565947514F34"
+	tk.MustExec("CREATE USER sha2_hash_user IDENTIFIED WITH 'caching_sha2_password' AS 0x" + sha2PasswordHashHex)
+	tk.MustQuery("SELECT plugin, HEX(authentication_string) FROM mysql.user WHERE User = 'sha2_hash_user'").
+		Check(testkit.Rows("caching_sha2_password " + sha2PasswordHashHex))
+
+	tk.MustGetErrCode("CREATE USER empty_native_hash_user IDENTIFIED WITH 'mysql_native_password' AS ''", mysql.ErrNotValidPassword)
+	tk.MustGetErrCode("CREATE USER empty_sha2_hash_user IDENTIFIED WITH 'caching_sha2_password' AS ''", mysql.ErrNotValidPassword)
+	tk.MustGetErrCode("CREATE USER invalid_hash_user IDENTIFIED WITH 'mysql_native_password' AS 'invalid'", mysql.ErrPasswordFormat)
+	tk.MustGetErrCode("CREATE USER weak_password_user IDENTIFIED BY 'weak'", mysql.ErrNotValidPassword)
+	tk.MustGetErrCode("CREATE USER no_password_user", mysql.ErrNotValidPassword)
+	tk.MustGetErrCode("CREATE USER plugin_only_user IDENTIFIED WITH 'mysql_native_password'", mysql.ErrNotValidPassword)
+}

@@ -71,6 +71,8 @@ const (
 	DefPort = 4000
 	// DefStatusPort is the default status port of TiDB
 	DefStatusPort = 10080
+	// DefMaxConnections is the default maximum number of simultaneous client connections.
+	DefMaxConnections = 5000
 	// DefHost is the default host of TiDB
 	DefHost = "0.0.0.0"
 	// DefStatusHost is the default status host of TiDB
@@ -1129,7 +1131,7 @@ var defaultConf = Config{
 		PluginLoad:                  "",
 		PluginAuditLogBufferSize:    0,
 		PluginAuditLogFlushInterval: 30,
-		MaxConnections:              0,
+		MaxConnections:              DefMaxConnections,
 		TiDBEnableDDL:               *NewAtomicBool(true),
 		TiDBEnableStatsOwner:        *NewAtomicBool(true),
 		TiDBRCReadCheckTS:           false,
@@ -1219,7 +1221,7 @@ var defaultConf = Config{
 	Security: Security{
 		SpilledFileEncryptionMethod:  SpilledFileEncryptionMethodPlaintext,
 		EnableSEM:                    false,
-		AutoTLS:                      false,
+		AutoTLS:                      true,
 		RSAKeySize:                   4096,
 		AuthTokenJWKS:                "",
 		AuthTokenRefreshInterval:     DefAuthTokenRefreshInterval.String(),

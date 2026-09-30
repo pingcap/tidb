@@ -1014,7 +1014,7 @@ utf8mb4_bin	utf8mb4	46	Yes	Yes	1	PAD SPACE
 drop user if exists 'show';
 drop database if exists AAAA;
 drop database if exists BBBB;
-create user 'show'@'%';
+create user 'show'@'%' identified with 'mysql_native_password' by 'ValidPwd123!';
 show databases;
 Database
 INFORMATION_SCHEMA

@@ -1258,7 +1258,7 @@ create database list_partition_pri;
 use list_partition_pri;
 create table tlist (a int) partition by list (a) (partition p0 values in (0), partition p1 values in (1));
 drop user if exists 'priv_test'@'%';
-create user 'priv_test'@'%';
+create user 'priv_test'@'%' identified with 'mysql_native_password' by 'ValidPwd123!';
 grant select on list_partition_pri.tlist to 'priv_test';
 use list_partition_pri;
 alter table tlist truncate partition p0;

@@ -2651,9 +2651,9 @@ set global tidb_mem_oom_action=default;
 drop table if exists t;
 drop user if exists 'testuser'@'localhost';
 create table t(a int);
-create user 'testuser'@'localhost';
+create user 'testuser'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 
-connect (conn1, localhost, testuser,,);
+connect (conn1, localhost, testuser, ValidPwd123!,);
 --error 1044
 LOCK TABLE executor__executor.t WRITE;
 

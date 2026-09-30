@@ -1660,9 +1660,9 @@ const (
 	DefTiDBTTLDeleteBatchMinSize                           = 1
 	DefTiDBTTLDeleteRateLimit                              = 0
 	DefTiDBTTLRunningTasks                                 = -1
-	DefPasswordReuseHistory                                = 0
-	DefPasswordReuseTime                                   = 0
-	DefMaxUserConnections                                  = 0
+	DefPasswordReuseHistory                                = 5
+	DefPasswordReuseTime                                   = 90
+	DefMaxUserConnections                                  = 500
 	DefTiDBStoreBatchSize                                  = 4
 	DefTiDBHistoricalStatsDuration                         = 7 * 24 * time.Hour
 	DefTiDBEnableHistoricalStatsForCapture                 = false

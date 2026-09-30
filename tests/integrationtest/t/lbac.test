@@ -4,6 +4,11 @@
 # - Default database for this file is `lbac`.
 # - Extra connections must specify db or `USE lbac;`.
 
+set @lbac_orig_validate_password_enable = @@global.validate_password.enable;
+set @lbac_orig_default_authentication_plugin = @@global.default_authentication_plugin;
+set global validate_password.enable = off;
+set global default_authentication_plugin = 'mysql_native_password';
+
 --echo # Case 1: basic access control (DDL + DML + row filter + secured column)
 set global pkdb_lbac = 1;
 
@@ -432,3 +437,6 @@ disconnect boss_conn2;
 connection default;
 
 set global pkdb_lbac = 0;
+
+set global validate_password.enable = @lbac_orig_validate_password_enable;
+set global default_authentication_plugin = @lbac_orig_default_authentication_plugin;

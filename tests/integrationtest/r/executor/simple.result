@@ -1,3 +1,7 @@
+set @simple_orig_validate_password_enable = @@global.validate_password.enable;
+set @simple_orig_default_authentication_plugin = @@global.default_authentication_plugin;
+set global validate_password.enable = off;
+set global default_authentication_plugin = 'mysql_native_password';
 FLUSH TABLES;
 FLUSH TABLES WITH READ LOCK;
 Error 1105 (HY000): FLUSH TABLES WITH READ LOCK is not supported.  Please use @@tidb_snapshot
@@ -201,7 +205,7 @@ create user u5 identified with 'mysql_clear_password';
 Error 1524 (HY000): Plugin 'mysql_clear_password' is not loaded
 create user u5 identified with 'tidb_session_token';
 Error 1524 (HY000): Plugin 'tidb_session_token' is not loaded
-set global validate_password.enable = default;
+set global validate_password.enable = off;
 drop role if exists 'r1';
 create role 'r1' ;
 grant 'r1' to current_user();
@@ -452,3 +456,5 @@ id
 1
 2
 set autocommit = default;
+set global validate_password.enable = @simple_orig_validate_password_enable;
+set global default_authentication_plugin = @simple_orig_default_authentication_plugin;

@@ -30,7 +30,7 @@ drop view seq;
 Error 1347 (HY000): 'ddl__sequence.seq' is not VIEW
 drop sequence seq;
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 create sequence my_seq;
 grant select on ddl__sequence.* to 'myuser'@'localhost';
 drop sequence my_seq;
@@ -45,7 +45,7 @@ drop sequence if exists seq;
 create table t(a int);
 create sequence seq;
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant select on ddl__sequence.t to 'myuser'@'localhost';
 show create table t;
 Table	Create Table
@@ -325,7 +325,7 @@ create sequence seq;
 drop table if exists t;
 create table t(a int default next value for seq);
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant insert on ddl__sequence.t to 'myuser'@'localhost';
 select nextval(seq);
 Error 1142 (42000): INSERT command denied to user 'myuser'@'localhost' for table 'seq'
@@ -479,7 +479,7 @@ drop sequence if exists seq;
 drop sequence if exists my_seq;
 create sequence my_seq;
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant select on ddl__sequence.* to 'myuser'@'localhost';
 alter sequence my_seq increment = 2;
 Error 1142 (42000): ALTER command denied to user 'myuser'@'localhost' for table 'my_seq'

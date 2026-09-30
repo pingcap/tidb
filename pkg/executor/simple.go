@@ -1171,6 +1171,10 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 	if savePasswdHistory {
 		sqlescape.MustFormatSQL(sqlPasswordHistory, `INSERT INTO %n.%n (Host, User, Password) VALUES `, mysql.SystemDB, mysql.PasswordHistoryTable)
 	}
+	defaultAuthPlugin, err := e.Ctx().GetSessionVars().GlobalVarsAccessor.GetGlobalSysVar(variable.DefaultAuthPlugin)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	users := make([]*auth.UserIdentity, 0, len(s.Specs))
 	for _, spec := range s.Specs {
@@ -1203,6 +1207,9 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 			continue
 		}
 		authPlugin := mysql.AuthNativePassword
+		if !s.IsCreateRole {
+			authPlugin = defaultAuthPlugin
+		}
 		if spec.AuthOpt != nil && spec.AuthOpt.AuthPlugin != "" {
 			authPlugin = spec.AuthOpt.AuthPlugin
 		}
@@ -1212,7 +1219,9 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 			}
 		}
 		// Validate the strength of the password if necessary
-		if e.isValidatePasswordEnabled() && !s.IsCreateRole && mysql.IsAuthPluginClearText(authPlugin) {
+		hasNonEmptyPasswordHash := spec.AuthOpt != nil && spec.AuthOpt.ByHashString && spec.AuthOpt.HashString != ""
+		if e.isValidatePasswordEnabled() && !s.IsCreateRole && mysql.IsAuthPluginClearText(authPlugin) &&
+			!hasNonEmptyPasswordHash {
 			pwd := ""
 			if spec.AuthOpt != nil {
 				pwd = spec.AuthOpt.AuthString
@@ -1235,7 +1244,7 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 			}
 		}
 
-		pwd, ok := encodePassword(spec, pluginImpl)
+		pwd, ok := encodePassword(spec, authPlugin, pluginImpl)
 		if !ok {
 			return errors.Trace(exeerrors.ErrPasswordFormat)
 		}
@@ -1919,17 +1928,19 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 					break
 				}
 			}
-			if spec.AuthOpt.ByAuthString && mysql.IsAuthPluginClearText(spec.AuthOpt.AuthPlugin) {
+			isClearTextPlugin := mysql.IsAuthPluginClearText(spec.AuthOpt.AuthPlugin)
+			if spec.AuthOpt.ByAuthString && isClearTextPlugin {
 				if err := pwdValidator.ValidatePasswordNotSameAsUserName(spec.User.Username, spec.AuthOpt.AuthString); err != nil {
 					return err
 				}
-				if e.isValidatePasswordEnabled() {
-					if err := pwdValidator.ValidatePassword(e.Ctx().GetSessionVars(), spec.AuthOpt.AuthString); err != nil {
-						return err
-					}
+			}
+			hasNonEmptyPasswordHash := spec.AuthOpt.ByHashString && spec.AuthOpt.HashString != ""
+			if e.isValidatePasswordEnabled() && isClearTextPlugin && !hasNonEmptyPasswordHash {
+				if err := pwdValidator.ValidatePassword(e.Ctx().GetSessionVars(), spec.AuthOpt.AuthString); err != nil {
+					return err
 				}
 			}
-			pwd, ok := encodePassword(spec, authPluginImpl)
+			pwd, ok := encodePassword(spec, spec.AuthOpt.AuthPlugin, authPluginImpl)
 			if !ok {
 				return errors.Trace(exeerrors.ErrPasswordFormat)
 			}

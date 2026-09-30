@@ -701,6 +701,8 @@ func TestValidatePasswordStrength(t *testing.T) {
 
 	fc := funcs[ast.ValidatePasswordStrength]
 	// disable password validation
+	err = globalVarsAccessor.SetGlobalSysVar(context.Background(), variable.ValidatePasswordEnable, "OFF")
+	require.NoError(t, err)
 	for _, test := range tests {
 		arg := types.NewDatum(test.in)
 		f, err := fc.getFunction(ctx, datumsToConstants([]types.Datum{arg}))

@@ -223,8 +223,8 @@ create global binding for select * from t using select * from t use index(idx);
 --replace_column 5 <create_time> 6 <update_time>
 show global bindings where original_sql like '%bindinfo__bind%';
 
-create user test@'%';
-connect (conn1, localhost, test,,);
+create user test@'%' identified with 'mysql_native_password' by 'ValidPwd123!';
+connect (conn1, localhost, test, ValidPwd123!,);
 --replace_column 5 <create_time> 6 <update_time>
 show global bindings where original_sql like '%bindinfo__bind%';
 disconnect conn1;
@@ -332,4 +332,3 @@ drop global binding for update t1 set a = 1 where b = 1 and c > 1;
 drop global binding for update t1, t2 set t1.a = 1 where t1.b = t2.b;
 drop global binding for insert into t1 select * from t2 where t2.b = 1 and t2.c > 1;
 drop global binding for replace into t1 select * from t2 where t2.b = 1 and t2.c > 1;
-

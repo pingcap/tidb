@@ -6,9 +6,9 @@ select * from information_schema.profiling;
 # TestSchemataTables
 select * from information_schema.SCHEMATA where schema_name='mysql';
 drop user if exists schemata_tester;
-create user schemata_tester;
+create user schemata_tester identified with 'mysql_native_password' by 'ValidPwd123!';
 
-connect (conn1, localhost, schemata_tester,, information_schema);
+connect (conn1, localhost, schemata_tester, ValidPwd123!, information_schema);
 select count(*) from information_schema.SCHEMATA;
 select * from information_schema.SCHEMATA where schema_name='mysql';
 select * from information_schema.SCHEMATA where schema_name='INFORMATION_SCHEMA';
@@ -112,9 +112,9 @@ select db_name, table_name, job_type from information_schema.DDL_JOBS where DB_N
 select job_type from information_schema.DDL_JOBS group by job_type having job_type = 'create table';
 select distinct job_type from information_schema.DDL_JOBS where job_type = 'create table' and start_time > str_to_date('20190101','%Y%m%d%H%i%s');
 drop user if exists DDL_JOBS_tester;
-create user DDL_JOBS_tester;
+create user DDL_JOBS_tester identified with 'mysql_native_password' by 'ValidPwd123!';
 
-connect(conn1, localhost, DDL_JOBS_tester,, information_schema);
+connect (conn1, localhost, DDL_JOBS_tester, ValidPwd123!, information_schema);
 select DB_NAME, TABLE_NAME from information_schema.DDL_JOBS where DB_NAME = 'test_ddl_jobs' and TABLE_NAME = 't';
 
 connection default;
@@ -139,9 +139,9 @@ set global tidb_enable_dist_task = default;
 
 # TestKeyColumnUsage
 select * from information_schema.KEY_COLUMN_USAGE where TABLE_NAME='stats_meta' and COLUMN_NAME='table_id';
-create user key_column_tester;
+create user key_column_tester identified with 'mysql_native_password' by 'ValidPwd123!';
 
-connect (conn1, localhost, key_column_tester,, information_schema);
+connect (conn1, localhost, key_column_tester, ValidPwd123!, information_schema);
 select * from information_schema.KEY_COLUMN_USAGE where TABLE_NAME != 'CLUSTER_SLOW_QUERY' AND TABLE_NAME != 'CLUSTER_AUDIT_LOG';
 
 connection default;
@@ -218,9 +218,9 @@ select * from  information_schema.columns where TABLE_SCHEMA = 'executor__infosc
 
 # TestUserPrivilegesTable
 drop user if exists usageuser;
-create user usageuser;
+create user usageuser identified with 'mysql_native_password' by 'ValidPwd123!';
 
-connect (conn1, localhost, usageuser,, information_schema);
+connect (conn1, localhost, usageuser, ValidPwd123!, information_schema);
 SELECT * FROM information_schema.user_privileges WHERE grantee="'usageuser'@'%'";
 
 connection default;

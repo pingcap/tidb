@@ -120,10 +120,10 @@ drop view if exists v;
 drop user if exists 'explain'@'%';
 create table t (id int);
 create view v as select * from t;
-create user 'explain'@'%';
+create user 'explain'@'%' identified with 'mysql_native_password' by 'ValidPwd123!';
 grant select on executor__explain.v to 'explain'@'%';
 
-connect (conn1, localhost, explain,,);
+connect (conn1, localhost, explain, ValidPwd123!,);
 show databases;
 use executor__explain;
 select * from v;

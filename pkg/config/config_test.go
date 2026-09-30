@@ -711,6 +711,8 @@ engines = ["tikv", "tiflash", "tidb"]
 }
 
 func TestConfig(t *testing.T) {
+	require.Equal(t, uint32(DefMaxConnections), NewConfig().Instance.MaxConnections)
+
 	conf := new(Config)
 	conf.TempStoragePath = tempStorageDirName
 	conf.Performance.TxnTotalSizeLimit = 1000
@@ -959,8 +961,7 @@ grpc-keepalive-timeout = 0.01
 	configFile = "config.toml.example"
 	require.NoError(t, conf.Load(configFile))
 
-	// Make sure the example config is the same as default config except `auto_tls`.
-	conf.Security.AutoTLS = false
+	// Make sure the example config is the same as the default config.
 	require.Equal(t, GetGlobalConfig(), conf)
 
 	// Test for log config.
@@ -1056,6 +1057,16 @@ xkNuJ2BlEGkwWLiRbKy1lNBBFUXKuhh3L/EIY10WTnr3TQzeL6H1
 		field := st.Field(i)
 		require.Equal(t, field.Tag.Get("json"), field.Tag.Get("toml"))
 	}
+}
+
+func TestAutoTLSConfig(t *testing.T) {
+	conf := NewConfig()
+	require.True(t, conf.Security.AutoTLS)
+
+	configFile := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(configFile, []byte("[security]\nauto-tls = false\n"), 0o600))
+	require.NoError(t, conf.Load(configFile))
+	require.False(t, conf.Security.AutoTLS)
 }
 
 func TestTxnTotalSizeLimitValid(t *testing.T) {

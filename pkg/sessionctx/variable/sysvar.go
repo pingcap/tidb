@@ -639,7 +639,7 @@ var defaultSysVars = []*SysVar{
 		}
 		return normalizedValue, nil
 	}},
-	{Scope: ScopeGlobal, Name: ValidatePasswordEnable, Value: Off, Type: TypeBool},
+	{Scope: ScopeGlobal, Name: ValidatePasswordEnable, Value: On, Type: TypeBool},
 	{Scope: ScopeGlobal, Name: ValidatePasswordPolicy, Value: "MEDIUM", Type: TypeEnum, PossibleValues: []string{"LOW", "MEDIUM", "STRONG"}},
 	{Scope: ScopeGlobal, Name: ValidatePasswordCheckUserName, Value: On, Type: TypeBool},
 	{Scope: ScopeGlobal, Name: ValidatePasswordLength, Value: "8", Type: TypeInt, MinValue: 0, MaxValue: math.MaxInt32,
@@ -743,7 +743,7 @@ var defaultSysVars = []*SysVar{
 		return BoolToOnOff(AutomaticSPPrivileges.Load()), nil
 	}},
 	{Scope: ScopeGlobal, Name: ValidatePasswordDictionary, Value: "", Type: TypeStr},
-	{Scope: ScopeGlobal, Name: DefaultPasswordLifetime, Value: "0", Type: TypeInt, MinValue: 0, MaxValue: math.MaxUint16},
+	{Scope: ScopeGlobal, Name: DefaultPasswordLifetime, Value: "90", Type: TypeInt, MinValue: 0, MaxValue: math.MaxUint16},
 	{Scope: ScopeGlobal, Name: DisconnectOnExpiredPassword, Value: On, Type: TypeBool, ReadOnly: true, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
 		return BoolToOnOff(!IsSandBoxModeEnabled.Load()), nil
 	}},
@@ -1092,7 +1092,7 @@ var defaultSysVars = []*SysVar{
 		return nil
 	}},
 	{Scope: ScopeGlobal, Name: SkipNameResolve, Value: Off, Type: TypeBool},
-	{Scope: ScopeGlobal, Name: DefaultAuthPlugin, Value: mysql.AuthNativePassword, Type: TypeEnum, PossibleValues: []string{mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthLDAPSASL, mysql.AuthLDAPSimple}},
+	{Scope: ScopeGlobal, Name: DefaultAuthPlugin, Value: mysql.AuthCachingSha2Password, Type: TypeEnum, PossibleValues: []string{mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthLDAPSASL, mysql.AuthLDAPSimple}},
 	{
 		Scope: ScopeGlobal,
 		Name:  TiDBPersistAnalyzeOptions,
@@ -3892,6 +3892,18 @@ func GlobalSystemVariableInitialValue(varName, varVal string) string {
 	case TiDBEnableAutoAnalyze:
 		if intest.InTest {
 			varVal = Off
+		}
+	case ValidatePasswordEnable:
+		if intest.InTest {
+			varVal = Off
+		}
+	case DefaultPasswordLifetime, PasswordReuseHistory, PasswordReuseTime, MaxUserConnections:
+		if intest.InTest {
+			varVal = "0"
+		}
+	case DefaultAuthPlugin:
+		if intest.InTest {
+			varVal = mysql.AuthNativePassword
 		}
 	// For the following sysvars, we change the default
 	// FOR NEW INSTALLS ONLY. In most cases you don't want to do this.

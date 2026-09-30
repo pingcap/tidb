@@ -463,7 +463,7 @@ DROP FUNCTION IF EXISTS db_storedproc.fn10;
 SELECT * from information_schema.routines where specific_name='fn10' and routine_type='FUNCTION';
 
 drop user if exists 'user_1'@'localhost';
-create user 'user_1'@'localhost';
+create user 'user_1'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 grant execute on db_storedproc.* to 'user_1'@'localhost';
 flush privileges;
 drop table IF EXISTS mysql.t1;
@@ -472,7 +472,7 @@ DROP PROCEDURE IF EXISTS sp11;
 CREATE PROCEDURE sp11() insert into mysql.t1 values('a');
 SELECT security_type from information_schema.routines where specific_name='sp11';
 
-connect (u_1, localhost, user_1, ,);
+connect (u_1, localhost, user_1, ValidPwd123!,);
 USE db_storedproc;
 
 CALL sp11();

@@ -721,3 +721,23 @@ func TestOrderByDependency(t *testing.T) {
 	require.Greater(t, slices.Index(names, TiDBEnablePlanReplayerContinuousCapture), slices.Index(names, TiDBEnableHistoricalStats))
 	require.Contains(t, names, "unknown")
 }
+
+func TestSecurityDefaultValues(t *testing.T) {
+	testCases := []struct {
+		name  string
+		value string
+	}{
+		{ValidatePasswordEnable, On},
+		{DefaultPasswordLifetime, "90"},
+		{PasswordReuseHistory, "5"},
+		{PasswordReuseTime, "90"},
+		{DefaultAuthPlugin, mysql.AuthCachingSha2Password},
+		{MaxUserConnections, "500"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			require.Equal(t, testCase.value, GetSysVar(testCase.name).Value)
+		})
+	}
+}

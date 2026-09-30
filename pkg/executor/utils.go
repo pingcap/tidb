@@ -103,8 +103,10 @@ func (b *batchRetrieverHelper) nextBatch(retrieveRange func(start, end int) erro
 	return nil
 }
 
-// encodePassword encodes the password for the user. It invokes the auth plugin if it is available.
-func encodePassword(u *ast.UserSpec, authPlugin *extension.AuthPlugin) (string, bool) {
+// encodePassword encodes the password for the user with the resolved authentication plugin.
+// The resolved plugin may come from default_authentication_plugin and therefore differ from
+// the plugin stored in the parsed user specification.
+func encodePassword(u *ast.UserSpec, authPluginName string, authPlugin *extension.AuthPlugin) (string, bool) {
 	if u.AuthOpt == nil {
 		return "", true
 	}
@@ -119,7 +121,12 @@ func encodePassword(u *ast.UserSpec, authPlugin *extension.AuthPlugin) (string, 
 		}
 		return "", false
 	}
-	return u.EncodedPassword()
+
+	userSpec := *u
+	authOpt := *u.AuthOpt
+	authOpt.AuthPlugin = authPluginName
+	userSpec.AuthOpt = &authOpt
+	return userSpec.EncodedPassword()
 }
 
 var globalTaskPool = sync.Pool{

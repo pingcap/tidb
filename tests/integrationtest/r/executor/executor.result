@@ -4349,7 +4349,7 @@ set global tidb_mem_oom_action=default;
 drop table if exists t;
 drop user if exists 'testuser'@'localhost';
 create table t(a int);
-create user 'testuser'@'localhost';
+create user 'testuser'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 LOCK TABLE executor__executor.t WRITE;
 Error 1044 (42000): Access denied for user 'testuser'@'localhost' to database 'executor__executor'
 GRANT LOCK TABLES ON executor__executor.* to 'testuser'@'localhost';
