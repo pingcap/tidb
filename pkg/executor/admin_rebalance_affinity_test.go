@@ -55,7 +55,7 @@ func (f *rebalanceFakeClient) GetReplicateConfig(_ context.Context) (map[string]
 }
 
 func (f *rebalanceFakeClient) UpdateAffinityGroupPeers(
-	_ context.Context, groupID string, leaderStoreID uint64, voterStoreIDs []uint64,
+	_ context.Context, groupID string, leaderStoreID uint64, voterStoreIDs []uint64, _ uint64,
 ) (*pdhttp.AffinityGroupState, error) {
 	cp := make([]uint64, len(voterStoreIDs))
 	copy(cp, voterStoreIDs)

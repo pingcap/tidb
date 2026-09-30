@@ -71,12 +71,13 @@ func (m *PDTableGroupManager) RemoveAffinityGroupKeyRanges(ctx context.Context, 
 	return state, err
 }
 
-// BatchDeleteAffinityGroups deletes multiple affinity groups by their IDs.
+// BatchDeleteAffinityGroups waits until PD durably accepts deletion of every group.
 func (m *PDTableGroupManager) BatchDeleteAffinityGroups(ctx context.Context, groupIDs []string) error {
 	if len(groupIDs) == 0 {
 		return nil
 	}
-	err := m.pdHTTPCli.BatchDeleteAffinityGroups(ctx, groupIDs, true)
+	// The shared handler ignores 404 and 412, but DROP must propagate every PD rejection.
+	err := m.pdHTTPCli.WithRespHandler(nil).BatchDeleteAffinityGroups(ctx, groupIDs, true)
 	logutil.BgLogger().Info("BatchDeleteAffinityGroups", zap.Strings("name", groupIDs), zap.Error(err))
 	return err
 }

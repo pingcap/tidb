@@ -46,7 +46,7 @@ func (f *rebalanceFakeClient) GetReplicateConfig(_ context.Context) (map[string]
 }
 
 func (f *rebalanceFakeClient) UpdateAffinityGroupPeers(
-	_ context.Context, groupID string, _ uint64, _ []uint64,
+	_ context.Context, groupID string, _ uint64, _ []uint64, _ uint64,
 ) (*pdhttp.AffinityGroupState, error) {
 	f.updates = append(f.updates, groupID)
 	return f.groups[groupID], nil

@@ -93,7 +93,7 @@ require (
 	github.com/pingcap/errors v0.11.5-0.20250523034308-74f78ae071ee
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
 	github.com/pingcap/fn v1.0.0
-	github.com/pingcap/kvproto v0.0.0-20260629085803-8a1f60f74a7c
+	github.com/pingcap/kvproto v0.0.0-20260917051235-8d2e3a2a7a88
 	github.com/pingcap/log v1.1.1-0.20250917021125-19901e015dc9
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20211011031125-9b13dc409c5e
@@ -346,7 +346,7 @@ replace (
 replace (
 	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c
 	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d
-	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260623030310-99ca0081c513
+	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260929123116-cf6218a61dc1
 )
 
 replace github.com/ihciah/rust2go => git.pingcap.net/pingkai/rust2go v0.0.0-20260116050154-68094297cea8

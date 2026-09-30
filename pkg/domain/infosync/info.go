@@ -802,7 +802,7 @@ func RemoveAffinityGroupKeyRanges(ctx context.Context, affinityGroups map[string
 	return is.tableGroupManager.RemoveAffinityGroupKeyRanges(ctx, affinityGroups)
 }
 
-// BatchDeleteAffinityGroups deletes multiple affinity groups globally.
+// BatchDeleteAffinityGroups waits until PD durably accepts deletion of every group.
 func BatchDeleteAffinityGroups(ctx context.Context, groupIDs []string) error {
 	is, err := getGlobalInfoSyncer()
 	if err != nil {

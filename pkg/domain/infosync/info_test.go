@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
 	util2 "github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
+	pdclient "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.etcd.io/etcd/tests/v3/integration"
 	"go.uber.org/goleak"
@@ -363,4 +364,30 @@ func TestCalculateColumnarIndexProgressUsesFullTextReadyCount(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1.0, progress)
+}
+
+func TestTableGroupDropPropagatesPDErrors(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusPreconditionFailed} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					_, _ = fmt.Fprint(w, `{"affinity_groups":{}}`)
+					return
+				}
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			sd := pdclient.NewMockPDServiceDiscovery([]string{server.URL}, nil)
+			if err := sd.Init(); err != nil {
+				t.Fatal(err)
+			}
+			defer sd.Close()
+			client := pdhttp.NewClientWithServiceDiscovery("drop-test", sd).WithRespHandler(pdResponseHandler)
+			defer client.Close()
+			manager := &PDTableGroupManager{pdHTTPCli: client}
+			if err := manager.BatchDeleteAffinityGroups(context.Background(), []string{"g"}); err == nil {
+				t.Error("deletion swallowed PD error")
+			}
+		})
+	}
 }

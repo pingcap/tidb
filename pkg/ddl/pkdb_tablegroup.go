@@ -232,42 +232,19 @@ func onDropTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		return ver, errors.Trace(err)
 	}
 
+	if err = infosync.BatchDeleteAffinityGroups(jobCtx.ctx, tgInfo.GetAffinityGroupIDs()); err != nil {
+		job.State = model.JobStateCancelled
+		return ver, errors.Trace(err)
+	}
+	if err = metaMut.DropTableGroup(tgInfo.ID); err != nil {
+		return ver, errors.Trace(err)
+	}
 	ver, err = updateSchemaVersion(jobCtx, job)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
-	switch tgInfo.State {
-	case model.StatePublic:
-		// public -> write only
-		tgInfo.State = model.StateWriteOnly
-		err = metaMut.UpdateTableGroup(tgInfo)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-	case model.StateWriteOnly:
-		// write only -> delete only
-		tgInfo.State = model.StateDeleteOnly
-		err = metaMut.UpdateTableGroup(tgInfo)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-	case model.StateDeleteOnly:
-		tgInfo.State = model.StateNone
-		err = metaMut.DropTableGroup(tgInfo.ID)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		err = infosync.BatchDeleteAffinityGroups(jobCtx.ctx, tgInfo.GetAffinityGroupIDs())
-		if err != nil {
-			logutil.DDLLogger().Error("DeleteAffinityGroup fails", zap.Error(err))
-		}
-		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, nil)
-	default:
-		// We can't enter here.
-		return ver, errors.Trace(errors.Errorf("invalid db state %v", tgInfo.State))
-	}
-	job.SchemaState = tgInfo.State
-	return ver, errors.Trace(err)
+	job.FinishDBJob(model.JobStateDone, model.StateNone, ver, nil)
+	return ver, nil
 }
 
 func onAlterTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {

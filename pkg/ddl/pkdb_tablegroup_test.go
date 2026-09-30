@@ -1,19 +1,27 @@
 package ddl_test
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
+	pd "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
 )
 
@@ -354,4 +362,37 @@ func TestBuildTableGroupAffinityRangesWithKeyspaceCodec(t *testing.T) {
 	}
 	groupsToRemove := ddl.BuildTableGroupAffinityGroupsToRemoveForTest(codecV2, tgInfo, []model.TableName{{DB: "test", Table: "t"}})
 	require.Equal(t, []pdhttp.AffinityGroupKeyRange{expectedRange}, groupsToRemove["_tidb_tg_tg"])
+}
+
+func TestDropTableGroupCancelsOnPDError(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table drop_member (id int primary key)")
+	tk.MustExec("insert into drop_member values (1)")
+	tk.MustExec("create tablegroup drop_group tables drop_member")
+	group, ok := dom.InfoSchema().TableGroupByName(pmodel.NewCIStr("drop_group"))
+	require.True(t, ok)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "deletion unavailable", http.StatusServiceUnavailable)
+	}))
+	sd := pd.NewMockPDServiceDiscovery([]string{server.URL}, nil)
+	require.NoError(t, sd.Init())
+	client := pdhttp.NewClientWithServiceDiscovery("tablegroup-drop-test", sd)
+	_, err := infosync.GlobalInfoSyncerInit(context.Background(), dom.DDL().GetID(), dom.ServerID, nil, nil, nil, client, keyspace.CodecV1, true, dom.InfoCache())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := infosync.GlobalInfoSyncerInit(context.Background(), dom.DDL().GetID(), dom.ServerID, nil, nil, nil, nil, keyspace.CodecV1, true, dom.InfoCache())
+		require.NoError(t, err)
+		client.Close()
+		sd.Close()
+		server.Close()
+	})
+
+	require.Error(t, tk.ExecToErr("drop tablegroup drop_group"))
+	persisted, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetTableGroup(group.ID)
+	require.NoError(t, err)
+	require.NotNil(t, persisted)
+	tk.MustQuery("select * from drop_member").Check(testkit.Rows("1"))
 }

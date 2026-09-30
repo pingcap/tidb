@@ -826,8 +826,8 @@ git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d h1:z6X
 git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d/go.mod h1:LH7jpSxI7G51fHwGF3n2zSVCQFZiG6XlfF93VfDpuh0=
 git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c h1:DtDrfJYPuzqZC7Se9cImOFNaSvpH2x8VOJBtN0kBhSk=
 git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c/go.mod h1:RlL/AApg0eiItGiSKuGfzK1mjpRgU8tRA7G/pJBMZWU=
-git.pingcap.net/pingkai/pd/client v0.0.0-20260623030310-99ca0081c513 h1:yIwnTUmRtjTrRjwF4f2oP8wPtoKzBkAZpkcS74S9KC8=
-git.pingcap.net/pingkai/pd/client v0.0.0-20260623030310-99ca0081c513/go.mod h1:5lF2L3CWAZVEOOtjgDDTGdw1PuORlyhFsYDr8jp0xPA=
+git.pingcap.net/pingkai/pd/client v0.0.0-20260929123116-cf6218a61dc1 h1:l4x+hHOsRFnu0VMvDs1kFC3mN2RrCFGLUV+D6bR6NSw=
+git.pingcap.net/pingkai/pd/client v0.0.0-20260929123116-cf6218a61dc1/go.mod h1:54yXTGErQ07o+bqFvLMA7X8JYJTVKQIJldUHxyAPEu0=
 git.pingcap.net/pingkai/rust2go v0.0.0-20260116050154-68094297cea8 h1:kdvLSAPT9FREv2jfvPhQ6Y6qe6nlF1WJinfOujb7hro=
 git.pingcap.net/pingkai/rust2go v0.0.0-20260116050154-68094297cea8/go.mod h1:N9Ilfo4S/neIfonOwJuRaMAQYWz86kxjIZWfMrjVf5I=
 git.pingcap.net/pingkai/semver v0.0.0-20260320082102-7fbb8a3de855 h1:MQRzfLahKSSjfcGIEQ1IV1mmfT5/O2ftttqBP2oJ2i8=
