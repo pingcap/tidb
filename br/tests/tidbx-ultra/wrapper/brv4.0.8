@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ca|--cert|--key)
+      shift 2
+      ;;
+    --ca=*|--cert=*|--key=*)
+      shift
+      ;;
+    *)
+      args+=("${1//https:\/\//http://}")
+      shift
+      ;;
+  esac
+done
+
+exec "${ORIGINAL_REPO:-${REPO:-/home/cs/code/tidb}}/bin/brv4.0.8" "${args[@]}"

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SQL_FILE="$1"
+shift
+
+echo "[$(date)] Executing SQL_FILE: $SQL_FILE" > "$TEST_DIR/sql_res.$TEST_NAME.txt"
+mysql -uroot -h"${TIDB_IP:-127.0.0.1}" -P"${TIDB_PORT:-4000}" \
+  "$@" \
+  --default-character-set utf8 -E < "$SQL_FILE" | tee -a "$TEST_DIR/sql_res.$TEST_NAME.txt"

@@ -25,7 +25,11 @@ check_cluster_version 4 0 0 'local backend' || exit 0
 
 run_sql 'DROP DATABASE IF EXISTS cpeng;'
 run_lightning --backend local --log-file "$TEST_DIR/lightning-local.log" -L debug
-grep -qF '\"engine\":\"raft-kv2\"' $TEST_DIR/tikv*.log
+if [ "${TIDBX_ULTRA:-0}" = "1" ]; then
+    echo "skip traditional TiKV multi-rocksdb log shape check on tidbx-ultra"
+else
+    grep -qF '\"engine\":\"raft-kv2\"' $TEST_DIR/tikv*.log
+fi
 
 # Check that everything is correctly imported
 run_sql 'SELECT count(*), sum(c) FROM cpeng.a'

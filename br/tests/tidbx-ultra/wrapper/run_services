@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+: "${TEST_DIR:?TEST_DIR is required}"
+: "${PACKAGE_DIR:=/home/cs/code/package}"
+: "${PLAYGROUND_BINPATH:=$PACKAGE_DIR/playground}"
+: "${DB_BINPATH:=$PACKAGE_DIR/tidbx-server}"
+: "${TIKV_WORKER_BINPATH:=$PACKAGE_DIR/tikv-worker}"
+: "${PLAYGROUND_VERSION:=v9.0.1}"
+: "${PROBE_PORT_OFFSET:=10000}"
+: "${TIDBX_ULTRA_STARTUP_TIMEOUT_SECONDS:=600}"
+: "${TIUP_MIRRORS:=https://mirrors.pingkai.cn}"
+if [[ -z "${TIUP_HOME:-}" ]]; then
+  export TIUP_HOME="$TEST_DIR/.tiup"
+fi
+export TIUP_MIRRORS
+
+export PD_PEER_ADDR="127.0.0.1:$((2380 + PROBE_PORT_OFFSET))"
+export PD_ADDR="127.0.0.1:$((2379 + PROBE_PORT_OFFSET))"
+export TIDB_IP="127.0.0.1"
+export TIDB_PORT="${TIDB_PORT:-$((4000 + PROBE_PORT_OFFSET))}"
+export TIDB_ADDR="${TIDB_ADDR:-127.0.0.1:$TIDB_PORT}"
+export TIDB_STATUS_ADDR="127.0.0.1:$((10080 + PROBE_PORT_OFFSET))"
+export TIKV_ADDR="127.0.0.1:$((20160 + PROBE_PORT_OFFSET))"
+export TIKV_STATUS_ADDR="127.0.0.1:$((20180 + PROBE_PORT_OFFSET))"
+export TIKV_COUNT=1
+export TIFLASH_HTTP="127.0.0.1:$((20292 + PROBE_PORT_OFFSET))"
+export TIKV_PIDS="$TEST_DIR/tikv_pids.txt"
+export PD_PID="$TEST_DIR/pd_pid.txt"
+export TIDBX_KEYSPACE_NAME="${TIDBX_KEYSPACE_NAME:-default_ultra}"
+
+playground_pid_file="$TEST_DIR/playground.pid"
+
+cleanup_data() {
+  rm -rf "$TEST_DIR/instance" "$TEST_DIR/playground-data"
+}
+
+filter_tidb_config() {
+  local source_cfg="$1"
+  local safe_name out
+  safe_name="$(basename "$source_cfg" | tr -c 'A-Za-z0-9_.-' '_')"
+  out="$TEST_DIR/filtered-$safe_name"
+
+  awk '
+    /^[[:space:]]*(ssl-ca|ssl-cert|ssl-key|cluster-ssl-ca|cluster-ssl-cert|cluster-ssl-key|status-ssl-ca|status-ssl-cert|status-ssl-key|require-secure-transport)[[:space:]]*=/ {
+      next
+    }
+    /^[[:space:]]*(enable-safe-point-v2|force-enable-vector-type)[[:space:]]*=/ {
+      next
+    }
+    { print }
+  ' "$source_cfg" > "$out"
+
+  printf '%s\n' "$out"
+}
+
+cleanup_external_processes() {
+  local pid
+  while IFS= read -r pid; do
+    [[ -z "$pid" ]] && continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done < <(pgrep -f -- "$TEST_DIR" 2>/dev/null || true)
+
+  sleep 0.5
+
+  while IFS= read -r pid; do
+    [[ -z "$pid" ]] && continue
+    kill -KILL "$pid" 2>/dev/null || true
+  done < <(pgrep -f -- "$TEST_DIR" 2>/dev/null || true)
+}
+
+stop_process_group() {
+  local pid="$1"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+
+  local descendants=()
+  collect_descendants() {
+    local parent="$1"
+    local child
+    while IFS= read -r child; do
+      [[ -z "$child" ]] && continue
+      collect_descendants "$child"
+      descendants+=("$child")
+    done < <(pgrep -P "$parent" 2>/dev/null || true)
+  }
+  collect_descendants "$pid"
+
+  local pgid
+  pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
+  if [[ -n "$pgid" ]]; then
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+  else
+    kill "$pid" 2>/dev/null || true
+  fi
+
+  if [[ "${#descendants[@]}" -gt 0 ]]; then
+    kill -TERM "${descendants[@]}" 2>/dev/null || true
+  fi
+
+  for _ in $(seq 1 20); do
+    local alive=false
+    if kill -0 "$pid" 2>/dev/null; then
+      alive=true
+    fi
+    local child
+    for child in "${descendants[@]}"; do
+      if kill -0 "$child" 2>/dev/null; then
+        alive=true
+        break
+      fi
+    done
+    [[ "$alive" == false ]] && return 0
+    sleep 0.5
+  done
+
+  if [[ -n "$pgid" ]]; then
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+  else
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  if [[ "${#descendants[@]}" -gt 0 ]]; then
+    kill -KILL "${descendants[@]}" 2>/dev/null || true
+  fi
+}
+
+stop_services() {
+  cleanup_external_processes || true
+  if [[ -f "$playground_pid_file" ]]; then
+    stop_process_group "$(cat "$playground_pid_file")"
+    rm -f "$playground_pid_file"
+  fi
+}
+
+restart_services() {
+  echo "Restarting tidbx-ultra playground"
+  stop_services
+  start_services "$@"
+  echo "tidbx-ultra playground restarted"
+}
+
+wait_for_http() {
+  local url="$1"
+  local limit="$2"
+  local i
+  for i in $(seq 1 "$limit"); do
+    if curl -fsS "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "timeout waiting for $url" >&2
+  return 1
+}
+
+ensure_tiup_root_manifest() {
+  local root_file="$TIUP_HOME/bin/root.json"
+  local tmp_file="${root_file}.tmp.$$"
+  local root_source="${TIUP_MIRRORS%/}/root.json"
+  local home_root="${HOME:-}/.tiup/bin/root.json"
+
+  if [[ -s "$root_file" ]]; then
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$root_file")"
+  echo "Preparing TiUP root manifest: $root_file"
+  if [[ "$home_root" != "$root_file" && -s "$home_root" ]]; then
+    cp "$home_root" "$tmp_file"
+  elif [[ "$TIUP_MIRRORS" == http://* || "$TIUP_MIRRORS" == https://* ]]; then
+    curl -fsSL --connect-timeout 10 --retry 3 --retry-delay 2 --max-time 120 "$root_source" -o "$tmp_file"
+  else
+    cp "$root_source" "$tmp_file"
+  fi
+  mv "$tmp_file" "$root_file"
+}
+
+print_file_tail() {
+  local file="$1"
+  local lines="${2:-200}"
+  [[ -f "$file" ]] || return 0
+
+  echo "----- $file (tail -n $lines) -----"
+  tail -n "$lines" "$file" 2>/dev/null || true
+}
+
+dump_startup_diagnostics() {
+  local reason="$1"
+  local port pid child
+
+  echo "===== tidbx-ultra startup diagnostics: $reason ====="
+  echo "date=$(date -Is 2>/dev/null || date)"
+  echo "TEST_DIR=$TEST_DIR"
+  echo "PLAYGROUND_BINPATH=$PLAYGROUND_BINPATH"
+  echo "DB_BINPATH=$DB_BINPATH"
+  echo "TIKV_WORKER_BINPATH=$TIKV_WORKER_BINPATH"
+  echo "TIUP_HOME=$TIUP_HOME"
+  echo "TIUP_MIRRORS=$TIUP_MIRRORS"
+  echo "PD_ADDR=$PD_ADDR"
+  echo "TIDB_ADDR=$TIDB_ADDR"
+  echo "TIKV_ADDR=$TIKV_ADDR"
+
+  if [[ -f "$playground_pid_file" ]]; then
+    pid="$(cat "$playground_pid_file" 2>/dev/null || true)"
+    echo "playground_pid=${pid:-}"
+    if [[ -n "${pid:-}" ]]; then
+      ps -o pid,ppid,pgid,stat,etime,cmd -p "$pid" 2>/dev/null || true
+      while IFS= read -r child; do
+        [[ -n "$child" ]] || continue
+        ps -o pid,ppid,pgid,stat,etime,cmd -p "$child" 2>/dev/null || true
+      done < <(pgrep -P "$pid" 2>/dev/null || true)
+    fi
+  fi
+
+  echo "----- relevant processes -----"
+  ps -eo pid,ppid,pgid,stat,etime,cmd 2>/dev/null \
+    | grep -E "$TEST_DIR|tidbx|tikv|playground" \
+    | grep -v grep || true
+
+  echo "----- listening ports -----"
+  for port in "${PD_PEER_ADDR##*:}" "${PD_ADDR##*:}" "$TIDB_PORT" "${TIDB_STATUS_ADDR##*:}" "${TIKV_ADDR##*:}" "${TIKV_STATUS_ADDR##*:}"; do
+    echo "port $port"
+    if command -v ss >/dev/null 2>&1; then
+      ss -ltnp 2>/dev/null | awk -v p=":${port}" '$4 ~ p"$" { print }' || true
+    elif command -v lsof >/dev/null 2>&1; then
+      lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true
+    fi
+  done
+
+  echo "----- host/container resources -----"
+  ulimit -a 2>/dev/null || true
+  free -h 2>/dev/null || true
+  df -h "$TEST_DIR" 2>/dev/null || true
+  for file in \
+    /sys/fs/cgroup/memory.current \
+    /sys/fs/cgroup/memory.max \
+    /sys/fs/cgroup/memory.events \
+    /sys/fs/cgroup/cpu.max; do
+    [[ -r "$file" ]] || continue
+    echo "----- $file -----"
+    cat "$file" 2>/dev/null || true
+  done
+
+  print_file_tail "$TEST_DIR/playground.log" 300
+
+  if [[ -d "$TEST_DIR/instance" ]]; then
+    find "$TEST_DIR/instance" -maxdepth 5 -type f \( -name "*.log" -o -name "*.toml" \) -print 2>/dev/null \
+      | sort \
+      | while IFS= read -r file; do
+          case "$file" in
+            *.log) print_file_tail "$file" 200 ;;
+            *.toml)
+              echo "----- $file -----"
+              sed -n '1,220p' "$file" 2>/dev/null || true
+              ;;
+          esac
+        done
+  fi
+
+  echo "===== end tidbx-ultra startup diagnostics ====="
+}
+
+wait_for_sql() {
+  local limit="$1"
+  local i detected_port
+  for i in $(seq 1 "$limit"); do
+    if [[ -f "$TEST_DIR/playground.log" ]]; then
+      detected_port="$(sed -nE 's/.*Connect TiDB Ultra:.*--port ([0-9]+).*/\1/p' "$TEST_DIR/playground.log" | tail -n 1)"
+      if [[ "$detected_port" =~ ^[0-9]+$ && "$detected_port" != "$TIDB_PORT" ]]; then
+        echo "TiUP selected SQL port $detected_port instead of $TIDB_PORT"
+        export TIDB_PORT="$detected_port"
+        export TIDB_ADDR="$TIDB_IP:$TIDB_PORT"
+      fi
+    fi
+    if mysql -uroot -h"$TIDB_IP" -P"$TIDB_PORT" -e "select 1" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "timeout waiting for SQL on $TIDB_ADDR" >&2
+  return 1
+}
+
+is_port_listening() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq ":${port}$"
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+wait_for_ports_free() {
+  local limit="$1"
+  local port i
+  shift
+  for port in "$@"; do
+    for i in $(seq 1 "$limit"); do
+      if ! is_port_listening "$port"; then
+        break
+      fi
+      sleep 0.5
+    done
+    if is_port_listening "$port"; then
+      echo "timeout waiting for port $port to be free" >&2
+      return 1
+    fi
+  done
+}
+
+wait_for_tidb_bootstrap() {
+  local limit="$1"
+  local i
+  for i in $(seq 1 "$limit"); do
+    if mysql -uroot -h"$TIDB_IP" -P"$TIDB_PORT" \
+      -N -e "select variable_value from mysql.tidb where variable_name = 'bootstrapped'" 2>/dev/null \
+      | grep -q '^True$'; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "timeout waiting for TiDB bootstrap system tables" >&2
+  return 1
+}
+
+start_services() {
+  local run_tiflash=false
+  local tidb_cfg=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --tidb-cfg)
+        tidb_cfg="$2"
+        shift 2
+        ;;
+      --no-tiflash)
+        run_tiflash=false
+        shift
+        ;;
+      *)
+        echo "Unknown start_services arg: $1" >&2
+        return 1
+        ;;
+    esac
+  done
+
+  if [[ "$run_tiflash" == true ]]; then
+    echo "TiFlash is not supported by the baseline tidbx-ultra CI wrapper" >&2
+    return 1
+  fi
+
+  stop_services || true
+  cleanup_data || true
+  wait_for_ports_free 60 \
+    "${PD_PEER_ADDR##*:}" \
+    "${PD_ADDR##*:}" \
+    "$TIDB_PORT" \
+    "${TIDB_STATUS_ADDR##*:}" \
+    "${TIKV_ADDR##*:}" \
+    "${TIKV_STATUS_ADDR##*:}"
+  mkdir -p "$TEST_DIR/instance"
+
+  local playground_args=(
+    "$PLAYGROUND_BINPATH" "$PLAYGROUND_VERSION"
+    --mode tidb-ultra
+    --without-monitor
+    --db 1
+    --pd 1
+    --tiflash 0
+    --tikv.worker 1
+    --db.binpath "$DB_BINPATH"
+    --tikv.worker.binpath "$TIKV_WORKER_BINPATH"
+    --port-offset "$PROBE_PORT_OFFSET"
+  )
+  if [[ -n "$tidb_cfg" ]]; then
+    if [[ ! -f "$tidb_cfg" ]]; then
+      echo "tidb config not found: $tidb_cfg" >&2
+      return 1
+    fi
+    tidb_cfg="$(filter_tidb_config "$tidb_cfg")"
+    echo "Using filtered tidb config: $tidb_cfg"
+    playground_args+=(--db.config "$tidb_cfg")
+  fi
+
+  echo "Starting tidbx-ultra playground in $TEST_DIR"
+  echo "PLAYGROUND_BINPATH=$PLAYGROUND_BINPATH"
+  echo "DB_BINPATH=$DB_BINPATH"
+  echo "TIKV_WORKER_BINPATH=$TIKV_WORKER_BINPATH"
+  echo "TIUP_HOME=$TIUP_HOME"
+  echo "TIUP_MIRRORS=$TIUP_MIRRORS"
+  ensure_tiup_root_manifest
+  setsid env TIUP_HOME="$TIUP_HOME" \
+    TIUP_MIRRORS="$TIUP_MIRRORS" \
+    TIUP_INSTANCE_DATA_DIR="$TEST_DIR/instance" \
+    "${playground_args[@]}" \
+    >"$TEST_DIR/playground.log" 2>&1 </dev/null &
+  local pid=$!
+  echo "$pid" > "$playground_pid_file"
+  echo "$pid" > "$PD_PID"
+
+  if ! wait_for_http "http://$PD_ADDR/pd/api/v1/version" 90; then
+    dump_startup_diagnostics "PD HTTP endpoint is not ready"
+    return 1
+  fi
+  if ! wait_for_sql "$TIDBX_ULTRA_STARTUP_TIMEOUT_SECONDS"; then
+    dump_startup_diagnostics "SQL endpoint is not ready"
+    return 1
+  fi
+  if ! wait_for_tidb_bootstrap "$TIDBX_ULTRA_STARTUP_TIMEOUT_SECONDS"; then
+    dump_startup_diagnostics "TiDB bootstrap is not ready"
+    return 1
+  fi
+  wait_for_http "http://$TIDB_STATUS_ADDR/status" 60 || true
+}
+
+start_pd() {
+  echo "start_pd is unsupported in tidbx-ultra wrapper" >&2
+  return 1
+}
+
+start_tikv() {
+  echo "start_tikv is unsupported in tidbx-ultra wrapper" >&2
+  return 1
+}
+
+ensure_tikv() {
+  wait_for_http "http://$PD_ADDR/pd/api/v1/cluster/status" 30
+}
+
+start_tidb() {
+  wait_for_sql 60
+}
+
+start_tiflash() {
+  echo "start_tiflash is unsupported in tidbx-ultra wrapper" >&2
+  return 1
+}
+
+kv_outage() {
+  echo "kv_outage is unsupported in tidbx-ultra wrapper" >&2
+  return 1
+}
