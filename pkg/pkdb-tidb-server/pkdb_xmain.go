@@ -345,6 +345,16 @@ func RunTiDBServer(args []string) {
 
 func syncLog() {
 	if err := log.Sync(); err != nil {
+		// In fusion mode (TiDBXMode) the tidb goroutine returning must NOT
+		// exit the process: containers run with stdout as a pipe, so Sync
+		// always fails with a /dev/stdout EINVAL here, and exiting would
+		// truncate the tidbx orchestrator's ordered shutdown sequence
+		// (TiKV stop and PD close still have to run). Log and return
+		// instead; only the standalone tidb-server exits on sync errors.
+		if versioninfo.TiDBXMode {
+			logutil.BgLogger().Warn("sync log failed in fusion mode, continue ordered shutdown", zap.Error(err))
+			return
+		}
 		// Don't complain about /dev/stdout as Fsync will return EINVAL.
 		if pathErr, ok := err.(*fs.PathError); ok {
 			if pathErr.Path == "/dev/stdout" {
