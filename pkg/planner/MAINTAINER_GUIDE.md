@@ -58,6 +58,9 @@ Other planner sharp edges (easy to break accidentally):
 - Planner code that mutates an AST MUST restore it (or operate on a copy);
   leaking mutations changes later planning steps and can corrupt plan-cache
   reuse/binding match behavior.
+- SPFresh scan plans never represent partitions because DDL rejects SPFresh
+  indexes on partitioned tables; do not add generic partition scan state to
+  `PhysicalSPFreshVectorScan`.
 
 Maintainer preflight (write these down before touching plan cache behavior):
 - Which axis are you changing: prepared / non-prepared / instance plan cache?
@@ -383,9 +386,33 @@ Test surfaces:
 
 ## 6. Optimizer Engine Invariants (Volcano vs Cascades)
 
+SPFresh plan types, cloning, explain output, and root-task construction live in
+`core/pkdb_spfresh.go`. Predicate validation and encoding live in
+`core/pkdb_spfresh_filter.go`; distance projection lives in
+`core/pkdb_spfresh_distance_projection.go`. Shared planner files retain the
+dispatch into these helpers.
+
+SPFresh filter pushdown is a root-task-only vector access path. It is eligible
+only when the complete result predicate is TiKV-pushable and every referenced
+column is either declared in `STORING (...)` or derived from an integer row
+handle. Never push only a predicate subset: bounded ANN search followed by SQL
+filtering can otherwise lose valid top-k rows. Predicate origin is not separate
+planner state: a base-column HAVING predicate
+may use SPFresh after generic predicate pushdown, while unsupported aggregate or
+distance expressions still fail the complete-predicate and available-column checks.
+
+`PhysicalSPFreshVectorScan` owns its filter protobuf and column bindings. Any
+physical-plan clone must deep-clone that state even though SPFresh scans are not
+currently plan-cacheable.
+
 TiDB has two planning engines behind a switch (`EnableCascadesPlanner`):
 - Volcano: rule-based logical optimize + cost-based physical selection.
 - Cascades: memo-based normalize/explore/implement.
+
+Cascades does not currently implement the SPFresh admission, filter extraction,
+or `PhysicalSPFreshVectorScan` path. Its generic gather enumeration must exclude
+SPFresh indexes so they cannot be implemented as ordinary TiKV index scans;
+queries planned by Cascades fall back to non-SPFresh access paths.
 
 Invariants:
 - Both engines MUST preserve SQL semantics. Treat divergences as correctness

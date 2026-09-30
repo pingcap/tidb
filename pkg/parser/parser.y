@@ -714,6 +714,7 @@ type likeEscapeSpec struct {
 	status                     "STATUS"
 	stmt                       "STMT"
 	storage                    "STORAGE"
+	storing                    "STORING"
 	strictFormat               "STRICT_FORMAT"
 	stringType                 "STRING"
 	subclassOrigin             "SUBCLASS_ORIGIN"
@@ -6976,6 +6977,12 @@ IndexOptionList:
 				opt1.AddColumnarReplicaOnDemand = opt2.AddColumnarReplicaOnDemand
 			} else if opt2.VectorIndexParam != nil {
 				opt1.VectorIndexParam = opt2.VectorIndexParam
+			} else if len(opt2.SPFreshStoredColumns) > 0 {
+				if len(opt1.SPFreshStoredColumns) > 0 {
+					yylex.AppendError(yylex.Errorf("duplicate STORING clause"))
+				} else {
+					opt1.SPFreshStoredColumns = opt2.SPFreshStoredColumns
+				}
 			} else if opt2.Global {
 				opt1.Global = true
 			}
@@ -7019,6 +7026,17 @@ IndexOption:
 		param := $2
 		$$ = &ast.IndexOption{
 			VectorIndexParam: &param,
+		}
+	}
+|	"STORING" '(' ColumnNameList ')'
+	{
+		cols := $3.([]*ast.ColumnName)
+		storedCols := make([]model.CIStr, 0, len(cols))
+		for _, col := range cols {
+			storedCols = append(storedCols, col.Name)
+		}
+		$$ = &ast.IndexOption{
+			SPFreshStoredColumns: storedCols,
 		}
 	}
 |	IndexInvisible
@@ -7261,6 +7279,7 @@ UnReservedKeyword:
 |	"START"
 |	"STATUS"
 |	"STMT"
+|	"STORING"
 |	"STRING"
 |	"OPEN"
 |	"POINT"

@@ -16,6 +16,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -261,6 +262,14 @@ func (m *MockWriter) WriteRow(_ context.Context, key, idxVal []byte, _ kv.Handle
 	}
 	failpoint.InjectCall("afterMockWriterWriteRow")
 	return nil
+}
+
+// WriteSPFreshBuildRecord implements Writer.WriteSPFreshBuildRecord.
+func (m *MockWriter) WriteSPFreshBuildRecord(ctx context.Context, encodedHandle, vectorPayload, storedPayload []byte) error {
+	payload := append(append([]byte(nil), vectorPayload...), 0, 0, 0, 0)
+	binary.LittleEndian.PutUint32(payload[len(vectorPayload):], uint32(len(storedPayload)))
+	payload = append(payload, storedPayload...)
+	return m.WriteRow(ctx, encodedHandle, payload, nil)
 }
 
 // LockForWrite implements Writer.LockForWrite interface.

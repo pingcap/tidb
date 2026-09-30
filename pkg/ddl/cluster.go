@@ -266,7 +266,7 @@ func tableInfoHasSPFreshVectorIndex(tblInfo *model.TableInfo) bool {
 		return false
 	}
 	for _, idxInfo := range tblInfo.Indices {
-		if isSPFreshVectorIndex(idxInfo) {
+		if idxInfo != nil && idxInfo.IsSPFreshIndex() {
 			return true
 		}
 	}

@@ -875,6 +875,7 @@ type IndexOption struct {
 	Global                     bool
 	AddColumnarReplicaOnDemand int
 	VectorIndexParam           *string
+	SPFreshStoredColumns       []model.CIStr
 }
 
 // IsEmpty is true if only default options are given
@@ -888,6 +889,7 @@ func (n *IndexOption) IsEmpty() bool {
 		n.Global ||
 		n.AddColumnarReplicaOnDemand > 0 ||
 		n.VectorIndexParam != nil ||
+		len(n.SPFreshStoredColumns) > 0 ||
 		n.Visibility != IndexVisibilityDefault {
 		return false
 	}
@@ -944,6 +946,21 @@ func (n *IndexOption) Restore(ctx *format.RestoreCtx) error {
 		}
 		ctx.WriteKeyWord("COMMENT ")
 		ctx.WriteString(n.Comment)
+		hasPrevOption = true
+	}
+
+	if len(n.SPFreshStoredColumns) > 0 {
+		if hasPrevOption {
+			ctx.WritePlain(" ")
+		}
+		ctx.WriteKeyWord("STORING (")
+		for i, col := range n.SPFreshStoredColumns {
+			if i > 0 {
+				ctx.WritePlain(",")
+			}
+			ctx.WriteName(col.O)
+		}
+		ctx.WritePlain(")")
 		hasPrevOption = true
 	}
 

@@ -19,18 +19,15 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/log"
-	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
@@ -59,11 +56,11 @@ var (
 )
 
 const (
-	maxDuplicateBatchSize           = 4 << 20
-	maxResponseBodyLogBytes         = 4 << 10
-	maxSPFreshControlErrorBodyBytes = 4 << 10
-	taskExitsMsg                    = "task exists"
-	taskExceedMaxSizeMsg            = "exceeds max data size"
+	maxDuplicateBatchSize      = 4 << 20
+	maxResponseBodyLogBytes    = 4 << 10
+	maxSPFreshControlBodyBytes = 4 << 10
+	taskExitsMsg               = "task exists"
+	taskExceedMaxSizeMsg       = "exceeds max data size"
 
 	sleepDuration = 3 * time.Second
 	retryCount    = 6000 // 3s * 6000 = 5h
@@ -77,6 +74,16 @@ var (
 		return sleepDuration
 	}
 )
+
+type ownerBoundRequestSender func(
+	context.Context,
+	*http.Client,
+	string,
+	string,
+	[]byte,
+	map[string]string,
+	prometheus.Counter,
+) (*http.Response, error)
 
 var ownerBoundRetryJitter = struct {
 	sync.Mutex
@@ -323,77 +330,22 @@ func sendLongOwnerBoundRequest(ctx context.Context, httpClient *http.Client,
 	return io.ReadAll(resp.Body)
 }
 
-func postSPFreshControlRequest(
+func sendLongOwnerBoundRequestAllowAccepted(
 	ctx context.Context,
 	httpClient *http.Client,
-	workerURL string,
-	clusterID uint64,
-	path string,
-	body []byte,
-	headers map[string]string,
-	operation string,
-) error {
-	if httpClient == nil {
-		return errors.Errorf("spfresh %s requires http client", operation)
-	}
-	addr := strings.TrimSuffix(workerURL, "/")
-	if addr == "" {
-		return errors.Errorf("spfresh %s requires worker URL", operation)
-	}
-
-	url := fmt.Sprintf("%s%s?cluster_id=%d", addr, path, clusterID)
-	resp, err := sendLongOwnerBoundRequestWithRetryWithHeaders(ctx, httpClient, http.MethodPost, url, body, headers, nil)
+	method, url string,
+	data []byte,
+	retryCounter prometheus.Counter,
+) ([]byte, int, error) {
+	resp, err := sendLongOwnerBoundRequestWithRetry(ctx, httpClient, method, url, data, retryCounter)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	if resp.StatusCode == http.StatusOK {
-		_ = resp.Body.Close()
-		return nil
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		return nil, resp.StatusCode, errors.Errorf("failed to send request to remote worker, url: %s, status code: %s", url, resp.Status)
 	}
-	return spfreshControlRequestError(resp, operation)
-}
-
-// SPFreshControlRequestError describes a non-OK SPFresh lifecycle response.
-type SPFreshControlRequestError struct {
-	Operation  string
-	Status     string
-	StatusCode int
-	Body       string
-	cause      error
-}
-
-func (e *SPFreshControlRequestError) Error() string {
-	if e.cause != nil {
-		return e.cause.Error()
-	}
-	if e.Body != "" {
-		return dbterror.ErrIngestFailed.FastGenByArgs(e.Body).Error()
-	}
-	return fmt.Sprintf("failed to %s SPFresh index, status: %s", e.Operation, e.Status)
-}
-
-func (e *SPFreshControlRequestError) Unwrap() error {
-	return e.cause
-}
-
-// Cause returns the underlying TiDB error for pingcap/errors compatibility.
-func (e *SPFreshControlRequestError) Cause() error {
-	return e.cause
-}
-
-func spfreshControlRequestError(resp *http.Response, operation string) error {
-	msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxSPFreshControlErrorBodyBytes))
-	_ = resp.Body.Close()
-	trimmed := strings.TrimSpace(string(msg))
-	var cause error
-	if trimmed != "" {
-		cause = dbterror.ErrIngestFailed.FastGenByArgs(trimmed)
-	}
-	return errors.WithStack(&SPFreshControlRequestError{
-		Operation:  operation,
-		Status:     resp.Status,
-		StatusCode: resp.StatusCode,
-		Body:       trimmed,
-		cause:      cause,
-	})
+	body, err := io.ReadAll(resp.Body)
+	return body, resp.StatusCode, err
 }

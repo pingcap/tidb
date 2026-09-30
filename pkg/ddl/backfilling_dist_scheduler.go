@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/br/pkg/storage"
-	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/disttask/framework/handle"
@@ -34,7 +33,6 @@ import (
 	"github.com/pingcap/tidb/pkg/disttask/framework/scheduler"
 	diststorage "github.com/pingcap/tidb/pkg/disttask/framework/storage"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/backend/external"
 	"github.com/pingcap/tidb/pkg/lightning/backend/local"
 	"github.com/pingcap/tidb/pkg/lightning/config"
@@ -43,7 +41,6 @@ import (
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util/backoff"
-	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
@@ -52,10 +49,17 @@ import (
 // LitBackfillScheduler wraps BaseScheduler.
 type LitBackfillScheduler struct {
 	*scheduler.BaseScheduler
-	d          *ddl
-	GlobalSort bool
-	RemoteSort bool
+	d    *ddl
+	mode backfillTaskMode
 }
+
+type backfillTaskMode uint8
+
+const (
+	backfillTaskModeLocal backfillTaskMode = iota
+	backfillTaskModeGlobalSort
+	backfillTaskModeSPFresh
+)
 
 var _ scheduler.Extension = (*LitBackfillScheduler)(nil)
 
@@ -68,14 +72,22 @@ func newLitBackfillScheduler(ctx context.Context, d *ddl, task *proto.Task, para
 }
 
 // NewBackfillingSchedulerForTest creates a new backfillingSchedulerExt, only used for test now.
-func NewBackfillingSchedulerForTest(d DDL) (scheduler.Extension, error) {
+func NewBackfillingSchedulerForTest(d DDL, task *proto.Task) (scheduler.Extension, error) {
 	ddl, ok := d.(*ddl)
 	if !ok {
 		return nil, errors.New("The getDDL result should be the type of *ddl")
 	}
-	return &LitBackfillScheduler{
-		d: ddl,
-	}, nil
+	var taskMeta BackfillTaskMeta
+	if task != nil {
+		if err := json.Unmarshal(task.Meta, &taskMeta); err != nil {
+			return nil, err
+		}
+	}
+	mode, err := backfillTaskModeFromMeta(&taskMeta)
+	if err != nil {
+		return nil, err
+	}
+	return &LitBackfillScheduler{d: ddl, mode: mode}, nil
 }
 
 // Init implements BaseScheduler interface.
@@ -84,15 +96,10 @@ func (sch *LitBackfillScheduler) Init() (err error) {
 	if err = json.Unmarshal(sch.BaseScheduler.GetTask().Meta, taskMeta); err != nil {
 		return errors.Annotate(err, "unmarshal task meta failed")
 	}
-	if taskMeta.SPFreshBuildRoutePlan != nil {
-		if err := taskMeta.SPFreshBuildRoutePlan.Validate(); err != nil {
-			return errors.Annotate(err, "invalid SPFresh build route plan")
-		}
-		sch.RemoteSort = true
+	sch.mode, err = backfillTaskModeFromMeta(taskMeta)
+	if err != nil {
+		return err
 	}
-	// The SPFresh route plan is the durable routing model. A stale
-	// CloudStorageURI must not send routed SPFresh builds through global sort.
-	sch.GlobalSort = len(taskMeta.CloudStorageURI) > 0 && !sch.RemoteSort
 	sch.BaseScheduler.Extension = sch
 	return sch.BaseScheduler.Init()
 }
@@ -124,6 +131,10 @@ func (sch *LitBackfillScheduler) OnNextSubtasksBatch(
 	if err := json.Unmarshal(task.Meta, &backfillMeta); err != nil {
 		return nil, err
 	}
+	mode, err := backfillTaskModeFromMeta(&backfillMeta)
+	if err != nil {
+		return nil, err
+	}
 	job := &backfillMeta.Job
 	tblInfo, err := getTblInfo(ctx, sch.d, job)
 	if err != nil {
@@ -134,14 +145,19 @@ func (sch *LitBackfillScheduler) OnNextSubtasksBatch(
 	// TODO: use planner.
 	switch nextStep {
 	case proto.BackfillStepReadIndex:
+		if backfillMeta.SPFreshBuildRoutePlan != nil {
+			if err := initializeSPFreshBuild(ctx, sch.d.store, tblInfo, backfillMeta.SPFreshBuildRoutePlan); err != nil {
+				return nil, err
+			}
+		}
 		if tblInfo.Partition != nil {
 			return generatePartitionPlan(ctx, storeWithPD, tblInfo)
 		}
-		return generateNonPartitionPlan(ctx, sch.d, tblInfo, job, backfillMeta.EleIDs, sch.GlobalSort, sch.RemoteSort, len(execIDs), backfillMeta.SPFreshBuildRoutePlan, logger)
+		return generateNonPartitionPlan(ctx, sch.d, tblInfo, job, mode, len(execIDs), logger)
 	case proto.BackfillStepMergeSort:
 		return generateMergePlan(ctx, taskHandle, task, len(execIDs), backfillMeta.CloudStorageURI, logger)
 	case proto.BackfillStepWriteAndIngest:
-		if sch.GlobalSort {
+		if mode == backfillTaskModeGlobalSort {
 			failpoint.Inject("mockWriteIngest", func() {
 				m := &BackfillSubTaskMeta{
 					MetaGroups: []*external.SortedKVMeta{},
@@ -159,7 +175,7 @@ func (sch *LitBackfillScheduler) OnNextSubtasksBatch(
 				backfillMeta.CloudStorageURI,
 				logger)
 		}
-		if sch.RemoteSort {
+		if mode == backfillTaskModeSPFresh {
 			return generateRemoteIngestPlan(ctx, taskHandle, task)
 		}
 		return nil, nil
@@ -168,16 +184,32 @@ func (sch *LitBackfillScheduler) OnNextSubtasksBatch(
 	}
 }
 
+func backfillTaskModeFromMeta(taskMeta *BackfillTaskMeta) (backfillTaskMode, error) {
+	if taskMeta.CloudStorageURI != "" && taskMeta.SPFreshBuildRoutePlan != nil {
+		return backfillTaskModeLocal, errors.New("backfill task cannot use cloud storage and SPFresh build routing together")
+	}
+	if taskMeta.SPFreshBuildRoutePlan != nil {
+		if err := taskMeta.SPFreshBuildRoutePlan.Validate(); err != nil {
+			return backfillTaskModeLocal, errors.Annotate(err, "invalid SPFresh build route plan")
+		}
+		return backfillTaskModeSPFresh, nil
+	}
+	if taskMeta.CloudStorageURI != "" {
+		return backfillTaskModeGlobalSort, nil
+	}
+	return backfillTaskModeLocal, nil
+}
+
 // GetNextStep implements scheduler.Extension interface.
 func (sch *LitBackfillScheduler) GetNextStep(task *proto.TaskBase) proto.Step {
 	switch task.Step {
 	case proto.StepInit:
 		return proto.BackfillStepReadIndex
 	case proto.BackfillStepReadIndex:
-		if sch.GlobalSort {
+		if sch.mode == backfillTaskModeGlobalSort {
 			return proto.BackfillStepMergeSort
 		}
-		if sch.RemoteSort {
+		if sch.mode == backfillTaskModeSPFresh {
 			return proto.BackfillStepWriteAndIngest
 		}
 		return proto.StepDone
@@ -307,11 +339,8 @@ func generateNonPartitionPlan(
 	d *ddl,
 	tblInfo *model.TableInfo,
 	job *model.Job,
-	eleIDs []int64,
-	useCloud bool,
-	useRemoteSort bool,
+	mode backfillTaskMode,
 	nodeCnt int,
-	spfreshRoutePlan *backend.SPFreshBuildRoutePlan,
 	logger *zap.Logger,
 ) (metas [][]byte, err error) {
 	tbl, err := getTable(d.ddlCtx.getAutoIDRequirement(), job.SchemaID, tblInfo)
@@ -328,12 +357,6 @@ func generateNonPartitionPlan(
 		return nil, errors.Trace(err)
 	}
 	if startKey == nil && endKey == nil {
-		if spfreshRoutePlan != nil {
-			return nil, nil
-		}
-		if err := bootstrapEmptySPFreshIndexes(ctx, d.store, tblInfo, job, eleIDs, ver.Ver, logger); err != nil {
-			return nil, errors.Trace(err)
-		}
 		return nil, nil
 	}
 
@@ -364,12 +387,13 @@ func generateNonPartitionPlan(
 			return true, nil
 		}
 
-		regionBatch := CalculateRegionBatch(len(recordRegionMetas), nodeCnt, !useCloud, useRemoteSort)
+		useLocalDisk := mode == backfillTaskModeLocal
+		regionBatch := calculateRegionBatch(len(recordRegionMetas), nodeCnt, useLocalDisk)
 		logger.Info("calculate region batch",
 			zap.Int("totalRegionCnt", len(recordRegionMetas)),
 			zap.Int("regionBatch", regionBatch),
 			zap.Int("instanceCnt", nodeCnt),
-			zap.Bool("useCloud", useCloud),
+			zap.Uint8("mode", uint8(mode)),
 		)
 
 		for i := 0; i < len(recordRegionMetas); i += regionBatch {
@@ -411,80 +435,10 @@ func generateNonPartitionPlan(
 	return subTaskMetas, nil
 }
 
-func bootstrapEmptySPFreshIndexes(
-	ctx context.Context,
-	store kv.Storage,
-	tblInfo *model.TableInfo,
-	job *model.Job,
-	eleIDs []int64,
-	baseSnapshotTS uint64,
-	logger *zap.Logger,
-) (err error) {
-	if job == nil {
-		return errors.New("empty SPFresh bootstrap requires job metadata")
-	}
-	indexInfos, err := resolveBackfillIndexInfos(job.ID, job.TableID, eleIDs, tblInfo.Indices)
-	if err != nil {
-		return err
-	}
-	return bootstrapSkippedSPFreshBackfillIndexes(ctx, store, tblInfo, job, indexInfos, baseSnapshotTS, logger)
-}
-
-func bootstrapSkippedSPFreshBackfillIndexes(
-	ctx context.Context,
-	store kv.Storage,
-	tblInfo *model.TableInfo,
-	job *model.Job,
-	indexInfos []*model.IndexInfo,
-	baseSnapshotTS uint64,
-	logger *zap.Logger,
-) (err error) {
-	indexIDs := collectSPFreshIndexIDsFromIndexInfos(indexInfos)
-	if len(indexIDs) == 0 {
-		return nil
-	}
-	if job == nil {
-		return errors.New("empty SPFresh bootstrap requires job metadata")
-	}
-	if !tidbconfig.EnableRemoteBackend() {
-		return dbterror.ErrUnsupportedIndexType.FastGen("SPFresh vector index requires remote backend; set tikv-api-service-addrs")
-	}
-	workerAddr, err := selectSPFreshBootstrapOwnerForTable(store, tblInfo, indexIDs)
-	if err != nil {
-		return err
-	}
-	failpoint.InjectCall("mockBootstrapEmptySPFreshIndexes", workerAddr, indexIDs, baseSnapshotTS, &err)
-	if err != nil {
-		return err
-	}
-	failpoint.Inject("MockBootstrapEmptySPFreshIndexes", func(val failpoint.Value) {
-		if val.(bool) {
-			failpoint.Return(nil)
-		}
-	})
-	logger.Info("bootstrap empty SPFresh indexes",
-		zap.Int64("job ID", job.ID),
-		zap.Int64("table ID", tblInfo.ID),
-		zap.Int64s("index IDs", indexIDs),
-		zap.Uint64("base snapshot TS", baseSnapshotTS))
-	return bootstrapSPFreshReadyIndexes(
-		ctx,
-		store,
-		workerAddr,
-		tblInfo,
-		indexIDs,
-		baseSnapshotTS,
-	)
-}
-
-// CalculateRegionBatch is exported for test.
-func CalculateRegionBatch(totalRegionCnt int, nodeCnt int, useLocalDisk, useRemoteSort bool) int {
+func calculateRegionBatch(totalRegionCnt int, nodeCnt int, useLocalDisk bool) int {
 	failpoint.Inject("mockRegionBatch", func(val failpoint.Value) {
 		failpoint.Return(val.(int))
 	})
-	if useLocalDisk && useRemoteSort {
-		return max(1, min(4, totalRegionCnt))
-	}
 	var regionBatch int
 	if useLocalDisk {
 		// We want to avoid too may partial imports when using local disk. So we
@@ -509,135 +463,31 @@ func generateRemoteIngestPlan(
 	taskHandle diststorage.TaskHandle,
 	task *proto.Task,
 ) ([][]byte, error) {
-	var readAccumulator spfreshBuildReadAccumulator
-	var mergeErr error
+	var (
+		hasData      bool
+		missingState bool
+	)
 	if err := forEachBackfillSubtaskMeta(ctx, "", taskHandle, task.ID, proto.BackfillStepReadIndex, func(subtask *BackfillSubTaskMeta) {
-		if mergeErr != nil {
+		if subtask.SPFreshBuildHasData == nil {
+			missingState = true
 			return
 		}
-		if subtask.SPFreshBuildRead == nil {
-			return
-		}
-		mergeErr = readAccumulator.add(subtask.SPFreshBuildRead)
+		hasData = hasData || *subtask.SPFreshBuildHasData
 	}); err != nil {
 		return nil, err
 	}
-	if mergeErr != nil {
-		return nil, mergeErr
+	if missingState {
+		return nil, errors.New("SPFresh read-index subtask is missing build data state")
 	}
 
-	meta := &BackfillSubTaskMeta{}
-	if routedRead := readAccumulator.readRef(); routedRead != nil {
-		meta.SPFreshBuildRead = routedRead
-	} else if task != nil && len(task.Meta) > 0 {
-		var taskMeta BackfillTaskMeta
-		if err := json.Unmarshal(task.Meta, &taskMeta); err != nil {
-			return nil, err
-		}
-		routedRead, err := spfreshBuildReadRefFromRoutePlan(taskMeta.SPFreshBuildRoutePlan)
-		if err != nil {
-			return nil, err
-		}
-		meta.SPFreshBuildRead = routedRead
+	meta := &BackfillSubTaskMeta{
+		SPFreshBuildHasData: &hasData,
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return nil, err
 	}
 	return [][]byte{metaBytes}, nil
-}
-
-func spfreshBuildReadRefFromRoutePlan(routePlan *backend.SPFreshBuildRoutePlan) (*SPFreshBuildReadRef, error) {
-	if routePlan == nil {
-		return nil, nil
-	}
-	if err := routePlan.Validate(); err != nil {
-		return nil, err
-	}
-	return &SPFreshBuildReadRef{
-		IndexBuildID:    routePlan.IndexBuildID,
-		KeyspaceID:      routePlan.KeyspaceID,
-		JobID:           routePlan.JobID,
-		PhysicalTableID: routePlan.PhysicalTableID,
-		IndexID:         routePlan.IndexID,
-		BaseSnapshotTS:  routePlan.BaseSnapshotTS,
-	}, nil
-}
-
-type spfreshBuildReadAccumulator struct {
-	read        *SPFreshBuildReadRef
-	shardOwners map[string]SPFreshBuildShardOwner
-}
-
-func (a *spfreshBuildReadAccumulator) add(read *SPFreshBuildReadRef) error {
-	if a.read == nil {
-		clone := *read
-		clone.BuildShards = nil
-		a.read = &clone
-		return a.addShardOwners(read.BuildShards)
-	}
-	if err := validateSPFreshBuildReadRefMetadata(a.read, read); err != nil {
-		return err
-	}
-	if err := a.addShardOwners(read.BuildShards); err != nil {
-		return err
-	}
-	a.read.PutChunks += read.PutChunks
-	a.read.PutBytes += read.PutBytes
-	return nil
-}
-
-func (a *spfreshBuildReadAccumulator) addShardOwners(shards []SPFreshBuildShardOwner) error {
-	if len(shards) == 0 {
-		return nil
-	}
-	if a.shardOwners == nil {
-		a.shardOwners = make(map[string]SPFreshBuildShardOwner, len(shards))
-	}
-	for _, shard := range shards {
-		if existing, ok := a.shardOwners[shard.BuildShardID]; ok {
-			if existing.Owner != shard.Owner ||
-				existing.EndpointOrdinal != shard.EndpointOrdinal {
-				return errors.Errorf(
-					"SPFresh build shard owner metadata invariant violation: shard %s has conflicting owners",
-					shard.BuildShardID)
-			}
-			continue
-		}
-		a.shardOwners[shard.BuildShardID] = shard
-	}
-	return nil
-}
-
-func (a *spfreshBuildReadAccumulator) readRef() *SPFreshBuildReadRef {
-	if a.read == nil {
-		return nil
-	}
-	read := *a.read
-	if len(a.shardOwners) > 0 {
-		read.BuildShards = make([]SPFreshBuildShardOwner, 0, len(a.shardOwners))
-		for _, shard := range a.shardOwners {
-			read.BuildShards = append(read.BuildShards, shard)
-		}
-		backend.SortSPFreshBuildShardOwners(read.BuildShards)
-	}
-	return &read
-}
-
-func validateSPFreshBuildReadRefMetadata(dst, src *SPFreshBuildReadRef) error {
-	if dst.IndexBuildID == src.IndexBuildID &&
-		dst.KeyspaceID == src.KeyspaceID &&
-		dst.JobID == src.JobID &&
-		dst.PhysicalTableID == src.PhysicalTableID &&
-		dst.IndexID == src.IndexID &&
-		dst.BaseSnapshotTS == src.BaseSnapshotTS {
-		return nil
-	}
-	return errors.Errorf(
-		"inconsistent SPFresh routed read-index metadata: %s/%d/%d/%d/%d/%d vs %s/%d/%d/%d/%d/%d",
-		dst.IndexBuildID, dst.KeyspaceID, dst.JobID, dst.PhysicalTableID, dst.IndexID, dst.BaseSnapshotTS,
-		src.IndexBuildID, src.KeyspaceID, src.JobID, src.PhysicalTableID, src.IndexID, src.BaseSnapshotTS,
-	)
 }
 
 func generateGlobalSortIngestPlan(

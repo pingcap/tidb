@@ -131,6 +131,8 @@ func TestIsJobRollbackable(t *testing.T) {
 		{model.ActionDropIndex, model.StateDeleteOnly, false},
 		{model.ActionDropSchema, model.StateDeleteOnly, false},
 		{model.ActionDropColumn, model.StateDeleteOnly, false},
+		{model.ActionAlterVectorIndexParam, model.StateNone, true},
+		{model.ActionAlterVectorIndexParam, model.StateWriteOnly, false},
 	}
 	job := &model.Job{}
 	for _, ca := range cases {

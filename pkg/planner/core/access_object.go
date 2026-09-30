@@ -301,13 +301,6 @@ func (p *PhysicalSPFreshVectorScan) AccessObject() base.AccessObject {
 		tblName = p.TableAsName.O
 	}
 	res.Table = tblName
-	if p.isPartition {
-		pi := p.Table.GetPartitionInfo()
-		if pi != nil {
-			partitionName := pi.GetNameByID(p.physicalTableID)
-			res.Partitions = []string{partitionName}
-		}
-	}
 	if p.Index != nil {
 		index := IndexAccess{
 			Name: p.Index.Name.O,

@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,14 +43,11 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/errormanager"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/metric"
-	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/tikv/client-go/v2/oracle"
 	tikvclient "github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
-	"golang.org/x/sync/singleflight"
 )
 
 /*
@@ -353,19 +349,28 @@ func (b *Backend) OpenEngine(ctx context.Context, cfg *backend.EngineConfig, eng
 	if cfg.RemoteTaskOwner != "" {
 		remoteTaskOwner = cfg.RemoteTaskOwner
 	}
-	if remoteTaskOwner == "" && cfg.SPFreshBuildRouting == nil {
+	isSPFreshBuild := isSPFreshBuildEngineConfig(cfg)
+	if isSPFreshBuild {
+		if cfg.SPFreshBuildRouting == nil {
+			return errors.New("SPFresh build routing is not set")
+		}
+	} else if remoteTaskOwner == "" {
 		return errors.New("remote task owner is not assigned")
 	}
-	physical, logical, err := b.pdCtl.GetPDClient().GetTS(ctx)
-	if err != nil {
-		return err
-	}
-	ts := oracle.ComposeTS(physical, logical)
-
 	loadDataTaskID := genLoadDataTaskID(b.keyspaceID, cfg)
 	tt := taskTypeLoadData
-	if isSPFreshBuildEngineConfig(cfg) {
+	var (
+		ts  uint64
+		err error
+	)
+	if isSPFreshBuild {
 		tt = taskTypeSPFreshBuild
+	} else {
+		physical, logical, err := b.pdCtl.GetPDClient().GetTS(ctx)
+		if err != nil {
+			return err
+		}
+		ts = oracle.ComposeTS(physical, logical)
 	}
 	var retryCounter prometheus.Counter
 	if b.metrics != nil {
@@ -382,26 +387,21 @@ func (b *Backend) OpenEngine(ctx context.Context, cfg *backend.EngineConfig, eng
 		clusterID:      b.pdCtl.GetPDClient().GetClusterID(ctx),
 		writers:        sync.Map{},
 		httpClient:     b.httpClient,
-		backend:        b,
 		taskType:       tt,
 
 		retryCounter:        retryCounter,
 		spfreshBuildRouting: cfg.SPFreshBuildRouting,
-		vectorIndex:         cfg.VectorIndex,
-		vectorColumnID:      cfg.VectorColumnID,
-		baseSnapshotTS:      cfg.BaseSnapshotTS,
 	})
 	engine := e.(*engine)
-	// Existing engines keep their original remote task type; reopening with a
-	// different config is suspicious, but we intentionally avoid mutating the
-	// shared engine state here.
 	if loaded && engine.taskType != tt {
-		b.logger.Warn("engine task type mismatch on reload",
-			zap.String("loadDataTaskID", loadDataTaskID),
-			zap.Uint8("existing", uint8(engine.taskType)),
-			zap.Uint8("new", uint8(tt)))
+		return errors.Errorf(
+			"engine %s task type mismatch: existing %d, new %d",
+			loadDataTaskID,
+			engine.taskType,
+			tt,
+		)
 	}
-	if cfg.ValidCheckpoint {
+	if cfg.ValidCheckpoint && !isSPFreshBuild {
 		exist, err := b.checkTask(ctx, cfg)
 		if err != nil {
 			return err
@@ -413,13 +413,7 @@ func (b *Backend) OpenEngine(ctx context.Context, cfg *backend.EngineConfig, eng
 	}
 
 	if !loaded {
-		if engine.taskType == taskTypeSPFreshBuild {
-			if engine.spfreshBuildRouting == nil {
-				err = b.spfreshBuildInit(ctx, engine, cfg.VectorIndex, cfg.VectorColumnID, cfg.BaseSnapshotTS)
-			} else {
-				err = engine.ensureAllSPFreshBuildShardsInitialized(ctx)
-			}
-		} else {
+		if engine.taskType != taskTypeSPFreshBuild {
 			err = b.loadDataInit(ctx, engine, cfg.EstimatedDataSize)
 		}
 		if err != nil {
@@ -482,128 +476,19 @@ func (b *Backend) loadDataInit(ctx context.Context, engine *engine, dataSize int
 	}
 }
 
-type spfreshIndexRequest struct {
-	BuildID        string   `json:"build_id"`
-	ShardID        string   `json:"shard_id"`
-	ShardIDs       []string `json:"shard_ids"`
-	KeyspaceID     uint32   `json:"keyspace_id"`
-	TableID        int64    `json:"table_id"`
-	IndexID        int64    `json:"index_id"`
-	Dims           uint64   `json:"dims"`
-	DistanceMetric string   `json:"distance_metric"`
-	Seed           uint64   `json:"seed"`
-	VectorColumnID int64    `json:"vector_column_id"`
-	BaseSnapshotTS uint64   `json:"base_snapshot_ts"`
-}
-
-func spfreshDistanceMetricToAPI(metric model.DistanceMetric) (string, error) {
-	switch metric {
-	case model.DistanceMetricL2:
-		return "l2", nil
-	case model.DistanceMetricCosine:
-		return "cosine", nil
-	case model.DistanceMetricInnerProduct:
-		return "inner_product", nil
-	default:
-		return "", errors.Errorf("unknown vector distance metric %q", metric)
-	}
-}
-
-func (b *Backend) spfreshBuildInit(
-	ctx context.Context,
-	engine *engine,
-	vectorIndex *model.VectorIndexInfo,
-	vectorColumnID int64,
-	baseSnapshotTS uint64,
-) error {
-	if vectorIndex == nil {
-		return errors.New("vector index info is not set")
-	}
-	if vectorColumnID <= 0 {
-		return errors.New("vector column id is not set")
-	}
-	if baseSnapshotTS == 0 {
-		return errors.New("spfresh build base snapshot ts is not set")
-	}
-	distMetric, err := spfreshDistanceMetricToAPI(vectorIndex.DistanceMetric)
-	if err != nil {
-		return err
-	}
-	buildID := engine.loadDataTaskID
-	shardID := engine.loadDataTaskID
-	shardIDs := []string{engine.loadDataTaskID}
-	if engine.spfreshBuildRouting != nil {
-		buildID = engine.spfreshBuildRouting.IndexBuildID
-		shardIDs = engine.spfreshBuildRouting.AllShardIDs()
-		if len(shardIDs) == 0 {
-			return errors.New("SPFresh build routing shard IDs are not set")
-		}
-	}
-	body, err := json.Marshal(&spfreshIndexRequest{
-		BuildID:        buildID,
-		ShardID:        shardID,
-		ShardIDs:       shardIDs,
-		KeyspaceID:     b.keyspaceID,
-		TableID:        engine.tbl.ID,
-		IndexID:        int64(engine.engineID),
-		Dims:           vectorIndex.Dimension,
-		DistanceMetric: distMetric,
-		Seed:           0,
-		VectorColumnID: vectorColumnID,
-		BaseSnapshotTS: baseSnapshotTS,
-	})
-	if err != nil {
-		return err
-	}
-
-	headers := map[string]string{
-		"Content-Type": "application/json",
-	}
-	url := fmt.Sprintf("%s/spfresh/build?cluster_id=%d&task_id=%s", engine.addr, engine.clusterID, engine.loadDataTaskID)
-	resp, err := sendLongOwnerBoundRequestWithRetryWithHeaders(ctx, b.httpClient, "POST", url, body, headers, engine.retryCounter)
-	if err != nil {
-		return err
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		msg, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr == nil {
-			if strings.TrimSpace(string(msg)) == taskExitsMsg {
-				b.logger.Info("SPFresh build task already initialized in SPFresh build worker",
-					zap.String("taskID", engine.loadDataTaskID),
-					zap.String("worker addr", engine.addr))
-				return nil
-			}
-			if trimmed := strings.TrimSpace(string(msg)); trimmed != "" {
-				b.logger.Error("failed to init spfresh build task",
-					zap.String("taskID", engine.loadDataTaskID),
-					zap.String("status", resp.Status),
-					zap.ByteString("msg", msg))
-				return dbterror.ErrIngestFailed.FastGenByArgs(trimmed)
-			}
-		}
-		b.logger.Error("failed to init spfresh build task",
-			zap.String("taskID", engine.loadDataTaskID),
-			zap.String("status", resp.Status),
-			zap.ByteString("msg", msg))
-		return ErrInitTask
-	}
-	_ = resp.Body.Close()
-	return nil
-}
-
 // CloseEngine closes backend engine by uuid.
 func (b *Backend) CloseEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) error {
 	engine, err := b.getEngine(engineUUID)
 	if err != nil {
-		exist, err := b.checkTask(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		if !exist {
-			b.logger.Error("task not found in remote", zap.String("loadDataTaskID", genLoadDataTaskID(b.keyspaceID, cfg)))
-			return ErrTaskNotFound
+		if !isSPFreshBuildEngineConfig(cfg) {
+			exist, err := b.checkTask(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			if !exist {
+				b.logger.Error("task not found in remote", zap.String("loadDataTaskID", genLoadDataTaskID(b.keyspaceID, cfg)))
+				return ErrTaskNotFound
+			}
 		}
 		b.logger.Info("not found engine in local, open a new one")
 		err = b.OpenEngine(ctx, cfg, engineUUID)
@@ -639,25 +524,18 @@ func (b *Backend) CloseEngine(ctx context.Context, cfg *backend.EngineConfig, en
 }
 
 func (b *Backend) checkTask(ctx context.Context, cfg *backend.EngineConfig) (bool, error) {
-	taskPath := "/load_data"
-	taskName := "loadData"
 	if isSPFreshBuildEngineConfig(cfg) {
-		taskPath = "/spfresh/build"
-		taskName = "spfreshBuild"
+		return false, errors.New("SPFresh build recovery uses the persisted route plan")
 	}
 	clusterID := b.pdCtl.GetPDClient().GetClusterID(ctx)
 	remoteTaskOwner := b.workerAddr
 	if cfg.RemoteTaskOwner != "" {
 		remoteTaskOwner = cfg.RemoteTaskOwner
 	}
-	return b.checkTaskOnWorker(ctx, genLoadDataTaskID(b.keyspaceID, cfg), clusterID, remoteTaskOwner, taskPath, taskName)
+	return b.checkLoadDataTaskOnWorker(ctx, genLoadDataTaskID(b.keyspaceID, cfg), clusterID, remoteTaskOwner)
 }
 
-func isSPFreshBuildEngineConfig(cfg *backend.EngineConfig) bool {
-	return cfg != nil && cfg.VectorIndex != nil && cfg.VectorIndex.Kind == model.VectorIndexKindSPFresh
-}
-
-func (b *Backend) checkTaskOnWorker(ctx context.Context, taskID string, clusterID uint64, owner, taskPath, taskName string) (bool, error) {
+func (b *Backend) checkLoadDataTaskOnWorker(ctx context.Context, taskID string, clusterID uint64, owner string) (bool, error) {
 	if owner == "" {
 		return false, errors.New("remote task owner is not assigned")
 	}
@@ -668,17 +546,17 @@ func (b *Backend) checkTaskOnWorker(ctx context.Context, taskID string, clusterI
 	}
 	addr := owner
 	for {
-		url := fmt.Sprintf("%s%s?cluster_id=%d&task_id=%s", addr, taskPath, clusterID, taskID)
+		url := fmt.Sprintf("%s/load_data?cluster_id=%d&task_id=%s", addr, clusterID, taskID)
 		resp, err := sendLongOwnerBoundRequestWithRetry(ctx, b.httpClient, "GET", url, nil, retryCounter)
 		if err != nil {
 			return false, err
 		}
 
-		if resp.StatusCode == http.StatusFound && taskPath == "/load_data" {
+		if resp.StatusCode == http.StatusFound {
 			_ = resp.Body.Close()
-			addr = strings.TrimSuffix(resp.Header.Get("Location"), taskPath)
+			addr = strings.TrimSuffix(resp.Header.Get("Location"), "/load_data")
 			b.logger.Info("redirect to remote worker",
-				zap.String("task", taskName),
+				zap.String("task", "loadData"),
 				zap.String("taskID", taskID),
 				zap.String("worker addr", addr))
 			continue
@@ -695,7 +573,7 @@ func (b *Backend) checkTaskOnWorker(ctx context.Context, taskID string, clusterI
 				return false, err
 			}
 			b.logger.Warn("failed to get task",
-				zap.String("task", taskName),
+				zap.String("task", "loadData"),
 				zap.String("status", resp.Status),
 				zap.String("msg", string(msg)))
 			return false, ErrGetTaskState
@@ -705,30 +583,6 @@ func (b *Backend) checkTaskOnWorker(ctx context.Context, taskID string, clusterI
 	}
 }
 
-func (b *Backend) importSPFreshBuildEngine(ctx context.Context, engine *engine) error {
-	start := time.Now()
-	if err := SealSPFreshBuildShard(ctx, b.httpClient, engine.addr, engine.clusterID, engine.loadDataTaskID); err != nil {
-		return err
-	}
-	if err := CommitSPFreshBuildReady(ctx, b.httpClient, engine.addr, engine.clusterID, SPFreshBuildCommitRequest{
-		BuildID:        engine.loadDataTaskID,
-		KeyspaceID:     b.keyspaceID,
-		TableID:        engine.tbl.ID,
-		IndexID:        int64(engine.engineID),
-		BaseSnapshotTS: engine.baseSnapshotTS,
-	}); err != nil {
-		return err
-	}
-
-	engine.spfreshBuildFinished.Store(true)
-	b.logger.Info("SPFresh build finished",
-		zap.String("db", engine.tbl.DB),
-		zap.String("table", engine.tbl.Name),
-		zap.String("taskID", engine.loadDataTaskID),
-		zap.Duration("elapsed", time.Since(start)))
-	return nil
-}
-
 // ImportEngine imports an engine to TiKV.
 func (b *Backend) ImportEngine(ctx context.Context, engineUUID uuid.UUID, regionSplitSize, regionSplitKeys int64) error {
 	engine, err := b.getEngine(engineUUID)
@@ -736,7 +590,7 @@ func (b *Backend) ImportEngine(ctx context.Context, engineUUID uuid.UUID, region
 		return err
 	}
 	if engine.taskType == taskTypeSPFreshBuild {
-		return b.importSPFreshBuildEngine(ctx, engine)
+		return errors.New("SPFresh build import is coordinated by the DDL backfill task")
 	}
 	err = b.loadDataBuild(ctx, engine, regionSplitSize, regionSplitKeys)
 	if err != nil {
@@ -906,115 +760,6 @@ func (b *Backend) loadDataGetStates(ctx context.Context, engine *engine) (*LoadD
 	return state, nil
 }
 
-// SPFreshBuildCommitRequest is the metadata-only SPFresh build commit payload.
-type SPFreshBuildCommitRequest struct {
-	BuildID        string `json:"build_id"`
-	KeyspaceID     uint32 `json:"keyspace_id"`
-	TableID        int64  `json:"table_id"`
-	IndexID        int64  `json:"index_id"`
-	BaseSnapshotTS uint64 `json:"base_snapshot_ts"`
-}
-
-// SealSPFreshBuildShard waits for an SPFresh build task to reach the sealed state.
-func SealSPFreshBuildShard(ctx context.Context, httpClient *http.Client, workerURL string, clusterID uint64, buildShardID string) error {
-	body, err := sendLongSPFreshBuildControlRequest(ctx, httpClient, http.MethodPost, workerURL, clusterID, buildShardID, "seal=true", nil, nil, "seal")
-	if err != nil {
-		return err
-	}
-	return validateSPFreshBuildSealedResponse(body, "seal")
-}
-
-// CommitSPFreshBuildReady publishes Ready metadata for an SPFresh build.
-func CommitSPFreshBuildReady(
-	ctx context.Context,
-	httpClient *http.Client,
-	workerURL string,
-	clusterID uint64,
-	req SPFreshBuildCommitRequest,
-) error {
-	return commitSPFreshBuildReady(ctx, httpClient, workerURL, clusterID, req, sendLongSPFreshBuildCommitRequest)
-}
-
-// CommitSPFreshBuildReadyOnce publishes Ready metadata for a routed SPFresh
-// build without endpoint-local retry. Callers can use
-// IsRetryableSPFreshBuildCommitError to decide whether to try another worker.
-func CommitSPFreshBuildReadyOnce(
-	ctx context.Context,
-	httpClient *http.Client,
-	workerURL string,
-	clusterID uint64,
-	req SPFreshBuildCommitRequest,
-) error {
-	return commitSPFreshBuildReady(ctx, httpClient, workerURL, clusterID, req, sendOneShotSPFreshBuildCommitRequestWithBody)
-}
-
-type spfreshBuildCommitRequester func(
-	context.Context,
-	*http.Client,
-	string,
-	string,
-	uint64,
-	[]byte,
-	map[string]string,
-	string,
-) ([]byte, error)
-
-func commitSPFreshBuildReady(
-	ctx context.Context,
-	httpClient *http.Client,
-	workerURL string,
-	clusterID uint64,
-	req SPFreshBuildCommitRequest,
-	sendRequest spfreshBuildCommitRequester,
-) error {
-	if req.BuildID == "" {
-		return errors.New("SPFresh build commit build ID is not set")
-	}
-	if req.BaseSnapshotTS == 0 {
-		return errors.New("SPFresh build commit base snapshot ts is not set")
-	}
-	body, err := json.Marshal(&req)
-	if err != nil {
-		return err
-	}
-	respBody, err := sendRequest(ctx, httpClient, http.MethodPost, workerURL, clusterID, body, map[string]string{
-		"Content-Type": "application/json",
-	}, "commit")
-	if err != nil {
-		return err
-	}
-	return validateSPFreshBuildReadyResponse(respBody, "commit")
-}
-
-// DeleteSPFreshBuildShard deletes a routed SPFresh build shard task.
-func DeleteSPFreshBuildShard(ctx context.Context, httpClient *http.Client, workerURL string, clusterID uint64, buildShardID string) error {
-	_, err := sendShortSPFreshBuildControlRequest(ctx, httpClient, http.MethodDelete, workerURL, clusterID, buildShardID, "", nil, nil, "delete")
-	return err
-}
-
-// DeleteSPFreshBuildTasksByPrefix deletes routed SPFresh build shard tasks
-// whose task IDs have the given prefix.
-func DeleteSPFreshBuildTasksByPrefix(ctx context.Context, httpClient *http.Client, workerURL string, clusterID uint64, taskIDPrefix string) error {
-	if taskIDPrefix == "" {
-		return errors.New("SPFresh build task ID prefix is not set")
-	}
-	_, err := sendShortSPFreshBuildControlRequest(ctx, httpClient, http.MethodDelete, workerURL, clusterID, taskIDPrefix, "task_id_prefix="+url.QueryEscape(taskIDPrefix), nil, nil, "delete_by_prefix")
-	return err
-}
-
-func (b *Backend) spfreshBuildGetStates(ctx context.Context, engine *engine) (*TaskStates, error) {
-	url := fmt.Sprintf("%s/spfresh/build?cluster_id=%d&task_id=%s", engine.addr, engine.clusterID, engine.loadDataTaskID)
-	data, err := sendLongOwnerBoundRequest(ctx, b.httpClient, "GET", url, nil, engine.retryCounter)
-	if err != nil {
-		return nil, err
-	}
-	state := new(TaskStates)
-	if err := json.Unmarshal(data, state); err != nil {
-		return nil, err
-	}
-	return state, nil
-}
-
 // CleanupEngine cleanup the engine and reclaim the space.
 func (b *Backend) CleanupEngine(ctx context.Context, engineUUID uuid.UUID) error {
 	engine, err := b.getEngine(engineUUID)
@@ -1022,7 +767,7 @@ func (b *Backend) CleanupEngine(ctx context.Context, engineUUID uuid.UUID) error
 		return err
 	}
 	if engine.taskType == taskTypeSPFreshBuild {
-		return b.spfreshBuildCleanUp(ctx, engine)
+		return nil
 	}
 	return b.loadDataCleanUp(ctx, engine)
 }
@@ -1030,28 +775,6 @@ func (b *Backend) CleanupEngine(ctx context.Context, engineUUID uuid.UUID) error
 func (b *Backend) loadDataCleanUp(ctx context.Context, engine *engine) error {
 	url := fmt.Sprintf("%s/load_data?cluster_id=%d&task_id=%s", engine.addr, engine.clusterID, engine.loadDataTaskID)
 	_, err := sendLongOwnerBoundRequest(ctx, b.httpClient, "DELETE", url, nil, engine.retryCounter)
-	return err
-}
-
-func (b *Backend) spfreshBuildCleanUp(ctx context.Context, engine *engine) error {
-	if engine.spfreshBuildFinished.Load() {
-		b.logger.Info("preserve finished SPFresh build task for restart recovery",
-			zap.String("taskID", engine.loadDataTaskID))
-		return nil
-	}
-
-	states, err := b.spfreshBuildGetStates(ctx, engine)
-	if err != nil {
-		return err
-	}
-	if states.Finished || strings.EqualFold(states.Status, "finished") {
-		b.logger.Info("preserve finished SPFresh build task for restart recovery",
-			zap.String("taskID", engine.loadDataTaskID))
-		return nil
-	}
-
-	url := fmt.Sprintf("%s/spfresh/build?cluster_id=%d&task_id=%s", engine.addr, engine.clusterID, engine.loadDataTaskID)
-	_, err = sendLongOwnerBoundRequest(ctx, b.httpClient, "DELETE", url, nil, engine.retryCounter)
 	return err
 }
 
@@ -1091,7 +814,7 @@ func (b *Backend) ResetEngine(ctx context.Context, engineUUID uuid.UUID) error {
 
 // LocalWriter obtains a thread-local EngineWriter for writing rows into the given engine.
 func (b *Backend) LocalWriter(ctx context.Context, cfg *backend.LocalWriterConfig, engineUUID uuid.UUID) (backend.EngineWriter, error) {
-	engine, err := b.getEngine(engineUUID)
+	openedEngine, err := b.getEngine(engineUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -1099,28 +822,50 @@ func (b *Backend) LocalWriter(ctx context.Context, cfg *backend.LocalWriterConfi
 	if cfg != nil {
 		writerSlot = cfg.SPFreshWriterSlot
 	}
-	if engine.spfreshBuildRouting != nil && writerSlot <= 0 {
+	if openedEngine.taskType == taskTypeSPFreshBuild && writerSlot <= 0 {
 		return nil, errors.Errorf("SPFresh build writer slot must be positive, got %d", writerSlot)
 	}
 	writer := &writer{
-		e:                 engine,
-		spfreshWriterSlot: writerSlot,
-		keyspace:          b.keyspace,
+		e:        openedEngine,
+		keyspace: b.keyspace,
 	}
-	if engine.spfreshBuildRouting == nil {
+	if openedEngine.taskType == taskTypeSPFreshBuild {
+		route, err := openedEngine.spfreshBuildRouting.RouteForWriterSlot(writerSlot)
+		if err != nil {
+			return nil, err
+		}
+		senderID, err := b.allocateSenderID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cache, err := newChunkCache(route.BuildShardID, senderID, b.chunkCacheDir, b.chunkCacheInMem)
+		if err != nil {
+			return nil, err
+		}
+		shardEngine := &engine{
+			logger:         openedEngine.logger.With(zap.String("buildShardID", route.BuildShardID), zap.String("worker addr", route.Owner)),
+			loadDataTaskID: route.BuildShardID,
+			taskType:       taskTypeSPFreshBuild,
+			addr:           route.Owner,
+			clusterID:      openedEngine.clusterID,
+			httpClient:     openedEngine.httpClient,
+			retryCounter:   openedEngine.retryCounter,
+		}
+		writer.chunkSender = newChunkSender(openedEngine.ctx, senderID, shardEngine, cache)
+	} else {
 		// If lightning pod is restarted, there is no guarantee that the chunk generated is same as before, so we need to
 		// allocate a new sender id instead of using writer's id.
 		senderID, err := b.allocateSenderID(ctx)
 		if err != nil {
 			return nil, err
 		}
-		cache, err := newChunkCache(engine.loadDataTaskID, senderID, b.chunkCacheDir, b.chunkCacheInMem)
+		cache, err := newChunkCache(openedEngine.loadDataTaskID, senderID, b.chunkCacheDir, b.chunkCacheInMem)
 		if err != nil {
 			return nil, err
 		}
-		writer.chunkSender = newChunkSender(ctx, senderID, engine, cache)
+		writer.chunkSender = newChunkSender(ctx, senderID, openedEngine, cache)
 	}
-	engine.writers.Store(writer, struct{}{})
+	openedEngine.writers.Store(writer, struct{}{})
 	return writer, nil
 }
 
@@ -1144,17 +889,10 @@ type engine struct {
 	addr           string
 	clusterID      uint64
 
-	httpClient           *http.Client
-	backend              *Backend
-	retryCounter         prometheus.Counter
-	importedKVs          atomic.Int64
-	spfreshBuildFinished atomic.Bool
-	spfreshBuildRouting  *backend.SPFreshBuildRoutingConfig
-	spfreshBuildInitOnce singleflight.Group
-	spfreshBuildInitDone sync.Map
-	vectorIndex          *model.VectorIndexInfo
-	vectorColumnID       int64
-	baseSnapshotTS       uint64
+	httpClient          *http.Client
+	retryCounter        prometheus.Counter
+	importedKVs         atomic.Int64
+	spfreshBuildRouting *backend.SPFreshBuildRoutingConfig
 }
 
 func (e *engine) flush(ctx context.Context) error {
@@ -1181,52 +919,28 @@ type writer struct {
 	chunkSender *chunkSender
 	lastChunkID uint64
 
-	spfreshWriterSlot int
-	shardSender       *spfreshBuildShardSender
-	buf               []byte
-	keyspace          []byte
-}
-
-type spfreshBuildShardSender struct {
-	buildShardID string
-	owner        string
-	sender       *chunkSender
-	lastChunkID  uint64
+	buf      []byte
+	keyspace []byte
 }
 
 const (
-	batchSize int = 8 * 1024 * 1024
+	batchSize = 8 * 1024 * 1024
 )
-
-func (w *writer) appendSPFreshBuildPair(lenBuf []byte, pair common.KvPair) error {
-	if len(pair.Key) > (1<<16 - 1) {
-		return errors.Errorf("spfresh build handle length %d exceeds max uint16", len(pair.Key))
-	}
-	binary.LittleEndian.PutUint16(lenBuf[:2], uint16(len(pair.Key)))
-	w.buf = append(w.buf, lenBuf[:2]...)
-	w.buf = append(w.buf, pair.Key...)
-	w.buf = append(w.buf, pair.Val...)
-	return nil
-}
 
 func (w *writer) AppendRows(
 	ctx context.Context,
 	columnNames []string,
 	rows encode.Rows,
 ) error {
+	if w.e.taskType == taskTypeSPFreshBuild {
+		return errors.New("SPFresh build engines require AppendSPFreshBuildRecord")
+	}
 	kvs := kv.Rows2KvPairs(rows)
 	if len(kvs) == 0 {
 		return nil
 	}
 	var lenBuf [4]byte
 	for _, pair := range kvs {
-		if w.e.taskType == taskTypeSPFreshBuild {
-			if err := w.appendSPFreshBuildPair(lenBuf[:], pair); err != nil {
-				return err
-			}
-			continue
-		}
-
 		binary.LittleEndian.PutUint16(lenBuf[:2], uint16(len(pair.Key)+len(w.keyspace)))
 		w.buf = append(w.buf, lenBuf[:2]...)
 		w.buf = append(w.buf, w.keyspace...)
@@ -1249,8 +963,19 @@ func (w *writer) addChunk(ctx context.Context) error {
 		// nothing to do
 		return nil
 	}
-	if w.e.taskType == taskTypeSPFreshBuild && w.e.spfreshBuildRouting != nil {
-		return w.addSPFreshBuildChunk(ctx)
+	if w.e.taskType == taskTypeSPFreshBuild {
+		data := w.buf
+		w.buf = nil
+		chunkID, err := w.chunkSender.putOwnedChunk(ctx, data)
+		if err != nil {
+			return err
+		}
+		// FinishSPFreshBuild observes this only after every sender flushes
+		// successfully, so recording the queued chunk here cannot turn a
+		// failed build into a non-empty successful build.
+		w.e.spfreshBuildRouting.MarkHasData()
+		w.lastChunkID = chunkID
+		return nil
 	}
 
 	chunkID, err := w.chunkSender.putChunk(ctx, w.buf)
@@ -1263,165 +988,16 @@ func (w *writer) addChunk(ctx context.Context) error {
 	return nil
 }
 
-func (w *writer) addSPFreshBuildChunk(ctx context.Context) error {
-	routing := w.e.spfreshBuildRouting
-	route, err := routing.RouteForWriterSlot(w.spfreshWriterSlot)
-	if err != nil {
-		return err
-	}
-
-	shardSender, err := w.getSPFreshBuildShardSender(ctx, route)
-	if err != nil {
-		return err
-	}
-	chunkBytes := len(w.buf)
-	chunkID, err := shardSender.sender.putChunkWithCallback(ctx, w.buf, func() {
-		routing.RecordUsedShard(route)
-		routing.PutStats.Add(int64(chunkBytes))
-	})
-	if err != nil {
-		return err
-	}
-	shardSender.lastChunkID = chunkID
-	w.buf = w.buf[:0]
-	return nil
-}
-
-func (w *writer) getSPFreshBuildShardSender(ctx context.Context, route backend.SPFreshBuildShardOwner) (*spfreshBuildShardSender, error) {
-	if w.shardSender != nil {
-		if w.shardSender.buildShardID != route.BuildShardID || w.shardSender.owner != route.Owner {
-			return nil, errors.Errorf(
-				"SPFresh build writer slot %d route changed from %s/%s to %s/%s",
-				w.spfreshWriterSlot,
-				w.shardSender.buildShardID,
-				w.shardSender.owner,
-				route.BuildShardID,
-				route.Owner,
-			)
-		}
-		return w.shardSender, nil
-	}
-
-	if err := w.e.ensureSPFreshBuildShardInitialized(ctx, route); err != nil {
-		return nil, err
-	}
-
-	senderID, err := w.e.backend.allocateSenderID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	cache, err := newChunkCache(route.BuildShardID, senderID, w.e.backend.chunkCacheDir, w.e.backend.chunkCacheInMem)
-	if err != nil {
-		return nil, err
-	}
-	shardEngine := w.e.spfreshBuildShardEngine(route.BuildShardID, route.Owner)
-
-	shardSender := &spfreshBuildShardSender{
-		buildShardID: route.BuildShardID,
-		owner:        route.Owner,
-		sender:       newChunkSender(w.e.ctx, senderID, shardEngine, cache),
-	}
-	w.shardSender = shardSender
-	return shardSender, nil
-}
-
-func (e *engine) ensureSPFreshBuildShardInitialized(ctx context.Context, route backend.SPFreshBuildShardOwner) error {
-	initialized, err := e.isSPFreshBuildShardInitialized(route)
-	if initialized || err != nil {
-		return err
-	}
-
-	ch := e.spfreshBuildInitOnce.DoChan(route.BuildShardID, func() (any, error) {
-		initialized, err := e.isSPFreshBuildShardInitialized(route)
-		if initialized || err != nil {
-			return nil, err
-		}
-
-		shardEngine := e.spfreshBuildShardEngine(route.BuildShardID, route.Owner)
-		if err := e.backend.spfreshBuildInit(e.ctx, shardEngine, e.vectorIndex, e.vectorColumnID, e.baseSnapshotTS); err != nil {
-			return nil, err
-		}
-		e.spfreshBuildInitDone.Store(route.BuildShardID, route.Owner)
-		return nil, nil
-	})
-
-	select {
-	case result := <-ch:
-		if result.Err != nil {
-			return result.Err
-		}
-		_, err := e.isSPFreshBuildShardInitialized(route)
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (e *engine) ensureAllSPFreshBuildShardsInitialized(ctx context.Context) error {
-	if e.spfreshBuildRouting == nil {
-		return nil
-	}
-	for _, route := range e.spfreshBuildRouting.AllBuildShardOwners() {
-		if err := e.ensureSPFreshBuildShardInitialized(ctx, route); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (e *engine) isSPFreshBuildShardInitialized(route backend.SPFreshBuildShardOwner) (bool, error) {
-	owner, ok := e.spfreshBuildInitDone.Load(route.BuildShardID)
-	if !ok {
-		return false, nil
-	}
-	if owner != route.Owner {
-		return true, errors.Errorf("SPFresh build shard %s owner changed from %s to %s", route.BuildShardID, owner, route.Owner)
-	}
-	return true, nil
-}
-
-func (e *engine) spfreshBuildShardEngine(buildShardID, owner string) *engine {
-	return &engine{
-		ctx:                 e.ctx,
-		logger:              e.logger.With(zap.String("buildShardID", buildShardID), zap.String("worker addr", owner)),
-		loadDataTaskID:      buildShardID,
-		engineID:            e.engineID,
-		taskType:            taskTypeSPFreshBuild,
-		ts:                  e.ts,
-		tbl:                 e.tbl,
-		addr:                owner,
-		clusterID:           e.clusterID,
-		writers:             sync.Map{},
-		httpClient:          e.httpClient,
-		backend:             e.backend,
-		retryCounter:        e.retryCounter,
-		spfreshBuildRouting: e.spfreshBuildRouting,
-	}
-}
-
 func (w *writer) flush(ctx context.Context) error {
 	if err := w.addChunk(ctx); err != nil {
 		return err
 	}
-	if w.e.taskType == taskTypeSPFreshBuild && w.e.spfreshBuildRouting != nil {
-		return w.flushSPFreshBuildShards(ctx)
-	}
 	return w.chunkSender.flush(ctx)
-}
-
-func (w *writer) flushSPFreshBuildShards(ctx context.Context) error {
-	if w.shardSender == nil {
-		return nil
-	}
-	return w.shardSender.sender.flush(ctx)
 }
 
 func (w *writer) IsSynced() bool {
 	if len(w.buf) != 0 {
 		return false
-	}
-	if w.e.taskType == taskTypeSPFreshBuild && w.e.spfreshBuildRouting != nil {
-		return w.Flushed()
 	}
 	return w.lastChunkID <= w.chunkSender.getFlushedChunkID()
 }
@@ -1438,22 +1014,10 @@ func (w *writer) Close(ctx context.Context) (backend.ChunkFlushStatus, error) {
 }
 
 func (w *writer) Flushed() bool {
-	if w.e.taskType == taskTypeSPFreshBuild && w.e.spfreshBuildRouting != nil {
-		if w.shardSender == nil {
-			return true
-		}
-		return w.shardSender.lastChunkID <= w.shardSender.sender.getFlushedChunkID()
-	}
 	return w.lastChunkID <= w.chunkSender.getFlushedChunkID()
 }
 
 func (w *writer) closeChunkSenders() error {
-	if w.e.taskType == taskTypeSPFreshBuild && w.e.spfreshBuildRouting != nil {
-		if w.shardSender == nil {
-			return nil
-		}
-		return w.shardSender.sender.close()
-	}
 	if w.chunkSender == nil {
 		return nil
 	}

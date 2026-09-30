@@ -856,6 +856,7 @@ var tokenMap = map[string]int{
 	"STMT":                           stmt,
 	"STORAGE":                        storage,
 	"STORED":                         stored,
+	"STORING":                        storing,
 	"STRAIGHT_JOIN":                  straightJoin,
 	"STRICT":                         strict,
 	"STRICT_FORMAT":                  strictFormat,

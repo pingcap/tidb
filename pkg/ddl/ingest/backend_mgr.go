@@ -72,8 +72,6 @@ type BackendCtxBuilder struct {
 	useRemote                 bool
 	hasUnique                 bool
 	adjustedWorkerConcurrency int
-	spfreshReadOrdinalSet     bool
-	spfreshReadOrdinal        int64
 	spfreshBuildRoutePlan     *backend.SPFreshBuildRoutePlan
 }
 
@@ -106,14 +104,6 @@ func (b *BackendCtxBuilder) WithRemoteBackend(hasUnique bool, adjustedWorkerConc
 	b.useRemote = true
 	b.hasUnique = hasUnique
 	b.adjustedWorkerConcurrency = adjustedWorkerConcurrency
-	return b
-}
-
-// WithSPFreshReadSubtaskOrdinal sets the stable read-index subtask ordinal for
-// routed SPFresh build PUT chunks.
-func (b *BackendCtxBuilder) WithSPFreshReadSubtaskOrdinal(ordinal int64) *BackendCtxBuilder {
-	b.spfreshReadOrdinalSet = true
-	b.spfreshReadOrdinal = ordinal
 	return b
 }
 
@@ -208,9 +198,7 @@ func (b *BackendCtxBuilder) Build(cfg *local.BackendConfig, bd *local.Backend) (
 
 	bCtx := newBackendContext(ctx, job.ID, be, lcfg, rcfg,
 		defaultImportantVariables, LitMemRoot, b.etcdClient, job.RealStartTS, b.importTS, uint32(store.GetCodec().GetKeyspaceID()), cpMgr, remoteTaskOwnerStore, ownsBackend)
-	bCtx.spfreshReadOrdinalSet = b.spfreshReadOrdinalSet
-	bCtx.spfreshReadOrdinal = b.spfreshReadOrdinal
-	bCtx.spfreshBuildRoutePlan = b.spfreshBuildRoutePlan.Clone()
+	bCtx.spfreshBuildRoutePlan = b.spfreshBuildRoutePlan
 
 	LitDiskRoot.Add(job.ID, bCtx)
 	BackendCounterForTest.Add(1)

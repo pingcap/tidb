@@ -742,16 +742,18 @@ func GetAlterIndexVisibilityArgs(job *Job) (*AlterIndexVisibilityArgs, error) {
 
 // AlterVectorIndexParamArgs is the arguments for ActionAlterVectorIndexParam ddl.
 type AlterVectorIndexParamArgs struct {
-	IndexName    pmodel.CIStr               `json:"index_name,omitempty"`
-	SearchConfig *SPFreshVectorSearchConfig `json:"search_config,omitempty"`
+	IndexName       pmodel.CIStr               `json:"index_name,omitempty"`
+	SearchConfig    *SPFreshVectorSearchConfig `json:"search_config,omitempty"`
+	RuntimeExpected SPFreshVectorRuntimeConfig `json:"runtime_expected"`
+	RuntimeDesired  SPFreshVectorRuntimeConfig `json:"runtime_desired"`
 }
 
 func (a *AlterVectorIndexParamArgs) getArgsV1(*Job) []any {
-	return []any{a.IndexName, a.SearchConfig}
+	panic("ActionAlterVectorIndexParam requires JobVersion2")
 }
 
 func (a *AlterVectorIndexParamArgs) decodeV1(job *Job) error {
-	return errors.Trace(job.decodeArgs(&a.IndexName, &a.SearchConfig))
+	panic("ActionAlterVectorIndexParam requires JobVersion2")
 }
 
 // GetAlterVectorIndexParamArgs gets the args for AlterVectorIndexParam ddl.

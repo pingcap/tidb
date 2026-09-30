@@ -50,9 +50,10 @@ func GetMemTotalIgnoreErr() uint64 {
 func MemTotalNormal() (uint64, error) {
 	total, t := memLimit.get()
 	if time.Since(t) < 60*time.Second {
-		return total, nil
+		return applyMemTotalLimit(total), nil
 	}
-	return memTotalNormal()
+	total, err := memTotalNormal()
+	return applyMemTotalLimit(total), err
 }
 
 func memTotalNormal() (uint64, error) {
@@ -111,7 +112,7 @@ var serverMemUsage *memInfoCache
 func MemTotalCGroup() (uint64, error) {
 	memo, t := memLimit.get()
 	if time.Since(t) < 60*time.Second {
-		return memo, nil
+		return applyMemTotalLimit(memo), nil
 	}
 	memo, err := cgroup.GetMemoryLimit()
 	if err != nil {
@@ -123,7 +124,7 @@ func MemTotalCGroup() (uint64, error) {
 	}
 	memo = min(v.Total, memo)
 	memLimit.set(memo, time.Now())
-	return memo, nil
+	return applyMemTotalLimit(memo), nil
 }
 
 // MemUsedCGroup returns the total used amount of RAM on this system in container environment.

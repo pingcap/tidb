@@ -19,6 +19,7 @@ import (
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
+
 	// make sure mock.MockInfoschema is initialized to make sure the test pass
 	_ "github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -170,11 +171,15 @@ func NewCopContextSingleIndex(
 	idxInfo *model.IndexInfo,
 	requestSource string,
 ) (*CopContextSingleIndex, error) {
-	base, err := NewCopContextBase(exprCtx, distSQLCtx, pushDownFlags, tblInfo, idxInfo.Columns, requestSource)
+	usedIdxCols, err := indexColumnsForSPFreshProjection(idxInfo, tblInfo)
 	if err != nil {
 		return nil, err
 	}
-	idxOffsets := resolveIndicesForIndex(base.ExprColumnInfos, idxInfo, tblInfo)
+	base, err := NewCopContextBase(exprCtx, distSQLCtx, pushDownFlags, tblInfo, usedIdxCols, requestSource)
+	if err != nil {
+		return nil, err
+	}
+	idxOffsets := resolveIndicesForIndexColumns(base.ExprColumnInfos, usedIdxCols, tblInfo)
 	return &CopContextSingleIndex{
 		CopContextBase:      base,
 		idxInfo:             idxInfo,
@@ -207,13 +212,19 @@ func NewCopContextMultiIndex(
 	requestSource string,
 ) (*CopContextMultiIndex, error) {
 	approxColLen := 0
+	usedIdxCols := make([][]*model.IndexColumn, 0, len(allIdxInfo))
 	for _, idxInfo := range allIdxInfo {
-		approxColLen += len(idxInfo.Columns)
+		idxCols, err := indexColumnsForSPFreshProjection(idxInfo, tblInfo)
+		if err != nil {
+			return nil, err
+		}
+		usedIdxCols = append(usedIdxCols, idxCols)
+		approxColLen += len(idxCols)
 	}
 	distinctOffsets := make(map[int]struct{}, approxColLen)
 	allIdxCols := make([]*model.IndexColumn, 0, approxColLen)
-	for _, idxInfo := range allIdxInfo {
-		for _, idxCol := range idxInfo.Columns {
+	for _, idxCols := range usedIdxCols {
+		for _, idxCol := range idxCols {
 			if _, found := distinctOffsets[idxCol.Offset]; !found {
 				distinctOffsets[idxCol.Offset] = struct{}{}
 				allIdxCols = append(allIdxCols, idxCol)
@@ -227,8 +238,8 @@ func NewCopContextMultiIndex(
 	}
 
 	idxOffsets := make([][]int, 0, len(allIdxInfo))
-	for _, idxInfo := range allIdxInfo {
-		idxOffsets = append(idxOffsets, resolveIndicesForIndex(base.ExprColumnInfos, idxInfo, tblInfo))
+	for _, idxCols := range usedIdxCols {
+		idxOffsets = append(idxOffsets, resolveIndicesForIndexColumns(base.ExprColumnInfos, idxCols, tblInfo))
 	}
 	return &CopContextMultiIndex{
 		CopContextBase:      base,
@@ -289,13 +300,13 @@ func fillUsedColumns(
 	return usedCols, nil
 }
 
-func resolveIndicesForIndex(
+func resolveIndicesForIndexColumns(
 	outputCols []*expression.Column,
-	idxInfo *model.IndexInfo,
+	idxCols []*model.IndexColumn,
 	tblInfo *model.TableInfo,
 ) []int {
-	offsets := make([]int, 0, len(idxInfo.Columns))
-	for _, idxCol := range idxInfo.Columns {
+	offsets := make([]int, 0, len(idxCols))
+	for _, idxCol := range idxCols {
 		hid := tblInfo.Columns[idxCol.Offset].ID
 		for j, col := range outputCols {
 			if col.ID == hid {

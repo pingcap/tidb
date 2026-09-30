@@ -75,30 +75,17 @@ func (bc *litBackendCtx) Register(indexIDs []int64, uniques []bool, tbl table.Ta
 
 	for i, indexID := range indexIDs {
 		cfg := generateLocalEngineConfig(bc.GetImportTS(), tableID, bc.jobID, indexID)
-		if idxInfo := model.FindIndexInfoByID(tbl.Meta().Indices, indexID); idxInfo != nil && idxInfo.IsSPFreshIndex() {
+		idxInfo := model.FindIndexInfoByID(tbl.Meta().Indices, indexID)
+		if idxInfo != nil && idxInfo.IsSPFreshIndex() {
 			if _, ok := bc.backend.(*remote.Backend); !ok {
 				return nil, errors.New("SPFresh index ingest requires remote backend")
 			}
-			if len(idxInfo.Columns) != 1 {
-				return nil, errors.Errorf("spfresh vector index should have exactly 1 column, got %d", len(idxInfo.Columns))
-			}
-			colOffset := idxInfo.Columns[0].Offset
-			if colOffset < 0 || colOffset >= len(tbl.Meta().Columns) {
-				return nil, errors.Errorf("spfresh vector index column offset out of range: %d", colOffset)
-			}
-			cfg.VectorIndex = idxInfo.VectorInfo
-			cfg.VectorColumnID = tbl.Meta().Columns[colOffset].ID
-			cfg.BaseSnapshotTS = bc.initTS
-			if bc.spfreshReadOrdinalSet {
-				if bc.spfreshBuildRoutePlan == nil {
-					return nil, errors.New("SPFresh build route plan is not set")
-				}
-				if err := bc.assignSPFreshBuildRouting(cfg); err != nil {
-					return nil, err
-				}
+			cfg.TableInfo.Core = tbl.Meta()
+			if err := bc.assignSPFreshBuildRouting(cfg); err != nil {
+				return nil, err
 			}
 		}
-		if _, ok := bc.backend.(*remote.Backend); ok && cfg.SPFreshBuildRouting == nil {
+		if _, ok := bc.backend.(*remote.Backend); ok && (idxInfo == nil || !idxInfo.IsSPFreshIndex()) {
 			if err := bc.assignRemoteTaskOwner(cfg); err != nil {
 				return nil, err
 			}
@@ -158,12 +145,7 @@ func (bc *litBackendCtx) assignSPFreshBuildRouting(cfg *backend.EngineConfig) er
 	if routePlan == nil {
 		return errors.New("SPFresh build route plan is not set")
 	}
-	stats := &backend.SPFreshBuildPutStats{}
-	routing, err := backend.NewSPFreshBuildRoutingConfig(
-		routePlan,
-		bc.spfreshReadOrdinal,
-		stats,
-	)
+	routing, err := backend.NewSPFreshBuildRoutingConfig(routePlan)
 	if err != nil {
 		return err
 	}
@@ -171,53 +153,28 @@ func (bc *litBackendCtx) assignSPFreshBuildRouting(cfg *backend.EngineConfig) er
 		routePlan.JobID != cfg.TaskID ||
 		routePlan.PhysicalTableID != cfg.TableInfo.ID ||
 		routePlan.IndexID != int64(cfg.EngineID) ||
-		routePlan.BaseSnapshotTS != cfg.BaseSnapshotTS ||
-		routing.IndexBuildID != backend.SPFreshIndexBuildID(bc.remoteTaskKeyspaceID, cfg.TaskID, cfg.TableInfo.ID, int64(cfg.EngineID)) {
-		return errors.Errorf("SPFresh build route plan %s does not match engine identity", routing.IndexBuildID)
+		routePlan.BaseSnapshotTS != bc.initTS {
+		return errors.Errorf("SPFresh build route plan %s does not match engine identity", routePlan.IndexBuildID())
 	}
 	cfg.SPFreshBuildRouting = routing
 	return nil
 }
 
-func (bc *litBackendCtx) SPFreshBuildReadSummaryForIndex(indexID int64) (SPFreshBuildReadSummary, bool) {
-	if summary, ok := bc.spfreshReadSummaries[indexID]; ok {
-		return summary, true
+// FinishSPFreshBuild closes the routed engine and reports whether any build
+// chunk was accepted.
+func (bc *litBackendCtx) FinishSPFreshBuild() (bool, error) {
+	if bc.spfreshBuildRoutePlan == nil {
+		return false, errors.New("SPFresh build route plan is not set")
 	}
-	return bc.spfreshBuildReadSummaryForIndex(indexID)
-}
-
-func (bc *litBackendCtx) recordSPFreshBuildReadSummaries() {
-	for indexID := range bc.engines {
-		summary, ok := bc.spfreshBuildReadSummaryForIndex(indexID)
-		if !ok {
-			continue
-		}
-		if bc.spfreshReadSummaries == nil {
-			bc.spfreshReadSummaries = make(map[int64]SPFreshBuildReadSummary, 1)
-		}
-		bc.spfreshReadSummaries[indexID] = summary
-	}
-}
-
-func (bc *litBackendCtx) spfreshBuildReadSummaryForIndex(indexID int64) (SPFreshBuildReadSummary, bool) {
-	ei, ok := bc.engines[indexID]
+	ei, ok := bc.engines[bc.spfreshBuildRoutePlan.IndexID]
 	if !ok || ei == nil || ei.cfg == nil || ei.cfg.SPFreshBuildRouting == nil {
-		return SPFreshBuildReadSummary{}, false
+		return false, errors.New("SPFresh build routing is not set")
 	}
 	routing := ei.cfg.SPFreshBuildRouting
-	putChunks, putBytes := routing.PutStats.Snapshot()
-	return SPFreshBuildReadSummary{
-		IndexBuildID:       routing.IndexBuildID,
-		ReadSubtaskOrdinal: routing.ReadSubtaskOrdinal,
-		KeyspaceID:         bc.remoteTaskKeyspaceID,
-		JobID:              ei.cfg.TaskID,
-		PhysicalTableID:    ei.cfg.TableInfo.ID,
-		IndexID:            int64(ei.cfg.EngineID),
-		BaseSnapshotTS:     ei.cfg.BaseSnapshotTS,
-		PutChunks:          putChunks,
-		PutBytes:           putBytes,
-		BuildShards:        routing.AllBuildShardOwners(),
-	}, true
+	if err := bc.FinishAndUnregisterEngines(OptCloseEngines); err != nil {
+		return false, err
+	}
+	return routing.HasData(), nil
 }
 
 // UnregisterOpt controls the behavior of backend context unregistering.
@@ -250,8 +207,6 @@ func (bc *litBackendCtx) FinishAndUnregisterEngines(opt UnregisterOpt) error {
 	if closeErr != nil {
 		return errors.Trace(closeErr)
 	}
-	bc.recordSPFreshBuildReadSummaries()
-
 	if opt&OptCheckDup != 0 {
 		for _, ei := range bc.engines {
 			if ei.unique {

@@ -295,6 +295,10 @@ func isDroppableColumn(tblInfo *model.TableInfo, colName pmodel.CIStr) error {
 	if err != nil {
 		return err
 	}
+	colInfo := model.FindColumnInfo(tblInfo.Columns, colName.L)
+	if colInfo != nil && spfreshIndexDependsOnColumn(tblInfo, colInfo) {
+		return dbterror.ErrCantDropColWithIndex.GenWithStack("can't drop column with SPFresh index covered now")
+	}
 	err = IsColumnDroppableWithCheckConstraint(colName, tblInfo)
 	if err != nil {
 		return err
@@ -1185,11 +1189,11 @@ func isColumnWithIndex(colName string, indices []*model.IndexInfo) bool {
 
 func isColumnCanDropWithIndex(colName string, indices []*model.IndexInfo) error {
 	for _, indexInfo := range indices {
-		if indexInfo.Primary || len(indexInfo.Columns) > 1 || indexInfo.IsColumnarIndex() || isSPFreshVectorIndex(indexInfo) {
+		if indexInfo.Primary || len(indexInfo.Columns) > 1 || indexInfo.IsColumnarIndex() || indexInfo.IsSPFreshIndex() {
 			for _, col := range indexInfo.Columns {
 				if col.Name.L == colName {
 					errMsg := "with composite index covered or Primary Key covered now"
-					if isSPFreshVectorIndex(indexInfo) {
+					if indexInfo.IsSPFreshIndex() {
 						errMsg = "with SPFresh index covered now"
 					} else if indexInfo.IsColumnarIndex() {
 						errMsg = "with Columnar Index covered now"

@@ -647,6 +647,7 @@ var Keywords = []KeywordsType{
 	{"STATUS", false, "unreserved"},
 	{"STMT", false, "unreserved"},
 	{"STORAGE", false, "unreserved"},
+	{"STORING", false, "unreserved"},
 	{"STRICT_FORMAT", false, "unreserved"},
 	{"STRING", false, "unreserved"},
 	{"SUBCLASS_ORIGIN", false, "unreserved"},
