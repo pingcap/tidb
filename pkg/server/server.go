@@ -476,6 +476,16 @@ func (s *Server) reportConfig() {
 
 // Run runs the server.
 func (s *Server) Run(dom *domain.Domain) error {
+	return s.run(dom, nil)
+}
+
+// RunWithStartHook runs the server and calls onStarted after its listeners are
+// ready to accept connections. The hook is called once on the Run goroutine.
+func (s *Server) RunWithStartHook(dom *domain.Domain, onStarted func()) error {
+	return s.run(dom, onStarted)
+}
+
+func (s *Server) run(dom *domain.Domain, onStarted func()) error {
 	metrics.ServerEventCounter.WithLabelValues(metrics.ServerStart).Inc()
 	s.reportConfig()
 
@@ -527,6 +537,9 @@ func (s *Server) Run(dom *domain.Domain) error {
 		close(RunInGoTestChan)
 	}
 	s.health.Store(true)
+	if onStarted != nil {
+		onStarted()
+	}
 	err = <-errChan
 	if err != nil {
 		return err
