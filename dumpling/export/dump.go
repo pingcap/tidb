@@ -1607,11 +1607,7 @@ func tidbSetPDClientForGC(d *Dumper) error {
 	if len(pdAddrs) > 0 {
 		tctx.L().Info("get pd address", zap.Any("pdAddrs", pdAddrs))
 		apiContext := keyspace.BuildAPIContext(d.conf.KeyspaceName)
-		pdClient, err := pd.NewClientWithAPIContext(tctx, apiContext, pdAddrs, pd.SecurityOption{
-			CAPath:   d.conf.Security.CAPath,
-			CertPath: d.conf.Security.CertPath,
-			KeyPath:  d.conf.Security.KeyPath,
-		})
+		pdClient, err := pd.NewClientWithAPIContext(tctx, apiContext, pdAddrs, pdSecurityOptionForGC(d.conf))
 		if err != nil {
 			tctx.L().Info("create pd client to control GC failed. This won't affect dump process", log.ShortError(err), zap.Strings("pdAddrs", pdAddrs))
 		}

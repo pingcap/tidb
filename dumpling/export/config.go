@@ -206,6 +206,13 @@ type Config struct {
 
 	PDAddr       string
 	KeyspaceName string
+
+	// ClusterSSLCA overrides Security.CAPath for PD connections used to protect GC.
+	ClusterSSLCA string
+	// ClusterSSLCert overrides Security.CertPath for PD connections used to protect GC.
+	ClusterSSLCert string
+	// ClusterSSLKey overrides Security.KeyPath for PD connections used to protect GC.
+	ClusterSSLKey string
 }
 
 // ServerInfoUnknown is the unknown database type to dumpling
@@ -382,6 +389,7 @@ func (*Config) DefineFlags(flags *pflag.FlagSet) {
 
 	flags.String(flagPDAddr, "", "cluster PD address")
 	flags.String(flagKeyspaceName, "", "keyspace name is used to start service gc safe point with certain keyspace")
+	defineClusterSSLFlags(flags)
 }
 
 // ParseFromFlags parses dumpling's export.Config from flags
@@ -629,6 +637,9 @@ func (conf *Config) ParseFromFlags(flags *pflag.FlagSet) error {
 
 	conf.PDAddr, err = flags.GetString(flagPDAddr)
 	if err != nil {
+		return errors.Trace(err)
+	}
+	if err = conf.parseClusterSSLFlags(flags); err != nil {
 		return errors.Trace(err)
 	}
 
