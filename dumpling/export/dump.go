@@ -181,19 +181,10 @@ func (d *Dumper) GetContext() (context.Context, context.CancelFunc) {
 	return cctx, gcSafePointKeeperCancel
 }
 
+// RemoveServiceSafepoint cancels the keeper and removes a successfully registered safepoint.
+// Sources without a PD client still cancel the keeper context without contacting PD.
 func (d *Dumper) RemoveServiceSafepoint(gcSafePointKeeperCancel context.CancelFunc) {
-	keyspaceName := config.GetGlobalConfig().KeyspaceName
-	d.tctx.L().Info("start to remove service safe point keeper", zap.Object("safePoint", d.serviceSafePoint), zap.String("keyspace-name", keyspaceName))
-	// close the gc safe point keeper at first
-	gcSafePointKeeperCancel()
-	// set the ttl to 0 to remove the gc-safe-point
-	d.serviceSafePoint.TTL = -1
-	if err := utils.UpdateServiceSafePoint(d.tctx, d.tidbPDClientForGC, d.serviceSafePoint, keyspaceName); err != nil {
-		d.tctx.L().Warn("failed to update service safe point, service may fail if gc triggered",
-			zap.Error(err),
-		)
-	}
-	d.tctx.L().Info("finish removing service safe point keeper")
+	d.removeServiceSafepoint(gcSafePointKeeperCancel)
 }
 
 // TiDBStartGCSavepointUpdateService is an initialization step of Dumper.
@@ -228,14 +219,14 @@ func (d *Dumper) updateDumplingServiceSafePoint(tctx *tcontext.Context, cctx con
 		ID:                 dumplingServiceSafePointID,
 	}
 
-	d.serviceSafePoint = sp
-
 	tctx.L().Info("current dumpling safePoint job", zap.Object("safePoint", sp))
 
 	err := utils.StartServiceSafePointKeeper(cctx, pdClient, sp)
 	if err != nil {
 		return errors.Trace(err)
 	}
+	// A nonempty ID records successful registration, not just a startup attempt.
+	d.serviceSafePoint = sp
 	return nil
 }
 
@@ -247,7 +238,9 @@ func (d *Dumper) Dump() (dumpErr error) {
 	defer func() {
 		d.RemoveServiceSafepoint(gcSafePointKeeperCancel)
 	}()
-	d.TiDBStartGCSavepointUpdateService(cctx)
+	if err := d.TiDBStartGCSavepointUpdateService(cctx); err != nil {
+		return errors.Trace(err)
+	}
 
 	initColTypeRowReceiverMap()
 	var (
