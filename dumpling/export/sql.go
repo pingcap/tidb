@@ -885,6 +885,26 @@ func getTiDBConfig(db *sql.Conn) (dbconfig.Config, error) {
 	return tidbConfig, errors.Annotatef(err, "sql: %s", query)
 }
 
+type tidbTableLockConfig struct {
+	EnableTableLock bool `json:"enable-table-lock"`
+}
+
+func getTiDBEnableTableLock(db *sql.Conn) (bool, error) {
+	const query = "SELECT @@tidb_config;"
+	var tidbConfigBytes []byte
+	row := db.QueryRowContext(context.Background(), query)
+	if err := row.Scan(&tidbConfigBytes); err != nil {
+		return false, errors.Annotatef(err, "sql: %s", query)
+	}
+
+	var tidbConfig tidbTableLockConfig
+	// Table-lock consistency only depends on the top-level enable-table-lock
+	// flag. Keep this decode narrow so unrelated TiDB config fields from newer
+	// or older versions cannot make Dumpling reject lock consistency.
+	err := json.Unmarshal(tidbConfigBytes, &tidbConfig)
+	return tidbConfig.EnableTableLock, errors.Annotatef(err, "sql: %s", query)
+}
+
 // CheckTiDBWithTiKV use sql to check whether current TiDB has TiKV
 func CheckTiDBWithTiKV(db *sql.DB) (bool, error) {
 	conn, err := db.Conn(context.Background())
@@ -922,13 +942,9 @@ func checkIfSeqExists(db *sql.Conn) (bool, error) {
 	return count > 0, nil
 }
 
-// CheckTiDBEnableTableLock use sql variable to check whether current TiDB has TiKV
+// CheckTiDBEnableTableLock uses @@tidb_config to check whether TiDB table lock is enabled.
 func CheckTiDBEnableTableLock(db *sql.Conn) (bool, error) {
-	tidbConfig, err := getTiDBConfig(db)
-	if err != nil {
-		return false, err
-	}
-	return tidbConfig.EnableTableLock, nil
+	return getTiDBEnableTableLock(db)
 }
 
 func getSnapshot(db *sql.Conn) (string, error) {

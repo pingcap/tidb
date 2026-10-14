@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common"
+
+conf="${1:?sync-diff config is required}"
+check_time="${2:-10}"
+LOG="${DUMPLING_OUTPUT_DIR:?DUMPLING_OUTPUT_DIR is required}/sync_diff_inspector.log"
+prepared_conf="$DUMPLING_OUTPUT_DIR/diff_config.toml"
+output_dir="$DUMPLING_OUTPUT_DIR/output"
+output_repl="$(dumpling_sed_replacement "$output_dir")"
+
+mkdir -p "$DUMPLING_OUTPUT_DIR"
+
+sed \
+  -e "s/\\.\/output/${output_repl}/g" \
+  -e "s/port[[:space:]]*=[[:space:]]*3306/port = ${DUMPLING_SOURCE_PORT:?DUMPLING_SOURCE_PORT is required}/g" \
+  -e "s/port[[:space:]]*=[[:space:]]*4000/port = ${DUMPLING_TARGET_PORT:?DUMPLING_TARGET_PORT is required}/g" \
+  "$conf" > "$prepared_conf"
+
+i=0
+while [[ "$i" -lt "$check_time" ]]; do
+  if bin/sync_diff_inspector --config="$prepared_conf" >> "$LOG" 2>&1; then
+    echo "check diff successfully"
+    exit 0
+  fi
+  i=$((i + 1))
+  echo "check diff failed ${i}-th time, retry later"
+  sleep 2
+done
+
+echo "check data failed, some data are different!!"
+cat "$LOG"
+exit 1

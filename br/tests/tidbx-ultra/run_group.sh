@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Run the BR/Lightning cases currently verified on tidbx-ultra playground.
+# Run the BR/Lightning/Dumpling cases currently verified on tidbx-ultra playground.
 # CI should parallelize this script externally by suite and group. A single
 # invocation intentionally runs its selected cases serially.
 
@@ -10,6 +10,7 @@ CUR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$CUR/../../.." && pwd)
 
 CASE_FILE="$CUR/supported_cases.tsv"
+DUMPLING_CASE_FILE="$CUR/dumpling_supported_cases.tsv"
 SUITE="all"
 GROUP="G0"
 GROUP_COUNT=""
@@ -43,9 +44,10 @@ Usage:
   br/tests/tidbx-ultra/run_group.sh [options]
 
 Options:
-  --suite br|lightning|all       Suite to run. Default: all.
+  --suite br|lightning|dumpling|all
+                                  Suite to run. Default: all. "all" covers BR/Lightning only.
   --group G0                     Group to run. Default: G0.
-  --groups N                     Total group count. Defaults: br=4, lightning=8, all=12.
+  --groups N                     Total group count. Defaults: br=4, lightning=8, dumpling=4, all=12.
   --case suite:case              Run an explicit supported case. Can be repeated.
   --list-groups                  Print group assignment and exit.
   --dry-run                      Print selected cases and exit.
@@ -62,6 +64,7 @@ Options:
 CI parallelization example:
   ./br/tests/tidbx-ultra/run_group.sh --suite br --groups 4 --group G0
   ./br/tests/tidbx-ultra/run_group.sh --suite lightning --groups 8 --group G0
+  ./br/tests/tidbx-ultra/run_group.sh --suite dumpling --groups 4 --group G0
 EOF
 }
 
@@ -84,6 +87,7 @@ default_group_count() {
   case "$SUITE" in
     br) echo 4 ;;
     lightning) echo 8 ;;
+    dumpling) echo 4 ;;
     all) echo 12 ;;
     *) die "invalid suite: $SUITE" ;;
   esac
@@ -96,9 +100,15 @@ resolve_binary_paths() {
 }
 
 build_case_path_prefix() {
-  local case_repo="$1"
-  local tests_root="$2"
-  local prefix="$CUR/wrapper:$case_repo/bin:$tests_root:$REPO/tests/_utils"
+  local suite="$1"
+  local case_repo="$2"
+  local tests_root="$3"
+  local prefix
+  if [[ "$suite" == "dumpling" ]]; then
+    prefix="$CUR/wrapper/dumpling:$CUR/wrapper:$case_repo/bin:$tests_root/_utils:$tests_root:$REPO/tests/_utils"
+  else
+    prefix="$CUR/wrapper:$case_repo/bin:$tests_root:$REPO/tests/_utils"
+  fi
   local candidate dir
 
   for candidate in "$PLAYGROUND_BINPATH" "$DB_BINPATH" "$TIKV_WORKER_BINPATH" "${PD_CTL_BINPATH:-}" "$PACKAGE_DIR/.package-dir-marker"; do
@@ -115,35 +125,75 @@ build_case_path_prefix() {
 }
 
 load_supported_cases() {
-  local line_suite line_case
+  local line_suite line_case line_group
   SELECTABLE_CASES=()
-  while IFS=$'\t' read -r line_suite line_case; do
-    [[ -z "${line_suite:-}" || "$line_suite" == \#* ]] && continue
-    [[ "$line_suite" == "suite" ]] && continue
-    [[ -n "${line_case:-}" ]] || continue
-    if [[ "$SUITE" == "all" || "$SUITE" == "$line_suite" ]]; then
-      SELECTABLE_CASES+=("$line_suite"$'\t'"$line_case")
-    fi
-  done < "$CASE_FILE"
+  local files=("$CASE_FILE")
+  if [[ "$SUITE" == "dumpling" ]]; then
+    files=("$DUMPLING_CASE_FILE")
+  fi
+  local file
+  for file in "${files[@]}"; do
+    while IFS=$'\t' read -r line_suite line_case line_group; do
+      [[ -z "${line_suite:-}" || "$line_suite" == \#* ]] && continue
+      [[ "$line_suite" == "suite" ]] && continue
+      [[ -n "${line_case:-}" ]] || continue
+      if [[ "$SUITE" == "all" || "$SUITE" == "$line_suite" ]]; then
+        SELECTABLE_CASES+=("$line_suite"$'\t'"$line_case")
+      fi
+    done < "$file"
+  done
 }
 
 case_is_supported() {
   local suite="$1"
   local case_name="$2"
-  local line_suite line_case
-  while IFS=$'\t' read -r line_suite line_case; do
+  local line_suite line_case line_group
+  local file="$CASE_FILE"
+  if [[ "$suite" == "dumpling" ]]; then
+    file="$DUMPLING_CASE_FILE"
+  fi
+  while IFS=$'\t' read -r line_suite line_case line_group; do
     [[ -z "${line_suite:-}" || "$line_suite" == \#* ]] && continue
     if [[ "$line_suite" == "$suite" && "$line_case" == "$case_name" ]]; then
       return 0
     fi
-  done < "$CASE_FILE"
+  done < "$file"
   return 1
+}
+
+select_preassigned_dumpling_group() {
+  if [[ "$SUITE" != "dumpling" ]]; then
+    return 1
+  fi
+
+  [[ -n "$GROUP_COUNT" ]] || GROUP_COUNT="$(default_group_count)"
+  if [[ "$GROUP_COUNT" != "4" ]]; then
+    return 1
+  fi
+
+  local group_index line_suite line_case line_group
+  group_index="$(parse_group_index "$GROUP")"
+  ((group_index < GROUP_COUNT)) || die "$GROUP out of range for --groups $GROUP_COUNT"
+
+  SELECTED_CASES=()
+  while IFS=$'\t' read -r line_suite line_case line_group; do
+    [[ -z "${line_suite:-}" || "$line_suite" == \#* ]] && continue
+    [[ -n "${line_case:-}" && -n "${line_group:-}" ]] || continue
+    if [[ "$line_suite" == "dumpling" && "$line_group" == "$GROUP" ]]; then
+      SELECTED_CASES+=("$line_suite"$'\t'"$line_case")
+    fi
+  done < "$DUMPLING_CASE_FILE"
+  return 0
 }
 
 select_group_cases() {
   SELECTED_CASES=()
   if ((${#EXPLICIT_CASES[@]} > 0)); then
     SELECTED_CASES=("${EXPLICIT_CASES[@]}")
+    return
+  fi
+
+  if select_preassigned_dumpling_group; then
     return
   fi
 
@@ -173,6 +223,25 @@ select_group_cases() {
 }
 
 print_groups() {
+  if [[ "$SUITE" == "dumpling" && ( -z "$GROUP_COUNT" || "$GROUP_COUNT" == "4" ) ]]; then
+    GROUP_COUNT="${GROUP_COUNT:-4}"
+    local i line_suite line_case line_group count line
+    echo "suite=$SUITE groups=$GROUP_COUNT total=$(awk -F'\t' '$1 == "dumpling" { count++ } END { print count + 0 }' "$DUMPLING_CASE_FILE")"
+    for ((i = 0; i < GROUP_COUNT; i++)); do
+      count=0
+      line=""
+      while IFS=$'\t' read -r line_suite line_case line_group; do
+        [[ -z "${line_suite:-}" || "$line_suite" == \#* ]] && continue
+        if [[ "$line_suite" == "dumpling" && "$line_group" == "G$i" ]]; then
+          count=$((count + 1))
+          line="$line $line_suite:$line_case"
+        fi
+      done < "$DUMPLING_CASE_FILE"
+      printf 'G%d count=%d%s\n' "$i" "$count" "$line"
+    done
+    return
+  fi
+
   load_supported_cases
   [[ -n "$GROUP_COUNT" ]] || GROUP_COUNT="$(default_group_count)"
   local total split_length remainder i start length j
@@ -254,11 +323,90 @@ prepare_case_repo() {
   done
 }
 
+internal_run_one_dumpling() {
+  local case_name="$1"
+  local work_dir="$2"
+  local tests_root="$REPO/dumpling/tests"
+  local script="$tests_root/$case_name/run.sh"
+  local case_repo="$work_dir/repo"
+  local start_ts end_ts duration rc
+
+  [[ -f "$script" ]] || die "case script not found: $script"
+
+  rm -rf "$work_dir"
+  mkdir -p "$work_dir" "$RUN_ROOT/cover" "$RUN_ROOT/logs"
+  prepare_case_repo "$case_repo"
+  resolve_binary_paths
+
+  export ORIGINAL_REPO="$REPO"
+  export PROBE_ROOT="$RUN_ROOT"
+  export PACKAGE_DIR PLAYGROUND_VERSION PLAYGROUND_BINPATH DB_BINPATH TIKV_WORKER_BINPATH PD_CTL_BINPATH
+  export TEST_NAME="$case_name"
+  export TEST_DIR="$work_dir"
+  export COV_DIR="$RUN_ROOT/cover"
+  export TESTS_ROOT="$tests_root"
+  export UTILS_DIR="$CUR/wrapper"
+  export DUMPLING_TEST_DIR="$work_dir/dumpling"
+  export DUMPLING_TEST_USER="${DUMPLING_TEST_USER:-root}"
+  export DUMPLING_TEST_PORT="${DUMPLING_TEST_PORT:-3306}"
+  export DUMPLING_TEST_DATABASE="${DUMPLING_TEST_DATABASE:-}"
+  export DUMPLING_BASE_NAME="$tests_root/$case_name"
+  export DUMPLING_OUTPUT_DIR="$DUMPLING_TEST_DIR/sql_res.$case_name"
+  export TIDBX_KEYSPACE_NAME="${TIDBX_KEYSPACE_NAME:-default_ultra}"
+  export TIDBX_ULTRA=1
+  export TIDBX_ULTRA_DUMPLING=1
+  export PROBE_PORT_OFFSET="${PROBE_PORT_OFFSET:-$PORT_OFFSET_BASE}"
+  export DUMPLING_TIDB_CONFIG="${DUMPLING_TIDB_CONFIG:-$REPO/br/tests/config/tidb-dumpling.toml}"
+  export REAL_MYSQL_BIN="${REAL_MYSQL_BIN:-$(command -v mysql || true)}"
+  [[ -n "$REAL_MYSQL_BIN" ]] || die "mysql client not found in PATH"
+  export PATH="$(build_case_path_prefix "dumpling" "$case_repo" "$tests_root"):$PATH"
+
+  mkdir -p "$DUMPLING_TEST_DIR" "$DUMPLING_OUTPUT_DIR"
+  source "$CUR/wrapper/dumpling_services"
+  trap 'stop_dumpling_services || true' EXIT
+
+  echo "SUITE=dumpling"
+  echo "CASE=$case_name"
+  echo "WORK_DIR=$work_dir"
+  echo "CASE_REPO=$case_repo"
+  echo "PROBE_PORT_OFFSET=$PROBE_PORT_OFFSET"
+  echo "DUMPLING_SOURCE_PORT=$DUMPLING_SOURCE_PORT"
+  echo "DUMPLING_TARGET_PORT=$DUMPLING_TARGET_PORT"
+
+  start_ts="$(date +%s)"
+  start_dumpling_services
+
+  # Each Dumpling test reuses existing single-cluster scripts. The PATH
+  # wrappers translate their legacy 3306/4000 port convention to the source and
+  # target ultra clusters started above.
+  echo "*===== Running test $script =====*"
+  set +e
+  cd "$case_repo"
+  if [[ "${TIDBX_ULTRA_CASE_XTRACE:-0}" == "1" ]]; then
+    bash -x "$script"
+  else
+    bash "$script"
+  fi
+  rc=$?
+  set -e
+
+  end_ts="$(date +%s)"
+  duration=$((end_ts - start_ts))
+  echo "CASE_EXIT_CODE=$rc"
+  echo "CASE_DURATION_SECONDS=$duration"
+  exit "$rc"
+}
+
 internal_run_one() {
   local suite="$1"
   local case_name="$2"
   local work_dir="${INTERNAL_WORK_DIR:?INTERNAL_WORK_DIR is required}"
   local safe_case script tests_root case_repo start_ts end_ts duration rc
+
+  if [[ "$suite" == "dumpling" ]]; then
+    internal_run_one_dumpling "$case_name" "$work_dir"
+    return
+  fi
 
   safe_case="$(sanitize_case_name "$case_name")"
   case "$suite" in
@@ -286,7 +434,7 @@ internal_run_one() {
   export TIDB_CONFIG="$tests_root/config/tidb.toml"
   export TIKV_CONFIG="$tests_root/config/tikv.toml"
   export PD_CONFIG="$tests_root/config/pd.toml"
-  export PATH="$(build_case_path_prefix "$case_repo" "$tests_root"):$PATH"
+  export PATH="$(build_case_path_prefix "$suite" "$case_repo" "$tests_root"):$PATH"
   export TIDBX_KEYSPACE_NAME="${TIDBX_KEYSPACE_NAME:-default_ultra}"
   export TIDBX_ULTRA=1
   export PROBE_PORT_OFFSET="${PROBE_PORT_OFFSET:-$PORT_OFFSET_BASE}"
@@ -467,7 +615,7 @@ while [[ $# -gt 0 ]]; do
         case_suite="${key%%:*}"
         case_name="${key#*:}"
       else
-        [[ "$SUITE" != "all" ]] || die "--case without suite requires --suite br|lightning"
+        [[ "$SUITE" != "all" ]] || die "--case without suite requires --suite br|lightning|dumpling"
         case_suite="$SUITE"
         case_name="$key"
       fi
@@ -526,13 +674,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$SUITE" in
-  br|lightning|all) ;;
+  br|lightning|dumpling|all) ;;
   *) die "invalid --suite: $SUITE" ;;
 esac
 
 configure_tiup_env
 
 [[ -f "$CASE_FILE" ]] || die "case file not found: $CASE_FILE"
+[[ -f "$DUMPLING_CASE_FILE" ]] || die "dumpling case file not found: $DUMPLING_CASE_FILE"
 
 if ((LIST_GROUPS)); then
   print_groups

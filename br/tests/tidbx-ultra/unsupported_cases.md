@@ -1,8 +1,9 @@
-# tidbx-ultra BR/Lightning 当前未纳入 CI 的 Case
+# tidbx-ultra BR/Lightning/Dumpling 当前未纳入 CI 的 Case
 
 ## 范围
 
 `supported_cases.tsv` 是当前 tidbx-ultra BR/Lightning CI baseline 的执行列表。
+`dumpling_supported_cases.tsv` 是当前 tidbx-ultra Dumpling CI baseline 的执行列表。
 本文记录当前代码里存在 `run.sh`，但暂未纳入 `supported_cases.tsv` 的 case 及原因。
 
 这些 case 没有进入 baseline 不等于永久不支持。部分 case 是 tidbx-ultra 当前行为差异，
@@ -14,8 +15,11 @@
 | suite | 当前已纳入 | 当前总数 | 当前未纳入 |
 | --- | ---: | ---: | ---: |
 | BR | 50 | 80 | 30 |
-| Lightning | 89 | 106 | 17 |
+| Lightning | 92 | 106 | 14 |
 | Total | 139 | 186 | 47 |
+
+Dumpling baseline 目前只纳入 13 个纯功能 case，并按独立的 4 组 CI 执行。它不计入上表的
+BR/Lightning 统计。
 
 ## 当前已支持功能速览
 
@@ -128,6 +132,40 @@
 - 原因还不够明确，需要单独复测：
   已知未进入 baseline，但还需要继续区分是产品差异、测试适配问题还是环境问题。
   相关 case：`br_encryption`。
+
+## Dumpling v1 Baseline 与未纳入范围
+
+Dumpling ultra baseline 当前覆盖 source ultra dump、target ultra Lightning import、以及
+sync-diff 校验的功能性路径。已纳入 case：
+
+- `empty_database`, `file_size`, `null_unique_index`, `quote`, `naughty_strings`
+- `sequences`, `placement_policy`,
+  `all_generate_column`, `ignore_generate_column`
+- `rows`, `e2e`, `e2e_foreign_key`, `e2e_csv`
+
+以下 Dumpling case 暂不纳入 v1 baseline：
+
+- `basic`
+  当前未纳入原因：release-pk-9.1 版本包含负向、failpoint 或混合路径，不适合作为首批纯功能 baseline。
+- `chaos`, `conn_timeout`, `consistency`
+  当前未纳入原因：属于故障、超时或鲁棒性路径，不符合本 CI v1 的功能性范围。
+- `external_storage`, `s3`
+  当前未纳入原因：依赖外部存储服务或对象存储环境，当前 ultra Dumpling harness 不覆盖。
+- `tls`
+  当前未纳入原因：依赖 TLS 组合，当前 baseline 使用非 TLS ultra playground。
+- `views`
+  当前未纳入原因：当前 tidbx-ultra/TiDB snapshot dump 路径在 Dumpling 枚举 view 字段时会执行 `SHOW COLUMNS FROM views.v`，触发 server 侧 view plan rebuild/MDL 路径的 `[planner:1356]`，内部错误为 `[schema:1050] Table 't' already exists`。上游默认 case 跑 MySQL 不触发该 TiDB 行为，待 server 侧兼容性修复后复测恢复。
+- `specified_table_view`
+  当前未纳入原因：该 case 同样在 Dumpling 枚举指定 View 的字段时执行 `SHOW COLUMNS FROM specified_table_view.v`，当前 tidbx-ultra/TiDB 返回 `[planner:1356]`。这是与 `views` case 相同的 View plan rebuild/MDL 兼容性问题，待 server 侧修复后复测恢复。
+- `primary_key`
+  当前未纳入原因：原 case 的 `pk_case_3` 依赖 MySQL `geometry` 列和
+  `ST_GeomFromText`，当前 tidbx-ultra/TiDB SQL 路径不支持该列类型建表。
+- `non_exist_tables`, `no_table_and_db_name`
+  当前未纳入原因：偏负向参数/错误语义验证，不纳入首批兼容性功能 baseline。
+- `rows_extreme_int`
+  当前未纳入原因：偏边界压力/极值路径，待基础 rows/e2e 功能路径稳定后再评估。
+- `partition_table` 和 Parquet 相关 e2e 扩展
+  当前未纳入原因：属于 master-only 内容或 release-pk-9.1 未包含的测试变体，不在本分支 v1 范围。
 
 ## BR 未纳入 Case
 

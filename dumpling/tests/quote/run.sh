@@ -15,8 +15,19 @@ if [[ $mysql_version = 5* ]]; then
   cp "$DUMPLING_BASE_NAME/data/quote-database-schema-create-mysql57.sql" "$DUMPLING_OUTPUT_DIR/data/quo\`te%2Fdatabase-schema-create.sql"
 else
   cp "$DUMPLING_BASE_NAME/data/quote-database.quote-table.000000000.sql" "$DUMPLING_OUTPUT_DIR/data/quo\`te%2Fdatabase.quo\`te%2Ftable.000000000.sql"
-  cp "$DUMPLING_BASE_NAME/data/quote-database.quote-table-schema.sql" "$DUMPLING_OUTPUT_DIR/data/quo\`te%2Fdatabase.quo\`te%2Ftable-schema.sql"
-  cp "$DUMPLING_BASE_NAME/data/quote-database-schema-create.sql" "$DUMPLING_OUTPUT_DIR/data/quo\`te%2Fdatabase-schema-create.sql"
+  table_schema_file="$DUMPLING_OUTPUT_DIR/data/quo\`te%2Fdatabase.quo\`te%2Ftable-schema.sql"
+  schema_create_file="$DUMPLING_OUTPUT_DIR/data/quo\`te%2Fdatabase-schema-create.sql"
+  if [[ "${TIDBX_ULTRA_DUMPLING:-0}" == "1" ]]; then
+    # Match the TiDB-specific schema details emitted by SHOW CREATE.
+    sed -e 's@PRIMARY KEY (`quo``te/col`)@PRIMARY KEY (`quo``te/col`) /*T![clustered_index] CLUSTERED */@' \
+      -e 's@DEFAULT CHARSET=latin1;@DEFAULT CHARSET=latin1 COLLATE=latin1_bin;@' \
+      "$DUMPLING_BASE_NAME/data/quote-database.quote-table-schema.sql" > "$table_schema_file"
+    sed "s@ /\\*!80016 DEFAULT ENCRYPTION='N' \\*/@@g" \
+      "$DUMPLING_BASE_NAME/data/quote-database-schema-create.sql" > "$schema_create_file"
+  else
+    cp "$DUMPLING_BASE_NAME/data/quote-database.quote-table-schema.sql" "$table_schema_file"
+    cp "$DUMPLING_BASE_NAME/data/quote-database-schema-create.sql" "$schema_create_file"
+  fi
 fi
 
 db="quo\`te/database"

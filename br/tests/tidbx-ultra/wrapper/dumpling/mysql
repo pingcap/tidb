@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common"
+
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -P|--port)
+      port="$(dumpling_legacy_sql_port "$2")"
+      args+=("$1" "$port")
+      shift 2
+      ;;
+    -P*)
+      port="$(dumpling_legacy_sql_port "${1#-P}")"
+      args+=("-P$port")
+      shift
+      ;;
+    --port=*)
+      port="$(dumpling_legacy_sql_port "${1#--port=}")"
+      args+=("--port=$port")
+      shift
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+exec "$(dumpling_mysql_bin)" "${args[@]}"
