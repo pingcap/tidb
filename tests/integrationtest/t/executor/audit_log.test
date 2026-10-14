@@ -13,6 +13,7 @@ select audit_log_create_rule('%@%', 'audit_log_system_table_all');
 # ponytail: 1s grace period; switch to polling if CI propagation exceeds it.
 do sleep(1);
 select 'audit_log_system_table_marker';
+select '] [USER=spoof] [EVENT=spoof]' as audit_log_field_probe;
 select audit_log_rotate();
 # Rotation is also delivered through the asynchronous etcd watcher.
 do sleep(1);
@@ -21,6 +22,15 @@ select count(*) from information_schema.audit_log
   where SQL_TEXT like '%audit_log_system_table_marker%' and SQL_TEXT not like '%COUNT(*)%';
 select count(*) from information_schema.cluster_audit_log
   where SQL_TEXT like '%audit_log_system_table_marker%' and SQL_TEXT not like '%COUNT(*)%';
+
+# A SQL literal must not overwrite the enclosing record's USER or EVENT.
+# Use CHAR(59) because mysql-tester also splits on semicolons inside strings.
+select count(*) from information_schema.audit_log
+  where trim(trailing char(59) from trim(SQL_TEXT)) = 'select ''] [USER=spoof] [EVENT=spoof]'' as audit_log_field_probe'
+    and USER = substring_index(user(), '@', 1) and EVENT = 'QUERY,SELECT';
+select count(*) from information_schema.cluster_audit_log
+  where trim(trailing char(59) from trim(SQL_TEXT)) = 'select ''] [USER=spoof] [EVENT=spoof]'' as audit_log_field_probe'
+    and USER = substring_index(user(), '@', 1) and EVENT = 'QUERY,SELECT';
 
 select audit_log_remove_rule('%@%', 'audit_log_system_table_all');
 select audit_log_remove_filter('audit_log_system_table_all');

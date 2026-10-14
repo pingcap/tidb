@@ -12,6 +12,9 @@ do sleep(1);
 select 'audit_log_system_table_marker';
 audit_log_system_table_marker
 audit_log_system_table_marker
+select '] [USER=spoof] [EVENT=spoof]' as audit_log_field_probe;
+audit_log_field_probe
+] [USER=spoof] [EVENT=spoof]
 select audit_log_rotate();
 audit_log_rotate()
 OK
@@ -22,6 +25,16 @@ count(*)
 1
 select count(*) from information_schema.cluster_audit_log
 where SQL_TEXT like '%audit_log_system_table_marker%' and SQL_TEXT not like '%COUNT(*)%';
+count(*)
+1
+select count(*) from information_schema.audit_log
+where trim(trailing char(59) from trim(SQL_TEXT)) = 'select ''] [USER=spoof] [EVENT=spoof]'' as audit_log_field_probe'
+and USER = substring_index(user(), '@', 1) and EVENT = 'QUERY,SELECT';
+count(*)
+1
+select count(*) from information_schema.cluster_audit_log
+where trim(trailing char(59) from trim(SQL_TEXT)) = 'select ''] [USER=spoof] [EVENT=spoof]'' as audit_log_field_probe'
+and USER = substring_index(user(), '@', 1) and EVENT = 'QUERY,SELECT';
 count(*)
 1
 select audit_log_remove_rule('%@%', 'audit_log_system_table_all');
