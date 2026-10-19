@@ -23,7 +23,7 @@ import (
 	pdhttp "github.com/tikv/pd/client/http"
 )
 
-// rebalanceFakeClient stubs only the four methods Rebalance reads. Any other
+// rebalanceFakeClient stubs the methods used by Rebalance. Any other
 // pdhttp.Client method panics via the embedded nil interface.
 type rebalanceFakeClient struct {
 	pdhttp.Client
@@ -49,6 +49,10 @@ func (f *rebalanceFakeClient) GetAffinityGroups(
 
 func (f *rebalanceFakeClient) GetAllAffinityGroups(_ context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
 	return f.groups, nil
+}
+
+func (f *rebalanceFakeClient) GetAffinityGroup(_ context.Context, id string) (*pdhttp.AffinityGroupState, error) {
+	return f.groups[id], nil
 }
 
 func (f *rebalanceFakeClient) GetStores(_ context.Context) (*pdhttp.StoresInfo, error) {
