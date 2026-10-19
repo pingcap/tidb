@@ -363,7 +363,7 @@ replace (
 )
 
 replace (
-	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20261019112253-0cb413751465
+	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20261019173214-0498311341fb
 	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260928012458-64dbb7e34ff2
 	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20261019162221-6153e45c906c
 )
