@@ -141,7 +141,11 @@ func (dr *DBReplace) RestoresDatabaseMetadata() bool {
 		}
 		hasSelectedTable = true
 		if tableReplace.TargetDBName == "" ||
+<<<<<<< HEAD
 			pmodel.NewCIStr(tableReplace.TargetDBName).L == pmodel.NewCIStr(dr.Name).L {
+=======
+			ast.NewCIStr(tableReplace.TargetDBName).L == ast.NewCIStr(dr.Name).L {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			return true
 		}
 	}
@@ -223,7 +227,11 @@ func NewSchemasReplace(
 			globalTableIdMap[tblID] = tr.TableID
 			maps.Copy(globalTableIdMap, tr.PartitionMap)
 			if tr.TargetDBID != 0 && (tr.TargetDBID != dr.DbID ||
+<<<<<<< HEAD
 				pmodel.NewCIStr(tr.EffectiveDBName(dr)).L != pmodel.NewCIStr(dr.Name).L) {
+=======
+				ast.NewCIStr(tr.EffectiveDBName(dr)).L != ast.NewCIStr(dr.Name).L) {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				protectedTargetDBIDs[tr.TargetDBID] = struct{}{}
 			}
 		}
@@ -303,7 +311,11 @@ func (sr *SchemasReplace) rewriteDBInfo(value []byte) ([]byte, error) {
 		dbInfo.State = model.StatePublic
 	}
 	if dbMap.Name != "" {
+<<<<<<< HEAD
 		dbInfo.Name = pmodel.NewCIStr(dbMap.Name)
+=======
+		dbInfo.Name = ast.NewCIStr(dbMap.Name)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}
 	newValue, err := json.Marshal(dbInfo)
 	if err != nil {

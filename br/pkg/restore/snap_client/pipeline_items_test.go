@@ -35,7 +35,11 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
+<<<<<<< HEAD
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
+=======
+	statsutil "github.com/pingcap/tidb/pkg/statistics/util"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -273,7 +277,11 @@ func TestUpdateStatsMeta(t *testing.T) {
 func TestLoadInlineStatsUsesTargetNameWithoutMutatingSource(t *testing.T) {
 	ctx := context.Background()
 	dom := domain.NewMockDomain()
+<<<<<<< HEAD
 	require.NoError(t, dom.CreateStatsHandle(ctx, mock.NewContext()))
+=======
+	require.NoError(t, dom.CreateStatsHandle(ctx))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	defer dom.StatsHandle().Close()
 
 	writer := &mockStatsReadWriter{rows: make(map[int64]int64)}
@@ -285,6 +293,7 @@ func TestLoadInlineStatsUsesTargetNameWithoutMutatingSource(t *testing.T) {
 
 	sourceStats := &statsutil.JSONTable{DatabaseName: "source_db", TableName: "source_table"}
 	created := &restoreutils.CreatedTable{
+<<<<<<< HEAD
 		Table:    &model.TableInfo{ID: 200, Name: pmodel.NewCIStr("target_table")},
 		TargetDB: pmodel.NewCIStr("target_db"),
 		OldTable: &metautil.Table{
@@ -292,6 +301,27 @@ func TestLoadInlineStatsUsesTargetNameWithoutMutatingSource(t *testing.T) {
 			Info:  &model.TableInfo{ID: 100, Name: pmodel.NewCIStr("source_table")},
 			Stats: sourceStats,
 		},
+=======
+		Table:    &model.TableInfo{ID: 200, Name: ast.NewCIStr("target_table")},
+		TargetDB: ast.NewCIStr("target_db"),
+		OldTable: &metautil.Table{
+			DB:    &model.DBInfo{Name: ast.NewCIStr("source_db")},
+			Info:  &model.TableInfo{ID: 100, Name: ast.NewCIStr("source_table")},
+			Stats: sourceStats,
+		},
+	}
+	require.NoError(t, builder.StartPipelineTask(ctx, []*restoreutils.CreatedTable{created}))
+	require.Len(t, writer.loadedStats, 1)
+	require.Equal(t, "target_db", writer.loadedStats[0].DatabaseName)
+	require.Equal(t, "target_table", writer.loadedStats[0].TableName)
+	require.Equal(t, "source_db", sourceStats.DatabaseName)
+	require.Equal(t, "source_table", sourceStats.TableName)
+}
+
+func TestReplaceTables(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("in next-gen, system tables have reserved and fixed table ID, cannot be renamed")
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}
 	require.NoError(t, builder.StartPipelineTask(ctx, []*restoreutils.CreatedTable{created}))
 	require.Len(t, writer.loadedStats, 1)

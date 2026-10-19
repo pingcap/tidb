@@ -27,7 +27,11 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/parser/types"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
 	"github.com/stretchr/testify/require"
@@ -78,6 +82,7 @@ func TestNormalizeRegistrationRoutes(t *testing.T) {
 	require.Greater(t, len(encoded), 64*1024)
 }
 
+<<<<<<< HEAD
 func TestRegistrationIdentityWithSnapshotScopeAndRoutes(t *testing.T) {
 	first := RegistrationInfo{
 		FilterStrings:   []string{"source.*"},
@@ -102,6 +107,8 @@ func TestRegistrationIdentityWithSnapshotScopeAndRoutes(t *testing.T) {
 	require.Equal(t, "source.*", registrationFilterHashInput(legacy))
 }
 
+=======
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 func TestRegistrationClaimsRoutedTarget(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -204,33 +211,55 @@ func TestRestoreRegistryRouteSchemaReadiness(t *testing.T) {
 	tableInfo := &model.TableInfo{}
 	for offset, name := range columnNames {
 		tableInfo.Columns = append(tableInfo.Columns, &model.ColumnInfo{
+<<<<<<< HEAD
 			Name:   pmodel.NewCIStr(name),
+=======
+			Name:   ast.NewCIStr(name),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			Offset: offset,
 			State:  model.StatePublic,
 		})
 	}
 	index := &model.IndexInfo{
+<<<<<<< HEAD
 		Name:   pmodel.NewCIStr(restoreRegistryRouteIndexName),
+=======
+		Name:   ast.NewCIStr(restoreRegistryRouteIndexName),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		State:  model.StatePublic,
 		Unique: true,
 	}
 	for _, expected := range restoreRegistryRouteIndexColumns {
 		index.Columns = append(index.Columns, &model.IndexColumn{
+<<<<<<< HEAD
 			Name:   pmodel.NewCIStr(expected.name),
+=======
+			Name:   ast.NewCIStr(expected.name),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			Length: expected.length,
 		})
 	}
 	tableInfo.Indices = []*model.IndexInfo{index}
 	require.True(t, hasRestoreRegistryRouteSchema(tableInfo))
 	tableInfo.Indices = append(tableInfo.Indices, &model.IndexInfo{
+<<<<<<< HEAD
 		Name: pmodel.NewCIStr(restoreRegistryLegacyIndexName), State: model.StatePublic, Unique: true,
+=======
+		Name: ast.NewCIStr(restoreRegistryLegacyIndexName), State: model.StatePublic, Unique: true,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	})
 	require.False(t, hasRestoreRegistryRouteSchema(tableInfo))
 	tableInfo.Indices = tableInfo.Indices[:1]
 
+<<<<<<< HEAD
 	index.Columns[1].Name = pmodel.NewCIStr("start_ts")
 	require.False(t, hasRestoreRegistryRouteSchema(tableInfo))
 	index.Columns[1].Name = pmodel.NewCIStr("route_hash")
+=======
+	index.Columns[1].Name = ast.NewCIStr("start_ts")
+	require.False(t, hasRestoreRegistryRouteSchema(tableInfo))
+	index.Columns[1].Name = ast.NewCIStr("route_hash")
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	index.Columns[len(index.Columns)-1].Length = types.UnspecifiedLength
 	require.False(t, hasRestoreRegistryRouteSchema(tableInfo))
 	index.Columns[len(index.Columns)-1].Length = 256
@@ -306,11 +335,19 @@ func TestPiTRRegistrationsConflictAtRoutedTargetSchema(t *testing.T) {
 		{name: "schema target survives all table overrides", tracker: overriddenTracker,
 			rules: []string{"b:x", "b.t:y.copy"}, cmd: "Point Restore"},
 		{name: "empty schema target survives other tracked tables", tracker: unrelatedTracker,
+<<<<<<< HEAD
 			dbs:   []*metautil.Database{{Info: &model.DBInfo{Name: pmodel.NewCIStr("b")}}},
 			rules: []string{"b:x"}, cmd: "Point Restore"},
 		{name: "snapshot schema target is independent of its tables",
 			dbs:    []*metautil.Database{{Info: &model.DBInfo{Name: pmodel.NewCIStr("b")}}},
 			tables: []*metautil.Table{{DB: &model.DBInfo{Name: pmodel.NewCIStr("b")}, Info: &model.TableInfo{Name: pmodel.NewCIStr("t")}}},
+=======
+			dbs:   []*metautil.Database{{Info: &model.DBInfo{Name: ast.NewCIStr("b")}}},
+			rules: []string{"b:x"}, cmd: "Point Restore"},
+		{name: "snapshot schema target is independent of its tables",
+			dbs:    []*metautil.Database{{Info: &model.DBInfo{Name: ast.NewCIStr("b")}}},
+			tables: []*metautil.Table{{DB: &model.DBInfo{Name: ast.NewCIStr("b")}, Info: &model.TableInfo{Name: ast.NewCIStr("t")}}},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			rules:  []string{"b:x", "b.t:y.copy"}, cmd: "Full Restore"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

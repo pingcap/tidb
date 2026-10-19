@@ -169,10 +169,161 @@ func (c *checksumTableCtx) loadOldTableIDs(ctx context.Context) (res []*metautil
 	}
 }
 
+<<<<<<< HEAD
+=======
+func (c *checksumTableCtx) loadPitrIdMap(ctx context.Context, g glue.Glue, restoredTS uint64, upstreamClusterID uint64) ([]*backup.PitrDBMap, error) {
+	if len(c.cfg.Storage) > 0 {
+		_, stg, err := task.GetStorage(ctx, c.cfg.Storage, &c.cfg.Config)
+		if err != nil {
+			return nil, errors.Annotate(err, "failed to create storage")
+		}
+		downstreamClusterID := c.mgr.GetPDClient().GetClusterID(ctx)
+		metaFileName, err := logclient.FindUniquePitrIDMapFile(ctx, stg, downstreamClusterID, upstreamClusterID, restoredTS)
+		if err != nil {
+			return nil, errors.Annotate(err, "failed to select pitr id map file")
+		}
+		if metaFileName == "" {
+			// Read-only checksum may use an old map, but never prefer a stale
+			// ownerless file over a v2 candidate or bypass an owner ambiguity.
+			metaFileName = logclient.PitrIDMapsFilename(downstreamClusterID, restoredTS)
+		}
+		log.Info("get pitr id map from the external storage", zap.String("file name", metaFileName))
+		metaData, err := stg.ReadFile(ctx, metaFileName)
+		if err != nil {
+			return nil, errors.Annotate(err, "failed to load pitr id map file")
+		}
+		backupMeta := &backup.BackupMeta{}
+		if err := backupMeta.Unmarshal(metaData); err != nil {
+			return nil, errors.Annotate(err, "failed to unmarshal pitr id map file")
+		}
+		return backupMeta.GetDbMaps(), nil
+	}
+	log.Info("get pitr id map from table", zap.Uint64("restored-ts", restoredTS))
+	table, err := c.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("mysql"), ast.NewCIStr("tidb_pitr_id_map"))
+	if err != nil {
+		return nil, errors.Annotate(err, "failed to get the table")
+	}
+	hasRestoreIDColumn := false
+	for _, col := range table.Meta().Columns {
+		if col.Name.L == "restore_id" {
+			hasRestoreIDColumn = true
+			break
+		}
+	}
+	var getPitrIDMapSQL string
+	var getRowColumns func(row chunk.Row) (uint64, uint64, []byte)
+	if hasRestoreIDColumn {
+		// new version with restore_id column
+		getPitrIDMapSQL = "SELECT restore_id, segment_id, id_map FROM mysql.tidb_pitr_id_map WHERE restored_ts = %? and upstream_cluster_id = %? ORDER BY restore_id, segment_id;"
+		getRowColumns = func(row chunk.Row) (uint64, uint64, []byte) {
+			return row.GetUint64(0), row.GetUint64(1), row.GetBytes(2)
+		}
+	} else {
+		// old version without restore_id column
+		log.Info("mysql.tidb_pitr_id_map table does not have restore_id column, using backward compatible mode")
+		getPitrIDMapSQL = "SELECT segment_id, id_map FROM mysql.tidb_pitr_id_map WHERE restored_ts = %? and upstream_cluster_id = %? ORDER BY segment_id;"
+		getRowColumns = func(row chunk.Row) (uint64, uint64, []byte) {
+			return 0, row.GetUint64(0), row.GetBytes(1)
+		}
+	}
+	se, err := g.CreateSession(c.mgr.GetStorage())
+	if err != nil {
+		return nil, errors.Annotate(err, "failed to create session")
+	}
+	defer se.Close()
+	execCtx := se.GetSessionCtx().GetRestrictedSQLExecutor()
+	if hasRestoreIDColumn {
+		// A checksum describes one task's mapping. Several independent tasks can
+		// restore to the same restored TS; merging their maps could silently pick
+		// the wrong table identity, so refuse instead. This mirrors the restore
+		// path's storage map owner selection.
+		owners, _, err := execCtx.ExecRestrictedSQL(
+			kv.WithInternalSourceType(ctx, kv.InternalTxnBR),
+			nil,
+			"SELECT DISTINCT restore_id FROM mysql.tidb_pitr_id_map "+
+				"WHERE restored_ts = %? AND upstream_cluster_id = %? LIMIT 2;",
+			restoredTS, upstreamClusterID,
+		)
+		if err != nil {
+			return nil, errors.Annotate(err, "failed to find the PiTR ID map owner")
+		}
+		ownerIDs := make([]uint64, 0, len(owners))
+		for _, owner := range owners {
+			ownerIDs = append(ownerIDs, owner.GetUint64(0))
+		}
+		if err := ensureUniquePitrIDMapOwner(ownerIDs, restoredTS, upstreamClusterID); err != nil {
+			return nil, err
+		}
+	}
+	rows, _, errSQL := execCtx.ExecRestrictedSQL(
+		kv.WithInternalSourceType(ctx, kv.InternalTxnBR),
+		nil,
+		getPitrIDMapSQL,
+		restoredTS, upstreamClusterID,
+	)
+	if errSQL != nil {
+		return nil, errors.Annotate(err, "failed to get pitr id map from mysql.tidb_pitr_id_map")
+	}
+
+	pitrDBMap := make([]*backup.PitrDBMap, 0)
+	metaData := make([]byte, 0)
+	lastRestoreID := uint64(0)
+	nextSegmentID := uint64(0)
+	for _, row := range rows {
+		restoreID, elementID, data := getRowColumns(row)
+		if lastRestoreID != restoreID {
+			backupMeta := &backup.BackupMeta{}
+			if err := backupMeta.Unmarshal(metaData); err != nil {
+				return nil, errors.Trace(err)
+			}
+			pitrDBMap = append(pitrDBMap, backupMeta.DbMaps...)
+			metaData = make([]byte, 0)
+			lastRestoreID = restoreID
+			nextSegmentID = uint64(0)
+		}
+		if nextSegmentID != elementID {
+			return nil, errors.Errorf("the part(segment_id = %d) of pitr id map is lost", nextSegmentID)
+		}
+		if len(data) == 0 {
+			return nil, errors.Errorf("get the empty part(segment_id = %d) of pitr id map", nextSegmentID)
+		}
+		metaData = append(metaData, data...)
+		nextSegmentID += 1
+	}
+	if len(metaData) > 0 {
+		backupMeta := &backup.BackupMeta{}
+		if err := backupMeta.Unmarshal(metaData); err != nil {
+			return nil, errors.Trace(err)
+		}
+		pitrDBMap = append(pitrDBMap, backupMeta.DbMaps...)
+	}
+	return pitrDBMap, nil
+}
+
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 type request struct {
 	copReq    *checksum.Executor
 	tableName string
 	dbName    string
+}
+
+// ensureUniquePitrIDMapOwner refuses a restored TS whose ID map is owned by
+// several independent restore tasks. The callers then read segments of one
+// unambiguous owner; merging independent maps could silently pick the wrong
+// table identity. A missing owner (no rows) is not an error here: the callers
+// decide whether a map is required. Owners are compared as a set, so the
+// callers may pass either the raw or the DISTINCT restore IDs.
+func ensureUniquePitrIDMapOwner(owners []uint64, restoredTS, upstreamClusterID uint64) error {
+	uniqueOwners := make(map[uint64]struct{}, len(owners))
+	for _, owner := range owners {
+		uniqueOwners[owner] = struct{}{}
+	}
+	if len(uniqueOwners) > 1 {
+		return errors.Errorf(
+			"multiple PiTR ID maps exist at restored TS %d for upstream cluster %d; cannot choose a unique task owner",
+			restoredTS, upstreamClusterID)
+	}
+	return nil
 }
 
 func (c *checksumTableCtx) genRequests(ctx context.Context, bkup []*metautil.Table, curr []tableInDB) (reqs []request, err error) {
@@ -223,6 +374,95 @@ func (c *checksumTableCtx) genRequests(ctx context.Context, bkup []*metautil.Tab
 	return
 }
 
+<<<<<<< HEAD
+=======
+func (c *checksumTableCtx) genRequestsWithIDMap(curr []tableInDB, idmaps []*backup.PitrDBMap, checksumTS uint64) (reqs []request, err error) {
+	c.checksumTS = checksumTS
+	router := make(map[string]map[string]map[int64]int64)
+	for _, dbidmap := range idmaps {
+		for _, tableidmap := range dbidmap.Tables {
+			// A table route can use a different schema from its source parent.
+			// Match the effective target using infoschema's normalized names.
+			dbName := ast.NewCIStr(dbidmap.Name).L
+			if tableidmap.DownstreamDbName != "" {
+				dbName = ast.NewCIStr(tableidmap.DownstreamDbName).L
+			}
+			tableRouter, exists := router[dbName]
+			if !exists {
+				tableRouter = make(map[string]map[int64]int64)
+				router[dbName] = tableRouter
+			}
+			tableName := ast.NewCIStr(tableidmap.Name).L
+			down2upmap, exists := tableRouter[tableName]
+			if !exists {
+				down2upmap = make(map[int64]int64)
+				tableRouter[tableName] = down2upmap
+			}
+			down2upmap[tableidmap.IdMap.DownstreamId] = tableidmap.IdMap.UpstreamId
+			for _, phyidmap := range tableidmap.Partitions {
+				down2upmap[phyidmap.DownstreamId] = phyidmap.UpstreamId
+			}
+		}
+	}
+
+	for _, t := range curr {
+		rb := checksum.NewExecutorBuilder(t.info, checksumTS)
+		rb.SetConcurrency(c.cfg.ChecksumConcurrency)
+		fakeOldTable := t.info.Clone()
+		tableRouter, exists := router[t.dbName]
+		if !exists {
+			return nil, errors.Errorf("no db map found by db name: %s", t.dbName)
+		}
+		idRouter, exists := tableRouter[t.info.Name.L]
+		if !exists {
+			return nil, errors.Errorf("no table map found by table name: %s", t.info.Name.O)
+		}
+		upstreamID, exists := idRouter[t.info.ID]
+		if !exists {
+			return nil, errors.Errorf("no id map found by id: %d", t.info.ID)
+		}
+		if t.info.Partition != nil {
+			for i, part := range t.info.Partition.Definitions {
+				upstreamPartID, exists := idRouter[part.ID]
+				if !exists {
+					return nil, errors.Errorf("no part id map found by id: %d", part.ID)
+				}
+				fakeOldTable.Partition.Definitions[i].ID = upstreamPartID
+			}
+		}
+		fakeOldTable.ID = upstreamID
+		rb.SetOldTable(&metautil.Table{Info: fakeOldTable})
+		rb.SetExplicitRequestSourceType(kvutil.ExplicitTypeBR)
+		req, err := rb.Build()
+		if err != nil {
+			return nil, errors.Annotatef(err, "failed to build checksum executor for table %s.%s", t.dbName, t.info.Name.O)
+		}
+		reqs = append(reqs, request{copReq: req, dbName: t.dbName, tableName: t.info.Name.L})
+	}
+	return
+}
+
+func (c *checksumTableCtx) genUpstreamRequests(curr []tableInDB, checksumTS uint64) (reqs []request, err error) {
+	c.checksumTS = checksumTS
+	for _, t := range curr {
+		rb := checksum.NewExecutorBuilder(t.info, checksumTS)
+		rb.SetConcurrency(c.cfg.ChecksumConcurrency)
+		rb.SetExplicitRequestSourceType(kvutil.ExplicitTypeBR)
+		req, err := rb.Build()
+		if err != nil {
+			return nil, errors.Annotatef(err, "failed to build checksum builder for table %s.%s", t.dbName, t.info.Name.L)
+		}
+		reqs = append(reqs, request{
+			copReq:    req,
+			dbName:    t.dbName,
+			tableName: t.info.Name.L,
+		})
+	}
+
+	return
+}
+
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 type ChecksumResult struct {
 	DBName    string `json:"db_name"`
 	TableName string `json:"table_name"`

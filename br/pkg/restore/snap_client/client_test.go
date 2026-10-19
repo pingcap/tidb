@@ -122,37 +122,59 @@ func TestCreateTablesWithPlanPreservesSourceMetadata(t *testing.T) {
 	ctx := context.Background()
 
 	sourceDB := &metautil.Database{Info: &model.DBInfo{
+<<<<<<< HEAD
 		ID:       100,
 		Name:     pmodel.NewCIStr("route_source"),
 		ReadOnly: true,
 	}}
 	targetDB := sourceDB.Info.Clone()
 	targetDB.Name = pmodel.NewCIStr("route_target")
+=======
+		ID:   100,
+		Name: ast.NewCIStr("route_source"),
+	}}
+	targetDB := sourceDB.Info.Clone()
+	targetDB.Name = ast.NewCIStr("route_target")
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.NoError(t, client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{{
 		Source: sourceDB,
 		Target: targetDB,
 	}}))
 
+<<<<<<< HEAD
 	createdDB, ok := m.Domain.InfoSchema().SchemaByName(targetDB.Name)
 	require.True(t, ok)
 	require.True(t, createdDB.ReadOnly, "restore must preserve the source database read-only state")
 
+=======
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	timestampField := types.NewFieldType(mysql.TypeTimestamp)
 	source := &metautil.Table{
 		DB: sourceDB.Info,
 		Info: &model.TableInfo{
 			ID:   101,
+<<<<<<< HEAD
 			Name: pmodel.NewCIStr("source_table"),
 			Columns: []*model.ColumnInfo{{
 				ID:        1,
 				Name:      pmodel.NewCIStr("id"),
+=======
+			Name: ast.NewCIStr("source_table"),
+			Columns: []*model.ColumnInfo{{
+				ID:        1,
+				Name:      ast.NewCIStr("id"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				FieldType: *timestampField,
 				State:     model.StatePublic,
 			}},
 			Charset: "utf8mb4",
 			Collate: "utf8mb4_bin",
 			TTLInfo: &model.TTLInfo{
+<<<<<<< HEAD
 				ColumnName:       pmodel.NewCIStr("id"),
+=======
+				ColumnName:       ast.NewCIStr("id"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				IntervalExprStr:  "1",
 				IntervalTimeUnit: int(ast.TimeUnitDay),
 				Enable:           true,
@@ -160,7 +182,11 @@ func TestCreateTablesWithPlanPreservesSourceMetadata(t *testing.T) {
 		},
 	}
 	targetInfo := source.Info.Clone()
+<<<<<<< HEAD
 	targetInfo.Name = pmodel.NewCIStr("target_table")
+=======
+	targetInfo.Name = ast.NewCIStr("target_table")
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 
 	_, err := client.AllocTableIDs(ctx, []*metautil.Table{source}, false, false, nil)
 	require.NoError(t, err)
@@ -175,12 +201,17 @@ func TestCreateTablesWithPlanPreservesSourceMetadata(t *testing.T) {
 	require.Equal(t, "route_target", created[0].TargetDBName().O)
 	require.Equal(t, "target_table", created[0].Table.Name.O)
 
+<<<<<<< HEAD
 	_, err = m.Domain.InfoSchema().TableByName(ctx, pmodel.NewCIStr("route_target"), pmodel.NewCIStr("target_table"))
+=======
+	_, err = m.Domain.InfoSchema().TableByName(ctx, ast.NewCIStr("route_target"), ast.NewCIStr("target_table"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.NoError(t, err)
 	require.Equal(t, "route_source", source.DB.Name.O)
 	require.Equal(t, "source_table", source.Info.Name.O)
 	require.True(t, source.Info.TTLInfo.Enable)
 	require.True(t, targetInfo.TTLInfo.Enable)
+<<<<<<< HEAD
 	sourceSequence := &metautil.Table{DB: sourceDB.Info, Info: &model.TableInfo{
 		ID: 102, Name: pmodel.NewCIStr("source_sequence"), State: model.StatePublic,
 		Sequence: &model.SequenceInfo{Start: 1, MinValue: 1, MaxValue: 1000, Increment: 1}, AutoIncID: 41,
@@ -207,6 +238,8 @@ func TestCreateTablesWithPlanPreservesSourceMetadata(t *testing.T) {
 	require.ErrorContains(t, err, "read only mode")
 	reader.MustExec("alter database route_target read only = 0")
 	reader.MustQuery("select nextval(route_target.target_sequence)").Check(testkit.Rows("42"))
+=======
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 }
 
 func getStartedMockedCluster(t *testing.T) *mock.Cluster {
@@ -290,7 +323,11 @@ func TestCreateDuplicateDatabaseForOneSession(t *testing.T) {
 	require.Equal(t, "session already created", err.Error())
 
 	ctx := context.Background()
+<<<<<<< HEAD
 	db := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db")}}
+=======
+	db := &metautil.Database{Info: &model.DBInfo{Name: ast.NewCIStr("user_db")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	plan := &restoreutils.DatabaseRestorePlan{Source: db, Target: db.Info.Clone()}
 	require.False(t, plan.Reused)
 	err = client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{plan})
@@ -312,9 +349,15 @@ func TestCreateDuplicateDatabaseForSessionPool(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx := context.Background()
+<<<<<<< HEAD
 	db1 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_1")}}
 	db2 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_2")}}
 	db3 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_3")}}
+=======
+	db1 := &metautil.Database{Info: &model.DBInfo{Name: ast.NewCIStr("user_db_1")}}
+	db2 := &metautil.Database{Info: &model.DBInfo{Name: ast.NewCIStr("user_db_2")}}
+	db3 := &metautil.Database{Info: &model.DBInfo{Name: ast.NewCIStr("user_db_3")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	plan1 := &restoreutils.DatabaseRestorePlan{Source: db1, Target: db1.Info.Clone()}
 	plan2 := &restoreutils.DatabaseRestorePlan{Source: db2, Target: db2.Info.Clone()}
 	plan3 := &restoreutils.DatabaseRestorePlan{Source: db3, Target: db3.Info.Clone()}
@@ -327,7 +370,11 @@ func TestCreateDuplicateDatabaseForSessionPool(t *testing.T) {
 	require.False(t, plan2.Reused)
 	require.False(t, plan3.Reused)
 	// continue to create the same databases
+<<<<<<< HEAD
 	db4 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_4")}}
+=======
+	db4 := &metautil.Database{Info: &model.DBInfo{Name: ast.NewCIStr("user_db_4")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	plan4 := &restoreutils.DatabaseRestorePlan{Source: db4, Target: db4.Info.Clone()}
 	require.False(t, plan4.Reused)
 	err = client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{plan1, plan2, plan3, plan4})

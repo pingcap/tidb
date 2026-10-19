@@ -19,7 +19,11 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/br/pkg/restore/nameroute"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,17 +34,29 @@ func TestParseAndRoute(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+<<<<<<< HEAD
 	schema, table, matched := router.Route(pmodel.NewCIStr("SRC"), pmodel.NewCIStr("orders"))
+=======
+	schema, table, matched := router.Route(ast.NewCIStr("SRC"), ast.NewCIStr("orders"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.True(t, matched)
 	require.Equal(t, "archive", schema.O)
 	require.Equal(t, "orders_copy", table.O)
 
+<<<<<<< HEAD
 	schema, table, matched = router.Route(pmodel.NewCIStr("src"), pmodel.NewCIStr("customers"))
+=======
+	schema, table, matched = router.Route(ast.NewCIStr("src"), ast.NewCIStr("customers"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.True(t, matched)
 	require.Equal(t, "dst", schema.O)
 	require.Equal(t, "customers", table.O)
 
+<<<<<<< HEAD
 	schema, table, matched = router.Route(pmodel.NewCIStr("other"), pmodel.NewCIStr("orders"))
+=======
+	schema, table, matched = router.Route(ast.NewCIStr("other"), ast.NewCIStr("orders"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.False(t, matched)
 	require.Equal(t, "other", schema.O)
 	require.Equal(t, "orders", table.O)
@@ -72,7 +88,11 @@ func TestRuleOrderDoesNotAffectRoutingOrFingerprint(t *testing.T) {
 	require.Equal(t, first.CanonicalRules(), second.CanonicalRules())
 	require.Equal(t, first.Fingerprint(), second.Fingerprint())
 
+<<<<<<< HEAD
 	schema, table, matched := first.Route(pmodel.NewCIStr("a"), pmodel.NewCIStr("b"))
+=======
+	schema, table, matched := first.Route(ast.NewCIStr("a"), ast.NewCIStr("b"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.True(t, matched)
 	require.Equal(t, "c", schema.O)
 	require.Equal(t, "d", table.O)
@@ -130,7 +150,11 @@ func TestSchemaTableOverrideCanAvoidConflict(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+<<<<<<< HEAD
 	schema, table, matched := router.Route(pmodel.NewCIStr("a"), pmodel.NewCIStr("u"))
+=======
+	schema, table, matched := router.Route(ast.NewCIStr("a"), ast.NewCIStr("u"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.True(t, matched)
 	require.Equal(t, "y", schema.O)
 	require.Equal(t, "u", table.O)
@@ -141,14 +165,24 @@ func TestSchemaTableOverrideCanAvoidConflict(t *testing.T) {
 
 		// a.u is not selected, so the two actual targets are distinct.
 		require.NoError(t, router.ValidateTargets([]nameroute.ObjectName{
+<<<<<<< HEAD
 			{Schema: pmodel.NewCIStr("a"), Table: pmodel.NewCIStr("v")},
 			{Schema: pmodel.NewCIStr("b"), Table: pmodel.NewCIStr("t")},
+=======
+			{Schema: ast.NewCIStr("a"), Table: ast.NewCIStr("v")},
+			{Schema: ast.NewCIStr("b"), Table: ast.NewCIStr("t")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}))
 
 		// a.u is selected, so both objects route to x.u.
 		require.ErrorContains(t, router.ValidateTargets([]nameroute.ObjectName{
+<<<<<<< HEAD
 			{Schema: pmodel.NewCIStr("a"), Table: pmodel.NewCIStr("u")},
 			{Schema: pmodel.NewCIStr("b"), Table: pmodel.NewCIStr("t")},
+=======
+			{Schema: ast.NewCIStr("a"), Table: ast.NewCIStr("u")},
+			{Schema: ast.NewCIStr("b"), Table: ast.NewCIStr("t")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}), "conflict at target `x`.`u`")
 	})
 }
@@ -158,14 +192,24 @@ func TestValidateTargets(t *testing.T) {
 	require.NoError(t, err)
 
 	err = router.ValidateTargets([]nameroute.ObjectName{
+<<<<<<< HEAD
 		{Schema: pmodel.NewCIStr("a"), Table: pmodel.NewCIStr("t")},
 		{Schema: pmodel.NewCIStr("b"), Table: pmodel.NewCIStr("t")},
+=======
+		{Schema: ast.NewCIStr("a"), Table: ast.NewCIStr("t")},
+		{Schema: ast.NewCIStr("b"), Table: ast.NewCIStr("t")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	})
 	require.ErrorContains(t, err, "conflict at target `b`.`t`")
 
 	err = router.ValidateTargets([]nameroute.ObjectName{
+<<<<<<< HEAD
 		{Schema: pmodel.NewCIStr("a"), Table: pmodel.NewCIStr("t")},
 		{Schema: pmodel.NewCIStr("b"), Table: pmodel.NewCIStr("other")},
+=======
+		{Schema: ast.NewCIStr("a"), Table: ast.NewCIStr("t")},
+		{Schema: ast.NewCIStr("b"), Table: ast.NewCIStr("other")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	})
 	require.NoError(t, err)
 }

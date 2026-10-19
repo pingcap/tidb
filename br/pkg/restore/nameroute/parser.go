@@ -19,7 +19,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
@@ -78,14 +82,22 @@ func (p *specParser) parseObjectName() (ObjectName, error) {
 	}
 	p.skipSpaces()
 	if !p.consume('.') {
+<<<<<<< HEAD
 		return ObjectName{Schema: pmodel.NewCIStr(schema)}, nil
+=======
+		return ObjectName{Schema: ast.NewCIStr(schema)}, nil
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}
 	p.skipSpaces()
 	table, err := p.parseIdentifier(mysql.MaxTableNameLength)
 	if err != nil {
 		return ObjectName{}, err
 	}
+<<<<<<< HEAD
 	return ObjectName{Schema: pmodel.NewCIStr(schema), Table: pmodel.NewCIStr(table)}, nil
+=======
+	return ObjectName{Schema: ast.NewCIStr(schema), Table: ast.NewCIStr(table)}, nil
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 }
 
 func (p *specParser) parseIdentifier(maxLength int) (string, error) {

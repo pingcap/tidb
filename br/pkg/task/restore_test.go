@@ -179,9 +179,15 @@ func TestPreCheckTableClusterIndex(t *testing.T) {
 	// A routed restore checks the target name. An incompatible table at the
 	// source name must not block restoring a copy to a new target name.
 	routedTable := &metautil.Table{
+<<<<<<< HEAD
 		DB: &model.DBInfo{Name: pmodel.NewCIStr("target")},
 		Info: &model.TableInfo{
 			Name:           pmodel.NewCIStr("copy"),
+=======
+		DB: &model.DBInfo{Name: ast.NewCIStr("target")},
+		Info: &model.TableInfo{
+			Name:           ast.NewCIStr("copy"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			IsCommonHandle: true,
 		},
 	}

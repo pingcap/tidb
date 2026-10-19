@@ -9,7 +9,11 @@ go_library(
     importpath = "github.com/pingcap/tidb/br/pkg/restore/nameroute",
     visibility = ["//visibility:public"],
     deps = [
+<<<<<<< HEAD
         "//pkg/parser/model",
+=======
+        "//pkg/parser/ast",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "//pkg/parser/mysql",
     ],
 )
@@ -22,7 +26,11 @@ go_test(
     shard_count = 8,
     deps = [
         ":nameroute",
+<<<<<<< HEAD
         "//pkg/parser/model",
+=======
+        "//pkg/parser/ast",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "@com_github_stretchr_testify//require",
     ],
 )

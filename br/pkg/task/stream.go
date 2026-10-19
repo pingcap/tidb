@@ -63,7 +63,14 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/cdcutil"
@@ -1628,7 +1635,15 @@ func restoreStream(
 			log.Warn("the original gc-ratio is negative, reset by default value 1.1", zap.String("old-gc-ratio", oldGCRatio))
 			oldGCRatio = utils.DefaultGcRatioVal
 		}
+<<<<<<< HEAD
 		log.Info("start to restore gc", zap.String("ratio", oldGCRatio))
+=======
+		restoreFields := []zap.Field{zap.String("gc-ratio", oldGCRatio)}
+		if oldRocksDBMaxBackgroundJobs != "" {
+			restoreFields = append(restoreFields, zap.String("max-background-jobs", oldRocksDBMaxBackgroundJobs))
+		}
+		log.Info("start to restore tikv config", restoreFields...)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		restoreConfigErr := cfg.RestoreRegistry.GlobalOperationAfterSetResettingStatus(ctx, cfg.RestoreID, func() error {
 			if err := restoreGCFunc(oldGCRatio); err != nil {
 				log.Error("failed to restore gc", zap.Error(err))
@@ -1644,6 +1659,15 @@ func restoreStream(
 	var sstCheckpointSets map[string]struct{}
 	if cfg.UseCheckpoint {
 		routeFingerprint, err := cfg.nameRouteFingerprint()
+<<<<<<< HEAD
+=======
+		if err != nil {
+			return errors.Trace(err)
+		}
+		gcRatioFromCheckpoint, oldRocksDBMaxBackgroundJobsFromCheckpoint, snapshotRestoreDataSize, err := client.LoadOrCreateCheckpointMetadataForLogRestore(
+			ctx, cfg.RestoreStartTS, cfg.StartTS, cfg.RestoreTS, oldGCRatio, oldRocksDBMaxBackgroundJobs,
+			cfg.tiflashRecorder, cfg.logCheckpointMetaManager, cfg.snapshotRestoreDataSize, routeFingerprint)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -2370,7 +2394,11 @@ func buildAndSaveIDMapIfNeeded(ctx context.Context, client *logclient.LogClient,
 	}
 	if cfg.hasNameRouting() {
 		if err := cfg.tableMappingManager.BindUnresolvedTableRoutes(func(schema, table string) (string, string, bool) {
+<<<<<<< HEAD
 			targetSchema, targetTable, matched := nameRouter.Route(pmodel.NewCIStr(schema), pmodel.NewCIStr(table))
+=======
+			targetSchema, targetTable, matched := nameRouter.Route(ast.NewCIStr(schema), ast.NewCIStr(table))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			return targetSchema.O, targetTable.O, matched
 		}, true); err != nil {
 			return errors.Trace(err)
@@ -2380,7 +2408,11 @@ func buildAndSaveIDMapIfNeeded(ctx context.Context, client *logclient.LogClient,
 		}
 	}
 	if err := cfg.tableMappingManager.ValidateRoutedDependenciesWithRoute(func(schema, table string) (string, string, bool) {
+<<<<<<< HEAD
 		targetSchema, targetTable, matched := nameRouter.Route(pmodel.NewCIStr(schema), pmodel.NewCIStr(table))
+=======
+		targetSchema, targetTable, matched := nameRouter.Route(ast.NewCIStr(schema), ast.NewCIStr(table))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		return targetSchema.O, targetTable.O, matched
 	}); err != nil {
 		return errors.Trace(err)

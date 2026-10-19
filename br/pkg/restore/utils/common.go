@@ -19,7 +19,11 @@ import (
 
 	"github.com/pingcap/tidb/br/pkg/metautil"
 	"github.com/pingcap/tidb/pkg/meta/model"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 )
 
 // DatabaseRestorePlan keeps the immutable source metadata separate from the
@@ -56,20 +60,32 @@ type CreatedTable struct {
 	RewriteRule *RewriteRules
 	Table       *model.TableInfo
 	OldTable    *metautil.Table
+<<<<<<< HEAD
 	TargetDB    pmodel.CIStr
+=======
+	TargetDB    ast.CIStr
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 }
 
 // TargetDBName returns the downstream database name. The fallback keeps
 // compatibility with identity-route CreatedTable values built by older tests
 // and helper code.
+<<<<<<< HEAD
 func (t *CreatedTable) TargetDBName() pmodel.CIStr {
+=======
+func (t *CreatedTable) TargetDBName() ast.CIStr {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	if t.TargetDB.O != "" {
 		return t.TargetDB
 	}
 	if t.OldTable != nil && t.OldTable.DB != nil {
 		return t.OldTable.DB.Name
 	}
+<<<<<<< HEAD
 	return pmodel.CIStr{}
+=======
+	return ast.CIStr{}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 }
 
 // DatabaseSettingsCompatible reports whether two source schemas can be merged

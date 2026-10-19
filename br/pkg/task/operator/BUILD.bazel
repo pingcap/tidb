@@ -60,12 +60,38 @@ go_library(
 go_test(
     name = "operator_test",
     timeout = "short",
+<<<<<<< HEAD
     srcs = ["test_storage_test.go"],
     embed = [":operator"],
     flaky = True,
     deps = [
         "//br/pkg/storage",
         "//pkg/util/logutil",
+=======
+    srcs = [
+        "checksum_table_test.go",
+        "crr_checkpoint_test.go",
+    ],
+    embed = [":operator"],
+    flaky = True,
+    shard_count = 7,
+    deps = [
+        "//br/pkg/conn",
+        "//br/pkg/metautil",
+        "//br/pkg/pdutil",
+        "//br/pkg/restore/log_client",
+        "//br/pkg/task",
+        "//pkg/keyspace",
+        "//pkg/meta/model",
+        "//pkg/metaservice",
+        "//pkg/objstore",
+        "//pkg/objstore/storeapi",
+        "//pkg/parser/ast",
+        "@com_github_pingcap_kvproto//pkg/brpb",
+        "@com_github_pingcap_kvproto//pkg/keyspacepb",
+        "@com_github_pingcap_kvproto//pkg/pdpb",
+        "@com_github_spf13_pflag//:pflag",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "@com_github_stretchr_testify//require",
         "@org_uber_go_zap//:zap",
         "@org_uber_go_zap//zaptest/observer",

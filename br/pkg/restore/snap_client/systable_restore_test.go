@@ -620,7 +620,11 @@ func TestRestoreSystemSchemasSkipsMaskingPolicyTable(t *testing.T) {
 //
 // The above variables are in the file br/pkg/restore/systable_restore.go
 func TestMonitorTheSystemTableIncremental(t *testing.T) {
+<<<<<<< HEAD
 	require.Equal(t, int64(235), session.CurrentBootstrapVersion)
+=======
+	require.Equal(t, int64(320), session.CurrentBootstrapVersion)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 }
 
 func TestIsStatsTemporaryTable(t *testing.T) {

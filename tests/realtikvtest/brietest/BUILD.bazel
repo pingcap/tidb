@@ -16,6 +16,10 @@ go_test(
     ],
     flaky = True,
     race = "on",
+<<<<<<< HEAD
+=======
+    shard_count = 31,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
     deps = [
         "//br/pkg/checkpoint",
         "//br/pkg/glue",

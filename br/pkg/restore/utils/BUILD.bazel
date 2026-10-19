@@ -16,7 +16,11 @@ go_library(
         "//br/pkg/metautil",
         "//br/pkg/rtree",
         "//pkg/meta/model",
+<<<<<<< HEAD
         "//pkg/parser/model",
+=======
+        "//pkg/parser/ast",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "//pkg/tablecodec",
         "//pkg/util",
         "//pkg/util/codec",

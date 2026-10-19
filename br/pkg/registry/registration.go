@@ -35,7 +35,11 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
@@ -241,6 +245,10 @@ const (
 type RegistrationInfo struct {
 	// filter patterns
 	FilterStrings []string
+	// RouteStrings contains canonical source-to-target schema/table routes.
+	RouteStrings []string
+	// RouteHash is the stable SHA-256 identity of RouteStrings.
+	RouteHash string
 	// FilterHashInput is the exact input hashed into filter_hash when looking up
 	// or creating registrations. It should already include any repo backup scope.
 	FilterHashInput string
@@ -350,7 +358,11 @@ func NewRestoreRegistry(ctx context.Context, g glue.Glue, dom *domain.Domain) (*
 
 	tableExists := true
 	tbl, err := dom.InfoSchema().TableByName(
+<<<<<<< HEAD
 		ctx, pmodel.NewCIStr(RestoreRegistryDBName), pmodel.NewCIStr(RestoreRegistryTableName))
+=======
+		ctx, ast.NewCIStr(RestoreRegistryDBName), ast.NewCIStr(RestoreRegistryTableName))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	if err != nil {
 		if !infoschema.ErrTableNotExists.Equal(err) {
 			return nil, errors.Trace(err)
@@ -880,7 +892,11 @@ func (r *Registry) checkForTableConflicts(
 	}
 
 	checkedTargetSchemas := make(map[string]struct{})
+<<<<<<< HEAD
 	checkSchema := func(name pmodel.CIStr) error {
+=======
+	checkSchema := func(name ast.CIStr) error {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		if _, checked := checkedTargetSchemas[name.L]; checked {
 			return nil
 		}
@@ -894,7 +910,11 @@ func (r *Registry) checkForTableConflicts(
 	// is overridden to another schema, or the schema is empty. Snapshot schemas
 	// may have no entry in the table-name tracker.
 	for _, db := range dbs {
+<<<<<<< HEAD
 		if target, _, routed := currentRouter.Route(db.Info.Name, pmodel.CIStr{}); routed {
+=======
+		if target, _, routed := currentRouter.Route(db.Info.Name, ast.CIStr{}); routed {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			if err := checkSchema(target); err != nil {
 				return err
 			}
@@ -906,14 +926,22 @@ func (r *Registry) checkForTableConflicts(
 		for dbName, tableNames := range tracker.GetDBNameToTableName() {
 			// Log-created schemas may exist only in the tracker. A schema rule
 			// still owns its independent target when table rules override it.
+<<<<<<< HEAD
 			targetDB, _, schemaRouted := currentRouter.Route(pmodel.NewCIStr(dbName), pmodel.CIStr{})
+=======
+			targetDB, _, schemaRouted := currentRouter.Route(ast.NewCIStr(dbName), ast.CIStr{})
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			if schemaRouted || len(tableNames) == 0 {
 				if err := checkSchema(targetDB); err != nil {
 					return err
 				}
 			}
 			for tableName := range tableNames {
+<<<<<<< HEAD
 				targetDB, targetTable, _ := currentRouter.Route(pmodel.NewCIStr(dbName), pmodel.NewCIStr(tableName))
+=======
+				targetDB, targetTable, _ := currentRouter.Route(ast.NewCIStr(dbName), ast.NewCIStr(tableName))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				if err := checkSchema(targetDB); err != nil {
 					return err
 				}
@@ -926,7 +954,11 @@ func (r *Registry) checkForTableConflicts(
 		// for existing point restore task, we need to check database conflicts with snapshot restore.
 		if regInfo.Cmd == "Point Restore" {
 			for _, db := range dbs {
+<<<<<<< HEAD
 				targetDB, _, _ := currentRouter.Route(db.Info.Name, pmodel.CIStr{})
+=======
+				targetDB, _, _ := currentRouter.Route(db.Info.Name, ast.CIStr{})
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				if err := checkSchema(targetDB); err != nil {
 					return err
 				}
@@ -951,9 +983,15 @@ func registrationClaimsTarget(
 	targetTable string,
 	withSysTable bool,
 ) bool {
+<<<<<<< HEAD
 	targetDBName := pmodel.NewCIStr(targetDB)
 	targetTableName := pmodel.NewCIStr(targetTable)
 	targetMatches := func(sourceDB, sourceTable pmodel.CIStr) bool {
+=======
+	targetDBName := ast.NewCIStr(targetDB)
+	targetTableName := ast.NewCIStr(targetTable)
+	targetMatches := func(sourceDB, sourceTable ast.CIStr) bool {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		routedDB, routedTable, _ := router.Route(sourceDB, sourceTable)
 		return routedDB.L == targetDBName.L && routedTable.L == targetTableName.L
 	}

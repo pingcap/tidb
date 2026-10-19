@@ -653,8 +653,14 @@ func (rc *LogClient) LoadOrCreateCheckpointMetadataForLogRestore(
 	gcRatio string,
 	tiflashRecorder *tiflashrec.TiFlashRecorder,
 	logCheckpointMetaManager checkpoint.LogMetaManagerT,
+<<<<<<< HEAD
 	routeFingerprint string,
 ) (string, error) {
+=======
+	snapshotRestoreDataSize uint64,
+	routeFingerprint string,
+) (string, string, uint64, error) {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	rc.useCheckpoint = true
 
 	// if the checkpoint metadata exists in the external storage, the restore is not
@@ -675,6 +681,11 @@ func (rc *LogClient) LoadOrCreateCheckpointMetadataForLogRestore(
 				"restore rename rules do not match the log restore checkpoint: checkpoint fingerprint %q, current fingerprint %q",
 				meta.RouteFingerprint, routeFingerprint)
 		}
+		if meta.RouteFingerprint != routeFingerprint {
+			return "", "", 0, errors.Errorf(
+				"restore rename rules do not match the log restore checkpoint: checkpoint fingerprint %q, current fingerprint %q",
+				meta.RouteFingerprint, routeFingerprint)
+		}
 
 		log.Info("reuse gc ratio from checkpoint metadata", zap.String("old-gc-ratio", gcRatio),
 			zap.String("checkpoint-gc-ratio", meta.GcRatio))
@@ -690,6 +701,7 @@ func (rc *LogClient) LoadOrCreateCheckpointMetadataForLogRestore(
 		zap.Uint64("start-ts", startTS), zap.Uint64("restored-ts", restoredTS), zap.Uint64("rewrite-ts", rc.currentTS),
 		zap.String("gc-ratio", gcRatio), zap.Int("tiflash-item-count", len(items)))
 	if err := logCheckpointMetaManager.SaveCheckpointMetadata(ctx, &checkpoint.CheckpointMetadataForLogRestore{
+<<<<<<< HEAD
 		UpstreamClusterID: rc.upstreamClusterID,
 		RestoreStartTS:    restoreStartTS,
 		RestoredTS:        restoredTS,
@@ -698,6 +710,18 @@ func (rc *LogClient) LoadOrCreateCheckpointMetadataForLogRestore(
 		GcRatio:           gcRatio,
 		TiFlashItems:      items,
 		RouteFingerprint:  routeFingerprint,
+=======
+		UpstreamClusterID:        rc.upstreamClusterID,
+		RestoreStartTS:           restoreStartTS,
+		RestoredTS:               restoredTS,
+		StartTS:                  startTS,
+		RewriteTS:                rc.currentTS,
+		GcRatio:                  gcRatio,
+		RocksDBMaxBackgroundJobs: rocksDBMaxBackgroundJobs,
+		SnapshotRestoreDataSize:  snapshotRestoreDataSize,
+		RouteFingerprint:         routeFingerprint,
+		TiFlashItems:             items,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}); err != nil {
 		return gcRatio, errors.Trace(err)
 	}
@@ -1528,6 +1552,7 @@ func (rc *LogClient) RebaseAutoIncrementIDForSepAutoIncTables(ctx context.Contex
 			if tableReplace.FilteredOut {
 				continue
 			}
+<<<<<<< HEAD
 			// The counter key is rewritten with the table-level target schema ID,
 			// so a cross-schema route must read it from there as well.
 			dbID := tableReplace.EffectiveDBID(dbReplace)
@@ -1537,6 +1562,17 @@ func (rc *LogClient) RebaseAutoIncrementIDForSepAutoIncTables(ctx context.Contex
 				return errors.Annotatef(err,
 					"failed to rebase auto-increment allocator after PiTR log replay (schema ID %d, table ID %d, table %q)",
 					dbID, tableReplace.TableID, tableReplace.Name)
+=======
+			dbID := tableReplace.EffectiveDBID(dbReplace)
+			if err := rc.rebaseAutoIncrementIDForTable(ctx, store, infoSchema, dbID, tableReplace.TableID); err != nil {
+				// Best effort: a single table failing to rebase must not abort the
+				// whole restore, so log and continue.
+				log.Warn("failed to rebase auto-increment allocator after PiTR log replay",
+					zap.Int64("schemaID", dbID),
+					zap.Int64("tableID", tableReplace.TableID),
+					zap.String("tableName", tableReplace.Name),
+					zap.Error(err))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}
 		}
 	}
@@ -2173,11 +2209,19 @@ func (rc *LogClient) ValidateTargetTableExistence(
 				continue
 			}
 			dbName := tableReplace.EffectiveDBName(dbReplace)
+<<<<<<< HEAD
 			dbInfo, ok := infoSchema.SchemaByName(pmodel.NewCIStr(dbName))
 			if !ok {
 				continue
 			}
 			tbl, err := infoSchema.TableByName(ctx, pmodel.NewCIStr(dbName), pmodel.NewCIStr(tableReplace.Name))
+=======
+			dbInfo, ok := infoSchema.SchemaByName(ast.NewCIStr(dbName))
+			if !ok {
+				continue
+			}
+			tbl, err := infoSchema.TableByName(ctx, ast.NewCIStr(dbName), ast.NewCIStr(tableReplace.Name))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			if err != nil {
 				if infoschema.ErrTableNotExists.Equal(err) {
 					continue
@@ -2209,14 +2253,22 @@ func (rc *LogClient) ensureTableRouteTargetDatabases(
 	// which were never saved in the restore map.
 	if allowCreate {
 		for _, target := range targets {
+<<<<<<< HEAD
 			if _, exists := rc.dom.InfoSchema().SchemaByName(pmodel.NewCIStr(target.Name)); !exists && target.SourceDBInfo == nil {
+=======
+			if _, exists := rc.dom.InfoSchema().SchemaByName(ast.NewCIStr(target.Name)); !exists && target.SourceDBInfo == nil {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
 					"cannot create table-route target database %s: source database settings are unavailable; refusing to use DDL defaults", target.Name)
 			}
 		}
 	}
 	for _, target := range targets {
+<<<<<<< HEAD
 		if dbInfo, exists := rc.dom.InfoSchema().SchemaByName(pmodel.NewCIStr(target.Name)); exists {
+=======
+		if dbInfo, exists := rc.dom.InfoSchema().SchemaByName(ast.NewCIStr(target.Name)); exists {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			if dbInfo.ID != target.ID {
 				return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
 					"target database %s has downstream ID %d, expected %d", target.Name, dbInfo.ID, target.ID)
@@ -2236,7 +2288,11 @@ func (rc *LogClient) ensureTableRouteTargetDatabases(
 		if err := rc.unsafeSession.CreateDatabaseOnExistError(ctx, targetInfo); err != nil {
 			return errors.Annotatef(err, "failed to create table-route target database %s", target.Name)
 		}
+<<<<<<< HEAD
 		dbInfo, exists := rc.dom.InfoSchema().SchemaByName(pmodel.NewCIStr(target.Name))
+=======
+		dbInfo, exists := rc.dom.InfoSchema().SchemaByName(ast.NewCIStr(target.Name))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		if !exists {
 			return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
 				"created target database %s is not visible in the information schema", target.Name)
@@ -2254,7 +2310,11 @@ func (rc *LogClient) ensureTableRouteTargetDatabases(
 func targetInfoForCreate(target stream.TargetDatabase) *model.DBInfo {
 	targetInfo := target.SourceDBInfo.Clone()
 	targetInfo.ID = target.ID
+<<<<<<< HEAD
 	targetInfo.Name = pmodel.NewCIStr(target.Name)
+=======
+	targetInfo.Name = ast.NewCIStr(target.Name)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	return targetInfo
 }
 

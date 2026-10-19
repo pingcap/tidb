@@ -22,6 +22,11 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/br/pkg/task"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/tidb/pkg/testkit/testmain"
+	"github.com/pingcap/tidb/pkg/util/memory"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 )

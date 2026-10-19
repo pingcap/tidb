@@ -72,9 +72,14 @@ go_test(
     srcs = ["main_test.go"],
     embed = [":br_lib"],
     flaky = True,
-    shard_count = 3,
+    shard_count = 4,
     deps = [
         "//br/pkg/task",
+<<<<<<< HEAD
+=======
+        "//pkg/testkit/testmain",
+        "//pkg/util/memory",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "@com_github_stretchr_testify//require",
         "@org_uber_go_goleak//:goleak",
     ],

@@ -483,6 +483,12 @@ func (cfg *RestoreConfig) ParseStreamRestoreFlags(flags *pflag.FlagSet) error {
 	if cfg.PitrConcurrency, err = flags.GetUint32(FlagPiTRConcurrency); err != nil {
 		return errors.Trace(err)
 	}
+<<<<<<< HEAD
+=======
+	if cfg.RetainLatestMVCCVersion, err = flags.GetBool(FlagRetainLatestMVCCVersion); err != nil {
+		return errors.Trace(err)
+	}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	return cfg.validateNameRouting("")
 }
 
@@ -1289,6 +1295,20 @@ func (s *SnapshotRestoreConfig) isPiTR() (bool, error) {
 	return false, errors.New(errMsg)
 }
 
+<<<<<<< HEAD
+=======
+func isRestoreSysTablesPhysically(cfg *SnapshotRestoreConfig) (loadSysTablePhysical, loadStatsPhysical bool) {
+	if kerneltype.IsNextGen() || cfg.hasNameRouting() {
+		// physical restore system tables requires rename table, while in
+		// next-gen kernel, wo forbid rename table on system tables.
+		return false, false
+	}
+	loadSysTablePhysical = cfg.FastLoadSysTables && cfg.WithSysTable
+	loadStatsPhysical = cfg.FastLoadSysTables && cfg.LoadStats
+	return
+}
+
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName string, cfg *SnapshotRestoreConfig) error {
 	cfg.Adjust()
 	defer summary.Summary(cmdName)
@@ -1617,7 +1637,11 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		// partial restore, then reject before snapshot DDL starts.
 		cfg.tableMappingManager.ApplyFilterToDBReplaceMap(cfg.PiTRTableTracker)
 		if err := cfg.tableMappingManager.ValidateRoutedDependenciesWithRoute(func(schema, table string) (string, string, bool) {
+<<<<<<< HEAD
 			targetSchema, targetTable, matched := nameRouter.Route(pmodel.NewCIStr(schema), pmodel.NewCIStr(table))
+=======
+			targetSchema, targetTable, matched := nameRouter.Route(ast.NewCIStr(schema), ast.NewCIStr(table))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			return targetSchema.O, targetTable.O, matched
 		}); err != nil {
 			return errors.Trace(err)
@@ -1678,7 +1702,11 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		loadStatsPhysical = false
 	}
 	tables = client.CleanTablesIfTemporarySystemTablesRenamed(loadStatsPhysical, loadSysTablePhysical, tables)
+<<<<<<< HEAD
 	err = PreCheckTableTiFlashReplica(ctx, mgr.GetPDClient(), tables, cfg.tiflashRecorder)
+=======
+	err = PreCheckTableTiFlashReplica(ctx, mgr.GetPDClient(), tables, cfg.tiflashRecorder, isNextGenRestore, readColumnarStorageEnabledForLog(mgr.GetDomain()))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -2497,6 +2525,10 @@ func getTiFlashNodeCount(ctx context.Context, pdClient pd.Client) (uint64, error
 }
 
 // PreCheckTableTiFlashReplica checks whether TiFlash replica is less than TiFlash node.
+<<<<<<< HEAD
+=======
+// columnarStorageEnabled is diagnostic-only for Next-Gen warn logs.
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 //
 // It intentionally mutates the passed table metadata in place (clearing or
 // downgrading TiFlashReplica). The caller builds the target metadata from these

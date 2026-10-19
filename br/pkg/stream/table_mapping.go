@@ -964,7 +964,11 @@ func (tm *TableMappingManager) validateUniqueTargetDatabaseNames(infoSchema info
 			if infoSchema == nil {
 				continue
 			}
+<<<<<<< HEAD
 			dbInfo, exists := infoSchema.SchemaByName(pmodel.NewCIStr(dbReplace.Name))
+=======
+			dbInfo, exists := infoSchema.SchemaByName(ast.NewCIStr(dbReplace.Name))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			if !exists || dbInfo.ID != dbReplace.DbID {
 				continue
 			}
@@ -1093,7 +1097,11 @@ func (tm *TableMappingManager) ReplaceTemporaryIDs(
 		if err := addTempIDIfNeeded(dr.DbID, tempIDOwner{
 			kind: "database",
 			id:   upDBId,
+<<<<<<< HEAD
 			name: pmodel.NewCIStr(dr.Name).L,
+=======
+			name: ast.NewCIStr(dr.Name).L,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}); err != nil {
 			return err
 		}
@@ -1104,7 +1112,11 @@ func (tm *TableMappingManager) ReplaceTemporaryIDs(
 			if tr.TargetDBName != "" {
 				if err := addTempIDIfNeeded(tr.TargetDBID, tempIDOwner{
 					kind: "target database",
+<<<<<<< HEAD
 					name: pmodel.NewCIStr(tr.TargetDBName).L,
+=======
+					name: ast.NewCIStr(tr.TargetDBName).L,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				}); err != nil {
 					return err
 				}
@@ -1188,13 +1200,21 @@ func (tm *TableMappingManager) assignSharedTargetDatabaseIDs() error {
 			continue
 		}
 		if name, routed := dbReplace.SchemaRouteTarget(); routed {
+<<<<<<< HEAD
 			activeTargets[pmodel.NewCIStr(name).L] = struct{}{}
+=======
+			activeTargets[ast.NewCIStr(name).L] = struct{}{}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 		for _, tableReplace := range dbReplace.TableMap {
 			if tableReplace.FilteredOut || tableReplace.TargetDBName == "" {
 				continue
 			}
+<<<<<<< HEAD
 			activeTargets[pmodel.NewCIStr(tableReplace.TargetDBName).L] = struct{}{}
+=======
+			activeTargets[ast.NewCIStr(tableReplace.TargetDBName).L] = struct{}{}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 	}
 
@@ -1218,11 +1238,19 @@ func (tm *TableMappingManager) assignSharedTargetDatabaseIDs() error {
 		}
 
 		for _, dbReplace := range tm.DBReplaceMap {
+<<<<<<< HEAD
 			if pmodel.NewCIStr(dbReplace.Name).L == name {
 				addCandidate(dbReplace.DbID)
 			}
 			for _, tableReplace := range dbReplace.TableMap {
 				if pmodel.NewCIStr(tableReplace.TargetDBName).L == name {
+=======
+			if ast.NewCIStr(dbReplace.Name).L == name {
+				addCandidate(dbReplace.DbID)
+			}
+			for _, tableReplace := range dbReplace.TableMap {
+				if ast.NewCIStr(tableReplace.TargetDBName).L == name {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 					addCandidate(tableReplace.TargetDBID)
 				}
 			}
@@ -1254,12 +1282,20 @@ func (tm *TableMappingManager) assignSharedTargetDatabaseIDs() error {
 	}
 
 	for upstreamDBID, dbReplace := range tm.DBReplaceMap {
+<<<<<<< HEAD
 		if id, exists := targetIDs[pmodel.NewCIStr(dbReplace.Name).L]; exists {
+=======
+		if id, exists := targetIDs[ast.NewCIStr(dbReplace.Name).L]; exists {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			dbReplace.DbID = id
 			tm.globalIdMap[upstreamDBID] = id
 		}
 		for _, tableReplace := range dbReplace.TableMap {
+<<<<<<< HEAD
 			if id, exists := targetIDs[pmodel.NewCIStr(tableReplace.TargetDBName).L]; exists {
+=======
+			if id, exists := targetIDs[ast.NewCIStr(tableReplace.TargetDBName).L]; exists {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				tableReplace.TargetDBID = id
 			}
 		}
@@ -1392,8 +1428,13 @@ func (tm *TableMappingManager) TableRouteTargetDatabases() ([]TargetDatabase, er
 	}
 	ownerKey := func(dbReplace *DBReplace) schemaRouteOwner {
 		return schemaRouteOwner{
+<<<<<<< HEAD
 			sourceName: pmodel.NewCIStr(dbReplace.SourceName).L,
 			targetName: pmodel.NewCIStr(dbReplace.Name).L,
+=======
+			sourceName: ast.NewCIStr(dbReplace.SourceName).L,
+			targetName: ast.NewCIStr(dbReplace.Name).L,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 	}
 	liveOwners := make(map[schemaRouteOwner]struct{})
@@ -1418,7 +1459,11 @@ func (tm *TableMappingManager) TableRouteTargetDatabases() ([]TargetDatabase, er
 				// still contributes its ID so conflicting mappings remain errors.
 				sourceDBInfo = nil
 			}
+<<<<<<< HEAD
 			if err := mergeTarget(pmodel.NewCIStr(name).L, name, dbReplace.DbID,
+=======
+			if err := mergeTarget(ast.NewCIStr(name).L, name, dbReplace.DbID,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				sourceDBInfo); err != nil {
 				return nil, err
 			}
@@ -1428,7 +1473,11 @@ func (tm *TableMappingManager) TableRouteTargetDatabases() ([]TargetDatabase, er
 				continue
 			}
 			if tableReplace.TargetDBID == dbReplace.DbID &&
+<<<<<<< HEAD
 				pmodel.NewCIStr(tableReplace.TargetDBName).L == pmodel.NewCIStr(dbReplace.Name).L {
+=======
+				ast.NewCIStr(tableReplace.TargetDBName).L == ast.NewCIStr(dbReplace.Name).L {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				continue
 			}
 			sourceDBInfo := dbReplace.SourceDBInfo
@@ -1441,7 +1490,11 @@ func (tm *TableMappingManager) TableRouteTargetDatabases() ([]TargetDatabase, er
 					sourceDBInfo = sourceDB.SourceDBInfo
 				}
 			}
+<<<<<<< HEAD
 			if err := mergeTarget(pmodel.NewCIStr(tableReplace.TargetDBName).L, tableReplace.TargetDBName,
+=======
+			if err := mergeTarget(ast.NewCIStr(tableReplace.TargetDBName).L, tableReplace.TargetDBName,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				tableReplace.TargetDBID, sourceDBInfo); err != nil {
 				return nil, err
 			}
@@ -1457,7 +1510,11 @@ func (tm *TableMappingManager) TableRouteTargetDatabases() ([]TargetDatabase, er
 		result = append(result, target)
 	}
 	sort.Slice(result, func(i, j int) bool {
+<<<<<<< HEAD
 		return pmodel.NewCIStr(result[i].Name).L < pmodel.NewCIStr(result[j].Name).L
+=======
+		return ast.NewCIStr(result[i].Name).L < ast.NewCIStr(result[j].Name).L
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	})
 	return result, nil
 }
@@ -1492,7 +1549,11 @@ func (tm *TableMappingManager) RebindTableRouteTargetDatabaseID(
 	targetName string,
 	expectedID, actualID DownstreamID,
 ) error {
+<<<<<<< HEAD
 	name := pmodel.NewCIStr(targetName).L
+=======
+	name := ast.NewCIStr(targetName).L
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	foundRoute := false
 	checkID := func(currentID DownstreamID) error {
 		if currentID != expectedID && currentID != actualID {
@@ -1503,7 +1564,11 @@ func (tm *TableMappingManager) RebindTableRouteTargetDatabaseID(
 		return nil
 	}
 	for _, dbReplace := range tm.DBReplaceMap {
+<<<<<<< HEAD
 		if pmodel.NewCIStr(dbReplace.Name).L == name {
+=======
+		if ast.NewCIStr(dbReplace.Name).L == name {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			if err := checkID(dbReplace.DbID); err != nil {
 				return err
 			}
@@ -1514,7 +1579,11 @@ func (tm *TableMappingManager) RebindTableRouteTargetDatabaseID(
 			}
 		}
 		for _, tableReplace := range dbReplace.TableMap {
+<<<<<<< HEAD
 			if pmodel.NewCIStr(tableReplace.TargetDBName).L != name {
+=======
+			if ast.NewCIStr(tableReplace.TargetDBName).L != name {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				continue
 			}
 			if err := checkID(tableReplace.TargetDBID); err != nil {
@@ -1528,12 +1597,20 @@ func (tm *TableMappingManager) RebindTableRouteTargetDatabaseID(
 			"target database %s has no routed tables", targetName)
 	}
 	for upstreamDBID, dbReplace := range tm.DBReplaceMap {
+<<<<<<< HEAD
 		if pmodel.NewCIStr(dbReplace.Name).L == name {
+=======
+		if ast.NewCIStr(dbReplace.Name).L == name {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			dbReplace.DbID = actualID
 			tm.globalIdMap[upstreamDBID] = actualID
 		}
 		for _, tableReplace := range dbReplace.TableMap {
+<<<<<<< HEAD
 			if pmodel.NewCIStr(tableReplace.TargetDBName).L == name {
+=======
+			if ast.NewCIStr(tableReplace.TargetDBName).L == name {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				tableReplace.TargetDBID = actualID
 			}
 		}
@@ -1547,7 +1624,11 @@ func (tm *TableMappingManager) ReuseExistingDatabaseIDs(infoschema infoschema.In
 			continue
 		}
 		if dbReplace.DbID <= 0 {
+<<<<<<< HEAD
 			if dbInfo, exists := infoschema.SchemaByName(pmodel.NewCIStr(dbReplace.Name)); exists {
+=======
+			if dbInfo, exists := infoschema.SchemaByName(ast.NewCIStr(dbReplace.Name)); exists {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				dbReplace.DbID = dbInfo.ID
 				dbReplace.Reused = true
 				log.Info("reuse existing database id",
@@ -1561,7 +1642,11 @@ func (tm *TableMappingManager) ReuseExistingDatabaseIDs(infoschema infoschema.In
 			if tableReplace.FilteredOut || tableReplace.TargetDBName == "" || tableReplace.TargetDBID > 0 {
 				continue
 			}
+<<<<<<< HEAD
 			if dbInfo, exists := infoschema.SchemaByName(pmodel.NewCIStr(tableReplace.TargetDBName)); exists {
+=======
+			if dbInfo, exists := infoschema.SchemaByName(ast.NewCIStr(tableReplace.TargetDBName)); exists {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				tableReplace.TargetDBID = dbInfo.ID
 			}
 		}
@@ -1740,7 +1825,11 @@ func (tm *TableMappingManager) UpdateDownstreamIds(
 		}
 	}
 	for upstreamDBID, dbReplace := range dbReplaces {
+<<<<<<< HEAD
 		newDBInfo, mappedParent := resolvedTargetDBs[pmodel.NewCIStr(dbReplace.Name).L]
+=======
+		newDBInfo, mappedParent := resolvedTargetDBs[ast.NewCIStr(dbReplace.Name).L]
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		if !mappedParent {
 			continue
 		}
@@ -1766,7 +1855,11 @@ func (tm *TableMappingManager) UpdateDownstreamIds(
 			if tableReplace.TargetDBName == "" {
 				continue
 			}
+<<<<<<< HEAD
 			if targetDB, ok := resolvedTargetDBs[pmodel.NewCIStr(tableReplace.TargetDBName).L]; ok {
+=======
+			if targetDB, ok := resolvedTargetDBs[ast.NewCIStr(tableReplace.TargetDBName).L]; ok {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				tableReplace.TargetDBID = targetDB.ID
 			}
 		}

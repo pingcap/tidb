@@ -45,7 +45,11 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/printer"
@@ -557,7 +561,11 @@ func TestPiTRRestoreWithRename(t *testing.T) {
 		})
 		kit.tk.MustQuery("SELECT * FROM rn_shared.copy ORDER BY id").Check(testkit.Rows("1", "2"))
 		kit.tk.MustQuery("SELECT table_name FROM information_schema.tables WHERE table_schema='rn_shared'").Check(testkit.Rows("copy"))
+<<<<<<< HEAD
 		dbInfo, exists := domain.GetDomain(kit.tk.Session()).InfoSchema().SchemaByName(pmodel.NewCIStr("rn_shared"))
+=======
+		dbInfo, exists := domain.GetDomain(kit.tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr("rn_shared"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.True(t, exists)
 		require.NoError(t, kv.RunInNewTxn(context.Background(), kit.tk.Session().GetStore(), false, func(_ context.Context, txn kv.Transaction) error {
 			persisted, err := meta.NewMutator(txn).GetDatabase(dbInfo.ID)

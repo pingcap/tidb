@@ -85,7 +85,10 @@ go_test(
         "//br/pkg/metautil",
         "//br/pkg/operation",
         "//br/pkg/restore/utils",
+<<<<<<< HEAD
         "//br/pkg/storage",
+=======
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "//br/pkg/stream/backupmetas",
         "//br/pkg/streamhelper",
         "//br/pkg/utils",

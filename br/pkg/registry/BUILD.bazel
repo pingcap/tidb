@@ -18,7 +18,11 @@ go_library(
         "//pkg/infoschema",
         "//pkg/kv",
         "//pkg/meta/model",
+<<<<<<< HEAD
         "//pkg/parser/model",
+=======
+        "//pkg/parser/ast",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "//pkg/parser/types",
         "//pkg/util/chunk",
         "//pkg/util/sqlexec",
@@ -36,7 +40,11 @@ go_test(
     srcs = ["registration_test.go"],
     embed = [":registry"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 5,
+=======
+    shard_count = 4,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
     deps = [
         "//br/pkg/glue",
         "//br/pkg/metautil",
@@ -45,7 +53,11 @@ go_test(
         "//pkg/domain",
         "//pkg/kv",
         "//pkg/meta/model",
+<<<<<<< HEAD
         "//pkg/parser/model",
+=======
+        "//pkg/parser/ast",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "//pkg/parser/types",
         "//pkg/util/table-filter",
         "@com_github_stretchr_testify//require",

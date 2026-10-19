@@ -52,10 +52,17 @@ func TestCreateDoesNotMutateInputMetadata(t *testing.T) {
 
 	dbInfo := &model.DBInfo{
 		ID:                 100,
+<<<<<<< HEAD
 		Name:               pmodel.NewCIStr("immutable_metadata"),
 		Charset:            "utf8mb4",
 		Collate:            "utf8mb4_bin",
 		PlacementPolicyRef: &model.PolicyRefInfo{Name: pmodel.NewCIStr("missing_policy")},
+=======
+		Name:               ast.NewCIStr("immutable_metadata"),
+		Charset:            "utf8mb4",
+		Collate:            "utf8mb4_bin",
+		PlacementPolicyRef: &model.PolicyRefInfo{Name: ast.NewCIStr("missing_policy")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}
 	exists, err := db.CreateDatabase(ctx, dbInfo, supportPolicy, nil)
 	require.NoError(t, err)
@@ -67,18 +74,31 @@ func TestCreateDoesNotMutateInputMetadata(t *testing.T) {
 		DB: dbInfo,
 		Info: &model.TableInfo{
 			ID:   101,
+<<<<<<< HEAD
 			Name: pmodel.NewCIStr("t"),
 			Columns: []*model.ColumnInfo{{
 				ID:        1,
 				Name:      pmodel.NewCIStr("id"),
+=======
+			Name: ast.NewCIStr("t"),
+			Columns: []*model.ColumnInfo{{
+				ID:        1,
+				Name:      ast.NewCIStr("id"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				FieldType: *fieldType,
 				State:     model.StatePublic,
 			}},
 			Charset:            "utf8mb4",
 			Collate:            "utf8mb4_bin",
+<<<<<<< HEAD
 			PlacementPolicyRef: &model.PolicyRefInfo{Name: pmodel.NewCIStr("missing_policy")},
 			TTLInfo: &model.TTLInfo{
 				ColumnName:       pmodel.NewCIStr("id"),
+=======
+			PlacementPolicyRef: &model.PolicyRefInfo{Name: ast.NewCIStr("missing_policy")},
+			TTLInfo: &model.TTLInfo{
+				ColumnName:       ast.NewCIStr("id"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				IntervalExprStr:  "1",
 				IntervalTimeUnit: int(ast.TimeUnitDay),
 				Enable:           true,

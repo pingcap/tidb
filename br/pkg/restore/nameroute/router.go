@@ -23,14 +23,23 @@ import (
 	"slices"
 	"strings"
 
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
 // ObjectName identifies a schema when Table is empty, or a table otherwise.
 type ObjectName struct {
+<<<<<<< HEAD
 	Schema pmodel.CIStr
 	Table  pmodel.CIStr
+=======
+	Schema ast.CIStr
+	Table  ast.CIStr
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 }
 
 // IsTable reports whether the object identifies a table.
@@ -119,7 +128,11 @@ func (r *Router) Rules() []Rule {
 
 // Route applies at most one rule to the original source name. It returns the
 // source unchanged when no rule matches.
+<<<<<<< HEAD
 func (r *Router) Route(schema, table pmodel.CIStr) (targetSchema, targetTable pmodel.CIStr, matched bool) {
+=======
+func (r *Router) Route(schema, table ast.CIStr) (targetSchema, targetTable ast.CIStr, matched bool) {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	if table.O != "" {
 		if target, ok := r.tableRules[objectKey{schema: schema.L, table: table.L}]; ok {
 			return target.Schema, target.Table, true
@@ -190,14 +203,22 @@ func normalizeObject(object ObjectName) (ObjectName, error) {
 	if err := validateIdentifier(object.Schema.O, mysql.MaxDatabaseNameLength); err != nil {
 		return ObjectName{}, fmt.Errorf("invalid schema name: %w", err)
 	}
+<<<<<<< HEAD
 	normalized := ObjectName{Schema: pmodel.NewCIStr(object.Schema.O)}
+=======
+	normalized := ObjectName{Schema: ast.NewCIStr(object.Schema.O)}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	if object.Table.O == "" {
 		return normalized, nil
 	}
 	if err := validateIdentifier(object.Table.O, mysql.MaxTableNameLength); err != nil {
 		return ObjectName{}, fmt.Errorf("invalid table name: %w", err)
 	}
+<<<<<<< HEAD
 	normalized.Table = pmodel.NewCIStr(object.Table.O)
+=======
+	normalized.Table = ast.NewCIStr(object.Table.O)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	return normalized, nil
 }
 

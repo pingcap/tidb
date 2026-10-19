@@ -1492,7 +1492,11 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 		manager.DBReplaceMap[10] = &stream.DBReplace{
 			Name:         "source_db",
 			DbID:         110,
+<<<<<<< HEAD
 			SourceDBInfo: &model.DBInfo{ID: 10, Name: pmodel.NewCIStr("source_db"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+=======
+			SourceDBInfo: &model.DBInfo{ID: 10, Name: ast.NewCIStr("source_db"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			TableMap: map[stream.UpstreamID]*stream.TableReplace{
 				20: {
 					Name:         "log_created_table",
@@ -1509,7 +1513,11 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 			FilteredOut: true,
 		}
 		require.NoError(t, client.TEST_saveIDMap(ctx, manager, nil))
+<<<<<<< HEAD
 		dbInfo, exists := s.Mock.Domain.InfoSchema().SchemaByName(pmodel.NewCIStr("log_only_target"))
+=======
+		dbInfo, exists := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("log_only_target"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.True(t, exists)
 		require.NotEqual(t, ids[0], dbInfo.ID)
 		require.Equal(t, dbInfo.ID, manager.DBReplaceMap[10].TableMap[20].TargetDBID)
@@ -1519,7 +1527,11 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 		tk.MustExec("DROP DATABASE log_only_target")
 		err = client.ValidateTableRouteTargetDatabases(ctx, manager)
 		require.ErrorContains(t, err, "persisted table-route target database log_only_target is missing")
+<<<<<<< HEAD
 		_, exists = s.Mock.Domain.InfoSchema().SchemaByName(pmodel.NewCIStr("log_only_target"))
+=======
+		_, exists = s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("log_only_target"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.False(t, exists)
 	}
 
@@ -1593,18 +1605,31 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 		}
 		manager.DBReplaceMap[30] = &stream.DBReplace{
 			Name: "known", SourceName: "known", DbID: 130,
+<<<<<<< HEAD
 			SourceDBInfo: &model.DBInfo{ID: 30, Name: pmodel.NewCIStr("known"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+=======
+			SourceDBInfo: &model.DBInfo{ID: 30, Name: ast.NewCIStr("known"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			TableMap: map[stream.UpstreamID]*stream.TableReplace{
 				40: {Name: "copy", TableID: 140, TargetDBName: "aaa_known_settings_target", TargetDBID: 910},
 			},
 		}
 		require.ErrorContains(t, client.EnsureTableRouteTargetDatabases(ctx, manager), "source database settings are unavailable")
+<<<<<<< HEAD
 		_, created := s.Mock.Domain.InfoSchema().SchemaByName(pmodel.NewCIStr("aaa_known_settings_target"))
 		require.False(t, created, "validate every target before creating the first schema")
 		_, exists := s.Mock.Domain.InfoSchema().SchemaByName(pmodel.NewCIStr("missing_settings_target"))
 		require.False(t, exists)
 		tk.MustExec("CREATE DATABASE missing_settings_target")
 		info, _ := s.Mock.Domain.InfoSchema().SchemaByName(pmodel.NewCIStr("missing_settings_target"))
+=======
+		_, created := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("aaa_known_settings_target"))
+		require.False(t, created, "validate every target before creating the first schema")
+		_, exists := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("missing_settings_target"))
+		require.False(t, exists)
+		tk.MustExec("CREATE DATABASE missing_settings_target")
+		info, _ := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("missing_settings_target"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		manager.DBReplaceMap[10].TableMap[20].TargetDBID = info.ID
 		require.NoError(t, client.EnsureTableRouteTargetDatabases(ctx, manager))
 	})
@@ -1622,7 +1647,11 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 			DbID: 110,
 			SourceDBInfo: &model.DBInfo{
 				ID:      10,
+<<<<<<< HEAD
 				Name:    pmodel.NewCIStr("source_db"),
+=======
+				Name:    ast.NewCIStr("source_db"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				Charset: "latin1",
 				Collate: "latin1_bin",
 			},
@@ -1636,7 +1665,11 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 			},
 		}
 		require.NoError(t, client.EnsureTableRouteTargetDatabases(ctx, manager))
+<<<<<<< HEAD
 		dbInfo, exists := s.Mock.Domain.InfoSchema().SchemaByName(pmodel.NewCIStr("routed_target"))
+=======
+		dbInfo, exists := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("routed_target"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.True(t, exists)
 		require.Equal(t, "latin1", dbInfo.Charset)
 		require.Equal(t, "latin1_bin", dbInfo.Collate)
@@ -1653,7 +1686,11 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 		require.NoError(t, err)
 		client := logclient.TEST_NewLogClient(123, 1, 2, 1, s.Mock.Domain, se)
 
+<<<<<<< HEAD
 		existing, err := s.Mock.Domain.InfoSchema().TableByName(ctx, pmodel.NewCIStr("existing_db"), pmodel.NewCIStr("t"))
+=======
+		existing, err := s.Mock.Domain.InfoSchema().TableByName(ctx, ast.NewCIStr("existing_db"), ast.NewCIStr("t"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.NoError(t, err)
 
 		manager := stream.NewTableMappingManager()
@@ -1692,7 +1729,11 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 		require.NoError(t, err)
 		client := logclient.TEST_NewLogClient(123, 1, 2, 1, s.Mock.Domain, se)
 
+<<<<<<< HEAD
 		existing, err := s.Mock.Domain.InfoSchema().TableByName(ctx, pmodel.NewCIStr("existing_db"), pmodel.NewCIStr("t"))
+=======
+		existing, err := s.Mock.Domain.InfoSchema().TableByName(ctx, ast.NewCIStr("existing_db"), ast.NewCIStr("t"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.NoError(t, err)
 
 		// A previous run of this restore created existing_db.t. The current
@@ -1743,9 +1784,15 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 			require.NoError(t, err)
 			client := logclient.TEST_NewLogClient(123, 1, 2, 1, s.Mock.Domain, se)
 			infoSchema := s.Mock.Domain.InfoSchema()
+<<<<<<< HEAD
 			first, err := infoSchema.TableByName(ctx, pmodel.NewCIStr("rename_src"), pmodel.NewCIStr("a"))
 			require.NoError(t, err)
 			second, err := infoSchema.TableByName(ctx, pmodel.NewCIStr(secondDB), pmodel.NewCIStr("b"))
+=======
+			first, err := infoSchema.TableByName(ctx, ast.NewCIStr("rename_src"), ast.NewCIStr("a"))
+			require.NoError(t, err)
+			second, err := infoSchema.TableByName(ctx, ast.NewCIStr(secondDB), ast.NewCIStr("b"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			require.NoError(t, err)
 
 			// Snapshot ownership uses the original locations. The scan already
@@ -2041,7 +2088,11 @@ func TestPITRIDMapOnStorage(t *testing.T) {
 		err = client.SetStorage(ctx, backend, nil)
 		require.NoError(t, err)
 		data := mustMarshalPITRIDMapBackupMeta(t, backuppb.BackupSchemaVersion+1)
+<<<<<<< HEAD
 		require.NoError(t, stg.WriteFile(ctx, logclient.PitrIDMapsFilenameForTask(123, 3, 2, 0), data))
+=======
+		require.NoError(t, storage.WriteFile(ctx, logclient.PitrIDMapsFilenameForTask(123, 3, 2, 0), data))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 
 		_, err = client.TEST_initSchemasMap(ctx, 2, nil)
 		require.ErrorContains(t, err, "requires schema version")
@@ -2052,7 +2103,11 @@ func TestPITRIDMapRouteFingerprintContinuity(t *testing.T) {
 	ctx := context.Background()
 	t.Run("routed resume keeps saved filters and allocated identities", func(t *testing.T) {
 		dom := domain.NewMockDomain()
+<<<<<<< HEAD
 		backend, err := storage.ParseBackend("local://"+filepath.ToSlash(t.TempDir()), nil)
+=======
+		backend, err := objstore.ParseBackend("local://"+filepath.ToSlash(t.TempDir()), nil)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.NoError(t, err)
 		client := logclient.TEST_NewLogClient(123, 1, 2, 3, dom, fakeSession{})
 		require.NoError(t, client.SetStorage(ctx, backend, nil))
@@ -2119,7 +2174,11 @@ func TestPITRIDMapRouteFingerprintContinuity(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			dom := domain.NewMockDomain()
+<<<<<<< HEAD
 			backend, err := storage.ParseBackend("local://"+filepath.ToSlash(t.TempDir()), nil)
+=======
+			backend, err := objstore.ParseBackend("local://"+filepath.ToSlash(t.TempDir()), nil)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			require.NoError(t, err)
 
 			previousTaskClient := logclient.TEST_NewLogClient(123, 0, 1, 3, dom, fakeSession{})
@@ -2154,7 +2213,11 @@ func TestPITRIDMapOnCheckpointStorage(t *testing.T) {
 		g := gluetidb.New()
 		se, err := g.CreateSession(s.Mock.Storage)
 		require.NoError(t, err)
+<<<<<<< HEAD
 		storage, err := storage.NewLocalStorage(t.TempDir())
+=======
+		storage, err := objstore.NewLocalStorage(t.TempDir())
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.NoError(t, err)
 		manager := checkpoint.NewLogStorageMetaManager(storage, nil, 123, "test", 101)
 		first := logclient.TEST_NewLogClient(123, 1, 50, 3, s.Mock.Domain, se)
@@ -2262,7 +2325,11 @@ func TestPITRIDMapOnCheckpointStorage(t *testing.T) {
 func TestLogRestoreCheckpointRouteFingerprint(t *testing.T) {
 	ctx := context.Background()
 	newManager := func(t *testing.T) checkpoint.LogMetaManagerT {
+<<<<<<< HEAD
 		storage, err := storage.NewLocalStorage(t.TempDir())
+=======
+		storage, err := objstore.NewLocalStorage(t.TempDir())
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.NoError(t, err)
 		manager := checkpoint.NewLogStorageMetaManager(storage, nil, 123, "test", 1)
 		t.Cleanup(manager.Close)
@@ -2274,8 +2341,13 @@ func TestLogRestoreCheckpointRouteFingerprint(t *testing.T) {
 		return client
 	}
 	loadOrCreate := func(t *testing.T, client *logclient.LogClient, manager checkpoint.LogMetaManagerT, fingerprint string) error {
+<<<<<<< HEAD
 		_, err := client.LoadOrCreateCheckpointMetadataForLogRestore(
 			ctx, 5, 1, 2, "1.1", nil, manager, fingerprint)
+=======
+		_, _, _, err := client.LoadOrCreateCheckpointMetadataForLogRestore(
+			ctx, 5, 1, 2, "1.1", "8", nil, manager, 6, fingerprint)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		return err
 	}
 
@@ -2298,6 +2370,7 @@ func TestLogRestoreCheckpointRouteFingerprint(t *testing.T) {
 	})
 }
 
+<<<<<<< HEAD
 func TestRepairIngestIndexFromCheckpoint(t *testing.T) {
 	s := utiltest.CreateRestoreSchemaSuite(t)
 	tk := testkit.NewTestKit(t, s.Mock.Storage)
@@ -2627,6 +2700,8 @@ func TestPutRawKvWithRetry(t *testing.T) {
 	}
 }
 
+=======
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 // TestRebaseAutoIncrementIDForSepAutoIncTables is a regression test for
 // https://github.com/pingcap/tidb/issues/69485: after PiTR log replay bumps the
 // persisted auto-increment counter of an AUTO_ID_CACHE=1 table directly in TiKV,
@@ -2710,6 +2785,15 @@ func TestRebaseAutoIncrementIDForSepAutoIncTables(t *testing.T) {
 	fixedNext, err := alloc.NextGlobalAutoID()
 	require.NoError(t, err)
 	require.Equal(t, target+1, fixedNext)
+
+	modeSession, err := gluetidb.New().CreateSession(s.Mock.Storage)
+	require.NoError(t, err)
+	require.NoError(t, modeSession.AlterTableMode(ctx, dbID, tableID, model.TableModeRestore))
+	client = logclient.TEST_NewLogClient(123, 1, 2, 3, s.Mock.Domain, modeSession)
+	require.NoError(t, client.SetTableModeToNormal(ctx, schemasReplace))
+	restoredTable, exists := s.Mock.Domain.InfoSchema().TableByID(ctx, tableID)
+	require.True(t, exists)
+	require.Equal(t, model.TableModeNormal, restoredTable.Meta().Mode)
 }
 
 type mockLogStrategy struct {

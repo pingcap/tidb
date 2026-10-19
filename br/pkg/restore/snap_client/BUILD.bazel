@@ -124,7 +124,11 @@ go_test(
         "//pkg/parser/mysql",
         "//pkg/session",
         "//pkg/statistics/handle/types",
+<<<<<<< HEAD
         "//pkg/statistics/handle/util",
+=======
+        "//pkg/statistics/util",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
         "//pkg/tablecodec",
         "//pkg/testkit",
         "//pkg/testkit/testsetup",

@@ -56,12 +56,20 @@ func pitrIDMapsPrefix(clusterID, upstreamClusterID, restoredTS uint64) string {
 // owners; callers decide independently whether legacy files are acceptable.
 func FindUniquePitrIDMapFile(
 	ctx context.Context,
+<<<<<<< HEAD
 	stg storage.ExternalStorage,
+=======
+	storage storeapi.Storage,
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	clusterID, upstreamClusterID, restoredTS uint64,
 ) (string, error) {
 	prefix := pitrIDMapsPrefix(clusterID, upstreamClusterID, restoredTS)
 	var metaFileName string
+<<<<<<< HEAD
 	err := stg.WalkDir(ctx, &storage.WalkOption{SubDir: prefix}, func(path string, _ int64) error {
+=======
+	err := storage.WalkDir(ctx, &storeapi.WalkOption{SubDir: prefix}, func(path string, _ int64) error {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		var owner uint64
 		if n, err := fmt.Sscanf(path, prefix+"restore-%d.meta", &owner); err != nil || n != 1 ||
 			path != PitrIDMapsFilenameForTask(clusterID, upstreamClusterID, restoredTS, owner) {

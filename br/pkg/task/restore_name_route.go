@@ -30,7 +30,11 @@ import (
 	"github.com/pingcap/tidb/br/pkg/stream"
 	brutils "github.com/pingcap/tidb/br/pkg/utils"
 	"github.com/pingcap/tidb/pkg/meta/model"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"go.uber.org/zap"
 )
@@ -48,7 +52,11 @@ type restoreNameSources struct {
 	databaseInfos    map[int64]*metautil.Database
 	deletedDatabases map[int64]bool
 	tableDatabaseIDs map[int64]int64
+<<<<<<< HEAD
 	databases        map[int64]pmodel.CIStr
+=======
+	databases        map[int64]ast.CIStr
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	tables           map[int64]nameroute.ObjectName
 	objects          []nameroute.ObjectName
 }
@@ -120,11 +128,14 @@ func (cfg *RestoreConfig) validateNameRouting(cmdName string) error {
 }
 
 func validateRenameRuleSchemas(router *nameroute.Router) error {
+<<<<<<< HEAD
 	// Upgrade note: release-8.5 treats workload_schema as a user schema, while
 	// master treats it as a system schema. This branch allows rename rules
 	// involving that name, but master BR rejects them during argument validation,
 	// including resume and abort. Finish or abort such tasks with this BR version
 	// before switching to master BR.
+=======
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	for _, rule := range router.Rules() {
 		for _, object := range []nameroute.ObjectName{rule.Source, rule.Target} {
 			name := object.Schema.L
@@ -170,7 +181,11 @@ func buildRestoreNamePlan(
 	}
 
 	matchedRules := make([]bool, len(router.Rules()))
+<<<<<<< HEAD
 	markMatched := func(schema, table pmodel.CIStr) {
+=======
+	markMatched := func(schema, table ast.CIStr) {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		for i, rule := range router.Rules() {
 			if rule.Source.Schema.L != schema.L {
 				continue
@@ -197,7 +212,11 @@ func buildRestoreNamePlan(
 		targetTables: make([]*metautil.Table, 0, len(tables)),
 	}
 	targetDBs := make(map[string]*restoreutils.DatabaseRestorePlan)
+<<<<<<< HEAD
 	addTargetDB := func(source *metautil.Database, sourceInfo *model.DBInfo, targetName pmodel.CIStr) (*model.DBInfo, error) {
+=======
+	addTargetDB := func(source *metautil.Database, sourceInfo *model.DBInfo, targetName ast.CIStr) (*model.DBInfo, error) {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		if existing, ok := targetDBs[targetName.L]; ok {
 			if !restoreutils.DatabaseSettingsCompatible(sourceInfo, existing.Source.Info) {
 				return nil, errors.Annotatef(berrors.ErrInvalidArgument,
@@ -301,7 +320,11 @@ func buildRestoreNamePlan(
 				sourceSchema = routedSource
 			}
 		}
+<<<<<<< HEAD
 		targetSchema, _, schemaRouted := router.Route(sourceSchema, pmodel.CIStr{})
+=======
+		targetSchema, _, schemaRouted := router.Route(sourceSchema, ast.CIStr{})
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		if _, hasSelectedTable := tableDBIDs[db.Info.ID]; hasSelectedTable && !schemaRouted && !upstreamMovedFrom[db.Info.ID] {
 			continue
 		}
@@ -359,7 +382,11 @@ func buildPiTRRestoreNameSources(
 		databaseInfos:    make(map[int64]*metautil.Database),
 		deletedDatabases: make(map[int64]bool),
 		tableDatabaseIDs: make(map[int64]int64),
+<<<<<<< HEAD
 		databases:        make(map[int64]pmodel.CIStr),
+=======
+		databases:        make(map[int64]ast.CIStr),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		tables:           make(map[int64]nameroute.ObjectName),
 	}
 	snapshotDBs := make(map[int64]*metautil.Database, len(dbs))
@@ -396,12 +423,20 @@ func buildPiTRRestoreNameSources(
 			continue
 		}
 		if dbName, ok := history.GetDBNameByID(dbID); ok {
+<<<<<<< HEAD
 			sources.databases[dbID] = pmodel.NewCIStr(dbName)
+=======
+			sources.databases[dbID] = ast.NewCIStr(dbName)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 	}
 	for dbID := range sources.databases {
 		if dbName, ok := history.GetDBNameByID(dbID); ok {
+<<<<<<< HEAD
 			sources.databases[dbID] = pmodel.NewCIStr(dbName)
+=======
+			sources.databases[dbID] = ast.NewCIStr(dbName)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 	}
 
@@ -415,15 +450,24 @@ func buildPiTRRestoreNameSources(
 		sources.tableDatabaseIDs[tableID] = latest.DbID
 		if dbName, exists := history.GetDBNameByID(latest.DbID); exists {
 			sources.tables[tableID] = nameroute.ObjectName{
+<<<<<<< HEAD
 				Schema: pmodel.NewCIStr(dbName),
 				Table:  pmodel.NewCIStr(latest.TableName),
+=======
+				Schema: ast.NewCIStr(dbName),
+				Table:  ast.NewCIStr(latest.TableName),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}
 			continue
 		}
 		if db, exists := snapshotDBs[latest.DbID]; exists && db.Info != nil {
 			sources.tables[tableID] = nameroute.ObjectName{
 				Schema: db.Info.Name,
+<<<<<<< HEAD
 				Table:  pmodel.NewCIStr(latest.TableName),
+=======
+				Table:  ast.NewCIStr(latest.TableName),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}
 		}
 	}
@@ -469,8 +513,13 @@ func pitrTargetTablesForExistenceCheck(cfg *RestoreConfig, sources *restoreNameS
 		for dbName, tables := range cfg.PiTRTableTracker.GetDBNameToTableName() {
 			for tableName := range tables {
 				targets = append(targets, &metautil.Table{
+<<<<<<< HEAD
 					DB:   &model.DBInfo{Name: pmodel.NewCIStr(dbName)},
 					Info: &model.TableInfo{Name: pmodel.NewCIStr(tableName)},
+=======
+					DB:   &model.DBInfo{Name: ast.NewCIStr(dbName)},
+					Info: &model.TableInfo{Name: ast.NewCIStr(tableName)},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				})
 			}
 		}
@@ -562,7 +611,11 @@ func applyNameRoutesToTableMapping(
 				dbReplace.Name = sourceName
 			}
 		}
+<<<<<<< HEAD
 		targetSchema, _, schemaRouted := router.Route(pmodel.NewCIStr(sourceName), pmodel.CIStr{})
+=======
+		targetSchema, _, schemaRouted := router.Route(ast.NewCIStr(sourceName), ast.CIStr{})
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		// DBReplace.Name is persisted in PitrDBMap and marks that a schema-level
 		// route owns the parent DB mapping. Exact table routes deliberately leave
 		// the source parent name unchanged.
@@ -595,7 +648,11 @@ func applyNameRoutesToTableMapping(
 					sourceDBName = name.O
 				}
 			}
+<<<<<<< HEAD
 			targetDB, targetTable, matched := router.Route(pmodel.NewCIStr(sourceDBName), pmodel.NewCIStr(sourceTableName))
+=======
+			targetDB, targetTable, matched := router.Route(ast.NewCIStr(sourceDBName), ast.NewCIStr(sourceTableName))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			if tableReplace.SourceName == "" {
 				tableReplace.SourceName = sourceTableName
 			}
@@ -604,7 +661,11 @@ func applyNameRoutesToTableMapping(
 			}
 			tableReplace.Name = targetTable.O
 			tableReplace.TargetDBName = targetDB.O
+<<<<<<< HEAD
 			if targetDB.L == pmodel.NewCIStr(dbReplace.Name).L {
+=======
+			if targetDB.L == ast.NewCIStr(dbReplace.Name).L {
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				tableReplace.TargetDBID = dbReplace.DbID
 				continue
 			}

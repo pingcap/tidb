@@ -15,22 +15,35 @@
 package task
 
 import (
+<<<<<<< HEAD
+=======
+	"crypto/sha256"
+	"encoding/json"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/pingcap/tidb/br/pkg/checkpoint"
 	"github.com/pingcap/tidb/br/pkg/metautil"
+<<<<<<< HEAD
 	"github.com/pingcap/tidb/br/pkg/repo"
 	"github.com/pingcap/tidb/br/pkg/restore/nameroute"
 	"github.com/pingcap/tidb/br/pkg/restore/split"
+=======
+	"github.com/pingcap/tidb/br/pkg/restore/nameroute"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/br/pkg/stream"
 	brutils "github.com/pingcap/tidb/br/pkg/utils"
 	"github.com/pingcap/tidb/br/pkg/utils/consts"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+<<<<<<< HEAD
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -40,11 +53,19 @@ func TestBuildRestoreNamePlanUsesPiTRLatestSourceName(t *testing.T) {
 	t.Run("a dropped empty schema does not conflict with its replacement", func(t *testing.T) {
 		router, err := nameroute.Parse([]string{"c.u:y.copy"})
 		require.NoError(t, err)
+<<<<<<< HEAD
 		a := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
 		oldB := &metautil.Database{Info: &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("b"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
 		c := &metautil.Database{Info: &model.DBInfo{ID: 3, Name: pmodel.NewCIStr("c"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
 		table := &metautil.Table{DB: a.Info, Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("t")}}
 		other := &metautil.Table{DB: c.Info, Info: &model.TableInfo{ID: 30, Name: pmodel.NewCIStr("u")}}
+=======
+		a := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
+		oldB := &metautil.Database{Info: &model.DBInfo{ID: 2, Name: ast.NewCIStr("b"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
+		c := &metautil.Database{Info: &model.DBInfo{ID: 3, Name: ast.NewCIStr("c"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
+		table := &metautil.Table{DB: a.Info, Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("t")}}
+		other := &metautil.Table{DB: c.Info, Info: &model.TableInfo{ID: 30, Name: ast.NewCIStr("u")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		dbs, tables := []*metautil.Database{a, oldB, c}, []*metautil.Table{table, other}
 		history := stream.NewTableHistoryManager()
 		history.RecordDBIdToName(4, "b", (1<<60)+30)
@@ -53,7 +74,11 @@ func TestBuildRestoreNamePlanUsesPiTRLatestSourceName(t *testing.T) {
 		tracker.TrackTableId(4, 10)
 		tracker.TrackTableId(3, 30)
 		mapping := stream.NewTableMappingManager()
+<<<<<<< HEAD
 		mapping.DBReplaceMap[4] = &stream.DBReplace{SourceDBInfo: &model.DBInfo{ID: 4, Name: pmodel.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}}
+=======
+		mapping.DBReplaceMap[4] = &stream.DBReplace{SourceDBInfo: &model.DBInfo{ID: 4, Name: ast.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		deleteSchema := func(dbID int64, ts uint64) {
 			entry := &kv.Entry{
 				Key:   brutils.EncodeTxnMetaKey([]byte("DBs"), meta.DBkey(dbID), ts),
@@ -83,11 +108,19 @@ func TestBuildRestoreNamePlanUsesPiTRLatestSourceName(t *testing.T) {
 	t.Run("an unrelated route preserves the latest source database settings", func(t *testing.T) {
 		router, err := nameroute.Parse([]string{"c.u:y.copy"})
 		require.NoError(t, err)
+<<<<<<< HEAD
 		a := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
 		b := &metautil.Database{Info: &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}}
 		c := &metautil.Database{Info: &model.DBInfo{ID: 3, Name: pmodel.NewCIStr("c"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
 		table := &metautil.Table{DB: a.Info, Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("t")}}
 		other := &metautil.Table{DB: c.Info, Info: &model.TableInfo{ID: 30, Name: pmodel.NewCIStr("u")}}
+=======
+		a := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
+		b := &metautil.Database{Info: &model.DBInfo{ID: 2, Name: ast.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}}
+		c := &metautil.Database{Info: &model.DBInfo{ID: 3, Name: ast.NewCIStr("c"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}}
+		table := &metautil.Table{DB: a.Info, Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("t")}}
+		other := &metautil.Table{DB: c.Info, Info: &model.TableInfo{ID: 30, Name: ast.NewCIStr("u")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		dbs, tables := []*metautil.Database{a, b, c}, []*metautil.Table{table, other}
 		history := stream.NewTableHistoryManager()
 		history.AddTableHistory(10, "t", 2, 100)
@@ -107,7 +140,11 @@ func TestBuildRestoreNamePlanUsesPiTRLatestSourceName(t *testing.T) {
 		history.AddTableHistory(10, "t", 4, 200)
 		tracker.TrackTableId(4, 10)
 		mapping := stream.NewTableMappingManager()
+<<<<<<< HEAD
 		mapping.DBReplaceMap[4] = &stream.DBReplace{SourceDBInfo: &model.DBInfo{ID: 4, Name: pmodel.NewCIStr("a"), Charset: "latin1", Collate: "latin1_bin"}}
+=======
+		mapping.DBReplaceMap[4] = &stream.DBReplace{SourceDBInfo: &model.DBInfo{ID: 4, Name: ast.NewCIStr("a"), Charset: "latin1", Collate: "latin1_bin"}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		sources = buildPiTRRestoreNameSources(history, tracker, dbs, tables, mapping)
 		plan, err = buildRestoreNamePlan(router, dbs, tables, sources)
 		require.NoError(t, err)
@@ -118,12 +155,20 @@ func TestBuildRestoreNamePlanUsesPiTRLatestSourceName(t *testing.T) {
 	router, err := nameroute.Parse([]string{"latest_db.latest_table:target_db.target_table"})
 	require.NoError(t, err)
 
+<<<<<<< HEAD
 	snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("snapshot_db")}}
+=======
+	snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("snapshot_db")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	snapshotTable := &metautil.Table{
 		DB: snapshotDB.Info,
 		Info: &model.TableInfo{
 			ID:   10,
+<<<<<<< HEAD
 			Name: pmodel.NewCIStr("snapshot_table"),
+=======
+			Name: ast.NewCIStr("snapshot_table"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		},
 	}
 	snapshotDB.Tables = []*metautil.Table{snapshotTable}
@@ -134,7 +179,11 @@ func TestBuildRestoreNamePlanUsesPiTRLatestSourceName(t *testing.T) {
 	tracker.TrackTableId(2, 10)
 
 	mapping := stream.NewTableMappingManager()
+<<<<<<< HEAD
 	mapping.DBReplaceMap[2] = &stream.DBReplace{SourceDBInfo: &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("latest_db")}}
+=======
+	mapping.DBReplaceMap[2] = &stream.DBReplace{SourceDBInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("latest_db")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	sources := buildPiTRRestoreNameSources(
 		history, tracker, []*metautil.Database{snapshotDB}, []*metautil.Table{snapshotTable}, mapping)
 	plan, err := buildRestoreNamePlan(
@@ -151,10 +200,17 @@ func TestBuildRestoreNamePlanUsesPiTRLatestSourceName(t *testing.T) {
 }
 
 func TestBuildPiTRRestoreNameSourcesFallsBackToSnapshotDB(t *testing.T) {
+<<<<<<< HEAD
 	snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("snapshot_db")}}
 	snapshotTable := &metautil.Table{
 		DB:   snapshotDB.Info,
 		Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("snapshot_table")},
+=======
+	snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("snapshot_db")}}
+	snapshotTable := &metautil.Table{
+		DB:   snapshotDB.Info,
+		Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("snapshot_table")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}
 	history := stream.NewTableHistoryManager()
 	history.AddTableHistory(10, "latest_table", 1, 100)
@@ -164,20 +220,33 @@ func TestBuildPiTRRestoreNameSourcesFallsBackToSnapshotDB(t *testing.T) {
 	sources := buildPiTRRestoreNameSources(
 		history, tracker, []*metautil.Database{snapshotDB}, []*metautil.Table{snapshotTable}, nil)
 	require.Equal(t, nameroute.ObjectName{
+<<<<<<< HEAD
 		Schema: pmodel.NewCIStr("snapshot_db"),
 		Table:  pmodel.NewCIStr("latest_table"),
+=======
+		Schema: ast.NewCIStr("snapshot_db"),
+		Table:  ast.NewCIStr("latest_table"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}, sources.tables[10])
 
 	t.Run("includes a selected empty snapshot database", func(t *testing.T) {
 		router, err := nameroute.Parse([]string{"empty_src:empty_dst"})
 		require.NoError(t, err)
+<<<<<<< HEAD
 		emptyDB := &metautil.Database{Info: &model.DBInfo{ID: 7, Name: pmodel.NewCIStr("empty_src")}}
+=======
+		emptyDB := &metautil.Database{Info: &model.DBInfo{ID: 7, Name: ast.NewCIStr("empty_src")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		// No log history and not tracked: the selected snapshot schema must still
 		// participate in routing.
 		sources := buildPiTRRestoreNameSources(
 			stream.NewTableHistoryManager(), brutils.NewPiTRIdTracker(),
 			[]*metautil.Database{emptyDB}, nil, nil)
+<<<<<<< HEAD
 		require.Equal(t, pmodel.NewCIStr("empty_src"), sources.databases[7])
+=======
+		require.Equal(t, ast.NewCIStr("empty_src"), sources.databases[7])
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 
 		plan, err := buildRestoreNamePlan(router, []*metautil.Database{emptyDB}, nil, sources)
 		require.NoError(t, err)
@@ -193,10 +262,17 @@ func TestBuildPiTRRestoreNameSourcesFallsBackToSnapshotDB(t *testing.T) {
 		history.AddTableHistory(10, "new", 1, 100)
 		tracker := brutils.NewPiTRIdTracker()
 		tracker.TrackTableId(1, 10)
+<<<<<<< HEAD
 		snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("a")}}
 		snapshotTable := &metautil.Table{
 			DB:   snapshotDB.Info,
 			Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("old")},
+=======
+		snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("a")}}
+		snapshotTable := &metautil.Table{
+			DB:   snapshotDB.Info,
+			Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("old")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 		sources := buildPiTRRestoreNameSources(
 			history, tracker, []*metautil.Database{snapshotDB}, []*metautil.Table{snapshotTable}, nil)
@@ -256,8 +332,13 @@ func TestApplyNameRoutesDistinguishesSchemaAndExactTableRules(t *testing.T) {
 	t.Run("schema rule restores its schema when all tables are overridden", func(t *testing.T) {
 		router, err := nameroute.Parse([]string{"a:x", "a.t1:y.t1"})
 		require.NoError(t, err)
+<<<<<<< HEAD
 		db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("a")}}
 		table := &metautil.Table{DB: db.Info, Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("t1")}}
+=======
+		db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("a")}}
+		table := &metautil.Table{DB: db.Info, Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("t1")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		db.Tables = []*metautil.Table{table}
 
 		plan, err := buildRestoreNamePlan(router, []*metautil.Database{db}, []*metautil.Table{table}, nil)
@@ -329,7 +410,11 @@ func TestApplyNameRoutesUsesSnapshotSourceNames(t *testing.T) {
 		require.NoError(t, err)
 		mapping := stream.NewTableMappingManager()
 		sources := &restoreNameSources{
+<<<<<<< HEAD
 			databases: map[int64]pmodel.CIStr{1: pmodel.NewCIStr("source"), 2: pmodel.NewCIStr("schema_source")},
+=======
+			databases: map[int64]ast.CIStr{1: ast.NewCIStr("source"), 2: ast.NewCIStr("schema_source")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			tables:    map[int64]nameroute.ObjectName{},
 		}
 		require.NoError(t, applyNameRoutesToTableMapping(router, stream.NewTableHistoryManager(), mapping, sources))
@@ -358,10 +443,17 @@ func TestApplyNameRoutesUsesSnapshotSourceNames(t *testing.T) {
 		return mapping
 	}
 
+<<<<<<< HEAD
 	snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 130, Name: pmodel.NewCIStr("test")}}
 	snapshotTable := &metautil.Table{
 		DB:   snapshotDB.Info,
 		Info: &model.TableInfo{ID: 135, Name: pmodel.NewCIStr("t")},
+=======
+	snapshotDB := &metautil.Database{Info: &model.DBInfo{ID: 130, Name: ast.NewCIStr("test")}}
+	snapshotTable := &metautil.Table{
+		DB:   snapshotDB.Info,
+		Info: &model.TableInfo{ID: 135, Name: ast.NewCIStr("t")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}
 	history := stream.NewTableHistoryManager()
 	sources := buildPiTRRestoreNameSources(history, brutils.NewPiTRIdTracker(),
@@ -407,14 +499,22 @@ func TestNameRouterCacheTracksRename(t *testing.T) {
 	// DefaultRestoreConfig parses (and validates) flags, caching an empty router.
 	router, err := cfg.getNameRouter()
 	require.NoError(t, err)
+<<<<<<< HEAD
 	_, _, matched := router.Route(pmodel.NewCIStr("test"), pmodel.NewCIStr("t"))
+=======
+	_, _, matched := router.Route(ast.NewCIStr("test"), ast.NewCIStr("t"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.False(t, matched)
 
 	// A programmatic caller may assign Rename after parsing; routing must follow.
 	cfg.Rename = []string{"test.t:target.copy"}
 	router, err = cfg.getNameRouter()
 	require.NoError(t, err)
+<<<<<<< HEAD
 	targetSchema, targetTable, matched := router.Route(pmodel.NewCIStr("test"), pmodel.NewCIStr("t"))
+=======
+	targetSchema, targetTable, matched := router.Route(ast.NewCIStr("test"), ast.NewCIStr("t"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.True(t, matched)
 	require.Equal(t, "target", targetSchema.O)
 	require.Equal(t, "copy", targetTable.O)
@@ -424,7 +524,11 @@ func TestNameRouterCacheTracksRename(t *testing.T) {
 	cfg.Rename = []string{"test.t:other.other_copy"}
 	router, err = cfg.getNameRouter()
 	require.NoError(t, err)
+<<<<<<< HEAD
 	targetSchema, targetTable, matched = router.Route(pmodel.NewCIStr("test"), pmodel.NewCIStr("t"))
+=======
+	targetSchema, targetTable, matched = router.Route(ast.NewCIStr("test"), ast.NewCIStr("t"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.True(t, matched)
 	require.Equal(t, "other", targetSchema.O)
 	require.Equal(t, "other_copy", targetTable.O)
@@ -466,6 +570,7 @@ func TestBuildRestoreNamePlanChecksUnifiedPiTRTargets(t *testing.T) {
 func TestBuildRestoreNamePlanRejectsSnapshotDependencies(t *testing.T) {
 	router, err := nameroute.Parse([]string{"source.t:target.t"})
 	require.NoError(t, err)
+<<<<<<< HEAD
 	db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}}
 	table := &metautil.Table{DB: db.Info, Info: &model.TableInfo{
 		ID:   10,
@@ -474,6 +579,16 @@ func TestBuildRestoreNamePlanRejectsSnapshotDependencies(t *testing.T) {
 			Name:      pmodel.NewCIStr("fk"),
 			RefSchema: pmodel.NewCIStr("source"),
 			RefTable:  pmodel.NewCIStr("t"),
+=======
+	db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}}
+	table := &metautil.Table{DB: db.Info, Info: &model.TableInfo{
+		ID:   10,
+		Name: ast.NewCIStr("t"),
+		ForeignKeys: []*model.FKInfo{{
+			Name:      ast.NewCIStr("fk"),
+			RefSchema: ast.NewCIStr("source"),
+			RefTable:  ast.NewCIStr("t"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}},
 	}}
 	db.Tables = []*metautil.Table{table}
@@ -489,6 +604,7 @@ func TestBuildRestoreNamePlanRejectsSnapshotDependencies(t *testing.T) {
 func TestBuildRestoreNamePlanChecksSnapshotDependencies(t *testing.T) {
 	router, err := nameroute.Parse([]string{"source.unrelated:target.copy"})
 	require.NoError(t, err)
+<<<<<<< HEAD
 	db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}}
 	parent := &metautil.Table{DB: db.Info, Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("parent")}}
 	child := &metautil.Table{DB: db.Info, Info: &model.TableInfo{
@@ -501,6 +617,20 @@ func TestBuildRestoreNamePlanChecksSnapshotDependencies(t *testing.T) {
 		}},
 	}}
 	unrelated := &metautil.Table{DB: db.Info, Info: &model.TableInfo{ID: 12, Name: pmodel.NewCIStr("unrelated")}}
+=======
+	db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}}
+	parent := &metautil.Table{DB: db.Info, Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("parent")}}
+	child := &metautil.Table{DB: db.Info, Info: &model.TableInfo{
+		ID:   11,
+		Name: ast.NewCIStr("child"),
+		ForeignKeys: []*model.FKInfo{{
+			Name:      ast.NewCIStr("fk_parent"),
+			RefSchema: ast.NewCIStr("source"),
+			RefTable:  ast.NewCIStr("parent"),
+		}},
+	}}
+	unrelated := &metautil.Table{DB: db.Info, Info: &model.TableInfo{ID: 12, Name: ast.NewCIStr("unrelated")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	db.Tables = []*metautil.Table{parent, child, unrelated}
 
 	_, err = buildRestoreNamePlan(router, []*metautil.Database{db}, db.Tables, nil)
@@ -525,6 +655,7 @@ func TestHasRoutedForeignKey(t *testing.T) {
 	router, err := nameroute.Parse([]string{"other.t:target.t"})
 	require.NoError(t, err)
 	table := &model.TableInfo{
+<<<<<<< HEAD
 		Name: pmodel.NewCIStr("child"),
 		ForeignKeys: []*model.FKInfo{{
 			RefSchema: pmodel.NewCIStr("source"),
@@ -533,12 +664,26 @@ func TestHasRoutedForeignKey(t *testing.T) {
 	}
 	require.False(t, hasRoutedForeignKey(router, nameroute.ObjectName{
 		Schema: pmodel.NewCIStr("source"), Table: pmodel.NewCIStr("child"),
+=======
+		Name: ast.NewCIStr("child"),
+		ForeignKeys: []*model.FKInfo{{
+			RefSchema: ast.NewCIStr("source"),
+			RefTable:  ast.NewCIStr("parent"),
+		}},
+	}
+	require.False(t, hasRoutedForeignKey(router, nameroute.ObjectName{
+		Schema: ast.NewCIStr("source"), Table: ast.NewCIStr("child"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}, table))
 
 	router, err = nameroute.Parse([]string{"source.child:target.child"})
 	require.NoError(t, err)
 	require.False(t, hasRoutedForeignKey(router, nameroute.ObjectName{
+<<<<<<< HEAD
 		Schema: pmodel.NewCIStr("source"), Table: pmodel.NewCIStr("child"),
+=======
+		Schema: ast.NewCIStr("source"), Table: ast.NewCIStr("child"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}, table))
 }
 
@@ -549,6 +694,7 @@ func TestBuildRestoreNamePlanChoosesTargetDBMetadataDeterministically(t *testing
 	})
 	require.NoError(t, err)
 	dbA := &metautil.Database{Info: &model.DBInfo{
+<<<<<<< HEAD
 		ID: 2, Name: pmodel.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin",
 		PlacementPolicyRef: &model.PolicyRefInfo{ID: 1, Name: pmodel.NewCIStr("primary")},
 	}}
@@ -558,6 +704,17 @@ func TestBuildRestoreNamePlanChoosesTargetDBMetadataDeterministically(t *testing
 	}}
 	tableA := &metautil.Table{DB: dbA.Info, Info: &model.TableInfo{ID: 20, Name: pmodel.NewCIStr("t")}}
 	tableB := &metautil.Table{DB: dbB.Info, Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("t")}}
+=======
+		ID: 2, Name: ast.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin",
+		PlacementPolicyRef: &model.PolicyRefInfo{ID: 1, Name: ast.NewCIStr("primary")},
+	}}
+	dbB := &metautil.Database{Info: &model.DBInfo{
+		ID: 1, Name: ast.NewCIStr("b"), Charset: "UTF8MB4", Collate: "UTF8MB4_BIN",
+		PlacementPolicyRef: &model.PolicyRefInfo{ID: 2, Name: ast.NewCIStr("PRIMARY")},
+	}}
+	tableA := &metautil.Table{DB: dbA.Info, Info: &model.TableInfo{ID: 20, Name: ast.NewCIStr("t")}}
+	tableB := &metautil.Table{DB: dbB.Info, Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("t")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 
 	plan, err := buildRestoreNamePlan(router,
 		[]*metautil.Database{dbB, dbA}, []*metautil.Table{tableB, tableA}, nil)
@@ -571,8 +728,13 @@ func TestBuildRestoreNamePlanRejectsIncompatibleMergedDatabaseSettings(t *testin
 	router, err := nameroute.Parse([]string{"a.t:target.a", "b.t:target.b"})
 	require.NoError(t, err)
 	base := &model.DBInfo{
+<<<<<<< HEAD
 		ID: 1, Name: pmodel.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin",
 		PlacementPolicyRef: &model.PolicyRefInfo{ID: 1, Name: pmodel.NewCIStr("primary")},
+=======
+		ID: 1, Name: ast.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin",
+		PlacementPolicyRef: &model.PolicyRefInfo{ID: 1, Name: ast.NewCIStr("primary")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	}
 	tests := []struct {
 		name   string
@@ -581,7 +743,11 @@ func TestBuildRestoreNamePlanRejectsIncompatibleMergedDatabaseSettings(t *testin
 		{name: "charset", mutate: func(info *model.DBInfo) { info.Charset = "latin1" }},
 		{name: "collation", mutate: func(info *model.DBInfo) { info.Collate = "utf8mb4_general_ci" }},
 		{name: "placement policy", mutate: func(info *model.DBInfo) {
+<<<<<<< HEAD
 			info.PlacementPolicyRef = &model.PolicyRefInfo{ID: 2, Name: pmodel.NewCIStr("secondary")}
+=======
+			info.PlacementPolicyRef = &model.PolicyRefInfo{ID: 2, Name: ast.NewCIStr("secondary")}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}},
 	}
 	for _, test := range tests {
@@ -589,11 +755,19 @@ func TestBuildRestoreNamePlanRejectsIncompatibleMergedDatabaseSettings(t *testin
 			dbA := &metautil.Database{Info: base.Clone()}
 			dbBInfo := base.Clone()
 			dbBInfo.ID = 2
+<<<<<<< HEAD
 			dbBInfo.Name = pmodel.NewCIStr("b")
 			test.mutate(dbBInfo)
 			dbB := &metautil.Database{Info: dbBInfo}
 			tableA := &metautil.Table{DB: dbA.Info, Info: &model.TableInfo{ID: 10, Name: pmodel.NewCIStr("t")}}
 			tableB := &metautil.Table{DB: dbB.Info, Info: &model.TableInfo{ID: 20, Name: pmodel.NewCIStr("t")}}
+=======
+			dbBInfo.Name = ast.NewCIStr("b")
+			test.mutate(dbBInfo)
+			dbB := &metautil.Database{Info: dbBInfo}
+			tableA := &metautil.Table{DB: dbA.Info, Info: &model.TableInfo{ID: 10, Name: ast.NewCIStr("t")}}
+			tableB := &metautil.Table{DB: dbB.Info, Info: &model.TableInfo{ID: 20, Name: ast.NewCIStr("t")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 
 			_, err := buildRestoreNamePlan(router,
 				[]*metautil.Database{dbA, dbB}, []*metautil.Table{tableA, tableB}, nil)
@@ -606,6 +780,7 @@ func TestBuildRestoreNamePlanRejectsIncompatibleMergedDatabaseSettings(t *testin
 func TestBuildRestoreNamePlanUsesPrecheckedTiFlashMetadata(t *testing.T) {
 	router, err := nameroute.Parse([]string{"source.t:target.copy"})
 	require.NoError(t, err)
+<<<<<<< HEAD
 	db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}}
 	table := &metautil.Table{DB: db.Info, Info: &model.TableInfo{
 		ID:             10,
@@ -613,6 +788,15 @@ func TestBuildRestoreNamePlanUsesPrecheckedTiFlashMetadata(t *testing.T) {
 		TiFlashReplica: &model.TiFlashReplicaInfo{Count: 1, Available: true},
 	}}
 	require.NoError(t, PreCheckTableTiFlashReplica(t.Context(), split.NewFakePDClient(nil, false, nil), []*metautil.Table{table}, nil))
+=======
+	db := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}}
+	table := &metautil.Table{DB: db.Info, Info: &model.TableInfo{
+		ID:             10,
+		Name:           ast.NewCIStr("t"),
+		TiFlashReplica: &model.TiFlashReplicaInfo{Count: 1, Available: true},
+	}}
+	require.NoError(t, PreCheckTableTiFlashReplica(t.Context(), nil, []*metautil.Table{table}, nil, true, "ON"))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 
 	plan, err := buildRestoreNamePlan(router, []*metautil.Database{db}, []*metautil.Table{table}, nil)
 	require.NoError(t, err)
@@ -669,7 +853,11 @@ func TestPiTRTargetTablesForExistenceCheck(t *testing.T) {
 			cfg.PiTRTableTracker.TrackTableName("source", "old")
 			cfg.PiTRTableTracker.TrackTableName("source", "latest")
 			sources := &restoreNameSources{tables: map[int64]nameroute.ObjectName{
+<<<<<<< HEAD
 				10: {Schema: pmodel.NewCIStr("source"), Table: pmodel.NewCIStr("latest")},
+=======
+				10: {Schema: ast.NewCIStr("source"), Table: ast.NewCIStr("latest")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}}
 			targets, err := pitrTargetTablesForExistenceCheck(cfg, sources)
 			require.NoError(t, err)
@@ -692,9 +880,13 @@ func TestValidateRenameRuleSchemas(t *testing.T) {
 	unsupportedSchemas := []string{
 		"mysql",
 		"SYS",
+<<<<<<< HEAD
 		// NOTE: release-8.5 does not have the workload_schema system schema
 		// (br/pkg/utils.IsSysDB only knows mysql and sys on this branch), so it
 		// is a regular user schema here.
+=======
+		"workload_schema",
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		"INFORMATION_SCHEMA",
 		"performance_schema",
 		"MeTrIcS_ScHeMa",
@@ -809,6 +1001,7 @@ func TestRestoreConfigNameRoutingValidationAndHash(t *testing.T) {
 		actual, err := cfg.Hash(FullRestoreCmd)
 		require.NoError(t, err)
 
+<<<<<<< HEAD
 		// Fixed fingerprint of the immutable config before rename support,
 		// independent of the current logging redactor and hash implementation.
 		require.Equal(t, "8e7fef16c96469adb3d8a2e4de1e22cb6ea902f111b1b599956e5be3b6c92c3d", fmt.Sprintf("%x", actual))
@@ -840,6 +1033,31 @@ func TestRestoreConfigNameRoutingValidationAndHash(t *testing.T) {
 		otherRouteHash, err := otherRoute.Hash(FullRestoreCmd)
 		require.NoError(t, err)
 		require.NotEqual(t, originalHash, otherRouteHash)
+=======
+		// This is the immutable config serialized by BR before rename support.
+		legacyConfig := struct {
+			CmdName           string
+			UpstreamClusterID uint64
+			Storage           string
+			ExplictFilter     bool
+			FilterStr         []string
+			WithSysTable      bool
+			FastLoadSysTables bool
+			LoadStats         bool
+		}{
+			CmdName:           FullRestoreCmd,
+			UpstreamClusterID: cfg.UpstreamClusterID,
+			Storage:           ast.RedactURL(cfg.Storage),
+			FilterStr:         cfg.FilterStr,
+			WithSysTable:      cfg.WithSysTable,
+			FastLoadSysTables: cfg.FastLoadSysTables,
+			LoadStats:         cfg.LoadStats,
+		}
+		legacyJSON, err := json.Marshal(legacyConfig)
+		require.NoError(t, err)
+		legacyHash := sha256.Sum256(legacyJSON)
+		require.Equal(t, legacyHash[:], actual)
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	})
 
 	t.Run("partial restore covers filter and rename", func(t *testing.T) {
@@ -855,8 +1073,13 @@ func TestRestoreConfigNameRoutingValidationAndHash(t *testing.T) {
 	t.Run("route-only PiTR sets tables to restore mode", func(t *testing.T) {
 		cfg := &SnapshotRestoreConfig{RestoreConfig: &RestoreConfig{Rename: []string{"source:target"}}}
 		tables := []*metautil.Table{{
+<<<<<<< HEAD
 			DB:   &model.DBInfo{Name: pmodel.NewCIStr("source")},
 			Info: &model.TableInfo{ID: 1, Name: pmodel.NewCIStr("t")},
+=======
+			DB:   &model.DBInfo{Name: ast.NewCIStr("source")},
+			Info: &model.TableInfo{ID: 1, Name: ast.NewCIStr("t")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}}
 		setTablesRestoreModeIfNeeded(tables, cfg, true, false)
 		require.Equal(t, model.TableModeRestore, tables[0].Info.Mode)

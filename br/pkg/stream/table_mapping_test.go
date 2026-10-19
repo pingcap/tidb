@@ -676,9 +676,15 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		tm := NewTableMappingManager()
 		tm.DBReplaceMap = map[UpstreamID]*DBReplace{
 			1: {Name: "x", SourceName: "b", DbID: -1, SchemaRouted: true,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("b"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}},
 			2: {Name: "x", SourceName: "b", DbID: -2, SchemaRouted: true,
 				SourceDBInfo: &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("b"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}},
+			2: {Name: "x", SourceName: "b", DbID: -2, SchemaRouted: true,
+				SourceDBInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 		tm.recordDatabaseEvent(1, 10, true)
 		tm.recordDatabaseEvent(2, 20, false)
@@ -710,8 +716,13 @@ func TestMergeBaseDBReplace(t *testing.T) {
 
 	t.Run("schema route recreated source uses live owner settings", func(t *testing.T) {
 		tm := NewTableMappingManager()
+<<<<<<< HEAD
 		oldInfo := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("b"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}
 		liveInfo := &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}
+=======
+		oldInfo := &model.DBInfo{ID: 1, Name: ast.NewCIStr("b"), Charset: "utf8mb4", Collate: "utf8mb4_bin"}
+		liveInfo := &model.DBInfo{ID: 2, Name: ast.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		tm.DBReplaceMap = map[UpstreamID]*DBReplace{
 			1: {Name: "x", SourceName: "b", DbID: 900, SchemaRouted: true, SourceDBInfo: oldInfo},
 			2: {Name: "X", SourceName: "B", DbID: 900, SchemaRouted: true, SourceDBInfo: liveInfo},
@@ -765,12 +776,20 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		tm.DBReplaceMap = map[UpstreamID]*DBReplace{
 			1: {
 				Name: "a", DbID: 101,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("a"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				TableMap:     map[UpstreamID]*TableReplace{11: {Name: "copy", TableID: 111, TargetDBName: "x", TargetDBID: 900}},
 			},
 			2: {
 				Name: "b", DbID: 102,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("b"), Charset: "latin1", Collate: "latin1_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				TableMap:     map[UpstreamID]*TableReplace{11: {Name: "copy", TableID: 111, TargetDBName: "x", TargetDBID: 900}},
 			},
 		}
@@ -798,7 +817,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			1: {
 				Name:         "source_1",
 				DbID:         101,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source_1"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("source_1"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				TableMap: map[UpstreamID]*TableReplace{
 					11: {Name: "t1", TableID: 111, TargetDBName: "target_db", TargetDBID: 900},
 				},
@@ -819,7 +842,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			1: {
 				Name:         "b_source",
 				DbID:         101,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("b_source"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("b_source"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				TableMap: map[UpstreamID]*TableReplace{
 					11: {Name: "t1", TableID: 111, TargetDBName: "target_db", TargetDBID: 900},
 				},
@@ -827,7 +854,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			2: {
 				Name:         "a_source",
 				DbID:         102,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("a_source"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("a_source"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				TableMap: map[UpstreamID]*TableReplace{
 					12: {Name: "t2", TableID: 112, TargetDBName: "target_db", TargetDBID: 900},
 				},
@@ -846,7 +877,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			1: {
 				Name:         "source_1",
 				DbID:         101,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source_1"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("source_1"), Charset: "utf8mb4", Collate: "utf8mb4_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				TableMap: map[UpstreamID]*TableReplace{
 					11: {Name: "t1", TableID: 111, TargetDBName: "target_db", TargetDBID: 900},
 				},
@@ -854,7 +889,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			2: {
 				Name:         "source_2",
 				DbID:         102,
+<<<<<<< HEAD
 				SourceDBInfo: &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("source_2"), Charset: "latin1", Collate: "latin1_bin"},
+=======
+				SourceDBInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("source_2"), Charset: "latin1", Collate: "latin1_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				TableMap: map[UpstreamID]*TableReplace{
 					12: {Name: "t2", TableID: 112, TargetDBName: "target_db", TargetDBID: 900},
 				},
@@ -870,7 +909,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			Name:         "target_db",
 			DbID:         900,
 			SchemaRouted: true,
+<<<<<<< HEAD
 			SourceDBInfo: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source_db"), Charset: "latin1", Collate: "latin1_bin"},
+=======
+			SourceDBInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("source_db"), Charset: "latin1", Collate: "latin1_bin"},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			TableMap: map[UpstreamID]*TableReplace{
 				11: {Name: "t1", TableID: 111, TargetDBName: "other_db", TargetDBID: 901},
 			},
@@ -1038,10 +1081,17 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		dom := domain.NewMockDomain()
 		dom.MockInfoCacheAndLoadInfoSchema(createMockInfoSchemaWithDBs(map[string]int64{"target": 900}))
 
+<<<<<<< HEAD
 		sourceDB := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}
 		oldTable := &metautil.Table{
 			DB:   sourceDB,
 			Info: &model.TableInfo{ID: 11, Name: pmodel.NewCIStr("old_table")},
+=======
+		sourceDB := &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}
+		oldTable := &metautil.Table{
+			DB:   sourceDB,
+			Info: &model.TableInfo{ID: 11, Name: ast.NewCIStr("old_table")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}
 		tm := NewTableMappingManager()
 		tm.DBReplaceMap = map[UpstreamID]*DBReplace{
@@ -1057,12 +1107,21 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		err := tm.UpdateDownstreamIds(
 			[]*restoreutils.DatabaseRestorePlan{{
 				Source: &metautil.Database{Info: sourceDB},
+<<<<<<< HEAD
 				Target: &model.DBInfo{Name: pmodel.NewCIStr("target")},
 			}},
 			[]*restoreutils.CreatedTable{{
 				OldTable: oldTable,
 				Table:    &model.TableInfo{ID: 911, Name: pmodel.NewCIStr("new_table")},
 				TargetDB: pmodel.NewCIStr("target"),
+=======
+				Target: &model.DBInfo{Name: ast.NewCIStr("target")},
+			}},
+			[]*restoreutils.CreatedTable{{
+				OldTable: oldTable,
+				Table:    &model.TableInfo{ID: 911, Name: ast.NewCIStr("new_table")},
+				TargetDB: ast.NewCIStr("target"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}},
 			dom,
 		)
@@ -1077,7 +1136,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		dom := domain.NewMockDomain()
 		dom.MockInfoCacheAndLoadInfoSchema(createMockInfoSchemaWithDBs(map[string]int64{"source": 900}))
 
+<<<<<<< HEAD
 		sourceDB := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}
+=======
+		sourceDB := &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		tm := NewTableMappingManager()
 		tm.DBReplaceMap = map[UpstreamID]*DBReplace{
 			1: {
@@ -1095,8 +1158,13 @@ func TestMergeBaseDBReplace(t *testing.T) {
 				Target: sourceDB.Clone(),
 			}},
 			[]*restoreutils.CreatedTable{{
+<<<<<<< HEAD
 				OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: pmodel.NewCIStr("table")}},
 				Table:    &model.TableInfo{ID: 911, Name: pmodel.NewCIStr("table")},
+=======
+				OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: ast.NewCIStr("table")}},
+				Table:    &model.TableInfo{ID: 911, Name: ast.NewCIStr("table")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}},
 			dom,
 		)
@@ -1114,7 +1182,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		// The log scan observed only a table DDL, so the source schema has no name.
 		// The snapshot restore creates `test`, and its identity must be propagated
 		// so the log phase can refresh the schema metadata and reset table modes.
+<<<<<<< HEAD
 		sourceDB := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("test")}
+=======
+		sourceDB := &model.DBInfo{ID: 1, Name: ast.NewCIStr("test")}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		tm := NewTableMappingManager()
 		tm.DBReplaceMap = map[UpstreamID]*DBReplace{
 			1: {
@@ -1132,8 +1204,13 @@ func TestMergeBaseDBReplace(t *testing.T) {
 				Target: sourceDB.Clone(),
 			}},
 			[]*restoreutils.CreatedTable{{
+<<<<<<< HEAD
 				OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: pmodel.NewCIStr("snapshot_table1")}},
 				Table:    &model.TableInfo{ID: 911, Name: pmodel.NewCIStr("snapshot_table1")},
+=======
+				OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: ast.NewCIStr("snapshot_table1")}},
+				Table:    &model.TableInfo{ID: 911, Name: ast.NewCIStr("snapshot_table1")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}},
 			dom,
 		)
@@ -1147,8 +1224,13 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		dom := domain.NewMockDomain()
 		dom.MockInfoCacheAndLoadInfoSchema(createMockInfoSchemaWithDBs(map[string]int64{"target": 900}))
 
+<<<<<<< HEAD
 		sourceDB1 := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source_1")}
 		sourceDB2 := &model.DBInfo{ID: 2, Name: pmodel.NewCIStr("source_2")}
+=======
+		sourceDB1 := &model.DBInfo{ID: 1, Name: ast.NewCIStr("source_1")}
+		sourceDB2 := &model.DBInfo{ID: 2, Name: ast.NewCIStr("source_2")}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		tm := NewTableMappingManager()
 		tm.DBReplaceMap = map[UpstreamID]*DBReplace{
 			1: {
@@ -1171,6 +1253,7 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		err := tm.UpdateDownstreamIds(
 			[]*restoreutils.DatabaseRestorePlan{{
 				Source: &metautil.Database{Info: sourceDB1},
+<<<<<<< HEAD
 				Target: &model.DBInfo{Name: pmodel.NewCIStr("target")},
 			}},
 			[]*restoreutils.CreatedTable{
@@ -1183,6 +1266,20 @@ func TestMergeBaseDBReplace(t *testing.T) {
 					OldTable: &metautil.Table{DB: sourceDB2, Info: &model.TableInfo{ID: 12, Name: pmodel.NewCIStr("old_2")}},
 					Table:    &model.TableInfo{ID: 912, Name: pmodel.NewCIStr("target_2")},
 					TargetDB: pmodel.NewCIStr("target"),
+=======
+				Target: &model.DBInfo{Name: ast.NewCIStr("target")},
+			}},
+			[]*restoreutils.CreatedTable{
+				{
+					OldTable: &metautil.Table{DB: sourceDB1, Info: &model.TableInfo{ID: 11, Name: ast.NewCIStr("old_1")}},
+					Table:    &model.TableInfo{ID: 911, Name: ast.NewCIStr("target_1")},
+					TargetDB: ast.NewCIStr("target"),
+				},
+				{
+					OldTable: &metautil.Table{DB: sourceDB2, Info: &model.TableInfo{ID: 12, Name: ast.NewCIStr("old_2")}},
+					Table:    &model.TableInfo{ID: 912, Name: ast.NewCIStr("target_2")},
+					TargetDB: ast.NewCIStr("target"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				},
 			},
 			dom,
@@ -1201,7 +1298,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		dom := domain.NewMockDomain()
 		dom.MockInfoCacheAndLoadInfoSchema(createMockInfoSchemaWithDBs(map[string]int64{"target": 900}))
 
+<<<<<<< HEAD
 		sourceDB1 := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source_1")}
+=======
+		sourceDB1 := &model.DBInfo{ID: 1, Name: ast.NewCIStr("source_1")}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		tm := NewTableMappingManager()
 		// Schema routing has already bound both source parents to the target
 		// name before the snapshot create plan is merged.
@@ -1225,7 +1326,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		err := tm.UpdateDownstreamIds(
 			[]*restoreutils.DatabaseRestorePlan{{
 				Source: &metautil.Database{Info: sourceDB1},
+<<<<<<< HEAD
 				Target: &model.DBInfo{Name: pmodel.NewCIStr("target")},
+=======
+				Target: &model.DBInfo{Name: ast.NewCIStr("target")},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}},
 			nil,
 			dom,
@@ -1242,7 +1347,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 	t.Run("target reuse does not leak across target schemas of one source database", func(t *testing.T) {
 		dom := domain.NewMockDomain()
 		dom.MockInfoCacheAndLoadInfoSchema(createMockInfoSchemaWithDBs(map[string]int64{"source": 800, "target": 900}))
+<<<<<<< HEAD
 		source := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}}
+=======
+		source := &metautil.Database{Info: &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 
 		newManager := func() *TableMappingManager {
 			tm := NewTableMappingManager()
@@ -1264,8 +1373,13 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		tm := newManager()
 		err := tm.UpdateDownstreamIds(
 			[]*restoreutils.DatabaseRestorePlan{
+<<<<<<< HEAD
 				{Source: source, Target: &model.DBInfo{Name: pmodel.NewCIStr("source")}},
 				{Source: source, Target: &model.DBInfo{Name: pmodel.NewCIStr("target")}, Reused: true},
+=======
+				{Source: source, Target: &model.DBInfo{Name: ast.NewCIStr("source")}},
+				{Source: source, Target: &model.DBInfo{Name: ast.NewCIStr("target")}, Reused: true},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			},
 			nil,
 			dom,
@@ -1278,8 +1392,13 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		tm = newManager()
 		err = tm.UpdateDownstreamIds(
 			[]*restoreutils.DatabaseRestorePlan{
+<<<<<<< HEAD
 				{Source: source, Target: &model.DBInfo{Name: pmodel.NewCIStr("source")}, Reused: true},
 				{Source: source, Target: &model.DBInfo{Name: pmodel.NewCIStr("target")}},
+=======
+				{Source: source, Target: &model.DBInfo{Name: ast.NewCIStr("source")}, Reused: true},
+				{Source: source, Target: &model.DBInfo{Name: ast.NewCIStr("target")}},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			},
 			nil,
 			dom,
@@ -1321,11 +1440,19 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			for _, unnamedParent := range []bool{false, true} {
 				dom := domain.NewMockDomain()
 				dom.MockInfoCacheAndLoadInfoSchema(createMockInfoSchemaWithDBs(map[string]int64{"source": 800, "target": 900}))
+<<<<<<< HEAD
 				sourceDB := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}
 				source := &metautil.Database{Info: sourceDB}
 				plans := []*restoreutils.DatabaseRestorePlan{
 					{Source: source, Target: &model.DBInfo{Name: pmodel.NewCIStr("source")}},
 					{Source: source, Target: &model.DBInfo{Name: pmodel.NewCIStr("target")}, Reused: true},
+=======
+				sourceDB := &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}
+				source := &metautil.Database{Info: sourceDB}
+				plans := []*restoreutils.DatabaseRestorePlan{
+					{Source: source, Target: &model.DBInfo{Name: ast.NewCIStr("source")}},
+					{Source: source, Target: &model.DBInfo{Name: ast.NewCIStr("target")}, Reused: true},
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 				}
 				if targetFirst {
 					plans[0], plans[1] = plans[1], plans[0]
@@ -1336,12 +1463,21 @@ func TestMergeBaseDBReplace(t *testing.T) {
 				}
 				err := tm.UpdateDownstreamIds(plans, []*restoreutils.CreatedTable{
 					{
+<<<<<<< HEAD
 						OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: pmodel.NewCIStr("t")}},
 						Table:    &model.TableInfo{ID: 911, Name: pmodel.NewCIStr("copy")}, TargetDB: pmodel.NewCIStr("target"),
 					},
 					{
 						OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 12, Name: pmodel.NewCIStr("identity")}},
 						Table:    &model.TableInfo{ID: 812, Name: pmodel.NewCIStr("identity")}, TargetDB: pmodel.NewCIStr("source"),
+=======
+						OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: ast.NewCIStr("t")}},
+						Table:    &model.TableInfo{ID: 911, Name: ast.NewCIStr("copy")}, TargetDB: ast.NewCIStr("target"),
+					},
+					{
+						OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 12, Name: ast.NewCIStr("identity")}},
+						Table:    &model.TableInfo{ID: 812, Name: ast.NewCIStr("identity")}, TargetDB: ast.NewCIStr("source"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 					},
 				}, dom)
 				require.NoError(t, err)
@@ -1440,7 +1576,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 			require.Nil(t, rewritten, "the old alias tombstone collides with the new location's put")
 		}
 		require.Empty(t, sr.GetDeletedTables())
+<<<<<<< HEAD
 		value, err := json.Marshal(&model.TableInfo{ID: 22, Name: pmodel.NewCIStr("new")})
+=======
+		value, err := json.Marshal(&model.TableInfo{ID: 22, Name: ast.NewCIStr("new")})
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		require.NoError(t, err)
 		rewritten, err := sr.RewriteMetaKvEntry(&kv.Entry{
 			Key: utils.EncodeTxnMetaKey(meta.DBkey(2), meta.TableKey(22), (1<<60)+19), Value: value,
@@ -1591,7 +1731,11 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		put := func(t *testing.T, tm *TableMappingManager, dbID, tableID int64, ts uint64) {
 			t.Helper()
 			ts += 1 << 60
+<<<<<<< HEAD
 			value, err := json.Marshal(&model.TableInfo{ID: tableID, Name: pmodel.NewCIStr("t")})
+=======
+			value, err := json.Marshal(&model.TableInfo{ID: tableID, Name: ast.NewCIStr("t")})
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			require.NoError(t, err)
 			collector := NewMockMetaInfoCollector()
 			require.NoError(t, tm.ParseMetaKvAndUpdateIdMapping(&kv.Entry{
@@ -1687,8 +1831,13 @@ func TestMergeBaseDBReplace(t *testing.T) {
 		dom := domain.NewMockDomain()
 		dom.MockInfoCacheAndLoadInfoSchema(createMockInfoSchemaWithDBs(map[string]int64{"source": 800, "target": 900}))
 
+<<<<<<< HEAD
 		sourceDB := &model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source")}
 		targetDB := &model.DBInfo{ID: 900, Name: pmodel.NewCIStr("target")}
+=======
+		sourceDB := &model.DBInfo{ID: 1, Name: ast.NewCIStr("source")}
+		targetDB := &model.DBInfo{ID: 900, Name: ast.NewCIStr("target")}
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		tm := NewTableMappingManager()
 		// The route was configured, but the table has no log event, so the log
 		// mapping has no entry for it and cannot carry a route marker.
@@ -1706,9 +1855,15 @@ func TestMergeBaseDBReplace(t *testing.T) {
 				{Source: &metautil.Database{Info: sourceDB}, Target: targetDB},
 			},
 			[]*restoreutils.CreatedTable{{
+<<<<<<< HEAD
 				OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: pmodel.NewCIStr("t")}},
 				Table:    &model.TableInfo{ID: 901, Name: pmodel.NewCIStr("copy")},
 				TargetDB: pmodel.NewCIStr("target"),
+=======
+				OldTable: &metautil.Table{DB: sourceDB, Info: &model.TableInfo{ID: 11, Name: ast.NewCIStr("t")}},
+				Table:    &model.TableInfo{ID: 901, Name: ast.NewCIStr("copy")},
+				TargetDB: ast.NewCIStr("target"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			}},
 			dom,
 		)
@@ -1753,12 +1908,21 @@ func TestMergeBaseDBReplace(t *testing.T) {
 func TestExtractTableSimpleInfoTracksUnsupportedDependencies(t *testing.T) {
 	tableInfo := &model.TableInfo{
 		ID:   10,
+<<<<<<< HEAD
 		Name: pmodel.NewCIStr("v"),
 		View: &model.ViewInfo{},
 		ForeignKeys: []*model.FKInfo{{
 			Name:      pmodel.NewCIStr("fk"),
 			RefSchema: pmodel.NewCIStr("source"),
 			RefTable:  pmodel.NewCIStr("parent"),
+=======
+		Name: ast.NewCIStr("v"),
+		View: &model.ViewInfo{},
+		ForeignKeys: []*model.FKInfo{{
+			Name:      ast.NewCIStr("fk"),
+			RefSchema: ast.NewCIStr("source"),
+			RefTable:  ast.NewCIStr("parent"),
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 		}},
 	}
 	value, err := json.Marshal(tableInfo)
@@ -2612,7 +2776,11 @@ func TestParseDBValueNormalizesForeignKeyReferences(t *testing.T) {
 	dbReplace.TableMap[100] = tableReplace
 	tm.DBReplaceMap[40] = dbReplace
 
+<<<<<<< HEAD
 	require.NoError(t, tm.parseDBValueAndUpdateIdMapping(40, &model.DBInfo{ID: 40, Name: pmodel.NewCIStr("source")}, 1, collector))
+=======
+	require.NoError(t, tm.parseDBValueAndUpdateIdMapping(40, &model.DBInfo{ID: 40, Name: ast.NewCIStr("source")}, 1, collector))
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 	require.Equal(t, "source", dbReplace.Name)
 	require.NotNil(t, dbReplace.SourceDBInfo)
 	require.Equal(t, "source", dbReplace.SourceDBInfo.Name.O)

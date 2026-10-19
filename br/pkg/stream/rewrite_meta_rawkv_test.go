@@ -190,7 +190,11 @@ func TestRewriteDBInfo(t *testing.T) {
 			2: NewDBReplace("target_db", 200),
 		})
 		for _, state := range []model.SchemaState{model.StateWriteOnly, model.StateDeleteOnly} {
+<<<<<<< HEAD
 			value, err := json.Marshal(&model.DBInfo{ID: 1, Name: pmodel.NewCIStr("source"), State: state})
+=======
+			value, err := json.Marshal(&model.DBInfo{ID: 1, Name: ast.NewCIStr("source"), State: state})
+>>>>>>> 523e0f0d2eb (BR&PiTR: support restore to a different schema or table. (#70590))
 			require.NoError(t, err)
 			rewritten, err := sr.RewriteMetaKvEntry(&kv.Entry{
 				Key: utils.EncodeTxnMetaKey([]byte("DBs"), meta.DBkey(1), 100), Value: value,
