@@ -80,7 +80,7 @@ func (*MockDistributePDCli) GetReplicateConfig(
 }
 
 func (cli *MockDistributePDCli) UpdateAffinityGroupPeers(
-	_ context.Context, groupID string, leader uint64, voters []uint64,
+	_ context.Context, groupID string, leader uint64, voters []uint64, _ uint64,
 ) (*pdhttp.AffinityGroupState, error) {
 	cli.events = append(cli.events, "affinity:"+groupID)
 	group := cli.groups[groupID]
