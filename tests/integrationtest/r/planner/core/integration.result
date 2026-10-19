@@ -3904,7 +3904,7 @@ TableReader	1.00	root	partition:p1	data:Selection
 └─Selection	1.00	cop[tikv]		lt(planner__core__integration.t.a, 2000-01-01 00:00:00.000000)
   └─TableFullScan	2.00	cop[tikv]	table:t	keep order:false
 drop user if exists test;
-create user test;
+create user test identified with 'mysql_native_password' by 'ValidPwd123!';
 grant select on test1111 to test@'%';
 Error 1046 (3D000): No database selected
 grant select on * to test@'%';

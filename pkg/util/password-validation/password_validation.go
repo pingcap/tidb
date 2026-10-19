@@ -30,6 +30,14 @@ const maxPwdValidationLength int = 100
 
 const minPwdValidationLength int = 4
 
+// ValidatePasswordNotSameAsUserName checks whether the password is the same as the target user name.
+func ValidatePasswordNotSameAsUserName(userName, pwd string) error {
+	if pwd == userName {
+		return variable.ErrNotValidPassword.GenWithStackByArgs("Password must not be the same as the user name")
+	}
+	return nil
+}
+
 // ValidateDictionaryPassword checks if the password contains words in the dictionary.
 func ValidateDictionaryPassword(pwd string, globalVars *variable.GlobalVarAccessor) (bool, error) {
 	dictionary, err := (*globalVars).GetGlobalSysVar(variable.ValidatePasswordDictionary)

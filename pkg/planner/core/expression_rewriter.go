@@ -682,6 +682,11 @@ func (er *expressionRewriter) Enter(inNode ast.Node) (ast.Node, bool) {
 		if _, ok := expression.TryFoldFunctions[v.FnName.L]; ok {
 			er.tryFoldCounter++
 		}
+	case *ast.MatchAgainst:
+		er.asScalar = true
+		if er.err = validateMatchAgainst(v); er.err != nil {
+			return inNode, true
+		}
 	case *ast.CaseExpr:
 		er.asScalar = true
 		if _, ok := expression.DisableFoldFunctions["case"]; ok {
@@ -1548,6 +1553,8 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) (retNode ast.Node, ok
 				er.disableFoldCounter--
 			}
 		}
+	case *ast.MatchAgainst:
+		er.matchAgainstToExpression(v)
 	case *ast.TableName:
 		er.toTable(v)
 	case *ast.ColumnName:

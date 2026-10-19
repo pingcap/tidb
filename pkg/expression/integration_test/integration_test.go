@@ -3706,6 +3706,8 @@ func TestSetVariables(t *testing.T) {
 
 	// Previously global values were cached. This is incorrect.
 	// See: https://github.com/pingcap/tidb/issues/24368
+	// Set the value explicitly so this test does not depend on the product default.
+	tk.MustExec("SET GLOBAL max_connections=0")
 	tk.MustQuery("SHOW VARIABLES LIKE 'max_connections'").Check(testkit.Rows("max_connections 0"))
 	tk.MustExec("SET GLOBAL max_connections=1234")
 	tk.MustQuery("SHOW VARIABLES LIKE 'max_connections'").Check(testkit.Rows("max_connections 1234"))

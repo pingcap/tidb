@@ -220,6 +220,17 @@ func TestSchemaPolicyAndResourceGroup(t *testing.T) {
 	require.False(t, runnable)
 }
 
+func TestResourceGroupQuotaJobsConflict(t *testing.T) {
+	j := newRunningJobs()
+	first := resourceGroupInvolvingSchemaInfo("g1", true)
+	require.True(t, j.checkRunnable(1, first))
+	j.addRunning(1, first)
+
+	require.False(t, j.checkRunnable(2, resourceGroupInvolvingSchemaInfo("g2", true)))
+	require.False(t, j.checkRunnable(3, resourceGroupInvolvingSchemaInfo("g1", false)))
+	require.True(t, j.checkRunnable(4, resourceGroupInvolvingSchemaInfo("g2", false)))
+}
+
 func TestExclusiveShared(t *testing.T) {
 	j := newRunningJobs()
 

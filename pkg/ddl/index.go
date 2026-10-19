@@ -382,7 +382,7 @@ func BuildIndexInfo(
 	case pmodel.ColumnarIndexTypeNA:
 		// Do nothing.
 	case pmodel.ColumnarIndexTypeVector:
-		vectorInfo, _, err := buildVectorInfoWithCheck(indexPartSpecifications, indexOption, tblInfo)
+		vectorInfo, _, err := buildVectorInfoWithCheck(indexPartSpecifications, indexOption, tblInfo, vectorIndexDuplicateCheckAll)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -437,22 +437,15 @@ func BuildIndexInfo(
 	return idxInfo, nil
 }
 
-func checkTableTypeForSPFreshVectorIndex(tblInfo *model.TableInfo) error {
-	if tblInfo.GetPartitionInfo() != nil {
-		return dbterror.ErrUnsupportedSPFreshVectorIndexPartitionedTable
-	}
-	return nil
-}
+type vectorIndexDuplicateCheckScope int
 
-func checkTableInfoForSPFreshVectorIndex(tblInfo *model.TableInfo) error {
-	if tblInfo.GetPartitionInfo() != nil && hasSPFreshIndex(tblInfo.Indices) {
-		return checkTableTypeForSPFreshVectorIndex(tblInfo)
-	}
-	return nil
-}
+const (
+	vectorIndexDuplicateCheckAll vectorIndexDuplicateCheckScope = iota
+	vectorIndexDuplicateCheckPublicOnly
+)
 
 func buildVectorInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption,
-	tblInfo *model.TableInfo) (*model.VectorIndexInfo, string, error) {
+	tblInfo *model.TableInfo, duplicateCheckScope vectorIndexDuplicateCheckScope) (*model.VectorIndexInfo, string, error) {
 	if len(indexPartSpecifications) != 1 {
 		return nil, "", dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("a vector distance function must be specified")
 	}
@@ -470,16 +463,34 @@ func buildVectorInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecificat
 	if indexOption != nil && indexOption.Tp == pmodel.IndexTypeSPFresh {
 		kind = model.VectorIndexKindSPFresh
 	}
-	var searchConfig *model.SPFreshVectorSearchConfig
+	var (
+		indexOptions      *model.SPFreshVectorIndexOptions
+		searchConfig      *model.SPFreshVectorSearchConfig
+		runtimeConfig     *model.SPFreshVectorRuntimeConfig
+		storedColumnIDs   []int64
+		storedColumnNames []pmodel.CIStr
+	)
+	if kind == model.VectorIndexKindSPFresh {
+		defaults := model.DefaultSPFreshVectorRuntimeConfig()
+		runtimeConfig = &defaults
+	}
 	if indexOption != nil && indexOption.VectorIndexParam != nil {
 		if kind != model.VectorIndexKindSPFresh {
 			return nil, "", dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("VECTOR_INDEX_PARAM can be only used in SPFresh vector index")
 		}
 		var err error
-		searchConfig, err = model.ParseSPFreshVectorSearchConfig(*indexOption.VectorIndexParam)
+		var parsed model.SPFreshVectorRuntimeConfig
+		indexOptions, searchConfig, parsed, err = model.ParseSPFreshVectorIndexParam(*indexOption.VectorIndexParam)
 		if err != nil {
 			return nil, "", dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(err.Error())
 		}
+		runtimeConfig = &parsed
+	}
+	if indexOption != nil && len(indexOption.SPFreshStoredColumns) > 0 {
+		if kind != model.VectorIndexKindSPFresh {
+			return nil, "", dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("STORING can be only used in SPFresh vector index")
+		}
+		storedColumnNames = indexOption.SPFreshStoredColumns
 	}
 	distanceMetric, ok := model.VectorIndexDistanceMetricByFnName(kind, f.FnName.L)
 	if !ok {
@@ -502,9 +513,19 @@ func buildVectorInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecificat
 	if len(f.Args) != 1 {
 		return nil, "", dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("a vector distance function must have exactly one argument")
 	}
+	if len(storedColumnNames) > 0 {
+		var err error
+		storedColumnIDs, err = buildSPFreshStoredColumnIDs(storedColumnNames, tblInfo, colInfo.ID)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 
 	// check duplicated function on the same column
 	for _, idx := range tblInfo.Indices {
+		if duplicateCheckScope == vectorIndexDuplicateCheckPublicOnly && idx.State != model.StatePublic {
+			continue
+		}
 		if idx.VectorInfo == nil {
 			continue
 		}
@@ -531,10 +552,13 @@ func buildVectorInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecificat
 	idxPart.Length = types.UnspecifiedLength
 
 	return &model.VectorIndexInfo{
-		Kind:           kind,
-		Dimension:      uint64(colInfo.FieldType.GetFlen()),
-		DistanceMetric: distanceMetric,
-		SearchConfig:   searchConfig,
+		Kind:            kind,
+		Dimension:       uint64(colInfo.FieldType.GetFlen()),
+		DistanceMetric:  distanceMetric,
+		IndexOptions:    indexOptions,
+		SearchConfig:    searchConfig,
+		RuntimeConfig:   runtimeConfig,
+		StoredColumnIDs: storedColumnIDs,
 	}, exprStr, nil
 }
 
@@ -710,49 +734,10 @@ func onAlterIndexVisibility(jobCtx *jobContext, job *model.Job) (ver int64, _ er
 	return ver, nil
 }
 
-func validateAlterVectorIndexParam(indexName pmodel.CIStr, tbl *model.TableInfo) error {
-	idx := tbl.FindIndexByName(indexName.L)
-	if idx == nil || idx.State != model.StatePublic {
-		return errors.Trace(infoschema.ErrKeyNotExists.GenWithStackByArgs(indexName.O, tbl.Name))
-	}
-	if idx.Tp != pmodel.IndexTypeSPFresh || !idx.IsSPFreshIndex() {
-		return dbterror.ErrUnsupportedIndexType.FastGen("VECTOR_INDEX_PARAM can be only set on SPFresh vector index")
-	}
-	return nil
-}
-
-func onAlterVectorIndexParam(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
-	tblInfo, indexName, searchConfig, err := checkAlterVectorIndexParam(jobCtx.metaMut, job)
-	if err != nil || tblInfo == nil {
-		return ver, errors.Trace(err)
-	}
-
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return updateVersionAndTableInfo(jobCtx, job, tblInfo, false)
-	}
-
-	setVectorIndexParam(tblInfo, indexName, searchConfig)
-	if ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
-	return ver, nil
-}
-
 func setIndexVisibility(tblInfo *model.TableInfo, name pmodel.CIStr, invisible bool) {
 	for _, idx := range tblInfo.Indices {
 		if idx.Name.L == name.L || idx.GetChangingOriginName() == name.O {
 			idx.Invisible = invisible
-		}
-	}
-}
-
-func setVectorIndexParam(tblInfo *model.TableInfo, name pmodel.CIStr, searchConfig *model.SPFreshVectorSearchConfig) {
-	for _, idx := range tblInfo.Indices {
-		if idx.Name.L == name.L || (idx.IsChanging() && idx.GetChangingOriginName() == name.O) {
-			idx.VectorInfo.SearchConfig = searchConfig.Clone()
 		}
 	}
 }
@@ -2049,6 +2034,10 @@ func runIngestReorgJob(w *worker, jobCtx *jobContext, job *model.Job,
 }
 
 func isRetryableJobError(err error, jobErrCnt int64) bool {
+	var updateErr *spfreshRuntimeConfigUpdateError
+	if goerrors.As(err, &updateErr) {
+		return !isSPFreshRuntimeConfigTerminalError(err)
+	}
 	if jobErrCnt+1 >= variable.GetDDLErrorCountLimit() {
 		return false
 	}
@@ -2194,10 +2183,22 @@ func onDropIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		if len(spfreshIndexIDs) > 0 {
 			if job.IsRollingback() {
 				cleanupSPFreshBuildTasksForRollback(jobCtx.stepCtx, jobCtx.store, job, logutil.DDLLogger())
-				if err := teardownSPFreshIndexesByID(jobCtx.stepCtx, jobCtx.store, tblInfo.ID, spfreshIndexIDs); err != nil {
-					logutil.DDLLogger().Warn("best-effort SPFresh teardown during rollback failed",
+				if err := teardownSPFreshIndexesByIDWithShortRetry(
+					jobCtx.stepCtx, jobCtx.store, tblInfo.ID, spfreshIndexIDs,
+				); err != nil {
+					retryDelay := GetWaitTimeWhenErrorOccurred()
+					logutil.DDLLogger().Warn("SPFresh teardown during rollback is pending",
 						zap.Stringer("job", job),
+						zap.Duration("retryDelay", retryDelay),
 						zap.Error(err))
+					select {
+					case <-jobCtx.stepCtx.Done():
+					case <-time.After(retryDelay):
+					}
+					// Keep both the job and index in their durable rollback fence.
+					// A nil error avoids treating this expected no-progress retry as
+					// another rollback failure and incrementing job.ErrorCount.
+					return ver, nil
 				}
 			} else if err := teardownSPFreshIndexesByID(jobCtx.stepCtx, jobCtx.store, tblInfo.ID, spfreshIndexIDs); err != nil {
 				return ver, errors.Trace(err)
@@ -2444,32 +2445,6 @@ func checkAlterIndexVisibility(t *meta.Mutator, job *model.Job) (*model.TableInf
 		return nil, indexName, invisible, nil
 	}
 	return tblInfo, indexName, invisible, nil
-}
-
-func checkAlterVectorIndexParam(t *meta.Mutator, job *model.Job) (*model.TableInfo, pmodel.CIStr, *model.SPFreshVectorSearchConfig, error) {
-	var (
-		indexName    pmodel.CIStr
-		searchConfig *model.SPFreshVectorSearchConfig
-	)
-
-	schemaID := job.SchemaID
-	tblInfo, err := GetTableInfoAndCancelFaultJob(t, job, schemaID)
-	if err != nil {
-		return nil, indexName, searchConfig, errors.Trace(err)
-	}
-
-	args, err := model.GetAlterVectorIndexParamArgs(job)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return nil, indexName, searchConfig, errors.Trace(err)
-	}
-	indexName, searchConfig = args.IndexName, args.SearchConfig
-
-	if err := validateAlterVectorIndexParam(indexName, tblInfo); err != nil {
-		job.State = model.JobStateCancelled
-		return nil, indexName, searchConfig, errors.Trace(err)
-	}
-	return tblInfo, indexName, searchConfig, nil
 }
 
 // indexRecord is the record information of an index.
@@ -2809,82 +2784,105 @@ func getLocalWriterConfig(indexCnt, writerCnt int) *backend.LocalWriterConfig {
 	return writerCfg
 }
 
-func writeVectorIndexRecord(
-	ctx context.Context,
-	writer ingest.Writer,
-	vecInfo *model.VectorIndexInfo,
-	idxData []types.Datum,
-	handle kv.Handle,
-) error {
-	// SPFresh remote `/spfresh/build` expects handle bytes plus raw f32 payload,
-	// not a normal encoded index KV pair.
-	if len(idxData) != 1 {
-		return errors.Errorf("invalid vector index columns length %d", len(idxData))
-	}
-	if idxData[0].IsNull() {
-		return nil
-	}
-	vec := idxData[0].GetVectorFloat32()
-	expectedDims := int(vecInfo.Dimension)
-	if vec.Len() != expectedDims {
-		return errors.Errorf("vector dimension mismatch, expected %d, got %d", expectedDims, vec.Len())
-	}
-	serialized := vec.ZeroCopySerialize()
-	expectedLen := 4 + expectedDims*4
-	if len(serialized) != expectedLen {
-		return errors.Errorf("invalid vector encoding length %d, expected %d", len(serialized), expectedLen)
-	}
-	return errors.Trace(writer.WriteRow(ctx, handle.Encoded(), serialized[4:], nil))
+type indexWriteScratch struct {
+	handleData  []types.Datum
+	restoreData []types.Datum
+	indexData   []types.Datum
+	unlockFns   []func()
+	spfresh     spfreshVectorRecordBuffers
 }
 
-func writeChunk(
-	ctx context.Context,
-	writers []ingest.Writer,
-	indexes []table.Index,
-	copCtx copr.CopContext,
-	loc *time.Location,
-	errCtx errctx.Context,
-	writeStmtBufs *variable.WriteStmtBufs,
-	copChunk *chunk.Chunk,
-	tblInfo *model.TableInfo,
-) (int, kv.Handle, error) {
-	iter := chunk.NewIterator4Chunk(copChunk)
-	c := copCtx.GetBase()
-	ectx := c.ExprCtx.GetEvalCtx()
+func newIndexWriteScratch(plan *indexWritePlan, copCtx copr.CopContext, writerCount int) indexWriteScratch {
+	handleColumnCount := len(copCtx.GetBase().HandleOutputOffsets)
+	scratch := indexWriteScratch{
+		handleData: make([]types.Datum, handleColumnCount),
+		indexData:  make([]types.Datum, plan.maxIdxColCnt),
+		unlockFns:  make([]func(), 0, writerCount),
+	}
+	if plan.restore {
+		scratch.restoreData = make([]types.Datum, handleColumnCount)
+	}
+	if plan.maxSPFreshStoredColCnt > 0 {
+		scratch.spfresh.storedValues = make([]types.Datum, plan.maxSPFreshStoredColCnt*2)
+	}
+	return scratch
+}
 
-	maxIdxColCnt := maxIndexColumnCount(indexes)
-	idxDataBuf := make([]types.Datum, maxIdxColCnt)
-	handleDataBuf := make([]types.Datum, len(c.HandleOutputOffsets))
-	var restoreDataBuf []types.Datum
+type indexWritePlan struct {
+	indexes                []indexWritePlanItem
+	maxIdxColCnt           int
+	maxSPFreshStoredColCnt int
+	restore                bool
+}
+
+type indexWritePlanItem struct {
+	outputOffsets     []int
+	needRestore       bool
+	spfreshVectorInfo *model.VectorIndexInfo
+}
+
+func newIndexWritePlan(indexes []table.Index, copCtx copr.CopContext) *indexWritePlan {
+	c := copCtx.GetBase()
+	plan := &indexWritePlan{
+		indexes: make([]indexWritePlanItem, len(indexes)),
+	}
+	pkNeedRestore := false
+	if c.PrimaryKeyInfo != nil && c.TableInfo.IsCommonHandle && c.TableInfo.CommonHandleVersion != 0 {
+		pkNeedRestore = tables.NeedRestoredData(c.PrimaryKeyInfo.Columns, c.TableInfo.Columns)
+	}
+	for i, index := range indexes {
+		idxInfo := index.Meta()
+		indexPlan := &plan.indexes[i]
+		indexPlan.outputOffsets = copCtx.IndexColumnOutputOffsets(idxInfo.ID)
+		plan.maxIdxColCnt = max(plan.maxIdxColCnt, len(indexPlan.outputOffsets))
+		if idxInfo.IsSPFreshIndex() {
+			indexPlan.spfreshVectorInfo = idxInfo.VectorInfo
+			storedColumnIDs := idxInfo.VectorInfo.StoredColumnIDs
+			plan.maxSPFreshStoredColCnt = max(plan.maxSPFreshStoredColCnt, len(storedColumnIDs))
+			continue
+		}
+		needRestore := pkNeedRestore || tables.NeedRestoredData(idxInfo.Columns, c.TableInfo.Columns)
+		indexPlan.needRestore = needRestore
+		plan.restore = plan.restore || needRestore
+	}
+	return plan
+}
+
+func (w *indexIngestBaseWorker) writeChunk(copChunk *chunk.Chunk) (int, kv.Handle, error) {
+	iter := chunk.NewIterator4Chunk(copChunk)
+	c := w.copCtx.GetBase()
+	ectx := c.ExprCtx.GetEvalCtx()
+	vars := w.se.GetSessionVars()
+	stmtCtx := vars.StmtCtx
+	loc := stmtCtx.TimeZone()
+	errCtx := stmtCtx.ErrCtx()
+	writeStmtBufs := vars.GetWriteStmtBufs()
+	tblInfo := w.tbl.Meta()
+
+	handleDataBuf := w.writeScratch.handleData
+	restoreDataBuf := w.writeScratch.restoreData
 	count := 0
 	var lastHandle kv.Handle
+	idxDataBuf := w.writeScratch.indexData
 
-	unlockFns := make([]func(), 0, len(writers))
-	for _, w := range writers {
-		unlock := w.LockForWrite()
+	unlockFns := w.writeScratch.unlockFns[:0]
+	for _, writer := range w.writers {
+		unlock := writer.LockForWrite()
 		unlockFns = append(unlockFns, unlock)
 	}
 	defer func() {
 		for _, unlock := range unlockFns {
 			unlock()
 		}
+		w.writeScratch.handleData = handleDataBuf
+		w.writeScratch.restoreData = restoreDataBuf
+		w.writeScratch.indexData = idxDataBuf
+		clear(unlockFns)
+		w.writeScratch.unlockFns = unlockFns[:0]
 	}()
-	needRestoreForIndexes := make([]bool, len(indexes))
-	restore, pkNeedRestore := false, false
-	if c.PrimaryKeyInfo != nil && c.TableInfo.IsCommonHandle && c.TableInfo.CommonHandleVersion != 0 {
-		pkNeedRestore = tables.NeedRestoredData(c.PrimaryKeyInfo.Columns, c.TableInfo.Columns)
-	}
-	for i, index := range indexes {
-		needRestore := pkNeedRestore || tables.NeedRestoredData(index.Meta().Columns, c.TableInfo.Columns)
-		needRestoreForIndexes[i] = needRestore
-		restore = restore || needRestore
-	}
-	if restore {
-		restoreDataBuf = make([]types.Datum, len(c.HandleOutputOffsets))
-	}
 	for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-		handleDataBuf := ExtractDatumByOffsets(ectx, row, c.HandleOutputOffsets, c.ExprColumnInfos, handleDataBuf)
-		if restore {
+		handleDataBuf = ExtractDatumByOffsets(ectx, row, c.HandleOutputOffsets, c.ExprColumnInfos, handleDataBuf)
+		if w.writePlan.restore {
 			// restoreDataBuf should not truncate index values.
 			for i, datum := range handleDataBuf {
 				restoreDataBuf[i] = *datum.Clone()
@@ -2894,24 +2892,33 @@ func writeChunk(
 		if err != nil {
 			return 0, nil, errors.Trace(err)
 		}
-		for i, index := range indexes {
+		for i, index := range w.indexes {
+			indexPlan := &w.writePlan.indexes[i]
 			idxInfo := index.Meta()
 			idxID := idxInfo.ID
 			idxDataBuf = ExtractDatumByOffsets(ectx,
-				row, copCtx.IndexColumnOutputOffsets(idxID), c.ExprColumnInfos, idxDataBuf)
-			idxData := idxDataBuf[:len(idxInfo.Columns)]
-			if idxInfo.IsSPFreshIndex() {
-				vecInfo := idxInfo.VectorInfo
-				if err := writeVectorIndexRecord(ctx, writers[i], vecInfo, idxData, h); err != nil {
+				row, indexPlan.outputOffsets, c.ExprColumnInfos, idxDataBuf)
+			idxData := idxDataBuf[:len(indexPlan.outputOffsets)]
+			if indexPlan.spfreshVectorInfo != nil {
+				err := writeVectorIndexRecord(
+					w.ctx,
+					w.spfreshWriters[i],
+					indexPlan.spfreshVectorInfo,
+					idxData,
+					h,
+					loc,
+					&w.writeScratch.spfresh,
+				)
+				if err != nil {
 					return 0, nil, err
 				}
 				continue
 			}
 			var rsData []types.Datum
-			if needRestoreForIndexes[i] {
-				rsData = getRestoreData(c.TableInfo, copCtx.IndexInfo(idxID), c.PrimaryKeyInfo, restoreDataBuf)
+			if indexPlan.needRestore {
+				rsData = getRestoreData(c.TableInfo, w.copCtx.IndexInfo(idxID), c.PrimaryKeyInfo, restoreDataBuf)
 			}
-			err = writeOneKV(ctx, writers[i], index, loc, errCtx, writeStmtBufs, idxData, rsData, h)
+			err = writeOneKV(w.ctx, w.writers[i], index, loc, errCtx, writeStmtBufs, idxData, rsData, h)
 			if err != nil {
 				err = ingest.TryConvertToKeyExistsErr(err, idxInfo, tblInfo)
 				return 0, nil, errors.Trace(err)
@@ -2921,17 +2928,6 @@ func writeChunk(
 		lastHandle = h
 	}
 	return count, lastHandle, nil
-}
-
-func maxIndexColumnCount(indexes []table.Index) int {
-	maxCnt := 0
-	for _, idx := range indexes {
-		colCnt := len(idx.Meta().Columns)
-		if colCnt > maxCnt {
-			maxCnt = colCnt
-		}
-	}
-	return maxCnt
 }
 
 func writeOneKV(
@@ -3234,6 +3230,23 @@ func (w *worker) executeDistTask(jobCtx *jobContext, t table.Table, reorgInfo *r
 		if err := json.Unmarshal(task.Meta, taskMeta); err != nil {
 			return errors.Trace(err)
 		}
+		indexInfos, err := resolveBackfillIndexInfos(
+			reorgInfo.Job.ID,
+			t.Meta().ID,
+			taskMeta.EleIDs,
+			t.Meta().Indices,
+		)
+		if err != nil {
+			return err
+		}
+		if hasSPFreshIndex(indexInfos) {
+			if taskMeta.SPFreshBuildRoutePlan == nil {
+				return errors.New("SPFresh backfill task has no build route plan")
+			}
+			if err := taskMeta.SPFreshBuildRoutePlan.Validate(); err != nil {
+				return errors.Annotate(err, "invalid SPFresh build route plan")
+			}
+		}
 		taskID = task.ID
 		lastConcurrency = task.Concurrency
 		lastBatchSize = taskMeta.Job.ReorgMeta.GetBatchSizeOrDefault(int(variable.GetDDLReorgBatchSize()))
@@ -3273,7 +3286,6 @@ func (w *worker) executeDistTask(jobCtx *jobContext, t table.Table, reorgInfo *r
 			Job:             *job.Clone(),
 			EleIDs:          extractElemIDs(reorgInfo),
 			EleTypeKey:      reorgInfo.currElement.TypeKey,
-			CloudStorageURI: w.jobContext(job.ID, job.ReorgMeta).cloudStorageURI,
 			EstimateRowSize: rowSize,
 			Version:         BackfillTaskMetaVersion1,
 		}
@@ -3286,13 +3298,18 @@ func (w *worker) executeDistTask(jobCtx *jobContext, t table.Table, reorgInfo *r
 			return err
 		}
 		taskMeta.SPFreshBuildRoutePlan = routePlan
+		if routePlan == nil {
+			taskMeta.CloudStorageURI = w.jobContext(job.ID, job.ReorgMeta).cloudStorageURI
+		}
 
 		metaData, err := json.Marshal(taskMeta)
 		if err != nil {
 			return err
 		}
 
-		task, err := handle.SubmitTask(ctx, taskKey, taskType, concurrency, reorgInfo.ReorgMeta.TargetScope, metaData)
+		targetScope := reorgInfo.ReorgMeta.TargetScope
+		maxNodeCnt := reorgInfo.ReorgMeta.MaxNodeCount
+		task, err := handle.SubmitTask(ctx, taskKey, taskType, concurrency, targetScope, maxNodeCnt, metaData)
 		if err != nil {
 			return err
 		}
@@ -3584,8 +3601,8 @@ func (w *worker) updateDistTaskRowCount(taskKey string, jobID int64) {
 }
 
 // submitAndWaitTask submits a task and wait for it to finish.
-func submitAndWaitTask(ctx context.Context, taskKey string, taskType proto.TaskType, concurrency int, targetScope string, taskMeta []byte) error {
-	task, err := handle.SubmitTask(ctx, taskKey, taskType, concurrency, targetScope, taskMeta)
+func submitAndWaitTask(ctx context.Context, taskKey string, taskType proto.TaskType, concurrency int, targetScope string, maxNodeCnt int, taskMeta []byte) error {
+	task, err := handle.SubmitTask(ctx, taskKey, taskType, concurrency, targetScope, maxNodeCnt, taskMeta)
 	if err != nil {
 		return err
 	}

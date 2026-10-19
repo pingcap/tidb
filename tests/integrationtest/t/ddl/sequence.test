@@ -31,10 +31,10 @@ drop sequence seq;
 
 # grant the myuser the access to database test.
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 create sequence my_seq;
 grant select on ddl__sequence.* to 'myuser'@'localhost';
-connect (conn1, localhost, myuser,, ddl__sequence);
+connect (conn1, localhost, myuser, ValidPwd123!, ddl__sequence);
 -- error 1142
 drop sequence my_seq;
 disconnect conn1;
@@ -49,10 +49,10 @@ drop sequence if exists seq;
 create table t(a int);
 create sequence seq;
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 # Test show privilege.
 grant select on ddl__sequence.t to 'myuser'@'localhost';
-connect (conn1, localhost, myuser,, ddl__sequence);
+connect (conn1, localhost, myuser, ValidPwd123!, ddl__sequence);
 connection conn1;
 show create table t;
 -- error 1142
@@ -224,9 +224,9 @@ drop table if exists t;
 create table t(a int default next value for seq);
 # Test sequence function privilege.
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant insert on ddl__sequence.t to 'myuser'@'localhost';
-connect (conn1, localhost, myuser,, ddl__sequence);
+connect (conn1, localhost, myuser, ValidPwd123!, ddl__sequence);
 connection conn1;
 -- error 1142
 select nextval(seq);
@@ -347,9 +347,9 @@ drop sequence if exists seq;
 drop sequence if exists my_seq;
 create sequence my_seq;
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant select on ddl__sequence.* to 'myuser'@'localhost';
-connect (conn1, localhost, myuser,, ddl__sequence);
+connect (conn1, localhost, myuser, ValidPwd123!, ddl__sequence);
 -- error 1142
 alter sequence my_seq increment = 2;
 connection default;
@@ -367,4 +367,3 @@ create sequence nocache_to_cache_seq nocache;
 alter sequence nocache_to_cache_seq cache 10;
 show create sequence nocache_to_cache_seq;
 drop sequence if exists seq, cache_to_nocache_seq, nocache_to_cache_seq;
-

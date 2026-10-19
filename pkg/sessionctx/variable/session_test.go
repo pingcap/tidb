@@ -16,6 +16,7 @@ package variable_test
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"strconv"
 	"sync"
@@ -540,6 +541,22 @@ func TestUserVarConcurrently(t *testing.T) {
 	})
 	wg.Wait()
 	cancel()
+}
+
+func TestSessionStatesPreserveLogicalWarningCount(t *testing.T) {
+	sv := variable.NewSessionVars(nil)
+	sv.StmtCtx.AppendWarning(errors.New("detail"))
+	sv.StmtCtx.AddOmittedWarnings(2)
+
+	var states sessionstates.SessionStates
+	require.NoError(t, sv.EncodeSessionStates(t.Context(), &states))
+	require.Equal(t, uint16(3), states.WarningCount)
+	require.Len(t, states.Warnings, 1)
+
+	restored := variable.NewSessionVars(nil)
+	require.NoError(t, restored.DecodeSessionStates(t.Context(), &states))
+	require.Equal(t, uint16(3), restored.StmtCtx.WarningCount())
+	require.Len(t, restored.StmtCtx.GetWarnings(), 1)
 }
 
 func TestSetStatus(t *testing.T) {

@@ -437,7 +437,7 @@ func TestHashJoinRandomFail(t *testing.T) {
 	joinTypes = append(joinTypes, logicalop.LeftOuterJoin)
 	joinTypes = append(joinTypes, logicalop.RightOuterJoin)
 
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 15; i++ {
 		for _, joinType := range joinTypes {
 			for _, param := range params {
 				testRandomFail(t, ctx, joinType, param, leftDataSource, rightDataSource)

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,6 +40,11 @@ import (
 )
 
 func TestResourceGroupBasic(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previousGOMAXPROCS)
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -292,6 +298,42 @@ func TestResourceGroupBasic(t *testing.T) {
 	tk.MustQuery("select * from information_schema.resource_groups where name = 'default'").Check(testkit.Rows("default 1000 MEDIUM YES <nil> UTILIZATION_LIMIT=30"))
 	tk.MustExec("alter resource group `default` BACKGROUND=(task_types='br,ddl',utilization_limit=30)")
 	tk.MustQuery("select * from information_schema.resource_groups where name = 'default'").Check(testkit.Rows("default 1000 MEDIUM YES <nil> TASK_TYPES='br,ddl', UTILIZATION_LIMIT=30"))
+}
+
+func TestResourceGroupQuotaBounds(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previousGOMAXPROCS)
+	})
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("SET GLOBAL tidb_enable_resource_control = ON")
+
+	tk.MustExec("CREATE RESOURCE GROUP max_rg RU_PER_SEC=10000")
+	tk.MustContainErrMsg("CREATE RESOURCE GROUP too_high RU_PER_SEC=10001", "available RU 10000")
+	tk.MustContainErrMsg("CREATE RESOURCE GROUP burst_high RU_PER_SEC=10001 BURSTABLE", "available RU 10000")
+	tk.MustContainErrMsg("CREATE RESOURCE GROUP numeric_unlimited RU_PER_SEC=2147483647", "available RU 10000")
+	tk.MustExec("CREATE RESOURCE GROUP unlimited_rg RU_PER_SEC=UNLIMITED")
+	tk.MustExec("CREATE RESOURCE GROUP unlimited_no_burst RU_PER_SEC=UNLIMITED BURSTABLE=FALSE")
+	tk.MustExec("DROP RESOURCE GROUP max_rg")
+
+	tk.MustExec("CREATE RESOURCE GROUP reserve_rg RU_PER_SEC=UNLIMITED MIN_RU_PER_SEC=1000")
+	showCreate := tk.MustQuery("SHOW CREATE RESOURCE GROUP reserve_rg").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "MIN_RU_PER_SEC=1000")
+	tk.MustExec("CREATE RESOURCE GROUP finite_rg RU_PER_SEC=9000")
+	tk.MustContainErrMsg("CREATE RESOURCE GROUP reserved_too_high RU_PER_SEC=9001", "available RU 9000")
+	tk.MustContainErrMsg("CREATE RESOURCE GROUP min_above_limit RU_PER_SEC=100 MIN_RU_PER_SEC=101", "exceeds RU_PER_SEC 100")
+
+	tk.MustContainErrMsg("ALTER RESOURCE GROUP unlimited_rg MIN_RU_PER_SEC=500", "resource group 'finite_rg'")
+	tk.MustExec("ALTER RESOURCE GROUP finite_rg RU_PER_SEC=8500")
+	tk.MustExec("ALTER RESOURCE GROUP unlimited_rg MIN_RU_PER_SEC=500")
+	tk.MustContainErrMsg("ALTER RESOURCE GROUP reserve_rg MIN_RU_PER_SEC=9501", "total MIN_RU_PER_SEC")
+
+	tk.MustExec("ALTER RESOURCE GROUP reserve_rg MIN_RU_PER_SEC=0")
+	showCreate = tk.MustQuery("SHOW CREATE RESOURCE GROUP reserve_rg").Rows()[0][1].(string)
+	require.NotContains(t, showCreate, "MIN_RU_PER_SEC")
+	tk.MustContainErrMsg("ALTER RESOURCE GROUP default MIN_RU_PER_SEC=1", "default resource group")
 }
 
 func testResourceGroupNameFromIS(t *testing.T, ctx sessionctx.Context, name string) *model.ResourceGroupInfo {

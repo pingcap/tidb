@@ -88,6 +88,7 @@ func TestNormalSessionPool(t *testing.T) {
 	conf.Status.ReportStatus = false
 	svr, err := server.NewServer(conf, nil)
 	require.NoError(t, err)
+	defer svr.Close()
 	svr.SetDomain(domain)
 	info.SetSessionManager(svr)
 
@@ -121,6 +122,7 @@ func TestAbnormalSessionPool(t *testing.T) {
 	conf.Status.ReportStatus = false
 	svr, err := server.NewServer(conf, nil)
 	require.NoError(t, err)
+	defer svr.Close()
 	svr.SetDomain(domain)
 	info.SetSessionManager(svr)
 

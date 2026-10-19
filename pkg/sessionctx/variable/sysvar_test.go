@@ -1569,6 +1569,36 @@ func TestGlobalSystemVariableInitialValue(t *testing.T) {
 			Off,
 		},
 		{
+			ValidatePasswordEnable,
+			GetSysVar(ValidatePasswordEnable).Value,
+			Off,
+		},
+		{
+			DefaultPasswordLifetime,
+			GetSysVar(DefaultPasswordLifetime).Value,
+			"0",
+		},
+		{
+			PasswordReuseHistory,
+			GetSysVar(PasswordReuseHistory).Value,
+			"0",
+		},
+		{
+			PasswordReuseTime,
+			GetSysVar(PasswordReuseTime).Value,
+			"0",
+		},
+		{
+			DefaultAuthPlugin,
+			GetSysVar(DefaultAuthPlugin).Value,
+			mysql.AuthNativePassword,
+		},
+		{
+			MaxUserConnections,
+			GetSysVar(MaxUserConnections).Value,
+			"0",
+		},
+		{
 			TiDBRowFormatVersion,
 			strconv.Itoa(DefTiDBRowFormatV1),
 			strconv.Itoa(DefTiDBRowFormatV2),

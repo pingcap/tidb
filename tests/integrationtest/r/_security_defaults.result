@@ -1,0 +1,32 @@
+show variables like 'have_ssl';
+Variable_name	Value
+have_ssl	YES
+select @@global.validate_password.enable;
+@@global.validate_password.enable
+1
+select @@global.default_password_lifetime;
+@@global.default_password_lifetime
+90
+select @@global.password_history;
+@@global.password_history
+5
+select @@global.password_reuse_interval;
+@@global.password_reuse_interval
+90
+select @@global.default_authentication_plugin;
+@@global.default_authentication_plugin
+caching_sha2_password
+select @@global.max_user_connections;
+@@global.max_user_connections
+500
+select @@global.max_connections;
+@@global.max_connections
+5000
+select Password_lifetime from mysql.user where User = 'root' and Host = '%';
+Password_lifetime
+0
+create user security_default_lifetime_test identified by 'ValidPwd123!';
+select Password_lifetime is null from mysql.user where User = 'security_default_lifetime_test' and Host = '%';
+Password_lifetime is null
+1
+drop user security_default_lifetime_test;

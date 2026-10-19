@@ -20,11 +20,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pingcap/errors"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	lightning "github.com/pingcap/tidb/pkg/lightning/config"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
@@ -177,9 +179,10 @@ func (ei *engineInfo) setCloseErr(err error) {
 
 // writerContext is used to keep a lightning local writer for each backfill worker.
 type writerContext struct {
-	ctx    context.Context
-	lWrite backend.EngineWriter
-	fLock  *sync.RWMutex
+	ctx            context.Context
+	lWrite         backend.EngineWriter
+	spfreshLWriter backend.SPFreshBuildRecordWriter
+	fLock          *sync.RWMutex
 }
 
 // CreateWriter creates a new writerContext.
@@ -231,6 +234,13 @@ func (ei *engineInfo) newWriterContext(workerID int, writerCfg *backend.LocalWri
 		ctx:    ei.ctx,
 		lWrite: lWrite,
 		fLock:  ei.flushLock,
+	}
+	wc.spfreshLWriter, _ = lWrite.(backend.SPFreshBuildRecordWriter)
+	if tableInfo := ei.cfg.TableInfo; tableInfo != nil && tableInfo.Core != nil {
+		idxInfo := model.FindIndexInfoByID(tableInfo.Core.Indices, ei.indexID)
+		if idxInfo != nil && idxInfo.IsSPFreshIndex() && wc.spfreshLWriter == nil {
+			return nil, errors.Errorf("backend writer %T does not support SPFresh build records", lWrite)
+		}
 	}
 	return wc, nil
 }

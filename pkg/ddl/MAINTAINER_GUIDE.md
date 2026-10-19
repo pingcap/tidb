@@ -249,7 +249,20 @@ Anchors:
 - task type registration around `proto.Backfill` in `pkg/ddl/ddl.go`
 - design docs: `docs/design/2022-09-19-distributed-ddl-reorg.md`, `docs/design/2023-04-11-dist-task.md`
 
+Node-count limit invariants:
+- resolve `tidb_max_dist_task_nodes` when submitting a DDL or import task, then persist the resolved value in
+  `job.ReorgMeta.MaxNodeCount` and the dist-task row; retries and owner transfer MUST reuse that value
+- `MaxNodeCount == 0` means unlimited for compatibility with tasks created before the field existed
+
 ### 6.4 Ingest / Lightning Acceleration Has Extra Sharp Edges
+
+SPFresh implementation and tests live in `pkdb_` files. The shared DDL paths
+retain dispatch, metadata fields, and calls into these helpers:
+- `pkdb_spfresh_index.go`: create/alter submission and runtime-config job execution
+- `pkdb_spfresh_stored_columns.go` and `pkdb_spfresh_payload_limits.go`: column dependencies and validation
+- `pkdb_spfresh_backfill.go` and `pkdb_backfilling_remote_ingest.go`: record encoding and distributed build coordination
+- `pkdb_spfresh_lifecycle.go`: bootstrap, runtime configuration, and teardown
+- `ingest/pkdb_spfresh_writer.go` and `copr/pkdb_spfresh_projection.go`: writer and projection integration
 
 Anchors:
 - code: `pkg/ddl/ingest/*`
@@ -260,17 +273,59 @@ When touching ingest paths, be explicit about:
 - checkpointing and resume
 - fallback rules (ingest -> non-ingest) and their persistence implications
 
+In TiDBX fusion mode, the embedded TiKV supplies the NUMA/cgroup-aware process
+memory capacity to TiDB. DDL ingest retains the standard half-capacity quota,
+but that quota is derived from the effective fused-process capacity rather than
+the whole host.
+
 SPFresh remote read-index subtasks are intentionally non-idempotent:
 - a remote-sort add-index task may contain exactly one SPFresh index and no other indexes
 - multi-schema `ALTER TABLE` rejects an SPFresh `ADD INDEX` mixed with any other `ADD INDEX` before
   `mergeAddIndex` can combine them into one add-index job
 - once `SPFreshBuildRoutePlan` is persisted in task meta, scheduler/executor recovery must use it as the
   only durable remote-sort marker and endpoint list instead of recomputing from current TiKV API service config
+- every SPFresh distributed backfill task must carry a valid `SPFreshBuildRoutePlan`; there is no route-less
+  remote-sort recovery path
+- cloud-storage global sort and routed SPFresh build are mutually exclusive task modes; SPFresh task metadata
+  carries the route plan and leaves `CloudStorageURI` empty
+- routed empty-build bootstrap uses the cluster, keyspace, and owner endpoints resolved from the persisted route
+  plan; it does not consult the current TiKV API service endpoint configuration
+- the Lightning remote backend also rejects route-less SPFresh engines; it only initializes and writes the
+  route-plan shards, while the DDL coordinator owns seal, Ready commit, and final prefix cleanup
+- the route plan is the single source of build identity and shard ownership; read-index completion metadata
+  is an explicit nullable boolean so the coordinator distinguishes missing metadata, empty builds, and non-empty builds
+  without a wrapper result type
+- subtask-local writer routing derives its shard directly from the immutable route plan and stores only the accepted-data bit
+- the dist-task scheduler initializes every routed build shard once before generating read-index subtasks; subtask-local
+  remote backends only open writers and send chunks
+- routed read-index work uses node-balanced region batches because it does not create local sort files; it must not use
+  the local-disk partial-import batching policy
 - failed SPFresh read-index subtasks surface a non-retryable DDL terror through the existing reorg retry rules
 - a SPFresh read-index subtask left `running` after executor crash/owner transfer is failed instead of rerun
 - rollback/delete-range is the correctness path for failed SPFresh builds
 - worker-local SPFresh build shard cleanup during rollback is best-effort and uses the route plan persisted in task meta
 - this exception must not change retry behavior for non-SPFresh backfill subtasks
+
+SPFresh asynchronous recovery barriers have a separate client protocol:
+- a PUT response with HTTP 202, or with recovery status `retrying`/`paused`, means the chunk was not accepted by the current worker attempt; the Lightning remote backend MUST keep the chunk cache entry and retry the same chunk ID and body after recovery
+- a flush 202 is an accepted barrier, not a completed barrier; the client MUST keep the original target chunk ID and poll the same flush request, without replaying chunks merely because the worker is recovering
+- a seal 202 follows the same rule: poll the same seal request until the worker returns a terminal success response; DDL must not convert an accepted barrier into a terminal subtask failure
+- `next-retry-at-ms` is the authoritative scheduling hint when present, and all waits MUST remain cancellable through the caller context
+- PUT recovery polls GET on the same owner/task and replays the cached writer/chunk/body only after GET reports `running`; GET aggregate watermarks never acknowledge a chunk
+- PUT/GET recovery requires a non-null `next-retry-at-ms` for both `retrying` and `paused`, matching the current worker protocol. Malformed responses or missing/null retry timestamps fail the read-index subtask immediately and cause DDL rollback, rather than ending only one poll cycle
+- `running` may have a null retry timestamp, including a PUT 202 whose response snapshot races with recovery. Valid PUT/GET recovery has no poll-count limit and uses cancellable exponential backoff with jitter, honoring later server timestamps even beyond the local delay cap
+- flush/seal retain their existing bounded fallback for missing recovery metadata: empty or malformed 202 responses are protocol-invalid, and these barriers stop after a finite number of consecutive missing-metadata responses
+- terminal cancellation and non-recovery errors remain terminal, and this recovery exception MUST NOT change retry behavior for non-SPFresh backfill subtasks
+
+SPFresh stored-column backfill has one final-form data contract:
+- `VectorIndexInfo.StoredColumnIDs` persists only the ordered column IDs; current `ColumnInfo` metadata supplies field types and immutable create-time origin defaults when build/bootstrap manifests are emitted
+- `model.ResolveSPFreshStoredColumns` is the shared ordered resolver for consumers; missing columns are invalid metadata, not a compatibility fallback
+- the coprocessor projection and write plan append those columns after the vector in the same order
+- each ingest worker reuses its row-encoding scratch buffers across scan chunks
+- the writer encodes stored columns once as an old-row sidecar and sends handle, vector payload, and stored payload separately
+- build and bootstrap manifests derive field types from the current `TableInfo` and preserve create-time origin defaults
+- vector columns, stored columns, and integer handle-derived columns cannot be modified while the SPFresh index exists
+- DDL admission and runtime encoding both enforce stored-payload bounds; these protect distinct boundaries
 
 ## 7. Operation-Specific Sharp Edges (Add Index, Modify Column, Partition DDL)
 
@@ -400,6 +455,20 @@ SPFresh vector indexes are not recoverable through table/schema recover or flash
 recover/flashback before submitting the DDL job, and keep the schema-recover checks in both the preloaded-table
 and load-on-execute paths.
 
+### 7.5 Resource Group Quotas
+
+`MIN_RU_PER_SEC` is persisted in `ResourceGroupSettings`. `ResourceGroupArgs` separately persists whether
+`RU_PER_SEC` or `MIN_RU_PER_SEC` was specified because zero and unlimited values cannot represent that intent.
+
+Quota validation reads all resource groups. Create and alter jobs that change a quota therefore include both the
+target resource group and a shared `InvolvingAll` resource-group entry in `InvolvingSchemaInfo`; the shared entry
+serializes quota-changing jobs while the target entry preserves ordering with other operations on that group.
+
+The `JobVersion1` decoder accepts legacy create arguments (`ResourceGroupInfo`, compatibility boolean) and legacy
+alter arguments (`ResourceGroupInfo`); newly added booleans default to false. During a mixed-version rolling upgrade,
+submit `MIN_RU_PER_SEC` statements only after all TiDB nodes are upgraded because older owners do not preserve the
+new setting.
+
 ## 8. Concurrency, Ordering, Idempotency, Cancellation
 
 ### 8.1 Concurrency Model
@@ -416,6 +485,25 @@ When reviewing a change to job step logic, explicitly check:
 - If the step can be partially applied, can the retry detect and finish safely?
 - Can the step be interrupted and resumed without leaking goroutines/resources?
 - Is rollback/cancel behavior correct for partially applied changes?
+
+`ActionAlterVectorIndexParam` persists a non-initial job schema state before issuing the external
+SPFresh runtime-config CAS. The CAS accepts either `current == expected` (write desired) or
+`current == desired` (idempotent retry), and TiDB metadata is updated only after the worker update
+fan-out to every worker succeeds. Each worker applies the validated desired value to its local index;
+the first request may change TiKV and later requests accept the already-desired value. This ordering
+makes owner transfer or a crash between the external write and the TiDB metadata transaction
+resumable without a configuration version number. An update failure that may have committed the CAS
+pauses the non-rollbackable job. Repair the failing worker and run
+`ADMIN RESUME DDL JOBS <job_id>`; the same job repeats the CAS idempotently, converges all workers,
+and then commits TiDB metadata.
+
+SPFresh add-index rollback treats `StateDeleteOnly` as a durable external-cleanup fence. The DDL job
+must not advance to `StateDeleteReorganization` until every configured worker acknowledges teardown,
+because teardown persists the `NeedsRebuild` tombstone that prevents stale index reuse. Retryable
+teardown failures use a bounded owner-bound request followed by a context-cancellable DDL backoff;
+the step commits no schema progress and returns no generic rollback error, so it stays resumable across
+owner transfer without inflating `Job.ErrorCount`. Once teardown succeeds, the normal metadata removal
+states continue.
 
 ### 8.3 Ordering Checklist Around Schema Sync
 

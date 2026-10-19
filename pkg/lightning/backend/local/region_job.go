@@ -428,6 +428,13 @@ func (local *Backend) doWrite(ctx context.Context, j *regionJob) (err error) {
 	}
 
 	leaderID := j.region.Leader.GetId()
+	writePeers, err := local.pkdbImportPeers(ctx, region.GetPeers())
+	if err != nil {
+		return err
+	}
+	if len(writePeers) == 0 {
+		return common.ErrNoLeader.GenWithStackByArgs(region.Id, leaderID)
+	}
 	clients := make([]sst.ImportSST_WriteClient, 0, len(region.GetPeers()))
 	allPeers := make([]*metapb.Peer, 0, len(region.GetPeers()))
 	req := &sst.WriteRequest{
@@ -441,7 +448,7 @@ func (local *Backend) doWrite(ctx context.Context, j *regionJob) (err error) {
 			RequestSource: util.BuildRequestSource(true, kv.InternalTxnLightning, local.TaskType),
 		},
 	}
-	for _, peer := range region.GetPeers() {
+	for _, peer := range writePeers {
 		cli, err := clientFactory.Create(ctx, peer.StoreId)
 		if err != nil {
 			return annotateErr(err, peer, "when create client")
@@ -628,7 +635,7 @@ func (local *Backend) doWrite(ctx context.Context, j *regionJob) (err error) {
 		if resp.Error != nil {
 			return annotateErr(errors.New("resp error: "+resp.Error.Message), allPeers[i], "when close write stream")
 		}
-		if leaderID == region.Peers[i].GetId() {
+		if leaderID == allPeers[i].GetId() {
 			leaderPeerMetas = resp.Metas
 			log.FromContext(ctx).Debug("get metas after write kv stream to tikv", zap.Reflect("metas", leaderPeerMetas))
 		}
@@ -742,7 +749,11 @@ func (local *Backend) checkWriteStall(
 	region *split.RegionInfo,
 ) (bool, *sst.IngestResponse, error) {
 	clientFactory := local.importClientFactory
-	for _, peer := range region.Region.GetPeers() {
+	peers, err := local.pkdbImportPeers(ctx, region.Region.GetPeers())
+	if err != nil {
+		return false, nil, err
+	}
+	for _, peer := range peers {
 		cli, err := clientFactory.Create(ctx, peer.StoreId)
 		if err != nil {
 			return false, nil, errors.Trace(err)

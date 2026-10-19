@@ -147,6 +147,7 @@ type Server struct {
 	internalSessions    map[any]struct{}
 	autoIDService       *autoid.Service
 	authTokenCancelFunc context.CancelFunc
+	autoTLSCancelFunc   context.CancelFunc
 	wg                  sync.WaitGroup
 	printMDLLogTime     time.Time
 }
@@ -268,29 +269,12 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 		s.cfg.Security.SSLCA, s.cfg.Security.SSLKey, s.cfg.Security.SSLCert,
 		s.cfg.Security.AutoTLS, s.cfg.Security.RSAKeySize)
 
-	// LoadTLSCertificates will auto generate certificates if autoTLS is enabled.
-	// It only returns an error if certificates are specified and invalid.
-	// In which case, we should halt server startup as a misconfiguration could
-	// lead to a connection downgrade.
+	// LoadTLSCertificates automatically generates certificates if autoTLS is enabled.
+	// It returns an error if configured TLS material cannot be loaded or automatic
+	// certificate generation fails. In either case, halt server startup rather than
+	// allowing connections without TLS.
 	if err != nil {
 		return nil, errors.Trace(err)
-	}
-
-	// Automatically reload auto-generated certificates.
-	// The certificates are re-created every 30 days and are valid for 90 days.
-	if autoReload {
-		go func() {
-			for range time.Tick(time.Hour * 24 * 30) { // 30 days
-				logutil.BgLogger().Info("Rotating automatically created TLS Certificates")
-				tlsConfig, _, err = util.LoadTLSCertificates(
-					s.cfg.Security.SSLCA, s.cfg.Security.SSLKey, s.cfg.Security.SSLCert,
-					s.cfg.Security.AutoTLS, s.cfg.Security.RSAKeySize)
-				if err != nil {
-					logutil.BgLogger().Warn("TLS Certificate rotation failed", zap.Error(err))
-				}
-				atomic.StorePointer(&s.tlsConfig, unsafe.Pointer(tlsConfig))
-			}
-		}()
 	}
 
 	if tlsConfig != nil {
@@ -317,6 +301,35 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 			zap.Bool("client tlcp verification enabled", len(variable.GetSysVar("tlcp_ca").Value) > 0))
 		// set the capability extension flag
 		s.capability |= mysql.ClientCapabilityExtension
+	}
+
+	// Automatically reload auto-generated certificates.
+	// The certificates are re-created every 30 days and are valid for 90 days.
+	if autoReload {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.autoTLSCancelFunc = cancel
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			ticker := time.NewTicker(time.Hour * 24 * 30) // 30 days
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					logutil.BgLogger().Info("Rotating automatically created TLS Certificates")
+					newTLSConfig, _, reloadErr := util.LoadTLSCertificates(
+						s.cfg.Security.SSLCA, s.cfg.Security.SSLKey, s.cfg.Security.SSLCert,
+						s.cfg.Security.AutoTLS, s.cfg.Security.RSAKeySize)
+					if reloadErr != nil {
+						logutil.BgLogger().Warn("TLS Certificate rotation failed", zap.Error(reloadErr))
+						continue
+					}
+					atomic.StorePointer(&s.tlsConfig, unsafe.Pointer(newTLSConfig))
+				}
+			}
+		}()
 	}
 
 	variable.RegisterStatistics(s)
@@ -468,6 +481,16 @@ func (s *Server) reportConfig() {
 
 // Run runs the server.
 func (s *Server) Run(dom *domain.Domain) error {
+	return s.run(dom, nil)
+}
+
+// RunWithStartHook runs the server and calls onStarted after its listeners are
+// ready to accept connections. The hook is called once on the Run goroutine.
+func (s *Server) RunWithStartHook(dom *domain.Domain, onStarted func()) error {
+	return s.run(dom, onStarted)
+}
+
+func (s *Server) run(dom *domain.Domain, onStarted func()) error {
 	metrics.ServerEventCounter.WithLabelValues(metrics.ServerStart).Inc()
 	s.reportConfig()
 
@@ -519,6 +542,9 @@ func (s *Server) Run(dom *domain.Domain) error {
 		close(RunInGoTestChan)
 	}
 	s.health.Store(true)
+	if onStarted != nil {
+		onStarted()
+	}
 	err = <-errChan
 	if err != nil {
 		return err
@@ -680,6 +706,9 @@ func (s *Server) closeListener() {
 	}
 	if s.authTokenCancelFunc != nil {
 		s.authTokenCancelFunc()
+	}
+	if s.autoTLSCancelFunc != nil {
+		s.autoTLSCancelFunc()
 	}
 	s.wg.Wait()
 	metrics.ServerEventCounter.WithLabelValues(metrics.ServerStop).Inc()
@@ -1088,11 +1117,15 @@ func (s *Server) KillSysProcesses() {
 func (s *Server) KillAllConnections() {
 	logutil.BgLogger().Info("kill all connections.", zap.String("category", "server"))
 
-	s.rwlock.RLock()
-	defer s.rwlock.RUnlock()
-	for _, conn := range s.clients {
+	// Detach under the exclusive map lock. Closing sessions can block, so do
+	// that outside the lock while process-list readers and new connections proceed.
+	s.rwlock.Lock()
+	clients := s.clients
+	s.clients = make(map[uint64]*clientConn)
+	s.rwlock.Unlock()
+	for _, conn := range clients {
 		conn.setStatus(connStatusShutdown)
-		if err := conn.closeWithoutLock(); err != nil {
+		if err := closeConn(conn); err != nil {
 			terror.Log(err)
 		}
 		killQuery(conn, false, false)

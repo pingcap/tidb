@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -38,6 +39,7 @@ import (
 
 const (
 	defaultInfosyncTimeout = 5 * time.Second
+	ruPerTiDBCore          = uint64(5000)
 
 	// FIXME: this is a workaround for the compatibility, format the error code.
 	alreadyExists = "already exists"
@@ -51,6 +53,17 @@ func onCreateResourceGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ err
 	}
 	groupInfo := args.RGInfo
 	groupInfo.State = model.StateNone
+	if args.CheckRURate || args.CheckMinRURate {
+		groups, err := jobCtx.metaMut.ListResourceGroups()
+		if err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		if err := checkResourceGroupQuota(jobCtx.stepCtx, groups, groupInfo, args.CheckMinRURate, args.RURateIsUnlimited); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
+	}
 
 	// check if resource group value is valid and convert to proto format.
 	protoGroup, err := resourcegroup.NewGroupFromOptions(groupInfo.Name.L, groupInfo.ResourceGroupSettings)
@@ -100,17 +113,33 @@ func onAlterResourceGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ erro
 		return ver, errors.Trace(err)
 	}
 	alterGroupInfo := args.RGInfo
+
+	metaMut := jobCtx.metaMut
+	oldGroup, err := checkResourceGroupExist(metaMut, job, alterGroupInfo.ID)
+	if err != nil {
+		return ver, errors.Trace(err)
+	}
+	if args.CheckRURate || args.CheckMinRURate {
+		groups, err := metaMut.ListResourceGroups()
+		if err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		targetUnlimited := isUnlimitedRURate(alterGroupInfo.ResourceGroupSettings)
+		if args.CheckRURate {
+			targetUnlimited = args.RURateIsUnlimited
+		}
+		if err := checkResourceGroupQuota(jobCtx.stepCtx, groups, alterGroupInfo, args.CheckMinRURate, targetUnlimited); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
+	}
+
 	// check if resource group value is valid and convert to proto format.
 	protoGroup, err := resourcegroup.NewGroupFromOptions(alterGroupInfo.Name.L, alterGroupInfo.ResourceGroupSettings)
 	if err != nil {
 		logutil.DDLLogger().Warn("convert to resource group failed", zap.Error(err))
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-
-	metaMut := jobCtx.metaMut
-	oldGroup, err := checkResourceGroupExist(metaMut, job, alterGroupInfo.ID)
-	if err != nil {
 		return ver, errors.Trace(err)
 	}
 
@@ -203,6 +232,8 @@ func SetDirectResourceGroupSettings(groupInfo *model.ResourceGroupInfo, opt *ast
 	switch opt.Tp {
 	case ast.ResourceRURate:
 		return SetDirectResourceGroupRUSecondOption(resourceGroupSettings, opt.UintValue, opt.BoolValue)
+	case ast.ResourceMinRURate:
+		resourceGroupSettings.MinRURate = opt.UintValue
 	case ast.ResourcePriority:
 		resourceGroupSettings.Priority = opt.UintValue
 	case ast.ResourceUnitCPU:
@@ -344,4 +375,127 @@ func parseBackgroundJobTypes(t string) ([]string, error) {
 func checkResourceGroupValidation(groupInfo *model.ResourceGroupInfo) error {
 	_, err := resourcegroup.NewGroupFromOptions(groupInfo.Name.L, groupInfo.ResourceGroupSettings)
 	return err
+}
+
+func resourceGroupQuotaOptions(options []*ast.ResourceGroupOption) (checkRURate, checkMinRURate, ruRateIsUnlimited bool) {
+	for _, option := range options {
+		switch option.Tp {
+		case ast.ResourceRURate:
+			checkRURate = true
+			ruRateIsUnlimited = option.BoolValue
+		case ast.ResourceMinRURate:
+			checkMinRURate = true
+		}
+	}
+	return checkRURate, checkMinRURate, ruRateIsUnlimited
+}
+
+func checkResourceGroupQuota(
+	ctx context.Context,
+	groups []*model.ResourceGroupInfo,
+	target *model.ResourceGroupInfo,
+	checkAllGroups bool,
+	targetUnlimited bool,
+) error {
+	if target.Name.L == rg.DefaultResourceGroupName {
+		if checkAllGroups {
+			return errors.New("setting MIN_RU_PER_SEC for the default resource group is not supported")
+		}
+		return nil
+	}
+
+	return validateResourceGroupQuota(groups, target, getMaxRU(ctx), checkAllGroups, targetUnlimited)
+}
+
+func validateResourceGroupQuota(
+	groups []*model.ResourceGroupInfo,
+	target *model.ResourceGroupInfo,
+	maxRU uint64,
+	checkAllGroups bool,
+	targetUnlimited bool,
+) error {
+	effectiveGroups := make([]*model.ResourceGroupInfo, 0, len(groups)+1)
+	targetFound := false
+	for _, group := range groups {
+		if group.Name.L == target.Name.L {
+			effectiveGroups = append(effectiveGroups, target)
+			targetFound = true
+			continue
+		}
+		effectiveGroups = append(effectiveGroups, group)
+	}
+	if !targetFound {
+		effectiveGroups = append(effectiveGroups, target)
+	}
+	if target.ResourceGroupSettings != nil && !targetUnlimited && target.MinRURate > target.RURate {
+		return errors.Errorf("MIN_RU_PER_SEC %d exceeds RU_PER_SEC %d for resource group '%s'", target.MinRURate, target.RURate, target.Name.O)
+	}
+
+	totalMinRU := uint64(0)
+	for _, group := range effectiveGroups {
+		if group.Name.L == rg.DefaultResourceGroupName || group.ResourceGroupSettings == nil {
+			continue
+		}
+		if group.MinRURate > maxRU-totalMinRU {
+			return errors.Errorf("total MIN_RU_PER_SEC exceeds the maximum RU %d", maxRU)
+		}
+		totalMinRU += group.MinRURate
+	}
+
+	for _, group := range effectiveGroups {
+		if group.Name.L == rg.DefaultResourceGroupName || group.ResourceGroupSettings == nil {
+			continue
+		}
+		if !checkAllGroups && group.Name.L != target.Name.L {
+			continue
+		}
+
+		unlimited := isUnlimitedRURate(group.ResourceGroupSettings)
+		if group.Name.L == target.Name.L {
+			unlimited = targetUnlimited
+		}
+		if unlimited {
+			continue
+		}
+		if group.MinRURate > group.RURate {
+			return errors.Errorf("MIN_RU_PER_SEC %d exceeds RU_PER_SEC %d for resource group '%s'", group.MinRURate, group.RURate, group.Name.O)
+		}
+
+		otherMinRU := totalMinRU - group.MinRURate
+		availableRU := maxRU - otherMinRU
+		if group.RURate > availableRU {
+			return errors.Errorf("RU_PER_SEC %d exceeds the available RU %d for resource group '%s'", group.RURate, availableRU, group.Name.O)
+		}
+	}
+	return nil
+}
+
+func isUnlimitedRURate(settings *model.ResourceGroupSettings) bool {
+	return settings != nil && settings.RURate == uint64(math.MaxInt32)
+}
+
+func getMaxRU(ctx context.Context) uint64 {
+	serverCount := 1
+	serverInfo, err := infosync.GetAllServerInfo(ctx)
+	if err == nil && len(serverInfo) > 0 {
+		serverCount = len(serverInfo)
+	}
+	return calculateMaxRU(serverCount, runtime.GOMAXPROCS(0))
+}
+
+func calculateMaxRU(serverCount, cpuCount int) uint64 {
+	if serverCount < 1 {
+		serverCount = 1
+	}
+	if cpuCount < 1 {
+		cpuCount = 1
+	}
+	if uint64(cpuCount) > math.MaxUint64/ruPerTiDBCore {
+		return math.MaxUint64
+	}
+	perServer := uint64(cpuCount) * ruPerTiDBCore
+	if uint64(serverCount) > math.MaxUint64/perServer {
+		return math.MaxUint64
+	}
+	return uint64(serverCount) * perServer
 }

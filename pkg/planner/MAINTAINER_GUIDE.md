@@ -58,6 +58,9 @@ Other planner sharp edges (easy to break accidentally):
 - Planner code that mutates an AST MUST restore it (or operate on a copy);
   leaking mutations changes later planning steps and can corrupt plan-cache
   reuse/binding match behavior.
+- SPFresh scan plans never represent partitions because DDL rejects SPFresh
+  indexes on partitioned tables; do not add generic partition scan state to
+  `PhysicalSPFreshVectorScan`.
 
 Maintainer preflight (write these down before touching plan cache behavior):
 - Which axis are you changing: prepared / non-prepared / instance plan cache?
@@ -285,6 +288,9 @@ Invariants:
   active statement context, not only to the pre-execution pointer.
 - Non-prepared cacheability rules MUST remain conservative; widen only with
   dedicated semantic coverage.
+- `MATCH ... AGAINST` MUST be rejected before non-prepared parameterization;
+  its literal-only raw-AST validation would otherwise see an internal parameter
+  marker instead of the original query string.
 - The per-session `PlanCacheStmt` for non-prepared cache is keyed by the
   parameterized SQL; it is a different object from the cached plan values.
 
@@ -300,6 +306,14 @@ point-get fast path.
 Sharp edge:
 - In the PointGet-executor reuse path, `GetPlanFromPlanCache` can skip the usual
   per-execution privilege check.
+- The prepared PointGet fast paths (the lazy `TryFastExecutePreparedPointGet`
+  path and the `ExecStmt.PointGet` short path) invalidate the session
+  transaction before the returned record set is consumed. They are therefore
+  restricted to PointGet and BatchPointGet plans that will not acquire
+  pessimistic locks, as decided by `PreparedPointGetMayLock`: a plan with
+  `Lock` set, or a statement with a lock clause while the session is eligible
+  for pessimistic locking, must use the normal statement lifecycle to activate
+  the transaction before locking.
 
 Maintainer rule:
 - If you touch privilege semantics, point-get executor reuse, or the fencing
@@ -321,6 +335,60 @@ Operational notes:
 - `admin flush instance plan_cache` uses a domain-level invalidation timestamp;
   sessions observe it lazily during preprocess and clear their local cache.
 
+<<<<<<< HEAD
+## 5. PingKaiDB OneLineJoin Fast Path
+
+`PhysicalOneLineJoin` replaces a root `PhysicalHashJoin` after its children are
+attached to root tasks. It avoids HashJoin build/probe overhead while preserving
+parallel PointGet storage requests.
+
+Eligibility (`pkg/planner/core/pkdb_one_line_join.go`):
+- the join targets TiKV, is an inner join, and has exactly two children
+- both children are `PointGetPlan`
+- all join conditions, join keys, null-equality flags, default values, and other
+  residual conditions are empty
+
+Semantic invariants:
+- Each child returns at most one row; if either PointGet misses, the result is
+  empty.
+- `LeftUsedCols` and `RightUsedCols` preserve the physical join output order. A
+  non-nil empty slice means that side contributes no output columns.
+
+Plan-cache invariants:
+- `Clone` and the generated `CloneForPlanCache` MUST deep-copy `LeftUsedCols`
+  and `RightUsedCols`; an instance-cache entry MUST NOT share these mutable
+  slices with an execution.
+- `PhysicalOneLineJoin` MUST remain in the plan-cache clone generator.
+- PointGet child ranges are execution-specific and MUST be rebuilt for current
+  parameters by the normal cached-plan rebuild path.
+
+Concurrency invariants (`pkg/executor/pkdb_one_line_join.go`):
+- `Open` opens the two children sequentially.
+- The first `Next` call runs both child `Next` calls concurrently, waits for
+  both, and emits at most one joined row.
+- Both PointGet executors still share the statement's session and transaction.
+  The `kv.Transaction` interface in `pkg/kv/kv.go` does not provide a general
+  thread-safety guarantee; read-only SQL syntax alone is not a thread-safety
+  guarantee for this concurrent region.
+- For a multi-table `SELECT ... FOR UPDATE`, `PhysicalLock` remains above the
+  join and `SelectLockExec` locks both row handles after the join produces them.
+  It does not serialize the two PointGet `Next` calls.
+
+Maintainer rules:
+- Do not widen this fast path to arbitrary child executors.
+- Any transaction or session-state mutation added to the concurrent region
+  requires an explicit concurrency audit and focused race/stress coverage.
+- Keep the `disableOneLineJoin` failpoint as the test and benchmark fallback to
+  HashJoin.
+
+Test surfaces:
+- OneLineJoin behavior and cache coverage:
+  `pkg/executor/test/jointest/hashjoin/pkdb_one_line_join_test.go`
+
+## 6. Optimizer Engine Invariants (Volcano vs Cascades)
+||||||| 642f201ad6
+## 5. Optimizer Engine Invariants (Volcano vs Cascades)
+=======
 ## 5. PingKaiDB OneLineJoin Fast Path
 
 `PhysicalOneLineJoin` replaces a root `PhysicalHashJoin` after its children are
@@ -372,9 +440,34 @@ Test surfaces:
 
 ## 6. Optimizer Engine Invariants (Volcano vs Cascades)
 
+SPFresh plan types, cloning, explain output, and root-task construction live in
+`core/pkdb_spfresh.go`. Predicate validation and encoding live in
+`core/pkdb_spfresh_filter.go`; distance projection lives in
+`core/pkdb_spfresh_distance_projection.go`. Shared planner files retain the
+dispatch into these helpers.
+
+SPFresh filter pushdown is a root-task-only vector access path. It is eligible
+only when the complete result predicate is TiKV-pushable and every referenced
+column is either declared in `STORING (...)` or derived from an integer row
+handle. Never push only a predicate subset: bounded ANN search followed by SQL
+filtering can otherwise lose valid top-k rows. Predicate origin is not separate
+planner state: a base-column HAVING predicate
+may use SPFresh after generic predicate pushdown, while unsupported aggregate or
+distance expressions still fail the complete-predicate and available-column checks.
+
+`PhysicalSPFreshVectorScan` owns its filter protobuf and column bindings. Any
+physical-plan clone must deep-clone that state even though SPFresh scans are not
+currently plan-cacheable.
+>>>>>>> aa4666ba407cb6a8d539771580127f75711bd670
+
 TiDB has two planning engines behind a switch (`EnableCascadesPlanner`):
 - Volcano: rule-based logical optimize + cost-based physical selection.
 - Cascades: memo-based normalize/explore/implement.
+
+Cascades does not currently implement the SPFresh admission, filter extraction,
+or `PhysicalSPFreshVectorScan` path. Its generic gather enumeration must exclude
+SPFresh indexes so they cannot be implemented as ordinary TiKV index scans;
+queries planned by Cascades fall back to non-SPFresh access paths.
 
 Invariants:
 - Both engines MUST preserve SQL semantics. Treat divergences as correctness
@@ -400,6 +493,11 @@ Where to look first (planner-specific):
   discipline or session-pointer leakage.
 - "ignored hint" / binding unexpected: start at `pkg/planner/optimize.go` and
   binding match logic; validate AST restore.
+- In fusion builds, `SET_VAR(tidb_dml_type=bulk)` must fail the statement,
+  including hints supplied by bindings. Do not downgrade this unsupported
+  execution mode to a warning or execute the write in standard mode. The
+  variable setter rejects the mode before changing session state; failed
+  statements must not populate a reusable plan-cache entry.
 - Volcano vs Cascades divergence: search for engine-specific code paths under
   `pkg/planner/core/optimizer.go`.
 
@@ -457,3 +555,9 @@ Checklist:
 - Instance plan cache: node-level plan cache shared across sessions; requires cloning.
 - Volcano: rule-based optimizer pipeline with cost-based physical selection.
 - Cascades: memo-based optimizer pipeline (normalize -> explore -> implement).
+
+## Physical replication SQL support
+
+- The current SQL surface exposes only `MAXIMUM_PROTECTION`. CREATE and ALTER plans must initialize that mode explicitly, including when the option is omitted; the enum zero value is not a supported SQL default.
+- Reject PAUSE, RESUME and CHANGE SOURCE before constructing executable plans, because their current PD workflows can select an unsupported protection mode. Keep lower-level machinery separate from advertised SQL support.
+- ACTIVATE requires an explicit mode in the SQL grammar; FORCE_COMMIT is the supported mode and FLASHBACK remains unavailable. Tests must cover omitted CREATE options and explicit unsupported operations so the planner cannot bypass the synchronous-only contract.

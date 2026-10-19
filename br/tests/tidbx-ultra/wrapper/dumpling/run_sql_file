@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common"
+
+sql_file="${1:?SQL file is required}"
+port="$(dumpling_legacy_sql_port "${DUMPLING_TEST_PORT:-3306}")"
+db_args=()
+if [[ -n "${DUMPLING_TEST_DATABASE:-}" ]]; then
+  db_args+=(--database="$DUMPLING_TEST_DATABASE")
+fi
+
+echo "[$(date)] Executing SQL file on port $port: $sql_file"
+"$(dumpling_mysql_bin)" \
+  -u "${DUMPLING_TEST_USER:-root}" \
+  -h 127.0.0.1 \
+  -P "$port" \
+  --default-character-set=utf8mb4 \
+  "${db_args[@]}" \
+  -E < "$sql_file"

@@ -72,7 +72,7 @@ func run() error {
 		cpErrDestroy = fs.String("checkpoint-error-destroy", "", "deletes imported data with table which has an error before (value can be 'all' or '`db`.`table`')")
 		cpDump = fs.String("checkpoint-dump", "", "dump the checkpoint information as two CSV files in the given folder")
 
-		localStoringTables = fs.Bool("check-local-storage", false, "show tables that are missing local intermediate files (value can be 'all' or '`db`.`table`')")
+		localStoringTables = fs.Bool("check-local-storage", false, "check local intermediate files required by the checkpoint")
 
 		fsUsage = fs.Usage
 	}))
@@ -128,7 +128,7 @@ func run() error {
 		return errors.Trace(checkpointDump(ctx, cfg, *cpDump))
 	}
 	if *localStoringTables {
-		return errors.Trace(getLocalStoringTables(ctx, cfg))
+		return errors.Trace(checkLocalStorage(ctx, cfg))
 	}
 
 	fsUsage()
@@ -277,20 +277,9 @@ func checkpointDump(ctx context.Context, cfg *config.Config, dumpFolder string) 
 	return nil
 }
 
-func getLocalStoringTables(ctx context.Context, cfg *config.Config) (err2 error) {
-	//nolint: prealloc
-	var tables []string
-	defer func() {
-		if err2 == nil {
-			if len(tables) == 0 {
-				fmt.Fprintln(os.Stderr, "No table has lost intermediate files according to given config")
-			} else {
-				fmt.Fprintln(os.Stderr, "These tables are missing intermediate files:", tables)
-			}
-		}
-	}()
-
+func checkLocalStorage(ctx context.Context, cfg *config.Config) error {
 	if cfg.TikvImporter.Backend != config.BackendLocal {
+		fmt.Fprintln(os.Stderr, "Local storage check is only applicable to the local backend")
 		return nil
 	}
 	exist, err := checkpoints.IsCheckpointsDBExists(ctx, cfg)
@@ -298,6 +287,7 @@ func getLocalStoringTables(ctx context.Context, cfg *config.Config) (err2 error)
 		return errors.Trace(err)
 	}
 	if !exist {
+		fmt.Fprintln(os.Stderr, "No checkpoint exists; no local intermediate files need to be checked")
 		return nil
 	}
 	cpdb, err := checkpoints.OpenCheckpointsDB(ctx, cfg)
@@ -307,14 +297,10 @@ func getLocalStoringTables(ctx context.Context, cfg *config.Config) (err2 error)
 	//nolint: errcheck
 	defer cpdb.Close()
 
-	tableWithEngine, err := cpdb.GetLocalStoringTables(ctx)
-	if err != nil {
+	if err := importer.VerifyLocalFile(ctx, cpdb, cfg.TikvImporter.SortedKVDir); err != nil {
 		return errors.Trace(err)
 	}
-	tables = make([]string, 0, len(tableWithEngine))
-	for tableName := range tableWithEngine {
-		tables = append(tables, tableName)
-	}
 
+	fmt.Fprintln(os.Stderr, "All local intermediate files required by the checkpoint exist")
 	return nil
 }

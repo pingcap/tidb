@@ -13,9 +13,9 @@ select (select tidb_encode_sql_digest('select 1')) = tidb_encode_sql_digest('sel
 
 # TestFunctionDecodeSQLDigestsPrivilege
 drop user if exists 'testuser'@'localhost';
-create user 'testuser'@'localhost';
+create user 'testuser'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 
-connect (conn1, localhost, testuser,,);
+connect (conn1, localhost, testuser, ValidPwd123!,);
 connection conn1;
 -- error 1227
 select tidb_decode_sql_digests('["aa"]');
@@ -53,4 +53,3 @@ select tidb_decode_sql_digests('a', 1, 2);
 -- error 1582
 select tidb_decode_sql_digests();
 set global tidb_enable_stmt_summary = default;
-

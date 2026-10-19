@@ -1171,6 +1171,10 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 	if savePasswdHistory {
 		sqlescape.MustFormatSQL(sqlPasswordHistory, `INSERT INTO %n.%n (Host, User, Password) VALUES `, mysql.SystemDB, mysql.PasswordHistoryTable)
 	}
+	defaultAuthPlugin, err := e.Ctx().GetSessionVars().GlobalVarsAccessor.GetGlobalSysVar(variable.DefaultAuthPlugin)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	users := make([]*auth.UserIdentity, 0, len(s.Specs))
 	for _, spec := range s.Specs {
@@ -1203,11 +1207,21 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 			continue
 		}
 		authPlugin := mysql.AuthNativePassword
+		if !s.IsCreateRole {
+			authPlugin = defaultAuthPlugin
+		}
 		if spec.AuthOpt != nil && spec.AuthOpt.AuthPlugin != "" {
 			authPlugin = spec.AuthOpt.AuthPlugin
 		}
+		if !s.IsCreateRole && spec.AuthOpt != nil && spec.AuthOpt.ByAuthString && mysql.IsAuthPluginClearText(authPlugin) {
+			if err := pwdValidator.ValidatePasswordNotSameAsUserName(spec.User.Username, spec.AuthOpt.AuthString); err != nil {
+				return err
+			}
+		}
 		// Validate the strength of the password if necessary
-		if e.isValidatePasswordEnabled() && !s.IsCreateRole && mysql.IsAuthPluginClearText(authPlugin) {
+		hasNonEmptyPasswordHash := spec.AuthOpt != nil && spec.AuthOpt.ByHashString && spec.AuthOpt.HashString != ""
+		if e.isValidatePasswordEnabled() && !s.IsCreateRole && mysql.IsAuthPluginClearText(authPlugin) &&
+			!hasNonEmptyPasswordHash {
 			pwd := ""
 			if spec.AuthOpt != nil {
 				pwd = spec.AuthOpt.AuthString
@@ -1230,7 +1244,7 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 			}
 		}
 
-		pwd, ok := encodePassword(spec, pluginImpl)
+		pwd, ok := encodePassword(spec, authPlugin, pluginImpl)
 		if !ok {
 			return errors.Trace(exeerrors.ErrPasswordFormat)
 		}
@@ -1914,12 +1928,19 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 					break
 				}
 			}
-			if e.isValidatePasswordEnabled() && spec.AuthOpt.ByAuthString && mysql.IsAuthPluginClearText(spec.AuthOpt.AuthPlugin) {
+			isClearTextPlugin := mysql.IsAuthPluginClearText(spec.AuthOpt.AuthPlugin)
+			if spec.AuthOpt.ByAuthString && isClearTextPlugin {
+				if err := pwdValidator.ValidatePasswordNotSameAsUserName(spec.User.Username, spec.AuthOpt.AuthString); err != nil {
+					return err
+				}
+			}
+			hasNonEmptyPasswordHash := spec.AuthOpt.ByHashString && spec.AuthOpt.HashString != ""
+			if e.isValidatePasswordEnabled() && isClearTextPlugin && !hasNonEmptyPasswordHash {
 				if err := pwdValidator.ValidatePassword(e.Ctx().GetSessionVars(), spec.AuthOpt.AuthString); err != nil {
 					return err
 				}
 			}
-			pwd, ok := encodePassword(spec, authPluginImpl)
+			pwd, ok := encodePassword(spec, spec.AuthOpt.AuthPlugin, authPluginImpl)
 			if !ok {
 				return errors.Trace(exeerrors.ErrPasswordFormat)
 			}
@@ -2620,6 +2641,11 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 	if err != nil {
 		return err
 	}
+	if mysql.IsAuthPluginClearText(authplugin) {
+		if err := pwdValidator.ValidatePasswordNotSameAsUserName(u, s.Password); err != nil {
+			return err
+		}
+	}
 	if e.isValidatePasswordEnabled() {
 		if err := pwdValidator.ValidatePassword(e.Ctx().GetSessionVars(), s.Password); err != nil {
 			return err
@@ -2968,6 +2994,8 @@ func (e *SimpleExec) executeAdmin(ctx context.Context, s *ast.AdminStmt) error {
 		return e.executeAdminLBACEnable(s)
 	case ast.AdminRebalanceAffinity:
 		return e.executeAdminRebalanceAffinity(ctx, s)
+	case ast.AdminRebalanceDatabase, ast.AdminRebalanceTables:
+		return e.executeAdminRebalanceTarget(ctx, s)
 	}
 	return nil
 }
@@ -2989,17 +3017,8 @@ func (e *SimpleExec) executeAdminRebalanceAffinity(ctx context.Context, s *ast.A
 		Weight:         pdhttp.AffinityRebalanceWeight(weight),
 	}
 	results, err := affinity.Rebalance(ctx, opts)
+	e.appendAffinityResultNotes(results)
 	sc := e.Ctx().GetSessionVars().StmtCtx
-	for _, r := range results {
-		voters := make([]string, len(r.VoterStoreIDs))
-		for i, id := range r.VoterStoreIDs {
-			voters[i] = strconv.FormatUint(id, 10)
-		}
-		sc.AppendNote(errors.NewNoStackErrorf(
-			"rebalanced affinity group=%s leader=%d voters=[%s]",
-			r.GroupID, r.LeaderStoreID, strings.Join(voters, ","),
-		))
-	}
 	if err != nil {
 		return errors.Annotate(err, "admin rebalance affinity")
 	}

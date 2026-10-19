@@ -36,6 +36,7 @@ import (
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
 	util2 "github.com/pingcap/tidb/pkg/util"
+	tidbetcd "github.com/pingcap/tidb/pkg/util/etcd"
 	"github.com/stretchr/testify/require"
 	pdclient "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
@@ -127,6 +128,41 @@ func TestTopology(t *testing.T) {
 	ttlExists, err = info.ttlKeyExists(ctx)
 	require.NoError(t, err)
 	require.True(t, ttlExists)
+}
+
+func TestGetPrometheusAddrFromEtcdUsesGlobalPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("integration.NewClusterV3 will create file contains a colon which is not allowed on Windows")
+	}
+	integration.BeforeTestExternal(t)
+
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+
+	rawClient := cluster.Client(0)
+	namespacedClient, err := cluster.NewClientV3(0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, namespacedClient.Close()) }()
+	tidbetcd.SetEtcdCliByNamespace(namespacedClient, "/keyspaces/tidb/1")
+
+	const value = `{"ip":"127.0.0.1","port":9090}`
+	_, err = rawClient.Put(context.Background(), TopologyPrometheus, value)
+	require.NoError(t, err)
+
+	resp, err := namespacedClient.Get(context.Background(), TopologyPrometheus)
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs)
+
+	info := &InfoSyncer{etcdCli: namespacedClient, unprefixedEtcdCli: rawClient}
+	got, err := info.getPrometheusAddrFromEtcd(TopologyPrometheus)
+	require.NoError(t, err)
+	require.Equal(t, value, got)
+
+	info.unprefixedEtcdCli = nil
+	info.etcdCli = rawClient
+	got, err = info.getPrometheusAddrFromEtcd(TopologyPrometheus)
+	require.NoError(t, err)
+	require.Equal(t, value, got)
 }
 
 func (is *InfoSyncer) getTopologyFromEtcd(ctx context.Context) (*TopologyInfo, error) {

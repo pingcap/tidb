@@ -627,7 +627,7 @@ func TestGCOldVersionPivotDeletedLeadsToTableNotExists(t *testing.T) {
 	defer tkTxn.MustExec("rollback")
 	cutVer := tkTxn.Session().GetInfoSchema().SchemaMetaVersion()
 	tk.MustExec("alter table t add column d int")
-	dom.InfoCache().Data.GCOldVersion(cutVer)
+	dom.InfoCache().GetData().GCOldVersion(cutVer)
 	tkTxn.MustExec("execute s")
 }
 
@@ -645,7 +645,7 @@ func TestGCOldVersionPivotDeletedLeadsToTableNotExistsNormalSQL(t *testing.T) {
 	defer tkTxn.MustExec("rollback")
 	cutVer := tkTxn.Session().GetInfoSchema().SchemaMetaVersion()
 	tk.MustExec("alter table t add column d int")
-	dom.InfoCache().Data.GCOldVersion(cutVer)
+	dom.InfoCache().GetData().GCOldVersion(cutVer)
 	tkTxn.MustExec("select id from t")
 }
 
@@ -666,7 +666,7 @@ func TestGCOldVersionPivotDeletedLeadsToReferredFKMissing(t *testing.T) {
 	cutVer := tkTxn.Session().GetInfoSchema().SchemaMetaVersion()
 	tk.MustExec("create table child2 (pid int, foreign key fk2(pid) references parent(id))")
 	require.Len(t, dom.InfoSchema().GetTableReferredForeignKeys(model.NewCIStr("test"), model.NewCIStr("parent")), 2)
-	dom.InfoCache().Data.GCOldVersion(cutVer)
+	dom.InfoCache().GetData().GCOldVersion(cutVer)
 	ref := tkTxn.Session().GetInfoSchema().GetTableReferredForeignKeys(model.NewCIStr("test"), model.NewCIStr("parent"))
 	require.Len(t, ref, 1)
 	require.Equal(t, "child1", ref[0].ChildTable.L)

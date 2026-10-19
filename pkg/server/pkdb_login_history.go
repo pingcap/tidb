@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,11 +24,11 @@ var (
 	sqlInsertLoginHistory = `insert into mysql.LOGIN_HISTORY(Time, Server_host, User, User_host, DB, Connection_id, Result, Client_host, Detail) values (%?, %?, %?, %?, %?, %?, %?, %?, %?)`
 	sqlQueryHistoryQuery  = `(select TIME,SERVER_HOST,USER,DB,CONNECTION_ID,RESULT,
             CLIENT_HOST from mysql.login_history
-            where result ='success' and user = %? order by time desc limit 1)
+            where result ='success' and user = %? and user_host = %? order by time desc limit 1)
             union all
             (select TIME,SERVER_HOST,USER,DB,CONNECTION_ID,RESULT,
             CLIENT_HOST from mysql.login_history
-            where result ='fail' and user = %? order by time desc limit 1);`
+            where result ='fail' and user = %? and user_host = %? order by time desc limit 1);`
 )
 
 // insertLoginRecords inserts a record into mysql.login_history.
@@ -88,6 +89,34 @@ func (u *userLoginHistory) String() string {
 		cases.Title(language.English).String(u.result), u.time, u.user, u.host, u.clientHost, u.result)
 }
 
+// queryFailedCount returns the number of failed login attempts since lastSuccessTime.
+func queryFailedCount(ctx context.Context, exec sqlexec.SQLExecutor, user, userHost, lastSuccessTime string) (int, error) {
+	query := new(strings.Builder)
+	if lastSuccessTime == "" {
+		sqlescape.MustFormatSQL(query, `select count(*) from mysql.login_history
+            where result = 'fail' and user = %? and user_host = %?;`, user, userHost)
+	} else {
+		sqlescape.MustFormatSQL(query, `select count(*) from mysql.login_history
+            where time > %? and result = 'fail' and user = %? and user_host = %?;`, lastSuccessTime, user, userHost)
+	}
+	rsFailedAttempts, err := exec.ExecuteInternal(ctx, query.String())
+	if err != nil {
+		return 0, err
+	}
+	if rsFailedAttempts == nil {
+		return 0, nil
+	}
+	defer rsFailedAttempts.Close()
+	rows, err := sqlexec.DrainRecordSet(ctx, rsFailedAttempts, 1)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	return int(rows[0].GetInt64(0)), nil
+}
+
 // queryLoginRecords query records from mysql.login_history.
 func queryLoginRecords(ctx context.Context, cc *clientConn) error {
 	dom := domain.GetDomain(cc.ctx.Session.(sessionctx.Context))
@@ -98,8 +127,14 @@ func queryLoginRecords(ctx context.Context, cc *clientConn) error {
 	}
 	defer sysSessionPool.Put(currentCtx)
 
+	user := cc.ctx.GetSessionVars().User
+	userName, userHost := user.AuthUsername, user.AuthHostname
+	if userName == "" {
+		userName, userHost = user.Username, user.Hostname
+	}
+
 	query := new(strings.Builder)
-	sqlescape.MustFormatSQL(query, sqlQueryHistoryQuery, cc.user, cc.user)
+	sqlescape.MustFormatSQL(query, sqlQueryHistoryQuery, userName, userHost, userName, userHost)
 
 	internalCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
 	exec := currentCtx.(sessionctx.Context).GetSQLExecutor()
@@ -107,31 +142,36 @@ func queryLoginRecords(ctx context.Context, cc *clientConn) error {
 	if err != nil {
 		return err
 	}
-	if rs == nil {
-		return nil
-	}
 	sb := new(strings.Builder)
 	sb.WriteByte('\n')
-	defer rs.Close()
-	rows, err := sqlexec.DrainRecordSet(internalCtx, rs, 8)
+	var lastSuccessTime string
+	if rs != nil {
+		defer rs.Close()
+		rows, err := sqlexec.DrainRecordSet(internalCtx, rs, 8)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			data := &userLoginHistory{
+				time:       row.GetTime(0).String(),
+				host:       row.GetString(1),
+				user:       row.GetString(2),
+				db:         row.GetString(3),
+				result:     row.GetString(5),
+				clientHost: row.GetString(6),
+			}
+			if data.result == "success" {
+				lastSuccessTime = data.time
+			}
+			sb.WriteString(data.String())
+		}
+	}
+	count, err := queryFailedCount(internalCtx, exec, userName, userHost, lastSuccessTime)
 	if err != nil {
 		return err
 	}
-	for _, row := range rows {
-		data := &userLoginHistory{
-			time:       row.GetTime(0).String(),
-			host:       row.GetString(1),
-			user:       row.GetString(2),
-			db:         row.GetString(3),
-			result:     row.GetString(5),
-			clientHost: row.GetString(6),
-		}
-		if data.result == "success" {
-			sb.WriteString(data.String())
-		} else {
-			sb.WriteString(data.String())
-		}
-	}
+	sb.WriteString("\n[Failed Login Attempts Since Last Success] ")
+	sb.WriteString(strconv.Itoa(count))
 	cc.ctx.GetSessionVars().LogHistory = sb.String()
 	return nil
 }

@@ -398,7 +398,7 @@ create global binding for select * from t using select * from t use index(idx);
 show global bindings where original_sql like '%bindinfo__bind%';
 Original_sql	Bind_sql	Default_db	Status	Create_time	Update_time	Charset	Collation	Source	Sql_digest	Plan_digest
 select * from `bindinfo__bind` . `t`	SELECT * FROM `bindinfo__bind`.`t` USE INDEX (`idx`)	bindinfo__bind	enabled	<create_time>	<update_time>	utf8mb4	utf8mb4_general_ci	manual	7bfe86d915f554b2714045c1f8006e44f9586ea258b605cb6de2f79753674c20	
-create user test@'%';
+create user test@'%' identified with 'mysql_native_password' by 'ValidPwd123!';
 show global bindings where original_sql like '%bindinfo__bind%';
 Original_sql	Bind_sql	Default_db	Status	Create_time	Update_time	Charset	Collation	Source	Sql_digest	Plan_digest
 drop global binding for select * from t;

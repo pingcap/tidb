@@ -2401,6 +2401,10 @@ func (a *havingWindowAndOrderbyExprResolver) Leave(n ast.Node) (node ast.Node, o
 		}
 	case *ast.WindowSpec:
 		a.inWindowSpec = false
+	case *ast.MatchAgainst:
+		if a.err = a.resolveMatchAgainstColumns(v); a.err != nil {
+			return node, false
+		}
 	case *ast.PartitionByClause:
 		a.popCurClause()
 	case *ast.OrderByClause:

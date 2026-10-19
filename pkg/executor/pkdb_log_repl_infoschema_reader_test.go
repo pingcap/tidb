@@ -168,3 +168,16 @@ func TestBuildLogReplStatusLocalRow(t *testing.T) {
 		requireEnum(t, row, 7, "UNKNOWN")
 	})
 }
+
+// TestUninitializedLogReplProtectionMode covers the initial CREATE heartbeat,
+// which has no source identity yet. It must show UNKNOWN rather than the proto
+// enum's zero value MAXIMUM_PERFORMANCE; a populated synchronous link keeps MAXIMUM_PROTECTION.
+func TestUninitializedLogReplProtectionMode(t *testing.T) {
+	require.Equal(t, "UNKNOWN", logReplProtectionModeEnum(nil).Name)
+	require.Equal(t, "UNKNOWN", logReplProtectionModeEnum(&pdpb.LogReplicationStatus{
+		State: "UNKNOWN", ReplicationMode: "UNKNOWN",
+	}).Name)
+	require.Equal(t, "MAXIMUM_PROTECTION", logReplProtectionModeEnum(&pdpb.LogReplicationStatus{
+		SourceClusterId: 42, ProtectionMode: pdpb.ProtectionMode_MaximumProtection,
+	}).Name)
+}

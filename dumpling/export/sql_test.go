@@ -1661,6 +1661,31 @@ func TestCheckTiDBWithTiKV(t *testing.T) {
 	}
 }
 
+func TestCheckTiDBEnableTableLockIgnoresUnrelatedConfig(t *testing.T) {
+	// The test returns @@tidb_config with enable-table-lock and an unrelated
+	// TiKV client value that cannot fit int64, then verifies table-lock parsing
+	// reads only the needed flag and ignores the unrelated field.
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() {
+		_ = db.Close()
+	}()
+
+	conn, err := db.Conn(context.Background())
+	require.NoError(t, err)
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	mock.ExpectQuery("SELECT @@tidb_config").WillReturnRows(
+		sqlmock.NewRows([]string{"@@tidb_config"}).AddRow(
+			`{"enable-table-lock":true,"tikv-client":{"max-concurrency-request-limit":9223372036854776000}}`))
+	enableTableLock, err := CheckTiDBEnableTableLock(conn)
+	require.NoError(t, err)
+	require.True(t, enableTableLock)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestPickupPossibleField(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

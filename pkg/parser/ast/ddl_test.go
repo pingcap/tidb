@@ -946,6 +946,10 @@ func TestResourceGroupDDLStmtRestore(t *testing.T) {
 			"CREATE RESOURCE GROUP IF NOT EXISTS `rg2` RU_PER_SEC = 600",
 		},
 		{
+			"CREATE RESOURCE GROUP IF NOT EXISTS admin_rg RU_PER_SEC = 1000 MIN_RU_PER_SEC = 100",
+			"CREATE RESOURCE GROUP IF NOT EXISTS `admin_rg` RU_PER_SEC = 1000, MIN_RU_PER_SEC = 100",
+		},
+		{
 			"CREATE RESOURCE GROUP IF NOT EXISTS rg3 RU_PER_SEC = 100 PRIORITY = HIGH",
 			"CREATE RESOURCE GROUP IF NOT EXISTS `rg3` RU_PER_SEC = 100, PRIORITY = HIGH",
 		},
@@ -964,6 +968,10 @@ func TestResourceGroupDDLStmtRestore(t *testing.T) {
 	runNodeRestoreTest(t, createTestCases, "%s", extractNodeFunc)
 
 	alterTestCase := []NodeRestoreTestCase{
+		{
+			"ALTER RESOURCE GROUP admin_rg MIN_RU_PER_SEC=200",
+			"ALTER RESOURCE GROUP `admin_rg` MIN_RU_PER_SEC = 200",
+		},
 		{
 			"ALTER RESOURCE GROUP rg1 QUERY_LIMIT=(EXEC_ELAPSED='60s', ACTION=KILL, WATCH=SIMILAR DURATION='10m')",
 			"ALTER RESOURCE GROUP `rg1` QUERY_LIMIT = (EXEC_ELAPSED = '60s' ACTION = KILL WATCH = SIMILAR DURATION = '10m')",

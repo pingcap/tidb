@@ -334,7 +334,7 @@ func (e *GetDiagnosticsExec) Next(ctx context.Context, req *chunk.Chunk) error {
 			var res int64
 			switch statement.Con {
 			case ast.TINUMBER:
-				res = int64(len(data.Warnings))
+				res = int64(data.WarningCount)
 			case ast.TIROWCOUNT:
 				res = data.AffectedRows
 			default:

@@ -1,13 +1,13 @@
 drop user if exists test;
 drop table if exists test1;
-CREATE USER test;
+CREATE USER test identified with 'mysql_native_password' by 'ValidPwd123!';
 CREATE TABLE executor__revoke.test1(c1 int);
 GRANT SELECT  ON executor__revoke.test1 TO test;
 REVOKE SELECT  ON executor__revoke.test1 from test;
 SELECT Column_priv FROM mysql.tables_priv WHERE User="test" ;
 Column_priv
 drop user if exists test;
-CREATE USER test;
+CREATE USER test identified with 'mysql_native_password' by 'ValidPwd123!';
 GRANT SELECT(Host) ON mysql.db TO test;
 GRANT SELECT(DB) ON mysql.db TO test;
 REVOKE SELECT(Host) ON mysql.db FROM test;
@@ -18,7 +18,7 @@ SELECT count(Column_priv) FROM mysql.columns_priv WHERE User="test" and Column_n
 count(Column_priv)
 1
 DROP USER if exists dyn;
-create user dyn;
+create user dyn identified with 'mysql_native_password' by 'ValidPwd123!';
 GRANT BACKUP_Admin ON *.* TO dyn;
 SELECT * FROM mysql.global_grants WHERE `Host` = '%' AND `User` = 'dyn' ORDER BY user,host,priv,with_grant_option;
 USER	HOST	PRIV	WITH_GRANT_OPTION
@@ -57,7 +57,7 @@ drop user if exists issue28533;
 CREATE DATABASE d1;
 USE d1;
 CREATE TABLE t1 (a int);
-CREATE USER issue28533;
+CREATE USER issue28533 identified with 'mysql_native_password' by 'ValidPwd123!';
 GRANT ALTER ON d1.t1 TO issue28533;
 GRANT INSERT, CREATE ON d1.t2 TO issue28533;
 DROP TABLE t1;
@@ -68,7 +68,7 @@ DROP DATABASE IF EXISTS d1;
 use executor__revoke;
 drop user if exists 't1234'@'%';
 create table if not exists xx (id int);
-CREATE USER 't1234'@'%' IDENTIFIED BY 'sNGNQo12fEHe0n3vU';
+CREATE USER 't1234'@'%' IDENTIFIED BY 'ValidPwd123!';
 GRANT USAGE ON * TO 't1234'@'%';
 GRANT USAGE ON executor__revoke.* TO 't1234'@'%';
 GRANT USAGE ON executor__revoke.xx TO 't1234'@'%';

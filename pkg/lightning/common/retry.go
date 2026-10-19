@@ -100,13 +100,22 @@ var retryableErrorIDs = map[errors.ErrorID]struct{}{
 var ErrWriteTooSlow = errors.New("write too slow, maybe gRPC is blocked forever")
 
 func isSingleRetryableError(err error) bool {
-	err = errors.Cause(err)
+	var retryable interface{ Retryable() bool }
+	if goerrors.As(err, &retryable) {
+		return retryable.Retryable()
+	}
 
+	// Keep the pingcap/errors compatibility path for legacy errors that expose
+	// Cause but do not implement the standard errors.Unwrap contract.
+	err = errors.Cause(err)
 	switch err {
 	case nil, context.Canceled, context.DeadlineExceeded, io.EOF, sql.ErrNoRows:
 		return false
 	case mysql.ErrInvalidConn, driver.ErrBadConn, ErrWriteTooSlow:
 		return true
+	}
+	if retryable, ok := err.(interface{ Retryable() bool }); ok {
+		return retryable.Retryable()
 	}
 
 	switch nerr := err.(type) {

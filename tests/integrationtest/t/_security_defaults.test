@@ -1,0 +1,13 @@
+# Verify fresh-install defaults before cases that temporarily change them.
+show variables like 'have_ssl';
+select @@global.validate_password.enable;
+select @@global.default_password_lifetime;
+select @@global.password_history;
+select @@global.password_reuse_interval;
+select @@global.default_authentication_plugin;
+select @@global.max_user_connections;
+select @@global.max_connections;
+select Password_lifetime from mysql.user where User = 'root' and Host = '%';
+create user security_default_lifetime_test identified by 'ValidPwd123!';
+select Password_lifetime is null from mysql.user where User = 'security_default_lifetime_test' and Host = '%';
+drop user security_default_lifetime_test;

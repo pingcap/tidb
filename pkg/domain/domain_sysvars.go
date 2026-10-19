@@ -150,7 +150,7 @@ func (do *Domain) changeSchemaCacheSize(ctx context.Context, size uint64) error 
 	if err != nil {
 		return err
 	}
-	do.infoCache.Data.SetCacheCapacity(size)
+	do.infoCache.SetDataCacheCapacity(size)
 	return nil
 }
 

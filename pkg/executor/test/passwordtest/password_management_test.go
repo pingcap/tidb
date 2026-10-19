@@ -61,8 +61,8 @@ func TestValidatePassword(t *testing.T) {
 		tk.MustQuery("SELECT @@global.validate_password.check_user_name").Check(testkit.Rows("1"))
 		tk.MustContainErrMsg("ALTER USER testuser IDENTIFIED BY '!Abcdroot1234'", "Password Contains User Name")
 		tk.MustContainErrMsg("ALTER USER testuser IDENTIFIED BY '!Abcdtoor1234'", "Password Contains Reversed User Name")
-		tk.MustExec("SET PASSWORD FOR 'testuser' = 'testuser'") // password the same as the user name, but run by root
-		tk.MustExec("ALTER USER testuser IDENTIFIED BY 'testuser'")
+		tk.MustGetErrCode("SET PASSWORD FOR 'testuser' = 'testuser'", errno.ErrNotValidPassword)
+		tk.MustGetErrCode("ALTER USER testuser IDENTIFIED BY 'testuser'", errno.ErrNotValidPassword)
 		tk.MustExec("SET GLOBAL validate_password.check_user_name = 0")
 		tk.MustExec("ALTER USER testuser IDENTIFIED BY '!Abcdroot1234'")
 		tk.MustExec("ALTER USER testuser IDENTIFIED BY '!Abcdtoor1234'")
@@ -100,9 +100,18 @@ func TestValidatePassword(t *testing.T) {
 		tk.MustExec("SET GLOBAL validate_password.dictionary = ''")
 		tk.MustExec("ALTER USER testuser IDENTIFIED BY '!Abc1234567'")
 
-		// "IDENTIFIED AS 'xxx'" is not affected by validation
-		tk.MustExec(fmt.Sprintf("ALTER USER testuser IDENTIFIED WITH '%s' AS ''", authPlugin))
+		// Empty password hashes are validated as empty passwords.
+		tk.MustGetErrCode(fmt.Sprintf("ALTER USER testuser IDENTIFIED WITH '%s' AS ''", authPlugin), errno.ErrNotValidPassword)
 	}
+	const nativePasswordHash = "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9"
+	tk.MustExec("ALTER USER testuser IDENTIFIED WITH 'mysql_native_password' AS '" + nativePasswordHash + "'")
+	tk.MustQuery("SELECT plugin, authentication_string FROM mysql.user WHERE User = 'testuser'").
+		Check(testkit.Rows("mysql_native_password " + nativePasswordHash))
+	const sha2PasswordHashHex = "24412430303524255B03496C662C1055127B3B654A2F04207D01485276703644704B76303247474564416A516662346C5868646D32764C6B514F43585A473779565947514F34"
+	tk.MustExec("ALTER USER testuser IDENTIFIED WITH 'caching_sha2_password' AS 0x" + sha2PasswordHashHex)
+	tk.MustQuery("SELECT plugin, HEX(authentication_string) FROM mysql.user WHERE User = 'testuser'").
+		Check(testkit.Rows("caching_sha2_password " + sha2PasswordHashHex))
+	tk.MustGetErrCode("ALTER USER testuser IDENTIFIED WITH 'mysql_native_password'", errno.ErrNotValidPassword)
 	tk.MustGetErrCode("CREATE USER 'testuser1'@'localhost'", errno.ErrNotValidPassword)
 	tk.MustGetErrCode("CREATE USER 'testuser1'@'localhost' IDENTIFIED WITH 'caching_sha2_password'", errno.ErrNotValidPassword)
 	tk.MustGetErrCode("CREATE USER 'testuser1'@'localhost' IDENTIFIED WITH 'caching_sha2_password' AS ''", errno.ErrNotValidPassword)
@@ -115,7 +124,7 @@ func TestValidatePassword(t *testing.T) {
 	tk.MustExec("SET GLOBAL validate_password.special_char_count = 0")
 	tk.MustExec("SET GLOBAL validate_password.mixed_case_count = 0")
 	tk.MustExec("SET GLOBAL validate_password.length = 0")
-	subtk.MustExec("ALTER USER ''@'localhost' IDENTIFIED BY ''")
+	subtk.MustGetErrCode("ALTER USER ''@'localhost' IDENTIFIED BY ''", errno.ErrNotValidPassword)
 	subtk.MustExec("ALTER USER ''@'localhost' IDENTIFIED BY 'abcd'")
 
 	// CREATE ROLE is not affected by password validation
@@ -357,7 +366,7 @@ func TestFailedLoginTracking(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 
 	// Set FAILED_LOGIN_ATTEMPTS to 1, and check error messages after  login failure once.
-	createAndCheck(tk, "CREATE USER 'testu1'@'localhost' IDENTIFIED BY 'testu1' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1",
+	createAndCheck(tk, "CREATE USER 'testu1'@'localhost' IDENTIFIED BY 'testu1_password' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1",
 		"{\"Password_locking\": {\"failed_login_attempts\": 1, \"password_lock_time_days\": 1}}", "testu1")
 	err := tk.Session().Auth(&auth.UserIdentity{Username: "testu1", Hostname: "localhost"}, sha1Password("password"), nil, nil)
 	lds := strconv.FormatInt(1, 10)
@@ -371,7 +380,7 @@ func TestFailedLoginTracking(t *testing.T) {
 	checkAuthUser(t, tk, "testu1", 1, "Y")
 
 	// Set FAILED_LOGIN_ATTEMPTS to 1 and PASSWORD_LOCK_TIME to UNBOUNDED. Check error messages after failed login once.
-	createAndCheck(tk, "CREATE USER 'testu2'@'localhost' IDENTIFIED BY 'testu2' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME UNBOUNDED",
+	createAndCheck(tk, "CREATE USER 'testu2'@'localhost' IDENTIFIED BY 'testu2_password' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME UNBOUNDED",
 		"{\"Password_locking\": {\"failed_login_attempts\": 1, \"password_lock_time_days\": -1}}", "testu2")
 	err = tk.Session().Auth(&auth.UserIdentity{Username: "testu2", Hostname: "localhost"}, sha1Password("password"), nil, nil)
 	errTarget = privileges.GenerateAccountAutoLockErr(1, "testu2", "localhost", "unlimited", "unlimited")
@@ -384,17 +393,17 @@ func TestFailedLoginTracking(t *testing.T) {
 	checkAuthUser(t, tk, "testu2", 1, "Y")
 
 	// Set FAILED_LOGIN_ATTEMPTS to 0 or PASSWORD_LOCK_TIME to 0. Check error messages after failed login once.
-	createAndCheck(tk, "CREATE USER 'testu3'@'localhost' IDENTIFIED BY 'testu3' FAILED_LOGIN_ATTEMPTS 0 PASSWORD_LOCK_TIME UNBOUNDED",
+	createAndCheck(tk, "CREATE USER 'testu3'@'localhost' IDENTIFIED BY 'testu3_password' FAILED_LOGIN_ATTEMPTS 0 PASSWORD_LOCK_TIME UNBOUNDED",
 		"{\"Password_locking\": {\"failed_login_attempts\": 0, \"password_lock_time_days\": -1}}", "testu3")
 	err = tk.Session().Auth(&auth.UserIdentity{Username: "testu3", Hostname: "localhost"}, sha1Password("password"), nil, nil)
 	require.ErrorContains(t, err, "Access denied for user 'testu3'@'localhost' (using password: YES)")
 	checkAuthUser(t, tk, "testu3", 0, "")
-	createAndCheck(tk, "CREATE USER 'testu4'@'localhost' IDENTIFIED BY 'testu4' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 0",
+	createAndCheck(tk, "CREATE USER 'testu4'@'localhost' IDENTIFIED BY 'testu4_password' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 0",
 		"{\"Password_locking\": {\"failed_login_attempts\": 1, \"password_lock_time_days\": 0}}", "testu4")
 	err = tk.Session().Auth(&auth.UserIdentity{Username: "testu4", Hostname: "localhost"}, sha1Password("password"), nil, nil)
 	require.ErrorContains(t, err, "Access denied for user 'testu4'@'localhost' (using password: YES)")
 	checkAuthUser(t, tk, "testu4", 0, "")
-	tk.MustExec("CREATE USER 'testu5'@'localhost' IDENTIFIED BY 'testu5' FAILED_LOGIN_ATTEMPTS 0 PASSWORD_LOCK_TIME 0")
+	tk.MustExec("CREATE USER 'testu5'@'localhost' IDENTIFIED BY 'testu5_password' FAILED_LOGIN_ATTEMPTS 0 PASSWORD_LOCK_TIME 0")
 	err = tk.Session().Auth(&auth.UserIdentity{Username: "testu5", Hostname: "localhost"}, sha1Password("password"), nil, nil)
 	require.ErrorContains(t, err, "Access denied for user 'testu5'@'localhost' (using password: YES)")
 	tk.MustQuery("select user_attributes from mysql.user where user= 'testu5' and host = 'localhost'").Check(testkit.Rows("{}"))
@@ -402,28 +411,28 @@ func TestFailedLoginTracking(t *testing.T) {
 	tk.MustExec("DROP USER 'testu1'@'localhost', 'testu2'@'localhost', 'testu3'@'localhost', 'testu4'@'localhost', 'testu5'@'localhost'")
 
 	// Create user specifying only comment.
-	tk.MustExec("CREATE USER 'testu1'@'localhost' IDENTIFIED BY 'testu1' comment 'testcomment' ")
+	tk.MustExec("CREATE USER 'testu1'@'localhost' IDENTIFIED BY 'testu1_password' comment 'testcomment' ")
 	tk.MustQuery("select user_attributes from mysql.user where user= 'testu1' and host = 'localhost'").
 		Check(testkit.Rows("{\"metadata\": {\"comment\": \"testcomment\"}}"))
 
 	// Create user specifying only attribute.
-	tk.MustExec("create user testu2@'localhost' identified by 'testu2' ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
+	tk.MustExec("create user testu2@'localhost' identified by 'testu2_password' ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
 	tk.MustQuery("select user_attributes from mysql.user where user= 'testu2' and host = 'localhost'").
 		Check(testkit.Rows("{\"metadata\": {\"attribute\": \"testattribute\"}}"))
 
 	// Create user specified comment and FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME.
-	tk.MustExec("create user testu3@'localhost' identified by 'testu3' FAILED_LOGIN_ATTEMPTS 1 " +
+	tk.MustExec("create user testu3@'localhost' identified by 'testu3_password' FAILED_LOGIN_ATTEMPTS 1 " +
 		"PASSWORD_LOCK_TIME 1 comment 'testcomment'")
 	checkUserUserAttributes(tk, "testu3", "localhost", "1 <nil> <nil> 1 {\"comment\": \"testcomment\"}")
 
 	// Create user specified attribute and FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME.
-	tk.MustExec("create user testu4@'localhost' identified by 'testu4' FAILED_LOGIN_ATTEMPTS 1 " +
+	tk.MustExec("create user testu4@'localhost' identified by 'testu4_password' FAILED_LOGIN_ATTEMPTS 1 " +
 		"PASSWORD_LOCK_TIME 1 ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
 	checkUserUserAttributes(tk, "testu4", "localhost", "1 <nil> <nil> 1 {\"attribute\": \"testattribute\"}")
 
 	// Create user specified comment, FAILED_LOGIN_ATTEMPTS, and PASSWORD_LOCK_TIME,
 	// and confirm the user_attributes column value after login fails.
-	tk.MustExec("create user testu5@'localhost' identified by 'testu5' FAILED_LOGIN_ATTEMPTS 2 " +
+	tk.MustExec("create user testu5@'localhost' identified by 'testu5_password' FAILED_LOGIN_ATTEMPTS 2 " +
 		"PASSWORD_LOCK_TIME 1 comment 'testcomment'")
 	checkUserUserAttributes(tk, "testu5", "localhost", "2 <nil> <nil> 1 {\"comment\": \"testcomment\"}")
 
@@ -463,7 +472,7 @@ func TestFailedLoginTracking(t *testing.T) {
 
 	// Create user specified attributes, FAILED_LOGIN_ATTEMPTS, and PASSWORD_LOCK_TIME,
 	// and confirm the user_attributes column value after login fails.
-	tk.MustExec("create user testu7@'localhost' identified by 'testu7' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1 " +
+	tk.MustExec("create user testu7@'localhost' identified by 'testu7_password' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1 " +
 		"ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
 	checkUserUserAttributes(tk, "testu7", "localhost", "2 <nil> <nil> 1 {\"attribute\": \"testattribute\"}")
 
@@ -607,7 +616,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 
 	// Create user specifying only comment.
-	tk.MustExec("CREATE USER 'testu1'@'localhost' IDENTIFIED BY 'testu1' comment 'testcomment' ")
+	tk.MustExec("CREATE USER 'testu1'@'localhost' IDENTIFIED BY 'testu1_password' comment 'testcomment' ")
 	tk.MustQuery("select user_attributes from mysql.user where user= 'testu1' and host = 'localhost'").
 		Check(testkit.Rows("{\"metadata\": {\"comment\": \"testcomment\"}}"))
 	tk.MustExec("Alter USER 'testu1'@'localhost' comment ''")
@@ -615,7 +624,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 		Check(testkit.Rows("{\"metadata\": {\"comment\": \"\"}}"))
 
 	// Create user specifying only attribute.
-	tk.MustExec("CREATE USER 'testu2'@'localhost' IDENTIFIED BY 'testu2' ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
+	tk.MustExec("CREATE USER 'testu2'@'localhost' IDENTIFIED BY 'testu2_password' ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
 	tk.MustQuery("select user_attributes from mysql.user where user= 'testu2' and host = 'localhost'").
 		Check(testkit.Rows("{\"metadata\": {\"attribute\": \"testattribute\"}}"))
 	tk.MustExec("Alter USER 'testu2'@'localhost' ATTRIBUTE '{\"attribute\":\"test\"}'")
@@ -624,7 +633,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// Create a user and specify FAILED_LOGIN_ATTEMPTS, PASSWORD_LOCK_TIME, and COMMENT.
 	// Check the user_attributes value after alter user.
-	tk.MustExec("CREATE USER 'testu3'@'localhost' IDENTIFIED BY 'testu3' FAILED_LOGIN_ATTEMPTS 1 " +
+	tk.MustExec("CREATE USER 'testu3'@'localhost' IDENTIFIED BY 'testu3_password' FAILED_LOGIN_ATTEMPTS 1 " +
 		"PASSWORD_LOCK_TIME 1 comment 'testcomment'")
 	checkUserUserAttributes(tk, "testu3", "localhost", "1 <nil> <nil> 1 {\"comment\": \"testcomment\"}")
 	tk.MustExec("alter user 'testu3'@'localhost' FAILED_LOGIN_ATTEMPTS 0")
@@ -636,7 +645,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// Create a user and specify FAILED_LOGIN_ATTEMPTS, PASSWORD_LOCK_TIME, and ATTRIBUTE.
 	// Check the user_attributes value after alter user.
-	tk.MustExec("CREATE USER 'testu4'@'localhost' IDENTIFIED BY 'testu4' FAILED_LOGIN_ATTEMPTS 1 " +
+	tk.MustExec("CREATE USER 'testu4'@'localhost' IDENTIFIED BY 'testu4_password' FAILED_LOGIN_ATTEMPTS 1 " +
 		"PASSWORD_LOCK_TIME 1 ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
 	checkUserUserAttributes(tk, "testu4", "localhost", "1 <nil> <nil> 1 {\"attribute\": \"testattribute\"}")
 	tk.MustExec("alter user 'testu4'@'localhost' FAILED_LOGIN_ATTEMPTS 0")
@@ -648,7 +657,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// Create a user and specify FAILED_LOGIN_ATTEMPTS, PASSWORD_LOCK_TIME, and ATTRIBUTE.
 	// Check the user_attributes value after alter user.
-	tk.MustExec("CREATE USER 'testu5'@'localhost' IDENTIFIED BY 'testu5' FAILED_LOGIN_ATTEMPTS 1 " +
+	tk.MustExec("CREATE USER 'testu5'@'localhost' IDENTIFIED BY 'testu5_password' FAILED_LOGIN_ATTEMPTS 1 " +
 		"PASSWORD_LOCK_TIME 1 ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
 	checkUserUserAttributes(tk, "testu5", "localhost", "1 <nil> <nil> 1 {\"attribute\": \"testattribute\"}")
 	tk.MustExec("alter user 'testu5'@'localhost' FAILED_LOGIN_ATTEMPTS 0 PASSWORD_LOCK_TIME 0  ATTRIBUTE '{\"attribute\":\"test\"}'")
@@ -658,7 +667,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// Create a user to specify a comment, modify the user to add an ATTRIBUTE,
 	// modify the user to delete a comment, and check the user_attributes value.
-	tk.MustExec("CREATE USER 'testu6'@'localhost' IDENTIFIED BY 'testu6' FAILED_LOGIN_ATTEMPTS 1 " +
+	tk.MustExec("CREATE USER 'testu6'@'localhost' IDENTIFIED BY 'testu6_password' FAILED_LOGIN_ATTEMPTS 1 " +
 		"PASSWORD_LOCK_TIME 1 comment 'testcomment'")
 	checkUserUserAttributes(tk, "testu6", "localhost", "1 <nil> <nil> 1 {\"comment\": \"testcomment\"}")
 	tk.MustExec("alter user 'testu6'@'localhost' ATTRIBUTE '{\"attribute\": \"testattribute\"}'")
@@ -668,7 +677,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// After consecutive login failures and the account is locked,
 	// change the values of FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME to 0 and check the user_attributes value
-	tk.MustExec("CREATE USER 'testu7'@'localhost' IDENTIFIED BY 'testu7' FAILED_LOGIN_ATTEMPTS 1 " +
+	tk.MustExec("CREATE USER 'testu7'@'localhost' IDENTIFIED BY 'testu7_password' FAILED_LOGIN_ATTEMPTS 1 " +
 		"PASSWORD_LOCK_TIME 1 comment 'testcomment'")
 	require.Error(t, tk.Session().Auth(&auth.UserIdentity{Username: "testu7", Hostname: "localhost"},
 		sha1Password("password"), nil, nil))
@@ -688,7 +697,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// Specify only FAILED_LOGIN_ATTEMPTS one attribute when creating user.
 	// Change the value to 0 and check the user_attributes value.
-	tk.MustExec("CREATE USER 'testu9'@'localhost' IDENTIFIED BY 'testu9' FAILED_LOGIN_ATTEMPTS 1 ")
+	tk.MustExec("CREATE USER 'testu9'@'localhost' IDENTIFIED BY 'testu9_password' FAILED_LOGIN_ATTEMPTS 1 ")
 	tk.MustQuery("select JSON_EXTRACT(user_attributes, '$.Password_locking.failed_login_attempts') " +
 		"from mysql.user where user='testu9' and host ='localhost'").Check(testkit.Rows("1"))
 	tk.MustExec("ALTER USER 'testu9'@'localhost' FAILED_LOGIN_ATTEMPTS 0")
@@ -696,7 +705,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// Specify only PASSWORD_LOCK_TIME one attribute when creating user.
 	// Change the value to 0 and check the user_attributes value.
-	tk.MustExec("CREATE USER 'testu10'@'localhost' IDENTIFIED BY 'testu10' PASSWORD_LOCK_TIME 1 ")
+	tk.MustExec("CREATE USER 'testu10'@'localhost' IDENTIFIED BY 'testu10_password' PASSWORD_LOCK_TIME 1 ")
 	tk.MustQuery("select JSON_EXTRACT(user_attributes, '$.Password_locking.password_lock_time_days') " +
 		"from mysql.user where user='testu10' and host ='localhost'").Check(testkit.Rows("1"))
 	tk.MustExec("ALTER USER 'testu10'@'localhost' PASSWORD_LOCK_TIME 0")
@@ -704,7 +713,7 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 
 	// Specify FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME attributes when creating user ,
 	// change the values of the two attributes to 0, and check the value of user_attributes.
-	tk.MustExec("CREATE USER 'testu11'@'localhost' IDENTIFIED BY 'testu11' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1 ")
+	tk.MustExec("CREATE USER 'testu11'@'localhost' IDENTIFIED BY 'testu11_password' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1 ")
 	tk.MustQuery("select JSON_EXTRACT(user_attributes, '$.Password_locking.failed_login_attempts')," +
 		"JSON_EXTRACT(user_attributes, '$.Password_locking.password_lock_time_days') " +
 		"from mysql.user where user='testu11' and host ='localhost'").Check(testkit.Rows("1 1"))

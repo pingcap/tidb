@@ -66,6 +66,8 @@ func (f *flagSetter) Leave(in Node) (Node, bool) {
 		x.SetFlag(x.Expr.GetFlag())
 	case *IsTruthExpr:
 		x.SetFlag(x.Expr.GetFlag())
+	case *MatchAgainst:
+		x.SetFlag(FlagHasFunc | FlagHasReference | x.Against.GetFlag())
 	case *ParenthesesExpr:
 		x.SetFlag(x.Expr.GetFlag())
 	case *PatternInExpr:

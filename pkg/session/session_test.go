@@ -15,9 +15,11 @@
 package session
 
 import (
+	"context"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,4 +30,12 @@ func TestGetStartMode(t *testing.T) {
 	require.Equal(t, ddl.Upgrade, getStartMode(currentBootstrapVersion, currentEEBootstrapVersion-1))
 
 	require.Equal(t, ddl.Bootstrap, getStartMode(notBootstrapped, notBootstrapped))
+}
+
+func TestLazyTxnLockKeysFuncInvalid(t *testing.T) {
+	txn := &LazyTxn{}
+
+	err := txn.LockKeysFunc(context.Background(), nil, nil)
+	require.Error(t, err)
+	require.True(t, kv.ErrInvalidTxn.Equal(err))
 }

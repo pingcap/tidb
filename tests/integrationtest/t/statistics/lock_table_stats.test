@@ -21,10 +21,10 @@ analyze table t;
 lock stats t;
 show stats_locked;
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant insert on mysql.* to myuser@localhost;
 # Without privilege.
-connect (conn1,localhost,myuser,,mysql);
+connect (conn1, localhost, myuser, ValidPwd123!, mysql);
 connection conn1;
 -- error 1142
 show stats_locked;
@@ -49,9 +49,9 @@ select count(*) from mysql.stats_table_locked;
 unlock stats t;
 select count(*) from mysql.stats_table_locked;
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant delete on statistics__lock_table_stats.* to myuser@localhost;
-connect (conn1,localhost,myuser,,statistics__lock_table_stats);
+connect (conn1, localhost, myuser, ValidPwd123!, statistics__lock_table_stats);
 connection conn1;
 -- error 1142
 lock stats t;

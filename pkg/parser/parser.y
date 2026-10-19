@@ -714,6 +714,7 @@ type likeEscapeSpec struct {
 	status                     "STATUS"
 	stmt                       "STMT"
 	storage                    "STORAGE"
+	storing                    "STORING"
 	strictFormat               "STRICT_FORMAT"
 	stringType                 "STRING"
 	subclassOrigin             "SUBCLASS_ORIGIN"
@@ -860,6 +861,7 @@ type likeEscapeSpec struct {
 	ru                    "RU"
 	running               "RUNNING"
 	ruRate                "RU_PER_SEC"
+	minRURate             "MIN_RU_PER_SEC"
 	s3                    "S3"
 	schedule              "SCHEDULE"
 	similar               "SIMILAR"
@@ -2110,6 +2112,10 @@ DirectResourceGroupOption:
 |	"RU_PER_SEC" EqOpt "UNLIMITED"
 	{
 		$$ = &ast.ResourceGroupOption{Tp: ast.ResourceRURate, BoolValue: true}
+	}
+|	"MIN_RU_PER_SEC" EqOpt LengthNum
+	{
+		$$ = &ast.ResourceGroupOption{Tp: ast.ResourceMinRURate, UintValue: $3.(uint64)}
 	}
 |	"PRIORITY" EqOpt ResourceGroupPriorityOption
 	{
@@ -6971,6 +6977,12 @@ IndexOptionList:
 				opt1.AddColumnarReplicaOnDemand = opt2.AddColumnarReplicaOnDemand
 			} else if opt2.VectorIndexParam != nil {
 				opt1.VectorIndexParam = opt2.VectorIndexParam
+			} else if len(opt2.SPFreshStoredColumns) > 0 {
+				if len(opt1.SPFreshStoredColumns) > 0 {
+					yylex.AppendError(yylex.Errorf("duplicate STORING clause"))
+				} else {
+					opt1.SPFreshStoredColumns = opt2.SPFreshStoredColumns
+				}
 			} else if opt2.Global {
 				opt1.Global = true
 			}
@@ -7014,6 +7026,17 @@ IndexOption:
 		param := $2
 		$$ = &ast.IndexOption{
 			VectorIndexParam: &param,
+		}
+	}
+|	"STORING" '(' ColumnNameList ')'
+	{
+		cols := $3.([]*ast.ColumnName)
+		storedCols := make([]model.CIStr, 0, len(cols))
+		for _, col := range cols {
+			storedCols = append(storedCols, col.Name)
+		}
+		$$ = &ast.IndexOption{
+			SPFreshStoredColumns: storedCols,
 		}
 	}
 |	IndexInvisible
@@ -7256,6 +7279,7 @@ UnReservedKeyword:
 |	"START"
 |	"STATUS"
 |	"STMT"
+|	"STORING"
 |	"STRING"
 |	"OPEN"
 |	"POINT"
@@ -7739,6 +7763,7 @@ NotKeywordToken:
 |	"IO_READ_BANDWIDTH"
 |	"IO_WRITE_BANDWIDTH"
 |	"RU_PER_SEC"
+|	"MIN_RU_PER_SEC"
 |	"PRIORITY"
 |	"HIGH"
 |	"MEDIUM"
@@ -12096,6 +12121,22 @@ AdminStmt:
 			AffinityRebalance: $4.(*ast.AffinityRebalanceSpec),
 		}
 	}
+|	"ADMIN" "REBALANCE" "DATABASE" DBName AffinityRebalanceOpts
+	{
+		$$ = &ast.AdminStmt{
+			Tp:                ast.AdminRebalanceDatabase,
+			RebalanceDatabase: model.NewCIStr($4),
+			AffinityRebalance: $5.(*ast.AffinityRebalanceSpec),
+		}
+	}
+|	"ADMIN" "REBALANCE" "TABLES" TableNameList AffinityRebalanceOpts
+	{
+		$$ = &ast.AdminStmt{
+			Tp:                ast.AdminRebalanceTables,
+			Tables:            $4.([]*ast.TableName),
+			AffinityRebalance: $5.(*ast.AffinityRebalanceSpec),
+		}
+	}
 
 AffinityRebalanceOpts:
 	{
@@ -12107,14 +12148,14 @@ AffinityRebalanceOpts:
 		opt := $2.(*ast.AffinityRebalanceSpec)
 		if opt.IsolationLevel != "" {
 			if spec.IsolationLevel != "" {
-				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE AFFINITY: duplicate ISOLATION_LEVEL clause"))
+				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE: duplicate ISOLATION_LEVEL clause"))
 				return 1
 			}
 			spec.IsolationLevel = opt.IsolationLevel
 		}
 		if opt.Weight != "" {
 			if spec.Weight != "" {
-				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE AFFINITY: duplicate WEIGHT clause"))
+				yylex.AppendError(yylex.Errorf("ADMIN REBALANCE: duplicate WEIGHT clause"))
 				return 1
 			}
 			spec.Weight = opt.Weight

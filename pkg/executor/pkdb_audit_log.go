@@ -542,79 +542,129 @@ func (e *auditLogRetriever) sendParsedAuditLogCh(t auditLogTask, re parsedAuditL
 	}
 }
 
-func concatParts(parts []string) string {
-	if len(parts) == 0 {
-		return ""
+func (*auditLogRetriever) getRowText(line string, al *auditLog) error {
+	timestamp, rest, err := nextAuditLogTextField(line)
+	if err != nil {
+		return err
 	}
-	if len(parts) == 1 {
-		return parts[0]
-	}
-	return strings.Join(parts, "=")
-}
-
-func (e *auditLogRetriever) getRowText(line string, al *auditLog) {
-	fields := strings.Split(line[1:len(line)-1], "] [")
-	al.Time = fields[0]
-
-	for i := 1; i < len(fields); i++ {
-		parts := strings.Split(fields[i], "=")
-		if len(parts) > 1 {
-			switch parts[0] {
-			case auditLogID:
-				al.ID = concatParts(parts[1:])
-			case auditLogEvent:
-				al.Event = strings.TrimSuffix(strings.TrimPrefix(concatParts(parts[1:]), "\"["), "]\"")
-			case auditLogUser:
-				al.User = concatParts(parts[1:])
-			case auditLogRoles:
-				al.Roles = strings.TrimSuffix(strings.TrimPrefix(concatParts(parts[1:]), "\"["), "]\"")
-			case auditLogConnectionID:
-				al.ConnectionID = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogTables:
-				al.Tables = strings.TrimSuffix(strings.TrimPrefix(concatParts(parts[1:]), "\"["), "]\"")
-			case auditLogStatusCode:
-				al.StatusCode = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogReason:
-				al.Reason = strings.Trim(concatParts(parts[1:]), "\"")
-			case auditLogCurrentDB:
-				al.CurrentDB = concatParts(parts[1:])
-			case auditLogSQLText:
-				al.SQLTest = strings.Trim(concatParts(parts[1:]), "\"")
-			case auditLogExecuteParams:
-				al.ExecuteParams = strings.TrimSuffix(strings.TrimPrefix(concatParts(parts[1:]), "\"["), "]\"")
-			case auditLogAffectRows:
-				al.AffectedRows = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogConnectionType:
-				al.ConnectionType = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogPid:
-				al.Pid = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogServerVersion:
-				al.ServerVersion = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogSSLVersion:
-				al.SslVersion = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogHostIP:
-				al.HostIP = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogHostPort:
-				al.HostPort = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogClientIP:
-				al.ClientIP = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogClientPort:
-				al.ClientPort = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogAuthMethod:
-				al.AuthMethod = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogConnAttrs:
-				al.ConnAttrs = strings.Trim(concatParts(parts[1:]), "\"")
-			case auditLogAuditOPTarget:
-				al.AuditOPTarget = strings.TrimSpace(concatParts(parts[1:]))
-			case auditLogAuditOPArgs:
-				al.AuditOPArgs = strings.TrimSuffix(strings.TrimPrefix(concatParts(parts[1:]), "\"["), "]\"")
-			case auditLogInfo:
-				al.Info = concatParts(parts[1:])
+	parsed := auditLog{Time: timestamp}
+	for rest != "" {
+		var field string
+		field, rest, err = nextAuditLogTextField(rest)
+		if err != nil {
+			return err
+		}
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			if field == "INFO" {
+				continue
 			}
-		} else if fields[i] != "INFO" {
-			logutil.BgLogger().Warn("Invalid audit log record", zap.String("record", fields[i]))
+			return fmt.Errorf("audit log field has no value")
+		}
+		if strings.HasPrefix(value, "\"") {
+			if err := json.Unmarshal([]byte(value), &value); err != nil {
+				return fmt.Errorf("invalid audit log string in %s: %w", key, err)
+			}
+		}
+		switch key {
+		case auditLogEvent, auditLogRoles, auditLogTables, auditLogExecuteParams, auditLogAuditOPArgs:
+			// The TEXT encoder wraps its array representation in a string. Keep
+			// the existing comma-separated columns, including encoded elements.
+			if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
+				value = value[1 : len(value)-1]
+			}
+		}
+		switch key {
+		case auditLogID:
+			parsed.ID = value
+		case auditLogEvent:
+			parsed.Event = value
+		case auditLogUser:
+			parsed.User = value
+		case auditLogRoles:
+			parsed.Roles = value
+		case auditLogConnectionID:
+			parsed.ConnectionID = value
+		case auditLogTables:
+			parsed.Tables = value
+		case auditLogStatusCode:
+			parsed.StatusCode = value
+		case auditLogReason:
+			parsed.Reason = value
+		case auditLogCurrentDB:
+			parsed.CurrentDB = value
+		case auditLogSQLText:
+			parsed.SQLTest = value
+		case auditLogExecuteParams:
+			parsed.ExecuteParams = value
+		case auditLogAffectRows:
+			parsed.AffectedRows = value
+		case auditLogConnectionType:
+			parsed.ConnectionType = value
+		case auditLogPid:
+			parsed.Pid = value
+		case auditLogServerVersion:
+			parsed.ServerVersion = value
+		case auditLogSSLVersion:
+			parsed.SslVersion = value
+		case auditLogHostIP:
+			parsed.HostIP = value
+		case auditLogHostPort:
+			parsed.HostPort = value
+		case auditLogClientIP:
+			parsed.ClientIP = value
+		case auditLogClientPort:
+			parsed.ClientPort = value
+		case auditLogAuthMethod:
+			parsed.AuthMethod = value
+		case auditLogConnAttrs:
+			parsed.ConnAttrs = value
+		case auditLogAuditOPTarget:
+			parsed.AuditOPTarget = value
+		case auditLogAuditOPArgs:
+			parsed.AuditOPArgs = value
+		case auditLogInfo:
+			parsed.Info = value
 		}
 	}
+	*al = parsed
+	return nil
+}
+
+// nextAuditLogTextField reads an outer [field] without splitting inside the
+// JSON-escaped strings produced by pingcap/log's TEXT encoder.
+func nextAuditLogTextField(line string) (field, rest string, err error) {
+	if !strings.HasPrefix(line, "[") {
+		return "", "", fmt.Errorf("audit log field must start with '['")
+	}
+	quoted := false
+	for i := 1; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			if quoted {
+				i++ // An escaped quote cannot end the string.
+			}
+		case '"':
+			quoted = !quoted
+		case '[':
+			if !quoted {
+				return "", "", fmt.Errorf("unexpected '[' in audit log field")
+			}
+		case ']':
+			if quoted {
+				continue
+			}
+			rest = line[i+1:]
+			if rest != "" {
+				if !strings.HasPrefix(rest, " [") {
+					return "", "", fmt.Errorf("invalid audit log field separator")
+				}
+				rest = rest[1:]
+			}
+			return line[1:i], rest, nil
+		}
+	}
+	return "", "", fmt.Errorf("unterminated audit log field")
 }
 
 func (e *auditLogRetriever) getRowJSON(line string, al *auditLog) {
@@ -708,8 +758,9 @@ func (e *auditLogRetriever) parseLog(ctx context.Context, sctx sessionctx.Contex
 		fileLine := getLineIndex(offset, index)
 		if strings.ToUpper(e.logType) == "JSON" {
 			e.getRowJSON(line, al)
-		} else {
-			e.getRowText(line, al)
+		} else if err := e.getRowText(line, al); err != nil {
+			sctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf("parse audit log at line %v: %w", fileLine, err))
+			continue
 		}
 		row = e.setRowValues(sctx, al, fileLine)
 		if row != nil {
@@ -796,6 +847,7 @@ func (e *auditLogRetriever) getColumnValueFactoryByNameAuditLog(colName string, 
 
 // getAllFiles is used to get all audit-log needed to parse, it is exported for test.
 func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Context, logFilePath string) ([]logFile, error) {
+	logFilePath = filepath.Clean(logFilePath)
 	totalFileNum := 0
 	if e.stats != nil {
 		startTime := time.Now()

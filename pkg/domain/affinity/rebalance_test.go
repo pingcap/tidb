@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/errors"
 	"github.com/stretchr/testify/require"
 	pdhttp "github.com/tikv/pd/client/http"
 )
@@ -31,6 +32,19 @@ type rebalanceFakeClient struct {
 	stores  *pdhttp.StoresInfo
 	config  map[string]any
 	updates []string
+	failOn  string
+}
+
+func (f *rebalanceFakeClient) GetAffinityGroups(
+	_ context.Context, ids []string,
+) (map[string]*pdhttp.AffinityGroupState, error) {
+	groups := make(map[string]*pdhttp.AffinityGroupState, len(ids))
+	for _, id := range ids {
+		if group, ok := f.groups[id]; ok {
+			groups[id] = group
+		}
+	}
+	return groups, nil
 }
 
 func (f *rebalanceFakeClient) GetAllAffinityGroups(_ context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
@@ -49,6 +63,9 @@ func (f *rebalanceFakeClient) UpdateAffinityGroupPeers(
 	_ context.Context, groupID string, _ uint64, _ []uint64, _ uint64,
 ) (*pdhttp.AffinityGroupState, error) {
 	f.updates = append(f.updates, groupID)
+	if groupID == f.failOn {
+		return nil, errors.New("injected update failure")
+	}
 	return f.groups[groupID], nil
 }
 
@@ -87,4 +104,62 @@ func TestRebalance_PropagatesToHelper(t *testing.T) {
 	require.Len(t, results, 1)
 	require.Equal(t, "g1", results[0].GroupID)
 	require.Equal(t, []string{"g1"}, fake.updates)
+}
+
+func TestRebalanceSelected_FiltersAndSorts(t *testing.T) {
+	fake := &rebalanceFakeClient{
+		groups: map[string]*pdhttp.AffinityGroupState{
+			"g1": initializedGroup("g1"),
+			"g2": initializedGroup("g2"),
+			"g3": initializedGroup("g3"),
+		},
+		stores: threeStores(),
+		config: map[string]any{"location-labels": "zone"},
+	}
+	restore := SetPDClientForTest(fake)
+	defer restore()
+	results, err := RebalanceSelected(
+		context.Background(), []string{"g2", "g1", "g2"},
+		pdhttp.RebalanceOptions{Weight: pdhttp.AffinityRebalanceWeightGroup},
+	)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	require.Equal(t, []string{"g1", "g2"}, fake.updates)
+}
+
+func TestRebalanceSelected_PartialFailure(t *testing.T) {
+	fake := &rebalanceFakeClient{
+		groups: map[string]*pdhttp.AffinityGroupState{
+			"g1": initializedGroup("g1"),
+			"g2": initializedGroup("g2"),
+		},
+		stores: threeStores(), config: map[string]any{}, failOn: "g2",
+	}
+	restore := SetPDClientForTest(fake)
+	defer restore()
+	results, err := RebalanceSelected(
+		context.Background(), []string{"g2", "g1"},
+		pdhttp.RebalanceOptions{Weight: pdhttp.AffinityRebalanceWeightGroup},
+	)
+	require.Error(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, "g1", results[0].GroupID)
+	require.Equal(t, []string{"g1", "g2"}, fake.updates)
+}
+
+func initializedGroup(id string) *pdhttp.AffinityGroupState {
+	return &pdhttp.AffinityGroupState{
+		AffinityGroup: pdhttp.AffinityGroup{
+			ID: id, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3},
+		},
+		RegionCount: 1,
+	}
+}
+
+func threeStores() *pdhttp.StoresInfo {
+	return &pdhttp.StoresInfo{Stores: []pdhttp.StoreInfo{
+		{Store: pdhttp.MetaStore{ID: 1}},
+		{Store: pdhttp.MetaStore{ID: 2}},
+		{Store: pdhttp.MetaStore{ID: 3}},
+	}}
 }

@@ -730,7 +730,7 @@ func (d *SchemaTracker) handleModifyColumn(
 	oldCol := table.FindCol(t.Cols(), originalColName.L).ColumnInfo
 
 	// replace old column and its related index column in-place.
-	newColInfo.ID = ddl.AllocateColumnID(tblInfo)
+	newColInfo.ID = oldCol.ID
 	newColInfo.Offset = oldCol.Offset
 	tblInfo.Columns[oldCol.Offset] = newColInfo
 	indexesToChange := ddl.FindRelatedIndexesToChange(tblInfo, oldCol.Name)

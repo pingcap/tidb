@@ -17,6 +17,7 @@ package importer
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/br/pkg/version/build"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/checkpoints"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
@@ -438,4 +440,31 @@ func TestInitGlobalConfig(t *testing.T) {
 	require.Empty(t, tikvconfig.GetGlobalConfig().Security.ClusterSSLCA)
 	require.NotEmpty(t, tikvconfig.GetGlobalConfig().Security.ClusterSSLCert)
 	require.NotEmpty(t, tikvconfig.GetGlobalConfig().Security.ClusterSSLKey)
+}
+
+func TestVerifyLocalFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	tableOne := "`db`.`table_one`"
+	tableTwo := "`db`.`table_two`"
+	targetTables := map[string][]int32{
+		tableOne: {0, 1},
+		tableTwo: {0},
+	}
+
+	for tableName, engineIDs := range targetTables {
+		for _, engineID := range engineIDs {
+			_, engineUUID := backend.MakeUUID(tableName, int64(engineID))
+			require.NoError(t, os.Mkdir(filepath.Join(dir, engineUUID.String()), 0o755))
+		}
+	}
+	require.NoError(t, verifyLocalFiles(ctx, targetTables, dir))
+
+	_, missingUUID := backend.MakeUUID(tableOne, 1)
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, missingUUID.String())))
+	err := verifyLocalFiles(ctx, targetTables, dir)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "`db`.`table_one` (engine 1)")
+
+	require.NoError(t, verifyLocalFiles(ctx, nil, dir))
 }

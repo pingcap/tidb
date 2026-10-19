@@ -151,6 +151,7 @@ func readMem() (allocated, heapInUse uint64) {
 	return stat.TotalAlloc, stat.HeapInuse
 }
 
+<<<<<<< HEAD
 func readAllRowsAndClose(t *testing.T, tk *testkit.TestKit, sql string) int {
 	t.Helper()
 
@@ -174,6 +175,28 @@ func readAllRowsAndClose(t *testing.T, tk *testkit.TestKit, sql string) int {
 func memDiff(m1, m2 uint64) uint64 {
 	if m1 > m2 {
 		return m1 - m2
+||||||| 642f201ad6
+// nolint:unused
+func memDiff(m1, m2 uint64) uint64 {
+	if m1 > m2 {
+		return m1 - m2
+=======
+func readAllRowsAndClose(t *testing.T, tk *testkit.TestKit, sql string) int {
+	t.Helper()
+
+	records, err := tk.Session().Execute(context.Background(), sql)
+	require.NoError(t, err)
+	record := records[0]
+	defer func() { require.NoError(t, record.Close()) }()
+
+	rowCnt := 0
+	chk := record.NewChunk(nil)
+	for {
+		require.NoError(t, record.Next(context.Background(), chk))
+		rowCnt += chk.NumRows()
+		if chk.NumRows() == 0 {
+			return rowCnt
+		}
+>>>>>>> aa4666ba407cb6a8d539771580127f75711bd670
 	}
-	return m2 - m1
 }
