@@ -32,8 +32,10 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/util/gctuner"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
+	"github.com/pingcap/tidb/pkg/util/versioninfo"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1900,4 +1902,20 @@ func TestEnableRemotePlanForwardingSysVar(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sv.SetSessionFromHook(vars, val))
 	require.True(t, vars.EnableRemotePlan)
+}
+
+func TestFusionInitialAuthPlugin(t *testing.T) {
+	previousMode := versioninfo.TiDBXMode
+	t.Cleanup(func() { versioninfo.TiDBXMode = previousMode })
+	declaredDefault := GetSysVar(DefaultAuthPlugin).Value
+	require.Equal(t, mysql.AuthCachingSha2Password, declaredDefault)
+	for _, fused := range []bool{false, true} {
+		versioninfo.TiDBXMode = fused
+		want := declaredDefault
+		if fused || intest.InTest {
+			want = mysql.AuthNativePassword
+		}
+		require.Equal(t, want, GlobalSystemVariableInitialValue(DefaultAuthPlugin, declaredDefault), "fused=%v", fused)
+		require.Equal(t, declaredDefault, GetSysVar(DefaultAuthPlugin).Value)
+	}
 }

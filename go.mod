@@ -4,7 +4,7 @@ go 1.25.8
 
 require (
 	cloud.google.com/go/kms v1.26.0
-	cloud.google.com/go/storage v1.56.0
+	cloud.google.com/go/storage v1.59.2
 	git.pingcap.net/pingkai/semver v0.0.0-20260320082102-7fbb8a3de855
 	gitee.com/Trisia/gotlcp v1.4.6-0.20260710094118-5a46238ae8df
 	gitee.com/joccau/orc v0.0.0-20231201065950-efbd25e5a1f1
@@ -24,7 +24,7 @@ require (
 	github.com/ashanbrown/makezero v1.1.1
 	github.com/aws/aws-sdk-go v1.55.5
 	github.com/bazelbuild/buildtools v0.0.0-20230926111657-7d855c59baeb
-	github.com/bazelbuild/rules_go v0.42.1-0.20231101215950-df20c987afcb
+	github.com/bazelbuild/rules_go v0.49.0
 	github.com/bits-and-blooms/bitset v1.14.3
 	github.com/blacktear23/go-proxyprotocol v1.0.6
 	github.com/butuzov/mirror v1.2.0
@@ -61,7 +61,7 @@ require (
 	github.com/golangci/gosec v0.0.0-20180901114220-8afd9cbb6cfb
 	github.com/golangci/misspell v0.6.0
 	github.com/golangci/prealloc v0.0.0-20180630174525-215b22d4de21
-	github.com/google/btree v1.1.2
+	github.com/google/btree v1.1.3
 	github.com/google/pprof v0.0.0-20260302011040-a15ffb7f9dcc
 	github.com/google/skylark v0.0.0-20181101142754-a5f7082aabed
 	github.com/google/uuid v1.6.0
@@ -164,8 +164,8 @@ require (
 	filippo.io/edwards25519 v1.1.1 // indirect
 	git.pingcap.net/pingkai/tigateway v0.0.0-20260122130635-3c63f1ad0439 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.34.0 // indirect
-	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.53.0 // indirect
-	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.53.0 // indirect
+	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.54.0 // indirect
+	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.54.0 // indirect
 	github.com/andybalholm/brotli v1.1.1 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 // indirect
@@ -244,7 +244,7 @@ require (
 	github.com/golang-jwt/jwt/v4 v4.5.2 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/golang/glog v1.2.5 // indirect
-	github.com/golang/groupcache v0.0.0-20210331224755-41bb18bfe9da // indirect
+	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/licensecheck v0.3.1 // indirect
 	github.com/google/renameio/v2 v2.0.0 // indirect
 	github.com/google/s2a-go v0.1.9 // indirect
@@ -363,17 +363,9 @@ replace (
 )
 
 replace (
-	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c
-<<<<<<< HEAD
-	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d
-	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260929123116-cf6218a61dc1
-||||||| 642f201ad6
-	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260629085827-30b3f703cd3d
-	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260623030310-99ca0081c513
-=======
+	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20261019112253-0cb413751465
 	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260928012458-64dbb7e34ff2
-	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260901100039-f0e5aa3c5335
->>>>>>> aa4666ba407cb6a8d539771580127f75711bd670
+	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260929123116-cf6218a61dc1
 )
 
 replace github.com/ihciah/rust2go => git.pingcap.net/pingkai/rust2go v0.0.0-20260116050154-68094297cea8

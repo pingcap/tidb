@@ -335,60 +335,6 @@ Operational notes:
 - `admin flush instance plan_cache` uses a domain-level invalidation timestamp;
   sessions observe it lazily during preprocess and clear their local cache.
 
-<<<<<<< HEAD
-## 5. PingKaiDB OneLineJoin Fast Path
-
-`PhysicalOneLineJoin` replaces a root `PhysicalHashJoin` after its children are
-attached to root tasks. It avoids HashJoin build/probe overhead while preserving
-parallel PointGet storage requests.
-
-Eligibility (`pkg/planner/core/pkdb_one_line_join.go`):
-- the join targets TiKV, is an inner join, and has exactly two children
-- both children are `PointGetPlan`
-- all join conditions, join keys, null-equality flags, default values, and other
-  residual conditions are empty
-
-Semantic invariants:
-- Each child returns at most one row; if either PointGet misses, the result is
-  empty.
-- `LeftUsedCols` and `RightUsedCols` preserve the physical join output order. A
-  non-nil empty slice means that side contributes no output columns.
-
-Plan-cache invariants:
-- `Clone` and the generated `CloneForPlanCache` MUST deep-copy `LeftUsedCols`
-  and `RightUsedCols`; an instance-cache entry MUST NOT share these mutable
-  slices with an execution.
-- `PhysicalOneLineJoin` MUST remain in the plan-cache clone generator.
-- PointGet child ranges are execution-specific and MUST be rebuilt for current
-  parameters by the normal cached-plan rebuild path.
-
-Concurrency invariants (`pkg/executor/pkdb_one_line_join.go`):
-- `Open` opens the two children sequentially.
-- The first `Next` call runs both child `Next` calls concurrently, waits for
-  both, and emits at most one joined row.
-- Both PointGet executors still share the statement's session and transaction.
-  The `kv.Transaction` interface in `pkg/kv/kv.go` does not provide a general
-  thread-safety guarantee; read-only SQL syntax alone is not a thread-safety
-  guarantee for this concurrent region.
-- For a multi-table `SELECT ... FOR UPDATE`, `PhysicalLock` remains above the
-  join and `SelectLockExec` locks both row handles after the join produces them.
-  It does not serialize the two PointGet `Next` calls.
-
-Maintainer rules:
-- Do not widen this fast path to arbitrary child executors.
-- Any transaction or session-state mutation added to the concurrent region
-  requires an explicit concurrency audit and focused race/stress coverage.
-- Keep the `disableOneLineJoin` failpoint as the test and benchmark fallback to
-  HashJoin.
-
-Test surfaces:
-- OneLineJoin behavior and cache coverage:
-  `pkg/executor/test/jointest/hashjoin/pkdb_one_line_join_test.go`
-
-## 6. Optimizer Engine Invariants (Volcano vs Cascades)
-||||||| 642f201ad6
-## 5. Optimizer Engine Invariants (Volcano vs Cascades)
-=======
 ## 5. PingKaiDB OneLineJoin Fast Path
 
 `PhysicalOneLineJoin` replaces a root `PhysicalHashJoin` after its children are
@@ -458,7 +404,6 @@ distance expressions still fail the complete-predicate and available-column chec
 `PhysicalSPFreshVectorScan` owns its filter protobuf and column bindings. Any
 physical-plan clone must deep-clone that state even though SPFresh scans are not
 currently plan-cacheable.
->>>>>>> aa4666ba407cb6a8d539771580127f75711bd670
 
 TiDB has two planning engines behind a switch (`EnableCascadesPlanner`):
 - Volcano: rule-based logical optimize + cost-based physical selection.
