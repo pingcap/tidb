@@ -12,6 +12,7 @@ set -euo pipefail
 : "${DUMPLING_TARGET_PORT_OFFSET_DELTA:=500}"
 : "${DUMPLING_TIDB_CONFIG:?DUMPLING_TIDB_CONFIG is required}"
 : "${TIUP_MIRRORS:=https://mirrors.pingkai.cn}"
+: "${TIDBX_ULTRA_STARTUP_TIMEOUT_SECONDS:=120}"
 
 if [[ -z "${TIUP_HOME:-}" ]]; then
   export TIUP_HOME="$TEST_DIR/.tiup"
@@ -302,11 +303,11 @@ dumpling_start_cluster() {
     dumpling_dump_startup_diagnostics "$role" "PD HTTP endpoint is not ready"
     return 1
   fi
-  if ! dumpling_wait_for_sql "$tidb_port" 120; then
+  if ! dumpling_wait_for_sql "$tidb_port" "$TIDBX_ULTRA_STARTUP_TIMEOUT_SECONDS"; then
     dumpling_dump_startup_diagnostics "$role" "SQL endpoint is not ready"
     return 1
   fi
-  if ! dumpling_wait_for_tidb_bootstrap "$tidb_port" 120; then
+  if ! dumpling_wait_for_tidb_bootstrap "$tidb_port" "$TIDBX_ULTRA_STARTUP_TIMEOUT_SECONDS"; then
     dumpling_dump_startup_diagnostics "$role" "TiDB bootstrap is not ready"
     return 1
   fi
