@@ -1335,7 +1335,8 @@ func CalculateTiFlashProgress(tableID int64, replicaCount uint64, tiFlashStores 
 	return is.tiflashReplicaManager.CalculateTiFlashProgress(tableID, replicaCount, tiFlashStores)
 }
 
-// CalculateColumnarProgress calculates columnar progress.
+// CalculateColumnarProgress calculates columnar progress, ignoring virtual
+// replicator stores because they do not serve TiKV's columnar-status API.
 func CalculateColumnarProgress(tableID int64, TiKVStores map[int64]pdhttp.StoreInfo) (float64, error) {
 	is, err := getGlobalInfoSyncer()
 	if err != nil {
@@ -1345,6 +1346,9 @@ func CalculateColumnarProgress(tableID int64, TiKVStores map[int64]pdhttp.StoreI
 	var ready uint = 0
 	var total uint = 0
 	for _, storeStat := range TiKVStores {
+		if engine.IsReplicatorHTTPResp(&storeStat.Store) {
+			continue
+		}
 		addr := storeStat.Store.StatusAddress
 		columnarStatus, err := helper.CollectColumnarStatus(addr, keyspaceID, tableID, nil)
 		if err != nil {
@@ -1394,7 +1398,8 @@ func CleanTiFlashProgressCache() {
 	is.tiflashReplicaManager.CleanTiFlashProgressCache()
 }
 
-// CalculateColumnarIndexProgress calculates columnar index progress.
+// CalculateColumnarIndexProgress calculates columnar index progress, ignoring
+// virtual replicator stores that do not serve TiKV's columnar-status API.
 func CalculateColumnarIndexProgress(tableID, indexID int64, columnarIndexType pmodel.ColumnarIndexType, TiKVStores map[int64]pdhttp.StoreInfo) (float64, error) {
 	is, err := getGlobalInfoSyncer()
 	if err != nil {
@@ -1404,6 +1409,9 @@ func CalculateColumnarIndexProgress(tableID, indexID int64, columnarIndexType pm
 	var indexReady uint = 0
 	var total uint = 0
 	for _, storeStat := range TiKVStores {
+		if engine.IsReplicatorHTTPResp(&storeStat.Store) {
+			continue
+		}
 		addr := storeStat.Store.StatusAddress
 		columnarStatus, err := helper.CollectColumnarStatus(addr, keyspaceID, tableID, &indexID)
 		if err != nil {
