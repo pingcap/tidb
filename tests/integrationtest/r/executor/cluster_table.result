@@ -24,7 +24,7 @@ select (select tidb_encode_sql_digest('select 1')) = tidb_encode_sql_digest('sel
 (select tidb_encode_sql_digest('select 1')) = tidb_encode_sql_digest('select 2 ;')
 1
 drop user if exists 'testuser'@'localhost';
-create user 'testuser'@'localhost';
+create user 'testuser'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 select tidb_decode_sql_digests('["aa"]');
 Error 1227 (42000): Access denied; you need (at least one of) the PROCESS privilege(s) for this operation
 grant process on *.* to 'testuser'@'localhost';

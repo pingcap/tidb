@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+dumpling_legacy_sql_port() {
+  local legacy_port="${1:-${DUMPLING_TEST_PORT:-3306}}"
+  case "$legacy_port" in
+    4000)
+      printf '%s\n' "${DUMPLING_TARGET_PORT:?DUMPLING_TARGET_PORT is required}"
+      ;;
+    *)
+      printf '%s\n' "${DUMPLING_SOURCE_PORT:?DUMPLING_SOURCE_PORT is required}"
+      ;;
+  esac
+}
+
+dumpling_sed_replacement() {
+  printf '%s' "$1" | sed -e 's/[\/&]/\\&/g'
+}
+
+dumpling_mysql_bin() {
+  printf '%s\n' "${REAL_MYSQL_BIN:-mysql}"
+}

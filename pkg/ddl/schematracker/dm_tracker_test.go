@@ -527,6 +527,33 @@ func TestModifyFromNullToNotNull(t *testing.T) {
 	require.Len(t, tblInfo.Columns, 2)
 }
 
+func TestSchemaTrackerModifyColumnPreservesIDOnSuccess(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+
+	execCreate(t, tracker, "create table test.t_success (a int, b int, key idx_a(a))")
+	tblInfo := mustTableByName(t, tracker, "test", "t_success")
+	oldCol := tblInfo.FindPublicColumnByName("a")
+	require.NotNil(t, oldCol)
+	oldID := oldCol.ID
+
+	p := parser.New()
+	sctx := mock.NewContext()
+	executorCtx := mockRestrictedSQLExecutor{sctx}
+	stmt, err := p.ParseOneStmt("alter table test.t_success modify column a bigint not null", "", "")
+	require.NoError(t, err)
+	err = tracker.AlterTable(context.Background(), executorCtx, stmt.(*ast.AlterTableStmt))
+	require.NoError(t, err)
+
+	tblInfo = mustTableByName(t, tracker, "test", "t_success")
+	newCol := tblInfo.FindPublicColumnByName("a")
+	require.NotNil(t, newCol)
+	require.Equal(t, oldID, newCol.ID)
+	require.Equal(t, "a", tblInfo.Indices[0].Columns[0].Name.L)
+	require.Equal(t, int64(0), int64(tblInfo.Indices[0].Columns[0].Offset))
+	require.Equal(t, "a", tblInfo.FindColumnNameByID(oldID))
+}
+
 func TestDropListPartition(t *testing.T) {
 	sql := `
 CREATE TABLE test.employees11 (

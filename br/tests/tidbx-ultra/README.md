@@ -1,10 +1,12 @@
-# tidbx-ultra BR/Lightning CI Runner
+# tidbx-ultra BR/Lightning/Dumpling CI Runner
 
-这个目录用于在 tidbx-ultra playground 集群上复用现有 BR/Lightning 集成测试：
+这个目录用于在 tidbx-ultra playground 集群上复用现有 BR/Lightning/Dumpling 集成测试：
 
 - BR case 来自 `br/tests/<case>/run.sh`
 - Lightning case 来自 `lightning/tests/<case>/run.sh`
+- Dumpling case 来自 `dumpling/tests/<case>/run.sh`
 - 当前确认可稳定通过的 case 记录在 `supported_cases.tsv`
+- 当前 Dumpling baseline 单独记录在 `dumpling_supported_cases.tsv`
 - 当前未纳入 CI baseline 的 case 和原因记录在 `unsupported_cases.md`
 
 未纳入 `supported_cases.tsv` 不等于永久不支持。新增或恢复 case 前，应先在
@@ -25,6 +27,13 @@ Lightning 推荐按 8 组并行：
 
 ```bash
 ./br/tests/tidbx-ultra/run_group.sh --suite lightning --groups 8 --group G0
+```
+
+Dumpling 推荐按 4 组并行，并且必须显式选择 `--suite dumpling`。默认 `--suite all`
+只覆盖 BR/Lightning，避免改变已有 CI 的执行面：
+
+```bash
+./br/tests/tidbx-ultra/run_group.sh --suite dumpling --groups 4 --group G0
 ```
 
 ## 必需输入
@@ -61,6 +70,9 @@ PACKAGE_DIR=/path/to/package \
 - `tidbx-server`
 - `tikv-worker`
 
+Dumpling suite 还需要当前 repo 的 `bin/dumpling`、`bin/tidb-lightning` 和
+`bin/sync_diff_inspector`。CI pipeline 应在运行前构建或准备这些工具。
+
 ## 常用命令
 
 查看分组：
@@ -68,6 +80,7 @@ PACKAGE_DIR=/path/to/package \
 ```bash
 ./br/tests/tidbx-ultra/run_group.sh --suite br --groups 4 --list-groups
 ./br/tests/tidbx-ultra/run_group.sh --suite lightning --groups 8 --list-groups
+./br/tests/tidbx-ultra/run_group.sh --suite dumpling --groups 4 --list-groups
 ```
 
 只打印将要执行的 case：
@@ -84,6 +97,12 @@ PACKAGE_DIR=/path/to/package \
   --case lightning:lightning_bom_file
 ```
 
+运行单个 Dumpling case：
+
+```bash
+./br/tests/tidbx-ultra/run_group.sh --case dumpling:empty_database
+```
+
 默认结果和日志目录是 `/tmp/tidbx_ultra_br_lightning_ci`。可以通过
 `TIDBX_ULTRA_TEST_ROOT=/path/to/workdir` 覆盖。
 
@@ -91,6 +110,10 @@ PACKAGE_DIR=/path/to/package \
 
 - runner 会设置 `TIDBX_ULTRA=1`。如果原 case 必须为 ultra 做适配，应只在
   `TIDBX_ULTRA=1` 分支里改变行为，避免影响原 BR/Lightning 测试语义。
+- Dumpling runner 不调用 `dumpling/tests/run.sh`，而是直接运行单个
+  `dumpling/tests/<case>/run.sh`。它会为每个 case 启动 source 和 target 两个
+  tidbx-ultra playground，并用 wrapper 把原 Dumpling case 里的 3306/4000 端口语义
+  分别映射到 source/target。
 - 不要把只偶尔通过或尚未定位原因的 case 加入 `supported_cases.tsv`。
 - 如果失败原因是 playground 拓扑缺失、测试脚本假设不适配或功能兼容性问题，应记录到
   `unsupported_cases.md`，后续修复并复测稳定后再移入 baseline。

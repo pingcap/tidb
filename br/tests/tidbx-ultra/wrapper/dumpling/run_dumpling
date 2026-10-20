@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common"
+
+port="$(dumpling_legacy_sql_port "${DUMPLING_TEST_PORT:-3306}")"
+database_args=()
+if [[ -n "${DUMPLING_TEST_DATABASE:-}" ]]; then
+  database_args+=(-B "$DUMPLING_TEST_DATABASE")
+fi
+
+mkdir -p "$(dirname "${DUMPLING_OUTPUT_DIR:?DUMPLING_OUTPUT_DIR is required}")"
+
+echo "[$(date)] Executing bin/dumpling on port $port..."
+echo "$DUMPLING_OUTPUT_DIR"
+
+bin/dumpling \
+  -u "${DUMPLING_TEST_USER:-root}" \
+  -h 127.0.0.1 \
+  -P "$port" \
+  "${database_args[@]}" \
+  -o "$DUMPLING_OUTPUT_DIR" "$@"

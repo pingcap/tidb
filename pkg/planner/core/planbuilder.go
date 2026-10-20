@@ -2001,6 +2001,8 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 		ret = &Simple{Statement: as}
 	case ast.AdminRebalanceAffinity:
 		ret = &Simple{Statement: as}
+	case ast.AdminRebalanceDatabase, ast.AdminRebalanceTables:
+		ret = &Simple{Statement: as, ResolveCtx: b.resolveCtx}
 	default:
 		ret, err = b.pkdbBuildAdmin(ctx, as)
 		if err != nil {
@@ -5400,6 +5402,9 @@ func (b *PlanBuilder) buildDistributeTable(node *ast.DistributeTableStmt) (base.
 }
 
 func (b *PlanBuilder) buildSplitRegion(node *ast.SplitRegionStmt) (base.Plan, error) {
+	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER")
+	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SuperPriv, "", "", "", err)
+
 	tnW := b.resolveCtx.GetTableName(node.Table)
 	if tnW.TableInfo.TempTableType != model.TempTableNone {
 		return nil, plannererrors.ErrOptOnTemporaryTable.GenWithStackByArgs("split table")

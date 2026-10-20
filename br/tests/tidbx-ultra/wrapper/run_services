@@ -414,6 +414,10 @@ start_services() {
     dump_startup_diagnostics "TiDB bootstrap is not ready"
     return 1
   fi
+  # Original tool fixtures use empty/short passwords and MySQL 5.7 clients.
+  # Reapply their authentication defaults after every clean cluster restart.
+  mysql -uroot -h"$TIDB_IP" -P"$TIDB_PORT" -e \
+    "SET GLOBAL validate_password.enable=OFF; SET GLOBAL default_authentication_plugin='mysql_native_password';"
   wait_for_http "http://$TIDB_STATUS_ADDR/status" 60 || true
 }
 

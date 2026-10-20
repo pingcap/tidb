@@ -148,9 +148,18 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		if sub.IsFinished() {
 			continue
 		}
+		// A non-revertible sub-job can pause the parent after an external side
+		// effect. Resuming the parent makes this sub-job runnable again.
+		if sub.State == model.JobStatePaused {
+			sub.State = model.JobStateQueueing
+		}
 		proxyJob := sub.ToProxyJob(job, i)
 		ver, _, err = w.runOneJobStep(jobCtx, &proxyJob)
 		sub.FromProxyJob(&proxyJob, ver)
+		if proxyJob.IsPaused() {
+			job.State = model.JobStatePaused
+			job.AdminOperator = proxyJob.AdminOperator
+		}
 		return ver, err
 	}
 	return finishMultiSchemaJob(job, metaMut)

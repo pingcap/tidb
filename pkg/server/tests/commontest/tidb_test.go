@@ -3833,6 +3833,7 @@ func TestLoginMessagesInVersionComment(t *testing.T) {
 
 		require.NotContains(t, versionComment, "[Last Success Login]")
 		require.NotContains(t, versionComment, "[Last Fail Login]")
+		require.NotContains(t, versionComment, "[Failed Login Attempts Since Last Success]")
 		require.Equal(t, "0", rowCount)
 	})
 
@@ -3848,16 +3849,17 @@ func TestLoginMessagesInVersionComment(t *testing.T) {
 
 		require.NotContains(t, versionComment, "[Last Success Login]")
 		require.NotContains(t, versionComment, "[Last Fail Login]")
+		require.Contains(t, versionComment, "[Failed Login Attempts Since Last Success] 0")
 		require.Equal(t, "1", successCount)
 	})
 
 	t.Run("Enabled_WithHistory_ShowsLastSuccessAndFail_ExcludesCurrentLogin", func(t *testing.T) {
 		setup(t, true, `
-INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Result, Client_host, Detail) VALUES
-  ('2024-01-01 12:00:00', '10.0.0.1', 'root', '', 2097156, 'success', '1.1.1.1', ''),
-  ('2024-01-01 10:00:00', '10.0.0.9', 'root', '', 2097157, 'success', '9.9.9.9', ''),
-  ('2024-01-01 11:00:00', '10.0.0.2', 'root', '', 2097158, 'fail',    '2.2.2.2', 'denied'),
-  ('2024-01-01 09:00:00', '10.0.0.8', 'root', '', 2097159, 'fail',    '8.8.8.8', 'denied');
+INSERT INTO mysql.login_history(Time, Server_host, User, User_host, DB, Connection_id, Result, Client_host, Detail) VALUES
+  ('2024-01-01 12:00:00', '10.0.0.1', 'root', '%', '', 2097156, 'success', '1.1.1.1', ''),
+  ('2024-01-01 10:00:00', '10.0.0.9', 'root', '%', '', 2097157, 'success', '9.9.9.9', ''),
+  ('2024-01-01 11:00:00', '10.0.0.2', 'root', '%', '', 2097158, 'fail',    '2.2.2.2', 'denied'),
+  ('2024-01-01 09:00:00', '10.0.0.8', 'root', '%', '', 2097159, 'fail',    '8.8.8.8', 'denied');
 `)
 
 		var versionComment string
@@ -3886,6 +3888,7 @@ INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Resu
 		require.NotContains(t, versionComment, "2024-01-01 10:00:00")
 		require.NotContains(t, versionComment, "2024-01-01 09:00:00")
 		require.NotContains(t, versionComment, currentLoginTime)
+		require.Contains(t, versionComment, "[Failed Login Attempts Since Last Success] 0")
 		require.Equal(t, "3", successCount) // 2 pre-inserted + 1 inserted during this login.
 	})
 
@@ -3896,11 +3899,11 @@ INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Resu
 			fmt.Sprintf("drop user if exists '%s'@'%%';", historyUser),
 			fmt.Sprintf("create user '%s'@'%%' identified by '%s';", historyUser, historyPass),
 			fmt.Sprintf(`
-INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Result, Client_host, Detail) VALUES
-	('2024-01-01 12:00:00', '127.0.0.1', 'root', '', 2097156, 'success', '127.0.0.1', ''),
-	('2024-01-01 11:00:00', '127.0.0.1', 'root', '', 2097157, 'fail', '127.0.0.1', '[privilege:1045]Access denied for user ''root''@''127.0.0.1'' (using password: YES)'),
-	('2024-01-01 10:00:00', '127.0.0.1', '%s', '', 2097158, 'success', '127.0.0.1', ''),
-	('2024-01-01 09:00:00', '127.0.0.1', '%s', '', 2097159, 'fail', '127.0.0.1', '')
+INSERT INTO mysql.login_history(Time, Server_host, User, User_host, DB, Connection_id, Result, Client_host, Detail) VALUES
+	('2024-01-01 12:00:00', '127.0.0.1', 'root', '%%', '', 2097156, 'success', '127.0.0.1', ''),
+	('2024-01-01 11:00:00', '127.0.0.1', 'root', '%%', '', 2097157, 'fail', '127.0.0.1', '[privilege:1045]Access denied for user ''root''@''127.0.0.1'' (using password: YES)'),
+	('2024-01-01 10:00:00', '127.0.0.1', '%s', '%%', '', 2097158, 'success', '127.0.0.1', ''),
+	('2024-01-01 09:00:00', '127.0.0.1', '%s', '%%', '', 2097159, 'fail', '127.0.0.1', '')
 `, historyUser, historyUser))
 		var versionComment string
 		runUser(t, historyUser, historyPass, func(dbt *testkit.DBTestKit) {
@@ -3908,12 +3911,13 @@ INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Resu
 		})
 		require.Contains(t, versionComment, "[Last Success Login]")
 		require.Contains(t, versionComment, "[Last Fail Login]")
+		require.Contains(t, versionComment, "[Failed Login Attempts Since Last Success] 0")
 	})
 
 	t.Run("Enabled_OnlyFail_ShowsFailOnly_ExcludesCurrentSuccess", func(t *testing.T) {
 		setup(t, true, `
-INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Result, Client_host, Detail) VALUES
-  ('2024-01-01 11:00:00', '10.0.0.2', 'root', '', 2097158, 'fail', '2.2.2.2', 'denied');
+INSERT INTO mysql.login_history(Time, Server_host, User, User_host, DB, Connection_id, Result, Client_host, Detail) VALUES
+  ('2024-01-01 11:00:00', '10.0.0.2', 'root', '%', '', 2097158, 'fail', '2.2.2.2', 'denied');
 `)
 
 		var versionComment string
@@ -3934,13 +3938,14 @@ INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Resu
 		require.Contains(t, versionComment, "2.2.2.2")
 		require.Contains(t, versionComment, "fail")
 		require.NotContains(t, versionComment, currentLoginTime)
+		require.Contains(t, versionComment, "[Failed Login Attempts Since Last Success] 1")
 	})
 
 	t.Run("Disabled_WithExistingRecords_NoMarkers", func(t *testing.T) {
 		setup(t, false, `
-INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Result, Client_host, Detail) VALUES
-  ('2024-01-01 12:00:00', '10.0.0.1', 'root', '', 2097156, 'success', '1.1.1.1', ''),
-  ('2024-01-01 11:00:00', '10.0.0.2', 'root', '', 2097157, 'fail', '2.2.2.2', 'denied');
+INSERT INTO mysql.login_history(Time, Server_host, User, User_host, DB, Connection_id, Result, Client_host, Detail) VALUES
+  ('2024-01-01 12:00:00', '10.0.0.1', 'root', '%', '', 2097156, 'success', '1.1.1.1', ''),
+  ('2024-01-01 11:00:00', '10.0.0.2', 'root', '%', '', 2097157, 'fail', '2.2.2.2', 'denied');
 `)
 
 		var versionComment string
@@ -3950,6 +3955,7 @@ INSERT INTO mysql.login_history(Time, Server_host, User, DB, Connection_id, Resu
 
 		require.NotContains(t, versionComment, "[Last Success Login]")
 		require.NotContains(t, versionComment, "[Last Fail Login]")
+		require.NotContains(t, versionComment, "[Failed Login Attempts Since Last Success]")
 	})
 }
 

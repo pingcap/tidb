@@ -20,7 +20,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/br/pkg/storage"
-	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/disttask/framework/proto"
 	"github.com/pingcap/tidb/pkg/disttask/framework/taskexecutor"
@@ -30,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/util"
 	"go.uber.org/zap"
 )
 
@@ -84,22 +84,7 @@ type BackfillSubTaskMeta struct {
 	// Keep this for compatibility with v7.5.
 	external.SortedKVMeta `json:",inline" external:"true"`
 
-	SPFreshBuildRead *SPFreshBuildReadRef `json:"spfresh_build_read,omitempty"`
-}
-
-// SPFreshBuildReadRef records the durable completion summary for one SPFresh
-// build read-index subtask.
-type SPFreshBuildReadRef struct {
-	IndexBuildID       string                   `json:"index_build_id"`
-	ReadSubtaskOrdinal int64                    `json:"read_subtask_ordinal"`
-	KeyspaceID         uint32                   `json:"keyspace_id"`
-	JobID              int64                    `json:"job_id"`
-	PhysicalTableID    int64                    `json:"physical_table_id"`
-	IndexID            int64                    `json:"index_id"`
-	BaseSnapshotTS     uint64                   `json:"base_snapshot_ts"`
-	PutChunks          int64                    `json:"put_chunks"`
-	PutBytes           int64                    `json:"put_bytes"`
-	BuildShards        []SPFreshBuildShardOwner `json:"build_shards,omitempty"`
+	SPFreshBuildHasData *bool `json:"spfresh_build_has_data,omitempty"`
 }
 
 // Marshal marshals the backfill subtask meta to JSON.
@@ -201,7 +186,7 @@ func (s *backfillDistExecutor) newBackfillSubtaskExecutor(
 		jc := ddlObj.jobContext(jobMeta.ID, jobMeta.ReorgMeta)
 		ddlObj.setDDLLabelForTopSQL(jobMeta.ID, jobMeta.Query)
 		ddlObj.setDDLSourceForDiagnosis(jobMeta.ID, jobMeta.Type)
-		return newReadIndexExecutor(ddlObj, jobMeta, indexInfos, tbl, jc, cloudStorageURI, estRowSize, remoteSort, s.taskMeta.SPFreshBuildRoutePlan)
+		return newReadIndexExecutor(ddlObj, jobMeta, indexInfos, tbl, jc, cloudStorageURI, estRowSize, s.taskMeta.SPFreshBuildRoutePlan)
 	case proto.BackfillStepMergeSort:
 		return newMergeSortExecutor(jobMeta.ID, indexInfos, tbl, cloudStorageURI)
 	case proto.BackfillStepWriteAndIngest:
@@ -209,9 +194,7 @@ func (s *backfillDistExecutor) newBackfillSubtaskExecutor(
 			return newCloudImportExecutor(jobMeta, ddlObj.store, indexInfos, tbl, cloudStorageURI, s.GetTaskBase().Concurrency)
 		}
 		if remoteSort {
-			return newRemoteIngestExecutor(jobMeta, indexInfos, tbl, func(ctx context.Context) (ingest.BackendCtx, error) {
-				return nil, errors.New("SPFresh remote ingest requires read-index build metadata")
-			}, withSPFreshBuildCoordinator(ddlObj.store), withSPFreshBuildRoutePlan(s.taskMeta.SPFreshBuildRoutePlan))
+			return newRemoteIngestExecutor(tbl, ddlObj.store, s.taskMeta.SPFreshBuildRoutePlan, util.InternalHTTPClient())
 		}
 		return nil, errors.Errorf("local import does not have write & ingest step")
 	default:
@@ -251,6 +234,9 @@ func (s *backfillDistExecutor) refreshTaskMeta(task *proto.Task) error {
 	taskMeta := &BackfillTaskMeta{}
 	if err := json.Unmarshal(task.Meta, taskMeta); err != nil {
 		return errors.Trace(err)
+	}
+	if _, err := backfillTaskModeFromMeta(taskMeta); err != nil {
+		return err
 	}
 	s.task = task
 	s.taskMeta = taskMeta

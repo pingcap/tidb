@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common"
+
+conf="${1:?lightning config is required}"
+prepared_conf="$(mktemp "${DUMPLING_TEST_DIR:?DUMPLING_TEST_DIR is required}/lightning.XXXXXX.toml")"
+test_dir_repl="$(dumpling_sed_replacement "$DUMPLING_TEST_DIR")"
+: "${DUMPLING_TARGET_PD_ADDR:?DUMPLING_TARGET_PD_ADDR is required}"
+
+# Dumpling cases keep legacy local paths and target ports in their checked-in
+# configs. Rewrite only the temporary copy so the original case fixtures stay
+# shared with the non-ultra integration tests.
+sed \
+  -e "s/\/tmp\/dumpling_test_result/${test_dir_repl}/g" \
+  -e "s/port[[:space:]]*=[[:space:]]*4000/port = ${DUMPLING_TARGET_PORT:?DUMPLING_TARGET_PORT is required}/g" \
+  -e "s/status-port[[:space:]]*=[[:space:]]*10080/status-port = ${DUMPLING_TARGET_STATUS_PORT:?DUMPLING_TARGET_STATUS_PORT is required}/g" \
+  "$conf" > "$prepared_conf"
+
+echo "[$(date)] Executing bin/tidb-lightning with $prepared_conf..."
+bin/tidb-lightning \
+  --pd-urls "$DUMPLING_TARGET_PD_ADDR" \
+  -c "$prepared_conf"
+echo "[$(date)] Executed bin/tidb-lightning"

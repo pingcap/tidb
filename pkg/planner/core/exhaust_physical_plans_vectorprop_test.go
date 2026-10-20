@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/expression"
@@ -9,6 +10,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
@@ -16,55 +18,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
-
-func TestGetPhysTopNRootVectorPropCandidate(t *testing.T) {
-	ctx := mock.NewContext()
-	ctx.GetSessionVars().LimitPushDownThreshold = 100
-
-	vec, err := types.ParseVectorFloat32(`[1,2,3]`)
-	require.NoError(t, err)
-
-	vecCol := &expression.Column{
-		UniqueID: 1,
-		ID:       1,
-		RetType:  types.NewFieldType(mysql.TypeTiDBVectorFloat32),
-	}
-	vecConst := &expression.Constant{
-		Value:   types.NewVectorFloat32Datum(vec),
-		RetType: types.NewFieldType(mysql.TypeTiDBVectorFloat32),
-	}
-	distFn := expression.NewFunctionInternal(ctx, ast.VecCosineDistance, types.NewFieldType(mysql.TypeFloat), vecCol, vecConst)
-
-	ds := logicalop.DataSource{}.Init(ctx, 0)
-	ds.TableInfo = &model.TableInfo{TableCacheStatusType: model.TableCacheStatusDisable}
-	ds.PossibleAccessPaths = []*util.AccessPath{{StoreType: kv.TiKV}}
-	ds.SetSchema(expression.NewSchema(vecCol))
-	ds.PushedDownConds = nil
-
-	lt := logicalop.LogicalTopN{
-		ByItems: []*util.ByItems{{Expr: distFn}},
-		Count:   1,
-	}.Init(ctx, 0)
-	lt.SetSchema(expression.NewSchema(vecCol))
-	lt.SetChildren(ds)
-
-	require.True(t, pushLimitOrTopNForcibly(lt, false))
-
-	plans := getPhysTopN(lt, &property.PhysicalProperty{})
-	found := false
-	for _, p := range plans {
-		topN, ok := p.(*PhysicalTopN)
-		if !ok {
-			continue
-		}
-		childProp := topN.GetChildReqProps(0)
-		if childProp.TaskTp == property.RootTaskType && childProp.VectorProp.VectorHelper != nil {
-			require.Equal(t, uint64(1), childProp.VectorProp.TopK)
-			found = true
-		}
-	}
-	require.True(t, found, "expect RootTaskType + VectorProp candidate")
-}
 
 func TestGetPhysTopNRootVectorPropCandidateFromProjection(t *testing.T) {
 	ctx := mock.NewContext()
@@ -78,6 +31,10 @@ func TestGetPhysTopNRootVectorPropCandidateFromProjection(t *testing.T) {
 		ID:       1,
 		RetType:  types.NewFieldType(mysql.TypeTiDBVectorFloat32),
 	}
+	vecColInfo := &model.ColumnInfo{
+		ID:        vecCol.ID,
+		FieldType: *vecCol.RetType,
+	}
 	vecConst := &expression.Constant{
 		Value:   types.NewVectorFloat32Datum(vec),
 		RetType: types.NewFieldType(mysql.TypeTiDBVectorFloat32),
@@ -85,8 +42,22 @@ func TestGetPhysTopNRootVectorPropCandidateFromProjection(t *testing.T) {
 	distFn := expression.NewFunctionInternal(ctx, ast.VecCosineDistance, types.NewFieldType(mysql.TypeFloat), vecCol, vecConst)
 
 	ds := logicalop.DataSource{}.Init(ctx, 0)
-	ds.TableInfo = &model.TableInfo{TableCacheStatusType: model.TableCacheStatusDisable}
-	ds.PossibleAccessPaths = []*util.AccessPath{{StoreType: kv.TiKV}}
+	ds.TableInfo = &model.TableInfo{
+		TableCacheStatusType: model.TableCacheStatusDisable,
+		Columns:              []*model.ColumnInfo{vecColInfo},
+	}
+	ds.PossibleAccessPaths = []*util.AccessPath{{
+		StoreType: kv.TiKV,
+		Index: &model.IndexInfo{
+			Tp: pmodel.IndexTypeSPFresh,
+			VectorInfo: &model.VectorIndexInfo{
+				Kind:           model.VectorIndexKindSPFresh,
+				Dimension:      3,
+				DistanceMetric: model.DistanceMetricCosine,
+			},
+			Columns: []*model.IndexColumn{{Offset: 0}},
+		},
+	}}
 	ds.SetSchema(expression.NewSchema(vecCol))
 	ds.PushedDownConds = nil
 
@@ -171,7 +142,7 @@ func TestGetPhysTopNRootVectorPropCandidateRespectsLimitToCop(t *testing.T) {
 	}
 }
 
-func TestGetPhysTopNRootVectorPropCandidateRejectsAllDataSourceFilters(t *testing.T) {
+func TestGetPhysTopNRootVectorPropCandidateRejectsFiltersWithoutSPFreshPath(t *testing.T) {
 	ctx := mock.NewContext()
 	ctx.GetSessionVars().LimitPushDownThreshold = 100
 
@@ -221,9 +192,89 @@ func TestGetPhysTopNRootVectorPropCandidateRejectsAllDataSourceFilters(t *testin
 		}
 		childProp := topN.GetChildReqProps(0)
 		if childProp.TaskTp == property.RootTaskType && childProp.VectorProp.VectorHelper != nil {
-			t.Fatalf("unexpected RootTaskType + VectorProp candidate when DataSource has filters")
+			t.Fatalf("unexpected RootTaskType + VectorProp candidate when filters have no matching SPFresh path")
 		}
 	}
+}
+
+func TestGetPhysTopNFilteredSPFreshOnlyBuildsRootVectorProp(t *testing.T) {
+	ctx := MockContext()
+	ctx.GetSessionVars().LimitPushDownThreshold = 100
+
+	vec, err := types.ParseVectorFloat32(`[1,2,3]`)
+	require.NoError(t, err)
+
+	vecCol := &expression.Column{
+		UniqueID: 1,
+		ID:       1,
+		RetType:  types.NewFieldType(mysql.TypeTiDBVectorFloat32),
+	}
+	idCol := &expression.Column{
+		UniqueID: 2,
+		ID:       2,
+		RetType:  types.NewFieldType(mysql.TypeLonglong),
+	}
+	vecConst := &expression.Constant{
+		Value:   types.NewVectorFloat32Datum(vec),
+		RetType: types.NewFieldType(mysql.TypeTiDBVectorFloat32),
+	}
+	idConst := &expression.Constant{
+		Value:   types.NewIntDatum(1),
+		RetType: types.NewFieldType(mysql.TypeLonglong),
+	}
+	distFn := expression.NewFunctionInternal(ctx, ast.VecCosineDistance, types.NewFieldType(mysql.TypeFloat), vecCol, vecConst)
+	filter := expression.NewFunctionInternal(ctx, ast.GT, types.NewFieldType(mysql.TypeTiny), idCol, idConst)
+
+	ds := logicalop.DataSource{}.Init(ctx, 0)
+	ds.TableInfo = &model.TableInfo{
+		TableCacheStatusType: model.TableCacheStatusDisable,
+		Columns: []*model.ColumnInfo{
+			{ID: vecCol.ID, FieldType: *types.NewFieldType(mysql.TypeTiDBVectorFloat32)},
+			{ID: idCol.ID, FieldType: *types.NewFieldType(mysql.TypeLonglong)},
+		},
+	}
+	ds.PossibleAccessPaths = []*util.AccessPath{{
+		StoreType: kv.TiKV,
+		Index: &model.IndexInfo{
+			Tp: pmodel.IndexTypeSPFresh,
+			VectorInfo: &model.VectorIndexInfo{
+				Kind:            model.VectorIndexKindSPFresh,
+				Dimension:       3,
+				DistanceMetric:  model.DistanceMetricCosine,
+				StoredColumnIDs: []int64{idCol.ID},
+			},
+			Columns: []*model.IndexColumn{{Offset: 0}},
+		},
+	}}
+	ds.SetSchema(expression.NewSchema(vecCol, idCol))
+	ds.AllConds = []expression.Expression{filter}
+
+	lt := logicalop.LogicalTopN{
+		ByItems: []*util.ByItems{{Expr: distFn}},
+		Count:   1,
+	}.Init(ctx, 0)
+	lt.SetSchema(expression.NewSchema(vecCol, idCol))
+	lt.SetChildren(ds)
+
+	plans := getPhysTopN(lt, &property.PhysicalProperty{})
+	foundRoot := false
+	for _, p := range plans {
+		topN, ok := p.(*PhysicalTopN)
+		if !ok {
+			continue
+		}
+		childProp := topN.GetChildReqProps(0)
+		if childProp.VectorProp.VectorHelper == nil {
+			continue
+		}
+		switch childProp.TaskTp {
+		case property.RootTaskType:
+			foundRoot = true
+		case property.MppTaskType:
+			t.Fatal("unexpected MPP VectorProp candidate for a SPFresh-only filter")
+		}
+	}
+	require.True(t, foundRoot, "expect filtered SPFresh RootTask VectorProp candidate")
 }
 
 func TestGetPhysLimitVectorPropRequiresSPFreshPath(t *testing.T) {
@@ -287,6 +338,84 @@ func TestGetPhysLimitVectorPropRequiresSPFreshPath(t *testing.T) {
 	require.Equal(t, property.RootTaskType, childProp.TaskTp)
 	require.NotNil(t, childProp.VectorProp.VectorHelper)
 	require.Equal(t, uint64(1), childProp.VectorProp.TopK)
+}
+
+func TestSPFreshVectorPropCandidateAdmission(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.GetSessionVars().LimitPushDownThreshold = 100
+
+	vec, err := types.ParseVectorFloat32(`[1,2,3]`)
+	require.NoError(t, err)
+	vecColInfo := &model.ColumnInfo{ID: 1, FieldType: *types.NewFieldType(mysql.TypeTiDBVectorFloat32)}
+	vecCol := &expression.Column{UniqueID: 1, ID: vecColInfo.ID, RetType: types.NewFieldType(mysql.TypeTiDBVectorFloat32)}
+	vecConst := &expression.Constant{Value: types.NewVectorFloat32Datum(vec), RetType: types.NewFieldType(mysql.TypeTiDBVectorFloat32)}
+	distFn := expression.NewFunctionInternal(ctx, ast.VecCosineDistance, types.NewFieldType(mysql.TypeFloat), vecCol, vecConst)
+	ds := logicalop.DataSource{}.Init(ctx, 0)
+	ds.TableInfo = &model.TableInfo{TableCacheStatusType: model.TableCacheStatusDisable, Columns: []*model.ColumnInfo{vecColInfo}}
+	vectorPath := &util.AccessPath{
+		StoreType: kv.TiKV,
+		Index: &model.IndexInfo{
+			Tp:         pmodel.IndexTypeSPFresh,
+			VectorInfo: &model.VectorIndexInfo{Kind: model.VectorIndexKindSPFresh, Dimension: 3, DistanceMetric: model.DistanceMetricCosine},
+			Columns:    []*model.IndexColumn{{Offset: 0}},
+		},
+	}
+	ds.PossibleAccessPaths = []*util.AccessPath{vectorPath}
+	ds.SetSchema(expression.NewSchema(vecCol))
+
+	hasRootVectorProp := func(plans []base.PhysicalPlan) (bool, uint64) {
+		for _, plan := range plans {
+			childProp := plan.GetChildReqProps(0)
+			if childProp.TaskTp == property.RootTaskType && childProp.VectorProp.VectorHelper != nil {
+				return true, childProp.VectorProp.TopK
+			}
+		}
+		return false, 0
+	}
+
+	for _, tc := range []struct {
+		name           string
+		count          uint64
+		offset         uint64
+		partitioned    bool
+		withoutSPFresh bool
+		want           bool
+		wantTopK       uint64
+	}{
+		{name: "atLimit", count: maxSPFreshTopK, want: true, wantTopK: maxSPFreshTopK},
+		{name: "limitWithOffsetAtLimit", count: 192, offset: 8000, want: true, wantTopK: maxSPFreshTopK},
+		{name: "overLimit", count: maxSPFreshTopK + 1},
+		{name: "zeroCount", count: 0},
+		{name: "overflow", count: 2, offset: math.MaxUint64},
+		{name: "partitioned", count: 1, partitioned: true},
+		{name: "withoutSPFreshPath", count: 1, withoutSPFresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.withoutSPFresh {
+				ds.PossibleAccessPaths = []*util.AccessPath{{StoreType: kv.TiKV}}
+			} else {
+				ds.PossibleAccessPaths = []*util.AccessPath{vectorPath}
+			}
+			lt := logicalop.LogicalTopN{ByItems: []*util.ByItems{{Expr: distFn}}, Count: tc.count, Offset: tc.offset}.Init(ctx, 0)
+			if tc.partitioned {
+				lt.PartitionBy = []property.SortItem{{Col: vecCol}}
+			}
+			lt.SetSchema(expression.NewSchema(vecCol))
+			lt.SetChildren(ds)
+
+			topNFound, topNTopK := hasRootVectorProp(getPhysTopN(lt, &property.PhysicalProperty{}))
+			require.Equal(t, tc.want, topNFound)
+			if tc.want {
+				require.Equal(t, tc.wantTopK, topNTopK)
+			}
+
+			limitFound, limitTopK := hasRootVectorProp(getPhysLimits(lt, &property.PhysicalProperty{}))
+			require.Equal(t, tc.want, limitFound)
+			if tc.want {
+				require.Equal(t, tc.wantTopK, limitTopK)
+			}
+		})
+	}
 }
 
 func TestSPFreshLimitWithoutParentProjectionKeepsVectorColumn(t *testing.T) {

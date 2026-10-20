@@ -60,8 +60,8 @@ select * from information_schema.column_statistics;
 
 # TestIssue18845
 drop user if EXISTS 'user18845'@'localhost';
-CREATE USER 'user18845'@'localhost';
-connect (conn1, localhost, user18845,,information_schema);
+CREATE USER 'user18845'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
+connect (conn1, localhost, user18845, ValidPwd123!, information_schema);
 connection conn1;
 -- replace_column 1 1
 select count(*) from information_schema.columns;
@@ -99,9 +99,9 @@ set global tidb_enable_stmt_summary = default;
 set global tidb_enable_stmt_summary = 0;
 set global tidb_enable_stmt_summary = 1;
 drop user if exists user_sensitive;
-create user user_sensitive identified by '123456789';
-alter user 'user_sensitive'@'%' identified by 'abcdefg';
-set password for 'user_sensitive'@'%' = 'xyzuvw';
+create user user_sensitive identified by 'ValidPwd123!';
+alter user 'user_sensitive'@'%' identified by 'ValidPwd456!';
+set password for 'user_sensitive'@'%' = 'ValidPwd789!';
 select query_sample_text from `information_schema`.`STATEMENTS_SUMMARY` where query_sample_text like '%user_sensitive%' and (query_sample_text like 'set password%' or query_sample_text like 'create user%' or query_sample_text like 'alter user%') order by query_sample_text;
 set global tidb_enable_stmt_summary = default;
 
@@ -153,11 +153,11 @@ set global tidb_enable_stmt_summary = default;
 
 # TestInfoSchemaDeadlockPrivilege
 drop user if exists 'testuser'@'localhost', 'testuser2'@'localhost';
-create user 'testuser'@'localhost';
-create user 'testuser2'@'localhost';
+create user 'testuser'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
+create user 'testuser2'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 grant process on *.* to 'testuser2'@'localhost';
-connect (conn1, localhost, testuser,,information_schema);
-connect (conn2, localhost, testuser2,,information_schema);
+connect (conn1, localhost, testuser, ValidPwd123!, information_schema);
+connect (conn2, localhost, testuser2, ValidPwd123!, information_schema);
 connection conn1;
 -- error 1227
 select * from information_schema.deadlocks;

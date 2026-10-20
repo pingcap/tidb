@@ -48,7 +48,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/br/pkg/version/build"
 	"github.com/pingcap/tidb/lightning/pkg/importer"
-	"github.com/pingcap/tidb/lightning/pkg/web"
+	"github.com/pingcap/tidb/lightning/pkg/progress"
 	_ "github.com/pingcap/tidb/pkg/expression" // get rid of `import cycle`: just init expression.RewriteAstExpr,and called at package `backend.kv`.
 	"github.com/pingcap/tidb/pkg/lightning/backend/local"
 	"github.com/pingcap/tidb/pkg/lightning/checkpoints"
@@ -66,7 +66,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"github.com/shurcooL/httpgzip"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -219,7 +218,6 @@ func httpHandleWrapper(h http.HandlerFunc) http.HandlerFunc {
 
 func (l *Lightning) goServe(statusAddr string, realAddrWriter io.Writer) error {
 	mux := http.NewServeMux()
-	mux.Handle("/", http.RedirectHandler("/web/", http.StatusFound))
 
 	registry := l.promRegistry
 	registry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
@@ -253,17 +251,6 @@ func (l *Lightning) goServe(statusAddr string, realAddrWriter io.Writer) error {
 	mux.HandleFunc("/pause", httpHandleWrapper(handlePause))
 	mux.HandleFunc("/resume", httpHandleWrapper(handleResume))
 	mux.HandleFunc("/loglevel", httpHandleWrapper(handleLogLevel))
-
-	mux.Handle("/web/", http.StripPrefix("/web", httpgzip.FileServer(web.Res, httpgzip.FileServerOptions{
-		IndexHTML: true,
-		ServeError: func(w http.ResponseWriter, req *http.Request, err error) {
-			if os.IsNotExist(err) && !strings.Contains(req.URL.Path, ".") {
-				http.Redirect(w, req, "/web/", http.StatusFound)
-			} else {
-				httpgzip.NonSpecific(w, req, err)
-			}
-		},
-	})))
 
 	listener, err := net.Listen("tcp", statusAddr)
 	if err != nil {
@@ -409,27 +396,20 @@ func getKeyspaceName(db *sql.DB) (string, error) {
 		return "", nil
 	}
 
-	rows, err := db.Query("show config where Type = 'tidb' and name = 'keyspace-name'")
+	const query = "SELECT @@tidb_config"
+	var tidbConfigBytes []byte
+	err := db.QueryRow(query).Scan(&tidbConfigBytes)
 	if err != nil {
 		return "", err
 	}
-	//nolint: errcheck
-	defer rows.Close()
 
-	var (
-		_type     string
-		_instance string
-		_name     string
-		value     string
-	)
-	if rows.Next() {
-		err = rows.Scan(&_type, &_instance, &_name, &value)
-		if err != nil {
-			return "", err
-		}
+	var tidbConfig struct {
+		KeyspaceName string `json:"keyspace-name"`
 	}
-
-	return value, rows.Err()
+	if err = json.Unmarshal(tidbConfigBytes, &tidbConfig); err != nil {
+		return "", err
+	}
+	return tidbConfig.KeyspaceName, nil
 }
 
 func (l *Lightning) run(taskCtx context.Context, taskCfg *config.Config, o *options) (err error) {
@@ -458,14 +438,14 @@ func (l *Lightning) run(taskCtx context.Context, taskCfg *config.Config, o *opti
 	l.cancel = cancel
 	l.curTask = taskCfg
 	l.cancelLock.Unlock()
-	web.BroadcastStartTask()
+	progress.BroadcastStartTask()
 
 	defer func() {
 		cancel()
 		l.cancelLock.Lock()
 		l.cancel = nil
 		l.cancelLock.Unlock()
-		web.BroadcastEndTask(err)
+		progress.BroadcastEndTask(err)
 	}()
 
 	failpoint.Inject("SkipRunTask", func() {
@@ -557,7 +537,7 @@ func (l *Lightning) run(taskCtx context.Context, taskCfg *config.Config, o *opti
 	}
 
 	dbMetas := mdl.GetDatabases()
-	web.BroadcastInitProgress(dbMetas)
+	progress.BroadcastInitProgress(dbMetas)
 
 	// db is only not nil in unit test
 	db := o.db
@@ -574,18 +554,8 @@ func (l *Lightning) run(taskCtx context.Context, taskCfg *config.Config, o *opti
 		keyspaceName = taskCfg.TikvImporter.KeyspaceName
 		if keyspaceName == "" {
 			keyspaceName, err = getKeyspaceName(db)
-			if err != nil && common.IsAccessDeniedNeedConfigPrivilegeError(err) {
-				// if the cluster is not multitenant we don't really need to know about the keyspace.
-				// since the doc does not say we require CONFIG privilege,
-				// spelling out the Access Denied error just confuses the users.
-				// hide such allowed errors unless log level is DEBUG.
-				o.logger.Info("keyspace is unspecified and target user has no config privilege, assuming dedicated cluster")
-				if o.logger.Level() > zapcore.DebugLevel {
-					err = nil
-				}
-			}
 			if err != nil {
-				o.logger.Warn("unable to get keyspace name, lightning will use empty keyspace name", zap.Error(err))
+				return errors.Annotate(err, "failed to get keyspace name")
 			}
 		}
 		o.logger.Info("acquired keyspace name", zap.String("keyspaceName", keyspaceName))
@@ -888,7 +858,7 @@ func writeBytesCompressed(w http.ResponseWriter, req *http.Request, b []byte) {
 
 func handleProgressTask(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	res, err := web.MarshalTaskProgress()
+	res, err := progress.MarshalTaskProgress()
 	if err == nil {
 		writeBytesCompressed(w, req, res)
 	} else {
@@ -900,7 +870,7 @@ func handleProgressTask(w http.ResponseWriter, req *http.Request) {
 func handleProgressTable(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	tableName := req.URL.Query().Get("t")
-	res, err := web.MarshalTableCheckpoints(tableName)
+	res, err := progress.MarshalTableCheckpoints(tableName)
 	if err == nil {
 		writeBytesCompressed(w, req, res)
 	} else {

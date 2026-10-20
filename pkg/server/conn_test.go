@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/server/internal"
 	"github.com/pingcap/tidb/pkg/server/internal/handshake"
 	"github.com/pingcap/tidb/pkg/server/internal/parse"
@@ -280,6 +281,11 @@ func TestIssue1768(t *testing.T) {
 
 func TestInitialHandshake(t *testing.T) {
 	store := testkit.CreateMockStore(t)
+	originalEnableEAL := variable.EnableEAL.Load()
+	variable.EnableEAL.Store(false)
+	t.Cleanup(func() {
+		variable.EnableEAL.Store(originalEnableEAL)
+	})
 
 	var outBuffer bytes.Buffer
 	cfg := serverutil.NewTestConfig()
@@ -318,6 +324,17 @@ func TestInitialHandshake(t *testing.T) {
 	expected.WriteString("mysql_native_password")                                                        // Authentication Plugin
 	expected.WriteByte(0x00)                                                                             // NULL
 	require.Equal(t, expected.Bytes(), outBuffer.Bytes()[4:])
+
+	outBuffer.Reset()
+	cc.pkt = internal.NewPacketIOForTest(bufio.NewWriter(&outBuffer))
+	variable.EnableEAL.Store(true)
+	require.NoError(t, cc.writeInitialHandshake(context.TODO()))
+	handshake := outBuffer.Bytes()[4:]
+	version := handshake[1:]
+	versionEnd := bytes.IndexByte(version, 0)
+	require.NotEqual(t, -1, versionEnd)
+	require.Equal(t, mysql.ServerEALVersion, string(version[:versionEnd]))
+	require.Equal(t, 1, bytes.Count(version[:versionEnd], []byte("平凯数据库企业版软件V9.1")))
 }
 
 type dispatchInput struct {
@@ -1600,6 +1617,56 @@ func TestChangeUserAuth(t *testing.T) {
 	err = cc.handleChangeUser(ctx, data)
 	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch"))
 	require.EqualError(t, err, t.Name())
+	require.Same(t, tc, cc.getCtx())
+	require.Equal(t, "root", cc.user)
+}
+
+func TestChangeUserAuthFailureRestoresOldSession(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port = 0
+	cfg.Status.StatusPort = 0
+
+	drv := NewTiDBDriver(store)
+	srv, err := NewServer(cfg, drv)
+	require.NoError(t, err)
+	defer srv.Close()
+
+	cc := &clientConn{
+		connectionID: 1,
+		alloc:        arena.NewAllocator(1024),
+		chunkAlloc:   chunk.NewAllocator(),
+		peerHost:     "localhost",
+		collation:    mysql.DefaultCollationID,
+		capability:   mysql.ClientProtocol41,
+		pkt:          internal.NewPacketIOForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		server:       srv,
+		user:         "root",
+		dbname:       "old_db",
+	}
+	se, err := session.CreateSession4Test(store)
+	require.NoError(t, err)
+	require.NoError(t, se.Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	tc := &TiDBContext{
+		Session: se,
+		stmts:   make(map[int]*TiDBStatement),
+	}
+	cc.SetCtx(tc)
+
+	data := []byte{}
+	data = append(data, "missing_user"...)
+	data = append(data, 0)
+	data = append(data, 0)
+	data = append(data, "new_db"...)
+	data = append(data, 0)
+	data = append(data, 0, 0)
+	err = cc.handleChangeUser(context.Background(), data)
+	require.Error(t, err)
+	require.Same(t, tc, cc.getCtx())
+	require.Equal(t, "root", cc.user)
+	require.Equal(t, "old_db", cc.dbname)
+	require.Equal(t, "root", cc.ctx.GetSessionVars().User.Username)
 }
 
 func TestAuthPlugin2(t *testing.T) {
@@ -2245,4 +2312,53 @@ func TestIssue54335(t *testing.T) {
 		// Test with -race
 		_ = cc.handleQuery(context.Background(), "select /*+ MAX_EXECUTION_TIME(1)*/  * FROM testTable2;")
 	}
+}
+
+func TestChangeUserResourceGroupCounter(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	metrics.ConnGauge.Reset()
+
+	metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName).Inc()
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create resource group rg_test RU_PER_SEC = 1000")
+	tk.MustExec("set resource group rg_test")
+	require.Equal(t, 0.0, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName)))
+	require.Equal(t, 1.0, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues("rg_test")))
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	cc := &clientConn{
+		connectionID: 1,
+		server:       srv,
+		pkt:          internal.NewPacketIOForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		collation:    mysql.DefaultCollationID,
+		peerHost:     "localhost",
+		alloc:        arena.NewAllocator(512),
+		chunkAlloc:   chunk.NewAllocator(),
+		capability:   mysql.ClientProtocol41,
+		user:         "root",
+	}
+	oldCtx := &TiDBContext{Session: tk.Session()}
+	cc.SetCtx(oldCtx)
+
+	changeUserData := func(user string) []byte {
+		data := append([]byte(user), 0, 0)
+		data = append(data, []byte("test")...)
+		return append(data, 0, 0, 0)
+	}
+
+	err = cc.handleChangeUser(context.Background(), changeUserData("missing_user"))
+	require.Error(t, err)
+	require.Same(t, oldCtx, cc.getCtx())
+	require.Equal(t, 0.0, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName)))
+	require.Equal(t, 1.0, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues("rg_test")))
+
+	require.NoError(t, cc.handleChangeUser(context.Background(), changeUserData("root")))
+	require.Equal(t, 1.0, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName)))
+	require.Equal(t, 0.0, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues("rg_test")))
 }

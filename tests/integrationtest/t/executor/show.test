@@ -367,9 +367,9 @@ SHOW COLLATION LIKE 'utf8mb4_bi%';
 drop user if exists 'show';
 drop database if exists AAAA;
 drop database if exists BBBB;
-create user 'show'@'%';
+create user 'show'@'%' identified with 'mysql_native_password' by 'ValidPwd123!';
 
-connect (conn1, localhost, show,,);
+connect (conn1, localhost, show, ValidPwd123!,);
 show databases;
 
 connection default;

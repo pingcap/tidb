@@ -1,3 +1,12 @@
+set @privileges_orig_validate_password_enable = @@global.validate_password.enable;
+set @privileges_orig_default_authentication_plugin = @@global.default_authentication_plugin;
+set @privileges_orig_password_history = @@global.password_history;
+set @privileges_orig_password_reuse_interval = @@global.password_reuse_interval;
+set global validate_password.enable = off;
+set global default_authentication_plugin = 'mysql_native_password';
+set global password_history = 0;
+set global password_reuse_interval = 0;
+
 # TestSelectViewSecurity
 CREATE TABLE viewsecurity(c int);
 CREATE USER 'selectusr'@'localhost';
@@ -922,3 +931,8 @@ set global sql_require_primary_key = 0;
 connection default;
 drop user test_permission@'%';
 disconnect test_conn;
+
+set global validate_password.enable = @privileges_orig_validate_password_enable;
+set global default_authentication_plugin = @privileges_orig_default_authentication_plugin;
+set global password_history = @privileges_orig_password_history;
+set global password_reuse_interval = @privileges_orig_password_reuse_interval;

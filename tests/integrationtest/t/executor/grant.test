@@ -1,3 +1,8 @@
+set @grant_orig_validate_password_enable = @@global.validate_password.enable;
+set @grant_orig_default_authentication_plugin = @@global.default_authentication_plugin;
+set global validate_password.enable = off;
+set global default_authentication_plugin = 'mysql_native_password';
+
 # TestWithGrantOption
 drop user if exists 'testWithGrant'@'localhost';
 CREATE USER 'testWithGrant'@'localhost' IDENTIFIED BY '123';
@@ -79,7 +84,7 @@ drop table executor__grant.testatomic;
 
 # TestIssue2654
 DROP USER IF EXISTS 'test'@'%';
-CREATE USER 'test'@'%' IDENTIFIED BY 'test';
+CREATE USER 'test'@'%' IDENTIFIED BY 'test_password';
 GRANT SELECT ON executor__grant.* to 'test';
 SELECT user,host FROM mysql.user WHERE user='test' and host='%';
 
@@ -290,3 +295,5 @@ DROP USER u29268;
 DROP DATABASE IF EXISTS d29268;
 use executor__grant;
 
+set global validate_password.enable = @grant_orig_validate_password_enable;
+set global default_authentication_plugin = @grant_orig_default_authentication_plugin;

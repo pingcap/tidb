@@ -55,11 +55,6 @@ import (
 // PlanCounterDisabled is the default value of PlanCounterTp, indicating that optimizer needn't force a plan.
 var PlanCounterDisabled base.PlanCounterTp = -1
 
-const (
-	spfreshVectorIndexStaleReadWarning   = "SPFresh search does not support specified read timestamp"
-	spfreshVectorIndexExplicitTxnWarning = "SPFresh search does not support repeatable reads in explicit transactions"
-)
-
 // GetPropByOrderByItems will check if this sort property can be pushed or not. In order to simplify the problem, we only
 // consider the case that all expression are columns.
 func GetPropByOrderByItems(items []*util.ByItems) (*property.PhysicalProperty, bool) {
@@ -886,18 +881,7 @@ func isMatchProp(ds *logicalop.DataSource, path *util.AccessPath, prop *property
 		return false
 	}
 	if prop.VectorProp.VectorHelper != nil && path.Index != nil && path.Index.VectorInfo != nil {
-		if path.Index == nil || path.Index.VectorInfo == nil {
-			return false
-		}
-		if ds.TableInfo.Columns[path.Index.Columns[0].Offset].ID != prop.VectorProp.Column.ID {
-			return false
-		}
-
-		distanceMetric, ok := model.VectorIndexDistanceMetricByFnName(path.Index.VectorInfo.Kind, prop.VectorProp.DistanceFnName.L)
-		if !ok || distanceMetric != path.Index.VectorInfo.DistanceMetric {
-			return false
-		}
-		return true
+		return vectorHelperMatchesIndex(ds.TableInfo, path.Index, prop.VectorProp.VectorHelper)
 	}
 	var isMatchProp bool
 	if path.IsIntHandlePath {
@@ -2216,41 +2200,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	// SPFresh vector index is not a normal KV index. It must not be used as a regular IndexScan.
 	// The proper read path is a RootTask-only executor calling /spfresh/search.
 	if candidate.path.Index != nil && candidate.path.Index.IsSPFreshIndex() {
-		if prop.VectorProp.VectorHelper == nil {
-			return base.InvalidTask, nil
-		}
-		if !candidate.isMatchProp {
-			return base.InvalidTask, nil
-		}
-		if prop.TaskTp != property.RootTaskType {
-			return base.InvalidTask, nil
-		}
-		if !config.EnableRemoteBackend() {
-			return base.InvalidTask, nil
-		}
-		// Reject any filters for now.
-		if hasDataSourceFilters(ds) {
-			return base.InvalidTask, nil
-		}
-		appendSPFreshVectorIndexReadWarnings(ds.SCtx())
-
-		stats := util.DeriveLimitStats(ds.StatsInfo(), float64(prop.VectorProp.TopK))
-		scan := PhysicalSPFreshVectorScan{
-			Table:            ds.TableInfo,
-			Columns:          util.CloneColInfos(ds.Columns),
-			DBName:           ds.DBName,
-			TableAsName:      ds.TableAsName,
-			Index:            candidate.path.Index,
-			TopK:             prop.VectorProp.TopK,
-			QueryVec:         prop.VectorProp.Vec,
-			isPartition:      ds.PartitionDefIdx != nil,
-			physicalTableID:  ds.PhysicalTableID,
-			SPFreshQueryInfo: &struct{}{},
-		}.Init(ds.SCtx(), stats, ds.QueryBlockOffset())
-		scan.SetSchema(ds.Schema().Clone())
-		rt := &RootTask{}
-		rt.SetPlan(scan)
-		return rt, nil
+		return convertToSPFreshVectorScan(ds, prop, candidate)
 	}
 	if candidate.path.Index.MVIndex {
 		// MVIndex is special since different index rows may return the same _row_id and this can break some assumptions of IndexReader.
@@ -2380,29 +2330,6 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		return base.InvalidTask, nil
 	}
 	return task, nil
-}
-
-func appendSPFreshVectorIndexReadWarnings(ctx base.PlanContext) {
-	sessionVars := ctx.GetSessionVars()
-	if sessionVars.StmtCtx.IsStaleness ||
-		sessionVars.TxnCtx.IsStaleness ||
-		sessionVars.SnapshotTS != 0 ||
-		sessionVars.TxnReadTS.PeakTxnReadTS() != 0 {
-		appendSPFreshVectorIndexWarning(ctx, spfreshVectorIndexStaleReadWarning)
-	}
-	if !sessionVars.IsAutocommit() || sessionVars.InTxn() || sessionVars.TxnCtx.IsExplicit {
-		appendSPFreshVectorIndexWarning(ctx, spfreshVectorIndexExplicitTxnWarning)
-	}
-}
-
-func appendSPFreshVectorIndexWarning(ctx base.PlanContext, warning string) {
-	stmtCtx := ctx.GetSessionVars().StmtCtx
-	for _, warn := range stmtCtx.GetWarnings() {
-		if warn.Err.Error() == warning {
-			return
-		}
-	}
-	stmtCtx.AppendWarning(errors.NewNoStackError(warning))
 }
 
 func (is *PhysicalIndexScan) getScanRowSize() float64 {
@@ -2800,8 +2727,16 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 			if prop.VectorProp.TopK > math.MaxUint32 {
 				return base.InvalidTask, nil
 			}
+			vectorColumnID, err := model.VectorIndexColumnID(ts.Table, candidate.path.Index)
+			if err != nil {
+				return base.InvalidTask, nil
+			}
+			vectorColumn := ts.Table.FindColumnByID(vectorColumnID)
+			if vectorColumn == nil {
+				return base.InvalidTask, nil
+			}
 			// Only the corresponding index can generate a valid task.
-			intest.Assert(ts.Table.Columns[candidate.path.Index.Columns[0].Offset].ID == prop.VectorProp.Column.ID, "The passed vector column is not matched with the index")
+			intest.Assert(vectorColumnID == prop.VectorProp.Column.ID, "The passed vector column is not matched with the index")
 			distanceMetric, ok := model.VectorIndexDistanceMetricByFnName(candidate.path.Index.VectorInfo.Kind, prop.VectorProp.DistanceFnName.L)
 			if !ok {
 				return base.InvalidTask, nil
@@ -2815,7 +2750,7 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 					QueryType:      tipb.ANNQueryType_OrderBy,
 					DistanceMetric: tipb.VectorDistanceMetric(distanceMetricPB),
 					TopK:           uint32(prop.VectorProp.TopK),
-					ColumnName:     ts.Table.Columns[candidate.path.Index.Columns[0].Offset].Name.L,
+					ColumnName:     vectorColumn.Name.L,
 					IndexId:        candidate.path.Index.ID,
 					RefVecF32:      prop.VectorProp.Vec.ZeroCopySerialize(),
 					Column:         *tidbutil.ColumnToProto(prop.VectorProp.Column.ToInfo(), true, false),

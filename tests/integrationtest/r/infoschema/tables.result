@@ -95,7 +95,7 @@ c_varchar_default_with_case	cUrrent_tImestamp
 select * from information_schema.column_statistics;
 SCHEMA_NAME	TABLE_NAME	COLUMN_NAME	HISTOGRAM
 drop user if EXISTS 'user18845'@'localhost';
-CREATE USER 'user18845'@'localhost';
+CREATE USER 'user18845'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 select count(*) from information_schema.columns;
 count(*)
 1
@@ -134,9 +134,9 @@ set global tidb_enable_stmt_summary = default;
 set global tidb_enable_stmt_summary = 0;
 set global tidb_enable_stmt_summary = 1;
 drop user if exists user_sensitive;
-create user user_sensitive identified by '123456789';
-alter user 'user_sensitive'@'%' identified by 'abcdefg';
-set password for 'user_sensitive'@'%' = 'xyzuvw';
+create user user_sensitive identified by 'ValidPwd123!';
+alter user 'user_sensitive'@'%' identified by 'ValidPwd456!';
+set password for 'user_sensitive'@'%' = 'ValidPwd789!';
 select query_sample_text from `information_schema`.`STATEMENTS_SUMMARY` where query_sample_text like '%user_sensitive%' and (query_sample_text like 'set password%' or query_sample_text like 'create user%' or query_sample_text like 'alter user%') order by query_sample_text;
 query_sample_text
 alter user {user_sensitive@% password = ***}
@@ -213,8 +213,8 @@ plan_cache_hits >= 3	plan_in_cache
 set tidb_enable_prepared_plan_cache = default;
 set global tidb_enable_stmt_summary = default;
 drop user if exists 'testuser'@'localhost', 'testuser2'@'localhost';
-create user 'testuser'@'localhost';
-create user 'testuser2'@'localhost';
+create user 'testuser'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
+create user 'testuser2'@'localhost' identified with 'mysql_native_password' by 'ValidPwd123!';
 grant process on *.* to 'testuser2'@'localhost';
 select * from information_schema.deadlocks;
 Error 1227 (42000): Access denied; you need (at least one of) the PROCESS privilege(s) for this operation
@@ -237,7 +237,7 @@ VARIABLE_NAME	VARIABLE_SCOPE	DEFAULT_VALUE	CURRENT_VALUE	MIN_VALUE	MAX_VALUE	POS
 tidb_txn_mode	SESSION,GLOBAL	pessimistic	pessimistic	NULL	NULL	pessimistic,optimistic	NO
 SELECT * FROM variables_info WHERE variable_name = 'max_connections' AND is_noop='NO';
 VARIABLE_NAME	VARIABLE_SCOPE	DEFAULT_VALUE	CURRENT_VALUE	MIN_VALUE	MAX_VALUE	POSSIBLE_VALUES	IS_NOOP
-max_connections	INSTANCE	0	0	0	100000	NULL	NO
+max_connections	INSTANCE	5000	5000	0	100000	NULL	NO
 SELECT * FROM variables_info WHERE variable_name = 'tidb_checksum_table_concurrency';
 VARIABLE_NAME	VARIABLE_SCOPE	DEFAULT_VALUE	CURRENT_VALUE	MIN_VALUE	MAX_VALUE	POSSIBLE_VALUES	IS_NOOP
 tidb_checksum_table_concurrency	SESSION	4	4	1	256	NULL	NO

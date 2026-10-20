@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -28,12 +29,120 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/pd/client/errs"
 	pdhttp "github.com/tikv/pd/client/http"
 )
 
 var schedulerName = "balance-range-scheduler"
+
+func encodeTableRegionRange(regionCodec tikv.Codec, physicalID int64) *pdhttp.KeyRange {
+	startKey, endKey := regionCodec.EncodeRegionRange(
+		tablecodec.GenTablePrefix(physicalID), tablecodec.GenTablePrefix(physicalID+1))
+	return pdhttp.NewKeyRange(startKey, endKey)
+}
+
+func buildTableRegionKeyRanges(regionCodec tikv.Codec, physicalIDs []int64) []*pdhttp.KeyRange {
+	slices.Sort(physicalIDs)
+	ranges := make([]*pdhttp.KeyRange, 0, len(physicalIDs))
+	for i, pid := range physicalIDs {
+		if i == 0 || physicalIDs[i] != physicalIDs[i-1]+1 {
+			ranges = append(ranges, encodeTableRegionRange(regionCodec, pid))
+		} else {
+			ranges[len(ranges)-1].EndKey = encodeTableRegionRange(regionCodec, pid).EndKey
+		}
+	}
+	return ranges
+}
+
+func createDistributionJob(
+	ctx context.Context, alias, rule, engine, timeout string,
+	ranges []*pdhttp.KeyRange,
+) (uint64, error) {
+	input := distributionJobInput(alias, rule, engine, timeout, ranges)
+	if err := infosync.CreateSchedulerConfigWithInput(ctx, schedulerName, input); err != nil {
+		return 0, err
+	}
+	return findDistributionJobID(ctx, alias, rule, engine)
+}
+
+func distributionJobInput(
+	alias, rule, engine, timeout string, ranges []*pdhttp.KeyRange,
+) map[string]any {
+	input := map[string]any{"alias": alias, "engine": engine, "rule": rule}
+	if timeout != "" {
+		input["timeout"] = timeout
+	}
+	starts := make([]string, 0, len(ranges))
+	ends := make([]string, 0, len(ranges))
+	for _, r := range ranges {
+		start, end := r.EscapeAsUTF8Str()
+		starts = append(starts, start)
+		ends = append(ends, end)
+	}
+	input["start-key"] = strings.Join(starts, ",")
+	input["end-key"] = strings.Join(ends, ",")
+	return input
+}
+
+func findDistributionJobID(
+	ctx context.Context, alias, rule, engine string,
+) (uint64, error) {
+	config, err := infosync.GetSchedulerConfig(ctx, schedulerName)
+	if err != nil {
+		return 0, err
+	}
+	configs, ok := config.([]any)
+	if !ok {
+		return 0, errs.ErrClientProtoUnmarshal.FastGenByArgs(config)
+	}
+	var latest uint64
+	found := false
+	for _, cfg := range configs {
+		id, match, err := distributionJobID(cfg, alias, rule, engine)
+		if err != nil {
+			return 0, err
+		}
+		if match && (!found || id > latest) {
+			latest, found = id, true
+		}
+	}
+	if !found {
+		return 0, errors.Errorf(
+			"distribution job not found after creation: alias=%s rule=%s engine=%s",
+			alias, rule, engine,
+		)
+	}
+	return latest, nil
+}
+
+func distributionJobID(
+	cfg any, alias, rule, engine string,
+) (uint64, bool, error) {
+	job, ok := cfg.(map[string]any)
+	if !ok {
+		return 0, false, errs.ErrClientProtoUnmarshal.FastGenByArgs(cfg)
+	}
+	match := job["alias"] == alias && job["rule"] == rule &&
+		job["engine"] == engine && job["status"] != "finished"
+	if !match {
+		return 0, false, nil
+	}
+	switch id := job["job-id"].(type) {
+	case float64:
+		if id < 0 {
+			break
+		}
+		return uint64(id), true, nil
+	case uint64:
+		return id, true, nil
+	case int64:
+		if id >= 0 {
+			return uint64(id), true, nil
+		}
+	}
+	return 0, false, errs.ErrClientProtoUnmarshal.FastGenByArgs(job["job-id"])
+}
 
 // DistributeTableExec represents a distribute table  executor.
 type DistributeTableExec struct {
@@ -70,62 +179,14 @@ func (e *DistributeTableExec) Next(ctx context.Context, chk *chunk.Chunk) error 
 		return nil
 	}
 	e.done = true
-	err := e.distributeTable(ctx)
+	jobID, err := createDistributionJob(
+		ctx, e.getAlias(), e.rule, e.engine, e.timeout, e.keyRanges,
+	)
 	if err != nil {
 		return err
 	}
-	config, err := infosync.GetSchedulerConfig(ctx, schedulerName)
-	configs, ok := config.([]any)
-	if !ok {
-		return errs.ErrClientProtoUnmarshal.FastGenByArgs(config)
-	}
-	jobs := make([]map[string]any, 0, len(configs))
-	for _, cfg := range configs {
-		job, ok := cfg.(map[string]any)
-		if !ok {
-			return errs.ErrClientProtoUnmarshal.FastGenByArgs(cfg)
-		}
-		jobs = append(jobs, job)
-	}
-	if err != nil {
-		return err
-	}
-	alias := e.getAlias()
-	jobID := float64(-1)
-	for _, job := range jobs {
-		// PD will ensure all the alias of uncompleted job are different.
-		// PD return err if the some job alredy exist in the scheduler.
-		if job["alias"] == alias && job["engine"] == e.engine && job["rule"] == e.rule && job["status"] != "finished" {
-			id := job["job-id"].(float64)
-			if id > jobID {
-				jobID = id
-			}
-		}
-	}
-	if jobID != -1 {
-		chk.AppendUint64(0, uint64(jobID))
-	}
+	chk.AppendUint64(0, jobID)
 	return nil
-}
-
-func (e *DistributeTableExec) distributeTable(ctx context.Context) error {
-	input := make(map[string]any)
-	input["alias"] = e.getAlias()
-	input["engine"] = e.engine
-	input["rule"] = e.rule
-	if len(e.timeout) > 0 {
-		input["timeout"] = e.timeout
-	}
-	startKeys := make([]string, 0, len(e.keyRanges))
-	endKeys := make([]string, 0, len(e.keyRanges))
-	for _, r := range e.keyRanges {
-		startKey, endKey := r.EscapeAsUTF8Str()
-		startKeys = append(startKeys, startKey)
-		endKeys = append(endKeys, endKey)
-	}
-	input["start-key"] = strings.Join(startKeys, ",")
-	input["end-key"] = strings.Join(endKeys, ",")
-	return infosync.CreateSchedulerConfigWithInput(ctx, schedulerName, input)
 }
 
 func (e *DistributeTableExec) getAlias() string {
@@ -163,20 +224,7 @@ func (e *DistributeTableExec) getKeyRanges() ([]*pdhttp.KeyRange, error) {
 			}
 		}
 	}
-	slices.Sort(physicalIDs)
-
-	ranges := make([]*pdhttp.KeyRange, 0, len(physicalIDs))
-	for i, pid := range physicalIDs {
-		if i == 0 || physicalIDs[i] != physicalIDs[i-1]+1 {
-			startKey := codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid))
-			endKey := codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid+1))
-			r := pdhttp.NewKeyRange(startKey, endKey)
-			ranges = append(ranges, r)
-		} else {
-			ranges[len(ranges)-1].EndKey = codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid+1))
-		}
-	}
-	return ranges, nil
+	return buildTableRegionKeyRanges(e.Ctx().GetStore().GetCodec(), physicalIDs), nil
 }
 
 // CancelDistributionJobExec represents a cancel distribution job executor.

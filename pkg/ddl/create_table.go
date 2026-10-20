@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -273,9 +274,21 @@ var bootstrapSPFreshReadyIndexes = func(
 	if err != nil {
 		return err
 	}
+	return bootstrapSPFreshReadyIndexesWithTargets(ctx, util.InternalHTTPClient(), targets, workerAddr, tbInfo, indexIDs, baseSnapshotTS)
+}
+
+func bootstrapSPFreshReadyIndexesWithTargets(
+	ctx context.Context,
+	httpClient *http.Client,
+	targets spfreshWorkerTargets,
+	workerAddr string,
+	tbInfo *model.TableInfo,
+	indexIDs []int64,
+	baseSnapshotTS uint64,
+) error {
 	return remote.BootstrapReadySPFreshIndexes(
 		ctx,
-		util.InternalHTTPClient(),
+		httpClient,
 		workerAddr,
 		targets.clusterID,
 		targets.keyspaceID,
@@ -374,14 +387,7 @@ func collectInlineSPFreshVectorIndexes(tbInfo *model.TableInfo) []int64 {
 	if tbInfo == nil {
 		return nil
 	}
-	indexIDs := make([]int64, 0, len(tbInfo.Indices))
-	for _, idx := range tbInfo.Indices {
-		if !isSPFreshVectorIndex(idx) {
-			continue
-		}
-		indexIDs = append(indexIDs, idx.ID)
-	}
-	return indexIDs
+	return collectSPFreshIndexIDsFromIndexInfos(tbInfo.Indices)
 }
 
 func (w *worker) createTableWithForeignKeys(jobCtx *jobContext, job *model.Job, args *model.CreateTableArgs) (ver int64, err error) {

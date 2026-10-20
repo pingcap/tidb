@@ -1268,7 +1268,11 @@ func (local *Backend) executeJob(
 			errors.New("the remaining storage capacity of TiKV is less than 10%%; please increase the storage capacity of TiKV and try again"))
 	})
 	if local.ShouldCheckTiKV {
-		for _, peer := range job.region.Region.GetPeers() {
+		peers, err := local.pkdbImportPeers(ctx, job.region.Region.GetPeers())
+		if err != nil {
+			return err
+		}
+		for _, peer := range peers {
 			store, err := local.pdHTTPCli.GetStore(ctx, peer.StoreId)
 			if err != nil {
 				log.FromContext(ctx).Warn("failed to get StoreInfo from pd http api", zap.Error(err))

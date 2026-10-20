@@ -2059,7 +2059,7 @@ desc format='brief' select * from t where a < '2000-01-01';
 drop user if exists test;
 
 connect (conn1, localhost, root,,);
-create user test;
+create user test identified with 'mysql_native_password' by 'ValidPwd123!';
 --error 1046
 grant select on test1111 to test@'%';
 --error 1046

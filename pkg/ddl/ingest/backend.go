@@ -87,21 +87,6 @@ type BackendCtx interface {
 	Close()
 }
 
-// SPFreshBuildReadSummary is the read-index completion summary for one
-// SPFresh build engine.
-type SPFreshBuildReadSummary struct {
-	IndexBuildID       string
-	ReadSubtaskOrdinal int64
-	KeyspaceID         uint32
-	JobID              int64
-	PhysicalTableID    int64
-	IndexID            int64
-	BaseSnapshotTS     uint64
-	PutChunks          int64
-	PutBytes           int64
-	BuildShards        []backend.SPFreshBuildShardOwner
-}
-
 // CheckpointOperator contains the operations to checkpoints.
 type CheckpointOperator interface {
 	NextStartKey() tikv.Key
@@ -134,10 +119,7 @@ type litBackendCtx struct {
 	updateInterval        time.Duration
 	checkpointMgr         *CheckpointManager
 	remoteTaskOwnerStore  RemoteTaskOwnerStore
-	spfreshReadOrdinalSet bool
-	spfreshReadOrdinal    int64
 	spfreshBuildRoutePlan *backend.SPFreshBuildRoutePlan
-	spfreshReadSummaries  map[int64]SPFreshBuildReadSummary
 	etcdClient            *clientv3.Client
 	initTS                uint64
 	importTS              uint64

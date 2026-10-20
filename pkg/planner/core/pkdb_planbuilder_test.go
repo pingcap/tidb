@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/stretchr/testify/require"
@@ -90,7 +91,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptProtectionMode, UintValue: uint64(ast.ProtectionModeMaximumAvailability)},
 				},
 			},
-			errMsg: "DEGRADE_TIMEOUT is required when PROTECTION_MODE is MAXIMUM_AVAILABILITY",
+			errMsg: "only MAXIMUM_PROTECTION is supported",
 		},
 		{
 			name: "invalid-protection-mode",
@@ -100,7 +101,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptProtectionMode, UintValue: 3},
 				},
 			},
-			errMsg: "invalid PROTECTION_MODE value: 3, expected one of 0, 1, 2",
+			errMsg: "invalid PROTECTION_MODE value: 3, only MAXIMUM_PROTECTION is supported",
 		},
 		{
 			name: "invalid-degrade-timeout-value",
@@ -111,7 +112,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptDegradeTimeout, Value: "bad-duration"},
 				},
 			},
-			errMsg: "invalid DEGRADE_TIMEOUT value: bad-duration",
+			errMsg: "only MAXIMUM_PROTECTION is supported",
 		},
 		{
 			name: "non-positive-degrade-timeout",
@@ -122,7 +123,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptDegradeTimeout, Value: "0s"},
 				},
 			},
-			errMsg: "DEGRADE_TIMEOUT must be greater than 0",
+			errMsg: "only MAXIMUM_PROTECTION is supported",
 		},
 	}
 
@@ -167,7 +168,7 @@ func TestIllegalCreateLogReplication(t *testing.T) {
 		},
 	})
 	require.Nil(t, p)
-	require.ErrorContains(t, err, "invalid PROTECTION_MODE value: 3, expected one of 0, 1, 2")
+	require.ErrorContains(t, err, "invalid PROTECTION_MODE value: 3, only MAXIMUM_PROTECTION is supported")
 }
 
 func TestParseDegradeTimeoutOption(t *testing.T) {
@@ -260,5 +261,49 @@ func TestParseDegradeTimeoutOption(t *testing.T) {
 				require.Equal(t, tc.wantTimeoutSec, timeoutSec)
 			}
 		})
+	}
+}
+
+// TestLogReplicationSyncOnlyPlans covers the SQL support boundary before any
+// executor or remote PD operation can run. Omitted options select the supported
+// mode; workflows that can weaken protection are rejected without a plan.
+func TestLogReplicationSyncOnlyPlans(t *testing.T) {
+	b := &PlanBuilder{}
+	ctx := context.Background()
+	p, err := b.buildAdminCreateLogReplication(ctx, &ast.CreateLogReplication{Name: model.NewCIStr("dr")})
+	require.NoError(t, err)
+	require.Equal(t, ast.ProtectionModeMaximumProtection, p.(*CreateLogReplication).ProtectionMode)
+	p, err = b.buildAdminAlterLogReplication(ctx, &ast.AlterLogReplication{Name: model.NewCIStr("dr")})
+	require.NoError(t, err)
+	require.Equal(t, ast.ProtectionModeMaximumProtection, p.(*AlterLogReplication).ProtectionMode)
+	p, err = b.buildAdminPauseLogReplication(ctx, &ast.PauseLogReplication{Name: model.NewCIStr("dr")})
+	require.Nil(t, p)
+	require.ErrorContains(t, err, "is not supported")
+	p, err = b.buildAdminResumeLogReplication(ctx, &ast.ResumeLogReplication{Name: model.NewCIStr("dr")})
+	require.Nil(t, p)
+	require.ErrorContains(t, err, "is not supported")
+	source := uint64(123)
+	p, err = b.buildAdminAlterLogReplication(ctx, &ast.AlterLogReplication{Name: model.NewCIStr("dr"), NewSourceClusterID: &source})
+	require.Nil(t, p)
+	require.ErrorContains(t, err, "CHANGE SOURCE is not supported")
+}
+
+// TestLogReplicationSQLDefaults parses real SQL so omitted options cannot
+// become implicit unsupported modes between the parser and planner.
+func TestLogReplicationSQLDefaults(t *testing.T) {
+	b := &PlanBuilder{}
+	for _, suffix := range []string{"", " DETACHED", " PROTECTION_MODE=MAXIMUM_PROTECTION"} {
+		stmt, err := parser.New().ParseOneStmt("ADMIN CREATE LOG REPLICATION dr SOURCE_HOST='127.0.0.1' SOURCE_PORT=4000 SOURCE_USER='root' SOURCE_PASSWORD=''"+suffix, "", "")
+		require.NoError(t, err)
+		plan, err := b.buildAdminCreateLogReplication(context.Background(), stmt.(*ast.AdminStmt).CreateLogReplication)
+		require.NoError(t, err)
+		require.Equal(t, ast.ProtectionModeMaximumProtection, plan.(*CreateLogReplication).ProtectionMode)
+	}
+	for _, mode := range []string{"MAXIMUM_PERFORMANCE", "MAXIMUM_AVAILABILITY"} {
+		stmt, err := parser.New().ParseOneStmt("ADMIN CREATE LOG REPLICATION dr SOURCE_HOST='127.0.0.1' PROTECTION_MODE="+mode, "", "")
+		require.NoError(t, err)
+		plan, err := b.buildAdminCreateLogReplication(context.Background(), stmt.(*ast.AdminStmt).CreateLogReplication)
+		require.Nil(t, plan)
+		require.ErrorContains(t, err, "only MAXIMUM_PROTECTION is supported")
 	}
 }

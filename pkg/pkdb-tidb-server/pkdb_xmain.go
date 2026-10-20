@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -242,11 +243,27 @@ func initFlagSet(args []string) *flag.FlagSet {
 	return fset
 }
 
-// ExistSignalHandleFunc is used in fusion mode
+// ExistSignalHandleFunc is used by legacy fusion-mode callers.
+// Deprecated: use RunTiDBServerWithContext instead.
 var ExistSignalHandleFunc = func(singal os.Signal) {}
 
 // RunTiDBServer is the entry point of tidb-server in fusion mode
 func RunTiDBServer(args []string) {
+	runTiDBServer(nil, args)
+}
+
+// RunTiDBServerWithContext runs TiDB in fusion mode. Canceling ctx requests
+// graceful shutdown after the SQL listeners are ready. If ctx is canceled
+// during startup, the request takes effect when startup reaches that point.
+// The function returns after shutdown and cleanup have completed.
+func RunTiDBServerWithContext(ctx context.Context, args []string) {
+	if ctx == nil {
+		panic("RunTiDBServerWithContext requires a non-nil context")
+	}
+	runTiDBServer(ctx, args)
+}
+
+func runTiDBServer(shutdownCtx context.Context, args []string) {
 	fset := initFlagSet(args)
 	if args := fset.Args(); len(args) != 0 {
 		if args[0] == "collect-log" && len(args) > 1 {
@@ -277,6 +294,9 @@ func RunTiDBServer(args []string) {
 	setupLog()
 	// register extensions
 	audit.Register()
+	executor.GetGlobalAuditLogPathAndType = func() (string, string) {
+		return audit.GlobalLogManager.GetLogPath(), audit.GlobalLogManager.GetLogFormat()
+	}
 	memory.InitMemoryHook()
 	whitelist.Register()
 	setupExtensions()
@@ -329,8 +349,9 @@ func RunTiDBServer(args []string) {
 	}
 
 	exited := make(chan struct{})
-	if !versioninfo.TiDBXMode {
-		signal.SetupSignalHandler(func(_ os.Signal) {
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
 			svr.Close()
 			cleanup(svr, storage, dom)
 			cpuprofile.StopCPUProfiler()
@@ -338,24 +359,47 @@ func RunTiDBServer(args []string) {
 			executor.Stop()
 			close(exited)
 		})
-	} else {
-		ExistSignalHandleFunc = func(singal os.Signal) {
-			svr.Close()
-			cleanup(svr, storage, dom)
-			cpuprofile.StopCPUProfiler()
-			resourcemanager.InstanceResourceManager.Stop()
-			executor.Stop()
-			close(exited)
+	}
+	if shutdownCtx == nil {
+		if !versioninfo.TiDBXMode {
+			signal.SetupSignalHandler(func(_ os.Signal) { shutdown() })
+		} else {
+			ExistSignalHandleFunc = func(os.Signal) { shutdown() }
 		}
 	}
 	topsql.SetupTopSQL(svr)
-	terror.MustNil(svr.Run(dom))
+	var runErr error
+	if shutdownCtx != nil {
+		var stopShutdown func() bool
+		runErr = svr.RunWithStartHook(dom, func() {
+			stopShutdown = context.AfterFunc(shutdownCtx, shutdown)
+		})
+		if stopShutdown != nil {
+			stopShutdown()
+		}
+		// Run can return before the context callback has finished cleanup.
+		// It can also return on its own, in which case cleanup is still needed.
+		shutdown()
+	} else {
+		runErr = svr.Run(dom)
+	}
+	terror.MustNil(runErr)
 	<-exited
 	syncLog()
 }
 
 func syncLog() {
 	if err := log.Sync(); err != nil {
+		// In fusion mode (TiDBXMode) the tidb goroutine returning must NOT
+		// exit the process: containers run with stdout as a pipe, so Sync
+		// always fails with a /dev/stdout EINVAL here, and exiting would
+		// truncate the tidbx orchestrator's ordered shutdown sequence
+		// (TiKV stop and PD close still have to run). Log and return
+		// instead; only the standalone tidb-server exits on sync errors.
+		if versioninfo.TiDBXMode {
+			logutil.BgLogger().Warn("sync log failed in fusion mode, continue ordered shutdown", zap.Error(err))
+			return
+		}
 		// Don't complain about /dev/stdout as Fsync will return EINVAL.
 		if pathErr, ok := err.(*fs.PathError); ok {
 			if pathErr.Path == "/dev/stdout" {

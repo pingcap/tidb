@@ -90,66 +90,6 @@ func TestOpenCloseImportCleanUpEngine(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSPFreshBuildRoutingUsesEndpointShardIDs(t *testing.T) {
-	endpoints := []string{
-		"http://worker-1:19000",
-		"http://worker-2:19000",
-		"http://worker-3:19000",
-		"http://worker-4:19000",
-		"http://worker-5:19000",
-		"http://worker-6:19000",
-		"http://worker-7:19000",
-		"http://worker-8:19000",
-		"http://worker-9:19000",
-		"http://worker-10:19000",
-	}
-	stats := &backend.SPFreshBuildPutStats{}
-	routePlan := &backend.SPFreshBuildRoutePlan{
-		IndexBuildID:    "index-build-1",
-		KeyspaceID:      1,
-		JobID:           2,
-		PhysicalTableID: 3,
-		IndexID:         4,
-		BaseSnapshotTS:  5,
-		OwnerEndpoints:  endpoints,
-		Algorithm:       backend.SPFreshBuildRouteAlgorithmRoundRobinV1,
-	}
-	routing, err := backend.NewSPFreshBuildRoutingConfig(routePlan, 3, stats)
-	require.NoError(t, err)
-
-	firstRoute, err := routing.RouteForWriterSlot(1)
-	require.NoError(t, err)
-	require.Equal(t, backend.SPFreshBuildShardOwner{
-		BuildShardID:    "index-build-1-endpoint-1",
-		Owner:           endpoints[0],
-		EndpointOrdinal: 1,
-	}, firstRoute)
-
-	wrappedRoute, err := routing.RouteForWriterSlot(11)
-	require.NoError(t, err)
-	require.Equal(t, firstRoute, wrappedRoute)
-
-	allOwners := routing.AllBuildShardOwners()
-	require.Len(t, allOwners, len(endpoints))
-	require.Equal(t, backend.SPFreshBuildShardOwner{
-		BuildShardID:    "index-build-1-endpoint-10",
-		Owner:           endpoints[9],
-		EndpointOrdinal: 10,
-	}, allOwners[9])
-	require.Equal(t, []string{
-		"index-build-1-endpoint-1",
-		"index-build-1-endpoint-10",
-		"index-build-1-endpoint-2",
-		"index-build-1-endpoint-3",
-		"index-build-1-endpoint-4",
-		"index-build-1-endpoint-5",
-		"index-build-1-endpoint-6",
-		"index-build-1-endpoint-7",
-		"index-build-1-endpoint-8",
-		"index-build-1-endpoint-9",
-	}, routing.AllShardIDs())
-}
-
 func TestUnsafeCloseEngine(t *testing.T) {
 	s := createBackendSuite(t)
 	defer s.tearDownTest()

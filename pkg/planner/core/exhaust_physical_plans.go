@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
@@ -2418,8 +2417,9 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 	if !ok {
 		return ret
 	}
-	// Reject any filters.
-	if hasDataSourceFilters(ds) {
+	hasFilters := hasDataSourceFilters(ds)
+	hasSPFreshPath := hasMatchingSPFreshVectorPath(ds, vs)
+	if hasFilters && !hasSPFreshPath {
 		return ret
 	}
 
@@ -2429,7 +2429,7 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 	topK := lt.Count + lt.Offset
 
 	// Respect LIMIT_TO_COP hint. If it's applicable, don't explore the RootTask vector-index path.
-	if !lt.PreferLimitToCop {
+	if !lt.PreferLimitToCop && len(lt.PartitionBy) == 0 && hasSPFreshPath && topK <= maxSPFreshTopK {
 		resultProp := &property.PhysicalProperty{
 			TaskTp:            property.RootTaskType,
 			ExpectedCnt:       math.MaxFloat64,
@@ -2448,7 +2448,7 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 	}
 
 	// Explore MPP vector-index path (TiFlash/HNSW).
-	if mppAllowed && topK <= math.MaxUint32 {
+	if mppAllowed && !hasFilters && topK <= math.MaxUint32 {
 		resultProp := &property.PhysicalProperty{
 			TaskTp:            property.MppTaskType,
 			ExpectedCnt:       math.MaxFloat64,
@@ -2473,13 +2473,16 @@ func getPhysLimits(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) [
 	if !canPass {
 		// Vector TopK on SPFresh is already ordered by the remote worker, so a root Limit is enough.
 		ds, vs, ok := extractVectorTopNSourceAndHelper(lt)
-		if !ok || hasDataSourceFilters(ds) || lt.PreferLimitToCop || !hasMatchingSPFreshVectorPath(ds, vs) {
+		if !ok || lt.PreferLimitToCop || len(lt.PartitionBy) > 0 || !hasMatchingSPFreshVectorPath(ds, vs) {
 			return nil
 		}
 		if lt.Count == 0 || lt.Offset > math.MaxUint64-lt.Count {
 			return nil
 		}
 		topK := lt.Count + lt.Offset
+		if topK > maxSPFreshTopK {
+			return nil
+		}
 		resultProp := &property.PhysicalProperty{
 			TaskTp:            property.RootTaskType,
 			ExpectedCnt:       float64(topK),
@@ -2514,31 +2517,8 @@ func getPhysLimits(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) [
 	return ret
 }
 
-func hasMatchingSPFreshVectorPath(ds *logicalop.DataSource, vs *expression.VectorHelper) bool {
-	if ds == nil || ds.TableInfo == nil || vs == nil || vs.Column == nil {
-		return false
-	}
-	for _, path := range ds.PossibleAccessPaths {
-		if path.Index == nil || !path.Index.IsSPFreshIndex() {
-			continue
-		}
-		if len(path.Index.Columns) == 0 {
-			continue
-		}
-		offset := path.Index.Columns[0].Offset
-		if offset < 0 || offset >= len(ds.TableInfo.Columns) || ds.TableInfo.Columns[offset].ID != vs.Column.ID {
-			continue
-		}
-		distanceMetric, ok := model.VectorIndexDistanceMetricByFnName(path.Index.VectorInfo.Kind, vs.DistanceFnName.L)
-		if ok && distanceMetric == path.Index.VectorInfo.DistanceMetric {
-			return true
-		}
-	}
-	return false
-}
-
 func hasDataSourceFilters(ds *logicalop.DataSource) bool {
-	return ds != nil && (len(ds.AllConds) > 0 || len(ds.PushedDownConds) > 0)
+	return ds != nil && len(ds.AllConds) > 0
 }
 
 func extractVectorTopNSourceAndHelper(lt *logicalop.LogicalTopN) (*logicalop.DataSource, *expression.VectorHelper, bool) {

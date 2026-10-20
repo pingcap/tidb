@@ -147,7 +147,7 @@ func NewAddIndexIngestPipeline(
 		reorgMeta.GetBatchSizeOrDefault(int(variable.GetDDLReorgBatchSize())), reorgMeta, backendCtx)
 	ingestOp := NewIndexIngestOperator(ctx, copCtx, backendCtx, sessPool,
 		tbl, indexes, engines, srcChkPool, writerCnt, reorgMeta, rowCntListener)
-	sinkOp := newIndexWriteResultSink(ctx, backendCtx, tbl, indexes, rowCntListener)
+	sinkOp := newIndexWriteResultSink(ctx, backendCtx, rowCntListener)
 
 	operator.Compose(srcOp, scanOp)
 	operator.Compose(scanOp, ingestOp)
@@ -218,7 +218,7 @@ func NewWriteIndexToExternalStoragePipeline(
 		tbl, indexes, extStore, srcChkPool, writerCnt,
 		onClose, memSizePerIndex, reorgMeta, rowCntListener,
 	)
-	sinkOp := newIndexWriteResultSink(ctx, nil, tbl, indexes, rowCntListener)
+	sinkOp := newIndexWriteResultSink(ctx, nil, rowCntListener)
 
 	operator.Compose(srcOp, scanOp)
 	operator.Compose(scanOp, writeOp)
@@ -602,6 +602,7 @@ func NewWriteExternalStoreOperator(
 	reorgMeta *model.DDLReorgMeta,
 	rowCntListener RowCountListener,
 ) *WriteExternalStoreOperator {
+	writePlan := newIndexWritePlan(indexes, copCtx)
 	onDuplicateKey := common.OnDuplicateKeyError
 	failpoint.Inject("ignoreReadIndexDupKey", func() {
 		onDuplicateKey = common.OnDuplicateKeyIgnore
@@ -626,7 +627,6 @@ func NewWriteExternalStoreOperator(
 				writer := builder.Build(store, prefix, writerID)
 				writers = append(writers, writer)
 			}
-
 			return &indexIngestExternalWorker{
 				indexIngestBaseWorker: indexIngestBaseWorker{
 					ctx:          ctx,
@@ -637,6 +637,8 @@ func NewWriteExternalStoreOperator(
 					sessPool:     sessPool,
 					writers:      writers,
 					srcChunkPool: srcChunkPool,
+					writePlan:    writePlan,
+					writeScratch: newIndexWriteScratch(writePlan, copCtx, len(writers)),
 					reorgMeta:    reorgMeta,
 					totalCount:   totalCount,
 				},
@@ -683,6 +685,7 @@ func NewIndexIngestOperator(
 	reorgMeta *model.DDLReorgMeta,
 	rowCntListener RowCountListener,
 ) *IndexIngestOperator {
+	writePlan := newIndexWritePlan(indexes, copCtx)
 	writerCfg := getLocalWriterConfig(len(indexes), concurrency)
 
 	var writerIDAlloc atomic.Int32
@@ -702,6 +705,11 @@ func NewIndexIngestOperator(
 				}
 				writers = append(writers, writer)
 			}
+			spfreshWriters, err := spfreshBuildRecordWriters(writers, writePlan)
+			if err != nil {
+				ctx.OnError(err)
+				return nil
+			}
 
 			return &indexIngestLocalWorker{
 				indexIngestBaseWorker: indexIngestBaseWorker{
@@ -710,11 +718,14 @@ func NewIndexIngestOperator(
 					indexes: indexes,
 					copCtx:  copCtx,
 
-					se:           nil,
-					sessPool:     sessPool,
-					writers:      writers,
-					srcChunkPool: srcChunkPool,
-					reorgMeta:    reorgMeta,
+					se:             nil,
+					sessPool:       sessPool,
+					writers:        writers,
+					spfreshWriters: spfreshWriters,
+					srcChunkPool:   srcChunkPool,
+					writePlan:      writePlan,
+					writeScratch:   newIndexWriteScratch(writePlan, copCtx, len(writers)),
+					reorgMeta:      reorgMeta,
 				},
 				backendCtx:     backendCtx,
 				rowCntListener: rowCntListener,
@@ -786,8 +797,11 @@ type indexIngestBaseWorker struct {
 	se       *session.Session
 	restore  func(sessionctx.Context)
 
-	writers      []ingest.Writer
-	srcChunkPool *sync.Pool
+	writers        []ingest.Writer
+	spfreshWriters []ingest.SPFreshBuildRecordWriter
+	srcChunkPool   *sync.Pool
+	writePlan      *indexWritePlan
+	writeScratch   indexWriteScratch
 	// only available in global sort
 	totalCount *atomic.Int64
 }
@@ -827,6 +841,9 @@ func (w *indexIngestBaseWorker) initSessCtx() error {
 		}
 		w.restore = restoreSessCtx(sessCtx)
 		if err := initSessCtx(sessCtx, w.reorgMeta); err != nil {
+			w.restore(sessCtx)
+			w.sessPool.Put(sessCtx)
+			w.restore = nil
 			return err
 		}
 		w.se = session.NewSession(sessCtx)
@@ -864,9 +881,7 @@ func (w *indexIngestBaseWorker) WriteChunk(rs *IndexRecordChunk) (count int, nex
 	failpoint.InjectCall("writeLocalExec", rs.Done)
 
 	oprStartTime := time.Now()
-	vars := w.se.GetSessionVars()
-	sc := vars.StmtCtx
-	cnt, lastHandle, err := writeChunk(w.ctx, w.writers, w.indexes, w.copCtx, sc.TimeZone(), sc.ErrCtx(), vars.GetWriteStmtBufs(), rs.Chunk, w.tbl.Meta())
+	cnt, lastHandle, err := w.writeChunk(rs.Chunk)
 	if err != nil || cnt == 0 {
 		return 0, nil, err
 	}
@@ -878,8 +893,6 @@ func (w *indexIngestBaseWorker) WriteChunk(rs *IndexRecordChunk) (count int, nex
 type indexWriteResultSink struct {
 	ctx        *workerpool.Context
 	backendCtx ingest.BackendCtx
-	tbl        table.PhysicalTable
-	indexes    []table.Index
 
 	rowCntListener RowCountListener
 
@@ -890,15 +903,11 @@ type indexWriteResultSink struct {
 func newIndexWriteResultSink(
 	ctx *workerpool.Context,
 	backendCtx ingest.BackendCtx,
-	tbl table.PhysicalTable,
-	indexes []table.Index,
 	rowCntListener RowCountListener,
 ) *indexWriteResultSink {
 	return &indexWriteResultSink{
 		ctx:            ctx,
 		backendCtx:     backendCtx,
-		tbl:            tbl,
-		indexes:        indexes,
 		errGroup:       errgroup.Group{},
 		rowCntListener: rowCntListener,
 	}

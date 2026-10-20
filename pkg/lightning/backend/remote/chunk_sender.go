@@ -33,6 +33,12 @@ type PutChunkResult struct {
 	Canceled       bool   `json:"canceled"`
 	Finished       bool   `json:"finished"`
 	Error          string `json:"error"`
+	spfreshRecoveryState
+	// SPFresh build PUT can be accepted while the worker is recovering a
+	// transient transaction. The chunk was not accepted in that response;
+	// keep the retry metadata so the sender can wait and resend the same
+	// idempotent chunk instead of failing the whole build.
+	acceptedForRecovery bool
 }
 
 // FlushResult is json data that returned by remote server POST API.
@@ -41,6 +47,7 @@ type FlushResult struct {
 	Canceled        bool              `json:"canceled"`
 	Finished        bool              `json:"finished"`
 	Error           string            `json:"error"`
+	spfreshRecoveryState
 }
 
 // chunk is a unit of data that send to remote worker.
@@ -57,11 +64,10 @@ type chunksState struct {
 type chunkTask struct {
 	// For flush, resp is used to notify the completion of the flush.
 	// For put chunk, resp is used to receive chunkID allocated by chunkSenderLoop.
-	resp         chan uint64
-	flush        bool
-	data         []byte
-	onPutSuccess func()
-	err          error
+	resp  chan uint64
+	flush bool
+	data  []byte
+	err   error
 }
 
 func newChunkTask(data []byte, flush bool) *chunkTask {
@@ -125,15 +131,15 @@ func newChunkSender(ctx context.Context, id uint64, engine *engine, chunksCache 
 }
 
 func (c *chunkSender) putChunk(ctx context.Context, data []byte) (uint64, error) {
-	return c.putChunkWithCallback(ctx, data, nil)
-}
-
-func (c *chunkSender) putChunkWithCallback(ctx context.Context, data []byte, onPutSuccess func()) (uint64, error) {
 	data0 := make([]byte, len(data))
 	copy(data0, data)
+	return c.putOwnedChunk(ctx, data0)
+}
 
-	task := newChunkTask(data0, false)
-	task.onPutSuccess = onPutSuccess
+// putOwnedChunk transfers ownership of data to the sender, including when it
+// returns an error.
+func (c *chunkSender) putOwnedChunk(ctx context.Context, data []byte) (uint64, error) {
+	task := newChunkTask(data, false)
 	select {
 	case <-ctx.Done():
 		return 0, ctx.Err()
@@ -246,9 +252,6 @@ func (c *chunkSender) chunkSenderLoop(ctx context.Context) {
 						zap.Error(c.err))
 					return
 				}
-				if task.onPutSuccess != nil {
-					task.onPutSuccess()
-				}
 			} else {
 				if err := c.sendFlushToRemote(ctx); err != nil {
 					c.e.logger.Error("flush chunk error",
@@ -310,7 +313,16 @@ func (c *chunkSender) sendPutChunk(ctx context.Context, chunkID uint64, data []b
 	}
 	url := fmt.Sprintf("%s%s?cluster_id=%d&task_id=%s&writer_id=%d&chunk_id=%d",
 		c.e.addr, path, c.e.clusterID, c.e.loadDataTaskID, c.id, chunkID)
-	body, err := sendLongOwnerBoundRequest(ctx, c.httpClient, "PUT", url, data, c.e.retryCounter)
+	var body []byte
+	var statusCode int
+	var err error
+	if c.e.taskType == taskTypeSPFreshBuild {
+		body, statusCode, err = sendLongOwnerBoundRequestAllowAccepted(
+			ctx, c.httpClient, "PUT", url, data, c.e.retryCounter,
+		)
+	} else {
+		body, err = sendLongOwnerBoundRequest(ctx, c.httpClient, "PUT", url, data, c.e.retryCounter)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +331,7 @@ func (c *chunkSender) sendPutChunk(ctx context.Context, chunkID uint64, data []b
 	if err != nil {
 		return nil, err
 	}
+	result.acceptedForRecovery = statusCode == http.StatusAccepted
 	return result, nil
 }
 
@@ -334,7 +347,7 @@ func (c *chunkSender) checkPutChunkTaskState(result *PutChunkResult) (bool, erro
 			zap.String("error", result.Error))
 		return true, nil
 	}
-	if c.e.taskType == taskTypeSPFreshBuild && result.Error != "" {
+	if c.e.taskType == taskTypeSPFreshBuild && result.Error != "" && !result.acceptedForRecovery {
 		c.e.logger.Error("failed to put SPFresh build chunk",
 			zap.String("error", result.Error))
 		return false, fmt.Errorf("failed to put SPFresh build chunk: %s", result.Error)
@@ -343,9 +356,14 @@ func (c *chunkSender) checkPutChunkTaskState(result *PutChunkResult) (bool, erro
 }
 
 func (c *chunkSender) handlePutChunkResult(ctx context.Context, result *PutChunkResult, expectChunkID uint64) error {
-	done, err := c.checkPutChunkTaskState(result)
-	if err != nil || done {
+	var done bool
+	var err error
+	result, done, err = c.retrySPFreshBuildChunkRecovery(ctx, result, expectChunkID)
+	if err != nil {
 		return err
+	}
+	if done {
+		return nil
 	}
 
 	if result.HandledChunkID != expectChunkID {
@@ -369,9 +387,12 @@ func (c *chunkSender) handlePutChunkResult(ctx context.Context, result *PutChunk
 			if err != nil {
 				return err
 			}
-			done, err = c.checkPutChunkTaskState(result)
-			if err != nil || done {
+			result, done, err = c.retrySPFreshBuildChunkRecovery(ctx, result, nextChunkID)
+			if err != nil {
 				return err
+			}
+			if done {
+				return nil
 			}
 			nextChunkID = result.HandledChunkID + 1
 		}
@@ -422,16 +443,31 @@ func (c *chunkSender) resendChunks(ctx context.Context, startChunkID, endChunkID
 }
 
 func (c *chunkSender) sendFlushToRemote(ctx context.Context) error {
+	targetChunkID := c.getLastChunkID()
+	missingMetadataCount := 0
 	for {
-		lastChunkID := c.getLastChunkID()
 		url := fmt.Sprintf("%s/load_data?cluster_id=%d&task_id=%s&flush=true&writer_id=%d",
 			c.e.addr, c.e.clusterID, c.e.loadDataTaskID, c.id)
 		if c.e.taskType == taskTypeSPFreshBuild {
 			url = fmt.Sprintf("%s/spfresh/build?cluster_id=%d&task_id=%s&flush=true&writer_id=%d&target_chunk_id=%d",
-				c.e.addr, c.e.clusterID, c.e.loadDataTaskID, c.id, lastChunkID)
+				c.e.addr, c.e.clusterID, c.e.loadDataTaskID, c.id, targetChunkID)
 		}
 
-		data, err := sendLongOwnerBoundRequest(ctx, c.httpClient, "POST", url, nil, c.e.retryCounter)
+		var data []byte
+		var statusCode int
+		var err error
+		if c.e.taskType == taskTypeSPFreshBuild {
+			data, statusCode, err = sendLongOwnerBoundRequestAllowAccepted(
+				ctx,
+				c.httpClient,
+				"POST",
+				url,
+				nil,
+				c.e.retryCounter,
+			)
+		} else {
+			data, err = sendLongOwnerBoundRequest(ctx, c.httpClient, "POST", url, nil, c.e.retryCounter)
+		}
 		if err != nil {
 			c.e.logger.Error("failed to flush", zap.Error(err))
 			return err
@@ -440,7 +476,12 @@ func (c *chunkSender) sendFlushToRemote(ctx context.Context) error {
 		result := new(FlushResult)
 		err = json.Unmarshal(data, result)
 		if err != nil {
-			return err
+			if statusCode != http.StatusAccepted {
+				return err
+			}
+			// Flush retains bounded fallback for accepted responses with
+			// missing recovery metadata while polling the same barrier.
+			result = new(FlushResult)
 		}
 
 		if result.Canceled {
@@ -448,10 +489,29 @@ func (c *chunkSender) sendFlushToRemote(ctx context.Context) error {
 				zap.String("error", result.Error))
 			return ErrTaskCanceled
 		}
-		if result.Error != "" {
+		if result.Error != "" && statusCode != http.StatusAccepted {
 			c.e.logger.Error("failed to flush",
 				zap.String("error", result.Error))
 			return ErrFlushRemoteWorker
+		}
+
+		if statusCode == http.StatusAccepted ||
+			isSPFreshBuildRecoveryStatus(result.Status) {
+			c.e.logger.Debug("SPFresh build flush accepted while remote task recovers",
+				zap.String("taskID", c.e.loadDataTaskID),
+				zap.String("status", result.Status),
+				zap.String("retryReason", result.RetryReason),
+				zap.Uint64("retryAttempt", result.RetryAttempt))
+			var err error
+			missingMetadataCount, err = waitForSPFreshBuildRetry(
+				ctx,
+				result.NextRetryAtMs,
+				missingMetadataCount,
+			)
+			if err != nil {
+				return err
+			}
+			continue
 		}
 
 		if result.Finished {
@@ -461,10 +521,10 @@ func (c *chunkSender) sendFlushToRemote(ctx context.Context) error {
 
 		// make sure all chunks are flushed
 		flushedChunkID := result.FlushedChunkIDs[c.id]
-		if flushedChunkID >= lastChunkID {
+		if flushedChunkID >= targetChunkID {
 			// all chunks are flushed, clean cache and update state
 			state := c.loadState()
-			committedChunkID := min(flushedChunkID, lastChunkID)
+			committedChunkID := min(flushedChunkID, targetChunkID)
 			c.cleanChunkCache(state, committedChunkID)
 			c.storeState(committedChunkID, max(state.HandledChunkID, committedChunkID))
 			return nil
@@ -473,7 +533,7 @@ func (c *chunkSender) sendFlushToRemote(ctx context.Context) error {
 		// the flushed chunkID is not equal to the last sent chunkID,
 		// because the remote worker may restart, retry to put chunk.
 		if c.e.taskType == taskTypeSPFreshBuild {
-			if err = c.resendChunks(ctx, flushedChunkID+1, lastChunkID); err != nil {
+			if err = c.resendChunks(ctx, flushedChunkID+1, targetChunkID); err != nil {
 				return err
 			}
 		} else if err = c.putEmptyChunk(ctx); err != nil {

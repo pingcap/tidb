@@ -1,0 +1,5 @@
+# TiDB configuration used by the tidbx-ultra Dumpling source and target
+# playgrounds.
+
+# Dumpling's lock consistency mode requires LOCK TABLES support.
+enable-table-lock = true

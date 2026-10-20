@@ -21,6 +21,14 @@ export DUMPLING_TEST_DATABASE=$DB_NAME
 run_dumpling -r 1
 
 data="NULL"
-cnt=$(sed "s/$data/$data\n/g" $DUMPLING_OUTPUT_DIR/$DB_NAME.t.000000000.sql | grep -c "$data") || true
-[ $cnt = 1 ]
+data_file_num=$(find "$DUMPLING_OUTPUT_DIR" -maxdepth 1 -type f -name "$DB_NAME.t.*.sql" | wc -l | tr -d '[:space:]')
+if [ "$data_file_num" -eq 0 ]; then
+  echo "no data files found for $DB_NAME.t in $DUMPLING_OUTPUT_DIR" && exit 1
+fi
 
+# TiDB region splits may leave early chunks empty, and Dumpling skips files for
+# empty chunks, so count across every emitted data chunk instead of pinning
+# this assertion to the first chunk filename.
+cnt=$(find "$DUMPLING_OUTPUT_DIR" -maxdepth 1 -type f -name "$DB_NAME.t.*.sql" \
+  -exec sed "s/$data/$data\n/g" {} + | grep -c "$data") || true
+[ "$cnt" = 1 ]

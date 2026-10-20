@@ -1518,7 +1518,7 @@ DROP TABLE t1,t2,t3;
 --echo # WL#9262: All system tables should support 32 character length user names
 --echo #
 
-CREATE USER user_name_robert_golebiowski@oh_my_gosh_this_is_a_long_hostname_look_at_it_it_has_60_char;
+CREATE USER user_name_robert_golebiowski@oh_my_gosh_this_is_a_long_hostname_look_at_it_it_has_60_char identified with 'mysql_native_password' by 'ValidPwd123!';
 CREATE TABLE test.silly_one (ID INT);
 
 CREATE DEFINER=user_name_robert_golebiowski@oh_my_gosh_this_is_a_long_hostname_look_at_it_it_has_60_char TRIGGER test.silly_trigger BEFORE INSERT ON test.silly_one FOR EACH ROW SET @x=1;

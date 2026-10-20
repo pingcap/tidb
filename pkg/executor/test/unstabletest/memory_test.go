@@ -169,11 +169,3 @@ func readAllRowsAndClose(t *testing.T, tk *testkit.TestKit, sql string) int {
 		}
 	}
 }
-
-// nolint:unused
-func memDiff(m1, m2 uint64) uint64 {
-	if m1 > m2 {
-		return m1 - m2
-	}
-	return m2 - m1
-}

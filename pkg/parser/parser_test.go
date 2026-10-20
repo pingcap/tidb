@@ -33,6 +33,55 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMaxParenthesesDepth(t *testing.T) {
+	p := parser.New()
+	nestedExpr := func(depth int) string {
+		return "select " + strings.Repeat("(", depth) + "1" + strings.Repeat(")", depth)
+	}
+	nestedFuncExpr := func(depth int) string {
+		return "select " + strings.Repeat("f(", depth) + "1" + strings.Repeat(")", depth)
+	}
+
+	_, err := p.ParseOneStmt(nestedExpr(10000), "", "")
+	require.NoError(t, err)
+
+	_, err = p.ParseOneStmt(nestedExpr(10001), "", "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "parentheses nesting depth exceeds maximum 10000")
+
+	_, err = p.ParseOneStmt(nestedFuncExpr(10001), "", "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "parentheses nesting depth exceeds maximum 10000")
+}
+
+func TestMaxASTDepth(t *testing.T) {
+	p := parser.New()
+	nestedCaseExpr := func(depth int) string {
+		return "select " + strings.Repeat("case when true then ", depth) + "1" + strings.Repeat(" else 0 end", depth)
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "binary operation chain",
+			sql:  "select " + strings.Repeat("1+", 11000) + "1",
+		},
+		{
+			name: "unary operation chain",
+			sql:  "select " + strings.Repeat("!", 11000) + "1",
+		},
+		{
+			name: "case expression chain",
+			sql:  nestedCaseExpr(11000),
+		},
+	} {
+		_, err := p.ParseOneStmt(tc.sql, "", "")
+		require.Error(t, err, tc.name)
+		require.Contains(t, err.Error(), "AST nesting depth exceeds maximum", tc.name)
+	}
+}
+
 func TestSimple(t *testing.T) {
 	p := parser.New()
 
@@ -556,6 +605,10 @@ func TestAdminStmt(t *testing.T) {
 		{"admin rebalance affinity isolation_level 'zone'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'zone'"},
 		{"admin rebalance affinity isolation_level 'zone' weight 'region'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'zone' WEIGHT 'region'"},
 		{"admin rebalance affinity weight 'range' isolation_level 'az'", true, "ADMIN REBALANCE AFFINITY ISOLATION_LEVEL 'az' WEIGHT 'range'"},
+		{"admin rebalance database db1", true, "ADMIN REBALANCE DATABASE `db1`"},
+		{"admin rebalance database db1 weight 'region' isolation_level 'zone'", true, "ADMIN REBALANCE DATABASE `db1` ISOLATION_LEVEL 'zone' WEIGHT 'region'"},
+		{"admin rebalance tables t1, db2.t2", true, "ADMIN REBALANCE TABLES `t1`, `db2`.`t2`"},
+		{"admin rebalance tables t1 weight 'group'", true, "ADMIN REBALANCE TABLES `t1` WEIGHT 'group'"},
 		// duplicate clauses rejected at parse time
 		{"admin rebalance affinity weight 'region' weight 'range'", false, ""},
 		{"admin rebalance affinity isolation_level 'zone' isolation_level 'az'", false, ""},
@@ -3440,8 +3493,11 @@ func TestDDL(t *testing.T) {
 		{"CREATE VECTOR KEY idx ON t ((VEC_COSINE_DISTANCE(a))) USING HNSW", false, ""},
 		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) USING HNSW", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING HNSW"},
 		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) USING SPFresh", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH"},
+		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) USING SPFresh STORING (tenant_id, country)", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH STORING (`tenant_id`,`country`)"},
+		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) USING SPFresh VECTOR_INDEX_PARAM \"search_beam_size=64\" STORING (tenant_id)", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH STORING (`tenant_id`) VECTOR_INDEX_PARAM 'search_beam_size=64'"},
 		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) USING SPFresh COMMENT 'c'", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH COMMENT 'c'"},
 		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) USING SPFresh VECTOR_INDEX_PARAM \"search_beam_size=64\"", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH VECTOR_INDEX_PARAM 'search_beam_size=64'"},
+		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) USING SPFresh STORING (tenant_id) STORING (tenant_id2)", false, ""},
 		{"CREATE VECTOR INDEX idx ON t ((VEC_COSINE_DISTANCE(a))) VECTOR_INDEX_PARAM \"read_only=false\" USING SPFresh", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH VECTOR_INDEX_PARAM 'read_only=false'"},
 		{"CREATE VECTOR INDEX idx USING SPFresh ON t ((VEC_COSINE_DISTANCE(a)))", true, "CREATE VECTOR INDEX `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH"},
 		{"CREATE VECTOR INDEX IF NOT EXISTS idx ON t ((VEC_COSINE_DISTANCE(a))) TYPE SPFresh", true, "CREATE VECTOR INDEX IF NOT EXISTS `idx` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING SPFRESH"},
@@ -3912,6 +3968,7 @@ func TestDDL(t *testing.T) {
 		{"create table t(a int, b vector(3), vector index(a, b) USING HNSW);", true, "CREATE TABLE `t` (`a` INT,`b` VECTOR(3),VECTOR INDEX(`a`, `b`) USING HNSW)"},
 		{"create table t(a int, b vector(3), vector index((VEC_COSINE_DISTANCE(b))) USING SPFresh);", true, "CREATE TABLE `t` (`a` INT,`b` VECTOR(3),VECTOR INDEX((VEC_COSINE_DISTANCE(`b`))) USING SPFRESH)"},
 		{"create table t(a int, b vector(3), vector index idx((VEC_COSINE_DISTANCE(b))) USING SPFresh);", true, "CREATE TABLE `t` (`a` INT,`b` VECTOR(3),VECTOR INDEX `idx`((VEC_COSINE_DISTANCE(`b`))) USING SPFRESH)"},
+		{"create table t(a int, tenant_id bigint not null, country varchar(2), b vector(3), vector index idx((VEC_COSINE_DISTANCE(b))) USING SPFresh STORING (tenant_id, country));", true, "CREATE TABLE `t` (`a` INT,`tenant_id` BIGINT NOT NULL,`country` VARCHAR(2),`b` VECTOR(3),VECTOR INDEX `idx`((VEC_COSINE_DISTANCE(`b`))) USING SPFRESH STORING (`tenant_id`,`country`))"},
 		{"create table t(a int, b vector(3), vector index idx((VEC_COSINE_DISTANCE(b))) USING SPFresh VECTOR_INDEX_PARAM \"search_beam_size=64\");", true, "CREATE TABLE `t` (`a` INT,`b` VECTOR(3),VECTOR INDEX `idx`((VEC_COSINE_DISTANCE(`b`))) USING SPFRESH VECTOR_INDEX_PARAM 'search_beam_size=64')"},
 		{"create table t(a int, b vector(3), vector index if not exists idx((VEC_COSINE_DISTANCE(b))) USING SPFresh);", true, "CREATE TABLE `t` (`a` INT,`b` VECTOR(3),VECTOR INDEX IF NOT EXISTS `idx`((VEC_COSINE_DISTANCE(`b`))) USING SPFRESH)"},
 		{"create table t(a int, b vector(3), vector index idx USING SPFresh ((VEC_COSINE_DISTANCE(b))));", true, "CREATE TABLE `t` (`a` INT,`b` VECTOR(3),VECTOR INDEX `idx`((VEC_COSINE_DISTANCE(`b`))) USING SPFRESH)"},
@@ -3976,6 +4033,9 @@ func TestDDL(t *testing.T) {
 		{"create resource group x region ='us, 3'", false, ""},
 		{"create resource group x cpu='8c', io_read_bandwidth='2GB/s', io_write_bandwidth='200MB/s'", false, ""},
 		{"create resource group x ru_per_sec=2000", true, "CREATE RESOURCE GROUP `x` RU_PER_SEC = 2000"},
+		{"create resource group x ru_per_sec=2000 min_ru_per_sec=200", true, "CREATE RESOURCE GROUP `x` RU_PER_SEC = 2000, MIN_RU_PER_SEC = 200"},
+		{"create resource group x min_ru_per_sec=200, ru_per_sec=2000", true, "CREATE RESOURCE GROUP `x` MIN_RU_PER_SEC = 200, RU_PER_SEC = 2000"},
+		{"create resource group x ru_per_sec=2000 min_ru_per_sec=unlimited", false, ""},
 		{"create resource group x ru_per_sec=200000", true, "CREATE RESOURCE GROUP `x` RU_PER_SEC = 200000"},
 		{"create resource group x ru_per_sec=UNLIMITED", true, "CREATE RESOURCE GROUP `x` RU_PER_SEC = UNLIMITED"},
 		{"create resource group x ru_per_sec=unlimited", true, "CREATE RESOURCE GROUP `x` RU_PER_SEC = UNLIMITED"},
@@ -4039,6 +4099,7 @@ func TestDDL(t *testing.T) {
 		{"alter resource group default priority = high", true, "ALTER RESOURCE GROUP `default` PRIORITY = HIGH"},
 		{"alter resource group x cpu='8c', io_read_bandwidth='2GB/s', io_write_bandwidth='200MB/s'", false, ""},
 		{"alter resource group x ru_per_sec=1000", true, "ALTER RESOURCE GROUP `x` RU_PER_SEC = 1000"},
+		{"alter resource group x min_ru_per_sec=100", true, "ALTER RESOURCE GROUP `x` MIN_RU_PER_SEC = 100"},
 		{"alter resource group x ru_per_sec=2000, BURSTABLE", true, "ALTER RESOURCE GROUP `x` RU_PER_SEC = 2000, BURSTABLE = TRUE"},
 		{"alter resource group x ru_per_sec=UNLIMITED", true, "ALTER RESOURCE GROUP `x` RU_PER_SEC = UNLIMITED"},
 		{"alter resource group x ru_per_sec=UNLIMITED, BURSTABLE", true, "ALTER RESOURCE GROUP `x` RU_PER_SEC = UNLIMITED, BURSTABLE = TRUE"},

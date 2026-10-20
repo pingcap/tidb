@@ -33,7 +33,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/resourcegroup"
@@ -78,6 +77,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
@@ -2553,8 +2553,15 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 		})
 	}
 
+	jobVersion := model.GetJobVerInUse()
+	for _, subJob := range subJobs {
+		if subJob.Type == model.ActionAlterVectorIndexParam {
+			jobVersion = model.JobVersion2
+			break
+		}
+	}
 	job := &model.Job{
-		Version:             model.GetJobVerInUse(),
+		Version:             jobVersion,
 		SchemaID:            schema.ID,
 		TableID:             t.Meta().ID,
 		SchemaName:          schema.Name.L,
@@ -3992,6 +3999,9 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 	if err != nil {
 		return errors.Trace(err)
 	}
+	if spfreshIndexDependsOnColumn(tbl.Meta(), oldCol.ColumnInfo) {
+		return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column has SPFresh index, drop SPFresh index first")
+	}
 
 	newCol := oldCol.Clone()
 	newCol.Name = newColName
@@ -4655,6 +4665,9 @@ func checkAlterTableCharset(tblInfo *model.TableInfo, dbInfo *model.DBInfo, toCh
 	}
 
 	if err = checkIndexLengthWithNewCharset(tblInfo, toCharset, toCollate); err != nil {
+		return doNothing, err
+	}
+	if err = checkSPFreshStoredColumnsForTableCharsetChange(tblInfo, toCharset, toCollate); err != nil {
 		return doNothing, err
 	}
 
@@ -5466,7 +5479,7 @@ func (e *executor) createColumnarIndex(sctx sessionctx.Context, ti ast.Ident, in
 	var funcExpr string
 	switch columnarIndexType {
 	case pmodel.ColumnarIndexTypeVector:
-		_, funcExpr, err = buildVectorInfoWithCheck(indexPartSpecifications, indexOption, tblInfo)
+		_, funcExpr, err = buildVectorInfoWithCheck(indexPartSpecifications, indexOption, tblInfo, vectorIndexDuplicateCheckPublicOnly)
 	case pmodel.ColumnarIndexTypeFulltext:
 		_, err = buildFullTextInfoWithCheck(indexPartSpecifications, indexOption, tblInfo)
 	default:
@@ -5528,97 +5541,6 @@ func (e *executor) createColumnarIndex(sctx sessionctx.Context, ti ast.Ident, in
 	// So we first let the DDL finish, then wait the replica to be ready.
 	err = e.waitColumnarReplicaAvailable(sctx, schema.ID, tblInfo.ID, ti)
 
-	return errors.Trace(err)
-}
-
-func (e *executor) createSPFreshVectorIndex(
-	sctx sessionctx.Context,
-	ti ast.Ident,
-	indexName pmodel.CIStr,
-	indexPartSpecifications []*ast.IndexPartSpecification,
-	indexOption *ast.IndexOption,
-	ifNotExists bool,
-) error {
-	schema, t, err := e.getSchemaAndTableByIdent(ti)
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	tblInfo := t.Meta()
-	if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable {
-		return errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Create Index"))
-	}
-	if err := checkTableTypeForSPFreshVectorIndex(tblInfo); err != nil {
-		return errors.Trace(err)
-	}
-
-	if !config.EnableRemoteBackend() {
-		return dbterror.ErrUnsupportedIndexType.FastGen("SPFresh vector index requires remote backend; set TiKVAPIServiceAddrs (tikv-api-service-addrs)")
-	}
-	if !ingest.LitInitialized {
-		return dbterror.ErrUnsupportedIndexType.FastGen("SPFresh vector index requires ingest environment to be initialized")
-	}
-
-	metaBuildCtx := NewMetaBuildContextWithSctx(sctx)
-	indexName, _, _, err = checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, false, pmodel.ColumnarIndexTypeVector, ifNotExists)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if len(indexName.L) == 0 {
-		return nil
-	}
-
-	_, funcExpr, err := buildVectorInfoWithCheck(indexPartSpecifications, indexOption, tblInfo)
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	_, _, err = buildIndexColumns(metaBuildCtx, tblInfo.Columns, indexPartSpecifications, pmodel.ColumnarIndexTypeVector)
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	if indexOption != nil {
-		sessionVars := sctx.GetSessionVars()
-		if _, err = validateCommentLength(sessionVars.StmtCtx.ErrCtx(), sessionVars.SQLMode, indexName.String(), &indexOption.Comment, dbterror.ErrTooLongIndexComment); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
-	job := buildAddIndexJobWithoutTypeAndArgs(sctx, schema, t)
-	job.Version = model.GetJobVerInUse()
-	job.Type = model.ActionAddIndex
-	job.CDCWriteSource = sctx.GetSessionVars().CDCWriteSource
-
-	err = initJobReorgMetaFromVariables(job, sctx)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	// SPFresh vector index backfill must use ingest mode.
-	job.ReorgMeta.ReorgTp = model.ReorgTypeIngest
-
-	// ExprNode is not JSON-serializable in job args; keep it in FuncExpr instead.
-	indexPartSpecifications[0].Expr = nil
-
-	args := &model.ModifyIndexArgs{
-		IndexArgs: []*model.IndexArg{{
-			Unique:                  false,
-			IndexName:               indexName,
-			IndexPartSpecifications: indexPartSpecifications,
-			IndexOption:             indexOption,
-			Global:                  false,
-			FuncExpr:                funcExpr,
-			IsColumnar:              false,
-			ColumnarIndexType:       pmodel.ColumnarIndexTypeNA,
-		}},
-		OpType: model.OpAddIndex,
-	}
-
-	err = e.doDDLJob2(sctx, job, args)
-	if dbterror.ErrDupKeyName.Equal(err) && ifNotExists {
-		sctx.GetSessionVars().StmtCtx.AppendNote(err)
-		return nil
-	}
 	return errors.Trace(err)
 }
 
@@ -5772,8 +5694,29 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	return errors.Trace(err)
 }
 
+// GetDXFDefaultMaxNodeCntAuto calcuates a default max node count for distributed task execution.
+func GetDXFDefaultMaxNodeCntAuto(store kv.Storage) int {
+	tikvStore, ok := store.(tikv.Storage)
+	if !ok {
+		logutil.DDLLogger().Warn("not an TiKV or TiFlash store instance", zap.String("type", fmt.Sprintf("%T", store)))
+		return 0
+	}
+	pdClient := tikvStore.GetRegionCache().PDClient()
+	if pdClient == nil {
+		logutil.DDLLogger().Warn("pd unavailable when get default max node count")
+		return 0
+	}
+	stores, err := pdClient.GetAllStores(context.Background())
+	if err != nil {
+		logutil.DDLLogger().Warn("get all stores failed when get default max node count", zap.Error(err))
+		return 0
+	}
+	return max(3, len(stores)/3)
+}
+
 func initJobReorgMetaFromVariables(job *model.Job, sctx sessionctx.Context) error {
 	m := NewDDLReorgMeta(sctx)
+
 	setReorgParam := func() {
 		if sv, ok := sctx.GetSessionVars().GetSystemVar(variable.TiDBDDLReorgWorkerCount); ok {
 			m.SetConcurrency(variable.TidbOptInt(sv, 0))
@@ -5788,6 +5731,12 @@ func initJobReorgMetaFromVariables(job *model.Job, sctx sessionctx.Context) erro
 		m.IsDistReorg = variable.EnableDistTask.Load()
 		m.IsFastReorg = variable.EnableFastReorg.Load()
 		m.TargetScope = variable.ServiceScope.Load()
+		if sv, ok := sctx.GetSessionVars().GetSystemVar(variable.TiDBMaxDistTaskNodes); ok {
+			m.MaxNodeCount = variable.TidbOptInt(sv, 0)
+			if m.MaxNodeCount == -1 { // -1 means calculate automatically
+				m.MaxNodeCount = GetDXFDefaultMaxNodeCntAuto(sctx.GetStore())
+			}
+		}
 		if hasSysDB(job) {
 			if m.IsDistReorg {
 				logutil.DDLLogger().Info("cannot use distributed task execution on system DB",
@@ -5859,6 +5808,7 @@ func initJobReorgMetaFromVariables(job *model.Job, sctx sessionctx.Context) erro
 		zap.Bool("enableDistTask", m.IsDistReorg),
 		zap.Bool("enableFastReorg", m.IsFastReorg),
 		zap.String("targetScope", m.TargetScope),
+		zap.Int("maxNodeCount", m.MaxNodeCount),
 		zap.Int("concurrency", m.GetConcurrencyOrDefault(int(variable.GetDDLReorgWorkerCounter()))),
 		zap.Int("batchSize", m.GetBatchSizeOrDefault(int(variable.GetDDLReorgBatchSize()))),
 	)
@@ -6823,43 +6773,6 @@ func (e *executor) AlterIndexVisibility(ctx sessionctx.Context, ident ast.Ident,
 	return errors.Trace(err)
 }
 
-func (e *executor) AlterVectorIndexParam(ctx sessionctx.Context, ident ast.Ident, indexName pmodel.CIStr, vectorIndexParam *string) error {
-	schema, tb, err := e.getSchemaAndTableByIdent(ident)
-	if err != nil {
-		return err
-	}
-	if vectorIndexParam == nil {
-		return dbterror.ErrUnsupportedIndexType.FastGen("VECTOR_INDEX_PARAM must be specified")
-	}
-
-	searchConfig, err := model.ParseSPFreshVectorSearchConfig(*vectorIndexParam)
-	if err != nil {
-		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(err.Error())
-	}
-	if err := validateAlterVectorIndexParam(indexName, tb.Meta()); err != nil {
-		return errors.Trace(err)
-	}
-
-	job := &model.Job{
-		Version:        model.GetJobVerInUse(),
-		SchemaID:       schema.ID,
-		TableID:        tb.Meta().ID,
-		SchemaName:     schema.Name.L,
-		TableName:      tb.Meta().Name.L,
-		Type:           model.ActionAlterVectorIndexParam,
-		BinlogInfo:     &model.HistoryInfo{},
-		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-		SQLMode:        ctx.GetSessionVars().SQLMode,
-	}
-
-	args := &model.AlterVectorIndexParamArgs{
-		IndexName:    indexName,
-		SearchConfig: searchConfig,
-	}
-	err = e.doDDLJob2(ctx, job, args)
-	return errors.Trace(err)
-}
-
 func (e *executor) AlterTableAttributes(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	schema, tb, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
@@ -7057,22 +6970,26 @@ func (e *executor) AddResourceGroup(ctx sessionctx.Context, stmt *ast.CreateReso
 	if err := checkResourceGroupValidation(groupInfo); err != nil {
 		return err
 	}
+	checkRURate, checkMinRURate, ruRateIsUnlimited := resourceGroupQuotaOptions(stmt.ResourceGroupOptionList)
 
 	logutil.DDLLogger().Debug("create resource group", zap.String("name", groupName.O), zap.Stringer("resource group settings", groupInfo.ResourceGroupSettings))
 
 	job := &model.Job{
-		Version:        model.GetJobVerInUse(),
-		SchemaName:     groupName.L,
-		FullSchemaName: groupName,
-		Type:           model.ActionCreateResourceGroup,
-		BinlogInfo:     &model.HistoryInfo{},
-		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-		InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{
-			ResourceGroup: groupInfo.Name.L,
-		}},
-		SQLMode: ctx.GetSessionVars().SQLMode,
+		Version:             model.GetJobVerInUse(),
+		SchemaName:          groupName.L,
+		FullSchemaName:      groupName,
+		Type:                model.ActionCreateResourceGroup,
+		BinlogInfo:          &model.HistoryInfo{},
+		CDCWriteSource:      ctx.GetSessionVars().CDCWriteSource,
+		InvolvingSchemaInfo: resourceGroupInvolvingSchemaInfo(groupInfo.Name.L, checkRURate || checkMinRURate),
+		SQLMode:             ctx.GetSessionVars().SQLMode,
 	}
-	args := &model.ResourceGroupArgs{RGInfo: groupInfo}
+	args := &model.ResourceGroupArgs{
+		RGInfo:            groupInfo,
+		CheckRURate:       checkRURate,
+		CheckMinRURate:    checkMinRURate,
+		RURateIsUnlimited: ruRateIsUnlimited,
+	}
 	err = e.doDDLJob2(ctx, job, args)
 	return err
 }
@@ -7146,25 +7063,38 @@ func (e *executor) AlterResourceGroup(ctx sessionctx.Context, stmt *ast.AlterRes
 	if err := checkResourceGroupValidation(newGroupInfo); err != nil {
 		return err
 	}
+	checkRURate, checkMinRURate, ruRateIsUnlimited := resourceGroupQuotaOptions(stmt.ResourceGroupOptionList)
 
 	logutil.DDLLogger().Debug("alter resource group", zap.String("name", groupName.L), zap.Stringer("new resource group settings", newGroupInfo.ResourceGroupSettings))
 
 	job := &model.Job{
-		Version:        model.GetJobVerInUse(),
-		SchemaID:       newGroupInfo.ID,
-		SchemaName:     newGroupInfo.Name.L,
-		FullSchemaName: newGroupInfo.Name,
-		Type:           model.ActionAlterResourceGroup,
-		BinlogInfo:     &model.HistoryInfo{},
-		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-		InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{
-			ResourceGroup: newGroupInfo.Name.L,
-		}},
-		SQLMode: ctx.GetSessionVars().SQLMode,
+		Version:             model.GetJobVerInUse(),
+		SchemaID:            newGroupInfo.ID,
+		SchemaName:          newGroupInfo.Name.L,
+		FullSchemaName:      newGroupInfo.Name,
+		Type:                model.ActionAlterResourceGroup,
+		BinlogInfo:          &model.HistoryInfo{},
+		CDCWriteSource:      ctx.GetSessionVars().CDCWriteSource,
+		InvolvingSchemaInfo: resourceGroupInvolvingSchemaInfo(newGroupInfo.Name.L, checkRURate || checkMinRURate),
+		SQLMode:             ctx.GetSessionVars().SQLMode,
 	}
-	args := &model.ResourceGroupArgs{RGInfo: newGroupInfo}
+	args := &model.ResourceGroupArgs{
+		RGInfo:            newGroupInfo,
+		CheckRURate:       checkRURate,
+		CheckMinRURate:    checkMinRURate,
+		RURateIsUnlimited: ruRateIsUnlimited,
+	}
 	err = e.doDDLJob2(ctx, job, args)
 	return err
+}
+
+func resourceGroupInvolvingSchemaInfo(groupName string, checkQuota bool) []model.InvolvingSchemaInfo {
+	involving := []model.InvolvingSchemaInfo{{ResourceGroup: groupName}}
+	if checkQuota {
+		// Quota checks read all resource groups, so serialize quota-changing jobs.
+		involving = append(involving, model.InvolvingSchemaInfo{ResourceGroup: model.InvolvingAll})
+	}
+	return involving
 }
 
 func (e *executor) CreatePlacementPolicy(ctx sessionctx.Context, stmt *ast.CreatePlacementPolicyStmt) (err error) {

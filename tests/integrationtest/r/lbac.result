@@ -1,3 +1,7 @@
+set @lbac_orig_validate_password_enable = @@global.validate_password.enable;
+set @lbac_orig_default_authentication_plugin = @@global.default_authentication_plugin;
+set global validate_password.enable = off;
+set global default_authentication_plugin = 'mysql_native_password';
 # Case 1: basic access control (DDL + DML + row filter + secured column)
 set global pkdb_lbac = 1;
 create security label component it_lbac_classif array ('TOP_SECRET','CONFIDENTIAL');
@@ -340,3 +344,5 @@ id
 select salary from salary;
 Error 1143 (42000): READ command denied to user 'boss'@'%' for column 'salary' in table 'salary'
 set global pkdb_lbac = 0;
+set global validate_password.enable = @lbac_orig_validate_password_enable;
+set global default_authentication_plugin = @lbac_orig_default_authentication_plugin;

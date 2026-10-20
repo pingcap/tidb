@@ -269,6 +269,7 @@ go_test(
         "primary_key_handle_test.go",
         "repair_table_test.go",
         "restart_test.go",
+        "resource_group_quota_test.go",
         "rollingback_test.go",
         "schema_test.go",
         "sequence_test.go",

@@ -42,6 +42,7 @@ type ResourceGroupBackgroundSettings struct {
 // ResourceGroupSettings is the settings of the resource group
 type ResourceGroupSettings struct {
 	RURate           uint64                           `json:"ru_per_sec"`
+	MinRURate        uint64                           `json:"min_ru_per_sec,omitempty"`
 	Priority         uint64                           `json:"priority"`
 	CPULimiter       string                           `json:"cpu_limit"`
 	IOReadBandwidth  string                           `json:"io_read_bandwidth"`
@@ -71,6 +72,9 @@ func (p *ResourceGroupSettings) String() string {
 	}
 	if p.RURate != 0 {
 		writeSettingIntegerToBuilder(sb, "RU_PER_SEC", p.RURate, separatorFn)
+	}
+	if p.MinRURate != 0 {
+		writeSettingIntegerToBuilder(sb, "MIN_RU_PER_SEC", p.MinRURate, separatorFn)
 	}
 	writeSettingItemToBuilder(sb, "PRIORITY="+model.PriorityValueToName(p.Priority), separatorFn)
 	if len(p.CPULimiter) > 0 {

@@ -419,7 +419,9 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 
 // TryFastExecutePreparedPointGet try fast execute a prepared point get statement.
 func TryFastExecutePreparedPointGet(ctx context.Context, sctx sessionctx.Context, preparedStmt *plannercore.PlanCacheStmt, binaryArgs any) (sqlexec.RecordSet, error) {
-	if preparedStmt.StmtPlan.Plan == nil ||
+	if preparedStmt == nil ||
+		preparedStmt.PreparedAst == nil ||
+		preparedStmt.StmtPlan.Plan == nil ||
 		!variable.EnableFastPath.Load() {
 		return nil, nil
 	}
@@ -435,6 +437,13 @@ func TryFastExecutePreparedPointGet(ctx context.Context, sctx sessionctx.Context
 		vars.TxnCtx.IsStaleness ||
 		vars.TxnReadTS.PeakTxnReadTS() != 0 ||
 		preparedStmt.SchemaVersion != is.SchemaMetaVersion() {
+		return nil, nil
+	}
+	// The fast path returns a lazy record set after ExecuteStmt returns and
+	// invalidates the session transaction before the record set is consumed.
+	// Point gets that may acquire pessimistic locks need the normal statement
+	// lifecycle to activate the transaction first.
+	if plannercore.PreparedPointGetMayLock(vars, preparedStmt, preparedStmt.StmtPlan.Plan) {
 		return nil, nil
 	}
 

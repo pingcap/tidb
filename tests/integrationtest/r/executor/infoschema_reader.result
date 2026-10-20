@@ -8,7 +8,7 @@ select * from information_schema.SCHEMATA where schema_name='mysql';
 CATALOG_NAME	SCHEMA_NAME	DEFAULT_CHARACTER_SET_NAME	DEFAULT_COLLATION_NAME	SQL_PATH	TIDB_PLACEMENT_POLICY_NAME
 def	mysql	utf8mb4	utf8mb4_bin	NULL	NULL
 drop user if exists schemata_tester;
-create user schemata_tester;
+create user schemata_tester identified with 'mysql_native_password' by 'ValidPwd123!';
 select count(*) from information_schema.SCHEMATA;
 count(*)
 1
@@ -155,7 +155,7 @@ select distinct job_type from information_schema.DDL_JOBS where job_type = 'crea
 job_type
 create table
 drop user if exists DDL_JOBS_tester;
-create user DDL_JOBS_tester;
+create user DDL_JOBS_tester identified with 'mysql_native_password' by 'ValidPwd123!';
 select DB_NAME, TABLE_NAME from information_schema.DDL_JOBS where DB_NAME = 'test_ddl_jobs' and TABLE_NAME = 't';
 DB_NAME	TABLE_NAME
 CREATE ROLE r_priv;
@@ -180,7 +180,7 @@ set global tidb_enable_dist_task = default;
 select * from information_schema.KEY_COLUMN_USAGE where TABLE_NAME='stats_meta' and COLUMN_NAME='table_id';
 CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	COLUMN_NAME	ORDINAL_POSITION	POSITION_IN_UNIQUE_CONSTRAINT	REFERENCED_TABLE_SCHEMA	REFERENCED_TABLE_NAME	REFERENCED_COLUMN_NAME
 def	mysql	tbl	def	mysql	stats_meta	table_id	1	NULL	NULL	NULL	NULL
-create user key_column_tester;
+create user key_column_tester identified with 'mysql_native_password' by 'ValidPwd123!';
 select * from information_schema.KEY_COLUMN_USAGE where TABLE_NAME != 'CLUSTER_SLOW_QUERY' AND TABLE_NAME != 'CLUSTER_AUDIT_LOG';
 CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	COLUMN_NAME	ORDINAL_POSITION	POSITION_IN_UNIQUE_CONSTRAINT	REFERENCED_TABLE_SCHEMA	REFERENCED_TABLE_NAME	REFERENCED_COLUMN_NAME
 CREATE ROLE r_stats_meta ;
@@ -276,7 +276,7 @@ select * from  information_schema.columns where TABLE_SCHEMA = 'executor__infosc
 TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	COLUMN_NAME	ORDINAL_POSITION	COLUMN_DEFAULT	IS_NULLABLE	DATA_TYPE	CHARACTER_MAXIMUM_LENGTH	CHARACTER_OCTET_LENGTH	NUMERIC_PRECISION	NUMERIC_SCALE	DATETIME_PRECISION	CHARACTER_SET_NAME	COLLATION_NAME	COLUMN_TYPE	COLUMN_KEY	EXTRA	PRIVILEGES	COLUMN_COMMENT	GENERATION_EXPRESSION
 def	executor__infoschema_reader	v_test	type	1	NULL	YES	binary	0	0	NULL	NULL	NULL	NULL	NULL	binary(0)			select,insert,update,references		
 drop user if exists usageuser;
-create user usageuser;
+create user usageuser identified with 'mysql_native_password' by 'ValidPwd123!';
 SELECT * FROM information_schema.user_privileges WHERE grantee="'usageuser'@'%'";
 GRANTEE	TABLE_CATALOG	PRIVILEGE_TYPE	IS_GRANTABLE
 'usageuser'@'%'	def	USAGE	NO

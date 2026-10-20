@@ -20,7 +20,7 @@ show stats_locked;
 Db_name	Table_name	Partition_name	Status
 statistics__lock_table_stats	t		locked
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant insert on mysql.* to myuser@localhost;
 show stats_locked;
 Error 1142 (42000): SHOW command denied to user 'myuser'@'localhost' for table 'stats_table_locked'
@@ -43,7 +43,7 @@ select count(*) from mysql.stats_table_locked;
 count(*)
 0
 drop user if exists myuser@localhost;
-create user myuser@localhost;
+create user myuser@localhost identified with 'mysql_native_password' by 'ValidPwd123!';
 grant delete on statistics__lock_table_stats.* to myuser@localhost;
 lock stats t;
 Error 1142 (42000): INSERT command denied to user 'myuser'@'localhost' for table 't'

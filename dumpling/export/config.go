@@ -206,6 +206,13 @@ type Config struct {
 
 	PDAddr       string
 	KeyspaceName string
+
+	// ClusterSSLCA overrides Security.CAPath for PD connections used to protect GC.
+	ClusterSSLCA string
+	// ClusterSSLCert overrides Security.CertPath for PD connections used to protect GC.
+	ClusterSSLCert string
+	// ClusterSSLKey overrides Security.KeyPath for PD connections used to protect GC.
+	ClusterSSLKey string
 }
 
 // ServerInfoUnknown is the unknown database type to dumpling
@@ -380,8 +387,9 @@ func (*Config) DefineFlags(flags *pflag.FlagSet) {
 		"Options: 'off' (default) or 'int-pk-auto-inc'. 'int-pk-auto-inc' exports '_tidb_rowid' only for tables with "+
 		"a single INT-family PRIMARY KEY with AUTO_INCREMENT, using the PK value as '_tidb_rowid' if it does not exist in the table.")
 
-	flags.String(flagPDAddr, "pd", "cluster PD address")
+	flags.String(flagPDAddr, "", "cluster PD address")
 	flags.String(flagKeyspaceName, "", "keyspace name is used to start service gc safe point with certain keyspace")
+	defineClusterSSLFlags(flags)
 }
 
 // ParseFromFlags parses dumpling's export.Config from flags
@@ -629,6 +637,9 @@ func (conf *Config) ParseFromFlags(flags *pflag.FlagSet) error {
 
 	conf.PDAddr, err = flags.GetString(flagPDAddr)
 	if err != nil {
+		return errors.Trace(err)
+	}
+	if err = conf.parseClusterSSLFlags(flags); err != nil {
 		return errors.Trace(err)
 	}
 

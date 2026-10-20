@@ -403,6 +403,17 @@ func TestVectorIndexRewriteModes(t *testing.T) {
 		require.NoErrorf(t, err, "sql: %s", sql)
 		return stmt
 	}
+	preprocessErr := func(sql string) error {
+		stmts, err := session.Parse(tk.Session(), sql)
+		require.NoErrorf(t, err, "sql: %s", sql)
+		require.Len(t, stmts, 1)
+		return core.Preprocess(
+			context.Background(),
+			tk.Session(),
+			resolve.NewNodeW(stmts[0]),
+			core.WithPreprocessorReturn(&core.PreprocessorReturn{InfoSchema: is}),
+		)
+	}
 
 	createHNSW := preprocessOne("CREATE TABLE t_hnsw(a int, b vector(3), vector index((VEC_COSINE_DISTANCE(b))) USING HNSW);").(*ast.CreateTableStmt)
 	require.Len(t, createHNSW.Constraints, 1)
@@ -425,6 +436,12 @@ func TestVectorIndexRewriteModes(t *testing.T) {
 	require.Equal(t, ast.IndexKeyTypeVector, createIndexSPFresh.KeyType)
 	require.NotNil(t, createIndexSPFresh.IndexOption)
 	require.Equal(t, pmodel.IndexTypeSPFresh, createIndexSPFresh.IndexOption.Tp)
+
+	err := preprocessErr("CREATE TABLE t_plain_filter(a int, tenant_id bigint, b vector(3), index idx(a) STORING (tenant_id));")
+	require.ErrorContains(t, err, "STORING can be only used in SPFresh VECTOR INDEX")
+
+	err = preprocessErr("CREATE INDEX idx_plain_filter ON t (a) STORING (tenant_id);")
+	require.ErrorContains(t, err, "STORING can be only used in SPFresh VECTOR INDEX")
 
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.TiKVAPIServiceAddrs = []string{"http://127.0.0.1:1234"}

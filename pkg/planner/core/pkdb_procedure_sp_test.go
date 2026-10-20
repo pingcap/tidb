@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -12,9 +13,20 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/types"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFilteredProcedurePlanCacheWarningsPreservesLogicalTotal(t *testing.T) {
+	base := []contextutil.SQLWarn{{Level: contextutil.WarnLevelWarning, Err: errors.New("base")}}
+	current := append(append([]contextutil.SQLWarn(nil), base...),
+		contextutil.SQLWarn{Level: contextutil.WarnLevelWarning, Err: errors.New(procedurePlanCacheWarningPrefix + "test")})
+
+	filtered, count := filteredProcedurePlanCacheWarnings(base, current, 5)
+	require.Equal(t, base, filtered)
+	require.Equal(t, uint16(4), count)
+}
 
 func TestGetCallPlanUsesDefaultPrecisionForZeroWidthDecimalRoutineTypes(t *testing.T) {
 	builder, _ := NewPlanBuilder().Init(MockContext(), nil, &hint.QBHintHandler{})

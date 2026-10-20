@@ -1062,6 +1062,11 @@ func (sc *StatementContext) CopyWarnings(dst []SQLWarn) []SQLWarn {
 	return sc.WarnHandler.CopyWarnings(dst)
 }
 
+// CopyWarningsWithCount copies warning details and their logical total atomically.
+func (sc *StatementContext) CopyWarningsWithCount(dst []SQLWarn) ([]SQLWarn, uint16) {
+	return sc.WarnHandler.CopyWarningsWithCount(dst)
+}
+
 // TruncateWarnings truncates warnings begin from start and returns the truncated warnings.
 func (sc *StatementContext) TruncateWarnings(start int) []SQLWarn {
 	return sc.WarnHandler.TruncateWarnings(start)
@@ -1072,10 +1077,19 @@ func (sc *StatementContext) WarningCount() uint16 {
 	if sc.InShowWarning {
 		return 0
 	}
+	total := int(sc.WarningTotal())
 	if sc.InDiagnostics {
-		return uint16(sc.WarnHandler.WarningCount() - sc.LastWarningNum)
+		if total <= sc.LastWarningNum {
+			return 0
+		}
+		return uint16(total - sc.LastWarningNum)
 	}
-	return uint16(sc.WarnHandler.WarningCount())
+	return uint16(total)
+}
+
+// WarningTotal returns the logical warning total, including warnings without details.
+func (sc *StatementContext) WarningTotal() uint16 {
+	return uint16(min(int(^uint16(0)), sc.WarnHandler.WarningCount()))
 }
 
 // NumErrorWarnings gets warning and error count.
@@ -1086,6 +1100,16 @@ func (sc *StatementContext) NumErrorWarnings() (ec uint16, wc int) {
 // SetWarnings sets warnings.
 func (sc *StatementContext) SetWarnings(warns []SQLWarn) {
 	sc.WarnHandler.SetWarnings(warns)
+}
+
+// SetWarningsWithCount replaces warning details and their logical total.
+func (sc *StatementContext) SetWarningsWithCount(warns []SQLWarn, total uint16) {
+	sc.WarnHandler.SetWarningsWithCount(warns, total)
+}
+
+// AddOmittedWarnings adds warnings whose details are unavailable.
+func (sc *StatementContext) AddOmittedWarnings(count uint64) {
+	sc.WarnHandler.AddOmittedWarnings(count)
 }
 
 // AppendWarning appends a warning with level 'Warning'.
@@ -1161,7 +1185,8 @@ func (sc *StatementContext) CopyMuForCallProcedure(srcCtx *StatementContext) {
 	srcCtx.mu.copied = sc.mu.copied
 	srcCtx.mu.touched = sc.mu.touched
 	srcCtx.mu.message = sc.mu.message
-	srcCtx.WarnHandler.SetWarnings(sc.GetWarnings())
+	warnings, warningCount := sc.CopyWarningsWithCount(nil)
+	srcCtx.SetWarningsWithCount(warnings, warningCount)
 	//
 	d := sc.SyncExecDetails.GetExecDetails()
 	srcCtx.SyncExecDetails.Reset()
@@ -1654,6 +1679,7 @@ type BackupStmtCtx struct {
 
 	Message       string
 	Warnings      []SQLWarn
+	WarningCount  uint16
 	ErrorCount    uint16
 	ExtraWarnings []SQLWarn
 }
@@ -1671,8 +1697,7 @@ func (sc *StatementContext) BackupForHandler() (b *BackupStmtCtx) {
 	b.Copied = sc.mu.copied
 	b.Touched = sc.mu.touched
 	b.Message = sc.mu.message
-	b.Warnings = make([]SQLWarn, len(sc.WarnHandler.GetWarnings()))
-	copy(b.Warnings, sc.WarnHandler.GetWarnings())
+	b.Warnings, b.WarningCount = sc.CopyWarningsWithCount(nil)
 	b.ErrorCount = 0
 	return
 }

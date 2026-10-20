@@ -126,6 +126,10 @@ func TestFlag(t *testing.T) {
 			"-a",
 			ast.FlagHasReference,
 		},
+		{
+			"match(a) against(?)",
+			ast.FlagHasFunc | ast.FlagHasReference | ast.FlagHasParamMarker,
+		},
 	}
 	p := parser.New()
 	for _, tt := range flagTests {

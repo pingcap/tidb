@@ -208,6 +208,9 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 	for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
 		oldV, err := sessVars.SetSystemVarWithOldValAsRet(name, val)
 		if err != nil {
+			if name == variable.TiDBDMLType && variable.ErrUnsupportedValueForVar.Equal(err) {
+				return nil, nil, err
+			}
 			sessVars.StmtCtx.AppendWarning(err)
 		}
 		sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
@@ -321,6 +324,10 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 			for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
 				oldV, err := sessVars.SetSystemVarWithOldValAsRet(name, val)
 				if err != nil {
+					if name == variable.TiDBDMLType && variable.ErrUnsupportedValueForVar.Equal(err) {
+						hint.BindHint(stmtNode, originHints)
+						return nil, nil, err
+					}
 					sessVars.StmtCtx.AppendWarning(err)
 				}
 				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)

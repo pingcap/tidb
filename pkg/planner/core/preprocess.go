@@ -1362,6 +1362,9 @@ func checkIndexOptions(isColumnar, isVector bool, indexOptions *ast.IndexOption)
 	if indexOptions.VectorIndexParam != nil && (!isVector || indexOptions.Tp != pmodel.IndexTypeSPFresh) {
 		return dbterror.ErrUnsupportedIndexType.FastGen("VECTOR_INDEX_PARAM can be only used in SPFresh VECTOR INDEX")
 	}
+	if len(indexOptions.SPFreshStoredColumns) > 0 && (!isVector || indexOptions.Tp != pmodel.IndexTypeSPFresh) {
+		return dbterror.ErrUnsupportedIndexType.FastGen("STORING can be only used in SPFresh VECTOR INDEX")
+	}
 	if isColumnar {
 		switch indexOptions.Tp {
 		case pmodel.IndexTypeVector /* , model.IndexTypeInverted */ :

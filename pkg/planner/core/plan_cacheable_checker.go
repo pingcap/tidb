@@ -442,6 +442,10 @@ func (checker *nonPreparedPlanCacheableChecker) Enter(in ast.Node) (out ast.Node
 			checker.reason = "query has un-cacheable functions"
 		}
 		return in, !checker.cacheable
+	case *ast.MatchAgainst:
+		checker.cacheable = false
+		checker.reason = "query has MATCH ... AGAINST expression"
+		return in, true
 	case *driver.ValueExpr:
 		if node.GetType().GetFlag()&mysql.UnderScoreCharsetFlag > 0 {
 			// for safety, not support values with under-score charsets, e.g. select _latin1'abc' from t.

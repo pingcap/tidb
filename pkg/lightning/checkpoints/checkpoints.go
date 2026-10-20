@@ -661,8 +661,8 @@ type DB interface {
 	// MoveCheckpoints renames the checkpoint schema to include a suffix
 	// including the taskID (e.g. `tidb_lightning_checkpoints.1234567890.bak`).
 	MoveCheckpoints(ctx context.Context, taskID int64) error
-	// GetLocalStoringTables returns a map containing tables have engine files stored on local disk.
-	// currently only meaningful for local backend
+	// GetLocalStoringTables returns tables and engines whose checkpoint state still
+	// requires local engine files. It does not check whether those files exist.
 	GetLocalStoringTables(ctx context.Context) (map[string][]int32, error)
 	IgnoreErrorCheckpoint(ctx context.Context, tableName string) error
 	DestroyErrorCheckpoint(ctx context.Context, tableName string) ([]DestroyedTableCheckpoint, error)

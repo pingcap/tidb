@@ -16,8 +16,7 @@ package model
 
 import (
 	"fmt"
-	"math"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -129,135 +128,14 @@ type VectorIndexInfo struct {
 	Dimension uint64 `json:"dimension"`
 	// DistanceMetric is the distance metric used by the index.
 	DistanceMetric DistanceMetric `json:"distance_metric"`
+	// IndexOptions is the create-time SPFresh index configuration.
+	IndexOptions *SPFreshVectorIndexOptions `json:"index_options,omitempty"`
 	// SearchConfig is the search-time configuration for SPFresh vector indexes.
 	SearchConfig *SPFreshVectorSearchConfig `json:"search_config,omitempty"`
-}
-
-// SPFreshVectorSearchConfig is the index-level SPFresh search-time config.
-type SPFreshVectorSearchConfig struct {
-	// SearchBeamSize is sent to TiKV as BaseBeamSize. Zero means unset.
-	SearchBeamSize uint32 `json:"search_beam_size,omitempty"`
-	// OversampleFactor is sent to TiKV as OversampleFactor. Zero means unset.
-	OversampleFactor float64 `json:"oversample_factor,omitempty"`
-	// ReadOnly is sent to TiKV as ReadOnly when non-nil. Nil means unset.
-	ReadOnly *bool `json:"read_only,omitempty"`
-}
-
-const (
-	spfreshVectorSearchParamSearchBeamSize   = "search_beam_size"
-	spfreshVectorSearchParamOversampleFactor = "oversample_factor"
-	spfreshVectorSearchParamReadOnly         = "read_only"
-	maxSPFreshVectorSearchOversampleFactor   = 16
-)
-
-// ParseSPFreshVectorSearchConfig parses a VECTOR_INDEX_PARAM value into
-// structured SPFresh search config. Empty or whitespace-only input clears the
-// config and returns nil.
-func ParseSPFreshVectorSearchConfig(param string) (*SPFreshVectorSearchConfig, error) {
-	param = strings.TrimSpace(param)
-	if param == "" {
-		return nil, nil
-	}
-
-	cfg := &SPFreshVectorSearchConfig{}
-	seen := make(map[string]struct{}, 3)
-	for _, rawItem := range strings.Split(param, ",") {
-		item := strings.TrimSpace(rawItem)
-		if item == "" {
-			return nil, fmt.Errorf("VECTOR_INDEX_PARAM contains an empty item")
-		}
-		rawKey, rawValue, ok := strings.Cut(item, "=")
-		if !ok {
-			return nil, fmt.Errorf("VECTOR_INDEX_PARAM item %q must use key=value syntax", item)
-		}
-		key := strings.ToLower(strings.TrimSpace(rawKey))
-		value := strings.TrimSpace(rawValue)
-		if key == "" || value == "" {
-			return nil, fmt.Errorf("VECTOR_INDEX_PARAM item %q must use non-empty key and value", item)
-		}
-		if _, ok := seen[key]; ok {
-			return nil, fmt.Errorf("duplicate VECTOR_INDEX_PARAM key %q", key)
-		}
-		seen[key] = struct{}{}
-
-		switch key {
-		case spfreshVectorSearchParamSearchBeamSize:
-			beamSize, err := strconv.ParseUint(value, 10, 32)
-			if err != nil || beamSize == 0 {
-				return nil, fmt.Errorf("search_beam_size must be an unsigned integer in [1, %d]", uint64(math.MaxUint32))
-			}
-			cfg.SearchBeamSize = uint32(beamSize)
-		case spfreshVectorSearchParamOversampleFactor:
-			oversampleFactor, err := strconv.ParseFloat(value, 64)
-			if err != nil ||
-				math.IsNaN(oversampleFactor) ||
-				math.IsInf(oversampleFactor, 0) ||
-				oversampleFactor < 1 ||
-				oversampleFactor > maxSPFreshVectorSearchOversampleFactor {
-				return nil, fmt.Errorf("oversample_factor must be finite and in [1, %d]", maxSPFreshVectorSearchOversampleFactor)
-			}
-			cfg.OversampleFactor = oversampleFactor
-		case spfreshVectorSearchParamReadOnly:
-			switch value {
-			case "true":
-				readOnly := true
-				cfg.ReadOnly = &readOnly
-			case "false":
-				readOnly := false
-				cfg.ReadOnly = &readOnly
-			default:
-				return nil, fmt.Errorf("read_only must be true or false")
-			}
-		default:
-			return nil, fmt.Errorf("unknown VECTOR_INDEX_PARAM key %q", key)
-		}
-	}
-
-	if cfg.IsEmpty() {
-		return nil, nil
-	}
-	return cfg, nil
-}
-
-// Clone returns a deep copy of cfg.
-func (cfg *SPFreshVectorSearchConfig) Clone() *SPFreshVectorSearchConfig {
-	if cfg == nil {
-		return nil
-	}
-	cloned := *cfg
-	if cfg.ReadOnly != nil {
-		readOnly := *cfg.ReadOnly
-		cloned.ReadOnly = &readOnly
-	}
-	return &cloned
-}
-
-// IsEmpty returns true when no SPFresh search config fields are set.
-func (cfg *SPFreshVectorSearchConfig) IsEmpty() bool {
-	return cfg == nil ||
-		(cfg.SearchBeamSize == 0 &&
-			cfg.OversampleFactor == 0 &&
-			cfg.ReadOnly == nil)
-}
-
-// String returns the canonical VECTOR_INDEX_PARAM string for cfg.
-func (cfg *SPFreshVectorSearchConfig) String() string {
-	if cfg.IsEmpty() {
-		return ""
-	}
-	parts := make([]string, 0, 3)
-	if cfg.SearchBeamSize != 0 {
-		parts = append(parts, fmt.Sprintf("%s=%d", spfreshVectorSearchParamSearchBeamSize, cfg.SearchBeamSize))
-	}
-	if cfg.OversampleFactor != 0 {
-		parts = append(parts, fmt.Sprintf("%s=%s",
-			spfreshVectorSearchParamOversampleFactor,
-			strconv.FormatFloat(cfg.OversampleFactor, 'f', -1, 64)))
-	}
-	if cfg.ReadOnly != nil {
-		parts = append(parts, fmt.Sprintf("%s=%t", spfreshVectorSearchParamReadOnly, *cfg.ReadOnly))
-	}
-	return strings.Join(parts, ",")
+	// RuntimeConfig is the complete online-mutable configuration for SPFresh vector indexes.
+	RuntimeConfig *SPFreshVectorRuntimeConfig `json:"runtime_config,omitempty"`
+	// StoredColumnIDs defines the ordered scalar columns persisted in SPFresh leaf values.
+	StoredColumnIDs []int64 `json:"stored_column_ids,omitempty"`
 }
 
 // IndexInfo provides meta data describing a DB index.
@@ -301,11 +179,15 @@ func (index *IndexInfo) Clone() *IndexInfo {
 		ni.Columns[i] = index.Columns[i].Clone()
 	}
 	if index.VectorInfo != nil {
+		storedColumnIDs := slices.Clone(index.VectorInfo.StoredColumnIDs)
 		ni.VectorInfo = &VectorIndexInfo{
-			Kind:           index.VectorInfo.Kind,
-			Dimension:      index.VectorInfo.Dimension,
-			DistanceMetric: index.VectorInfo.DistanceMetric,
-			SearchConfig:   index.VectorInfo.SearchConfig.Clone(),
+			Kind:            index.VectorInfo.Kind,
+			Dimension:       index.VectorInfo.Dimension,
+			DistanceMetric:  index.VectorInfo.DistanceMetric,
+			IndexOptions:    index.VectorInfo.IndexOptions.Clone(),
+			SearchConfig:    index.VectorInfo.SearchConfig.Clone(),
+			RuntimeConfig:   index.VectorInfo.RuntimeConfig.Clone(),
+			StoredColumnIDs: storedColumnIDs,
 		}
 	}
 	return &ni
@@ -368,11 +250,25 @@ func (index *IndexInfo) IsPublic() bool {
 	return index.State == StatePublic
 }
 
-// IsSPFreshIndex reports whether the index is a remote SPFresh vector index.
-func (index *IndexInfo) IsSPFreshIndex() bool {
-	return index.Tp == model.IndexTypeSPFresh &&
-		index.VectorInfo != nil &&
-		index.VectorInfo.Kind == VectorIndexKindSPFresh
+// VectorIndexColumnID returns the base column ID for a vector index.
+func VectorIndexColumnID(tblInfo *TableInfo, idxInfo *IndexInfo) (int64, error) {
+	if tblInfo == nil {
+		return 0, fmt.Errorf("table info is not set")
+	}
+	if idxInfo == nil {
+		return 0, fmt.Errorf("index info is not set")
+	}
+	if idxInfo.VectorInfo == nil {
+		return 0, fmt.Errorf("index %d is not a vector index", idxInfo.ID)
+	}
+	if len(idxInfo.Columns) != 1 {
+		return 0, fmt.Errorf("vector index should have exactly 1 column, got %d", len(idxInfo.Columns))
+	}
+	colOffset := idxInfo.Columns[0].Offset
+	if colOffset < 0 || colOffset >= len(tblInfo.Columns) {
+		return 0, fmt.Errorf("vector index column offset out of range: %d", colOffset)
+	}
+	return tblInfo.Columns[colOffset].ID, nil
 }
 
 // IsColumnarIndex checks whether the index is a columnar index.

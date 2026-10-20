@@ -1,0 +1,14 @@
+# suite	case	group
+dumpling	empty_database	G0
+dumpling	file_size	G0
+dumpling	null_unique_index	G0
+dumpling	quote	G0
+dumpling	naughty_strings	G0
+dumpling	sequences	G1
+dumpling	placement_policy	G1
+dumpling	all_generate_column	G1
+dumpling	ignore_generate_column	G1
+dumpling	rows	G2
+dumpling	e2e	G2
+dumpling	e2e_foreign_key	G2
+dumpling	e2e_csv	G3

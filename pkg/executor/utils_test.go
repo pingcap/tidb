@@ -16,6 +16,7 @@ package executor
 
 import (
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -165,17 +167,17 @@ func TestEncodePasswordWithPlugin(t *testing.T) {
 	}
 
 	u.AuthOpt.ByAuthString = false
-	_, ok := encodePassword(u, p)
+	_, ok := encodePassword(u, "test_plugin", p)
 	require.False(t, ok)
 
 	u.AuthOpt.AuthString = "xxx"
 	u.AuthOpt.ByAuthString = true
-	pwd, ok := encodePassword(u, p)
+	pwd, ok := encodePassword(u, "test_plugin", p)
 	require.True(t, ok)
 	require.Equal(t, "xxxxxxx", pwd)
 
 	u.AuthOpt = nil
-	pwd, ok = encodePassword(u, p)
+	pwd, ok = encodePassword(u, "test_plugin", p)
 	require.True(t, ok)
 	require.Equal(t, "", pwd)
 }
@@ -273,4 +275,26 @@ func TestWorkerPool(t *testing.T) {
 		wg.Wait()
 		require.Equal(t, []int{1, 2, 3, 4}, list)
 	})
+}
+
+func TestEncodePasswordWithResolvedBuiltinPlugin(t *testing.T) {
+	u := &ast.UserSpec{
+		User: &auth.UserIdentity{Username: "test"},
+		AuthOpt: &ast.AuthOption{
+			ByAuthString: true,
+			AuthString:   "StrongPassword1!",
+		},
+	}
+
+	pwd, ok := encodePassword(u, mysql.AuthCachingSha2Password, nil)
+	require.True(t, ok)
+	require.Len(t, pwd, mysql.SHAPWDHashLen)
+	require.True(t, strings.HasPrefix(pwd, "$A$005$"))
+	require.Empty(t, u.AuthOpt.AuthPlugin)
+
+	pwd, ok = encodePassword(u, mysql.AuthNativePassword, nil)
+	require.True(t, ok)
+	require.Len(t, pwd, mysql.PWDHashLen+1)
+	require.True(t, strings.HasPrefix(pwd, "*"))
+	require.Empty(t, u.AuthOpt.AuthPlugin)
 }

@@ -501,6 +501,24 @@ func TestReservedRowIDAlloc(t *testing.T) {
 	require.Equal(t, int64(0), id)
 }
 
+func TestOmittedWarningCountDoesNotMaterializeDetails(t *testing.T) {
+	sc := stmtctx.NewStmtCtx()
+	sc.AppendWarning(errors.New("detail"))
+	sc.AddOmittedWarnings(70_000)
+
+	require.Len(t, sc.GetWarnings(), 1)
+	require.Equal(t, ^uint16(0), sc.WarningCount())
+	_, warningCount := sc.NumErrorWarnings()
+	require.Equal(t, int(^uint16(0)), warningCount)
+
+	sc.TruncateWarnings(1)
+	require.Len(t, sc.GetWarnings(), 1)
+	require.Equal(t, uint16(1), sc.WarningCount())
+
+	sc.ResetForRetry()
+	require.Zero(t, sc.WarningCount())
+}
+
 func BenchmarkErrCtx(b *testing.B) {
 	sc := stmtctx.NewStmtCtx()
 

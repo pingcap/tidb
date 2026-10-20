@@ -186,7 +186,7 @@ admin set bdr role primary;
 
 # resource group
 create resource group rg1 ru_per_sec = 100;
-create user user1;
+create user user1 identified with 'mysql_native_password' by 'ValidPwd123!';
 alter user `user1` resource group `rg1`;
 alter resource group rg1 ru_per_sec = 200;
 drop user user1;
@@ -421,7 +421,7 @@ admin set bdr role secondary;
 
 # resource group
 create resource group rg1 ru_per_sec = 100;
-create user user1;
+create user user1 identified with 'mysql_native_password' by 'ValidPwd123!';
 alter user `user1` resource group `rg1`;
 alter resource group rg1 ru_per_sec = 200;
 drop user user1;
@@ -535,7 +535,7 @@ drop database bdr_mode;
 
 # resource group
 create resource group rg1 ru_per_sec = 100;
-create user user1;
+create user user1 identified with 'mysql_native_password' by 'ValidPwd123!';
 alter user `user1` resource group `rg1`;
 alter resource group rg1 ru_per_sec = 200;
 drop user user1;

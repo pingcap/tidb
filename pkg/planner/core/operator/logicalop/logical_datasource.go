@@ -184,16 +184,36 @@ func (ds *DataSource) Equals(other any) bool {
 	default:
 		return false
 	}
-	ok := ds.TableInfo.ID == ds2.TableInfo.ID && ds.TableAsName.L == ds2.TableAsName.L && len(ds.PushedDownConds) == len(ds2.PushedDownConds) &&
-		len(ds.AllConds) == len(ds2.AllConds) && ds.PreferStoreType == ds2.PreferStoreType && ds.IsForUpdateRead == ds2.IsForUpdateRead
+	if ds == nil || ds2 == nil || (ds.TableInfo == nil) != (ds2.TableInfo == nil) ||
+		(ds.TableAsName == nil) != (ds2.TableAsName == nil) {
+		return false
+	}
+	if ds.TableInfo != nil && ds.TableInfo.ID != ds2.TableInfo.ID {
+		return false
+	}
+	if ds.TableAsName != nil && ds.TableAsName.L != ds2.TableAsName.L {
+		return false
+	}
+	ok := len(ds.Columns) == len(ds2.Columns) && len(ds.PushedDownConds) == len(ds2.PushedDownConds) &&
+		len(ds.AllConds) == len(ds2.AllConds) && ds.PreferStoreType == ds2.PreferStoreType &&
+		ds.IsForUpdateRead == ds2.IsForUpdateRead
 	if !ok {
 		return false
 	}
+	for i, column := range ds.Columns {
+		if column.ID != ds2.Columns[i].ID {
+			return false
+		}
+	}
 	for i, oneCond := range ds.PushedDownConds {
-		oneCond.Equals(ds2.PushedDownConds[i])
+		if !oneCond.Equals(ds2.PushedDownConds[i]) {
+			return false
+		}
 	}
 	for i, oneCond := range ds.AllConds {
-		oneCond.Equals(ds2.AllConds[i])
+		if !oneCond.Equals(ds2.AllConds[i]) {
+			return false
+		}
 	}
 	return true
 }
@@ -596,6 +616,12 @@ func (ds *DataSource) Convert2Gathers() (gathers []base.LogicalPlan) {
 	gathers = append(gathers, tg)
 	for _, path := range ds.PossibleAccessPaths {
 		if !path.IsIntHandlePath {
+			// SPFresh is a root-only ANN access path. Cascades does not implement
+			// its dedicated physical scan yet, so never expose it as a regular
+			// TiKV index gather.
+			if path.Index != nil && path.Index.IsSPFreshIndex() {
+				continue
+			}
 			path.FullIdxCols, path.FullIdxColLens = expression.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, path.Index)
 			path.IdxCols, path.IdxColLens = expression.IndexInfo2PrefixCols(ds.Columns, ds.Schema().Columns, path.Index)
 			// If index columns can cover all the needed columns, we can use a IndexGather + IndexScan.

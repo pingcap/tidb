@@ -66,11 +66,9 @@ import (
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -1317,8 +1315,26 @@ func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIS
 			fmt.Fprintf(buf, "((%s(%s)))", strings.ToUpper(funcName), strings.Join(cols, ","))
 			if idxInfo.Tp == pmodel.IndexTypeSPFresh {
 				buf.WriteString(" USING SPFRESH")
-				if !idxInfo.VectorInfo.SearchConfig.IsEmpty() {
-					fmt.Fprintf(buf, " VECTOR_INDEX_PARAM '%s'", format.OutputFormat(idxInfo.VectorInfo.SearchConfig.String()))
+				if len(idxInfo.VectorInfo.StoredColumnIDs) > 0 {
+					storedColumns, err := model.ResolveSPFreshStoredColumns(tableInfo, idxInfo)
+					if err != nil {
+						return err
+					}
+					buf.WriteString(" STORING (")
+					for i, colInfo := range storedColumns {
+						if i > 0 {
+							buf.WriteString(",")
+						}
+						buf.WriteString(stringutil.Escape(colInfo.Name.O, sqlMode))
+					}
+					buf.WriteString(")")
+				}
+				if vectorIndexParam := model.FormatSPFreshVectorIndexParam(
+					idxInfo.VectorInfo.IndexOptions,
+					idxInfo.VectorInfo.SearchConfig,
+					idxInfo.VectorInfo.RuntimeConfig,
+				); vectorIndexParam != "" {
+					fmt.Fprintf(buf, " VECTOR_INDEX_PARAM '%s'", format.OutputFormat(vectorIndexParam))
 				}
 			}
 		} else {
@@ -2311,11 +2327,11 @@ func (e *ShowExec) fetchShowDistributions(ctx context.Context) error {
 	}
 	distributions := make([]*pdHttp.RegionDistribution, 0)
 	var resp *pdHttp.RegionDistributions
+	regionCodec := e.Ctx().GetStore().GetCodec()
 	for idx, pid := range physicalIDs {
-		startKey := codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid))
-		endKey := codec.EncodeBytes([]byte{}, tablecodec.GenTablePrefix(pid+1))
-		// todo： support engine type
-		resp, err = infosync.GetRegionDistributionByKeyRange(ctx, startKey, endKey, "")
+		keyRange := encodeTableRegionRange(regionCodec, pid)
+		resp, err = infosync.GetRegionDistributionByKeyRange(
+			ctx, keyRange.StartKey, keyRange.EndKey, "")
 		if err != nil {
 			return err
 		}
