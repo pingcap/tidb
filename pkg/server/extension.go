@@ -30,6 +30,21 @@ import (
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 )
 
+func (cc *clientConn) initConnectionExtensions() error {
+	extensions, err := extension.GetExtensions()
+	if err != nil {
+		return err
+	}
+	if sessExtensions := extensions.NewSessionExtensions(); sessExtensions != nil {
+		cc.extensions = sessExtensions
+		cc.onExtensionConnEvent(extension.ConnConnected, nil)
+		if !cc.AllowIPConnection() {
+			return fmt.Errorf("host %s is not allowed to connect by whitelist plugin", cc.peerHost)
+		}
+	}
+	return nil
+}
+
 func (cc *clientConn) onExtensionConnEvent(tp extension.ConnEventTp, err error) {
 	if cc.extensions == nil {
 		return

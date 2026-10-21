@@ -624,13 +624,10 @@ func (s *Server) startNetworkListener(listener net.Listener, isUnixSocket bool, 
 			}
 		}
 
-		err = nil
-		if !clientConn.ppEnabled {
-			// Check audit plugins when ProxyProtocol not enabled
-			err = s.checkAuditPlugin(clientConn)
-		}
-		if err != nil {
-			continue
+		if !clientConn.ppEnabled && !clientConn.isSQLDispatcherSocket() {
+			if err := s.checkAuditPlugin(clientConn); err != nil {
+				continue
+			}
 		}
 
 		if s.dom != nil && s.dom.IsLostConnectionToPD() {
@@ -748,24 +745,10 @@ func (s *Server) onConn(conn *clientConn) {
 		return
 	}
 
-	extensions, err := extension.GetExtensions()
-	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Error("error in get extensions", zap.Error(err))
-		terror.Log(conn.Close())
-		return
-	}
-
-	if sessExtensions := extensions.NewSessionExtensions(); sessExtensions != nil {
-		conn.extensions = sessExtensions
-		conn.onExtensionConnEvent(extension.ConnConnected, nil)
-		defer func() {
-			conn.onExtensionConnEvent(extension.ConnDisconnected, nil)
-		}()
-		// ip whitelist plugin
-		if !conn.AllowIPConnection() {
-			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-				Error("Host " + conn.peerHost + "is not allowed to connect by whitelist plugin")
+	defer func() { conn.onExtensionConnEvent(extension.ConnDisconnected, nil) }()
+	if !conn.isSQLDispatcherSocket() {
+		if err := conn.initConnectionExtensions(); err != nil {
+			logutil.BgLogger().Error("initialize connection extensions", zap.Error(err))
 			terror.Log(conn.Close())
 			return
 		}
@@ -774,6 +757,13 @@ func (s *Server) onConn(conn *clientConn) {
 	ctx := logutil.WithConnID(context.Background(), conn.connectionID)
 
 	if err := conn.handshake(ctx); err != nil {
+		if errors.Cause(err) == errDispatcherReadiness {
+			if err := conn.runDispatcherReadiness(ctx); err != nil {
+				logutil.Logger(ctx).Debug("dispatcher readiness probe failed", zap.Error(err))
+			}
+			terror.Log(conn.Close())
+			return
+		}
 		if checkHost, _, err1 := conn.PeerHost("NO", false); err1 == nil {
 			if tidbContext := conn.getCtx(); tidbContext != nil {
 				if authUser, err1 := tidbContext.MatchIdentity(conn.user, checkHost); err1 == nil {

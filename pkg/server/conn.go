@@ -334,13 +334,15 @@ func (cc *clientConn) handshake(ctx context.Context) error {
 		return err
 	}
 	if err := cc.readOptionalSecureRequestAndHandshakeResponse(ctx); err != nil {
+		if errors.Cause(err) == errDispatcherReadiness {
+			return errDispatcherReadiness
+		}
 		err1 := cc.writeError(ctx, err)
 		if err1 != nil {
 			logutil.Logger(ctx).Debug("writeError failed", zap.Error(err1))
 		}
 		return err
 	}
-
 	// MySQL supports an "init_connect" query, which can be run on initial connection.
 	// The query must return a non-error or the client is disconnected.
 	if err := cc.initConnect(ctx); err != nil {
@@ -352,6 +354,21 @@ func (cc *clientConn) handshake(ctx context.Context) error {
 		return initErr
 	}
 
+	if err := cc.writeHandshakeOK(ctx); err != nil {
+		return err
+	}
+	// With mysql --compression-algorithms=zlib,zstd both flags are set, the result is Zlib.
+	if cc.capability&mysql.ClientCompress > 0 {
+		cc.pkt.SetCompressionAlgorithm(mysql.CompressionZlib)
+		cc.ctx.SetCompressionAlgorithm(mysql.CompressionZlib)
+	} else if cc.capability&mysql.ClientZstdCompressionAlgorithm > 0 {
+		cc.pkt.SetCompressionAlgorithm(mysql.CompressionZstd)
+		cc.ctx.SetCompressionAlgorithm(mysql.CompressionZstd)
+	}
+	return nil
+}
+
+func (cc *clientConn) writeHandshakeOK(ctx context.Context) error {
 	data := cc.alloc.AllocWithLen(4, 32)
 	data = append(data, mysql.OKHeader)
 	data = append(data, 0, 0)
@@ -373,15 +390,6 @@ func (cc *clientConn) handshake(ctx context.Context) error {
 		err = errors.SuspendStack(err)
 		logutil.Logger(ctx).Debug("flush response to client failed", zap.Error(err))
 		return err
-	}
-
-	// With mysql --compression-algorithms=zlib,zstd both flags are set, the result is Zlib
-	if cc.capability&mysql.ClientCompress > 0 {
-		cc.pkt.SetCompressionAlgorithm(mysql.CompressionZlib)
-		cc.ctx.SetCompressionAlgorithm(mysql.CompressionZlib)
-	} else if cc.capability&mysql.ClientZstdCompressionAlgorithm > 0 {
-		cc.pkt.SetCompressionAlgorithm(mysql.CompressionZstd)
-		cc.ctx.SetCompressionAlgorithm(mysql.CompressionZstd)
 	}
 
 	return err
@@ -610,10 +618,9 @@ func (cc *clientConn) readOptionalSecureRequestAndHandshakeResponse(ctx context.
 		terror.Log(err)
 		return err
 	}
-	// If enable proxy protocol check audit plugins after update real IP
-	if cc.ppEnabled {
-		err = cc.server.checkAuditPlugin(cc)
-		if err != nil {
+	// Preserve the pre-auth audit position for ordinary PROXY connections.
+	if cc.ppEnabled && !cc.isSQLDispatcherSocket() {
+		if err := cc.server.checkAuditPlugin(cc); err != nil {
 			return err
 		}
 	}
@@ -677,6 +684,18 @@ func (cc *clientConn) readOptionalSecureRequestAndHandshakeResponse(ctx context.
 	cc.collation = resp.Collation
 	cc.attrs = resp.Attrs
 	cc.pkt.SetZstdLevel(zstd.EncoderLevelFromZstd(resp.ZstdLevel))
+	if cc.isDispatcherReadinessProbe() {
+		return errDispatcherReadiness
+	}
+	// Dispatcher socket connections defer callbacks until the marker is known.
+	if cc.isSQLDispatcherSocket() {
+		if err := cc.server.checkAuditPlugin(cc); err != nil {
+			return err
+		}
+		if err := cc.initConnectionExtensions(); err != nil {
+			return err
+		}
+	}
 
 	// forwarder connection detection: check for forwarder_version connectAttr.
 	// Legacy pkproxy_* attributes are accepted for compatibility with old proxies.

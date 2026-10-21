@@ -12,6 +12,8 @@ const (
 	dispatcherFDHandoffV1   = "fd_handoff_v1"
 	dispatcherEngineAttr    = "tidbx_execution_engine"
 	dispatcherEngineV1      = "v1"
+	dispatcherReadinessAttr = "tidbx_readiness_probe"
+	dispatcherReadinessV1   = "v1"
 )
 
 // SQLDispatcherSocketOnly disables the Go SQL TCP listener while preserving
@@ -38,6 +40,26 @@ func (cc *clientConn) wantsDispatcherFDHandoff() bool {
 	return dispatcherFDHandoffEnabled.Load() &&
 		cc.isUnixSocket &&
 		cc.attrs[dispatcherTransportAttr] == dispatcherFDHandoffV1
+}
+
+// isSQLDispatcherSocket identifies the only transport that can carry a readiness probe.
+// Ordinary clients on this socket still authenticate after their attributes are parsed.
+func (cc *clientConn) isSQLDispatcherSocket() bool {
+	return SQLDispatcherSocketOnly && dispatcherFDHandoffEnabled.Load() && cc.isUnixSocket
+}
+
+func (cc *clientConn) isDispatcherReadinessProbe() bool {
+	if !cc.isSQLDispatcherSocket() || cc.attrs[dispatcherReadinessAttr] != dispatcherReadinessV1 {
+		return false
+	}
+	if cc.server == nil || cc.server.cfg == nil || cc.server.cfg.Socket == "" {
+		return false
+	}
+	info, err := os.Lstat(cc.server.cfg.Socket)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
+		return false
+	}
+	return true
 }
 
 func (cc *clientConn) isDispatcherV1Session() bool {
