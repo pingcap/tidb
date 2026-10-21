@@ -20,6 +20,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -274,4 +275,111 @@ func TestFTSLikeAlternativeQuotedWords(t *testing.T) {
 		})
 		tk.MustQueryWithContext(ctx, `select id from fts_quotes where match(a) against('"cat"' in boolean mode) order by id`).Check(testkit.Rows("1", "2", "5"))
 	}
+}
+
+func TestFTSLikeSwitchMatrix(t *testing.T) {
+	if !intest.InTest {
+		t.Skip("requires intest cost observer")
+	}
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table delivery_matrix(id int primary key,a text,fulltext index(a))")
+	tk.MustExec("insert into delivery_matrix values(1,'cat'),(2,'category'),(3,'dog')")
+	q := "select id from delivery_matrix where match(a) against('cat' in boolean mode) order by id"
+	for a := 0; a < 2; a++ {
+		for l := 0; l < 2; l++ {
+			for i := 0; i < 2; i++ {
+				t.Run(fmt.Sprintf("A%dL%dI%d", a, l, i), func(t *testing.T) {
+					tk.MustExec(fmt.Sprintf("set tidb_opt_enable_alternative_logical_plans=%d,tidb_enable_local_match_against=%d,tidb_enable_fts_like_fallback=%d", a, l, i))
+					var rounds []bool
+					ctx := context.WithValue(context.Background(), planner.FTSAlternativeCostTestKey{}, func(like bool, _ float64) float64 {
+						rounds = append(rounds, like)
+						if like {
+							return 0
+						}
+						return 1
+					})
+					if l == 0 && (a == 0 || i == 0) {
+						require.Error(t, tk.ExecToErr(q))
+					} else {
+						expected := testkit.Rows("1")
+						if a == 1 && i == 1 {
+							expected = testkit.Rows("1", "2")
+						}
+						tk.MustQueryWithContext(ctx, q).Check(expected)
+						if a == 1 && i == 1 {
+							if l == 1 {
+								require.Equal(t, []bool{false, true}, rounds)
+							} else {
+								require.Equal(t, []bool{true}, rounds)
+							}
+						} else {
+							for _, like := range rounds {
+								require.False(t, like)
+							}
+						}
+					}
+					require.False(t, tk.Session().GetSessionVars().StmtCtx.InFTSLikeFallbackRound)
+				})
+			}
+		}
+	}
+}
+func TestFTSLikeConcurrentSessions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table delivery_sessions(id int primary key,a text,fulltext index(a))")
+	tk.MustExec("insert into delivery_sessions values(1,'cat'),(2,'category')")
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for n := 0; n < 8; n++ {
+		s := testkit.NewTestKit(t, store)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.MustExec("use test")
+			s.MustExec(fmt.Sprintf("set tidb_opt_enable_alternative_logical_plans=1,tidb_enable_local_match_against=%d,tidb_enable_fts_like_fallback=%d", n%2, 1-n%2))
+			rows := testkit.Rows("1")
+			if n%2 == 0 {
+				rows = testkit.Rows("1", "2")
+			}
+			for j := 0; j < 10; j++ {
+				s.MustQuery("select id from delivery_sessions where match(a) against('cat' in boolean mode) order by id").Check(rows)
+				require.False(t, s.Session().GetSessionVars().StmtCtx.InFTSLikeFallbackRound)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestFTSLikeErrorBoundaries(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table delivery_edges(id int,a text,b text,fulltext index(a,b))")
+	tk.MustExec("insert into delivery_edges values(1,'cat','dog'),(2,'category',NULL)")
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans=1,tidb_enable_local_match_against=1,tidb_enable_fts_like_fallback=1")
+	for _, q := range []string{
+		"select id from delivery_edges where match(a) against('cat' in boolean mode)",
+		"select id from delivery_edges where match(a,a) against('cat' in boolean mode)",
+		"select id from delivery_edges where match(a,b) against('cat')",
+		"select match(a,b) against('cat' in boolean mode) from delivery_edges",
+		"select id from delivery_edges where match(a,b) against('cat' in boolean mode)>0",
+		"select id from delivery_edges order by match(a,b) against('cat' in boolean mode)",
+	} {
+		require.Error(t, tk.ExecToErr(q), q)
+		require.False(t, tk.Session().GetSessionVars().StmtCtx.InFTSLikeFallbackRound)
+	}
+	tk.MustExec("set tidb_enable_local_match_against=0")
+	tk.MustQuery("select id from delivery_edges where match(a) against('cat' in boolean mode) order by id").Check(testkit.Rows("1", "2"))
+	tk.MustQuery("select id from delivery_edges where match(b,a) against('cat' in boolean mode) order by id").Check(testkit.Rows("1", "2"))
+	tk.MustExec("set tidb_enable_local_match_against=1,tidb_enable_fts_like_fallback=0")
+	tk.MustQuery("select id from delivery_edges where match(a,b) against('cat' in boolean mode) order by id").Check(testkit.Rows("1"))
+	// Local MATCH requires the complete index column set, not its order.
+	// Keep ILIKE disabled so this checks token matching rather than substrings.
+	tk.MustQuery("select id from delivery_edges where match(b,a) against('cat' in boolean mode) order by id").Check(testkit.Rows("1"))
 }
