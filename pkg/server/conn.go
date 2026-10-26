@@ -2800,7 +2800,6 @@ func (cc *clientConn) upgradeToTLCP(tlcpConfig *tlcp.Config) error {
 	}
 	cc.setConn(tlcpConn)
 	cc.tlcpConn = tlcpConn
-	cc.logTLCPConnection(tlcpConn.ConnectionState())
 	return nil
 }
 

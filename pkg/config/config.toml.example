@@ -207,17 +207,6 @@ tlcp-enc-cert = ""
 # Path of file that contains X509 TLCP encryption key for connection with mysql client.
 tlcp-enc-key = ""
 
-# TLCP 1.1 is the only allowed TLCP protocol; there is no TLS/plaintext fallback
-# inside a TLCP handshake. Separate TLS/plaintext connections follow their own policy.
-# Client certificate policy: "none" (default), "verify-if-given", "require-and-verify".
-# The verifying modes require tlcp-ca and enforce clientAuth plus signing/key-agreement usages.
-# This does not replace database passwords or account REQUIRE rules.
-tlcp-client-auth = ""
-
-# Empty means all four supported SM4 suites. Unknown/duplicate entries fail startup.
-# TLCP cipher names here and in REQUIRE CIPHER use the server/provider spelling.
-# tlcp-cipher-suites = []
-
 # Path of file that contains list of trusted SSL CAs for connection with cluster components.
 cluster-ssl-ca = ""
 

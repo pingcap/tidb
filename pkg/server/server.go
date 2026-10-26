@@ -288,7 +288,8 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	}
 
 	// load tlcp certificates
-	tlcpConfig, err := util.LoadTLCPConfig(s.cfg.Security)
+	tlcpConfig, err := util.LoadTLCPCertificates(s.cfg.Security.TLCPCA, s.cfg.Security.TLCPSigKey, s.cfg.Security.TLCPSigCert,
+		s.cfg.Security.TLCPEncKey, s.cfg.Security.TLCPEncCert)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -297,9 +298,7 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 			s.cfg.Security.TLCPEncCert, s.cfg.Security.TLCPEncKey)
 		atomic.StorePointer(&s.tlcpConfig, unsafe.Pointer(tlcpConfig))
 		logutil.BgLogger().Info("mysql protocol server secure connection is enabled",
-			zap.Bool("client tlcp verification enabled", tlcpConfig.ClientAuth != tlcp.NoClientCert),
-			zap.Bool("client tlcp certificate required", tlcpConfig.ClientAuth == tlcp.RequireAndVerifyClientCert),
-			zap.String("tlcp protocol", "TLCPv1.1"), zap.Strings("tlcp cipher suites", tlcpCipherNames(tlcpConfig)))
+			zap.Bool("client tlcp verification enabled", len(variable.GetSysVar("tlcp_ca").Value) > 0))
 		// set the capability extension flag
 		s.capability |= mysql.ClientCapabilityExtension
 	}
