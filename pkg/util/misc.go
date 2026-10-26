@@ -38,7 +38,6 @@ import (
 	"time"
 
 	"gitee.com/Trisia/gotlcp/tlcp"
-	"github.com/emmansun/gmsm/smx509"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	infoschema "github.com/pingcap/tidb/pkg/infoschema/context"
@@ -582,56 +581,11 @@ func LoadTLSCertificates(ca, key, cert string, autoTLS bool, rsaKeySize int) (tl
 }
 
 // LoadTLCPCertificates loads TLCP CA/KEY/CERT for special paths.
-func LoadTLCPCertificates(ca, sigKey, sigCert, encKey, encCert string) (tlcpConfig *tlcp.Config, err error) {
-	if len(sigKey) == 0 || len(sigCert) == 0 || len(encKey) == 0 || len(encCert) == 0 {
-		logutil.BgLogger().Warn("load TLCP Certificate failed, the cert or key is missed")
-		return
-	}
-	sigKeyCert, err := tlcp.LoadX509KeyPair(sigCert, sigKey)
-	if err != nil {
-		logutil.BgLogger().Warn("load tlcp signature cert-key pair failed", zap.Error(err))
-		err = errors.Trace(err)
-		return
-	}
-	encKeyCert, err := tlcp.LoadX509KeyPair(encCert, encKey)
-	if err != nil {
-		logutil.BgLogger().Warn("load tlcp encryption cert-key pair failed", zap.Error(err))
-		err = errors.Trace(err)
-		return
-	}
-
-	// Currently we only support one-way check and use NoClientCert as default.
-	clientAuthPolicy := tlcp.NoClientCert
-
-	pool := smx509.NewCertPool()
-	if len(ca) > 0 {
-		var caCert []byte
-		var rootCert *smx509.Certificate
-		caCert, err = os.ReadFile(ca)
-		if err != nil {
-			logutil.BgLogger().Warn("read file failed", zap.Error(err))
-			err = errors.Trace(err)
-			return
-		}
-		rootCert, err = smx509.ParseCertificatePEM(caCert)
-		if err != nil {
-			logutil.BgLogger().Warn("load ca cert failed", zap.Error(err))
-			err = errors.Trace(err)
-			return
-		}
-		pool.AddCert(rootCert)
-	}
-
-	// If use ECDHE cipher suites, client needs encryption cert and key file too.
-	logutil.BgLogger().Info("Enabled ciphersuites", zap.Strings("cipherNames", tlcpCipherNames))
-
-	tlcpConfig = &tlcp.Config{
-		Certificates: []tlcp.Certificate{sigKeyCert, encKeyCert},
-		ClientAuth:   clientAuthPolicy,
-		ClientCAs:    pool,
-		CipherSuites: tlcpCipherSuites,
-	}
-	return
+func LoadTLCPCertificates(ca, sigKey, sigCert, encKey, encCert string) (*tlcp.Config, error) {
+	return LoadTLCPConfig(config.Security{
+		TLCPCA: ca, TLCPSigKey: sigKey, TLCPSigCert: sigCert,
+		TLCPEncKey: encKey, TLCPEncCert: encCert,
+	})
 }
 
 var (
@@ -797,6 +751,7 @@ func init() {
 		tlcpCipherNames = append(tlcpCipherNames, sc.Name)
 		tlcpCipherSuites = append(tlcpCipherSuites, sc.ID)
 		tlcpCipherString[sc.ID] = sc.Name
+		SupportCipher[sc.Name] = struct{}{}
 		/*  Currently, tlcp support 4 types of cipher suites.
 		tlcp.TLCP_ECC_SM4_GCM_SM3: "ECC_SM4_GCM_SM3",
 		tlcp.TLCP_ECC_SM4_CBC_SM3: "ECC_SM4_CBC_SM3",

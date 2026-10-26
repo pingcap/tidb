@@ -765,11 +765,13 @@ type Security struct {
 	// TidbEnableDutySeparationMode indicates if enable the mode of duty separation.
 	TidbEnableDutySeparationMode bool `toml:"tidb-enable-duty-separation-mode" json:"tidb-enable-duty-separation-mode"`
 	// TLCP config
-	TLCPCA      string `toml:"tlcp-ca" json:"tlcp-ca"`
-	TLCPSigCert string `toml:"tlcp-sig-cert" json:"tlcp-sig-cert"`
-	TLCPSigKey  string `toml:"tlcp-sig-key" json:"tlcp-sig-key"`
-	TLCPEncCert string `toml:"tlcp-enc-cert" json:"tlcp-enc-cert"`
-	TLCPEncKey  string `toml:"tlcp-enc-key" json:"tlcp-enc-key"`
+	TLCPCA           string   `toml:"tlcp-ca" json:"tlcp-ca"`
+	TLCPSigCert      string   `toml:"tlcp-sig-cert" json:"tlcp-sig-cert"`
+	TLCPSigKey       string   `toml:"tlcp-sig-key" json:"tlcp-sig-key"`
+	TLCPEncCert      string   `toml:"tlcp-enc-cert" json:"tlcp-enc-cert"`
+	TLCPEncKey       string   `toml:"tlcp-enc-key" json:"tlcp-enc-key"`
+	TLCPClientAuth   string   `toml:"tlcp-client-auth" json:"tlcp-client-auth"`
+	TLCPCipherSuites []string `toml:"tlcp-cipher-suites" json:"tlcp-cipher-suites"`
 }
 
 // The ErrConfigValidationFailed error is used so that external callers can do a type assertion
@@ -1510,6 +1512,9 @@ func (c *Config) Load(confFile string) error {
 
 // Valid checks if this config is valid.
 func (c *Config) Valid() error {
+	if _, _, err := c.Security.TLCPPolicy(); err != nil {
+		return err
+	}
 	if c.Log.EnableErrorStack == c.Log.DisableErrorStack && c.Log.EnableErrorStack != nbUnset {
 		logutil.BgLogger().Warn(fmt.Sprintf("\"enable-error-stack\" (%v) conflicts \"disable-error-stack\" (%v). \"disable-error-stack\" is deprecated, please use \"enable-error-stack\" instead. disable-error-stack is ignored.", c.Log.EnableErrorStack, c.Log.DisableErrorStack))
 		// if two options conflict, we will use the value of EnableErrorStack

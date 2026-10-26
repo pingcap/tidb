@@ -14,6 +14,7 @@ go_library(
         "http_status.go",
         "mock_conn.go",
         "pkdb_login_history.go",
+        "pkdb_tlcp.go",
         "pkdb_user_connections.go",
         "rpc_server.go",
         "server.go",

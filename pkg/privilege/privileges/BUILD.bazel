@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "cache.go",
         "errors.go",
+        "pkdb_connection_security.go",
         "privileges.go",
         "tidb_auth_token.go",
     ],
@@ -35,6 +36,7 @@ go_library(
         "//pkg/util/sqlescape",
         "//pkg/util/sqlexec",
         "//pkg/util/stringutil",
+        "@com_gitee_trisia_gotlcp//tlcp",
         "@com_github_lestrrat_go_jwx_v2//jwk",
         "@com_github_lestrrat_go_jwx_v2//jws",
         "@com_github_lestrrat_go_jwx_v2//jwt",
@@ -50,6 +52,7 @@ go_test(
     srcs = [
         "cache_test.go",
         "main_test.go",
+        "pkdb_tlcp_test.go",
         "privileges_test.go",
         "tidb_auth_token_test.go",
     ],
@@ -79,6 +82,8 @@ go_test(
         "//pkg/util/hack",
         "//pkg/util/sem",
         "//pkg/util/sqlescape",
+        "@com_gitee_trisia_gotlcp//tlcp",
+        "@com_github_emmansun_gmsm//smx509",
         "@com_github_lestrrat_go_jwx_v2//jwa",
         "@com_github_lestrrat_go_jwx_v2//jwk",
         "@com_github_lestrrat_go_jwx_v2//jws",
