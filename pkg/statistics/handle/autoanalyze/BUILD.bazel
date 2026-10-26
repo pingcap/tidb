@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//pkg/ddl/notifier",
         "//pkg/domain/infosync",
+        "//pkg/kv",
         "//pkg/sessionctx",
         "//pkg/sessionctx/sysproctrack",
         "//pkg/sessionctx/vardef",
@@ -33,7 +34,7 @@ go_test(
     timeout = "short",
     srcs = ["autoanalyze_test.go"],
     flaky = True,
-    shard_count = 12,
+    shard_count = 13,
     deps = [
         ":autoanalyze",
         "//pkg/domain",
