@@ -16,6 +16,10 @@ var (
 	TiDBXGitHash   = "None"
 	TiDBXGitBranch = "None"
 
+	// TiDBXLibGitHash and TiDBXLibGitBranch identify the linked Rust library.
+	TiDBXLibGitHash   = "None"
+	TiDBXLibGitBranch = "None"
+
 	TiKVGitHash        = "None"
 	TiKVGitBranch      = "None"
 	TiKVBuildTS        = "None"
@@ -44,9 +48,10 @@ func GetTiDBXInfo() string {
 		"Submodule:\n"+
 		"  TiDB:\n"+
 		"    Git Commit: %s (%s)\n"+
+		"  TiDBx:\n"+
+		"    Git Commit: %s (%s)\n"+
 		"  TiKV:\n"+
 		"    Git Commit: %s (%s)\n"+
-		"    UTC Build Time: %s\n"+
 		"    Rust Version: %s\n"+
 		"    Enable Features: %s\n"+
 		"    Profile: %s\n"+
@@ -64,9 +69,10 @@ func GetTiDBXInfo() string {
 		Profile,
 		TiDBGitHash,
 		TiDBGitBranch,
+		TiDBXLibGitHash,
+		TiDBXLibGitBranch,
 		TiKVGitHash,
 		TiKVGitBranch,
-		TiKVBuildTS,
 		TiKVRustVersion,
 		TiKVEnableFeatures,
 		TiKVProfile,
