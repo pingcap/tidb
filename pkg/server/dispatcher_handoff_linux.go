@@ -43,6 +43,11 @@ func (cc *clientConn) adoptDispatcherFD() error {
 		publicConn.Close()
 		return fmt.Errorf("dispatcher fd handoff requires a TCP connection")
 	}
+	// A reset before net.FileConn can leave the imported socket without a peer address.
+	if tcpConn.RemoteAddr() == nil {
+		publicConn.Close()
+		return fmt.Errorf("dispatcher fd handoff received a disconnected TCP connection")
+	}
 	if err := tcpConn.SetKeepAlive(cc.server.cfg.Performance.TCPKeepAlive); err != nil {
 		publicConn.Close()
 		return err
