@@ -1,5 +1,5 @@
-//go:build !linux || !arm64 || !cgo || !cryptographic_card
-// +build !linux !arm64 !cgo !cryptographic_card
+//go:build !linux || !arm64 || !cgo
+// +build !linux !arm64 !cgo
 
 package sdfapi
 

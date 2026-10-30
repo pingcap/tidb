@@ -629,6 +629,12 @@ func (b *builtinEncryptionSelfTestSig) Clone() builtinFunc {
 }
 
 func (b *builtinEncryptionSelfTestSig) evalString(ctx EvalContext, _ chunk.Row) (string, bool, error) {
+	if !encryptionselfcheck.SMCryptoEnabled() {
+		return "SM crypto is disabled", false, nil
+	}
+	if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
+		return "sm crypto check fail", true, err
+	}
 	err := encryptionselfcheck.CheckSM2AndRandomEffective()
 	if err != nil {
 		newErr := errSM2SelfTest.FastGenByArgs(fmt.Sprintf("check SM2 failed,%s", err.Error()))

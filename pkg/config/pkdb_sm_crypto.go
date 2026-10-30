@@ -1,0 +1,53 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package config
+
+import (
+	"fmt"
+	"strings"
+)
+
+// SMCryptoBackendFisecCryptoCard identifies the backend using both vendor SDF
+// and CPC APIs. Other backends can be added when their implementations exist.
+const SMCryptoBackendFisecCryptoCard = "fisec-crypto-card"
+
+// SMCrypto configures the optional commercial cryptography backend.
+type SMCrypto struct {
+	Enabled         bool                    `toml:"enabled" json:"enabled"`
+	Backend         string                  `toml:"backend" json:"backend"`
+	FisecCryptoCard SMCryptoFisecCryptoCard `toml:"fisec-crypto-card" json:"fisec-crypto-card"`
+}
+
+// SMCryptoFisecCryptoCard selects the vendor libraries to load on first use.
+// Empty paths use libsgd.so and libfmpcie7api.so in the system loader's search
+// path. Their dependencies, including libUSBKEYapi.so, must also be searchable.
+type SMCryptoFisecCryptoCard struct {
+	SDFLibraryPath string `toml:"sdf-library-path" json:"sdf-library-path"`
+	CPCLibraryPath string `toml:"cpc-library-path" json:"cpc-library-path"`
+}
+
+// Valid validates the configuration without accessing or loading libraries.
+func (c *SMCrypto) Valid() error {
+	if c.Enabled && c.Backend == "" {
+		return fmt.Errorf("security.sm-crypto.backend must be set when security.sm-crypto.enabled is true")
+	}
+	if c.Backend != "" && c.Backend != SMCryptoBackendFisecCryptoCard {
+		return fmt.Errorf("unsupported security.sm-crypto.backend %q; supported backend: %q", c.Backend, SMCryptoBackendFisecCryptoCard)
+	}
+	if strings.ContainsRune(c.FisecCryptoCard.SDFLibraryPath, '\x00') || strings.ContainsRune(c.FisecCryptoCard.CPCLibraryPath, '\x00') {
+		return fmt.Errorf("security.sm-crypto library paths must not contain NUL bytes")
+	}
+	return nil
+}

@@ -218,6 +218,7 @@ func (s *Server) startHTTPServer() {
 	router := defaultHTTPRouter
 
 	router.HandleFunc("/status", s.handleStatus).Name("Status")
+	router.HandleFunc("/sm-crypto/check", handleSMCryptoCheck).Methods(http.MethodGet).Name("SMCryptoCheck")
 	// HTTP path for prometheus.
 	router.Handle("/metrics", promhttp.Handler()).Name("Metrics")
 

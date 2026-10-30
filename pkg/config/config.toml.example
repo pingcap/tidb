@@ -237,6 +237,19 @@ rsa-key-size = 4096
 # IP whitelist for client access.
 enable-whitelist-plugin = false
 
+# Optional commercial cryptography backend. Disabled by default: no vendor
+# libraries are loaded. When enabled, libraries load on the first operation.
+[security.sm-crypto]
+enabled = false
+# Required when enabled. Supported backend: "fisec-crypto-card".
+backend = ""
+
+# Empty paths use libsgd.so / libfmpcie7api.so in the system loader's search
+# path. Dependencies (including libUSBKEYapi.so) must also be searchable.
+[security.sm-crypto.fisec-crypto-card]
+sdf-library-path = ""
+cpc-library-path = ""
+
 [status]
 # If enable status report HTTP service.
 report-status = true

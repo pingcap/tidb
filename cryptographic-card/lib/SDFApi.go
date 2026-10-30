@@ -1,5 +1,5 @@
-//go:build linux && arm64 && cgo && cryptographic_card
-// +build linux,arm64,cgo,cryptographic_card
+//go:build linux && arm64 && cgo
+// +build linux,arm64,cgo
 
 package sdfapi
 
@@ -7,11 +7,11 @@ package sdfapi
 
 /*
 #cgo CFLAGS: -I ${SRCDIR}/include/
-#cgo LDFLAGS: -L${SRCDIR}/lib -lfmpcie7api -lUSBKEYapi -lsgd -Wl,-rpath,'$ORIGIN/lib'
+#cgo LDFLAGS: -ldl
 #include "fmsgd.h"
+#include "pkdb_runtime_loader.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <malloc.h>
 #include <string.h>
 #define SM2MaxLen 136
 unsigned char* touchar(char* s) {
@@ -61,7 +61,7 @@ unsigned int init_sm3_hash(void *pSession,unsigned int uiKeyIndex, unsigned char
 	} else {
 		memset(&pubKey,0,sizeof(ECCrefPublicKey));
 	}
-	rv = SDF_HashInit(pSession, SGD_SM3, &pubKey, id, idLen);
+	rv = pkdb_SDF_HashInit(pSession, SGD_SM3, &pubKey, id, idLen);
 	if (0 != rv)
 	{
 		char* error_info = "SDF_HashInit failed";
@@ -85,7 +85,7 @@ int go_generaterandom(void *pSession,unsigned int randomLen, void **out ) {
 		return -1;
 	}
 	memset(*out, 0x00, randomLen);
-	int res = SDF_GenerateRandom(pSession, randomLen, *out);
+	int res = pkdb_SDF_GenerateRandom(pSession, randomLen, *out);
 	return res;
 }
 
@@ -99,7 +99,7 @@ int sdf_SDF_ExternalSign_ECC(void *pSession,unsigned int uiAlgID,char *pucPrivat
 	}
 	memset(*out, 0x00, sizeof(ECCSignature));
 	*len = sizeof(ECCSignature)/sizeof(unsigned char);
-	int res = SDF_ExternalSign_ECC(pSession, uiAlgID, &priKey, pucData, uiDataLength, (ECCSignature*) *out);
+	int res = pkdb_SDF_ExternalSign_ECC(pSession, uiAlgID, &priKey, pucData, uiDataLength, (ECCSignature*) *out);
 	return res;
 }
 
@@ -107,7 +107,7 @@ int sdf_SDF_ExternalVerify_ECC(void *pSession,unsigned int uiAlgID,char *pucPubl
 	ECCrefPublicKey pubKey;
 	memset(&pubKey, 0x00, sizeof(ECCrefPublicKey));
 	memcpy(&pubKey,pucPublicKey,sizeof(ECCrefPublicKey));
-	int res = SDF_ExternalVerify_ECC(pSession, uiAlgID, &pubKey, pucData, uiDataLength, (ECCSignature*) out);
+	int res = pkdb_SDF_ExternalVerify_ECC(pSession, uiAlgID, &pubKey, pucData, uiDataLength, (ECCSignature*) out);
 	return res;
 }
 
@@ -124,7 +124,7 @@ int genrateKey_ECC(void *pSession, unsigned int uiAlgID, unsigned int keyBits, v
 	*privKey = sizeof(ECCrefPrivateKey);
 	memset(*pucPublicKey, 0x00, sizeof(ECCrefPublicKey));
 	memset(*pucPrivateKey, 0x00, sizeof(ECCrefPrivateKey));
-	int rv = SDF_GenerateKeyPair_ECC(pSession, uiAlgID, keyBits, *pucPublicKey, *pucPrivateKey);
+	int rv = pkdb_SDF_GenerateKeyPair_ECC(pSession, uiAlgID, keyBits, *pucPublicKey, *pucPrivateKey);
 	return rv;
 }
 
@@ -135,7 +135,7 @@ int sdf_SDF_ExternalEncrypt_ECC(void *pSession,unsigned int uiAlgID,char *pucPub
 	}
 	memset(*out, 0x00, sizeof(ECCCipher));
 	*outlen = sizeof(ECCCipher);
-	int rv = SDF_ExternalEncrypt_ECC(pSession, uiAlgID,(ECCrefPublicKey *) pucPublicKey, indata, indatalen, *out);
+	int rv = pkdb_SDF_ExternalEncrypt_ECC(pSession, uiAlgID,(ECCrefPublicKey *) pucPublicKey, indata, indatalen, *out);
 	return rv;
 }
 
@@ -145,7 +145,7 @@ int sdf_SDF_ExternalDecrypt_ECC(void *pSession,unsigned int uiAlgID,char *pucPri
 		return -1;
 	}
 	memset(*out, 0x00, SM2MaxLen*sizeof(char));
-	int rv = SDF_ExternalDecrypt_ECC(pSession, uiAlgID,(ECCrefPrivateKey *) pucPrivateKey, (ECCCipher *)indata, *out,outlen);
+	int rv = pkdb_SDF_ExternalDecrypt_ECC(pSession, uiAlgID,(ECCrefPrivateKey *) pucPrivateKey, (ECCCipher *)indata, *out,outlen);
 	return rv;
 }
 
@@ -155,7 +155,7 @@ int sdf_SDF_InternalDecrypt_ECC(void *pSession, unsigned int uKeyID, unsigned in
 		return -1;
 	}
 	memset(*out, 0x00, SM2MaxLen*sizeof(char));
-	int rv = SDF_InternalDecrypt_ECC(pSession, uKeyID, uiAlgID, (ECCCipher *)indata, *out, outlen);
+	int rv = pkdb_SDF_InternalDecrypt_ECC(pSession, uKeyID, uiAlgID, (ECCCipher *)indata, *out, outlen);
 	return rv;
 }
 
@@ -165,7 +165,7 @@ int sdf_SDF_InternalEncrypt_ECC(void *pSession, unsigned int uKeyID, unsigned in
 		return -1;
 	}
 	memset(*out, 0x00, sizeof(ECCCipher)+128);
-	int rv = SDF_InternalEncrypt_ECC(pSession, uKeyID, uiAlgID, indata, indataLen, *out);
+	int rv = pkdb_SDF_InternalEncrypt_ECC(pSession, uKeyID, uiAlgID, indata, indataLen, *out);
 	return rv;
 }
 */
@@ -193,7 +193,7 @@ type GoECCCipher struct {
 
 func OpenSDFDev() (unsafe.Pointer, error) {
 	phDevice := unsafe.Pointer(nil)
-	res := C.SDF_OpenDevice(&phDevice)
+	res := C.pkdb_SDF_OpenDevice(&phDevice)
 	if res != 0 {
 		return nil, errors.Errorf("SDF_OpenDevice error, rv = %U\n", res)
 	}
@@ -204,7 +204,7 @@ func CloseSDFDev(phDevice unsafe.Pointer) error {
 	if phDevice == nil {
 		return errors.Errorf("phDevice is nil can not close")
 	}
-	res := C.SDF_CloseDevice(phDevice)
+	res := C.pkdb_SDF_CloseDevice(phDevice)
 	if res != 0 {
 		return errors.Errorf("SDF_CloseDevice error, rv = %U\n", res)
 	}
@@ -216,7 +216,7 @@ func OpenSDFSession(phDevice unsafe.Pointer) (unsafe.Pointer, error) {
 	if phDevice == nil {
 		return nil, errors.Errorf("SDF Device is nil ,can not open session")
 	}
-	res := C.SDF_OpenSession(phDevice, &phSession)
+	res := C.pkdb_SDF_OpenSession(phDevice, &phSession)
 	if res != 0 {
 		return nil, errors.Errorf("SDF_OpenSession error, rv = %U\n", res)
 	}
@@ -227,7 +227,7 @@ func CloseSDFSession(phSession unsafe.Pointer) error {
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not close session")
 	}
-	res := C.SDF_CloseSession(phSession)
+	res := C.pkdb_SDF_CloseSession(phSession)
 	if res != 0 {
 		return errors.Errorf("SDF_CloseSession error, rv = %U\n", res)
 	}
@@ -241,7 +241,7 @@ func GetkeyAccess(phSession unsafe.Pointer, id uint, pwd string) error {
 	cpwd := C.CString(pwd)
 	defer C.free(unsafe.Pointer(cpwd))
 	pwdlen := len(pwd)
-	res := C.SDF_GetPrivateKeyAccessRight(phSession, C.uint(id), C.touchar(cpwd), C.uint(pwdlen))
+	res := C.pkdb_SDF_GetPrivateKeyAccessRight(phSession, C.uint(id), C.touchar(cpwd), C.uint(pwdlen))
 	if res != 0 {
 		return errors.Errorf("GetPrivateKeyAccessRight error, rv = %U\n", res)
 	}
@@ -252,7 +252,7 @@ func ReleasekeyAccess(phSession unsafe.Pointer, id uint) error {
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not release key access")
 	}
-	res := C.SDF_ReleasePrivateKeyAccessRight(phSession, C.uint(id))
+	res := C.pkdb_SDF_ReleasePrivateKeyAccessRight(phSession, C.uint(id))
 	if res != 0 {
 		return errors.Errorf("GetPrivateKeyAccessRight error, rv = %U\n", res)
 	}
@@ -287,7 +287,7 @@ func UpdateSM3HASH(phSession unsafe.Pointer, data string) error {
 	cData := C.CString(data)
 	defer C.free(unsafe.Pointer(cData))
 	dataLen := len(data)
-	res := C.SDF_HashUpdate(phSession, C.touchar(cData), C.uint(dataLen))
+	res := C.pkdb_SDF_HashUpdate(phSession, C.touchar(cData), C.uint(dataLen))
 	if res != 0 {
 
 		return errors.Errorf("error coder:%U,error info: SDF_HashUpdate failed", res)
@@ -305,7 +305,7 @@ func FinalSM3HASH(phSession unsafe.Pointer) (string, error) {
 		return "", errors.Errorf("malloc memory failed")
 	}
 	defer C.free(unsafe.Pointer(dataOut))
-	res := C.SDF_HashFinal(phSession, dataOut, (*C.uint)(unsafe.Pointer(&id)))
+	res := C.pkdb_SDF_HashFinal(phSession, dataOut, (*C.uint)(unsafe.Pointer(&id)))
 	if res != 0 {
 		return "", errors.Errorf("error coder:%U,error info: SDF_HashUpdate failed", res)
 	}

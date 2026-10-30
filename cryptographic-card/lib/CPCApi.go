@@ -1,5 +1,5 @@
-//go:build linux && arm64 && cgo && cryptographic_card
-// +build linux,arm64,cgo,cryptographic_card
+//go:build linux && arm64 && cgo
+// +build linux,arm64,cgo
 
 package sdfapi
 
@@ -7,9 +7,10 @@ package sdfapi
 
 /*
 #cgo CFLAGS: -I ${SRCDIR}/include/
-#cgo LDFLAGS: -L ${SRCDIR}/lib -lfmpcie7api -lsgd
+#cgo LDFLAGS: -ldl
 #include "fm_def.h"
 #include "fm_cpc_pub.h"
+#include "pkdb_runtime_loader.h"
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,7 @@ package sdfapi
 unsigned int fm_cpc_open_dev(void** g_hDev) {
 	FM_U8 u8DevID = 0;
 	FM_U32 g_u32DevType = FM_DEV_TYPE_PCIE_7_0X;
-	return  FM_CPC_OpenDevice(&u8DevID, g_u32DevType, FM_OPEN_MULTIPROCESS | FM_OPEN_MULTITHREAD , g_hDev);
+	return  pkdb_FM_CPC_OpenDevice(&u8DevID, g_u32DevType, FM_OPEN_MULTIPROCESS | FM_OPEN_MULTITHREAD , g_hDev);
 }
 
 int sdf_encrypt(FM_HANDLE g_hDev,FM_U32 u32KeyID,FM_U32 u32Alg,FM_U32 u32WorkMode,char *input, int input_len,
@@ -49,7 +50,7 @@ int sdf_encrypt(FM_HANDLE g_hDev,FM_U32 u32KeyID,FM_U32 u32Alg,FM_U32 u32WorkMod
 		}
 		return -1;
 	}
-	int u32Ret = FM_CPC_Encrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, encrypt_input,
+	int u32Ret = pkdb_FM_CPC_Encrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, encrypt_input,
         modfiy_len, (*output), out_len, uk, uk_len,
         au8I, au8I_len);
 	if (need_free) {
@@ -86,7 +87,7 @@ int sdf_decrypt(FM_HANDLE g_hDev,FM_U32 u32KeyID,FM_U32 u32Alg,FM_U32 u32WorkMod
 		}
 		return -1;
 	}
-	int u32Ret = FM_CPC_Decrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, decrypt_input,
+	int u32Ret = pkdb_FM_CPC_Decrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, decrypt_input,
         modfiy_len, (*output), out_len, uk, uk_len,
         au8I, au8I_len);
 	if (need_free) {
@@ -100,7 +101,7 @@ int sdf_FM_CPD_Exportkey(FM_HANDLE g_hDev,FM_U32 u32KeyID,void **output,int *out
 	(*output) = (unsigned char*) malloc((*out_len)*sizeof(unsigned char));
 	if (*output == NULL)
 		return -1;
-	return FM_CPC_ExportKey(g_hDev, (FM_HKEY)(FM_UP)u32KeyID,*output, out_len);
+	return pkdb_FM_CPC_ExportKey(g_hDev, (FM_HKEY)(FM_UP)u32KeyID,*output, out_len);
 }
 
 int read_file_at_root(FM_HANDLE g_hDev, char *fileName, void **output, int out_len) {
@@ -108,12 +109,12 @@ int read_file_at_root(FM_HANDLE g_hDev, char *fileName, void **output, int out_l
 	if (*output == NULL)
 		return -1;
     char root[] = "\\root";
-	return FM_CPC_FILE_ReadFile(g_hDev, root, fileName, 0, out_len, *output);
+	return pkdb_FM_CPC_FILE_ReadFile(g_hDev, root, fileName, 0, out_len, *output);
 }
 
 int write_file_at_root(FM_HANDLE g_hDev, char *fileName, char *data, int data_len) {
 	char root[] = "\\root";
-	return FM_CPC_FILE_WriteFile(g_hDev, root, fileName, 0, data_len, data);
+	return pkdb_FM_CPC_FILE_WriteFile(g_hDev, root, fileName, 0, data_len, data);
 }
 
 int ecc_verify(FM_HANDLE g_hDev, char *data, char *sign) {
@@ -121,7 +122,7 @@ int ecc_verify(FM_HANDLE g_hDev, char *data, char *sign) {
 	memcpy(&to_verify, sign, sizeof(FM_ECC_Signature));
 
 	FM_U32 u32Alg = FM_ALG_SM2_1;
-    return FM_CPC_ECCVerify(g_hDev, u32Alg, 0, NULL, data, 32, &to_verify);
+    return pkdb_FM_CPC_ECCVerify(g_hDev, u32Alg, 0, NULL, data, 32, &to_verify);
 }
 */
 import "C"
@@ -153,7 +154,7 @@ func OpenCpCDev() (unsafe.Pointer, error) {
 }
 
 func CloseCpCDev(phDevice unsafe.Pointer) error {
-	res := C.FM_CPC_CloseDevice(phDevice)
+	res := C.pkdb_FM_CPC_CloseDevice(phDevice)
 	if res != 0 {
 		return errors.Errorf("FM_CPC_CloseDevice error, rv = %x\n", res)
 	}

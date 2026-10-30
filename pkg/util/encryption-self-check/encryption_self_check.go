@@ -127,7 +127,7 @@ func checkRandomValidity(data []byte) error {
 
 // CheckSM2AndRandomEffective check encryption and decryption using by sm2.
 func CheckSM2AndRandomEffective() error {
-	phDevice, err := sdfapi.OpenSDFDev()
+	phDevice, err := openSDFDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenSDFDev failed.", zap.Error(err))
 		return fmt.Errorf("[ERROR 0082] OpenSDFDev failed: %w", err)
@@ -252,7 +252,7 @@ func CheckSM2AndRandomEffective() error {
 
 // CheckSM3Effective check hash by using sm3
 func CheckSM3Effective() error {
-	phDevice, err := sdfapi.OpenSDFDev()
+	phDevice, err := openSDFDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenSDFDev failed,", zap.Error(err))
 		return err
@@ -300,7 +300,7 @@ func CheckSM3Effective() error {
 
 // CheckKeyEffective check hash by using sm3
 func CheckKeyEffective(data, hashVal string) error {
-	phDevice, err := sdfapi.OpenSDFDev()
+	phDevice, err := openSDFDevice()
 	if err != nil {
 		logutil.BgLogger().Error("CheckKeyEffective OpenSDFDev failed,", zap.Error(err))
 		return err
@@ -347,7 +347,7 @@ func CheckKeyEffective(data, hashVal string) error {
 }
 
 func GetKeySM3(data string) (string, error) {
-	phDevice, err := sdfapi.OpenSDFDev()
+	phDevice, err := openSDFDevice()
 	if err != nil {
 		logutil.BgLogger().Error("CheckKeyEffective OpenSDFDev failed,", zap.Error(err))
 		return "", err
@@ -389,7 +389,7 @@ func GetKeySM3(data string) (string, error) {
 
 // CheckSM4EncryptionAndDecryption check encryption and decryption using by sm4.
 func CheckSM4EncryptionAndDecryption() error {
-	cdcDev, err := sdfapi.OpenCpCDev()
+	cdcDev, err := openCPCDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenCpCDev failed,", zap.Error(err))
 		return err
@@ -565,7 +565,7 @@ func CheckSM3Hash() (string, error) {
 }
 
 func GetSM3Hash(filepath string) (string, error) {
-	phDevice, err := sdfapi.OpenSDFDev()
+	phDevice, err := openSDFDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenSDFDev failed,", zap.Error(err))
 		return "", err
@@ -625,7 +625,7 @@ func GetSM3Hash(filepath string) (string, error) {
 }
 
 func CheckSM3HashFile() ([]byte, error) {
-	phDevice, err := sdfapi.OpenCpCDev()
+	phDevice, err := openCPCDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenCpCDev failed,", zap.Error(err))
 		return nil, err
@@ -641,7 +641,7 @@ func CheckSM3HashFile() ([]byte, error) {
 }
 
 func WriteFileAtRoot(filename string, data []byte) error {
-	phDevice, err := sdfapi.OpenCpCDev()
+	phDevice, err := openCPCDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenCpCDev failed,", zap.Error(err))
 		return err
@@ -657,7 +657,7 @@ func WriteFileAtRoot(filename string, data []byte) error {
 }
 
 func VerifySM3BySM2File(sm3 []byte) error {
-	phDevice, err := sdfapi.OpenCpCDev()
+	phDevice, err := openCPCDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenCpCDev failed,", zap.Error(err))
 		return err

@@ -7237,6 +7237,13 @@ def go_deps():
         ],
     )
     go_repository(
+        name = "com_github_trisia_randomness",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/Trisia/randomness",
+        sum = "h1:xYgGYXhvxgxDOw+xhnRG2d+6YEIYUc6Mrt3Fbro+/gE=",
+        version = "v1.5.3",
+    )
+    go_repository(
         name = "com_github_twmb_murmur3",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/twmb/murmur3",

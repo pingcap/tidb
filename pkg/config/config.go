@@ -764,6 +764,8 @@ type Security struct {
 	EnableWhiteListPlugin bool `toml:"enable-whitelist-plugin" json:"enable-whitelist-plugin"`
 	// TidbEnableDutySeparationMode indicates if enable the mode of duty separation.
 	TidbEnableDutySeparationMode bool `toml:"tidb-enable-duty-separation-mode" json:"tidb-enable-duty-separation-mode"`
+	// SMCrypto configures the optional commercial cryptography backend.
+	SMCrypto SMCrypto `toml:"sm-crypto" json:"sm-crypto"`
 	// TLCP config
 	TLCPCA      string `toml:"tlcp-ca" json:"tlcp-ca"`
 	TLCPSigCert string `toml:"tlcp-sig-cert" json:"tlcp-sig-cert"`
@@ -1510,6 +1512,9 @@ func (c *Config) Load(confFile string) error {
 
 // Valid checks if this config is valid.
 func (c *Config) Valid() error {
+	if err := c.Security.SMCrypto.Valid(); err != nil {
+		return err
+	}
 	if c.Log.EnableErrorStack == c.Log.DisableErrorStack && c.Log.EnableErrorStack != nbUnset {
 		logutil.BgLogger().Warn(fmt.Sprintf("\"enable-error-stack\" (%v) conflicts \"disable-error-stack\" (%v). \"disable-error-stack\" is deprecated, please use \"enable-error-stack\" instead. disable-error-stack is ignored.", c.Log.EnableErrorStack, c.Log.DisableErrorStack))
 		// if two options conflict, we will use the value of EnableErrorStack

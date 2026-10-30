@@ -1,0 +1,37 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "lib",
+    srcs = [
+        "CPCApi.go",
+        "SDFApi.go",
+        "pkdb_runtime.go",
+        "pkdb_runtime_linux_arm64.go",
+        "pkdb_runtime_loader.h",
+        "pkdb_runtime_unsupported.go",
+        "unsupported.go",
+    ] + glob(["include/*.h"]) + select({
+        "@io_bazel_rules_go//go/platform:linux_arm64": ["pkdb_runtime_loader_linux_arm64.c"],
+        "//conditions:default": [],
+    }),
+    cgo = True,
+    clinkopts = select({
+        "@io_bazel_rules_go//go/platform:linux_arm64": ["-ldl"],
+        "//conditions:default": [],
+    }),
+    copts = ["-Icryptographic-card/lib/include"],
+    importpath = "github.com/pingcap/tidb/cryptographic-card/lib",
+    visibility = ["//visibility:public"],
+    deps = ["@com_github_pingcap_errors//:errors"],
+)
+
+go_test(
+    name = "lib_test",
+    srcs = ["pkdb_runtime_test.go"],
+    data = [
+        "pkdb_runtime_loader.h",
+        "testdata/pkdb_mock_crypto.c",
+    ] + glob(["include/*.h"]),
+    embed = [":lib"],
+    deps = ["@com_github_stretchr_testify//require"],
+)
