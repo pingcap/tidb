@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	tikvstore "github.com/tikv/client-go/v2/kv"
-	"github.com/tikv/client-go/v2/rawkv"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/txnkv/rangetask"
 	pd "github.com/tikv/pd/client"
@@ -956,7 +955,9 @@ func isSynced(ctx context.Context, cli logReplStateScanClient, commitIndexes []r
 	return true, nil
 }
 
-type waitCleanupTiKV struct{}
+type waitCleanupTiKV struct {
+	afterCleanup func(context.Context) error
+}
 
 var _ tidbWaitJob = &waitCleanupTiKV{}
 
@@ -1002,10 +1003,20 @@ func (w waitCleanupTiKV) checkAndWait(
 		return 0, err
 	}
 	defer cli.Close()
-	if err := cleanupLogReplStates(ctx, cli); err != nil {
+	if err := w.cleanup(ctx, cli); err != nil {
 		return 0, err
 	}
 	return version, nil
+}
+
+func (w waitCleanupTiKV) cleanup(ctx context.Context, cli logReplStateCleanupClient) error {
+	if err := cleanupLogReplStates(ctx, cli); err != nil {
+		return err
+	}
+	if w.afterCleanup != nil {
+		return w.afterCleanup(ctx)
+	}
+	return nil
 }
 
 func cleanupLogReplStates(ctx context.Context, cli logReplStateCleanupClient) error {
@@ -1258,6 +1269,8 @@ func (s saveRaftIndex) checkAndWait(
 	return version, nil
 }
 
+// loadRaftIndex retains the PD wait protocol's name, but CSE invalidates the
+// former primary's progress so REINSTATE reconciles data through real snapshots.
 type loadRaftIndex struct{}
 
 func (l loadRaftIndex) reqKey() string {
@@ -1292,83 +1305,31 @@ func (l loadRaftIndex) checkAndWait(ctx context.Context, newJobBytes []byte, las
 		return 0, errors.New("loadRaftIndex got empty new primary pd addrs")
 	}
 
-	primaryPDCli, err := pd.NewClientWithContext(ctx, pdAddrs, pkdbPDSecurityOption())
-	if err != nil {
-		return 0, err
-	}
-	defer primaryPDCli.Close()
-
+	// CSE must establish data equality before accepting a new source's Raft
+	// cursors. FLASHBACK can discard writes on the promoted source that still
+	// exist here, including writes the promoted source never received. Seeding
+	// its saved indexes would let metadata-only snapshots preserve those writes.
+	// Clear the former relationship's progress instead: START_OR_RESUME then
+	// installs range-replacing source snapshots before initialization completes.
+	// This deliberately trades incremental REINSTATE for a full reconciliation;
+	// ordinary pause/resume and planned switchover retain their fast paths.
 	cfg := config.GetGlobalConfig()
-	cli, err := rawkv.NewClient(
-		ctx,
-		strings.Split(cfg.Path, ","),
-		cfg.Security.ClusterSecurity(),
-	)
+	cli, err := newLogReplStateClient(ctx, strings.Split(cfg.Path, ","))
 	if err != nil {
 		return 0, err
 	}
 	defer cli.Close()
 
-	logutil.BgLogger().Info("start loadRaftIndex",
+	logutil.BgLogger().Info("invalidate former primary replication progress before reinstate",
 		zap.Uint64("version", version),
-		zap.Uint64("pageSize", pkdbDefaultScanPageSize),
 		zap.Strings("newPrimaryPdAddrs", pdAddrs),
 	)
-
-	var (
-		startID      uint64
-		loadedStates uint64
-	)
-	for {
-		raftStates, _, regionStates, err := primaryPDCli.ScanRaftAndRegionState(ctx, startID, pkdbDefaultScanPageSize)
-		if err != nil {
-			return 0, err
-		}
-		if len(raftStates) == 0 || len(regionStates) == 0 {
-			break
-		}
-
-		maxSeen := startID
-		for regionID, regionLocalState := range regionStates {
-			if regionID > maxSeen {
-				maxSeen = regionID
-			}
-
-			if regionLocalState == nil {
-				return 0, errors.Errorf("loadRaftIndex got nil region local state, region id: %d", regionID)
-			}
-			raftLocalState := raftStates[regionID]
-			if raftLocalState == nil {
-				return 0, errors.Errorf("loadRaftIndex got nil raft apply state, region id: %d", regionID)
-			}
-			region := regionLocalState.GetRegion()
-			if region == nil {
-				return 0, errors.Errorf("loadRaftIndex got nil region meta, region id: %d", regionID)
-			}
-
-			state := &logreplicationpb.LogReplicationState{
-				Region:       region,
-				StartKey:     region.StartKey,
-				EndKey:       region.EndKey,
-				AppliedIndex: raftLocalState.GetHardState().GetCommit(),
-			}
-			err = cli.UpdateLogReplState(ctx, state)
-			if err != nil {
-				return 0, err
-			}
-			loadedStates++
-		}
-
-		if maxSeen == ^uint64(0) {
-			break
-		}
-		startID = maxSeen + 1
+	// Verify the durable reset before acknowledging the wait. Retrying after a
+	// partial cleanup is safe because no new receiver has been started yet.
+	if err := cleanupLogReplStates(ctx, cli); err != nil {
+		return 0, err
 	}
 
-	logutil.BgLogger().Info("finish loadRaftIndex",
-		zap.Uint64("version", version),
-		zap.Uint64("loadedStates", loadedStates),
-	)
 	return version, nil
 }
 
@@ -1458,12 +1419,15 @@ func newTiDBWaitJobManager(
 	ctx context.Context,
 	store kv.Storage,
 	etcdCli *clientv3.Client,
+	cleanupTiFlash func(context.Context) error,
 ) *tidbWaitJobManager {
 	return newTiDBWaitJobMgrWithJobs(
 		ctx, store, etcdCli,
 		&waitRegionsInit{},
 		&waitDataSync{},
-		&waitCleanupTiKV{},
+		&waitCleanupTiKV{afterCleanup: func(ctx context.Context) error {
+			return pkdbCleanupActivatedTiFlash(ctx, etcdCli, cleanupTiFlash)
+		}},
 		&waitFlashback{},
 		&resetTS{},
 		&saveRaftIndex{},

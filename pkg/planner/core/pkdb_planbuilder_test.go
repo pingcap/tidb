@@ -3,12 +3,82 @@ package core
 import (
 	"context"
 	"testing"
+	"time"
 
+	pkdbrepl "github.com/pingcap/tidb/pkg/domain/pkdb_repl"
+	"github.com/pingcap/tidb/pkg/kv"
+	metamodel "github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/model"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/util/hint"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/pd/client/constants"
+	"go.etcd.io/etcd/tests/v3/integration"
 )
+
+// TestStandbyReadPathsIgnoreSourceTiFlash starts with replicated, available
+// TiFlash metadata, enables the real standby role through etcd, and checks that
+// ordinary reads retain TiKV while TiFlash-only reads fail immediately. Leaving
+// standby mode must make the unchanged TiFlash metadata usable again.
+func TestStandbyReadPathsIgnoreSourceTiFlash(t *testing.T) {
+	integration.BeforeTestExternal(t)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+	cli := cluster.RandClient()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+
+	sctx := mock.NewContext()
+	name, dbName := model.NewCIStr("t"), model.NewCIStr("test")
+	tbl := tables.MockTableFromMeta(&metamodel.TableInfo{
+		ID: 1, Name: name, State: metamodel.StatePublic,
+		TiFlashReplica: &metamodel.TiFlashReplicaInfo{Count: 1, Available: true},
+	})
+	pathsForRole := func() []kv.StoreType {
+		paths, err := getPossibleAccessPaths(sctx, &hint.PlanHints{}, nil, tbl, dbName, name, false, false)
+		require.NoError(t, err)
+		paths, err = filterPathByIsolationRead(sctx, paths, name, dbName)
+		require.NoError(t, err)
+		engines := make([]kv.StoreType, 0, len(paths))
+		for _, path := range paths {
+			engines = append(engines, path.StoreType)
+		}
+		return engines
+	}
+
+	require.False(t, pkdbrepl.IsStandbyMode())
+	require.ElementsMatch(t, []kv.StoreType{kv.TiKV, kv.TiFlash}, pathsForRole())
+	_, err := cli.Put(ctx, constants.PkdbEtcdStandbyModeKey, "1")
+	require.NoError(t, err)
+	pkdbrepl.InitStandby(ctx, cli)
+	go func() {
+		defer close(done)
+		pkdbrepl.WatchStandby(ctx, cli)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	require.True(t, pkdbrepl.IsStandbyMode())
+	require.Equal(t, []kv.StoreType{kv.TiKV}, pathsForRole())
+
+	require.NoError(t, sctx.GetSessionVars().SetSystemVar(variable.TiDBIsolationReadEngines, "tiflash"))
+	paths, err := getPossibleAccessPaths(sctx, &hint.PlanHints{}, nil, tbl, dbName, name, false, false)
+	require.NoError(t, err)
+	_, err = filterPathByIsolationRead(sctx, paths, name, dbName)
+	require.ErrorContains(t, err, "No access path")
+
+	require.NoError(t, sctx.GetSessionVars().SetSystemVar(variable.TiDBIsolationReadEngines, "tikv,tiflash,tidb"))
+	_, err = cli.Put(ctx, constants.PkdbEtcdStandbyModeKey, "0")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return !pkdbrepl.IsStandbyMode() }, 5*time.Second, 10*time.Millisecond)
+	require.ElementsMatch(t, []kv.StoreType{kv.TiKV, kv.TiFlash}, pathsForRole())
+}
 
 func TestGetLogReplOptsMap(t *testing.T) {
 	ret, err := getLogReplOptsMap([]*ast.LogReplicationOpt{})
@@ -41,6 +111,8 @@ func TestGetLogReplOptsMap(t *testing.T) {
 	require.ErrorContains(t, err, "duplicate option type: SOURCE_HOST")
 }
 
+// TestIllegalAlterLogRepl builds invalid ALTER requests and checks that option
+// conflicts, unknown modes and invalid degradation timeouts fail before execution.
 func TestIllegalAlterLogRepl(t *testing.T) {
 	b := &PlanBuilder{}
 	ctx := context.Background()
@@ -91,7 +163,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptProtectionMode, UintValue: uint64(ast.ProtectionModeMaximumAvailability)},
 				},
 			},
-			errMsg: "only MAXIMUM_PROTECTION is supported",
+			errMsg: "DEGRADE_TIMEOUT is required when PROTECTION_MODE is MAXIMUM_AVAILABILITY",
 		},
 		{
 			name: "invalid-protection-mode",
@@ -101,7 +173,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptProtectionMode, UintValue: 3},
 				},
 			},
-			errMsg: "invalid PROTECTION_MODE value: 3, only MAXIMUM_PROTECTION is supported",
+			errMsg: "invalid PROTECTION_MODE value: 3",
 		},
 		{
 			name: "invalid-degrade-timeout-value",
@@ -112,7 +184,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptDegradeTimeout, Value: "bad-duration"},
 				},
 			},
-			errMsg: "only MAXIMUM_PROTECTION is supported",
+			errMsg: "invalid DEGRADE_TIMEOUT value",
 		},
 		{
 			name: "non-positive-degrade-timeout",
@@ -123,7 +195,7 @@ func TestIllegalAlterLogRepl(t *testing.T) {
 					{Tp: ast.LogReplicationOptDegradeTimeout, Value: "0s"},
 				},
 			},
-			errMsg: "only MAXIMUM_PROTECTION is supported",
+			errMsg: "DEGRADE_TIMEOUT must be greater than 0",
 		},
 	}
 
@@ -156,6 +228,8 @@ func TestBuildAdminCreateLogReplicationDetached(t *testing.T) {
 	require.Equal(t, "WORKFLOW_ID", createPlan.OutputNames()[0].ColName.O)
 }
 
+// TestIllegalCreateLogReplication passes an unknown mode and requires CREATE
+// planning to reject it without constructing an executable plan.
 func TestIllegalCreateLogReplication(t *testing.T) {
 	b := &PlanBuilder{}
 	ctx := context.Background()
@@ -168,7 +242,7 @@ func TestIllegalCreateLogReplication(t *testing.T) {
 		},
 	})
 	require.Nil(t, p)
-	require.ErrorContains(t, err, "invalid PROTECTION_MODE value: 3, only MAXIMUM_PROTECTION is supported")
+	require.ErrorContains(t, err, "invalid PROTECTION_MODE value: 3")
 }
 
 func TestParseDegradeTimeoutOption(t *testing.T) {
@@ -264,46 +338,80 @@ func TestParseDegradeTimeoutOption(t *testing.T) {
 	}
 }
 
-// TestLogReplicationSyncOnlyPlans covers the SQL support boundary before any
-// executor or remote PD operation can run. Omitted options select the supported
-// mode; workflows that can weaken protection are rejected without a plan.
-func TestLogReplicationSyncOnlyPlans(t *testing.T) {
+// TestLogReplicationManagementPlans constructs the restored management plans and
+// checks that names, source IDs and activation modes reach their executors intact.
+func TestLogReplicationManagementPlans(t *testing.T) {
 	b := &PlanBuilder{}
 	ctx := context.Background()
-	p, err := b.buildAdminCreateLogReplication(ctx, &ast.CreateLogReplication{Name: model.NewCIStr("dr")})
+	name := model.NewCIStr("dr")
+	p, err := b.buildAdminPauseLogReplication(ctx, &ast.PauseLogReplication{Name: name})
 	require.NoError(t, err)
-	require.Equal(t, ast.ProtectionModeMaximumProtection, p.(*CreateLogReplication).ProtectionMode)
-	p, err = b.buildAdminAlterLogReplication(ctx, &ast.AlterLogReplication{Name: model.NewCIStr("dr")})
+	require.Equal(t, name, p.(*PauseLogReplication).Name)
+	p, err = b.buildAdminResumeLogReplication(ctx, &ast.ResumeLogReplication{Name: name})
 	require.NoError(t, err)
-	require.Equal(t, ast.ProtectionModeMaximumProtection, p.(*AlterLogReplication).ProtectionMode)
-	p, err = b.buildAdminPauseLogReplication(ctx, &ast.PauseLogReplication{Name: model.NewCIStr("dr")})
-	require.Nil(t, p)
-	require.ErrorContains(t, err, "is not supported")
-	p, err = b.buildAdminResumeLogReplication(ctx, &ast.ResumeLogReplication{Name: model.NewCIStr("dr")})
-	require.Nil(t, p)
-	require.ErrorContains(t, err, "is not supported")
+	require.Equal(t, name, p.(*ResumeLogReplication).Name)
 	source := uint64(123)
-	p, err = b.buildAdminAlterLogReplication(ctx, &ast.AlterLogReplication{Name: model.NewCIStr("dr"), NewSourceClusterID: &source})
-	require.Nil(t, p)
-	require.ErrorContains(t, err, "CHANGE SOURCE is not supported")
+	p, err = b.buildAdminAlterLogReplication(ctx, &ast.AlterLogReplication{Name: name, NewSourceClusterID: &source})
+	require.NoError(t, err)
+	require.Equal(t, source, p.(*AlterLogReplication).NewSourceClusterID)
+	require.Equal(t, ast.ProtectionModeMaximumPerformance, p.(*AlterLogReplication).ProtectionMode)
+	for _, mode := range []ast.ActivateStandbyMode{ast.ActivateStandbyModeFlashback, ast.ActivateStandbyModeForceCommit} {
+		p, err = b.buildAdminActivateStandby(ctx, &ast.ActivateStandby{Mode: mode})
+		require.NoError(t, err)
+		require.Equal(t, mode, p.(*ActivateStandby).Mode)
+	}
 }
 
-// TestLogReplicationSQLDefaults parses real SQL so omitted options cannot
-// become implicit unsupported modes between the parser and planner.
-func TestLogReplicationSQLDefaults(t *testing.T) {
+// TestLogReplicationChangeSourceRejectsZero parses an invalid source ID and
+// checks that it cannot become an ordinary ALTER that weakens protection.
+func TestLogReplicationChangeSourceRejectsZero(t *testing.T) {
+	stmt, err := parser.New().ParseOneStmt("ADMIN ALTER LOG REPLICATION dr CHANGE SOURCE TO 0", "", "")
+	require.NoError(t, err)
 	b := &PlanBuilder{}
-	for _, suffix := range []string{"", " DETACHED", " PROTECTION_MODE=MAXIMUM_PROTECTION"} {
-		stmt, err := parser.New().ParseOneStmt("ADMIN CREATE LOG REPLICATION dr SOURCE_HOST='127.0.0.1' SOURCE_PORT=4000 SOURCE_USER='root' SOURCE_PASSWORD=''"+suffix, "", "")
-		require.NoError(t, err)
-		plan, err := b.buildAdminCreateLogReplication(context.Background(), stmt.(*ast.AdminStmt).CreateLogReplication)
-		require.NoError(t, err)
-		require.Equal(t, ast.ProtectionModeMaximumProtection, plan.(*CreateLogReplication).ProtectionMode)
+	plan, err := b.buildAdminAlterLogReplication(context.Background(), stmt.(*ast.AdminStmt).AlterLogReplication)
+	require.Nil(t, plan)
+	require.EqualError(t, err, "new source cluster ID must be greater than 0")
+}
+
+// TestLogReplicationSQLModes parses real CREATE and ALTER SQL, then checks the
+// asynchronous default, explicit protection modes, degradation timeout and DETACHED.
+func TestLogReplicationSQLModes(t *testing.T) {
+	b := &PlanBuilder{}
+	cases := []struct {
+		name     string
+		suffix   string
+		mode     ast.ProtectionMode
+		timeout  uint64
+		detached bool
+	}{
+		{name: "default async", mode: ast.ProtectionModeMaximumPerformance},
+		{name: "detached default async", suffix: " DETACHED", mode: ast.ProtectionModeMaximumPerformance, detached: true},
+		{name: "explicit async", suffix: " PROTECTION_MODE=MAXIMUM_PERFORMANCE", mode: ast.ProtectionModeMaximumPerformance},
+		{name: "sync", suffix: " PROTECTION_MODE=MAXIMUM_PROTECTION", mode: ast.ProtectionModeMaximumProtection},
+		{name: "availability", suffix: " PROTECTION_MODE=MAXIMUM_AVAILABILITY DEGRADE_TIMEOUT='30s'", mode: ast.ProtectionModeMaximumAvailability, timeout: 30},
 	}
-	for _, mode := range []string{"MAXIMUM_PERFORMANCE", "MAXIMUM_AVAILABILITY"} {
-		stmt, err := parser.New().ParseOneStmt("ADMIN CREATE LOG REPLICATION dr SOURCE_HOST='127.0.0.1' PROTECTION_MODE="+mode, "", "")
-		require.NoError(t, err)
-		plan, err := b.buildAdminCreateLogReplication(context.Background(), stmt.(*ast.AdminStmt).CreateLogReplication)
-		require.Nil(t, plan)
-		require.ErrorContains(t, err, "only MAXIMUM_PROTECTION is supported")
+	for _, tc := range cases {
+		// Parse the documented SQL before planning so parser defaults cannot silently
+		// change the selected protection mode or discard management options.
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parser.New().ParseOneStmt("ADMIN CREATE LOG REPLICATION dr SOURCE_HOST='127.0.0.1' SOURCE_PORT=4000 SOURCE_USER='root' SOURCE_PASSWORD=''"+tc.suffix, "", "")
+			require.NoError(t, err)
+			plan, err := b.buildAdminCreateLogReplication(context.Background(), stmt.(*ast.AdminStmt).CreateLogReplication)
+			require.NoError(t, err)
+			create := plan.(*CreateLogReplication)
+			require.Equal(t, tc.mode, create.ProtectionMode)
+			require.Equal(t, tc.timeout, create.DegradeTimeoutSec)
+			require.Equal(t, tc.detached, create.Detached)
+			if tc.detached || tc.suffix == "" {
+				return
+			}
+			stmt, err = parser.New().ParseOneStmt("ADMIN ALTER LOG REPLICATION dr"+tc.suffix, "", "")
+			require.NoError(t, err)
+			plan, err = b.buildAdminAlterLogReplication(context.Background(), stmt.(*ast.AdminStmt).AlterLogReplication)
+			require.NoError(t, err)
+			alter := plan.(*AlterLogReplication)
+			require.Equal(t, tc.mode, alter.ProtectionMode)
+			require.Equal(t, tc.timeout, alter.DegradeTimeoutSec)
+		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,10 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/stretchr/testify/require"
@@ -34,6 +38,103 @@ import (
 	"go.etcd.io/etcd/tests/v3/integration"
 	"google.golang.org/grpc"
 )
+
+// InvalidateTiFlashAvailabilityForTest exposes the real owner cleanup to the
+// external DDL integration tests without adding a production API.
+func InvalidateTiFlashAvailabilityForTest(ctx context.Context, instance DDL) error {
+	return instance.(*ddl).pkdbInvalidateTiFlashAvailability(ctx)
+}
+
+// TestActivationTiFlashAvailabilityRetry clears a logical flag, fails before a
+// partition reset, then retries from refreshed metadata and checks idempotence.
+func TestActivationTiFlashAvailabilityRetry(t *testing.T) {
+	tbl := &model.TableInfo{
+		ID: 10, Name: pmodel.NewCIStr("t"),
+		TiFlashReplica: &model.TiFlashReplicaInfo{Count: 1, Available: true, AvailablePartitionIDs: []int64{11, 12}},
+		Partition:      &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 11}, {ID: 12}}},
+	}
+	view := func() infoschema.InfoSchema { return infoschema.MockInfoSchema([]*model.TableInfo{tbl.Clone()}) }
+	var attempted []int64
+	err := pkdbResetTiFlashReadyFlags(context.Background(), view(), func(_ *model.DBInfo, _ *model.TableInfo, id int64) error {
+		attempted = append(attempted, id)
+		if id != tbl.ID {
+			return context.DeadlineExceeded
+		}
+		tbl.TiFlashReplica.Available = false
+		return nil
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, []int64{10, 11}, attempted)
+
+	attempted = nil
+	reset := func(_ *model.DBInfo, _ *model.TableInfo, id int64) error {
+		attempted = append(attempted, id)
+		ids := tbl.TiFlashReplica.AvailablePartitionIDs
+		index := slices.Index(ids, id)
+		require.NotEqual(t, -1, index)
+		tbl.TiFlashReplica.AvailablePartitionIDs = slices.Delete(ids, index, index+1)
+		return nil
+	}
+	require.NoError(t, pkdbResetTiFlashReadyFlags(context.Background(), view(), reset))
+	require.Equal(t, []int64{11, 12}, attempted, "partitions must be reset even after logical readiness was cleared")
+	require.Empty(t, tbl.TiFlashReplica.AvailablePartitionIDs)
+	require.Equal(t, uint64(1), tbl.TiFlashReplica.Count)
+	attempted = nil
+	require.NoError(t, pkdbResetTiFlashReadyFlags(context.Background(), view(), reset))
+	require.Empty(t, attempted, "a completed reset must not submit more jobs")
+}
+
+// TestActivationTiFlashCleanupRoleGate uses the actual etcd role key to skip
+// CHANGE SOURCE cleanup, run activation cleanup and reject missing/bad state.
+func TestActivationTiFlashCleanupRoleGate(t *testing.T) {
+	integration.BeforeTestExternal(t)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+	cli := cluster.RandClient()
+	for _, tc := range []struct {
+		name, value string
+		wantCalls   int
+		wantErr     string
+	}{
+		{name: "standby source change", value: "1"},
+		{name: "activated", value: "0", wantCalls: 1},
+		{name: "missing role", wantErr: "missing standby mode"},
+		{name: "invalid role", value: "unexpected", wantErr: "invalid standby mode"},
+	} {
+		// Each request must be classified from durable role state, not timing.
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.value == "" {
+				_, err = cli.Delete(context.Background(), constants.PkdbEtcdStandbyModeKey)
+			} else {
+				_, err = cli.Put(context.Background(), constants.PkdbEtcdStandbyModeKey, tc.value)
+			}
+			require.NoError(t, err)
+			calls := 0
+			err = pkdbCleanupActivatedTiFlash(context.Background(), cli, func(context.Context) error { calls++; return nil })
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantCalls, calls)
+		})
+	}
+}
+
+// TestActivationTiFlashCleanupCancellation cancels an owner attempt before any
+// status update can be submitted and checks that its error is propagated.
+func TestActivationTiFlashCleanupCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	is := infoschema.MockInfoSchema([]*model.TableInfo{{
+		ID: 1, Name: pmodel.NewCIStr("t"), TiFlashReplica: &model.TiFlashReplicaInfo{Available: true},
+	}})
+	calls := 0
+	err := pkdbResetTiFlashReadyFlags(ctx, is, func(*model.DBInfo, *model.TableInfo, int64) error { calls++; return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, calls)
+}
 
 func TestJobStateCheckAndWaitOverwrite(t *testing.T) {
 	if runtime.GOOS == "windows" {

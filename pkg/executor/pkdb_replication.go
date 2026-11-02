@@ -372,13 +372,18 @@ type ActivateStandbyExec struct {
 
 // Open implements the Executor Open interface.
 func (e *ActivateStandbyExec) Open(ctx context.Context) error {
-	if e.Mode == ast.ActivateStandbyModeFlashback {
-		return errors.New("ADMIN ACTIVATE STANDBY MODE = FLASHBACK is not supported for CSE")
-	}
-
 	do := domain.GetDomain(e.Ctx())
-	pdCli := do.GetPDClient()
+	return e.activate(ctx, do.GetPDClient())
+}
 
+type standbyActivationClient interface {
+	logReplWorkflowLister
+	ActivateStandby(context.Context, *pd.LogReplicationOptions) (uint64, error)
+}
+
+// activate keeps mode dispatch, the restart barrier and workflow completion in
+// one path so both activation modes have the same error and waiting semantics.
+func (e *ActivateStandbyExec) activate(ctx context.Context, pdCli standbyActivationClient) error {
 	opts := &pd.LogReplicationOptions{
 		ActivateMode: pdpb.ActivateStandbyMode_ACTIVATE_MODE_UNKNOWN,
 	}

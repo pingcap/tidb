@@ -144,11 +144,6 @@ func TestValidateLogReplicationStoreConfig(t *testing.T) {
 	}
 }
 
-func TestActivateStandbyFlashbackUnsupported(t *testing.T) {
-	err := (&ActivateStandbyExec{Mode: ast.ActivateStandbyModeFlashback}).Open(context.Background())
-	require.EqualError(t, err, "ADMIN ACTIVATE STANDBY MODE = FLASHBACK is not supported for CSE")
-}
-
 type mockWorkflowListResult struct {
 	workflows []*pdpb.WorkflowInfo
 	err       error
@@ -170,6 +165,73 @@ func (m *mockWorkflowLister) ListLogReplWorkflows(context.Context) ([]*pdpb.Work
 	result := m.results[idx]
 	m.calls++
 	return result.workflows, result.err
+}
+
+type mockStandbyActivationClient struct {
+	mockWorkflowLister
+	modes []pdpb.ActivateStandbyMode
+	err   error
+}
+
+func (m *mockStandbyActivationClient) ActivateStandby(_ context.Context, opts *pd.LogReplicationOptions) (uint64, error) {
+	m.modes = append(m.modes, opts.ActivateMode)
+	return 42, m.err
+}
+
+// TestActivateStandbyExecModes dispatches each supported mode through the real
+// executor path and waits past an unrelated completed job until its job finishes.
+func TestActivateStandbyExecModes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode ast.ActivateStandbyMode
+		want pdpb.ActivateStandbyMode
+	}{
+		{name: "flashback", mode: ast.ActivateStandbyModeFlashback, want: pdpb.ActivateStandbyMode_ACTIVATE_MODE_FLASHBACK},
+		{name: "force commit", mode: ast.ActivateStandbyModeForceCommit, want: pdpb.ActivateStandbyMode_ACTIVATE_MODE_FORCE_COMMIT},
+	} {
+		// A successful RPC is not completion: the selected workflow must finish.
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &mockStandbyActivationClient{mockWorkflowLister: mockWorkflowLister{
+					results: []mockWorkflowListResult{
+						{workflows: []*pdpb.WorkflowInfo{{Id: 7, State: "COMPLETED"}, {Id: 42, State: "IN_PROGRESS"}}},
+						{workflows: []*pdpb.WorkflowInfo{{Id: 42, State: "COMPLETED"}}},
+					},
+				}}
+				e := &ActivateStandbyExec{BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), nil, 0), Mode: tc.mode}
+				require.NoError(t, e.activate(context.Background(), client))
+				require.Equal(t, []pdpb.ActivateStandbyMode{tc.want}, client.modes)
+				require.Equal(t, 2, client.calls)
+			})
+		})
+	}
+}
+
+// TestActivateStandbyExecErrors checks that RPC failure skips polling and that a
+// cancelled activation workflow is returned as an error rather than success.
+func TestActivateStandbyExecErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rpcErr    error
+		workflows []*pdpb.WorkflowInfo
+		wantError string
+		wantPolls int
+	}{
+		{name: "RPC failed", rpcErr: context.DeadlineExceeded, wantError: "context deadline exceeded"},
+		{name: "workflow cancelled", workflows: []*pdpb.WorkflowInfo{{Id: 42, State: "CANCELLED"}}, wantError: "workflow 42 is cancelled", wantPolls: 1},
+	} {
+		// Exercise the same FLASHBACK RPC/polling path with each failure source.
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockStandbyActivationClient{
+				mockWorkflowLister: mockWorkflowLister{results: []mockWorkflowListResult{{workflows: tc.workflows}}},
+				err:                tc.rpcErr,
+			}
+			e := &ActivateStandbyExec{BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), nil, 0), Mode: ast.ActivateStandbyModeFlashback}
+			require.ErrorContains(t, e.activate(context.Background(), client), tc.wantError)
+			require.Equal(t, []pdpb.ActivateStandbyMode{pdpb.ActivateStandbyMode_ACTIVATE_MODE_FLASHBACK}, client.modes)
+			require.Equal(t, tc.wantPolls, client.calls)
+		})
+	}
 }
 
 func TestPollWorkflowCompleteRetriesListErrors(t *testing.T) {

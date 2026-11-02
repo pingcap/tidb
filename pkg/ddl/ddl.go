@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"git.pingcap.net/pingkai/semver/coreos/semver"
@@ -304,6 +305,8 @@ type ddl struct {
 
 	executor     *executor
 	jobSubmitter *JobSubmitter
+	// pkdbActivation identifies the current owner's exclusive activation runner.
+	pkdbActivation atomic.Pointer[pkdbActivationMaintenance]
 }
 
 // unSyncedJobTracker is to track whether changes of a DDL job are synced to all

@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -38,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
+	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -46,6 +48,304 @@ import (
 )
 
 const tiflashReplicaLease = 600 * time.Millisecond
+
+// TestActivationClearsInheritedTiFlashAvailability recreates copied catalog
+// readiness on a cluster with no TiFlash, runs the real cleanup DDL jobs, and
+// checks ordinary/partitioned reads, retry idempotence and schema reload safety.
+func TestActivationClearsInheritedTiFlashAvailability(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, name := range []string{"promotion_plain", "promotion_partitioned", "promotion_partial"} {
+		suffix := ""
+		if name != "promotion_plain" {
+			suffix = " partition by range(id) (partition p0 values less than (10), partition p1 values less than MAXVALUE)"
+		}
+		tk.MustExec("create table " + name + "(id int primary key, v int)" + suffix)
+		tk.MustExec("insert into " + name + " values(1,10),(11,20)")
+	}
+	db, ok := dom.InfoSchema().SchemaByName(pmodel.NewCIStr("test"))
+	require.True(t, ok)
+	for _, name := range []string{"promotion_plain", "promotion_partitioned", "promotion_partial"} {
+		tbl := external.GetTableByName(t, tk, "test", name).Meta().Clone()
+		tbl.TiFlashReplica = &model.TiFlashReplicaInfo{Count: 1, Available: true, LocationLabels: []string{"zone"}}
+		if pi := tbl.GetPartitionInfo(); pi != nil {
+			tbl.TiFlashReplica.AvailablePartitionIDs = []int64{pi.Definitions[0].ID, pi.Definitions[1].ID}
+			if name == "promotion_partial" {
+				tbl.TiFlashReplica.Available = false
+				// Old/adding partition readiness must be cleared using the known
+				// logical table even if public partition lookup cannot resolve it.
+				tbl.TiFlashReplica.AvailablePartitionIDs = []int64{pi.Definitions[0].ID, 987654321}
+			}
+		}
+		updateTableMeta(t, store, db.ID, tbl)
+	}
+	// A physical copy can replace metadata without advancing the local version.
+	// Reload the independent history just as the replication restart path does.
+	require.NoError(t, dom.ResetInfoSchemaForRestart())
+	plan := strings.Join(testdata.ConvertRowsToStrings(testkit.NewTestKit(t, store).MustQuery("explain format='brief' select count(*) from test.promotion_plain").Rows()), "\n")
+	require.Contains(t, plan, "tiflash", "fixture must reproduce inherited TiFlash planning")
+
+	ctx := context.Background()
+	require.NoError(t, ddl.InvalidateTiFlashAvailabilityForTest(ctx, dom.DDL()))
+	checkReads := func() {
+		for _, name := range []string{"promotion_plain", "promotion_partitioned", "promotion_partial"} {
+			tbl := external.GetTableByName(t, tk, "test", name).Meta()
+			require.False(t, tbl.TiFlashReplica.Available)
+			require.Empty(t, tbl.TiFlashReplica.AvailablePartitionIDs)
+			require.Equal(t, uint64(1), tbl.TiFlashReplica.Count)
+			require.Equal(t, []string{"zone"}, tbl.TiFlashReplica.LocationLabels)
+			for _, session := range []*testkit.TestKit{tk, testkit.NewTestKit(t, store)} {
+				query := "select count(*),sum(v) from test." + name
+				session.MustQuery(query).Check(testkit.Rows("2 30"))
+				rows := testdata.ConvertRowsToStrings(session.MustQuery("explain format='brief' " + query).Rows())
+				require.NotContains(t, strings.Join(rows, "\n"), "tiflash")
+				if name != "promotion_plain" {
+					session.MustExec("set tidb_partition_prune_mode='static'")
+					partitionQuery := "select count(*),sum(v) from test." + name + " partition(p0)"
+					session.MustQuery(partitionQuery).Check(testkit.Rows("1 10"))
+					rows = testdata.ConvertRowsToStrings(session.MustQuery("explain format='brief' " + partitionQuery).Rows())
+					require.NotContains(t, strings.Join(rows, "\n"), "tiflash")
+				}
+			}
+		}
+	}
+	checkReads()
+	readSchemaVersion := func() int64 {
+		var version int64
+		err := kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), store, false, func(_ context.Context, txn kv.Transaction) error {
+			var err error
+			version, err = meta.NewReader(txn).GetSchemaVersion()
+			return err
+		})
+		require.NoError(t, err)
+		return version
+	}
+	version := readSchemaVersion()
+	require.NoError(t, ddl.InvalidateTiFlashAvailabilityForTest(ctx, dom.DDL()))
+	require.Equal(t, version, readSchemaVersion(), "completed cleanup must not enqueue duplicate status updates")
+	require.NoError(t, dom.ResetInfoSchemaForRestart())
+	checkReads()
+
+	// A later local readiness notification may enable TiFlash again; cleanup
+	// preserves the configured replica instead of permanently banning the engine.
+	tbl := external.GetTableByName(t, tk, "test", "promotion_plain").Meta()
+	require.NoError(t, dom.DDLExecutor().UpdateTableReplicaInfo(tk.Session(), tbl.ID, true))
+	plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery("explain format='brief' select count(*) from test.promotion_plain").Rows()), "\n")
+	require.Contains(t, plan, "tiflash")
+}
+
+// TestActivationPreservesPausedDDL pauses a real ALTER on an inherited-ready
+// table, then checks that exclusive cleanup completes without resuming it.
+// Cases also cover queued source readiness and interruption after metadata commit.
+func TestActivationPreservesPausedDDL(t *testing.T) {
+	for _, scenario := range []string{"paused", "queued source readiness", "cancelled schema sync", "owner loss"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("create table test.paused_promotion(a int primary key, b int)")
+			tk.MustExec("insert into test.paused_promotion values(1,10)")
+			tbl := external.GetTableByName(t, tk, "test", "paused_promotion").Meta().Clone()
+			tbl.TiFlashReplica = &model.TiFlashReplicaInfo{Count: 1, Available: true}
+			db, ok := dom.InfoSchema().SchemaByName(pmodel.NewCIStr("test"))
+			require.True(t, ok)
+			updateTableMeta(t, store, db.ID, tbl)
+			require.NoError(t, dom.ResetInfoSchemaForRestart())
+
+			admin := testkit.NewTestKit(t, store)
+			paused := make(chan int64, 1)
+			var pauseOnce sync.Once
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", func(id int64) {
+				pauseOnce.Do(func() {
+					admin.MustExec(fmt.Sprintf("admin pause ddl jobs %d", id))
+					paused <- id
+				})
+			})
+			alterDone := make(chan error, 1)
+			go func() {
+				writer := testkit.NewTestKit(t, store)
+				alterDone <- writer.ExecToErr("alter table test.paused_promotion modify column b varchar(16)")
+			}()
+			var pausedID int64
+			select {
+			case pausedID = <-paused:
+			case <-time.After(15 * time.Second):
+				t.Fatal("ALTER did not reach the pause hook")
+			}
+			readJobs := func() []*model.Job {
+				jobs, err := ddl.GetAllDDLJobs(context.Background(), admin.Session())
+				require.NoError(t, err)
+				return jobs
+			}
+			var before *model.Job
+			require.Eventually(t, func() bool {
+				for _, job := range readJobs() {
+					if job.ID == pausedID && job.IsPaused() {
+						before = job
+						return true
+					}
+				}
+				return false
+			}, 10*time.Second, 20*time.Millisecond)
+
+			var readyDone chan error
+			if scenario == "queued source readiness" {
+				// A source-validated positive notification can also be inherited in
+				// the queue. It must not re-enable readiness after the ALTER resumes.
+				readyDone = make(chan error, 1)
+				go func() {
+					writer := testkit.NewTestKit(t, store)
+					job := &model.Job{
+						Version: model.GetJobVerInUse(), SchemaID: db.ID, TableID: tbl.ID,
+						SchemaName: db.Name.L, FullSchemaName: db.Name,
+						TableName: tbl.Name.L, FullTableName: tbl.Name,
+						Type: model.ActionUpdateTiFlashReplicaStatus, BinlogInfo: &model.HistoryInfo{},
+					}
+					args := &model.UpdateTiFlashReplicaStatusArgs{PhysicalID: tbl.ID, Available: true}
+					readyDone <- dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(writer.Session(), ddl.NewJobWrapperWithArgs(job, args, false))
+				}()
+				require.Eventually(t, func() bool { return len(readJobs()) == 2 }, 10*time.Second, 20*time.Millisecond)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if scenario == "cancelled schema sync" || scenario == "owner loss" {
+				// Interrupt after the readiness transaction commits but before its
+				// schema sync. The next attempt must finish that durable job first.
+				var maintenanceCtx context.Context
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/pkdbActivationMaintenanceReady", func(ctx context.Context) { maintenanceCtx = ctx })
+				committed := make(chan struct{})
+				var interruptOnce sync.Once
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaChanged", func(job *model.Job, _ int64) {
+					if job.Type == model.ActionUpdateTiFlashReplicaStatus {
+						interruptOnce.Do(func() {
+							close(committed)
+							if scenario == "cancelled schema sync" {
+								cancel()
+							} else {
+								<-maintenanceCtx.Done()
+							}
+						})
+					}
+				})
+				cleanupDone := make(chan error, 1)
+				go func() { cleanupDone <- ddl.InvalidateTiFlashAvailabilityForTest(ctx, dom.DDL()) }()
+				select {
+				case <-committed:
+				case <-ctx.Done():
+					t.Fatal("cleanup did not reach metadata commit")
+				}
+				if scenario == "owner loss" {
+					require.NoError(t, dom.DDL().OwnerManager().ResignOwner(context.Background()))
+				}
+				select {
+				case err := <-cleanupDone:
+					require.Error(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("interrupted cleanup failed to exit")
+				}
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaChanged")
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/pkdbActivationMaintenanceReady")
+				// An owner handoff may briefly leave no local owner; retry as the
+				// persistent PD wait protocol does, with the original ALTER paused.
+				require.Eventually(t, func() bool {
+					retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer retryCancel()
+					return ddl.InvalidateTiFlashAvailabilityForTest(retryCtx, dom.DDL()) == nil
+				}, 20*time.Second, 20*time.Millisecond)
+			} else {
+				require.NoError(t, ddl.InvalidateTiFlashAvailabilityForTest(ctx, dom.DDL()))
+			}
+
+			var after *model.Job
+			for _, job := range readJobs() {
+				if job.ID == pausedID {
+					after = job
+				}
+			}
+			require.NotNil(t, after)
+			require.Equal(t, before.State, after.State)
+			require.Equal(t, before.AdminOperator, after.AdminOperator)
+			require.Equal(t, before.SchemaState, after.SchemaState)
+			require.Equal(t, before.SnapshotVer, after.SnapshotVer)
+			require.False(t, external.GetTableByName(t, tk, "test", "paused_promotion").Meta().TiFlashReplica.Available)
+			tk.MustQuery("select count(*),sum(b) from test.paused_promotion").Check(testkit.Rows("1 10"))
+			// Normal dispatch must resume, while only the user explicitly resumes
+			// their original ALTER. Later queue execution must retain local safety.
+			admin.MustExec("create table test.after_maintenance(id int)")
+			admin.MustExec(fmt.Sprintf("admin resume ddl jobs %d", pausedID))
+			select {
+			case err := <-alterDone:
+				require.NoError(t, err)
+			case <-time.After(20 * time.Second):
+				t.Fatal("resumed ALTER did not finish")
+			}
+			if readyDone != nil {
+				select {
+				case err := <-readyDone:
+					require.ErrorContains(t, err, "already updated")
+				case <-time.After(10 * time.Second):
+					t.Fatal("inherited readiness job did not finish")
+				}
+			}
+			require.False(t, external.GetTableByName(t, tk, "test", "paused_promotion").Meta().TiFlashReplica.Available)
+			tk.MustQuery("select count(*),sum(b) from test.paused_promotion").Check(testkit.Rows("1 10"))
+		})
+	}
+}
+
+// TestActivationQuiescesRunningDDL holds a real ALTER after a committed step,
+// lets maintenance cancel/join its scheduler, then checks that the same ALTER
+// resumes normally and retains the cleared readiness after maintenance ends.
+func TestActivationQuiescesRunningDDL(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.active_promotion(a int primary key, b int)")
+	tk.MustExec("insert into test.active_promotion values(1,10)")
+	tbl := external.GetTableByName(t, tk, "test", "active_promotion").Meta().Clone()
+	tbl.TiFlashReplica = &model.TiFlashReplicaInfo{Count: 1, Available: true}
+	db, ok := dom.InfoSchema().SchemaByName(pmodel.NewCIStr("test"))
+	require.True(t, ok)
+	updateTableMeta(t, store, db.ID, tbl)
+	require.NoError(t, dom.ResetInfoSchemaForRestart())
+
+	atStep := make(chan struct{})
+	stopping := make(chan context.Context, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/pkdbActivationSchedulerStopping", func(ctx context.Context) { stopping <- ctx })
+	var holdOnce sync.Once
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaChanged", func(job *model.Job, _ int64) {
+		if job.Type == model.ActionModifyColumn {
+			holdOnce.Do(func() {
+				close(atStep)
+				// Release the old worker only after maintenance cancels its
+				// scheduler; cleanup must join it before executing status jobs.
+				ctx := <-stopping
+				<-ctx.Done()
+			})
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		writer := testkit.NewTestKit(t, store)
+		done <- writer.ExecToErr("alter table test.active_promotion modify column b varchar(16)")
+	}()
+	select {
+	case <-atStep:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ALTER did not reach the committed step")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, ddl.InvalidateTiFlashAvailabilityForTest(ctx, dom.DDL()))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("running ALTER was not resumed after maintenance")
+	}
+	require.False(t, external.GetTableByName(t, tk, "test", "active_promotion").Meta().TiFlashReplica.Available)
+	tk.MustQuery("select count(*),sum(b) from test.active_promotion").Check(testkit.Rows("1 10"))
+}
 
 func TestSetTableFlashReplica(t *testing.T) {
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", `return(true)`))

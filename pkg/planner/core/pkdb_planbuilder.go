@@ -115,12 +115,10 @@ func getLogReplOptsMap(opts []*ast.LogReplicationOpt) (map[ast.LogReplicationOpt
 
 func validateProtectionMode(mode ast.ProtectionMode) error {
 	switch mode {
-	// Keep only the synchronous protection mode available to SQL users while
-	// the other log replication modes are temporarily disabled.
-	case ast.ProtectionModeMaximumProtection:
+	case ast.ProtectionModeMaximumPerformance, ast.ProtectionModeMaximumProtection, ast.ProtectionModeMaximumAvailability:
 		return nil
 	default:
-		return errors.Errorf("invalid PROTECTION_MODE value: %d, only MAXIMUM_PROTECTION is supported", mode)
+		return errors.Errorf("invalid PROTECTION_MODE value: %d", mode)
 	}
 }
 
@@ -129,11 +127,11 @@ func (*PlanBuilder) buildAdminCreateLogReplication(_ context.Context, as *ast.Cr
 	if err != nil {
 		return nil, err
 	}
-	// The omitted SQL option must not fall through to the enum's zero value:
-	// SQL currently exposes only synchronous physical replication.
+	// Initialize asynchronously so creating a standby does not block primary
+	// commits before the initial snapshot has caught up.
 	p := &CreateLogReplication{
 		Name:           as.Name,
-		ProtectionMode: ast.ProtectionModeMaximumProtection,
+		ProtectionMode: ast.ProtectionModeMaximumPerformance,
 	}
 	if opt, ok := optsMap[ast.LogReplicationOptSourceHost]; ok {
 		p.Host = opt.Value
@@ -174,16 +172,24 @@ func (*PlanBuilder) buildAdminAlterLogReplication(_ context.Context, as *ast.Alt
 		if len(as.Opts) != 0 {
 			return nil, errors.New("ALTER LOG REPLICATION CHANGE SOURCE cannot be combined with option list")
 		}
-		return nil, errors.New("ADMIN ALTER LOG REPLICATION CHANGE SOURCE is not supported")
+		// PD uses zero to mean that no source change was requested. Forwarding
+		// it would instead alter the protection mode to MaximumPerformance.
+		if *as.NewSourceClusterID == 0 {
+			return nil, errors.New("new source cluster ID must be greater than 0")
+		}
+		return &AlterLogReplication{
+			Name:               as.Name,
+			NewSourceClusterID: *as.NewSourceClusterID,
+			ProtectionMode:     ast.ProtectionModeMaximumPerformance,
+		}, nil
 	}
 	optsMap, err := getLogReplOptsMap(as.Opts)
 	if err != nil {
 		return nil, err
 	}
-	// Empty/default options must not select an unsupported protection mode.
 	p := &AlterLogReplication{
 		Name:           as.Name,
-		ProtectionMode: ast.ProtectionModeMaximumProtection,
+		ProtectionMode: ast.ProtectionModeMaximumPerformance,
 	}
 	if opt, ok := optsMap[ast.LogReplicationOptProtectionMode]; ok {
 		p.ProtectionMode = ast.ProtectionMode(opt.UintValue)
@@ -203,14 +209,12 @@ func (*PlanBuilder) buildAdminAlterLogReplication(_ context.Context, as *ast.Alt
 	return p, nil
 }
 
-// PAUSE/RESUME currently change the protection mode in PD. Reject these SQL
-// paths until they can preserve the synchronous-only product contract.
-func (*PlanBuilder) buildAdminPauseLogReplication(_ context.Context, _ *ast.PauseLogReplication) (base.Plan, error) {
-	return nil, errors.New("ADMIN PAUSE LOG REPLICATION is not supported")
+func (*PlanBuilder) buildAdminPauseLogReplication(_ context.Context, as *ast.PauseLogReplication) (base.Plan, error) {
+	return &PauseLogReplication{Name: as.Name}, nil
 }
 
-func (*PlanBuilder) buildAdminResumeLogReplication(_ context.Context, _ *ast.ResumeLogReplication) (base.Plan, error) {
-	return nil, errors.New("ADMIN RESUME LOG REPLICATION is not supported")
+func (*PlanBuilder) buildAdminResumeLogReplication(_ context.Context, as *ast.ResumeLogReplication) (base.Plan, error) {
+	return &ResumeLogReplication{Name: as.Name}, nil
 }
 
 func (*PlanBuilder) buildAdminDropLogReplication(_ context.Context, as *ast.DropLogReplication) (base.Plan, error) {
@@ -233,11 +237,6 @@ func (*PlanBuilder) buildAdminSwitchOverAsPrimary(_ context.Context, _ *ast.Swit
 }
 
 func (*PlanBuilder) buildAdminActivateStandby(_ context.Context, a *ast.ActivateStandby) (base.Plan, error) {
-	// Flashback activation is temporarily unavailable for log replication SQL
-	// users; reject it before constructing an executor plan.
-	if a.Mode == ast.ActivateStandbyModeFlashback {
-		return nil, errors.New("ADMIN ACTIVATE STANDBY MODE = FLASHBACK is not supported")
-	}
 	p := &ActivateStandby{Mode: a.Mode}
 	return p, nil
 }

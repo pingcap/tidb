@@ -1745,6 +1745,13 @@ func filterPathByIsolationRead(ctx base.PlanContext, paths []*util.AccessPath, t
 	availableEngine := map[kv.StoreType]struct{}{}
 	var availableEngineStr string
 	for i := len(paths) - 1; i >= 0; i-- {
+		// Physical replication copies the primary's TiFlash availability metadata,
+		// but standby clusters have no TiFlash service. Filter every TiFlash path,
+		// including index and hinted paths, without changing replicated metadata.
+		if pkdbrepl.IsStandbyMode() && paths[i].StoreType == kv.TiFlash {
+			paths = append(paths[:i], paths[i+1:]...)
+			continue
+		}
 		// availableEngineStr is for warning message.
 		if _, ok := availableEngine[paths[i].StoreType]; !ok {
 			availableEngine[paths[i].StoreType] = struct{}{}

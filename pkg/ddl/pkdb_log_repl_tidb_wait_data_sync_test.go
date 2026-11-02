@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/eraftpb"
 	"github.com/pingcap/kvproto/pkg/logreplicationpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/raft_serverpb"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
@@ -608,6 +609,42 @@ func TestCleanupLogReplStatesReturnsErrorWhenStateRemains(t *testing.T) {
 
 	require.ErrorContains(t, cleanupLogReplStates(context.Background(), cli), "did not remove all states")
 	cli.assertCleanupDone()
+}
+
+// TestCleanupWaitRequiresTiFlashReset verifies that metadata cleanup runs after
+// confirmed progress deletion and that its failure prevents a successful wait.
+func TestCleanupWaitRequiresTiFlashReset(t *testing.T) {
+	for _, resetErr := range []error{nil, context.DeadlineExceeded} {
+		// A successful state reset alone is insufficient to acknowledge activation.
+		t.Run(fmt.Sprint(resetErr), func(t *testing.T) {
+			cli := &scriptedLogReplStateCleanupClient{
+				scriptedLogReplStateScanClient: newLogReplStateScanClientForRange(t, nil, nil, nil),
+			}
+			calls := 0
+			wait := waitCleanupTiKV{afterCleanup: func(context.Context) error {
+				cli.assertCleanupDone()
+				calls++
+				return resetErr
+			}}
+			require.ErrorIs(t, wait.cleanup(context.Background(), cli), resetErr)
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+// TestCleanupWaitSkipsFinishedVersion models owner recovery after a completed
+// cleanup: replaying its request must not clear newly established local readiness.
+func TestCleanupWaitSkipsFinishedVersion(t *testing.T) {
+	req := &pdpb.ReplicaCleanup{Version: 7, CleanupMetadata: true}
+	data, err := req.Marshal()
+	require.NoError(t, err)
+	wait := waitCleanupTiKV{afterCleanup: func(context.Context) error {
+		t.Fatal("finished cleanup was executed again")
+		return nil
+	}}
+	version, err := wait.checkAndWait(context.Background(), data, 7, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), version)
 }
 
 func TestIsSyncedReturnsTrueWhenAllCovered(t *testing.T) {

@@ -455,6 +455,10 @@ SPFresh vector indexes are not recoverable through table/schema recover or flash
 recover/flashback before submitting the DDL job, and keep the schema-recover checks in both the preloaded-table
 and load-on-execute paths.
 
+Physical-replication activation must discard source-origin TiFlash readiness before acknowledging PD's metadata cleanup. `pkdb_activation_maintenance.go` gives this operation an exclusive owner maintenance window: cancel/join the ordinary scheduler and workers, explicitly execute only marked internal unavailability jobs, then rebuild normal dispatch. The owner lifetime is independent of the scheduler child context, so quiescing workers does not cancel the cleanup that requested it. Owner retirement cancels the full lifetime and joins waiters before final teardown; a retired owner must never restart dispatch.
+
+`pkdb_tiflash_activation.go` retains canonical DDL transactions, version/MDL synchronization and history, but does not queue-wait behind user-paused work. Durable marked jobs are completed first on retry, including a metadata commit whose schema sync was interrupted. Clear logical readiness and every available partition ID, including partial and old/adding partitions; retain replica counts/location labels. Inherited positive readiness notifications in the job table are rewritten to unavailable without changing their pause/admin/progress state, so later user resumption cannot validate source-only replicas. Ordinary user-paused jobs remain paused. Never add a global same-table dependency exemption or silently resume user work. The work scales with inherited readiness, plus scheduler quiescence/restart. `CHANGE SOURCE` and planned switchover still skip this reset while the authoritative standby flag is set. Upgrade every SQL node before activation so an older owner cannot bypass this protocol.
+
 ### 7.5 Resource Group Quotas
 
 `MIN_RU_PER_SEC` is persisted in `ResourceGroupSettings`. `ResourceGroupArgs` separately persists whether

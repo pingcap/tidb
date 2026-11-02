@@ -93,7 +93,8 @@ type ownerListener struct {
 	jobSubmitter *JobSubmitter
 	ddlExecutor  *executor
 
-	scheduler *jobScheduler
+	pkdbOwnerCancel context.CancelCauseFunc
+	pkdbMaintenance *pkdbActivationMaintenance
 
 	unsafeDestroyMgr  *unsafeDestroyMgr
 	logReplJobManager *tidbWaitJobManager
@@ -103,28 +104,12 @@ var _ owner.Listener = (*ownerListener)(nil)
 
 func (l *ownerListener) OnBecomeOwner() {
 	ctx, cancelFunc := context.WithCancelCause(l.ddl.ddlCtx.ctx)
-	sysTblMgr := systable.NewManager(l.ddl.sessPool)
-	l.scheduler = &jobScheduler{
-		schCtx:            ctx,
-		cancel:            cancelFunc,
-		runningJobs:       newRunningJobs(),
-		sysTblMgr:         sysTblMgr,
-		schemaLoader:      l.ddl.schemaLoader,
-		minJobIDRefresher: l.ddl.minJobIDRefresher,
-		unSyncedTracker:   newUnSyncedJobTracker(),
-		schemaVerMgr:      newSchemaVersionManager(l.ddl.store),
-		schemaVerSyncer:   l.ddl.schemaVerSyncer,
-		eventPublishStore: l.ddl.eventPublishStore,
-
-		ddlCtx:         l.ddl.ddlCtx,
-		ddlJobNotifyCh: l.jobSubmitter.ddlJobNotifyCh,
-		sessPool:       l.ddl.sessPool,
-		delRangeMgr:    l.ddl.delRangeMgr,
-
-		ddlJobDoneChMap: l.ddlExecutor.ddlJobDoneChMap,
-	}
+	l.pkdbOwnerCancel = cancelFunc
+	scheduler := l.pkdbNewScheduler(ctx)
 	l.ddl.reorgCtx.setOwnerTS(time.Now().Unix())
-	l.scheduler.start()
+	scheduler.start()
+	l.pkdbMaintenance = newPkdbActivationMaintenance(ctx, scheduler, l.pkdbNewScheduler)
+	l.ddl.pkdbActivation.Store(l.pkdbMaintenance)
 	l.unsafeDestroyMgr = newUnsafeDestroyMgr(
 		ctx,
 		l.ddl.sessPool,
@@ -138,6 +123,7 @@ func (l *ownerListener) OnBecomeOwner() {
 			ctx,
 			l.ddl.store,
 			l.ddl.logReplEtcdCli,
+			l.ddl.pkdbInvalidateTiFlashAvailability,
 		)
 		l.logReplJobManager.start()
 	}
@@ -146,15 +132,18 @@ func (l *ownerListener) OnBecomeOwner() {
 }
 
 func (l *ownerListener) OnRetireOwner() {
-	if l.scheduler == nil {
+	if l.pkdbMaintenance == nil {
 		return
 	}
-	l.scheduler.close()
-	// rely on scheduler's close to cancel the context of unsafeDestroyMgr
-	l.unsafeDestroyMgr.close()
+	// Maintenance can stop the scheduler without retiring this owner. Cancel
+	// the owner lifetime first, then join its waiters before closing workers.
+	l.pkdbOwnerCancel(dbterror.ErrNotOwner)
 	if l.logReplJobManager != nil {
 		l.logReplJobManager.close()
 	}
+	l.pkdbMaintenance.close()
+	l.unsafeDestroyMgr.close()
+	l.ddl.pkdbActivation.CompareAndSwap(l.pkdbMaintenance, nil)
 }
 
 // jobScheduler is used to schedule the DDL jobs, it's only run on the DDL owner.

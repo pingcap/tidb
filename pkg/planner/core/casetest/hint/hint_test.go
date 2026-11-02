@@ -17,11 +17,13 @@ package hint
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	pkdbrepl "github.com/pingcap/tidb/pkg/domain/pkdb_repl"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -30,7 +32,57 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/pd/client/constants"
+	"go.etcd.io/etcd/tests/v3/integration"
 )
+
+// TestStandbyReadFromStorageHint starts with available source TiFlash metadata,
+// enables the real standby role, and verifies that storage/index hints cannot
+// restore a TiFlash path. TiFlash-only isolation must still fail immediately.
+func TestStandbyReadFromStorageHint(t *testing.T) {
+	integration.BeforeTestExternal(t)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+	cli := cluster.RandClient()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table standby_hint_t(a int, b int, key ia(a))")
+	testkit.SetTiFlashReplica(t, dom, "test", "standby_hint_t")
+	query := "explain format='brief' select /*+ read_from_storage(tiflash[standby_hint_t]) */ count(*) from standby_hint_t"
+	plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(query).Rows()), "\n")
+	require.Contains(t, plan, "tiflash", "fixture must admit TiFlash before standby filtering")
+
+	_, err := cli.Put(ctx, constants.PkdbEtcdStandbyModeKey, "1")
+	require.NoError(t, err)
+	pkdbrepl.InitStandby(ctx, cli)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pkdbrepl.WatchStandby(ctx, cli)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	require.True(t, pkdbrepl.IsStandbyMode())
+
+	for _, sql := range []string{
+		query,
+		"explain format='brief' select /*+ read_from_storage(tiflash[standby_hint_t]) use_index(standby_hint_t, ia) */ a from standby_hint_t where a > 1",
+	} {
+		// Both a storage hint and its combination with an index hint must keep
+		// an executable row-store plan despite the copied available replica.
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(sql).Rows()), "\n")
+		require.NotContains(t, plan, "tiflash")
+		require.Contains(t, plan, "tikv")
+	}
+	tk.MustExec("set tidb_isolation_read_engines='tiflash'")
+	require.ErrorContains(t, tk.ExecToErr(query), "No access path")
+}
 
 func TestReadFromStorageHint(t *testing.T) {
 	store := testkit.CreateMockStore(t)
