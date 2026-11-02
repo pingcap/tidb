@@ -150,3 +150,20 @@ FM_RET FM_CPC_ECCVerify(FM_HANDLE hDev, FM_U32 u32Alg, FM_HKEY hKey, FM_ECC_Publ
 {
 	return 0;
 }
+
+FM_U32 FM_CPC_HMAC_INIT_Ctx(FM_HANDLE hDev, FM_U32 u32KeyID, FM_U8 *symkey, FM_U32 symkeylen, FM_U8 *u8K0opad, PFM_CPC_SM3_CTX pSM3Ctx)
+{
+	return 0;
+}
+
+FM_U32 FM_CPC_HMAC_UPDATE_Ctx(FM_HANDLE hDev, FM_U8 *pu8InBuf, FM_U32 u32InLen, PFM_CPC_SM3_CTX pSM3Ctx)
+{
+	return 0;
+}
+
+FM_U32 FM_CPC_HMAC_FINAL_Ctx(FM_HANDLE hDev, FM_U8 *u8K0opad, PFM_CPC_SM3_CTX pSM3Ctx, FM_U8 *pu8HashBuf, FM_U32 *pu32HashLen)
+{
+	memset(pu8HashBuf, 0x5a, 32);
+	*pu32HashLen = 32;
+	return 0;
+}

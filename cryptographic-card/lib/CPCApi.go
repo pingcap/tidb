@@ -124,9 +124,34 @@ int ecc_verify(FM_HANDLE g_hDev, char *data, char *sign) {
 	FM_U32 u32Alg = FM_ALG_SM2_1;
     return pkdb_FM_CPC_ECCVerify(g_hDev, u32Alg, 0, NULL, data, 32, &to_verify);
 }
+
+// One-shot HMAC-SM3 with a host key. The context-based API avoids the
+// device-global state of the older FM_CPC_HMAC_INIT interface.
+int fm_cpc_hmac_sm3(FM_HANDLE hDev, unsigned char *key, unsigned int keyLen,
+		unsigned char *data, unsigned int dataLen, unsigned char *out,
+		unsigned int *outLen) {
+	FM_CPC_SM3_CTX ctx;
+	FM_U8 k0opad[64];
+
+	memset(&ctx, 0, sizeof(ctx));
+	memset(k0opad, 0, sizeof(k0opad));
+	FM_U32 rv = pkdb_FM_CPC_HMAC_INIT_Ctx(hDev, (FM_U32)(FM_UP)FM_HKEY_FROM_HOST,
+		key, keyLen, k0opad, &ctx);
+	if (rv != 0) {
+		return (int)rv;
+	}
+	if (dataLen > 0) {
+		rv = pkdb_FM_CPC_HMAC_UPDATE_Ctx(hDev, data, dataLen, &ctx);
+		if (rv != 0) {
+			return (int)rv;
+		}
+	}
+	return (int)pkdb_FM_CPC_HMAC_FINAL_Ctx(hDev, k0opad, &ctx, out, outLen);
+}
 */
 import "C"
 import (
+	"math"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -288,6 +313,45 @@ func FMCPCWriteFileAtRoot(phDevice unsafe.Pointer, fileName string, data []byte)
 		return errors.Errorf("FM_CPC_FILE_WriteFile error, rv = %x\n", res)
 	}
 	return nil
+}
+
+// HMACSM3BlockSize is the block size of SM3 and the largest host key accepted
+// by the card's HMAC implementation. Longer keys must be hashed first.
+const HMACSM3BlockSize = 64
+
+// cBytesOrZero returns a C buffer of at least one byte so empty input is never
+// passed to the vendor library as a NULL pointer.
+func cBytesOrZero(data []byte) unsafe.Pointer {
+	if len(data) == 0 {
+		return C.calloc(1, 1)
+	}
+	return C.CBytes(data)
+}
+
+// FMCPCHMACSM3 computes HMAC-SM3 with a host key on the CPC device.
+func FMCPCHMACSM3(phDevice unsafe.Pointer, key []byte, data []byte) ([]byte, error) {
+	if len(key) > HMACSM3BlockSize {
+		return nil, errors.Errorf("FM_CPC_HMAC key length %d exceeds %d bytes", len(key), HMACSM3BlockSize)
+	}
+	if uint64(len(data)) > math.MaxUint32 {
+		return nil, errors.Errorf("FM_CPC_HMAC data length %d exceeds %d bytes", len(data), uint64(math.MaxUint32))
+	}
+	ckey := cBytesOrZero(key)
+	defer C.free(ckey)
+	cdata := cBytesOrZero(data)
+	defer C.free(cdata)
+
+	out := make([]byte, 64)
+	outLen := C.uint(len(out))
+	res := C.fm_cpc_hmac_sm3(phDevice, (*C.uchar)(ckey), C.uint(len(key)),
+		(*C.uchar)(cdata), C.uint(len(data)), (*C.uchar)(unsafe.Pointer(&out[0])), &outLen)
+	if res != 0 {
+		return nil, errors.Errorf("FM_CPC_HMAC error, rv = %x", res)
+	}
+	if outLen > C.uint(len(out)) {
+		return nil, errors.Errorf("FM_CPC_HMAC returned invalid length %d", outLen)
+	}
+	return out[:outLen], nil
 }
 
 func FMCPCECCVerify(phDevice unsafe.Pointer, data []byte, sign []byte) error {

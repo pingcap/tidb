@@ -1,0 +1,27 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "smcrypto",
+    srcs = ["hmac.go"],
+    importpath = "github.com/pingcap/tidb/pkg/util/smcrypto",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//cryptographic-card/lib",
+        "//pkg/config",
+        "//pkg/util/encryption-self-check",
+        "@com_github_emmansun_gmsm//sm3",
+    ],
+)
+
+go_test(
+    name = "smcrypto_test",
+    srcs = [
+        "hmac_linux_arm64_test.go",
+        "hmac_test.go",
+    ],
+    embed = [":smcrypto"],
+    deps = [
+        "//pkg/config",
+        "@com_github_stretchr_testify//require",
+    ],
+)

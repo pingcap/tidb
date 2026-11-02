@@ -51,5 +51,8 @@ FM_RET pkdb_FM_CPC_ExportKey(FM_HANDLE hDev, FM_HKEY hKey, FM_U8 *pu8Key, FM_U32
 FM_RET pkdb_FM_CPC_FILE_ReadFile(FM_HANDLE hDev, FM_S8 *ps8DirName, FM_S8 *ps8FileName, FM_U32 u32Offset, FM_U32 u32Size, FM_U8 *pu8Buf);
 FM_RET pkdb_FM_CPC_FILE_WriteFile(FM_HANDLE hDev, FM_S8 *ps8DirName, FM_S8 *ps8FileName, FM_U32 u32Offset, FM_U32 u32Size, FM_U8 *pu8Buf);
 FM_RET pkdb_FM_CPC_ECCVerify(FM_HANDLE hDev, FM_U32 u32Alg, FM_HKEY hKey, FM_ECC_PublicKey *pPubkey, FM_U8 *pu8InBuf, FM_U32 u32InLen, FM_ECC_Signature *pSignature);
+FM_U32 pkdb_FM_CPC_HMAC_INIT_Ctx(FM_HANDLE hDev, FM_U32 u32KeyID, FM_U8 *symkey, FM_U32 symkeylen, FM_U8 *u8K0opad, PFM_CPC_SM3_CTX pSM3Ctx);
+FM_U32 pkdb_FM_CPC_HMAC_UPDATE_Ctx(FM_HANDLE hDev, FM_U8 *pu8InBuf, FM_U32 u32InLen, PFM_CPC_SM3_CTX pSM3Ctx);
+FM_U32 pkdb_FM_CPC_HMAC_FINAL_Ctx(FM_HANDLE hDev, FM_U8 *u8K0opad, PFM_CPC_SM3_CTX pSM3Ctx, FM_U8 *pu8HashBuf, FM_U32 *pu32HashLen);
 
 #endif

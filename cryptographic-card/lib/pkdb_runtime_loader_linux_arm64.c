@@ -46,6 +46,9 @@ struct crypto_api {
 	__typeof__(FM_CPC_FILE_ReadFile) *FM_CPC_FILE_ReadFile;
 	__typeof__(FM_CPC_FILE_WriteFile) *FM_CPC_FILE_WriteFile;
 	__typeof__(FM_CPC_ECCVerify) *FM_CPC_ECCVerify;
+	__typeof__(FM_CPC_HMAC_INIT_Ctx) *FM_CPC_HMAC_INIT_Ctx;
+	__typeof__(FM_CPC_HMAC_UPDATE_Ctx) *FM_CPC_HMAC_UPDATE_Ctx;
+	__typeof__(FM_CPC_HMAC_FINAL_Ctx) *FM_CPC_HMAC_FINAL_Ctx;
 };
 
 static struct crypto_api api;
@@ -101,6 +104,9 @@ int pkdb_crypto_load(const char *sdf_path, const char *cpc_path, char *error, si
 	RESOLVE(cpc, FM_CPC_FILE_ReadFile);
 	RESOLVE(cpc, FM_CPC_FILE_WriteFile);
 	RESOLVE(cpc, FM_CPC_ECCVerify);
+	RESOLVE(cpc, FM_CPC_HMAC_INIT_Ctx);
+	RESOLVE(cpc, FM_CPC_HMAC_UPDATE_Ctx);
+	RESOLVE(cpc, FM_CPC_HMAC_FINAL_Ctx);
 	api = candidate;
 	/* Retain both dlopen references until process exit. SDK code and state must
 	 * remain valid while any device or session handle may be in use. */
@@ -259,4 +265,22 @@ FM_RET pkdb_FM_CPC_ECCVerify(FM_HANDLE hDev, FM_U32 u32Alg, FM_HKEY hKey, FM_ECC
 {
 	if (api.FM_CPC_ECCVerify == NULL) return (FM_RET)-1;
 	return api.FM_CPC_ECCVerify(hDev, u32Alg, hKey, pPubkey, pu8InBuf, u32InLen, pSignature);
+}
+
+FM_U32 pkdb_FM_CPC_HMAC_INIT_Ctx(FM_HANDLE hDev, FM_U32 u32KeyID, FM_U8 *symkey, FM_U32 symkeylen, FM_U8 *u8K0opad, PFM_CPC_SM3_CTX pSM3Ctx)
+{
+	if (api.FM_CPC_HMAC_INIT_Ctx == NULL) return (FM_U32)-1;
+	return api.FM_CPC_HMAC_INIT_Ctx(hDev, u32KeyID, symkey, symkeylen, u8K0opad, pSM3Ctx);
+}
+
+FM_U32 pkdb_FM_CPC_HMAC_UPDATE_Ctx(FM_HANDLE hDev, FM_U8 *pu8InBuf, FM_U32 u32InLen, PFM_CPC_SM3_CTX pSM3Ctx)
+{
+	if (api.FM_CPC_HMAC_UPDATE_Ctx == NULL) return (FM_U32)-1;
+	return api.FM_CPC_HMAC_UPDATE_Ctx(hDev, pu8InBuf, u32InLen, pSM3Ctx);
+}
+
+FM_U32 pkdb_FM_CPC_HMAC_FINAL_Ctx(FM_HANDLE hDev, FM_U8 *u8K0opad, PFM_CPC_SM3_CTX pSM3Ctx, FM_U8 *pu8HashBuf, FM_U32 *pu32HashLen)
+{
+	if (api.FM_CPC_HMAC_FINAL_Ctx == NULL) return (FM_U32)-1;
+	return api.FM_CPC_HMAC_FINAL_Ctx(hDev, u8K0opad, pSM3Ctx, pu8HashBuf, pu32HashLen);
 }
