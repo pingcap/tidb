@@ -5,7 +5,7 @@ go 1.25.8
 require (
 	cloud.google.com/go/kms v1.26.0
 	cloud.google.com/go/storage v1.56.0
-	git.pingcap.net/pingkai/semver v0.0.0-20260320082102-7fbb8a3de855
+	git.pingcap.cn/pingkai/semver v0.0.0-20261102040323-6c09c65d8df1
 	gitee.com/Trisia/gotlcp v1.4.6-0.20260710094118-5a46238ae8df
 	gitee.com/joccau/orc v0.0.0-20231201065950-efbd25e5a1f1
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.21.0
@@ -363,9 +363,12 @@ replace (
 )
 
 replace (
-	github.com/pingcap/kvproto => git.pingcap.net/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c
-	github.com/tikv/client-go/v2 => git.pingcap.net/pingkai/client-go/v2 v2.0.8-0.20260928012458-64dbb7e34ff2
-	github.com/tikv/pd/client => git.pingcap.net/pingkai/pd/client v0.0.0-20260901100039-f0e5aa3c5335
+	github.com/pingcap/kvproto => git.pingcap.cn/pingkai/kvproto v0.0.0-20260629085803-8a1f60f74a7c
+	github.com/tikv/client-go/v2 => git.pingcap.cn/pingkai/client-go/v2 v2.0.8-0.20260928012458-64dbb7e34ff2
+	github.com/tikv/pd/client => git.pingcap.cn/pingkai/pd/client v0.0.0-20260901100039-f0e5aa3c5335
 )
 
-replace github.com/ihciah/rust2go => git.pingcap.net/pingkai/rust2go v0.0.0-20260116050154-68094297cea8
+replace github.com/ihciah/rust2go => git.pingcap.cn/pingkai/rust2go v0.0.0-20260116050154-68094297cea8
+
+// Keep the module path used by the release client-go while fetching from the new host.
+replace git.pingcap.net/pingkai/tigateway => git.pingcap.cn/pingkai/tigateway v0.0.0-20260122130635-3c63f1ad0439
