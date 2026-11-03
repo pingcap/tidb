@@ -511,6 +511,9 @@ func LoadTLSCertificates(ca, key, cert string, autoTLS bool, rsaKeySize int) (tl
 		err = errors.Trace(err)
 		return
 	}
+	if err = checkTLSKeyStrength(tlsCert); err != nil {
+		return
+	}
 
 	requireTLS := tlsutil.RequireSecureTransport.Load()
 

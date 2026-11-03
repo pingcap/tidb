@@ -389,6 +389,10 @@ func GetKeySM3(data string) (string, error) {
 
 // CheckSM4EncryptionAndDecryption check encryption and decryption using by sm4.
 func CheckSM4EncryptionAndDecryption() error {
+	if config.InsecureAlgorithmsDisabled() {
+		logutil.BgLogger().Info("Skipping SM4 ECB self-test because security.disable-insecure-algorithms is enabled")
+		return nil
+	}
 	cdcDev, err := openCPCDevice()
 	if err != nil {
 		logutil.BgLogger().Error("OpenCpCDev failed,", zap.Error(err))

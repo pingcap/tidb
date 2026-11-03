@@ -764,6 +764,8 @@ type Security struct {
 	EnableWhiteListPlugin bool `toml:"enable-whitelist-plugin" json:"enable-whitelist-plugin"`
 	// TidbEnableDutySeparationMode indicates if enable the mode of duty separation.
 	TidbEnableDutySeparationMode bool `toml:"tidb-enable-duty-separation-mode" json:"tidb-enable-duty-separation-mode"`
+	// DisableInsecureAlgorithms disables legacy cryptographic algorithms.
+	DisableInsecureAlgorithms bool `toml:"disable-insecure-algorithms" json:"disable-insecure-algorithms"`
 	// SMCrypto configures the optional commercial cryptography backend.
 	SMCrypto SMCrypto `toml:"sm-crypto" json:"sm-crypto"`
 	// TLCP config
@@ -1513,6 +1515,9 @@ func (c *Config) Load(confFile string) error {
 // Valid checks if this config is valid.
 func (c *Config) Valid() error {
 	if err := c.Security.SMCrypto.Valid(); err != nil {
+		return err
+	}
+	if err := c.Security.ValidCryptoAlgorithms(); err != nil {
 		return err
 	}
 	if c.Log.EnableErrorStack == c.Log.DisableErrorStack && c.Log.EnableErrorStack != nbUnset {

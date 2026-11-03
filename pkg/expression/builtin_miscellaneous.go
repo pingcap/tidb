@@ -1585,6 +1585,9 @@ func (c *vitessHashFunctionClass) getFunction(ctx BuildContext, args []Expressio
 	if err := c.verifyArgs(args); err != nil {
 		return nil, err
 	}
+	if err := checkInsecureCryptoAlgorithm(); err != nil {
+		return nil, err
+	}
 	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETInt, types.ETInt)
 	if err != nil {
 		return nil, err
@@ -1844,14 +1847,17 @@ func (b *builtinTidbShardSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalInt evals tidb_shard(int64).
+// evalInt evaluates the integer TIDB_SHARD implementation. Its result changes
+// when security.disable-insecure-algorithms is enabled.
 func (b *builtinTidbShardSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
 	shardKeyInt, isNull, err := b.args[0].EvalInt(ctx, row)
 	if isNull || err != nil {
 		return 0, true, err
 	}
 	var hashed uint64
-	if hashed, err = vitess.HashUint64(uint64(shardKeyInt)); err != nil {
+	if config.InsecureAlgorithmsDisabled() {
+		hashed = secureShardHashUint64(uint64(shardKeyInt))
+	} else if hashed, err = vitess.HashUint64(uint64(shardKeyInt)); err != nil {
 		return 0, true, err
 	}
 	hashed = hashed % tidbShardBucketCount

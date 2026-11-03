@@ -183,6 +183,10 @@ max-backups = 0
 compression = ""
 
 [security]
+
+# WARNING: enabling this changes integer TIDB_SHARD output and is not
+# compatible with historical TIDB_SHARD behavior or persisted shard indexes.
+# disable-insecure-algorithms = false
 # Path of file that contains list of trusted SSL CAs for connection with mysql client.
 ssl-ca = ""
 

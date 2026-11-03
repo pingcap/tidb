@@ -130,6 +130,11 @@ func (c *aesDecryptFunctionClass) getFunction(ctx BuildContext, args []Expressio
 	if !exists {
 		return nil, errors.Errorf("unsupported block encryption mode - %v", blockMode)
 	}
+	if mode.modeName == "ecb" {
+		if err := checkInsecureCryptoAlgorithm(); err != nil {
+			return nil, err
+		}
+	}
 	if mode.ivRequired {
 		if len(args) != 3 {
 			return nil, ErrIncorrectParameterCount.GenWithStackByArgs("aes_decrypt")
@@ -264,6 +269,11 @@ func (c *aesEncryptFunctionClass) getFunction(ctx BuildContext, args []Expressio
 	mode, exists := aesModes[strings.ToLower(blockMode)]
 	if !exists {
 		return nil, errors.Errorf("unsupported block encryption mode - %v", blockMode)
+	}
+	if mode.modeName == "ecb" {
+		if err := checkInsecureCryptoAlgorithm(); err != nil {
+			return nil, err
+		}
 	}
 	if mode.ivRequired {
 		if len(args) != 3 {
@@ -618,6 +628,9 @@ func (c *md5FunctionClass) getFunction(ctx BuildContext, args []Expression) (bui
 	if err := c.verifyArgs(args); err != nil {
 		return nil, err
 	}
+	if err := checkInsecureCryptoAlgorithm(); err != nil {
+		return nil, err
+	}
 	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, types.ETString)
 	if err != nil {
 		return nil, err
@@ -663,6 +676,9 @@ type sha1FunctionClass struct {
 
 func (c *sha1FunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
 	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	if err := checkInsecureCryptoAlgorithm(); err != nil {
 		return nil, err
 	}
 	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, types.ETString)

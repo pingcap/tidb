@@ -1227,6 +1227,11 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		if spec.AuthOpt != nil && spec.AuthOpt.AuthPlugin != "" {
 			authPlugin = spec.AuthOpt.AuthPlugin
 		}
+		if !s.IsCreateRole {
+			if err := ensureAuthPluginAllowed(authPlugin); err != nil {
+				return err
+			}
+		}
 		if !s.IsCreateRole && spec.AuthOpt != nil && spec.AuthOpt.ByAuthString && mysql.IsAuthPluginClearText(authPlugin) {
 			if err := pwdValidator.ValidatePasswordNotSameAsUserName(spec.User.Username, spec.AuthOpt.AuthString); err != nil {
 				return err
@@ -1911,6 +1916,9 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			fields = append(fields, alterField{"password_last_changed=current_timestamp()", nil})
 			if spec.AuthOpt.AuthPlugin == "" {
 				spec.AuthOpt.AuthPlugin = currentAuthPlugin
+			}
+			if err := ensureAuthPluginAllowed(spec.AuthOpt.AuthPlugin); err != nil {
+				return err
 			}
 			extensions, err := extension.GetExtensions()
 			if err != nil {

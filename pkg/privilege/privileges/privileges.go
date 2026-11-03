@@ -27,6 +27,7 @@ import (
 
 	jwtRepo "github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/lestrrat-go/jwx/v2/jwt/openid"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -718,6 +719,9 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 		return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 	}
 
+	if record.AuthPlugin == mysql.AuthNativePassword && config.InsecureAlgorithmsDisabled() {
+		return info, fmt.Errorf("mysql_native_password uses SHA-1 and is disabled by security.disable-insecure-algorithms; migrate this account to caching_sha2_password or tidb_sm3_password")
+	}
 	globalPriv := mysqlPriv.matchGlobalPriv(authUser, authHost)
 	if globalPriv != nil {
 		if !p.checkSSL(globalPriv, sessionVars.TLSConnectionState) {
