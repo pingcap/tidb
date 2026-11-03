@@ -345,6 +345,47 @@ func TestInFunc(t *testing.T) {
 	require.Equal(t, int64(1), chk2.Column(0).GetInt64(0))
 }
 
+func TestInIntegerConstantSignednessCollisions(t *testing.T) {
+	ctx := createContext(t)
+	for _, bits := range []int64{-1, -2, 7} {
+		for _, reverse := range []bool{false, true} {
+			for _, withNull := range []bool{false, true} {
+				constants := []any{bits, uint64(bits), bits}
+				if reverse {
+					constants = []any{uint64(bits), bits, uint64(bits)}
+				}
+				if withNull {
+					constants = append(constants, nil)
+				}
+				for _, target := range []any{bits, uint64(bits), int64(0), nil} {
+					args := append([]any{target}, constants...)
+					fn, err := funcs[ast.In].getFunction(ctx, datumsToConstants(types.MakeDatums(args...)))
+					require.NoError(t, err)
+					wantNull := target == nil || (target == int64(0) && withNull)
+					want := int64(1)
+					if target == int64(0) {
+						want = 0
+					}
+					result, err := evalBuiltinFunc(fn, ctx, chunk.Row{})
+					require.NoError(t, err)
+					require.Equalf(t, wantNull, result.IsNull(), "args=%v", args)
+					if !wantNull {
+						require.Equalf(t, want, result.GetInt64(), "args=%v", args)
+					}
+					input := chunk.NewChunkWithCapacity(nil, 1)
+					input.SetNumVirtualRows(1)
+					output := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 1)
+					require.NoError(t, vecEvalType(ctx, fn, types.ETInt, input, output.Column(0)))
+					require.Equalf(t, wantNull, output.Column(0).IsNull(0), "vector args=%v", args)
+					if !wantNull {
+						require.Equalf(t, want, output.Column(0).GetInt64(0), "vector args=%v", args)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestGetParam(t *testing.T) {
 	ctx := createContext(t)
 	params := []types.Datum{
