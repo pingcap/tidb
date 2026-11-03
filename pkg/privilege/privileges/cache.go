@@ -1054,7 +1054,7 @@ func (p *immutable) decodeUserTableRow(row chunk.Row, fs []*resolve.ResultField)
 				return err
 			}
 			value.FailedLoginAttempts = passwordLocking.FailedLoginAttempts
-			value.PasswordLockTimeDays = passwordLocking.PasswordLockTimeDays
+			value.PasswordLockSecs = passwordLocking.PasswordLockSecs
 			value.FailedLoginCount = passwordLocking.FailedLoginCount
 			value.AutoLockedLastChanged = passwordLocking.AutoLockedLastChanged
 			value.AutoAccountLocked = passwordLocking.AutoAccountLocked
