@@ -222,11 +222,21 @@ type baseInSig struct {
 	// If a field does not meet these requirements, set SafeToShareAcrossSession to false.
 }
 
+// inIntHashKey preserves mathematical integer equality, not just the i64 bit pattern.
+// Nonnegative signed and unsigned values are equivalent; negative bit patterns are not.
+type inIntHashKey struct {
+	value    int64
+	unsigned bool
+}
+
+func makeInIntHashKey(value int64, unsigned bool) inIntHashKey {
+	return inIntHashKey{value: value, unsigned: value < 0 && unsigned}
+}
+
 // builtinInIntSig see https://dev.mysql.com/doc/refman/5.7/en/comparison-operators.html#function_in
 type builtinInIntSig struct {
 	baseInSig
-	// the bool value in the map is used to identify whether the constant stored in key is signed or unsigned
-	hashSet map[int64]bool
+	hashSet map[inIntHashKey]struct{}
 
 	// NOTE: Any new fields added here must be thread-safe or immutable during execution,
 	// as this expression may be shared across sessions.
@@ -235,7 +245,7 @@ type builtinInIntSig struct {
 
 func (b *builtinInIntSig) buildHashMapForConstArgs(ctx BuildContext) error {
 	b.nonConstArgsIdx = make([]int, 0)
-	b.hashSet = make(map[int64]bool, len(b.args)-1)
+	b.hashSet = make(map[inIntHashKey]struct{}, len(b.args)-1)
 
 	// Keep track of unique args count for in-place modification
 	uniqueArgCount := 1 // Start with 1 for the first arg (value to check)
@@ -257,9 +267,10 @@ func (b *builtinInIntSig) buildHashMapForConstArgs(ctx BuildContext) error {
 				}
 				continue
 			}
-			// Only keep this arg if value wasn't seen before
-			if _, exists := b.hashSet[val]; !exists {
-				b.hashSet[val] = mysql.HasUnsignedFlag(b.args[i].GetType(ctx.GetEvalCtx()).GetFlag())
+			// Only prune constants that represent the same mathematical integer.
+			key := makeInIntHashKey(val, mysql.HasUnsignedFlag(b.args[i].GetType(ctx.GetEvalCtx()).GetFlag()))
+			if _, exists := b.hashSet[key]; !exists {
+				b.hashSet[key] = struct{}{}
 				b.args[uniqueArgCount] = b.args[i]
 				uniqueArgCount++
 			}
@@ -295,13 +306,8 @@ func (b *builtinInIntSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, 
 
 	args := b.args[1:]
 	if len(b.hashSet) != 0 {
-		if isUnsigned, ok := b.hashSet[arg0]; ok {
-			if (isUnsigned0 && isUnsigned) || (!isUnsigned0 && !isUnsigned) {
-				return 1, false, nil
-			}
-			if arg0 >= 0 {
-				return 1, false, nil
-			}
+		if _, ok := b.hashSet[makeInIntHashKey(arg0, isUnsigned0)]; ok {
+			return 1, false, nil
 		}
 		args = make([]Expression, 0, len(b.nonConstArgsIdx))
 		for _, i := range b.nonConstArgsIdx {

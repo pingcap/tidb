@@ -63,15 +63,9 @@ func (b *builtinInIntSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result
 				continue
 			}
 			arg0 := args0[i]
-			if isUnsigned, ok := b.hashSet[arg0]; ok {
-				if (isUnsigned0 && isUnsigned) || (!isUnsigned0 && !isUnsigned) {
-					r64s[i] = 1
-					result.SetNull(i, false)
-				}
-				if arg0 >= 0 {
-					r64s[i] = 1
-					result.SetNull(i, false)
-				}
+			if _, ok := b.hashSet[makeInIntHashKey(arg0, isUnsigned0)]; ok {
+				r64s[i] = 1
+				result.SetNull(i, false)
 			}
 		}
 		args = make([]Expression, 0, len(b.nonConstArgsIdx))
