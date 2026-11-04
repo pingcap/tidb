@@ -1,10 +1,11 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "encryption-self-check",
     srcs = [
         "encryption_self_check.go",
         "pkdb_sm_crypto.go",
+        "pkdb_kat.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/util/encryption-self-check",
     visibility = ["//visibility:public"],
@@ -15,5 +16,16 @@ go_library(
         "//pkg/util/logutil",
         "@com_github_trisia_randomness//:randomness",
         "@org_uber_go_zap//:zap",
+    ],
+)
+
+go_test(
+    name = "encryption_self_check_test",
+    srcs = ["pkdb_kat_test.go"],
+    embed = [":encryption-self-check"],
+    deps = [
+        "//cryptographic-card/lib",
+        "@com_github_emmansun_gmsm//sm2",
+        "@com_github_stretchr_testify//require",
     ],
 )

@@ -32,14 +32,25 @@ import (
 // process lifetime. The card supports multithreaded use of a handle, but not
 // concurrent OpenDevice and CloseDevice calls, so all callers share this one
 // handle. Library loading stays retryable because LoadSMCrypto runs first, but
-// a failed device open is cached until the process restarts.
-var openHardwareDevice = sync.OnceValues(func() (unsafe.Pointer, error) {
+// failed device opens remain retryable.
+var hardwareDevice struct {
+	sync.Mutex
+	device unsafe.Pointer
+}
+
+func openHardwareDevice() (unsafe.Pointer, error) {
+	hardwareDevice.Lock()
+	defer hardwareDevice.Unlock()
+	if hardwareDevice.device != nil {
+		return hardwareDevice.device, nil
+	}
 	device, err := sdfapi.OpenCpCDev()
 	if err != nil {
 		return nil, fmt.Errorf("open crypto card: %w", err)
 	}
+	hardwareDevice.device = device
 	return device, nil
-})
+}
 
 // HMACSM3 returns the HMAC-SM3 digest of data under key.
 //

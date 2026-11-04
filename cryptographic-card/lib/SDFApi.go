@@ -263,6 +263,12 @@ func InitSM3Hash(phSession unsafe.Pointer, id uint, signerID string, pubkey stri
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not init sm4 hash")
 	}
+	if signerID == "" && pubkey == "" {
+		if rv := C.pkdb_SDF_HashInit(phSession, C.SGD_SM3, nil, nil, 0); rv != 0 {
+			return errors.Errorf("SDF_HashInit failed, rv = %x", rv)
+		}
+		return nil
+	}
 	cSignerID := C.CString(signerID)
 	cPubkey := C.CString(pubkey)
 	defer C.free(unsafe.Pointer(cSignerID))
@@ -299,15 +305,18 @@ func FinalSM3HASH(phSession unsafe.Pointer) (string, error) {
 	if phSession == nil {
 		return "", errors.Errorf("SDF session is nil, can not final sm4 hash")
 	}
-	var id uint
+	id := C.uint(256)
 	dataOut := C.newHashout()
 	if dataOut == nil {
 		return "", errors.Errorf("malloc memory failed")
 	}
 	defer C.free(unsafe.Pointer(dataOut))
-	res := C.pkdb_SDF_HashFinal(phSession, dataOut, (*C.uint)(unsafe.Pointer(&id)))
+	res := C.pkdb_SDF_HashFinal(phSession, dataOut, &id)
 	if res != 0 {
 		return "", errors.Errorf("error coder:%U,error info: SDF_HashUpdate failed", res)
+	}
+	if id != 32 {
+		return "", errors.Errorf("SDF_HashFinal returned invalid digest length %d", id)
 	}
 	resDat := C.GoStringN(C.tochar(dataOut), C.int(id))
 	return resDat, nil

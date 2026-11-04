@@ -128,6 +128,9 @@ FM_RET FM_CPC_Encrypt(FM_HANDLE hDev, FM_HKEY hKey, FM_U32 u32Alg, FM_U32 u32Wor
 
 FM_RET FM_CPC_Decrypt(FM_HANDLE hDev, FM_HKEY hKey, FM_U32 u32Alg, FM_U32 u32WorkMode, FM_U8 *pu8InBuf, FM_U32 u32InLen, FM_U8 *pu8OutBuf, FM_U32 *pu32OutLen, FM_U8 *pu8Key, FM_U32 u32KeyLen, FM_U8 *pu8IV, FM_U32 u32IVLen)
 {
+	if (*pu32OutLen < u32InLen) return -1;
+	memcpy(pu8OutBuf, pu8InBuf, u32InLen);
+	*pu32OutLen = u32InLen;
 	return 0;
 }
 

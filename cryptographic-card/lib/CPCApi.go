@@ -50,12 +50,14 @@ int sdf_encrypt(FM_HANDLE g_hDev,FM_U32 u32KeyID,FM_U32 u32Alg,FM_U32 u32WorkMod
 		}
 		return -1;
 	}
+	*out_len = modfiy_len;
 	int u32Ret = pkdb_FM_CPC_Encrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, encrypt_input,
         modfiy_len, (*output), out_len, uk, uk_len,
         au8I, au8I_len);
 	if (need_free) {
 		free(encrypt_input);
 	}
+	if (u32Ret == 0 && (*out_len < 0 || *out_len > modfiy_len)) return -2;
 	return u32Ret;
 }
 
@@ -87,13 +89,14 @@ int sdf_decrypt(FM_HANDLE g_hDev,FM_U32 u32KeyID,FM_U32 u32Alg,FM_U32 u32WorkMod
 		}
 		return -1;
 	}
+	*out_len = modfiy_len;
 	int u32Ret = pkdb_FM_CPC_Decrypt(g_hDev, (FM_HKEY)(FM_UP)u32KeyID, u32Alg, u32WorkMode, decrypt_input,
         modfiy_len, (*output), out_len, uk, uk_len,
         au8I, au8I_len);
 	if (need_free) {
 			free(decrypt_input);
 	}
-	*out_len = strlen(*output);
+	if (u32Ret == 0 && (*out_len < 0 || *out_len > modfiy_len)) return -2;
 	return u32Ret;
 }
 
@@ -203,7 +206,7 @@ func checkParameterLegality(algorithmType uint, workMode uint, pubkey []byte, IV
 }
 
 func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (string, error) {
-	var outdataLen int
+	var outdataLen C.int
 	err := checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
 	if err != nil {
 		return "", err
@@ -235,7 +238,7 @@ func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 }
 
 func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (string, error) {
-	var outdataLen int
+	var outdataLen C.int
 	err := checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
 	if err != nil {
 		return "", err

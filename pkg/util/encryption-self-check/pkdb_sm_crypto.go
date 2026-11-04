@@ -28,7 +28,7 @@ func SMCryptoEnabled() bool {
 	return config.GetGlobalConfig().Security.SMCrypto.Enabled
 }
 
-// LoadSMCrypto loads the selected backend on first use. Configuration validation
+// LoadSMCrypto loads and KAT-validates the selected backend on first use. Configuration validation
 // and server startup do not call this function. A disabled backend is a no-op.
 func LoadSMCrypto() error {
 	cfg := config.GetGlobalConfig().Security.SMCrypto
@@ -38,7 +38,10 @@ func LoadSMCrypto() error {
 	if err := cfg.Valid(); err != nil {
 		return err
 	}
-	return sdfapi.LoadLibraries(cfg.FisecCryptoCard.SDFLibraryPath, cfg.FisecCryptoCard.CPCLibraryPath)
+	if err := sdfapi.LoadLibraries(cfg.FisecCryptoCard.SDFLibraryPath, cfg.FisecCryptoCard.CPCLibraryPath); err != nil {
+		return err
+	}
+	return ensureKAT()
 }
 
 func openSDFDevice() (unsafe.Pointer, error) {
@@ -61,7 +64,7 @@ func openCPCDevice() (unsafe.Pointer, error) {
 	return sdfapi.OpenCpCDev()
 }
 
-// ProbeSMCrypto exercises both vendor APIs without self-test vectors or stored
+// ProbeSMCrypto requires the fixed KAT and exercises both APIs without stored
 // keys. It returns an empty string when disabled, otherwise 16 SDF random bytes
 // encoded as hex. Sessions and devices are closed even when an operation fails.
 func ProbeSMCrypto() (string, error) {

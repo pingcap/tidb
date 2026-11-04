@@ -88,6 +88,14 @@ func TestLoadLibrariesAndCallVendorAPIs(t *testing.T) {
 	require.NoError(t, CloseSDFDev(device))
 	cpcDevice, err := OpenCpCDev()
 	require.NoError(t, err)
+	// The mock FM_CPC_Decrypt copies its input to the output and reports the
+	// copied length, so the "plaintext" here equals the "ciphertext" on purpose.
+	// This asserts that the result is taken from the returned length rather than
+	// being cut off at an embedded NUL byte; it is not a test of SM4 itself.
+	binary := string([]byte{0, 1, 0, 2, 3, 0, 4, 5, 6, 7, 8, 9, 0, 10, 11, 0})
+	plain, err := FMCPCDecrypt(cpcDevice, FM_USE_IMPORT_KEY, FM_ALG_SM4, FM_ALGMODE_ECB, binary, make([]byte, 16), "")
+	require.NoError(t, err)
+	require.Equal(t, binary, plain)
 	digest, err := FMCPCHMACSM3(cpcDevice, []byte("key"), []byte("data"))
 	require.NoError(t, err)
 	require.Equal(t, bytes.Repeat([]byte{0x5a}, 32), digest)
