@@ -3877,7 +3877,7 @@
       {
         "SQL": "explain format = 'brief' SELECT SUM(profit) AS profit FROM sales GROUP BY year+2, year+profit WITH ROLLUP order by year+2; -- 8. order by item year+2 resolve to gby grouping expression",
         "Plan": [
-          "Projection 8000.00 root  Column#10",
+          "Projection 8000.00 root  Column#10->Column#11",
           "└─Sort 8000.00 root  Column#7",
           "  └─HashAgg 8000.00 root  group by:Column#15, Column#16, Column#17, funcs:sum(Column#14)->Column#10, funcs:firstrow(Column#15)->Column#7",
           "    └─Projection 10000.00 root  cast(test.sales.profit, decimal(10,0) BINARY)->Column#14, Column#7->Column#15, Column#8->Column#16, gid->Column#17",
@@ -3891,7 +3891,7 @@
       {
         "SQL": "explain format = 'brief' SELECT year+2, SUM(profit) AS profit FROM sales GROUP BY year+2, year+profit WITH ROLLUP order by year+2; -- 9. order by item year+2 resolve to select field",
         "Plan": [
-          "Projection 8000.00 root  Column#7->Column#11, Column#10",
+          "Projection 8000.00 root  Column#7->Column#11, Column#10->Column#12",
           "└─Sort 8000.00 root  Column#7",
           "  └─HashAgg 8000.00 root  group by:Column#16, Column#17, Column#18, funcs:sum(Column#15)->Column#10, funcs:firstrow(Column#16)->Column#7",
           "    └─Projection 10000.00 root  cast(test.sales.profit, decimal(10,0) BINARY)->Column#15, Column#7->Column#16, Column#8->Column#17, gid->Column#18",
@@ -3905,7 +3905,7 @@
       {
         "SQL": "explain format = 'brief' SELECT year+2 as y, SUM(profit) as profit FROM sales GROUP BY year+2, year+profit WITH ROLLUP having y > 2002 order by year+2, profit; -- 10. having (year+2) shouldn't be pushed down",
         "Plan": [
-          "Projection 6400.00 root  Column#7, Column#10",
+          "Projection 6400.00 root  Column#7->Column#11, Column#10->Column#12",
           "└─Sort 6400.00 root  Column#7, Column#10",
           "  └─HashAgg 6400.00 root  group by:Column#16, Column#17, Column#18, funcs:sum(Column#15)->Column#10, funcs:firstrow(Column#16)->Column#7",
           "    └─Projection 8000.00 root  cast(test.sales.profit, decimal(10,0) BINARY)->Column#15, Column#7->Column#16, Column#8->Column#17, gid->Column#18",
@@ -3935,7 +3935,7 @@
       {
         "SQL": "explain format = 'brief' SELECT year, country, product, SUM(profit) AS profit FROM sales GROUP BY year, country, product with rollup order by grouping(year); -- 12. grouping function in order by clause",
         "Plan": [
-          "Projection 8000.00 root  Column#7, Column#8->Column#13, Column#9->Column#14, Column#11",
+          "Projection 8000.00 root  Column#7->Column#12, Column#8->Column#13, Column#9->Column#14, Column#11->Column#15",
           "└─Projection 8000.00 root  Column#11, Column#7, Column#8, Column#9, gid",
           "  └─Sort 8000.00 root  Column#21",
           "    └─Projection 8000.00 root  Column#11, Column#7, Column#8, Column#9, gid, grouping(gid)->Column#21",
@@ -3951,7 +3951,7 @@
       {
         "SQL": "explain format = 'brief' SELECT country, product, SUM(profit) AS profit FROM sales GROUP BY country, country, product with rollup order by grouping(country); -- 13. 12 under gpos case",
         "Plan": [
-          "Projection 8000.00 root  Column#7, Column#8->Column#13, Column#11",
+          "Projection 8000.00 root  Column#7->Column#12, Column#8->Column#13, Column#11->Column#14",
           "└─Projection 8000.00 root  Column#11, Column#7, Column#8, gid",
           "  └─Sort 8000.00 root  Column#20",
           "    └─Projection 8000.00 root  Column#11, Column#7, Column#8, gid, grouping(gid)->Column#20",
@@ -3967,7 +3967,7 @@
       {
         "SQL": "explain format = 'brief' SELECT year, country, product, SUM(profit) AS profit FROM sales GROUP BY year, country, product with rollup having grouping(year) > 0 order by grouping(year); -- 14. grouping function in having clause",
         "Plan": [
-          "Projection 6400.00 root  Column#7, Column#8->Column#13, Column#9->Column#14, Column#11",
+          "Projection 6400.00 root  Column#7->Column#12, Column#8->Column#13, Column#9->Column#14, Column#11->Column#15",
           "└─Projection 6400.00 root  Column#11, Column#7, Column#8, Column#9, gid",
           "  └─Sort 6400.00 root  Column#21",
           "    └─Projection 6400.00 root  Column#11, Column#7, Column#8, Column#9, gid, grouping(gid)->Column#21",
@@ -3984,7 +3984,7 @@
       {
         "SQL": "explain format = 'brief' SELECT country, product, SUM(profit) AS profit FROM sales GROUP BY country, country, product with rollup having grouping(country) > 0 order by grouping(country); -- 15. 14 under gpos case",
         "Plan": [
-          "Projection 6400.00 root  Column#7, Column#8->Column#13, Column#11",
+          "Projection 6400.00 root  Column#7->Column#12, Column#8->Column#13, Column#11->Column#14",
           "└─Projection 6400.00 root  Column#11, Column#7, Column#8, gid",
           "  └─Sort 6400.00 root  Column#20",
           "    └─Projection 6400.00 root  Column#11, Column#7, Column#8, gid, grouping(gid)->Column#20",
