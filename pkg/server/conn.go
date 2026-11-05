@@ -2922,6 +2922,7 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 
 func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	user := cc.ctx.GetSessionVars().User
+	cc.dbname = cc.ctx.GetSessionVars().CurrentDB
 	err := cc.ctx.Close()
 	if err != nil {
 		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))

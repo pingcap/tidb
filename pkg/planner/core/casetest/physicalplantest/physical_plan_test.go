@@ -1548,6 +1548,25 @@ func TestDisableReuseChunk(t *testing.T) {
 	tk.MustQuery(`select @@last_sql_use_alloc`).Check(testkit.Rows("0"))
 }
 
+func TestSemiJoinRewriteWithCTEAndMultipleExists(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int, key(a))")
+	tk.MustExec("insert into t values (0), (1)")
+	query := `with c as (select * from t)
+select max(t.a) from t
+where exists (select /*+ SEMI_JOIN_REWRITE() */ 1 from c where c.a < 1)
+and exists (select /*+ SEMI_JOIN_REWRITE() */ 1 from c where c.a < 2)`
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustQuery("select min(a), max(a) from t").Check(testkit.Rows("0 1"))
+	tk.MustExec("delete from t where a=0")
+	tk.MustQuery(query).Check(testkit.Rows("<nil>"))
+	tk.MustExec("delete from t")
+	tk.MustQuery(query).Check(testkit.Rows("<nil>"))
+	tk.MustQuery("select min(a), max(a) from t").Check(testkit.Rows("<nil> <nil>"))
+}
+
 func TestSemiJoinRewriter(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

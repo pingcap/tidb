@@ -226,7 +226,7 @@ func (a *MaxMinEliminator) eliminateMaxMin(p base.LogicalPlan, opt *optimizetrac
 	}
 	p.SetChildren(newChildren...)
 	if agg, ok := p.(*logicalop.LogicalAggregation); ok {
-		if len(agg.GroupByItems) != 0 {
+		if len(agg.GroupByItems) != 0 || len(agg.AggFuncs) == 0 {
 			return agg
 		}
 		// Make sure that all of the aggFuncs are Max or Min.

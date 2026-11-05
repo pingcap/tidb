@@ -633,6 +633,35 @@ func TestComInitDBEscapesDatabaseName(t *testing.T) {
 	require.Equal(t, dbName, conn.Context().Session.GetSessionVars().CurrentDB)
 }
 
+func TestResetConnectionPreservesCurrentDatabase(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	server := CreateMockServer(t, store)
+	defer server.Close()
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database reset_current")
+	tk.MustExec("create table reset_current.t(a int)")
+	tk.MustExec("insert into reset_current.t values (1)")
+	for _, command := range []byte{mysql.ComQuery, mysql.ComInitDB} {
+		t.Run(fmt.Sprintf("command_%d", command), func(t *testing.T) {
+			conn := CreateMockConn(t, server)
+			defer conn.Close()
+			ctx := context.Background()
+			require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, []byte("test")...)))
+			payload := "reset_current"
+			if command == mysql.ComQuery {
+				payload = "use reset_current"
+			}
+			require.NoError(t, conn.Dispatch(ctx, append([]byte{command}, []byte(payload)...)))
+			for range 2 {
+				require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+				current := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+				current.MustQuery("select database()").Check(testkit.Rows("reset_current"))
+				current.MustQuery("select * from t").Check(testkit.Rows("1"))
+			}
+		})
+	}
+}
+
 func testDispatch(t *testing.T, inputs []dispatchInput, capability uint32) {
 	store := testkit.CreateMockStore(t)
 
