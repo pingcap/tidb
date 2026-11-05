@@ -8,12 +8,14 @@ import (
 )
 
 const (
-	dispatcherTransportAttr = "tidbx_transport"
-	dispatcherFDHandoffV1   = "fd_handoff_v1"
-	dispatcherEngineAttr    = "tidbx_execution_engine"
-	dispatcherEngineV1      = "v1"
-	dispatcherReadinessAttr = "tidbx_readiness_probe"
-	dispatcherReadinessV1   = "v1"
+	dispatcherTransportAttr           = "tidbx_transport"
+	dispatcherFDHandoffV1             = "fd_handoff_v1"
+	dispatcherEngineAttr              = "tidbx_execution_engine"
+	dispatcherEngineV1                = "v1"
+	dispatcherReadinessAttr           = "tidbx_readiness_probe"
+	dispatcherReadinessV1             = "v1"
+	dispatcherSessionContinuationAttr = "tidbx_session_continuation"
+	dispatcherSessionContinuationV1   = "TIDBXINI1"
 )
 
 // SQLDispatcherSocketOnly disables the Go SQL TCP listener while preserving
