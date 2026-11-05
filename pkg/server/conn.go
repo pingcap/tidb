@@ -508,12 +508,8 @@ func (cc *clientConn) writeInitialHandshake(ctx context.Context) error {
 	data = append(data, byte(len(cc.salt)+1))
 	// server tlcp capability
 	data = append(data, 1)
-	// Internal capability is visible before authentication can execute init_connect.
-	if dispatcherFDHandoffEnabled.Load() && cc.isUnixSocket {
-		data = append(data, dispatcherSessionContinuationV1...)
-	} else {
-		data = append(data, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-	}
+	// reserved 9 [00]
+	data = append(data, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 	// auth-plugin-data-part-2
 	data = append(data, cc.salt[8:]...)
 	data = append(data, 0)
@@ -1156,11 +1152,6 @@ func (cc *clientConn) initInputEncoder(ctx context.Context) {
 // initConnect runs the initConnect SQL statement if it has been specified.
 // The semantics are MySQL compatible.
 func (cc *clientConn) initConnect(ctx context.Context) error {
-	// A Rust-owned public session has already applied initialization. Only the
-	// protected dispatcher socket may continue it without repeating side effects.
-	if dispatcherFDHandoffEnabled.Load() && cc.isUnixSocket && cc.attrs[dispatcherSessionContinuationAttr] == "v1" {
-		return nil
-	}
 	val, err := cc.ctx.GetSessionVars().GlobalVarsAccessor.GetGlobalSysVar(variable.InitConnect)
 	if err != nil {
 		return err
