@@ -143,7 +143,7 @@ func (dm *domainMap) getWithEtcdClient(
 		// Without a dispatcher, the auto-analyze statements run on this node. The next-gen kernel
 		// does not run them as DXF tasks yet.
 		if kerneltype.IsClassic() {
-			d.SetAutoAnalyzeDispatcher(newAutoAnalyzeDispatcher)
+			d.SetAutoAnalyzeDispatcher(newAutoAnalyzeDispatcher(d.AutoAnalyzeStopped))
 		}
 
 		var ddlInjector func(ddl.DDL, ddl.Executor, *infoschema.InfoCache) *schematracker.Checker
@@ -503,12 +503,14 @@ var (
 	ErrForUpdateCantRetry = dbterror.ClassSession.NewStd(errno.ErrForUpdateCantRetry)
 )
 
-// newAutoAnalyzeDispatcher creates the dispatcher that runs the auto-analyze statements of a
-// stats handle as DXF tasks.
-func newAutoAnalyzeDispatcher(
-	statsCache statstypes.StatsCacheLoader,
-	procIDs statsutil.AutoAnalyzeProcIDGenerator,
-	sysProcTracker sysproctrack.Tracker,
-) autoanalyzeexec.Dispatcher {
-	return dxfautoanalyze.NewDispatcher(statsCache, procIDs, sysProcTracker)
+// newAutoAnalyzeDispatcher returns the function that creates the DXF dispatcher for a stats
+// handle. After a kill for which killedByShutdown reports true, the dispatcher only stops waiting.
+func newAutoAnalyzeDispatcher(killedByShutdown func() bool) autoanalyzeexec.NewDispatcherFunc {
+	return func(
+		statsCache statstypes.StatsCacheLoader,
+		procIDs statsutil.AutoAnalyzeProcIDGenerator,
+		sysProcTracker sysproctrack.Tracker,
+	) autoanalyzeexec.Dispatcher {
+		return dxfautoanalyze.NewDispatcher(statsCache, procIDs, sysProcTracker, killedByShutdown)
+	}
 }

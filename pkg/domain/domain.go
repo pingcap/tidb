@@ -3111,6 +3111,12 @@ func (do *Domain) StopAutoAnalyze() {
 	do.stopAutoAnalyze.Store(true)
 }
 
+// AutoAnalyzeStopped reports whether StopAutoAnalyze was called. A graceful shutdown calls
+// StopAutoAnalyze before it kills the sys processes, so a killed process can see the shutdown.
+func (do *Domain) AutoAnalyzeStopped() bool {
+	return do.stopAutoAnalyze.Load()
+}
+
 // InitInstancePlanCache initializes the instance level plan cache for this Domain.
 func (do *Domain) InitInstancePlanCache() {
 	hardLimit := vardef.InstancePlanCacheMaxMemSize.Load()

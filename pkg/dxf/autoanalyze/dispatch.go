@@ -73,19 +73,27 @@ func Register() {
 
 // Dispatcher runs the auto-analyze statements of a stats handle as DXF tasks.
 type Dispatcher struct {
-	statsCache     statstypes.StatsCacheLoader
-	procIDs        statsutil.AutoAnalyzeProcIDGenerator
-	sysProcTracker sysproctrack.Tracker
+	statsCache       statstypes.StatsCacheLoader
+	procIDs          statsutil.AutoAnalyzeProcIDGenerator
+	sysProcTracker   sysproctrack.Tracker
+	killedByShutdown func() bool
 }
 
 // NewDispatcher creates a Dispatcher. The dispatcher tracks each wait in sysProcTracker under an ID
-// from procIDs, and loads the new stats into statsCache after a task succeeds.
+// from procIDs, and loads the new stats into statsCache after a task succeeds. After a kill for
+// which killedByShutdown reports true, it leaves the task running.
 func NewDispatcher(
 	statsCache statstypes.StatsCacheLoader,
 	procIDs statsutil.AutoAnalyzeProcIDGenerator,
 	sysProcTracker sysproctrack.Tracker,
+	killedByShutdown func() bool,
 ) *Dispatcher {
-	return &Dispatcher{statsCache: statsCache, procIDs: procIDs, sysProcTracker: sysProcTracker}
+	return &Dispatcher{
+		statsCache:       statsCache,
+		procIDs:          procIDs,
+		sysProcTracker:   sysProcTracker,
+		killedByShutdown: killedByShutdown,
+	}
 }
 
 // Dispatch implements exec.Dispatcher.
@@ -103,7 +111,7 @@ func (d *Dispatcher) Dispatch(
 	if err != nil {
 		return err
 	}
-	return runAsTask(sctx, d.statsCache, d.procIDs, d.sysProcTracker, taskMeta)
+	return runAsTask(sctx, d.statsCache, d.procIDs, d.sysProcTracker, d.killedByShutdown, taskMeta)
 }
 
 // runAsTask runs the statement as a DXF task and waits for it as an auto-analyze process,
@@ -113,6 +121,7 @@ func runAsTask(
 	statsCache statstypes.StatsCacheLoader,
 	procIDs statsutil.AutoAnalyzeProcIDGenerator,
 	sysProcTracker sysproctrack.Tracker,
+	killedByShutdown func() bool,
 	taskMeta *TaskMeta,
 ) error {
 	taskMgr, err := storage.GetDXFSvcTaskMgr()
@@ -157,7 +166,7 @@ func runAsTask(
 	failpoint.InjectCall("afterFindActiveTask")
 	adopted := task != nil
 	if adopted {
-		adopted = waitTask(ctx, task, killed) == nil
+		adopted = waitTask(ctx, task, killed, killedByShutdown) == nil
 	}
 	if !adopted {
 		// A kill up to here ends the statement before it has a task of its own.
@@ -168,7 +177,7 @@ func runAsTask(
 		if err != nil {
 			return err
 		}
-		err = waitTask(ctx, task, killed)
+		err = waitTask(ctx, task, killed, killedByShutdown)
 	}
 	if err == nil {
 		// The statement ran on another node, which does not update the stats cache of this node.
@@ -285,8 +294,9 @@ func targetScope() string {
 }
 
 // waitTask waits until the task succeeds. A kill also cancels the task and waits for its end,
-// at most cancelWaitTimeout.
-func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}) error {
+// at most cancelWaitTimeout. If the kill comes from the shutdown of this node, the task is not
+// cancelled, and only the wait ends.
+func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}, killedByShutdown func() bool) error {
 	waitCtx, stopWaiting := context.WithCancel(ctx)
 	defer stopWaiting()
 	// A helper goroutine reacts to a kill, because this goroutine blocks in the wait.
@@ -295,6 +305,12 @@ func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{})
 		select {
 		case <-killed:
 		case <-waitCtx.Done():
+			return
+		}
+		if killedByShutdown() {
+			// Do not cancel: the next stats owner waits for the task. The task fails only if
+			// this node runs the subtask, because the shutdown also kills that statement.
+			stopWaiting()
 			return
 		}
 		timer := time.AfterFunc(cancelWaitTimeout, stopWaiting)
