@@ -67,7 +67,7 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 	require.NoError(t, err)
 	tblInfo := tbl.Meta()
 	// autoAnalyze runs the statement the way the priority queue does.
-	runner := exec.NewRunner(h.ProcIDs(), dom.SysProcTracker(), autoanalyze.NewDispatcher(h.Cache(), h.ProcIDs(), dom.SysProcTracker()))
+	runner := exec.NewRunner(h.ProcIDs(), dom.SysProcTracker(), autoanalyze.NewDispatcher(h.Cache(), h.ProcIDs(), dom.SysProcTracker(), dom.AutoAnalyzeStopped))
 	autoAnalyze := func(tableID int64, sql string, params ...any) bool {
 		var ok bool
 		require.NoError(t, statsutil.CallWithSCtx(h.Pool().SPool(), func(sctx sessionctx.Context) error {
@@ -180,7 +180,8 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 }
 
 // TestKillDispatchedAutoAnalyze kills the auto-analyze process of the stats
-// owner while the statement runs as a DXF task. A kill must cancel the task.
+// owner while the statement runs as a DXF task. A kill must cancel the task,
+// except a kill by the graceful shutdown of the stats owner.
 func TestKillDispatchedAutoAnalyze(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("the next-gen kernel does not support tidb_enable_dist_task_auto_analyze")
@@ -207,7 +208,7 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 	const allTasks = "select type, state from mysql.tidb_global_task union all " +
 		"select type, state from mysql.tidb_global_task_history"
 	const statement = "analyze table `test`.`t` partition `p0`, `p1`"
-	runner := exec.NewRunner(h.ProcIDs(), dom.SysProcTracker(), autoanalyze.NewDispatcher(h.Cache(), h.ProcIDs(), dom.SysProcTracker()))
+	runner := exec.NewRunner(h.ProcIDs(), dom.SysProcTracker(), autoanalyze.NewDispatcher(h.Cache(), h.ProcIDs(), dom.SysProcTracker(), dom.AutoAnalyzeStopped))
 	analyze := func(sctx sessionctx.Context) bool {
 		return runner.AutoAnalyze(sctx, statistics.Version2, false,
 			tbl.Meta().ID,
@@ -293,4 +294,35 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 	}
 	require.Empty(t, dom.SysProcTracker().GetSysProcessList())
 	tk.MustQuery(allTasks).Check(testkit.Rows("AutoAnalyze reverted"))
+
+	// The stats owner shuts down gracefully. The test kills only the process that
+	// waits for the task, which models a task that runs on another node: the
+	// waiting stops and the task runs on.
+	analyzed := make(chan bool, 1)
+	go func() {
+		_ = statsutil.CallWithSCtx(h.Pool().SPool(), func(sctx sessionctx.Context) error {
+			analyzed <- analyze(sctx)
+			return nil
+		})
+	}()
+	waitingID = waitForStatement()
+	dom.StopAutoAnalyze()
+	dom.SysProcTracker().KillSysProcess(waitingID)
+	select {
+	case ok := <-analyzed:
+		require.False(t, ok)
+	case <-time.After(60 * time.Second):
+		require.FailNow(t, "the auto analyze did not stop when the stats owner shut down")
+	}
+	tk.MustQuery(runningTask).Check(testkit.Rows("1"))
+	running := dom.SysProcTracker().GetSysProcessList()
+	require.Len(t, running, 1)
+
+	// Stop the statement, which blocks until it is killed.
+	for id := range running {
+		dom.SysProcTracker().KillSysProcess(id)
+	}
+	require.Eventually(t, func() bool {
+		return len(tk.MustQuery(runningTask).Rows()) == 0 && len(dom.SysProcTracker().GetSysProcessList()) == 0
+	}, 30*time.Second, 50*time.Millisecond)
 }
