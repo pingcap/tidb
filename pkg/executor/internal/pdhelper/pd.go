@@ -69,10 +69,6 @@ func (p *PDHelper) Stop() {
 	p.wg.Wait()
 }
 
-func approximateTableCountKey(tid int64, dbName, tableName, partitionName string) string {
-	return strings.Join([]string{strconv.FormatInt(tid, 10), dbName, tableName, partitionName}, "_")
-}
-
 // GetApproximateTableCountFromStorage gets the approximate count of the table.
 func (p *PDHelper) GetApproximateTableCountFromStorage(
 	ctx context.Context, sctx sessionctx.Context,
@@ -82,13 +78,19 @@ func (p *PDHelper) GetApproximateTableCountFromStorage(
 		// Force the TiDB thinking that there's PD and the count of region is small.
 		failpoint.Return(countTableRows(ctx, sctx, dbName, tableName, partitionName))
 	})
-	key := approximateTableCountKey(tid, dbName, tableName, partitionName)
+	key := approximateTableCountKey(sctx.GetStore().GetKeyspace(), tid, dbName, tableName, partitionName)
 	if item := p.cacheForApproximateTableCountFromStorage.Get(key); item != nil {
 		return item.Value(), true
 	}
 	result, hasPD := p.getApproximateTableCountFromStorageFunc(ctx, sctx, tid, dbName, tableName, partitionName)
 	p.cacheForApproximateTableCountFromStorage.Set(key, result, ttlcache.DefaultTTL)
 	return result, hasPD
+}
+
+// Table IDs are unique only within a keyspace, and a next-gen service node analyzes many keyspaces.
+// Keyspace names can contain "_", so the separator is NUL.
+func approximateTableCountKey(keyspace string, tid int64, dbName, tableName, partitionName string) string {
+	return strings.Join([]string{keyspace, strconv.FormatInt(tid, 10), dbName, tableName, partitionName}, "\x00")
 }
 
 func getApproximateTableCountFromStorage(
