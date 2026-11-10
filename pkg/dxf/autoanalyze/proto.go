@@ -14,6 +14,15 @@
 
 package autoanalyze
 
+import (
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/pingcap/tidb/pkg/util/intest"
+)
+
 // TaskMeta is the meta of both the task and its single subtask.
 type TaskMeta struct {
 	// SQL is the analyze statement template, such as "analyze table %n.%n".
@@ -30,4 +39,68 @@ func (m *TaskMeta) args() []any {
 		args = append(args, p)
 	}
 	return args
+}
+
+// partitionList matches the partition list in a statement template of the priority queue, such
+// as "partition %n, %n". The template has one %n for each partition name.
+var partitionList = regexp.MustCompile(`partition %n(, %n)*`)
+
+// coveredBy reports whether meta, the meta of another task, holds the statement of m, or the same
+// statement on more partitions. A meta that does not decode is taken as another statement.
+func (m *TaskMeta) coveredBy(meta []byte) bool {
+	other := &TaskMeta{}
+	if json.Unmarshal(meta, other) != nil {
+		return false
+	}
+	if m.SQL == other.SQL && slices.Equal(m.Params, other.Params) {
+		return true
+	}
+	mine, ok := m.splitPartitions()
+	if !ok {
+		return false
+	}
+	theirs, ok := other.splitPartitions()
+	if !ok || mine.sql != theirs.sql || !slices.Equal(mine.otherParams, theirs.otherParams) {
+		return false
+	}
+	for _, p := range mine.partitions {
+		if !slices.Contains(theirs.partitions, p) {
+			return false
+		}
+	}
+	return true
+}
+
+// partitionedStatement is a statement with its partition names taken out.
+type partitionedStatement struct {
+	// sql has one placeholder in place of the partition names.
+	sql string
+	// otherParams are the parameters outside the partition list, such as the schema, the table
+	// and an index. Two statements are the same only if they agree on them.
+	otherParams []string
+	partitions  []string
+}
+
+// splitPartitions takes the partition names out of the statement of m: "partition %n, %n index %n"
+// with [p0, p1, idx] gives "partition %n index %n", [idx] and [p0, p1].
+func (m *TaskMeta) splitPartitions() (partitionedStatement, bool) {
+	loc := partitionList.FindStringIndex(m.SQL)
+	if loc == nil {
+		return partitionedStatement{}, false
+	}
+	listStart, listEnd := loc[0], loc[1]
+	// Each %n takes one parameter in order, so the counts give the positions of the names.
+	firstPartition := strings.Count(m.SQL[:listStart], "%n")
+	afterPartitions := firstPartition + strings.Count(m.SQL[listStart:listEnd], "%n")
+	intest.Assert(afterPartitions <= len(m.Params), "the statement has fewer parameters than placeholders")
+	// Defensive check: no statement of the priority queue fails it, but a bad row of the
+	// task table must not cause a panic in the slices below.
+	if afterPartitions > len(m.Params) {
+		return partitionedStatement{}, false
+	}
+	return partitionedStatement{
+		sql:         m.SQL[:listStart] + "partition %n" + m.SQL[listEnd:],
+		otherParams: slices.Concat(m.Params[:firstPartition], m.Params[afterPartitions:]),
+		partitions:  m.Params[firstPartition:afterPartitions],
+	}, true
 }

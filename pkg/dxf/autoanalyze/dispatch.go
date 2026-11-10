@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
@@ -86,7 +87,8 @@ func runAsTask(
 	statsCache statstypes.StatsCacheLoader,
 	taskMeta *TaskMeta,
 ) error {
-	if _, err := storage.GetDXFSvcTaskMgr(); err != nil {
+	taskMgr, err := storage.GetDXFSvcTaskMgr()
+	if err != nil {
 		// DXF is not ready on this node yet. The priority queue analyzes the table again later.
 		return errors.Trace(err)
 	}
@@ -97,22 +99,35 @@ func runAsTask(
 
 	keyspace := sctx.GetStore().GetKeyspace()
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalDistTask)
-	// The key names the table, and ends in a UUID: DXF refuses a key that an
-	// earlier task has used.
-	taskKey := fmt.Sprintf("%s/%s/%d/%s", keyspace, proto.AutoAnalyze, taskMeta.TableID, uuid.NewString())
+	// The task keys of a table share a prefix, by which activeTask finds them,
+	// and end in a UUID: DXF refuses a key that an earlier task has used.
+	keyPrefix := fmt.Sprintf("%s/%s/%d/", keyspace, proto.AutoAnalyze, taskMeta.TableID)
 	start := time.Now()
-	task, err := submitTask(ctx, taskKey, keyspace, meta)
+	// A stats owner that shut down or failed can have left a task that covers
+	// this statement. If that task succeeds, the statement is done.
+	task, err := activeTask(ctx, taskMgr, keyPrefix, taskMeta)
 	if err != nil {
-		return err
+		return errors.Trace(err)
 	}
-	err = waitTask(ctx, task)
+	failpoint.InjectCall("afterFindActiveTask")
+	adopted := task != nil
+	if adopted {
+		adopted = waitTask(ctx, task) == nil
+	}
+	if !adopted {
+		task, err = submitTask(ctx, keyPrefix+uuid.NewString(), keyspace, meta)
+		if err != nil {
+			return err
+		}
+		err = waitTask(ctx, task)
+	}
 	if err == nil {
 		// The statement ran on another node, which does not update the stats cache of this node.
 		// Without this load, the priority queue can analyze the table again from the old stats.
 		err = loadTableStats(ctx, sctx, statsCache, taskMeta.TableID)
 	}
 	statslogutil.StatsLogger().Info("auto analyze dispatched through DXF",
-		zap.Int64("taskID", task.ID), zap.String("taskKey", task.Key),
+		zap.Int64("taskID", task.ID), zap.String("taskKey", task.Key), zap.Bool("adopted", adopted),
 		zap.String("sql", taskMeta.SQL), zap.Strings("params", taskMeta.Params),
 		zap.Duration("cost", time.Since(start)), zap.Error(err))
 	return err
@@ -151,6 +166,22 @@ func newTaskMeta(tblInfo *model.TableInfo, sql string, params []any) (*TaskMeta,
 		meta.Params = append(meta.Params, s)
 	}
 	return meta, nil
+}
+
+// activeTask returns a pending or running task that covers the statement of meta, or nil. Matching
+// keyPrefix is not enough: a former stats owner can have left a task of the table that runs
+// another statement, for example one that analyzes other partitions.
+func activeTask(ctx context.Context, taskMgr *storage.TaskManager, keyPrefix string, meta *TaskMeta) (*proto.TaskBase, error) {
+	tasks, err := taskMgr.GetActiveTasksByKeyPrefix(ctx, keyPrefix)
+	if err != nil {
+		return nil, err
+	}
+	for _, task := range tasks {
+		if meta.coveredBy(task.Meta) {
+			return &task.TaskBase, nil
+		}
+	}
+	return nil, nil
 }
 
 // submitTask submits the statement as a task that runs on one node.
