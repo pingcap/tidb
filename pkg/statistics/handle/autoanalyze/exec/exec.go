@@ -18,7 +18,6 @@ import (
 	"context"
 	"math"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -37,11 +36,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.uber.org/zap"
 )
-
-// EnableDistTaskAutoAnalyze makes each Runner give its statements to its dispatcher. It is false
-// by default, and only tests set it.
-// TODO: replace it with the system variable tidb_enable_dist_task_auto_analyze.
-var EnableDistTaskAutoAnalyze atomic.Bool
 
 // Dispatcher runs an auto-analyze statement on some TiDB node and waits for the result.
 type Dispatcher interface {
@@ -65,8 +59,8 @@ type Runner struct {
 }
 
 // NewRunner creates a Runner that tracks each statement in sysProcTracker under an ID from procIDs.
-// If dispatcher is not nil and EnableDistTaskAutoAnalyze is true, the Runner gives the statements
-// to dispatcher and does not run them itself.
+// If dispatcher is not nil and tidb_enable_dist_task_auto_analyze is ON, the Runner gives the
+// statements to dispatcher and does not run them itself.
 func NewRunner(procIDs statsutil.AutoAnalyzeProcIDGenerator, sysProcTracker sysproctrack.Tracker, dispatcher Dispatcher) *Runner {
 	return &Runner{procIDs: procIDs, sysProcTracker: sysProcTracker, dispatcher: dispatcher}
 }
@@ -82,7 +76,7 @@ func (r *Runner) AutoAnalyze(
 ) bool {
 	startTime := time.Now()
 	var err error
-	if r.dispatcher != nil && EnableDistTaskAutoAnalyze.Load() {
+	if r.dispatcher != nil && vardef.EnableDistTaskAutoAnalyze.Load() {
 		// The node that runs the task does not know about the version rewrite. Log the warning
 		// here, so that the task meta needs no field for it.
 		if needVersionRewriteWarn {

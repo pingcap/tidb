@@ -48,8 +48,6 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int, index idx(a))")
 	tk.MustExec("insert into t values (1), (2), (3)")
-	exec.EnableDistTaskAutoAnalyze.Store(true)
-	defer exec.EnableDistTaskAutoAnalyze.Store(false)
 	// The stats owner has a service scope of its own, which the tasks must not follow.
 	vardef.ServiceScope.Store("stats-owner")
 	defer vardef.ServiceScope.Store("")
@@ -227,8 +225,6 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 	tk.MustExec("create table t (a int) partition by range (a) " +
 		"(partition p0 values less than (2), partition p1 values less than (10))")
 	tk.MustExec("insert into t values (1), (2), (3)")
-	exec.EnableDistTaskAutoAnalyze.Store(true)
-	defer exec.EnableDistTaskAutoAnalyze.Store(false)
 	ctx := context.Background()
 	h := dom.StatsHandle()
 	require.NoError(t, statstestutil.HandleNextDDLEventWithTxn(h))

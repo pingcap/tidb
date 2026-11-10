@@ -72,7 +72,7 @@ type Analyzer struct {
 
 // NewAnalyzer creates an Analyzer that analyzes the outdated tables in the sessions
 // of pool. It finds them from the stats in statsCache and tableStats. A non-nil dispatcher
-// runs the statements when exec.EnableDistTaskAutoAnalyze is true.
+// runs the statements when tidb_enable_dist_task_auto_analyze is ON.
 func NewAnalyzer(
 	ctx context.Context,
 	pool statsutil.SessionPool,
