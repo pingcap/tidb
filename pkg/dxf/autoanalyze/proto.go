@@ -16,6 +16,13 @@
 // priority queue and the concurrency control.
 package autoanalyze
 
+import (
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strings"
+)
+
 // TaskMeta is the meta of both the task and its single subtask.
 type TaskMeta struct {
 	// SQL is the analyze statement template, such as "analyze table %n.%n".
@@ -32,4 +39,53 @@ func (m *TaskMeta) args() []any {
 		args = append(args, p)
 	}
 	return args
+}
+
+// partitionList matches the partition names of a statement of the priority queue, which uses %n
+// for each name, such as "partition %n, %n".
+var partitionList = regexp.MustCompile(`partition %n(, %n)*`)
+
+// coveredBy reports whether meta, the meta of another task, holds the statement of m, or the same
+// statement on more partitions. A meta that does not decode is taken as another statement.
+func (m *TaskMeta) coveredBy(meta []byte) bool {
+	other := &TaskMeta{}
+	if json.Unmarshal(meta, other) != nil {
+		return false
+	}
+	if m.SQL == other.SQL && slices.Equal(m.Params, other.Params) {
+		return true
+	}
+	mine, ok := m.splitPartitions()
+	if !ok {
+		return false
+	}
+	theirs, ok := other.splitPartitions()
+	return ok && mine.sql == theirs.sql && slices.Equal(mine.otherParams, theirs.otherParams) &&
+		!slices.ContainsFunc(mine.partitions, func(p string) bool { return !slices.Contains(theirs.partitions, p) })
+}
+
+// partitionedStatement is a statement with its partition names taken out.
+type partitionedStatement struct {
+	// sql has one placeholder in place of the partition names.
+	sql         string
+	otherParams []string
+	partitions  []string
+}
+
+// splitPartitions takes the partition names out of the statement of m.
+func (m *TaskMeta) splitPartitions() (partitionedStatement, bool) {
+	loc := partitionList.FindStringIndex(m.SQL)
+	if loc == nil {
+		return partitionedStatement{}, false
+	}
+	first := strings.Count(m.SQL[:loc[0]], "%n")
+	n := strings.Count(m.SQL[loc[0]:loc[1]], "%n")
+	if first+n > len(m.Params) {
+		return partitionedStatement{}, false
+	}
+	return partitionedStatement{
+		sql:         m.SQL[:loc[0]] + "partition %n" + m.SQL[loc[1]:],
+		otherParams: slices.Concat(m.Params[:first], m.Params[first+n:]),
+		partitions:  m.Params[first : first+n],
+	}, true
 }
