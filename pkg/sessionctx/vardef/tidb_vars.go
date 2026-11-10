@@ -1835,7 +1835,7 @@ const (
 	DefTiDBMemOOMAction                               = "CANCEL"
 	DefTiDBMaxAutoAnalyzeTime                         = 12 * 60 * 60
 	DefTiDBAutoAnalyzeConcurrency                     = 3
-	DefTiDBEnableDistTaskAutoAnalyze                  = false
+	DefTiDBEnableDistTaskAutoAnalyze                  = true
 	DefTiDBEnablePrepPlanCache                        = true
 	DefTiDBPrepPlanCacheSize                          = 100
 	DefTiDBSessionPlanCacheSize                       = 100
