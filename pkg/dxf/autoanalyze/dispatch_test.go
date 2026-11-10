@@ -16,15 +16,25 @@ package autoanalyze_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/dxf/autoanalyze"
+	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
+	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -54,6 +64,16 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 	tbl, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)
 	tblInfo := tbl.Meta()
+	// autoAnalyze runs the statement the way the priority queue does.
+	runner := exec.NewRunner(h.ProcIDs(), dom.SysProcTracker(), autoanalyze.NewDispatcher(h.Cache()))
+	autoAnalyze := func(tableID int64, sql string, params ...any) bool {
+		var ok bool
+		require.NoError(t, statsutil.CallWithSCtx(h.Pool().SPool(), func(sctx sessionctx.Context) error {
+			ok = runner.AutoAnalyze(sctx, statistics.Version2, false, tableID, sql, params...)
+			return nil
+		}))
+		return ok
+	}
 	const allTasks = "select type, state, concurrency, target_scope, json_extract(extra_params, '$.non_preemptible') from mysql.tidb_global_task union all " +
 		"select type, state, concurrency, target_scope, json_extract(extra_params, '$.non_preemptible') from mysql.tidb_global_task_history"
 	const finishedJobs = "select count(*) from mysql.analyze_jobs " +
@@ -81,4 +101,78 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 	// new stats into the cache of the stats owner.
 	tk.MustQuery(finishedJobs).Check(testkit.Rows("1"))
 	require.Equal(t, int64(3), h.GetPhysicalTableStats(tblInfo.ID, tblInfo).RealtimeCount)
+
+	// Another stats owner has left a task for the table. If it runs the same
+	// statement, or the same statement on more partitions in any order, this
+	// statement waits for it and submits nothing. If it runs another statement,
+	// this one submits its own task while that one is active.
+	tk.MustExec("create table pt (a int, b int) partition by range (a) (partition p0 values less than (10), " +
+		"partition p1 values less than (20), partition p2 values less than (30))")
+	tk.MustExec("insert into pt values (1, 1), (11, 11), (21, 21)")
+	keyspace := store.GetKeyspace()
+	dxfCtx := kv.WithInternalSourceType(ctx, kv.InternalDistTask)
+	const activeTasks = "select count(*) from mysql.tidb_global_task where state in ('pending', 'running')"
+	const partitions = "analyze table %n.%n partition %n, %n"
+	for i, c := range []struct {
+		table     string
+		sql       string
+		params    []string
+		newSQL    string
+		newParams []any
+		adopted   bool
+	}{
+		{"t", "analyze table %n.%n", []string{"test", "t"}, "analyze table %n.%n", []any{"test", "t"}, true},
+		{"t", "analyze table %n.%n index %n", []string{"test", "t", "idx"}, "analyze table %n.%n", []any{"test", "t"}, false},
+		{"pt", partitions, []string{"test", "pt", "p0", "p1"}, "analyze table %n.%n partition %n", []any{"test", "pt", "p1"}, true},
+		{"pt", partitions, []string{"test", "pt", "p1", "p0"}, partitions, []any{"test", "pt", "p0", "p1"}, true},
+		{"pt", partitions, []string{"test", "pt", "p0", "p1"}, partitions, []any{"test", "pt", "p1", "p2"}, false},
+	} {
+		caseTbl, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr(c.table))
+		require.NoError(t, err)
+		caseInfo := caseTbl.Meta()
+		// The task of the other owner starts when release is closed. The timeout
+		// only lets the test fail instead of hang.
+		release := make(chan struct{})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeCallStartTaskExecutor",
+			func(*proto.TaskBase) {
+				select {
+				case <-release:
+				case <-time.After(30 * time.Second):
+				}
+			},
+		)
+		meta, err := json.Marshal(&autoanalyze.TaskMeta{SQL: c.sql, Params: c.params, TableID: caseInfo.ID})
+		require.NoError(t, err)
+		tasks := len(tk.MustQuery(allTasks).Rows())
+		taskKey := fmt.Sprintf("%s/%s/%d/other-owner-%d", keyspace, proto.AutoAnalyze, caseInfo.ID, i)
+		// The other owner submits the task as the dispatcher does.
+		_, err = handle.SubmitTaskWithExtraParams(dxfCtx, taskKey, proto.AutoAnalyze, keyspace, 1, targetScope, 1,
+			proto.ExtraParams{NonPreemptible: true}, meta)
+		require.NoError(t, err)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/autoanalyze/afterFindActiveTask", func() {
+			if c.adopted {
+				close(release)
+			}
+		})
+		newTasks := 1
+		if !c.adopted {
+			newTasks = 2
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/handle/afterDXFTaskSubmitted", func() {
+				tk.MustQuery(activeTasks).Check(testkit.Rows("2"))
+				close(release)
+			})
+		}
+		require.True(t, autoAnalyze(caseInfo.ID, c.newSQL, c.newParams...))
+		if c.adopted {
+			// The statement has waited for the task of the other owner.
+			tk.MustQuery(activeTasks).Check(testkit.Rows("0"))
+		} else {
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/dxf/framework/handle/afterDXFTaskSubmitted")
+			// The statement has waited for its own task only. The other one can still run.
+			require.Eventually(t, func() bool {
+				return tk.MustQuery(activeTasks).Rows()[0][0] == "0"
+			}, 30*time.Second, 50*time.Millisecond)
+		}
+		tk.MustQuery(allTasks).Check(testkit.Rows(slices.Repeat([]string{succeededTask}, tasks+newTasks)...))
+	}
 }
