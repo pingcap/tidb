@@ -158,6 +158,7 @@ import (
 	"unsafe"
 
 	"github.com/pingcap/errors"
+	"go.uber.org/zap"
 )
 
 var (
@@ -172,17 +173,24 @@ var (
 	FM_USE_IMPORT_KEY = (uint)(0x02ffffff)
 )
 
-func OpenCpCDev() (unsafe.Pointer, error) {
-	phDevice := unsafe.Pointer(nil)
+func OpenCpCDev() (phDevice unsafe.Pointer, err error) {
+	start := logCardCallStart("FM_CPC_OpenDevice")
+	var rv int
+	defer func() { logCardCallEnd("FM_CPC_OpenDevice", start, rv, err) }()
 	res := C.fm_cpc_open_dev(&phDevice)
+	rv = int(res)
 	if res != 0 {
 		return nil, errors.Errorf("FM_CPC_OpenDevice error, rv = %x\n", res)
 	}
 	return phDevice, nil
 }
 
-func CloseCpCDev(phDevice unsafe.Pointer) error {
+func CloseCpCDev(phDevice unsafe.Pointer) (err error) {
+	start := logCardCallStart("FM_CPC_CloseDevice")
+	var rv int
+	defer func() { logCardCallEnd("FM_CPC_CloseDevice", start, rv, err) }()
 	res := C.pkdb_FM_CPC_CloseDevice(phDevice)
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("FM_CPC_CloseDevice error, rv = %x\n", res)
 	}
@@ -205,9 +213,16 @@ func checkParameterLegality(algorithmType uint, workMode uint, pubkey []byte, IV
 	return nil
 }
 
-func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (string, error) {
+func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (result string, err error) {
+	start := logCardCallStart("FM_CPC_Encrypt", zap.Uint("key_id", keyID), zap.Uint("algorithm", algorithmType),
+		zap.Uint("work_mode", workMode), zap.Int("data_length", len(input)))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_Encrypt", start, rv, err, zap.Uint("key_id", keyID), zap.Uint("algorithm", algorithmType),
+			zap.Uint("work_mode", workMode), zap.Int("data_length", len(input)))
+	}()
 	var outdataLen C.int
-	err := checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
+	err = checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
 	if err != nil {
 		return "", err
 	}
@@ -223,6 +238,7 @@ func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 	outdata := unsafe.Pointer(nil)
 	res := C.sdf_encrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), cinput, C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), cpubkey,
 		C.int(len(string(pubkey))), cIVkey, C.int(len(IVkey)))
+	rv = int(res)
 	if res != 0 {
 		if outdata != nil {
 			C.free(unsafe.Pointer(outdata))
@@ -237,9 +253,16 @@ func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 	return encData, nil
 }
 
-func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (string, error) {
+func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workMode uint, input string, pubkey []byte, IVkey string) (result string, err error) {
+	start := logCardCallStart("FM_CPC_Decrypt", zap.Uint("key_id", keyID), zap.Uint("algorithm", algorithmType),
+		zap.Uint("work_mode", workMode), zap.Int("data_length", len(input)))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_Decrypt", start, rv, err, zap.Uint("key_id", keyID), zap.Uint("algorithm", algorithmType),
+			zap.Uint("work_mode", workMode), zap.Int("data_length", len(input)))
+	}()
 	var outdataLen C.int
-	err := checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
+	err = checkParameterLegality(algorithmType, workMode, pubkey, IVkey)
 	if err != nil {
 		return "", err
 	}
@@ -254,6 +277,7 @@ func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 	outdata := unsafe.Pointer(nil)
 	res := C.sdf_decrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), cinput, C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), cpubkey,
 		C.int(len(string(pubkey))), cIVkey, C.int(len(IVkey)))
+	rv = int(res)
 	if res != 0 {
 		if outdata != nil {
 			C.free(unsafe.Pointer(outdata))
@@ -268,11 +292,15 @@ func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 	return encData, nil
 }
 
-func FMCPCExportKey(phDevice unsafe.Pointer, keyID uint) (string, error) {
+func FMCPCExportKey(phDevice unsafe.Pointer, keyID uint) (result string, err error) {
+	start := logCardCallStart("FM_CPC_ExportKey", zap.Uint("key_id", keyID))
+	var rv int
+	defer func() { logCardCallEnd("FM_CPC_ExportKey", start, rv, err, zap.Uint("key_id", keyID)) }()
 	var outdataLen int
 	outdata := unsafe.Pointer(nil)
 	outdataLen = 32
 	res := C.sdf_FM_CPD_Exportkey(phDevice, C.uint(keyID), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)))
+	rv = int(res)
 	if res != 0 {
 		if outdata != nil {
 			C.free(unsafe.Pointer(outdata))
@@ -287,11 +315,17 @@ func FMCPCExportKey(phDevice unsafe.Pointer, keyID uint) (string, error) {
 	return encData, nil
 }
 
-func FMCPCReadFileAtRoot(phDevice unsafe.Pointer, fileName string, readSize int) ([]byte, error) {
+func FMCPCReadFileAtRoot(phDevice unsafe.Pointer, fileName string, readSize int) (result []byte, err error) {
+	start := logCardCallStart("FM_CPC_FILE_ReadFile", zap.String("file", fileName), zap.Int("read_size", readSize))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_FILE_ReadFile", start, rv, err, zap.String("file", fileName), zap.Int("read_size", readSize))
+	}()
 	outdata := unsafe.Pointer(nil)
 	name := C.CString(fileName)
 	defer C.free(unsafe.Pointer(name))
 	res := C.read_file_at_root(phDevice, name, &outdata, C.int(readSize))
+	rv = int(res)
 	if res != 0 {
 		if outdata != nil {
 			C.free(outdata)
@@ -306,12 +340,18 @@ func FMCPCReadFileAtRoot(phDevice unsafe.Pointer, fileName string, readSize int)
 	return data, nil
 }
 
-func FMCPCWriteFileAtRoot(phDevice unsafe.Pointer, fileName string, data []byte) error {
+func FMCPCWriteFileAtRoot(phDevice unsafe.Pointer, fileName string, data []byte) (err error) {
+	start := logCardCallStart("FM_CPC_FILE_WriteFile", zap.String("file", fileName), zap.Int("data_length", len(data)))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_FILE_WriteFile", start, rv, err, zap.String("file", fileName), zap.Int("data_length", len(data)))
+	}()
 	name := C.CString(fileName)
 	defer C.free(unsafe.Pointer(name))
 	cdata := C.CBytes(data)
 	defer C.free(cdata)
 	res := C.write_file_at_root(phDevice, name, (*C.char)(cdata), C.int(len(data)))
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("FM_CPC_FILE_WriteFile error, rv = %x\n", res)
 	}
@@ -332,7 +372,12 @@ func cBytesOrZero(data []byte) unsafe.Pointer {
 }
 
 // FMCPCHMACSM3 computes HMAC-SM3 with a host key on the CPC device.
-func FMCPCHMACSM3(phDevice unsafe.Pointer, key []byte, data []byte) ([]byte, error) {
+func FMCPCHMACSM3(phDevice unsafe.Pointer, key []byte, data []byte) (result []byte, err error) {
+	start := logCardCallStart("FM_CPC_HMAC", zap.Int("key_length", len(key)), zap.Int("data_length", len(data)))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_HMAC", start, rv, err, zap.Int("key_length", len(key)), zap.Int("data_length", len(data)))
+	}()
 	if len(key) > HMACSM3BlockSize {
 		return nil, errors.Errorf("FM_CPC_HMAC key length %d exceeds %d bytes", len(key), HMACSM3BlockSize)
 	}
@@ -348,6 +393,7 @@ func FMCPCHMACSM3(phDevice unsafe.Pointer, key []byte, data []byte) ([]byte, err
 	outLen := C.uint(len(out))
 	res := C.fm_cpc_hmac_sm3(phDevice, (*C.uchar)(ckey), C.uint(len(key)),
 		(*C.uchar)(cdata), C.uint(len(data)), (*C.uchar)(unsafe.Pointer(&out[0])), &outLen)
+	rv = int(res)
 	if res != 0 {
 		return nil, errors.Errorf("FM_CPC_HMAC error, rv = %x", res)
 	}
@@ -357,7 +403,12 @@ func FMCPCHMACSM3(phDevice unsafe.Pointer, key []byte, data []byte) ([]byte, err
 	return out[:outLen], nil
 }
 
-func FMCPCECCVerify(phDevice unsafe.Pointer, data []byte, sign []byte) error {
+func FMCPCECCVerify(phDevice unsafe.Pointer, data []byte, sign []byte) (err error) {
+	start := logCardCallStart("FM_CPC_ECC_Verify", zap.Int("data_length", len(data)), zap.Int("sign_length", len(sign)))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_ECC_Verify", start, rv, err, zap.Int("data_length", len(data)), zap.Int("sign_length", len(sign)))
+	}()
 	if len(data) != 32 {
 		return errors.Errorf("FM_CPC_ECC_Verify data length must be 32 bytes")
 	}
@@ -370,6 +421,7 @@ func FMCPCECCVerify(phDevice unsafe.Pointer, data []byte, sign []byte) error {
 	defer C.free(csign)
 
 	res := C.ecc_verify(phDevice, (*C.char)(cdata), (*C.char)(csign))
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("FM_CPC_ECC_Verify error, rv = %x\n", res)
 	}

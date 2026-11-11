@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"go.uber.org/zap"
 )
 
 var libraryState struct {
@@ -31,7 +33,7 @@ var libraryState struct {
 // open a device. Empty paths use the system loader's search path. A successful
 // load is kept for the lifetime of the process; changing paths requires a
 // restart. Failed loads are cleaned up and may be retried.
-func LoadLibraries(sdfPath, cpcPath string) error {
+func LoadLibraries(sdfPath, cpcPath string) (err error) {
 	if sdfPath == "" {
 		sdfPath = "libsgd.so"
 	}
@@ -49,6 +51,11 @@ func LoadLibraries(sdfPath, cpcPath string) error {
 		}
 		return nil
 	}
+	// Log only actual load attempts so the already-loaded fast path stays quiet.
+	start := logCardCallStart("SM crypto library load", zap.String("sdf_library", sdfPath), zap.String("cpc_library", cpcPath))
+	defer func() {
+		logCardCallEnd("SM crypto library load", start, 0, err, zap.String("sdf_library", sdfPath), zap.String("cpc_library", cpcPath))
+	}()
 	if err := loadLibraries(sdfPath, cpcPath); err != nil {
 		return err
 	}

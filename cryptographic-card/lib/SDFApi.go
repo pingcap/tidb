@@ -174,6 +174,7 @@ import (
 	"unsafe"
 
 	"github.com/pingcap/errors"
+	"go.uber.org/zap"
 )
 
 var (
@@ -191,50 +192,67 @@ type GoECCCipher struct {
 	C string
 }
 
-func OpenSDFDev() (unsafe.Pointer, error) {
-	phDevice := unsafe.Pointer(nil)
+func OpenSDFDev() (phDevice unsafe.Pointer, err error) {
+	start := logCardCallStart("SDF_OpenDevice")
+	var rv int
+	defer func() { logCardCallEnd("SDF_OpenDevice", start, rv, err) }()
 	res := C.pkdb_SDF_OpenDevice(&phDevice)
+	rv = int(res)
 	if res != 0 {
 		return nil, errors.Errorf("SDF_OpenDevice error, rv = %U\n", res)
 	}
 	return phDevice, nil
 }
 
-func CloseSDFDev(phDevice unsafe.Pointer) error {
+func CloseSDFDev(phDevice unsafe.Pointer) (err error) {
+	start := logCardCallStart("SDF_CloseDevice")
+	var rv int
+	defer func() { logCardCallEnd("SDF_CloseDevice", start, rv, err) }()
 	if phDevice == nil {
 		return errors.Errorf("phDevice is nil can not close")
 	}
 	res := C.pkdb_SDF_CloseDevice(phDevice)
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("SDF_CloseDevice error, rv = %U\n", res)
 	}
 	return nil
 }
 
-func OpenSDFSession(phDevice unsafe.Pointer) (unsafe.Pointer, error) {
-	phSession := unsafe.Pointer(nil)
+func OpenSDFSession(phDevice unsafe.Pointer) (phSession unsafe.Pointer, err error) {
+	start := logCardCallStart("SDF_OpenSession")
+	var rv int
+	defer func() { logCardCallEnd("SDF_OpenSession", start, rv, err) }()
 	if phDevice == nil {
 		return nil, errors.Errorf("SDF Device is nil ,can not open session")
 	}
 	res := C.pkdb_SDF_OpenSession(phDevice, &phSession)
+	rv = int(res)
 	if res != 0 {
 		return nil, errors.Errorf("SDF_OpenSession error, rv = %U\n", res)
 	}
 	return phSession, nil
 }
 
-func CloseSDFSession(phSession unsafe.Pointer) error {
+func CloseSDFSession(phSession unsafe.Pointer) (err error) {
+	start := logCardCallStart("SDF_CloseSession")
+	var rv int
+	defer func() { logCardCallEnd("SDF_CloseSession", start, rv, err) }()
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not close session")
 	}
 	res := C.pkdb_SDF_CloseSession(phSession)
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("SDF_CloseSession error, rv = %U\n", res)
 	}
 	return nil
 }
 
-func GetkeyAccess(phSession unsafe.Pointer, id uint, pwd string) error {
+func GetkeyAccess(phSession unsafe.Pointer, id uint, pwd string) (err error) {
+	start := logCardCallStart("SDF_GetPrivateKeyAccessRight", zap.Uint("key_id", id))
+	var rv int
+	defer func() { logCardCallEnd("SDF_GetPrivateKeyAccessRight", start, rv, err, zap.Uint("key_id", id)) }()
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not get key access")
 	}
@@ -242,30 +260,42 @@ func GetkeyAccess(phSession unsafe.Pointer, id uint, pwd string) error {
 	defer C.free(unsafe.Pointer(cpwd))
 	pwdlen := len(pwd)
 	res := C.pkdb_SDF_GetPrivateKeyAccessRight(phSession, C.uint(id), C.touchar(cpwd), C.uint(pwdlen))
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("GetPrivateKeyAccessRight error, rv = %U\n", res)
 	}
 	return nil
 }
 
-func ReleasekeyAccess(phSession unsafe.Pointer, id uint) error {
+func ReleasekeyAccess(phSession unsafe.Pointer, id uint) (err error) {
+	start := logCardCallStart("SDF_ReleasePrivateKeyAccessRight", zap.Uint("key_id", id))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_ReleasePrivateKeyAccessRight", start, rv, err, zap.Uint("key_id", id))
+	}()
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not release key access")
 	}
 	res := C.pkdb_SDF_ReleasePrivateKeyAccessRight(phSession, C.uint(id))
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("GetPrivateKeyAccessRight error, rv = %U\n", res)
 	}
 	return nil
 }
 
-func InitSM3Hash(phSession unsafe.Pointer, id uint, signerID string, pubkey string) error {
+func InitSM3Hash(phSession unsafe.Pointer, id uint, signerID string, pubkey string) (err error) {
+	start := logCardCallStart("SDF_HashInit", zap.Uint("key_id", id))
+	var rv int
+	defer func() { logCardCallEnd("SDF_HashInit", start, rv, err, zap.Uint("key_id", id)) }()
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not init sm4 hash")
 	}
 	if signerID == "" && pubkey == "" {
-		if rv := C.pkdb_SDF_HashInit(phSession, C.SGD_SM3, nil, nil, 0); rv != 0 {
-			return errors.Errorf("SDF_HashInit failed, rv = %x", rv)
+		res := C.pkdb_SDF_HashInit(phSession, C.SGD_SM3, nil, nil, 0)
+		rv = int(res)
+		if res != 0 {
+			return errors.Errorf("SDF_HashInit failed, rv = %x", res)
 		}
 		return nil
 	}
@@ -275,6 +305,7 @@ func InitSM3Hash(phSession unsafe.Pointer, id uint, signerID string, pubkey stri
 	defer C.free(unsafe.Pointer(cPubkey))
 	errorInfo := unsafe.Pointer(nil)
 	res := C.init_sm3_hash(phSession, C.uint(id), C.touchar(cSignerID), cPubkey, C.int(len(pubkey)), &errorInfo)
+	rv = int(res)
 	if res != 0 {
 		var goErrorInfo string
 		if errorInfo != nil {
@@ -286,7 +317,12 @@ func InitSM3Hash(phSession unsafe.Pointer, id uint, signerID string, pubkey stri
 	return nil
 }
 
-func UpdateSM3HASH(phSession unsafe.Pointer, data string) error {
+func UpdateSM3HASH(phSession unsafe.Pointer, data string) (err error) {
+	start := logCardCallStart("SDF_HashUpdate", zap.Int("data_length", len(data)))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_HashUpdate", start, rv, err, zap.Int("data_length", len(data)))
+	}()
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not update sm4 hash")
 	}
@@ -294,6 +330,7 @@ func UpdateSM3HASH(phSession unsafe.Pointer, data string) error {
 	defer C.free(unsafe.Pointer(cData))
 	dataLen := len(data)
 	res := C.pkdb_SDF_HashUpdate(phSession, C.touchar(cData), C.uint(dataLen))
+	rv = int(res)
 	if res != 0 {
 
 		return errors.Errorf("error coder:%U,error info: SDF_HashUpdate failed", res)
@@ -301,7 +338,10 @@ func UpdateSM3HASH(phSession unsafe.Pointer, data string) error {
 	return nil
 }
 
-func FinalSM3HASH(phSession unsafe.Pointer) (string, error) {
+func FinalSM3HASH(phSession unsafe.Pointer) (result string, err error) {
+	start := logCardCallStart("SDF_HashFinal")
+	var rv int
+	defer func() { logCardCallEnd("SDF_HashFinal", start, rv, err) }()
 	if phSession == nil {
 		return "", errors.Errorf("SDF session is nil, can not final sm4 hash")
 	}
@@ -312,6 +352,7 @@ func FinalSM3HASH(phSession unsafe.Pointer) (string, error) {
 	}
 	defer C.free(unsafe.Pointer(dataOut))
 	res := C.pkdb_SDF_HashFinal(phSession, dataOut, &id)
+	rv = int(res)
 	if res != 0 {
 		return "", errors.Errorf("error coder:%U,error info: SDF_HashUpdate failed", res)
 	}
@@ -322,12 +363,18 @@ func FinalSM3HASH(phSession unsafe.Pointer) (string, error) {
 	return resDat, nil
 }
 
-func SDFRandom(phSession unsafe.Pointer, randonLen uint) (string, error) {
+func SDFRandom(phSession unsafe.Pointer, randonLen uint) (result string, err error) {
+	start := logCardCallStart("SDF_GenerateRandom", zap.Uint("length", randonLen))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_GenerateRandom", start, rv, err, zap.Uint("length", randonLen))
+	}()
 	if phSession == nil {
 		return "", errors.Errorf("SDF session is nil, can not get SDFRandom")
 	}
 	randomDate := unsafe.Pointer(nil)
 	res := C.go_generaterandom(phSession, C.uint(randonLen), &randomDate)
+	rv = int(res)
 	if res != 0 {
 		if randomDate != nil {
 			C.free(unsafe.Pointer(randomDate))
@@ -342,7 +389,12 @@ func SDFRandom(phSession unsafe.Pointer, randonLen uint) (string, error) {
 	return out, nil
 }
 
-func SDFExternalSignECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivateKey string, pucData string) (string, error) {
+func SDFExternalSignECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivateKey string, pucData string) (result string, err error) {
+	start := logCardCallStart("SDF_ExternalSign_ECC", zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(pucData)))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_ExternalSign_ECC", start, rv, err, zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(pucData)))
+	}()
 	if phSession == nil {
 		return "", errors.Errorf("SDF session is nil, can not get SDFRandom")
 	}
@@ -359,6 +411,7 @@ func SDFExternalSignECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivateKey st
 	}()
 	pucDataLen := len(pucData)
 	res := C.sdf_SDF_ExternalSign_ECC(phSession, C.uint(uiAlgID), cPucPrivateKey, cPucData, C.uint(pucDataLen), &intermediateData, (*C.int)(unsafe.Pointer(&dataLen)))
+	rv = int(res)
 	if res != 0 {
 		if intermediateData != nil {
 			C.free(unsafe.Pointer(intermediateData))
@@ -373,7 +426,12 @@ func SDFExternalSignECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivateKey st
 	return out, nil
 }
 
-func SDFExternalVerifyECC(phSession unsafe.Pointer, uiAlgID uint, pucPublicKey string, pucData string, intermediateData string) error {
+func SDFExternalVerifyECC(phSession unsafe.Pointer, uiAlgID uint, pucPublicKey string, pucData string, intermediateData string) (err error) {
+	start := logCardCallStart("SDF_ExternalVerify_ECC", zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(pucData)))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_ExternalVerify_ECC", start, rv, err, zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(pucData)))
+	}()
 	if phSession == nil {
 		return errors.Errorf("SDF session is nil, can not get SDFRandom")
 	}
@@ -393,17 +451,24 @@ func SDFExternalVerifyECC(phSession unsafe.Pointer, uiAlgID uint, pucPublicKey s
 	}()
 	pucDataLen := len(pucData)
 	res := C.sdf_SDF_ExternalVerify_ECC(phSession, C.uint(uiAlgID), cPucPublicKey, cPucData, C.uint(pucDataLen), cIntermediateData)
+	rv = int(res)
 	if res != 0 {
 		return errors.Errorf("error coder:%U,error info: sdf_SDF_ExternalVerify_ECC failed", res)
 	}
 	return nil
 }
 
-func GenrateECCKey(phSession unsafe.Pointer, uiAlgID uint, keyBits uint) (string, string, error) {
+func GenrateECCKey(phSession unsafe.Pointer, uiAlgID uint, keyBits uint) (pubKey string, privKey string, err error) {
+	start := logCardCallStart("SDF_GenerateKeyPair_ECC", zap.Uint("algorithm", uiAlgID), zap.Uint("key_bits", keyBits))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_GenerateKeyPair_ECC", start, rv, err, zap.Uint("algorithm", uiAlgID), zap.Uint("key_bits", keyBits))
+	}()
 	pucPublicKey := unsafe.Pointer(nil)
 	pucPrivateKey := unsafe.Pointer(nil)
 	var publicKeyLen, privateKeyLen int
 	res := C.genrateKey_ECC(phSession, C.uint(uiAlgID), C.uint(keyBits), &pucPublicKey, (*C.int)(unsafe.Pointer(&publicKeyLen)), &pucPrivateKey, (*C.int)(unsafe.Pointer(&privateKeyLen)))
+	rv = int(res)
 	if res != 0 {
 		if pucPublicKey != nil {
 			C.free(unsafe.Pointer(pucPublicKey))
@@ -425,7 +490,12 @@ func GenrateECCKey(phSession unsafe.Pointer, uiAlgID uint, keyBits uint) (string
 	return goPublicKey, goPrivateKey, nil
 }
 
-func SDFExternalEncryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPublicKey string, data string) (string, error) {
+func SDFExternalEncryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPublicKey string, data string) (result string, err error) {
+	start := logCardCallStart("SDF_ExternalEncrypt_ECC", zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(data)))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_ExternalEncrypt_ECC", start, rv, err, zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(data)))
+	}()
 	if phSession == nil {
 		return "", errors.Errorf("SDF session is nil, can not get SDFRandom")
 	}
@@ -445,6 +515,7 @@ func SDFExternalEncryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPublicKey 
 	var outLen int
 	pucEncData := unsafe.Pointer(nil)
 	res := C.sdf_SDF_ExternalEncrypt_ECC(phSession, C.uint(uiAlgID), cPucPublicKey, cData, C.int(dataLen), &pucEncData, (*C.int)(unsafe.Pointer(&outLen)))
+	rv = int(res)
 	if res != 0 {
 		if pucEncData != nil {
 			C.free(unsafe.Pointer(pucEncData))
@@ -461,7 +532,12 @@ func SDFExternalEncryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPublicKey 
 	return goPucEncData, nil
 }
 
-func SDFExternalDecryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivatey string, data string) (string, error) {
+func SDFExternalDecryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivatey string, data string) (result string, err error) {
+	start := logCardCallStart("SDF_ExternalDecrypt_ECC", zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(data)))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_ExternalDecrypt_ECC", start, rv, err, zap.Uint("algorithm", uiAlgID), zap.Int("data_length", len(data)))
+	}()
 	if phSession == nil {
 		return "", errors.Errorf("SDF session is nil, can not get SDFRandom")
 	}
@@ -477,6 +553,7 @@ func SDFExternalDecryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivatey s
 	var outLen int
 	pucDecData := unsafe.Pointer(nil)
 	res := C.sdf_SDF_ExternalDecrypt_ECC(phSession, C.uint(uiAlgID), cPucPrivatey, cData, &pucDecData, (*C.int)(unsafe.Pointer(&outLen)))
+	rv = int(res)
 	if res != 0 {
 		if pucDecData != nil {
 			C.free(unsafe.Pointer(pucDecData))
@@ -493,7 +570,12 @@ func SDFExternalDecryptECC(phSession unsafe.Pointer, uiAlgID uint, pucPrivatey s
 	return goPucDecData, nil
 }
 
-func SDFInternalDecryptECC(phSession unsafe.Pointer, uKeyID uint, pwd string, data string) (string, error) {
+func SDFInternalDecryptECC(phSession unsafe.Pointer, uKeyID uint, pwd string, data string) (result string, err error) {
+	start := logCardCallStart("SDF_InternalDecrypt_ECC", zap.Uint("key_id", uKeyID))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_InternalDecrypt_ECC", start, rv, err, zap.Uint("key_id", uKeyID))
+	}()
 	if phSession == nil {
 		return "", errors.Errorf("SDFInternalDecryptECC: SDF session is nil")
 	}
@@ -507,6 +589,7 @@ func SDFInternalDecryptECC(phSession unsafe.Pointer, uKeyID uint, pwd string, da
 	var outLen int
 	pucDecData := unsafe.Pointer(nil)
 	res := C.sdf_SDF_InternalDecrypt_ECC(phSession, C.uint(uKeyID), C.uint(SDFSM2CRYP), cData, &pucDecData, (*C.int)(unsafe.Pointer(&outLen)))
+	rv = int(res)
 	if res != 0 {
 		if pucDecData != nil {
 			C.free(unsafe.Pointer(pucDecData))
@@ -526,7 +609,12 @@ func SDFInternalDecryptECC(phSession unsafe.Pointer, uKeyID uint, pwd string, da
 	return goPucDecData, nil
 }
 
-func SDFInternalEncryptECC(phSession unsafe.Pointer, uKeyID uint, pwd string, data string) (string, error) {
+func SDFInternalEncryptECC(phSession unsafe.Pointer, uKeyID uint, pwd string, data string) (result string, err error) {
+	start := logCardCallStart("SDF_InternalEncrypt_ECC", zap.Uint("key_id", uKeyID))
+	var rv int
+	defer func() {
+		logCardCallEnd("SDF_InternalEncrypt_ECC", start, rv, err, zap.Uint("key_id", uKeyID))
+	}()
 	if phSession == nil {
 		return "", errors.Errorf("SDFInternalDecryptECC: SDF session is nil")
 	}
@@ -539,6 +627,7 @@ func SDFInternalEncryptECC(phSession unsafe.Pointer, uKeyID uint, pwd string, da
 	}
 	pucDecData := unsafe.Pointer(nil)
 	res := C.sdf_SDF_InternalEncrypt_ECC(phSession, C.uint(uKeyID), C.uint(SDFSM2CRYP), cData, C.int(len(data)), &pucDecData)
+	rv = int(res)
 	if res != 0 {
 		if pucDecData != nil {
 			C.free(unsafe.Pointer(pucDecData))
