@@ -18,6 +18,7 @@ package smcrypto
 
 import (
 	"crypto/hmac"
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -26,7 +27,13 @@ import (
 	sdfapi "github.com/pingcap/tidb/cryptographic-card/lib"
 	"github.com/pingcap/tidb/pkg/config"
 	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
+	"github.com/pingcap/tidb/pkg/util/logutil"
+	"go.uber.org/zap"
 )
+
+// hardwareHMACSM3KeySize is the size of the generated device key. It matches
+// the software keyring data key size.
+const hardwareHMACSM3KeySize = dataKeySize
 
 // openHardwareDevice opens one device handle lazily and caches it for the
 // process lifetime. The card supports multithreaded use of a handle, but not
@@ -52,23 +59,110 @@ func openHardwareDevice() (unsafe.Pointer, error) {
 	return device, nil
 }
 
-// hmacSM3WithKey returns the HMAC-SM3 digest of data under key.
-//
-// When security.sm-crypto is enabled the digest is computed by the configured
-// crypto card; otherwise a software implementation is used. Keys longer than
-// the SM3 block size are hashed first, as required by HMAC (RFC 2104).
-//
-// Callers must not pass external keys: production code goes through
-// HMACSM3Managed so the key is never chosen outside the keyring.
-func hmacSM3WithKey(key, data []byte) ([]byte, error) {
+// hardwareHMACSM3 computes HMAC-SM3 with the key stored at keyIndex on the
+// card. The key never leaves the device.
+func hardwareHMACSM3(keyIndex uint32, data []byte) ([]byte, error) {
+	if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
+		return nil, err
+	}
+	device, err := openHardwareDevice()
+	if err != nil {
+		return nil, err
+	}
+	digest, err := sdfapi.FMCPCHMACSM3WithKeyIndex(device, uint(keyIndex), data)
+	if err != nil {
+		return nil, err
+	}
+	if len(digest) != sm3.Size {
+		return nil, fmt.Errorf("crypto card returned HMAC-SM3 digest of %d bytes, want %d", len(digest), sm3.Size)
+	}
+	return digest, nil
+}
+
+// hardwareInitMu serializes device key creation so concurrent first use does
+// not generate competing keys at the same index.
+var hardwareInitMu sync.Mutex
+
+// hardwareHMACSM3Managed computes HMAC-SM3 with the card key at the configured
+// key index, creating the key on first use when auto creation is enabled. The
+// returned version is the device key index: it identifies the card key that
+// produced the digest and matches the configured index. Unlike the software
+// keyring version it does not track regeneration — explicitly deleting and
+// re-initializing the key at the same index changes the key material but not
+// the index, which invalidates all digests made with the old key.
+func hardwareHMACSM3Managed(data []byte) ([]byte, uint32, error) {
+	keyIndex := config.GetGlobalConfig().Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex
+	digest, err := hardwareHMACSM3(keyIndex, data)
+	if err == nil {
+		return digest, keyIndex, nil
+	}
+	if !sdfapi.IsKeyNotExist(err) {
+		return nil, 0, err
+	}
+
+	hardwareInitMu.Lock()
+	defer hardwareInitMu.Unlock()
+	// Another caller may have created the key while this one waited.
+	digest, err = hardwareHMACSM3(keyIndex, data)
+	if err == nil {
+		return digest, keyIndex, nil
+	}
+	if !sdfapi.IsKeyNotExist(err) {
+		return nil, 0, err
+	}
+	if !autoCreate() {
+		return nil, 0, ErrKeyNotInitialized
+	}
+	if err := generateHardwareKey(keyIndex); err != nil {
+		return nil, 0, err
+	}
+	digest, err = hardwareHMACSM3(keyIndex, data)
+	if err != nil {
+		return nil, 0, err
+	}
+	return digest, keyIndex, nil
+}
+
+// generateHardwareKey asks the card to generate and store a new key at
+// keyIndex. The card returns the key bytes, which are discarded immediately.
+func generateHardwareKey(keyIndex uint32) error {
+	if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
+		return err
+	}
+	device, err := openHardwareDevice()
+	if err != nil {
+		return err
+	}
+	if err := sdfapi.FMCPCGenerateKey(device, uint(keyIndex), hardwareHMACSM3KeySize); err != nil {
+		return err
+	}
+	logutil.BgLogger().Warn(
+		"sm crypto created a hardware HMAC-SM3 key",
+		zap.Uint32("key_index", keyIndex),
+	)
+	return nil
+}
+
+// InitializeHardwareKey creates the hardware HMAC-SM3 key at the configured
+// key index if it does not exist yet, regardless of the auto-create setting.
+// It is meant for explicit administrative initialization.
+func InitializeHardwareKey() (uint32, error) {
 	if !config.GetGlobalConfig().Security.SMCrypto.Enabled {
-		return softwareHMACSM3(key, data)
+		return 0, errors.New("sm crypto is disabled")
 	}
-	if len(key) > sdfapi.HMACSM3BlockSize {
-		hashedKey := sm3.Sum(key)
-		key = hashedKey[:]
+	keyIndex := config.GetGlobalConfig().Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex
+	hardwareInitMu.Lock()
+	defer hardwareInitMu.Unlock()
+
+	if _, err := hardwareHMACSM3(keyIndex, []byte("probe")); err == nil {
+		return keyIndex, nil
+	} else if !sdfapi.IsKeyNotExist(err) {
+		return 0, err
 	}
-	return hardwareHMACSM3(key, data)
+	if err := generateHardwareKey(keyIndex); err != nil {
+		return 0, err
+	}
+	return keyIndex, nil
 }
 
 func softwareHMACSM3(key, data []byte) ([]byte, error) {
@@ -77,22 +171,4 @@ func softwareHMACSM3(key, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return mac.Sum(nil), nil
-}
-
-func hardwareHMACSM3(key, data []byte) ([]byte, error) {
-	if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
-		return nil, err
-	}
-	device, err := openHardwareDevice()
-	if err != nil {
-		return nil, err
-	}
-	digest, err := sdfapi.FMCPCHMACSM3(device, key, data)
-	if err != nil {
-		return nil, err
-	}
-	if len(digest) != sm3.Size {
-		return nil, fmt.Errorf("crypto card returned HMAC-SM3 digest of %d bytes, want %d", len(digest), sm3.Size)
-	}
-	return digest, nil
 }

@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "CPCApi.go",
         "SDFApi.go",
+        "card_error.go",
         "logging.go",
         "pkdb_runtime.go",
         "pkdb_runtime_linux_arm64.go",

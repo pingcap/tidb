@@ -65,3 +65,34 @@ curl -i http://127.0.0.1:10080/sm-crypto/check
 生命周期内缓存。加载、设备访问、KAT 或清理失败均会拒绝硬件使用，后续调用
 可以重试。启用硬件时不会自动回退到软件实现；关闭时不会加载 SDK 或打开设备。
 启用模式下，`/sm-crypto/check` 也必须在 KAT 通过后才会成功。
+
+## HMAC-SM3 密钥索引
+
+硬件 HMAC-SM3 不再接收主机传入的密钥，而是使用密码卡上指定索引中的密钥。
+密钥始终留在卡内，不会导出到主机。
+
+```toml
+[security.sm-crypto.fisec-crypto-card]
+hmac-sm3-key-index = 6000
+```
+
+`hmac-sm3-key-index` 默认是 `6000`，部署时应确认该索引未被设备上的其他业务
+占用。第一次使用该索引时：
+
+- `security.sm-crypto.keyring.auto-create = true`（默认）：若索引中没有密钥，
+  由密码卡生成 32 字节随机密钥并永久保存在该索引。
+- `auto-create = false`：索引中没有密钥时返回未初始化错误，需先显式初始化。
+- 用户也可以使用厂商工具预先向该索引导入固定密钥；TiDB 只按索引使用，不读取
+  密钥内容。
+
+关闭自动创建后，可通过管理接口显式初始化：
+
+```sh
+curl -X POST http://127.0.0.1:10080/api/v1/admin/sm-crypto/hardware-key/init
+```
+
+成功返回 `{"result":"ok","key-index":6000}`。索引中已有密钥时接口直接返回成功，
+不会覆盖。
+
+测试时建议通过 `TIDB_TEST_SM_CRYPTO_HMAC_KEY_INDEX` 指定一个独立的测试索引，
+避免影响生产索引。测试会先向该索引导入固定密钥，再与软件 HMAC-SM3 结果比对。

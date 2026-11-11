@@ -43,6 +43,9 @@ struct crypto_api {
 	__typeof__(FM_CPC_Encrypt) *FM_CPC_Encrypt;
 	__typeof__(FM_CPC_Decrypt) *FM_CPC_Decrypt;
 	__typeof__(FM_CPC_ExportKey) *FM_CPC_ExportKey;
+	__typeof__(FM_CPC_GenKey) *FM_CPC_GenKey;
+	__typeof__(FM_CPC_ImportKey) *FM_CPC_ImportKey;
+	__typeof__(FM_CPC_DelKey) *FM_CPC_DelKey;
 	__typeof__(FM_CPC_FILE_ReadFile) *FM_CPC_FILE_ReadFile;
 	__typeof__(FM_CPC_FILE_WriteFile) *FM_CPC_FILE_WriteFile;
 	__typeof__(FM_CPC_ECCVerify) *FM_CPC_ECCVerify;
@@ -101,6 +104,9 @@ int pkdb_crypto_load(const char *sdf_path, const char *cpc_path, char *error, si
 	RESOLVE(cpc, FM_CPC_Encrypt);
 	RESOLVE(cpc, FM_CPC_Decrypt);
 	RESOLVE(cpc, FM_CPC_ExportKey);
+	RESOLVE(cpc, FM_CPC_GenKey);
+	RESOLVE(cpc, FM_CPC_ImportKey);
+	RESOLVE(cpc, FM_CPC_DelKey);
 	RESOLVE(cpc, FM_CPC_FILE_ReadFile);
 	RESOLVE(cpc, FM_CPC_FILE_WriteFile);
 	RESOLVE(cpc, FM_CPC_ECCVerify);
@@ -247,6 +253,24 @@ FM_RET pkdb_FM_CPC_ExportKey(FM_HANDLE hDev, FM_HKEY hKey, FM_U8 *pu8Key, FM_U32
 {
 	if (api.FM_CPC_ExportKey == NULL) return (FM_RET)-1;
 	return api.FM_CPC_ExportKey(hDev, hKey, pu8Key, pu32Len);
+}
+
+FM_RET pkdb_FM_CPC_GenKey(FM_HANDLE hDev, FM_U32 u32Alg, FM_U32 u32InLen, FM_HKEY *phKey, FM_U8 *pu8Key)
+{
+	if (api.FM_CPC_GenKey == NULL) return (FM_RET)-1;
+	return api.FM_CPC_GenKey(hDev, u32Alg, u32InLen, phKey, pu8Key);
+}
+
+FM_RET pkdb_FM_CPC_ImportKey(FM_HANDLE hDev, FM_U32 u32Alg, FM_U8 *pu8Key, FM_U32 u32KeyLen, FM_HKEY *phKey)
+{
+	if (api.FM_CPC_ImportKey == NULL) return (FM_RET)-1;
+	return api.FM_CPC_ImportKey(hDev, u32Alg, pu8Key, u32KeyLen, phKey);
+}
+
+FM_RET pkdb_FM_CPC_DelKey(FM_HANDLE hDev, FM_HKEY hKey)
+{
+	if (api.FM_CPC_DelKey == NULL) return (FM_RET)-1;
+	return api.FM_CPC_DelKey(hDev, hKey);
 }
 
 FM_RET pkdb_FM_CPC_FILE_ReadFile(FM_HANDLE hDev, FM_S8 *ps8DirName, FM_S8 *ps8FileName, FM_U32 u32Offset, FM_U32 u32Size, FM_U8 *pu8Buf)

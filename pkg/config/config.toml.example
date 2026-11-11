@@ -253,6 +253,12 @@ backend = ""
 [security.sm-crypto.fisec-crypto-card]
 sdf-library-path = ""
 cpc-library-path = ""
+# Device key index for hardware HMAC-SM3. The key stays on the card.
+hmac-sm3-key-index = 6000
+
+[security.sm-crypto.keyring]
+# Create the managed SM crypto key on first use.
+auto-create = true
 
 [status]
 # If enable status report HTTP service.

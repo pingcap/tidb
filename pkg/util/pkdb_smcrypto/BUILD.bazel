@@ -34,7 +34,9 @@ go_test(
     ],
     embed = [":pkdb_smcrypto"],
     deps = [
+        "//cryptographic-card/lib",
         "//pkg/config",
+        "//pkg/util/encryption-self-check",
         "@com_github_stretchr_testify//require",
     ],
 )

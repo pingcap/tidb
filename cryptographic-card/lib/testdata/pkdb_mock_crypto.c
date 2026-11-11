@@ -18,6 +18,9 @@
 static char mock_device;
 static char mock_session;
 
+#define MOCK_MAX_KEY_INDEX 8192
+static char mock_key_present[MOCK_MAX_KEY_INDEX];
+
 int SDF_OpenDevice(void **phDeviceHandle)
 {
 	*phDeviceHandle = &mock_device;
@@ -139,6 +142,28 @@ FM_RET FM_CPC_ExportKey(FM_HANDLE hDev, FM_HKEY hKey, FM_U8 *pu8Key, FM_U32 *pu3
 	return 0;
 }
 
+FM_RET FM_CPC_GenKey(FM_HANDLE hDev, FM_U32 u32Alg, FM_U32 u32InLen, FM_HKEY *phKey, FM_U8 *pu8Key)
+{
+	unsigned long index = (unsigned long)*phKey;
+	if (index < MOCK_MAX_KEY_INDEX) mock_key_present[index] = 1;
+	if (pu8Key != NULL) memset(pu8Key, 0x11, u32InLen);
+	return 0;
+}
+
+FM_RET FM_CPC_ImportKey(FM_HANDLE hDev, FM_U32 u32Alg, FM_U8 *pu8Key, FM_U32 u32KeyLen, FM_HKEY *phKey)
+{
+	unsigned long index = (unsigned long)*phKey;
+	if (index < MOCK_MAX_KEY_INDEX) mock_key_present[index] = 1;
+	return 0;
+}
+
+FM_RET FM_CPC_DelKey(FM_HANDLE hDev, FM_HKEY hKey)
+{
+	unsigned long index = (unsigned long)hKey;
+	if (index < MOCK_MAX_KEY_INDEX) mock_key_present[index] = 0;
+	return 0;
+}
+
 FM_RET FM_CPC_FILE_ReadFile(FM_HANDLE hDev, FM_S8 *ps8DirName, FM_S8 *ps8FileName, FM_U32 u32Offset, FM_U32 u32Size, FM_U8 *pu8Buf)
 {
 	return 0;
@@ -156,7 +181,9 @@ FM_RET FM_CPC_ECCVerify(FM_HANDLE hDev, FM_U32 u32Alg, FM_HKEY hKey, FM_ECC_Publ
 
 FM_U32 FM_CPC_HMAC_INIT_Ctx(FM_HANDLE hDev, FM_U32 u32KeyID, FM_U8 *symkey, FM_U32 symkeylen, FM_U8 *u8K0opad, PFM_CPC_SM3_CTX pSM3Ctx)
 {
-	return 0;
+	if (u32KeyID == (FM_U32)(unsigned long)FM_HKEY_FROM_HOST) return 0;
+	if (u32KeyID < MOCK_MAX_KEY_INDEX && mock_key_present[u32KeyID]) return 0;
+	return 0xf9688a0; /* FME_KEYNOTEXIST with call context bits. */
 }
 
 FM_U32 FM_CPC_HMAC_UPDATE_Ctx(FM_HANDLE hDev, FM_U8 *pu8InBuf, FM_U32 u32InLen, PFM_CPC_SM3_CTX pSM3Ctx)

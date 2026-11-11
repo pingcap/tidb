@@ -128,9 +128,9 @@ int ecc_verify(FM_HANDLE g_hDev, char *data, char *sign) {
     return pkdb_FM_CPC_ECCVerify(g_hDev, u32Alg, 0, NULL, data, 32, &to_verify);
 }
 
-// One-shot HMAC-SM3 with a host key. The context-based API avoids the
-// device-global state of the older FM_CPC_HMAC_INIT interface.
-int fm_cpc_hmac_sm3(FM_HANDLE hDev, unsigned char *key, unsigned int keyLen,
+// One-shot HMAC-SM3 with the key stored on the device at u32KeyID, so the key
+// never reaches the host.
+int fm_cpc_hmac_sm3_key_index(FM_HANDLE hDev, FM_U32 u32KeyID,
 		unsigned char *data, unsigned int dataLen, unsigned char *out,
 		unsigned int *outLen) {
 	FM_CPC_SM3_CTX ctx;
@@ -138,8 +138,7 @@ int fm_cpc_hmac_sm3(FM_HANDLE hDev, unsigned char *key, unsigned int keyLen,
 
 	memset(&ctx, 0, sizeof(ctx));
 	memset(k0opad, 0, sizeof(k0opad));
-	FM_U32 rv = pkdb_FM_CPC_HMAC_INIT_Ctx(hDev, (FM_U32)(FM_UP)FM_HKEY_FROM_HOST,
-		key, keyLen, k0opad, &ctx);
+	FM_U32 rv = pkdb_FM_CPC_HMAC_INIT_Ctx(hDev, u32KeyID, NULL, 0, k0opad, &ctx);
 	if (rv != 0) {
 		return (int)rv;
 	}
@@ -150,6 +149,33 @@ int fm_cpc_hmac_sm3(FM_HANDLE hDev, unsigned char *key, unsigned int keyLen,
 		}
 	}
 	return (int)pkdb_FM_CPC_HMAC_FINAL_Ctx(hDev, k0opad, &ctx, out, outLen);
+}
+
+// fm_cpc_gen_key asks the device to generate a random symmetric key and store it
+// at u32KeyID. pu8Key is NULL: per the vendor manual the device only returns the
+// key when pu8Key is not NULL, so the key never leaves the card.
+int fm_cpc_gen_key(FM_HANDLE hDev, FM_U32 u32KeyID, FM_U32 u32Alg, FM_U32 u32KeyLen) {
+	FM_HKEY hkey = (FM_HKEY)(FM_UP)u32KeyID;
+	FM_RET rv = pkdb_FM_CPC_GenKey(hDev, u32Alg, u32KeyLen, &hkey, NULL);
+	if (rv != 0) {
+		return (int)rv;
+	}
+	return (FM_UP)hkey == (FM_UP)u32KeyID ? 0 : -1;
+}
+
+// fm_cpc_import_key stores a host-provided symmetric key at u32KeyID.
+int fm_cpc_import_key(FM_HANDLE hDev, FM_U32 u32KeyID, FM_U32 u32Alg,
+		unsigned char *key, FM_U32 keyLen) {
+	FM_HKEY hkey = (FM_HKEY)(FM_UP)u32KeyID;
+	FM_RET rv = pkdb_FM_CPC_ImportKey(hDev, u32Alg, key, keyLen, &hkey);
+	if (rv != 0) {
+		return (int)rv;
+	}
+	return (FM_UP)hkey == (FM_UP)u32KeyID ? 0 : -1;
+}
+
+int fm_cpc_del_key(FM_HANDLE hDev, FM_U32 u32KeyID) {
+	return (int)pkdb_FM_CPC_DelKey(hDev, (FM_HKEY)(FM_UP)u32KeyID);
 }
 */
 import "C"
@@ -358,9 +384,11 @@ func FMCPCWriteFileAtRoot(phDevice unsafe.Pointer, fileName string, data []byte)
 	return nil
 }
 
-// HMACSM3BlockSize is the block size of SM3 and the largest host key accepted
-// by the card's HMAC implementation. Longer keys must be hashed first.
-const HMACSM3BlockSize = 64
+// Card errors are defined in card_error.go so unsupported builds share them.
+
+func cardError(operation string, res C.int) *CardError {
+	return &CardError{Operation: operation, Code: uint32(res)}
+}
 
 // cBytesOrZero returns a C buffer of at least one byte so empty input is never
 // passed to the vendor library as a NULL pointer.
@@ -371,36 +399,85 @@ func cBytesOrZero(data []byte) unsafe.Pointer {
 	return C.CBytes(data)
 }
 
-// FMCPCHMACSM3 computes HMAC-SM3 with a host key on the CPC device.
-func FMCPCHMACSM3(phDevice unsafe.Pointer, key []byte, data []byte) (result []byte, err error) {
-	start := logCardCallStart("FM_CPC_HMAC", zap.Int("key_length", len(key)), zap.Int("data_length", len(data)))
+// FMCPCHMACSM3WithKeyIndex computes HMAC-SM3 with the device key stored at
+// keyIndex. The key is never exported to the host.
+func FMCPCHMACSM3WithKeyIndex(phDevice unsafe.Pointer, keyIndex uint, data []byte) (result []byte, err error) {
+	start := logCardCallStart("FM_CPC_HMAC", zap.Uint("key_index", keyIndex), zap.Int("data_length", len(data)))
 	var rv int
 	defer func() {
-		logCardCallEnd("FM_CPC_HMAC", start, rv, err, zap.Int("key_length", len(key)), zap.Int("data_length", len(data)))
+		logCardCallEnd("FM_CPC_HMAC", start, rv, err, zap.Uint("key_index", keyIndex), zap.Int("data_length", len(data)))
 	}()
-	if len(key) > HMACSM3BlockSize {
-		return nil, errors.Errorf("FM_CPC_HMAC key length %d exceeds %d bytes", len(key), HMACSM3BlockSize)
-	}
 	if uint64(len(data)) > math.MaxUint32 {
 		return nil, errors.Errorf("FM_CPC_HMAC data length %d exceeds %d bytes", len(data), uint64(math.MaxUint32))
 	}
-	ckey := cBytesOrZero(key)
-	defer C.free(ckey)
 	cdata := cBytesOrZero(data)
 	defer C.free(cdata)
 
 	out := make([]byte, 64)
 	outLen := C.uint(len(out))
-	res := C.fm_cpc_hmac_sm3(phDevice, (*C.uchar)(ckey), C.uint(len(key)),
+	res := C.fm_cpc_hmac_sm3_key_index(phDevice, C.uint(keyIndex),
 		(*C.uchar)(cdata), C.uint(len(data)), (*C.uchar)(unsafe.Pointer(&out[0])), &outLen)
 	rv = int(res)
 	if res != 0 {
-		return nil, errors.Errorf("FM_CPC_HMAC error, rv = %x", res)
+		return nil, cardError("FM_CPC_HMAC", res)
 	}
 	if outLen > C.uint(len(out)) {
 		return nil, errors.Errorf("FM_CPC_HMAC returned invalid length %d", outLen)
 	}
 	return out[:outLen], nil
+}
+
+// FMCPCGenerateKey makes the device generate a random symmetric key of keySize
+// bytes and store it at keyIndex. The generated key is never returned.
+func FMCPCGenerateKey(phDevice unsafe.Pointer, keyIndex uint, keySize uint) (err error) {
+	start := logCardCallStart("FM_CPC_GenKey", zap.Uint("key_index", keyIndex), zap.Uint("key_size", keySize))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_GenKey", start, rv, err, zap.Uint("key_index", keyIndex), zap.Uint("key_size", keySize))
+	}()
+	res := C.fm_cpc_gen_key(phDevice, C.uint(keyIndex), C.uint(FM_ALG_SM4), C.uint(keySize))
+	rv = int(res)
+	if res != 0 {
+		return cardError("FM_CPC_GenKey", res)
+	}
+	return nil
+}
+
+// FMCPCImportKey stores key at keyIndex on the device.
+func FMCPCImportKey(phDevice unsafe.Pointer, keyIndex uint, key []byte) (err error) {
+	start := logCardCallStart("FM_CPC_ImportKey", zap.Uint("key_index", keyIndex), zap.Int("key_length", len(key)))
+	var rv int
+	defer func() {
+		logCardCallEnd("FM_CPC_ImportKey", start, rv, err, zap.Uint("key_index", keyIndex), zap.Int("key_length", len(key)))
+	}()
+	if len(key) == 0 {
+		return errors.New("FM_CPC_ImportKey key must not be empty")
+	}
+	ckey := C.CBytes(key)
+	defer func() {
+		// Wipe the buffer before freeing so key material does not linger.
+		C.memset(ckey, 0, C.size_t(len(key)))
+		C.free(ckey)
+	}()
+	res := C.fm_cpc_import_key(phDevice, C.uint(keyIndex), C.uint(FM_ALG_SM4), (*C.uchar)(ckey), C.uint(len(key)))
+	rv = int(res)
+	if res != 0 {
+		return cardError("FM_CPC_ImportKey", res)
+	}
+	return nil
+}
+
+// FMCPCDeleteKey removes the device key stored at keyIndex.
+func FMCPCDeleteKey(phDevice unsafe.Pointer, keyIndex uint) (err error) {
+	start := logCardCallStart("FM_CPC_DelKey", zap.Uint("key_index", keyIndex))
+	var rv int
+	defer func() { logCardCallEnd("FM_CPC_DelKey", start, rv, err, zap.Uint("key_index", keyIndex)) }()
+	res := C.fm_cpc_del_key(phDevice, C.uint(keyIndex))
+	rv = int(res)
+	if res != 0 {
+		return cardError("FM_CPC_DelKey", res)
+	}
+	return nil
 }
 
 func FMCPCECCVerify(phDevice unsafe.Pointer, data []byte, sign []byte) (err error) {

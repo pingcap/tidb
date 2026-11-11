@@ -1233,7 +1233,8 @@ var defaultConf = Config{
 		TidbEnableDutySeparationMode: false,
 		EnableWhiteListPlugin:        false,
 		SMCrypto: SMCrypto{
-			Keyring: SMCryptoKeyring{AutoCreate: true},
+			FisecCryptoCard: SMCryptoFisecCryptoCard{HMACSM3KeyIndex: DefaultSMCryptoHMACSM3KeyIndex},
+			Keyring:         SMCryptoKeyring{AutoCreate: true},
 		},
 	},
 	PasswordCard: PasswordCard{

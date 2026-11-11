@@ -23,6 +23,10 @@ import (
 // and CPC APIs. Other backends can be added when their implementations exist.
 const SMCryptoBackendFisecCryptoCard = "fisec-crypto-card"
 
+// DefaultSMCryptoHMACSM3KeyIndex is the device key index used by the hardware
+// HMAC-SM3 implementation unless configured otherwise.
+const DefaultSMCryptoHMACSM3KeyIndex uint32 = 6000
+
 // SMCrypto configures the optional commercial cryptography backend.
 type SMCrypto struct {
 	Enabled         bool                    `toml:"enabled" json:"enabled"`
@@ -44,6 +48,9 @@ type SMCryptoKeyring struct {
 type SMCryptoFisecCryptoCard struct {
 	SDFLibraryPath string `toml:"sdf-library-path" json:"sdf-library-path"`
 	CPCLibraryPath string `toml:"cpc-library-path" json:"cpc-library-path"`
+	// HMACSM3KeyIndex is the device key index that stores the HMAC-SM3 key.
+	// The key lives on the card and is never exported to the host.
+	HMACSM3KeyIndex uint32 `toml:"hmac-sm3-key-index" json:"hmac-sm3-key-index"`
 }
 
 // Valid validates the configuration without accessing or loading libraries.

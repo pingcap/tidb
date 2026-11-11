@@ -12,10 +12,6 @@ import (
 
 var errUnsupportedPlatform = errors.New("cryptographic-card is only supported on linux/arm64 with cgo enabled")
 
-// HMACSM3BlockSize is the block size of SM3 and the largest host key accepted
-// by the card's HMAC implementation. Longer keys must be hashed first.
-const HMACSM3BlockSize = 64
-
 var (
 	MAENCRLEN       = 136
 	SDFSM2SIGN uint = 0
@@ -103,6 +99,10 @@ func FMCPCReadFileAtRoot(unsafe.Pointer, string, int) ([]byte, error) {
 func FMCPCWriteFileAtRoot(unsafe.Pointer, string, []byte) error { return errUnsupportedPlatform }
 func FMCPCECCVerify(unsafe.Pointer, []byte, []byte) error       { return errUnsupportedPlatform }
 
-func FMCPCHMACSM3(unsafe.Pointer, []byte, []byte) ([]byte, error) {
+func FMCPCHMACSM3WithKeyIndex(unsafe.Pointer, uint, []byte) ([]byte, error) {
 	return nil, errUnsupportedPlatform
 }
+
+func FMCPCGenerateKey(unsafe.Pointer, uint, uint) error { return errUnsupportedPlatform }
+func FMCPCImportKey(unsafe.Pointer, uint, []byte) error { return errUnsupportedPlatform }
+func FMCPCDeleteKey(unsafe.Pointer, uint) error         { return errUnsupportedPlatform }

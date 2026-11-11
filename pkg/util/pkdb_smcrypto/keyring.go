@@ -45,8 +45,9 @@ var (
 	// ErrNoStore means the keyring storage has not been configured.
 	ErrNoStore = errors.New("sm crypto keyring store is not configured")
 	// ErrKeyNotInitialized means auto creation is disabled and no active key
-	// exists yet.
-	ErrKeyNotInitialized = errors.New("sm crypto keyring is not initialized")
+	// exists yet. It applies to both the software keyring and the hardware key
+	// index, so the message refers to the key rather than the keyring.
+	ErrKeyNotInitialized = errors.New("sm crypto key is not initialized")
 	// ErrKEKMaterialLost means the identifier or salt is missing while an
 	// wrapped key exists. The material must be restored, never regenerated.
 	ErrKEKMaterialLost = errors.New("sm crypto KEK material is missing")
@@ -124,10 +125,21 @@ func autoCreate() bool {
 	return config.GetGlobalConfig().Security.SMCrypto.Keyring.AutoCreate
 }
 
-// HMACSM3Managed computes HMAC-SM3 with the cluster managed key. The data key
-// is decrypted from the keyring for the duration of the call and cleared
-// afterwards.
+// HMACSM3Managed computes HMAC-SM3 with the cluster managed key. With the
+// hardware backend the key is read from the configured device key index and
+// never leaves the card; otherwise the data key is decrypted from the keyring
+// for the duration of the call and cleared afterwards.
+//
+// The returned version identifies the key that produced the digest: the
+// keyring key version for software keys, which can be used to look up the
+// keyring row, or the device key index for hardware keys. The two are not
+// interchangeable — the software version increments on key rotation while the
+// hardware index is the configured card slot and stays constant across
+// regeneration at that slot.
 func HMACSM3Managed(ctx context.Context, data []byte) ([]byte, uint32, error) {
+	if config.GetGlobalConfig().Security.SMCrypto.Enabled {
+		return hardwareHMACSM3Managed(data)
+	}
 	state, err := loadOrInitState(ctx)
 	if err != nil {
 		return nil, 0, err
@@ -140,7 +152,7 @@ func HMACSM3Managed(ctx context.Context, data []byte) ([]byte, uint32, error) {
 	}
 	defer clearBytes(dataKey)
 
-	digest, err := hmacSM3WithKey(dataKey, data)
+	digest, err := softwareHMACSM3(dataKey, data)
 	if err != nil {
 		return nil, 0, err
 	}

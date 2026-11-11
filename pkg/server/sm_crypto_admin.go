@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
 )
 
@@ -49,5 +50,30 @@ func (s *Server) handleSMCryptoKeyringInit(w http.ResponseWriter, r *http.Reques
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"result":  "ok",
 		"version": version,
+	})
+}
+
+// handleSMCryptoHardwareKeyInit creates the hardware HMAC-SM3 key at the
+// configured device key index when it does not exist yet. It is the explicit
+// initialization path for deployments that disable auto creation.
+func (s *Server) handleSMCryptoHardwareKeyInit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !config.GetGlobalConfig().Security.SMCrypto.Enabled {
+		http.Error(w, "SM crypto is disabled", http.StatusServiceUnavailable)
+		return
+	}
+	keyIndex, err := smcrypto.InitializeHardwareKey()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"result":    "ok",
+		"key-index": keyIndex,
 	})
 }

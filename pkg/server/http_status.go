@@ -260,6 +260,9 @@ func (s *Server) startHTTPServer() {
 	router.HandleFunc("/api/v1/admin/sm-crypto/keyring/init", s.handleSMCryptoKeyringInit).
 		Methods(http.MethodPost).
 		Name("SMCryptoKeyringInit")
+	router.HandleFunc("/api/v1/admin/sm-crypto/hardware-key/init", s.handleSMCryptoHardwareKeyInit).
+		Methods(http.MethodPost).
+		Name("SMCryptoHardwareKeyInit")
 	router.Handle("/labels", tikvhandler.LabelHandler{}).Name("Labels")
 
 	// HTTP path for get server info.

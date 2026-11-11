@@ -96,11 +96,25 @@ func TestLoadLibrariesAndCallVendorAPIs(t *testing.T) {
 	plain, err := FMCPCDecrypt(cpcDevice, FM_USE_IMPORT_KEY, FM_ALG_SM4, FM_ALGMODE_ECB, binary, make([]byte, 16), "")
 	require.NoError(t, err)
 	require.Equal(t, binary, plain)
-	digest, err := FMCPCHMACSM3(cpcDevice, []byte("key"), []byte("data"))
+
+	// HMAC-SM3 reads the key from the device index and never from the host.
+	const keyIndex = 42
+	// Delete first so a stale key left in the environment cannot make the
+	// not-exist assertion below fail.
+	require.NoError(t, FMCPCDeleteKey(cpcDevice, keyIndex))
+	_, err = FMCPCHMACSM3WithKeyIndex(cpcDevice, keyIndex, []byte("data"))
+	require.True(t, IsKeyNotExist(err))
+	require.NoError(t, FMCPCImportKey(cpcDevice, keyIndex, []byte("key")))
+	digest, err := FMCPCHMACSM3WithKeyIndex(cpcDevice, keyIndex, []byte("data"))
 	require.NoError(t, err)
 	require.Equal(t, bytes.Repeat([]byte{0x5a}, 32), digest)
-	// The card's HMAC API only accepts host keys up to one SM3 block (64 bytes).
-	_, err = FMCPCHMACSM3(cpcDevice, make([]byte, HMACSM3BlockSize+1), nil)
-	require.ErrorContains(t, err, "key length 65 exceeds 64 bytes")
+
+	require.NoError(t, FMCPCDeleteKey(cpcDevice, keyIndex))
+	_, err = FMCPCHMACSM3WithKeyIndex(cpcDevice, keyIndex, nil)
+	require.True(t, IsKeyNotExist(err))
+	require.NoError(t, FMCPCGenerateKey(cpcDevice, keyIndex, 32))
+	_, err = FMCPCHMACSM3WithKeyIndex(cpcDevice, keyIndex, nil)
+	require.NoError(t, err)
+	require.NoError(t, FMCPCDeleteKey(cpcDevice, keyIndex))
 	require.NoError(t, CloseCpCDev(cpcDevice))
 }
