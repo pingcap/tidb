@@ -17,6 +17,7 @@ package encryptionselfcheck
 import (
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,4 +58,28 @@ func TestKATRetryAndConcurrentSuccess(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, int32(1), calls.Load(), "successful KAT must run once")
+}
+
+func TestSoftwareKAT(t *testing.T) {
+	require.NoError(t, runSoftwareKAT())
+
+	originalSM2 := sm2KAT[0][2]
+	sm2KAT[0][2] = "004E1122856F92586BE2B9CE79CFA18BB8952F47CB9B875C6D14FE7E9D0C8C1E"
+	err := runSoftwareKAT()
+	sm2KAT[0][2] = originalSM2
+	require.Error(t, err, "software KAT accepted mismatched SM2 e")
+
+	originalSM3 := sm3KAT[0][1]
+	sm3KAT[0][1] = strings.Repeat("0", 64)
+	err = runSoftwareKAT()
+	sm3KAT[0][1] = originalSM3
+	require.Error(t, err, "software KAT accepted mismatched SM3 digest")
+
+	originalSM4 := sm4KAT[0][3]
+	sm4KAT[0][3] = "00000000000000000000000000000000"
+	err = runSoftwareKAT()
+	sm4KAT[0][3] = originalSM4
+	require.Error(t, err, "software KAT accepted mismatched SM4 ciphertext")
+
+	require.NoError(t, runSoftwareKAT(), "retry after mismatch")
 }

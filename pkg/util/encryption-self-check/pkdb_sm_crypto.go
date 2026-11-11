@@ -23,30 +23,53 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 )
 
-// SMCryptoEnabled reports whether the optional backend is enabled.
+// SMCryptoEnabled reports whether an SM crypto backend is selected.
 func SMCryptoEnabled() bool {
-	return config.GetGlobalConfig().Security.SMCrypto.Enabled
+	return config.GetGlobalConfig().Security.SMCrypto.IsEnabled()
 }
 
-// LoadSMCrypto loads and KAT-validates the selected backend on first use. Configuration validation
-// and server startup do not call this function. A disabled backend is a no-op.
+// SMCryptoBackend returns the configured SM crypto backend. An empty string
+// means SM crypto is disabled.
+func SMCryptoBackend() string {
+	return config.GetGlobalConfig().Security.SMCrypto.Backend
+}
+
+// LoadSMCrypto validates the configured backend and caches a successful
+// known-answer test on first use. The software backend runs the software KAT;
+// the crypto card backend loads the vendor libraries and runs the hardware
+// KAT. Configuration validation and server startup do not call this function.
 func LoadSMCrypto() error {
 	cfg := config.GetGlobalConfig().Security.SMCrypto
-	if !cfg.Enabled {
-		return nil
-	}
 	if err := cfg.Valid(); err != nil {
 		return err
 	}
-	if err := sdfapi.LoadLibraries(cfg.FisecCryptoCard.SDFLibraryPath, cfg.FisecCryptoCard.CPCLibraryPath); err != nil {
-		return err
+	switch cfg.Backend {
+	case config.SMCryptoBackendSoftware:
+		return ensureSoftwareKAT()
+	case config.SMCryptoBackendFisecCryptoCard:
+		if err := sdfapi.LoadLibraries(cfg.FisecCryptoCard.SDFLibraryPath, cfg.FisecCryptoCard.CPCLibraryPath); err != nil {
+			return err
+		}
+		return ensureKAT()
+	default:
+		return nil
 	}
-	return ensureKAT()
+}
+
+func requireHardwareBackend() error {
+	backend := config.GetGlobalConfig().Security.SMCrypto.Backend
+	if backend == "" {
+		return fmt.Errorf("SM crypto is disabled")
+	}
+	if backend != config.SMCryptoBackendFisecCryptoCard {
+		return fmt.Errorf("SM crypto backend %q does not use the crypto card", backend)
+	}
+	return nil
 }
 
 func openSDFDevice() (unsafe.Pointer, error) {
-	if !SMCryptoEnabled() {
-		return nil, fmt.Errorf("SM crypto is disabled")
+	if err := requireHardwareBackend(); err != nil {
+		return nil, err
 	}
 	if err := LoadSMCrypto(); err != nil {
 		return nil, err
@@ -55,8 +78,8 @@ func openSDFDevice() (unsafe.Pointer, error) {
 }
 
 func openCPCDevice() (unsafe.Pointer, error) {
-	if !SMCryptoEnabled() {
-		return nil, fmt.Errorf("SM crypto is disabled")
+	if err := requireHardwareBackend(); err != nil {
+		return nil, err
 	}
 	if err := LoadSMCrypto(); err != nil {
 		return nil, err
@@ -65,11 +88,12 @@ func openCPCDevice() (unsafe.Pointer, error) {
 }
 
 // ProbeSMCrypto requires the fixed KAT and exercises both APIs without stored
-// keys. It returns an empty string when disabled, otherwise 16 SDF random bytes
-// encoded as hex. Sessions and devices are closed even when an operation fails.
+// keys. It is only valid for the crypto card backend and returns 16 SDF random
+// bytes encoded as hex. Sessions and devices are closed even when an operation
+// fails.
 func ProbeSMCrypto() (string, error) {
-	if !SMCryptoEnabled() {
-		return "", nil
+	if err := requireHardwareBackend(); err != nil {
+		return "", err
 	}
 	random, err := probeSDFRandom()
 	if err != nil {

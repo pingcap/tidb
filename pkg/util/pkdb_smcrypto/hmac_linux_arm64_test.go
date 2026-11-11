@@ -90,12 +90,11 @@ func TestHMACSM3HardwareConcurrent(t *testing.T) {
 	keyIndex := hardwareTestKeyIndex
 	original := config.GetGlobalConfig().Security.SMCrypto
 	config.GetGlobalConfig().Security.SMCrypto = config.SMCrypto{
-		Enabled: true,
-		Backend: config.SMCryptoBackendFisecCryptoCard,
+		Backend:    config.SMCryptoBackendFisecCryptoCard,
+		AutoCreate: true,
 		FisecCryptoCard: config.SMCryptoFisecCryptoCard{
 			HMACSM3KeyIndex: keyIndex,
 		},
-		Keyring: config.SMCryptoKeyring{AutoCreate: true},
 	}
 	defer func() {
 		config.GetGlobalConfig().Security.SMCrypto = original
@@ -171,12 +170,10 @@ func TestHMACSM3HardwareAutoCreate(t *testing.T) {
 	keyIndex := hardwareTestKeyIndex - 1
 	original := config.GetGlobalConfig().Security.SMCrypto
 	config.GetGlobalConfig().Security.SMCrypto = config.SMCrypto{
-		Enabled: true,
 		Backend: config.SMCryptoBackendFisecCryptoCard,
 		FisecCryptoCard: config.SMCryptoFisecCryptoCard{
 			HMACSM3KeyIndex: keyIndex,
 		},
-		Keyring: config.SMCryptoKeyring{AutoCreate: false},
 	}
 	defer func() {
 		config.GetGlobalConfig().Security.SMCrypto = original

@@ -18,7 +18,6 @@ package smcrypto
 
 import (
 	"crypto/hmac"
-	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -46,6 +45,9 @@ var hardwareDevice struct {
 }
 
 func openHardwareDevice() (unsafe.Pointer, error) {
+	if backend := config.GetGlobalConfig().Security.SMCrypto.Backend; backend != config.SMCryptoBackendFisecCryptoCard {
+		return nil, fmt.Errorf("SM crypto backend %q does not use the crypto card", backend)
+	}
 	hardwareDevice.Lock()
 	defer hardwareDevice.Unlock()
 	if hardwareDevice.device != nil {
@@ -147,8 +149,8 @@ func generateHardwareKey(keyIndex uint32) error {
 // key index if it does not exist yet, regardless of the auto-create setting.
 // It is meant for explicit administrative initialization.
 func InitializeHardwareKey() (uint32, error) {
-	if !config.GetGlobalConfig().Security.SMCrypto.Enabled {
-		return 0, errors.New("sm crypto is disabled")
+	if backend := config.GetGlobalConfig().Security.SMCrypto.Backend; backend != config.SMCryptoBackendFisecCryptoCard {
+		return 0, fmt.Errorf("hardware key initialization requires the %q backend, got %q", config.SMCryptoBackendFisecCryptoCard, backend)
 	}
 	keyIndex := config.GetGlobalConfig().Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex
 	hardwareInitMu.Lock()

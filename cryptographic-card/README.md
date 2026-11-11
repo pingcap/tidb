@@ -6,19 +6,15 @@ TiDB 通过 `security.sm-crypto` 配置启用商密后端。
 
 ## 配置
 
-默认关闭，不加载厂商动态库，也不访问设备。可以省略整个配置节，或仅设置
-`enabled = false`，无需设置 `backend` 或库路径：
-
 ```toml
 [security.sm-crypto]
-enabled = false
+backend = ""
 ```
 
-开启密码卡时，必须指定 `backend`：
+`backend` 支持 `software` 和 `fisec-crypto-card`。
 
 ```toml
 [security.sm-crypto]
-enabled = true
 backend = "fisec-crypto-card"
 
 [security.sm-crypto.fisec-crypto-card]
@@ -48,21 +44,25 @@ curl -i http://127.0.0.1:10080/sm-crypto/check
 ```
 
 - 关闭时返回 HTTP 200：`{"enabled":false,"status":"disabled"}`，无需 SDK 或硬件。
-- 开启时加载 SDK、打开 SDF 设备和会话、读取 16 字节随机数，再打开并关闭
-  CPC 设备。成功返回 HTTP 200，例如
-  `{"enabled":true,"status":"ok","random":"0123456789abcdef0123456789abcdef"}`。
-- 开启后缺少库、符号或设备不可用时返回 HTTP 503，JSON 的 `error` 字段包含原因。
-  所有已打开的设备和会话都会关闭，重复请求可重试。
+- `software` 后端不访问硬件，先执行软件 KAT，通过后才返回 HTTP 200：
+  `{"enabled":true,"backend":"software","status":"ok"}`；KAT 失败返回 HTTP 503。
+- `fisec-crypto-card` 后端加载 SDK、打开 SDF 设备和会话、读取 16 字节随机数，
+  再打开并关闭 CPC 设备。成功返回 HTTP 200，例如
+  `{"enabled":true,"backend":"fisec-crypto-card","status":"ok","random":"0123456789abcdef0123456789abcdef"}`。
+- 密码卡后端缺少库、符号或设备不可用时返回 HTTP 503，JSON 的 `error` 字段包含
+  原因。所有已打开的设备和会话都会关闭，重复请求可重试。
 
 该接口验证加载、设备访问和下述固定向量自检，不依赖预置密钥。
 
 ## 首次使用已知答案测试
 
-启用的后端必须通过完整的固定 `v1` 已知答案测试（KAT）后才能使用。
-测试向量编译进二进制，不从用户配置读取。
+两种后端都必须通过完整的固定 `v1` 已知答案测试（KAT）后才能使用。
+测试向量编译进二进制，不从用户配置读取。`software` 后端使用 gmsm 校验
+SM2 验签、SM3 摘要和 SM4 加解密；`fisec-crypto-card` 后端校验同样的向量
+以及硬件设备访问。
 
 首次调用时串行执行测试，只有包括资源清理在内的完整成功结果才会在进程
-生命周期内缓存。加载、设备访问、KAT 或清理失败均会拒绝硬件使用，后续调用
+生命周期内缓存。加载、设备访问、KAT 或清理失败均会拒绝该后端的使用，后续调用
 可以重试。启用硬件时不会自动回退到软件实现；关闭时不会加载 SDK 或打开设备。
 启用模式下，`/sm-crypto/check` 也必须在 KAT 通过后才会成功。
 
@@ -79,7 +79,7 @@ hmac-sm3-key-index = 6000
 `hmac-sm3-key-index` 默认是 `6000`，部署时应确认该索引未被设备上的其他业务
 占用。第一次使用该索引时：
 
-- `security.sm-crypto.keyring.auto-create = true`（默认）：若索引中没有密钥，
+- `security.sm-crypto.auto-create = true`（默认）：若索引中没有密钥，
   由密码卡生成 32 字节随机密钥并永久保存在该索引。
 - `auto-create = false`：索引中没有密钥时返回未初始化错误，需先显式初始化。
 - 用户也可以使用厂商工具预先向该索引导入固定密钥；TiDB 只按索引使用，不读取

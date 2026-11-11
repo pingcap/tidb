@@ -23,35 +23,33 @@ import (
 
 func TestSMCryptoConfig(t *testing.T) {
 	cfg := NewConfig()
-	require.False(t, cfg.Security.SMCrypto.Enabled)
+	require.False(t, cfg.Security.SMCrypto.IsEnabled())
 	require.Empty(t, cfg.Security.SMCrypto.Backend)
-	require.True(t, cfg.Security.SMCrypto.Keyring.AutoCreate)
+	require.True(t, cfg.Security.SMCrypto.AutoCreate)
 	require.Equal(t, DefaultSMCryptoHMACSM3KeyIndex, cfg.Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex)
 	require.NoError(t, cfg.Valid())
-	cfg.Security.SMCrypto.Enabled = true
-	require.ErrorContains(t, cfg.Valid(), "security.sm-crypto.backend must be set")
 	metadata, err := toml.Decode(`
 [security.sm-crypto]
-enabled = true
 backend = "fisec-crypto-card"
+auto-create = false
 [security.sm-crypto.fisec-crypto-card]
 sdf-library-path = "/missing/libsgd.so"
 cpc-library-path = "/missing/libfmpcie7api.so"
 hmac-sm3-key-index = 6001
-[security.sm-crypto.keyring]
-auto-create = false
 `, cfg)
 	require.NoError(t, err)
 	require.Empty(t, metadata.Undecoded())
-	require.True(t, cfg.Security.SMCrypto.Enabled)
+	require.True(t, cfg.Security.SMCrypto.IsEnabled())
 	require.Equal(t, SMCryptoBackendFisecCryptoCard, cfg.Security.SMCrypto.Backend)
 	require.Equal(t, "/missing/libsgd.so", cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath)
 	require.Equal(t, "/missing/libfmpcie7api.so", cfg.Security.SMCrypto.FisecCryptoCard.CPCLibraryPath)
 	require.Equal(t, uint32(6001), cfg.Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex)
-	require.False(t, cfg.Security.SMCrypto.Keyring.AutoCreate)
+	require.False(t, cfg.Security.SMCrypto.AutoCreate)
 	// Validation must not check library existence or load any library.
 	require.NoError(t, cfg.Valid())
-	cfg.Security.SMCrypto.Backend = "software"
+	cfg.Security.SMCrypto.Backend = SMCryptoBackendSoftware
+	require.NoError(t, cfg.Valid())
+	cfg.Security.SMCrypto.Backend = "unknown"
 	require.ErrorContains(t, cfg.Valid(), "unsupported security.sm-crypto.backend")
 	cfg.Security.SMCrypto.Backend = SMCryptoBackendFisecCryptoCard
 	cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath = "a\x00b"

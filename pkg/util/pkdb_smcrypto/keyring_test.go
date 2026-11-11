@@ -111,8 +111,8 @@ func (m *memStore) keyCount() int {
 
 func useSoftwareConfig(t *testing.T, autoCreate bool) {
 	original := config.GetGlobalConfig().Security.SMCrypto
-	config.GetGlobalConfig().Security.SMCrypto.Enabled = false
-	config.GetGlobalConfig().Security.SMCrypto.Keyring.AutoCreate = autoCreate
+	config.GetGlobalConfig().Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
+	config.GetGlobalConfig().Security.SMCrypto.AutoCreate = autoCreate
 	t.Cleanup(func() {
 		config.GetGlobalConfig().Security.SMCrypto = original
 		SetStore(nil)

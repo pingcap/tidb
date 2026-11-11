@@ -39,6 +39,13 @@ func TestSMKeyringManagedHMAC(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()
 
+	original := config.GetGlobalConfig().Security.SMCrypto
+	config.GetGlobalConfig().Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
+	config.GetGlobalConfig().Security.SMCrypto.AutoCreate = true
+	defer func() {
+		config.GetGlobalConfig().Security.SMCrypto = original
+	}()
+
 	session.SetSchemaLease(50 * time.Millisecond)
 	dom, err := session.BootstrapSession(store)
 	require.NoError(t, err)
@@ -47,13 +54,6 @@ func TestSMKeyringManagedHMAC(t *testing.T) {
 	cli, err := clientv3.New(clientv3.Config{Endpoints: cluster.RandClient().Endpoints()})
 	require.NoError(t, err)
 	domain.SetSMKeyringEtcdClientForTest(dom, cli)
-
-	original := config.GetGlobalConfig().Security.SMCrypto
-	config.GetGlobalConfig().Security.SMCrypto.Enabled = false
-	config.GetGlobalConfig().Security.SMCrypto.Keyring.AutoCreate = true
-	defer func() {
-		config.GetGlobalConfig().Security.SMCrypto = original
-	}()
 
 	ctx := context.Background()
 	tag1, version1, err := smcrypto.HMACSM3Managed(ctx, []byte("keyring test"))

@@ -29,6 +29,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/extension"
 	infoschema "github.com/pingcap/tidb/pkg/infoschema/context"
@@ -629,11 +630,19 @@ func (b *builtinEncryptionSelfTestSig) Clone() builtinFunc {
 }
 
 func (b *builtinEncryptionSelfTestSig) evalString(ctx EvalContext, _ chunk.Row) (string, bool, error) {
-	if !encryptionselfcheck.SMCryptoEnabled() {
+	backend := encryptionselfcheck.SMCryptoBackend()
+	if backend == "" {
 		return "SM crypto is disabled", false, nil
 	}
+	// LoadSMCrypto runs and caches the backend KAT on first use. It does not
+	// perform the hardware self-test checks below.
 	if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
 		return "sm crypto check fail", true, err
+	}
+	if backend == config.SMCryptoBackendSoftware {
+		// The checks below exercise the crypto card; the software backend is
+		// covered by the KAT in LoadSMCrypto.
+		return "SM crypto self test skipped for the software backend", false, nil
 	}
 	err := encryptionselfcheck.CheckSM2AndRandomEffective()
 	if err != nil {

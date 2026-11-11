@@ -27,7 +27,7 @@ import (
 func TestEncryptionSelfCheckDisabledWithoutLibraries(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(cfg *config.Config) {
-		cfg.Security.SMCrypto.Enabled = false
+		cfg.Security.SMCrypto.Backend = ""
 		cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath = "/missing/libsgd.so"
 	})
 	ctx := mock.NewContext()
@@ -36,4 +36,17 @@ func TestEncryptionSelfCheckDisabledWithoutLibraries(t *testing.T) {
 	datum, err := evalBuiltinFunc(f, ctx, chunk.Row{})
 	require.NoError(t, err)
 	require.Equal(t, "SM crypto is disabled", datum.GetString())
+}
+
+func TestEncryptionSelfCheckSoftware(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
+	})
+	ctx := mock.NewContext()
+	f, err := funcs[ast.EncryptionSelfCheck].getFunction(ctx, nil)
+	require.NoError(t, err)
+	datum, err := evalBuiltinFunc(f, ctx, chunk.Row{})
+	require.NoError(t, err)
+	require.Equal(t, "SM crypto self test skipped for the software backend", datum.GetString())
 }

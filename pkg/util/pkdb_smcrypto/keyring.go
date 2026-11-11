@@ -19,11 +19,13 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/metrics"
+	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -54,6 +56,8 @@ var (
 	// ErrDecrypt means a wrapped key failed authentication or could not be
 	// decoded.
 	ErrDecrypt = errors.New("sm crypto key decrypt failed")
+	// ErrDisabled means no SM crypto backend is selected.
+	ErrDisabled = errors.New("sm crypto is disabled")
 )
 
 // Record is a persisted version of the managed HMAC-SM3 data key.
@@ -122,7 +126,7 @@ func getStore() Store {
 }
 
 func autoCreate() bool {
-	return config.GetGlobalConfig().Security.SMCrypto.Keyring.AutoCreate
+	return config.GetGlobalConfig().Security.SMCrypto.AutoCreate
 }
 
 // HMACSM3Managed computes HMAC-SM3 with the cluster managed key. With the
@@ -137,26 +141,33 @@ func autoCreate() bool {
 // hardware index is the configured card slot and stays constant across
 // regeneration at that slot.
 func HMACSM3Managed(ctx context.Context, data []byte) ([]byte, uint32, error) {
-	if config.GetGlobalConfig().Security.SMCrypto.Enabled {
+	switch config.GetGlobalConfig().Security.SMCrypto.Backend {
+	case config.SMCryptoBackendFisecCryptoCard:
 		return hardwareHMACSM3Managed(data)
-	}
-	state, err := loadOrInitState(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	kek := deriveKEK(state.identifier, state.salt)
-	dataKey, err := unwrapKey(kek, state.record)
-	clearBytes(kek)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer clearBytes(dataKey)
+	case config.SMCryptoBackendSoftware:
+		if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
+			return nil, 0, err
+		}
+		state, err := loadOrInitState(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		kek := deriveKEK(state.identifier, state.salt)
+		dataKey, err := unwrapKey(kek, state.record)
+		clearBytes(kek)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer clearBytes(dataKey)
 
-	digest, err := softwareHMACSM3(dataKey, data)
-	if err != nil {
-		return nil, 0, err
+		digest, err := softwareHMACSM3(dataKey, data)
+		if err != nil {
+			return nil, 0, err
+		}
+		return digest, state.record.Version, nil
+	default:
+		return nil, 0, ErrDisabled
 	}
-	return digest, state.record.Version, nil
 }
 
 // resetKeyringForTest drops the in-process key cache. It must only be used by
@@ -171,6 +182,12 @@ func resetKeyringForTest() {
 // regardless of the auto-create setting. It is meant for an explicit
 // administrative initialization when auto creation is disabled.
 func InitializeKeyring(ctx context.Context) (uint32, error) {
+	if backend := config.GetGlobalConfig().Security.SMCrypto.Backend; backend != config.SMCryptoBackendSoftware {
+		return 0, fmt.Errorf("keyring initialization requires the %q backend, got %q", config.SMCryptoBackendSoftware, backend)
+	}
+	if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
+		return 0, err
+	}
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	if managedState == nil {

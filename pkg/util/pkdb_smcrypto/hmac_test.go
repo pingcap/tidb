@@ -25,7 +25,7 @@ import (
 
 func TestHMACSM3Software(t *testing.T) {
 	original := config.GetGlobalConfig().Security.SMCrypto
-	config.GetGlobalConfig().Security.SMCrypto.Enabled = false
+	config.GetGlobalConfig().Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
 	defer func() {
 		config.GetGlobalConfig().Security.SMCrypto = original
 	}()

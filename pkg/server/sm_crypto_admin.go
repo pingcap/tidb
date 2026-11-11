@@ -28,11 +28,15 @@ const smCryptoKeyringInitTimeout = 10 * time.Second
 
 // handleSMCryptoKeyringInit creates the cluster managed SM crypto key when it
 // does not exist yet. It is the explicit initialization path for deployments
-// that disable security.sm-crypto.keyring.auto-create.
+// that disable security.sm-crypto.auto-create.
 func (s *Server) handleSMCryptoKeyringInit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if backend := config.GetGlobalConfig().Security.SMCrypto.Backend; backend != config.SMCryptoBackendSoftware {
+		http.Error(w, "SM crypto keyring requires the software backend", http.StatusServiceUnavailable)
 		return
 	}
 	if s.dom == nil {
@@ -62,8 +66,8 @@ func (s *Server) handleSMCryptoHardwareKeyInit(w http.ResponseWriter, r *http.Re
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !config.GetGlobalConfig().Security.SMCrypto.Enabled {
-		http.Error(w, "SM crypto is disabled", http.StatusServiceUnavailable)
+	if backend := config.GetGlobalConfig().Security.SMCrypto.Backend; backend != config.SMCryptoBackendFisecCryptoCard {
+		http.Error(w, "SM crypto hardware key requires the crypto card backend", http.StatusServiceUnavailable)
 		return
 	}
 	keyIndex, err := smcrypto.InitializeHardwareKey()

@@ -26,7 +26,7 @@ import (
 func TestSMCryptoCheckDisabledWithoutLibraries(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(cfg *config.Config) {
-		cfg.Security.SMCrypto.Enabled = false
+		cfg.Security.SMCrypto.Backend = ""
 		cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath = "/missing/libsgd.so"
 		cfg.Security.SMCrypto.FisecCryptoCard.CPCLibraryPath = "/missing/libfmpcie7api.so"
 	})
@@ -39,7 +39,6 @@ func TestSMCryptoCheckDisabledWithoutLibraries(t *testing.T) {
 func TestSMCryptoCheckEnabledWithoutLibraries(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(cfg *config.Config) {
-		cfg.Security.SMCrypto.Enabled = true
 		cfg.Security.SMCrypto.Backend = config.SMCryptoBackendFisecCryptoCard
 		cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath = "/missing/libsgd.so"
 		cfg.Security.SMCrypto.FisecCryptoCard.CPCLibraryPath = "/missing/libfmpcie7api.so"
@@ -52,4 +51,15 @@ func TestSMCryptoCheckEnabledWithoutLibraries(t *testing.T) {
 	w = httptest.NewRecorder()
 	handleSMCryptoCheck(w, httptest.NewRequest(http.MethodGet, "/sm-crypto/check", nil))
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+func TestSMCryptoCheckSoftware(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
+	})
+	w := httptest.NewRecorder()
+	handleSMCryptoCheck(w, httptest.NewRequest(http.MethodGet, "/sm-crypto/check", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.JSONEq(t, `{"enabled":true,"backend":"software","status":"ok"}`, w.Body.String())
 }

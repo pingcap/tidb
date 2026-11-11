@@ -242,23 +242,23 @@ rsa-key-size = 4096
 enable-whitelist-plugin = false
 
 # Optional commercial cryptography backend. Disabled by default: no vendor
-# libraries are loaded. When enabled, libraries load on the first operation.
+# libraries are loaded and no SM crypto key is created. When enabled, the
+# selected backend is initialized on first use.
 [security.sm-crypto]
-enabled = false
-# Required when enabled. Supported backend: "fisec-crypto-card".
+# Supported backends: "software", "fisec-crypto-card".
 backend = ""
+# Create the managed SM crypto key on first use. Disable it when key creation
+# must be an explicit, auditable operation.
+auto-create = true
 
 # Empty paths use libsgd.so / libfmpcie7api.so in the system loader's search
 # path. Dependencies (including libUSBKEYapi.so) must also be searchable.
 [security.sm-crypto.fisec-crypto-card]
 sdf-library-path = ""
 cpc-library-path = ""
-# Device key index for hardware HMAC-SM3. The key stays on the card.
+# Device key index for hardware HMAC-SM3. The key stays on the card. The
+# deployment must reserve this slot on the card for TiDB.
 hmac-sm3-key-index = 6000
-
-[security.sm-crypto.keyring]
-# Create the managed SM crypto key on first use.
-auto-create = true
 
 [status]
 # If enable status report HTTP service.

@@ -15,12 +15,19 @@
 package encryptionselfcheck
 
 import (
+	"bytes"
+	"crypto/cipher"
+	"crypto/ecdsa"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync"
 
+	"github.com/emmansun/gmsm/sm2"
+	"github.com/emmansun/gmsm/sm3"
+	"github.com/emmansun/gmsm/sm4"
 	sdfapi "github.com/pingcap/tidb/cryptographic-card/lib"
 )
 
@@ -62,6 +69,18 @@ var sm2KAT = [][4]string{
 	{"8E292713247E488D59F5A9302192BA749FDECB76729CDD9C0D38BC4026E9C282", "6D09F092D10E06D3BCA3DEF25A26B33D6DEE20E6D39658759B73DF115C9B5821", "18251688D2B607B1DDCE0FB4261D1C7593EFD5A41D20150261F6FE51B28679C0", "7463D0FF3CA7653E7535DD9B20DD1875948F46611286F470647FF84B544994B74F79BDE961194A45D07953B12B73F8A116F134130063C7B84C74DC23E0DE2CFE"},
 }
 
+var sm3KAT = [][2]string{
+	{"abc", "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0"},
+	{strings.Repeat("abcd", 16), "debe9ff92275b8a138604889c18e5a4d6fdb70e5387e5765293dcba39c0c5732"},
+}
+
+// sm4KAT vectors use ECB when the IV is empty and CBC otherwise.
+var sm4KAT = [][4]string{
+	{"3E16A3330AC4C20CFBC6184CDC48C2E7", "", "137355DC9A5B7FB66573D508C60B8258", "468048E91ABA82540E0F9C31F32F9D00"},
+	{"DBF43AA3AB64DF2ECFB8EA6D6AC89124", "11590A1CB0581B1C7160D2C558CA2566", "EADEB4315C72D87CDF1408CAEAE62002", "72ABE1E42330EB85D46B5DF72CC7CE67"},
+	{"CD32CF5D4507EFFEDF42AD67D1AA2942", "11590A1CB0581B1C7160D2C558CA2566", "BD09B47EE01ED72BA474F6315C486BB93179BC7053CC74F6EE2C3DD944B712BC", "445719483E12FBDA7F4A804309D820F28C3B33B37F4AEE996C7710FB476BD7C5"},
+}
+
 func runSDFKAT() (err error) {
 	device, err := sdfapi.OpenSDFDev() // Raw APIs avoid recursive initialization.
 	if err != nil {
@@ -93,10 +112,7 @@ func runSDFKAT() (err error) {
 			return fmt.Errorf("SM2 vector %d: %w", i+1, err)
 		}
 	}
-	for _, v := range [][2]string{
-		{"abc", "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0"},
-		{strings.Repeat("abcd", 16), "debe9ff92275b8a138604889c18e5a4d6fdb70e5387e5765293dcba39c0c5732"},
-	} {
+	for _, v := range sm3KAT {
 		if err := sdfapi.InitSM3Hash(session, 0, "", ""); err != nil {
 			return err
 		}
@@ -127,11 +143,7 @@ func runKAT() (err error) {
 			err = closeErr
 		}
 	}()
-	for i, v := range [][4]string{
-		{"3E16A3330AC4C20CFBC6184CDC48C2E7", "", "137355DC9A5B7FB66573D508C60B8258", "468048E91ABA82540E0F9C31F32F9D00"},
-		{"DBF43AA3AB64DF2ECFB8EA6D6AC89124", "11590A1CB0581B1C7160D2C558CA2566", "EADEB4315C72D87CDF1408CAEAE62002", "72ABE1E42330EB85D46B5DF72CC7CE67"},
-		{"CD32CF5D4507EFFEDF42AD67D1AA2942", "11590A1CB0581B1C7160D2C558CA2566", "BD09B47EE01ED72BA474F6315C486BB93179BC7053CC74F6EE2C3DD944B712BC", "445719483E12FBDA7F4A804309D820F28C3B33B37F4AEE996C7710FB476BD7C5"},
-	} {
+	for i, v := range sm4KAT {
 		mode := sdfapi.FM_ALGMODE_ECB
 		if v[1] != "" {
 			mode = sdfapi.FM_ALGMODE_CBC
@@ -150,6 +162,85 @@ func runKAT() (err error) {
 		}
 		if dec != plain {
 			return fmt.Errorf("SM4 vector %d decryption mismatch", i+1)
+		}
+	}
+	return nil
+}
+
+// softwareKATState caches a successful software KAT for the process lifetime.
+// Failed attempts stay retryable, matching the hardware behavior.
+var softwareKATState struct {
+	sync.Mutex
+	passed bool
+}
+
+func ensureSoftwareKAT() error {
+	softwareKATState.Lock()
+	defer softwareKATState.Unlock()
+	if softwareKATState.passed {
+		return nil
+	}
+	if err := runSoftwareKAT(); err != nil {
+		return fmt.Errorf("SM crypto software KAT v1 unavailable: %w", err)
+	}
+	softwareKATState.passed = true
+	return nil
+}
+
+// runSoftwareKAT validates the software primitives with the same v1 vectors as
+// the hardware KAT so both backends provide equivalent startup assurance.
+func runSoftwareKAT() error {
+	for i, v := range sm2KAT {
+		pub := &ecdsa.PublicKey{
+			Curve: sm2.P256(),
+			X:     new(big.Int).SetBytes(mustHexDecodeString(v[0])),
+			Y:     new(big.Int).SetBytes(mustHexDecodeString(v[1])),
+		}
+		sig := mustHexDecodeString(v[3])
+		if len(sig) != 64 {
+			return fmt.Errorf("SM2 vector %d: signature is %d bytes, want 64", i+1, len(sig))
+		}
+		r := new(big.Int).SetBytes(sig[:32])
+		s := new(big.Int).SetBytes(sig[32:])
+		if !sm2.Verify(pub, mustHexDecodeString(v[2]), r, s) {
+			return fmt.Errorf("SM2 vector %d: verification failed", i+1)
+		}
+	}
+	for i, v := range sm3KAT {
+		digest := sm3.Sum([]byte(v[0]))
+		if hex.EncodeToString(digest[:]) != v[1] {
+			return fmt.Errorf("SM3 vector %d: digest mismatch", i+1)
+		}
+	}
+	for i, v := range sm4KAT {
+		key := mustHexDecodeString(v[0])
+		plain := mustHexDecodeString(v[2])
+		want := mustHexDecodeString(v[3])
+		block, err := sm4.NewCipher(key)
+		if err != nil {
+			return fmt.Errorf("SM4 vector %d: %w", i+1, err)
+		}
+		got := make([]byte, len(plain))
+		if v[1] == "" {
+			for off := 0; off < len(plain); off += block.BlockSize() {
+				block.Encrypt(got[off:off+block.BlockSize()], plain[off:off+block.BlockSize()])
+			}
+		} else {
+			cipher.NewCBCEncrypter(block, mustHexDecodeString(v[1])).CryptBlocks(got, plain)
+		}
+		if !bytes.Equal(got, want) {
+			return fmt.Errorf("SM4 vector %d: encryption mismatch", i+1)
+		}
+		back := make([]byte, len(want))
+		if v[1] == "" {
+			for off := 0; off < len(want); off += block.BlockSize() {
+				block.Decrypt(back[off:off+block.BlockSize()], want[off:off+block.BlockSize()])
+			}
+		} else {
+			cipher.NewCBCDecrypter(block, mustHexDecodeString(v[1])).CryptBlocks(back, want)
+		}
+		if !bytes.Equal(back, plain) {
+			return fmt.Errorf("SM4 vector %d: decryption mismatch", i+1)
 		}
 	}
 	return nil

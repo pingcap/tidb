@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
 )
@@ -25,12 +26,26 @@ import (
 func handleSMCryptoCheck(w http.ResponseWriter, _ *http.Request) {
 	result := struct {
 		Enabled bool   `json:"enabled"`
+		Backend string `json:"backend,omitempty"`
 		Status  string `json:"status"`
 		Random  string `json:"random,omitempty"`
 		Error   string `json:"error,omitempty"`
-	}{Enabled: encryptionselfcheck.SMCryptoEnabled(), Status: "disabled"}
+	}{
+		Enabled: encryptionselfcheck.SMCryptoEnabled(),
+		Backend: encryptionselfcheck.SMCryptoBackend(),
+		Status:  "disabled",
+	}
 	statusCode := http.StatusOK
-	if result.Enabled {
+	switch result.Backend {
+	case config.SMCryptoBackendSoftware:
+		if err := encryptionselfcheck.LoadSMCrypto(); err != nil {
+			result.Status = "error"
+			result.Error = err.Error()
+			statusCode = http.StatusServiceUnavailable
+		} else {
+			result.Status = "ok"
+		}
+	case config.SMCryptoBackendFisecCryptoCard:
 		random, err := encryptionselfcheck.ProbeSMCrypto()
 		if err != nil {
 			result.Status = "error"

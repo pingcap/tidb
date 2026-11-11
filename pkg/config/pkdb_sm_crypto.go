@@ -19,9 +19,15 @@ import (
 	"strings"
 )
 
-// SMCryptoBackendFisecCryptoCard identifies the backend using both vendor SDF
-// and CPC APIs. Other backends can be added when their implementations exist.
-const SMCryptoBackendFisecCryptoCard = "fisec-crypto-card"
+const (
+	// SMCryptoBackendSoftware is the pure software backend. It stores its
+	// managed HMAC-SM3 key in the cluster keyring.
+	SMCryptoBackendSoftware = "software"
+	// SMCryptoBackendFisecCryptoCard identifies the backend using both vendor
+	// SDF and CPC APIs. Other backends can be added when their implementations
+	// exist.
+	SMCryptoBackendFisecCryptoCard = "fisec-crypto-card"
+)
 
 // DefaultSMCryptoHMACSM3KeyIndex is the device key index used by the hardware
 // HMAC-SM3 implementation unless configured otherwise.
@@ -29,17 +35,19 @@ const DefaultSMCryptoHMACSM3KeyIndex uint32 = 6000
 
 // SMCrypto configures the optional commercial cryptography backend.
 type SMCrypto struct {
-	Enabled         bool                    `toml:"enabled" json:"enabled"`
-	Backend         string                  `toml:"backend" json:"backend"`
-	FisecCryptoCard SMCryptoFisecCryptoCard `toml:"fisec-crypto-card" json:"fisec-crypto-card"`
-	Keyring         SMCryptoKeyring         `toml:"keyring" json:"keyring"`
-}
-
-// SMCryptoKeyring configures the cluster managed SM crypto keys.
-type SMCryptoKeyring struct {
+	// Backend selects the SM crypto implementation. An empty value disables
+	// all SM crypto features; "software" uses the cluster keyring and
+	// "fisec-crypto-card" uses the crypto card.
+	Backend string `toml:"backend" json:"backend"`
 	// AutoCreate creates the managed key on first use. Disable it when key
 	// creation must be an explicit, auditable operation.
-	AutoCreate bool `toml:"auto-create" json:"auto-create"`
+	AutoCreate      bool                    `toml:"auto-create" json:"auto-create"`
+	FisecCryptoCard SMCryptoFisecCryptoCard `toml:"fisec-crypto-card" json:"fisec-crypto-card"`
+}
+
+// IsEnabled reports whether an SM crypto backend is selected.
+func (c *SMCrypto) IsEnabled() bool {
+	return c.Backend != ""
 }
 
 // SMCryptoFisecCryptoCard selects the vendor libraries to load on first use.
@@ -55,11 +63,10 @@ type SMCryptoFisecCryptoCard struct {
 
 // Valid validates the configuration without accessing or loading libraries.
 func (c *SMCrypto) Valid() error {
-	if c.Enabled && c.Backend == "" {
-		return fmt.Errorf("security.sm-crypto.backend must be set when security.sm-crypto.enabled is true")
-	}
-	if c.Backend != "" && c.Backend != SMCryptoBackendFisecCryptoCard {
-		return fmt.Errorf("unsupported security.sm-crypto.backend %q; supported backend: %q", c.Backend, SMCryptoBackendFisecCryptoCard)
+	switch c.Backend {
+	case "", SMCryptoBackendSoftware, SMCryptoBackendFisecCryptoCard:
+	default:
+		return fmt.Errorf("unsupported security.sm-crypto.backend %q; supported backends: %q, %q", c.Backend, SMCryptoBackendSoftware, SMCryptoBackendFisecCryptoCard)
 	}
 	if strings.ContainsRune(c.FisecCryptoCard.SDFLibraryPath, '\x00') || strings.ContainsRune(c.FisecCryptoCard.CPCLibraryPath, '\x00') {
 		return fmt.Errorf("security.sm-crypto library paths must not contain NUL bytes")
