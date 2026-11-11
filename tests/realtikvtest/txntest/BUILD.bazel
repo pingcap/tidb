@@ -16,6 +16,7 @@ go_test(
         "//pkg/errno",
         "//pkg/expression",
         "//pkg/kv",
+        "//pkg/meta",
         "//pkg/parser",
         "//pkg/session/txninfo",
         "//pkg/store/driver",

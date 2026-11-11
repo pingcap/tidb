@@ -25,6 +25,7 @@ func TestSMCryptoConfig(t *testing.T) {
 	cfg := NewConfig()
 	require.False(t, cfg.Security.SMCrypto.Enabled)
 	require.Empty(t, cfg.Security.SMCrypto.Backend)
+	require.True(t, cfg.Security.SMCrypto.Keyring.AutoCreate)
 	require.NoError(t, cfg.Valid())
 	cfg.Security.SMCrypto.Enabled = true
 	require.ErrorContains(t, cfg.Valid(), "security.sm-crypto.backend must be set")
@@ -35,6 +36,8 @@ backend = "fisec-crypto-card"
 [security.sm-crypto.fisec-crypto-card]
 sdf-library-path = "/missing/libsgd.so"
 cpc-library-path = "/missing/libfmpcie7api.so"
+[security.sm-crypto.keyring]
+auto-create = false
 `, cfg)
 	require.NoError(t, err)
 	require.Empty(t, metadata.Undecoded())
@@ -42,6 +45,7 @@ cpc-library-path = "/missing/libfmpcie7api.so"
 	require.Equal(t, SMCryptoBackendFisecCryptoCard, cfg.Security.SMCrypto.Backend)
 	require.Equal(t, "/missing/libsgd.so", cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath)
 	require.Equal(t, "/missing/libfmpcie7api.so", cfg.Security.SMCrypto.FisecCryptoCard.CPCLibraryPath)
+	require.False(t, cfg.Security.SMCrypto.Keyring.AutoCreate)
 	// Validation must not check library existence or load any library.
 	require.NoError(t, cfg.Valid())
 	cfg.Security.SMCrypto.Backend = "software"

@@ -48,6 +48,9 @@ type pdClient struct {
 	globalConfig      map[string]string
 	externalTimestamp atomic.Uint64
 
+	metaKV   map[string][]byte
+	metaKVMu sync.Mutex
+
 	// After using PD http client, we should impl mock PD service discovery
 	// which needs PD server HTTP address.
 	addrs []string
@@ -59,6 +62,7 @@ func newPDClient(pd *us.MockPD, addrs []string) *pdClient {
 		ResourceManagerClient: infosync.NewMockResourceManagerClient(),
 		serviceSafePoints:     make(map[string]uint64),
 		globalConfig:          make(map[string]string),
+		metaKV:                make(map[string][]byte),
 		addrs:                 addrs,
 	}
 }
@@ -372,11 +376,22 @@ func (c *pdClient) GetLocalTSWithinKeyspaceAsync(ctx context.Context, dcLocation
 }
 
 func (c *pdClient) Get(ctx context.Context, key []byte, opts ...pd.OpOption) (*meta_storagepb.GetResponse, error) {
-	return nil, nil
+	c.metaKVMu.Lock()
+	defer c.metaKVMu.Unlock()
+	value, ok := c.metaKV[string(key)]
+	if !ok {
+		return &meta_storagepb.GetResponse{}, nil
+	}
+	return &meta_storagepb.GetResponse{
+		Kvs: []*meta_storagepb.KeyValue{{Key: key, Value: value}},
+	}, nil
 }
 
 func (c *pdClient) Put(ctx context.Context, key []byte, value []byte, opts ...pd.OpOption) (*meta_storagepb.PutResponse, error) {
-	return nil, nil
+	c.metaKVMu.Lock()
+	defer c.metaKVMu.Unlock()
+	c.metaKV[string(key)] = append([]byte(nil), value...)
+	return &meta_storagepb.PutResponse{}, nil
 }
 
 func (c *pdClient) GetMinTS(ctx context.Context) (int64, int64, error) {

@@ -1232,6 +1232,9 @@ var defaultConf = Config{
 		DisconnectOnExpiredPassword:  true,
 		TidbEnableDutySeparationMode: false,
 		EnableWhiteListPlugin:        false,
+		SMCrypto: SMCrypto{
+			Keyring: SMCryptoKeyring{AutoCreate: true},
+		},
 	},
 	PasswordCard: PasswordCard{
 		SM3Information:          "1234444444",

@@ -257,6 +257,9 @@ func (s *Server) startHTTPServer() {
 	router.HandleFunc("/api/v1/admin/spfresh/config", s.handleSPFreshAdminConfig).
 		Methods(http.MethodGet, http.MethodPost).
 		Name("SPFreshAdminConfig")
+	router.HandleFunc("/api/v1/admin/sm-crypto/keyring/init", s.handleSMCryptoKeyringInit).
+		Methods(http.MethodPost).
+		Name("SMCryptoKeyringInit")
 	router.Handle("/labels", tikvhandler.LabelHandler{}).Name("Labels")
 
 	// HTTP path for get server info.

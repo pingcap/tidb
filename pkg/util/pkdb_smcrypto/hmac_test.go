@@ -82,7 +82,7 @@ func TestHMACSM3Software(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := HMACSM3(tt.key, tt.data)
+			got, err := hmacSM3WithKey(tt.key, tt.data)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, hex.EncodeToString(got))
 		})

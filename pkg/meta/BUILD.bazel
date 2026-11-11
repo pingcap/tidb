@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "meta.go",
         "meta_autoid.go",
+        "pkdb_meta.go",
         "reader.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/meta",

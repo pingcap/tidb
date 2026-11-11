@@ -1,0 +1,40 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "pkdb_smcrypto",
+    srcs = [
+        "hmac.go",
+        "kdf.go",
+        "keyring.go",
+        "wrap.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/util/pkdb_smcrypto",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//cryptographic-card/lib",
+        "//pkg/config",
+        "//pkg/metrics",
+        "//pkg/util/encryption-self-check",
+        "//pkg/util/logutil",
+        "@com_github_emmansun_gmsm//kdf",
+        "@com_github_emmansun_gmsm//padding",
+        "@com_github_emmansun_gmsm//sm3",
+        "@com_github_emmansun_gmsm//sm4",
+        "@org_uber_go_zap//:zap",
+    ],
+)
+
+go_test(
+    name = "pkdb_smcrypto_test",
+    srcs = [
+        "hmac_linux_arm64_test.go",
+        "hmac_test.go",
+        "keyring_test.go",
+        "wrap_test.go",
+    ],
+    embed = [":pkdb_smcrypto"],
+    deps = [
+        "//pkg/config",
+        "@com_github_stretchr_testify//require",
+    ],
+)

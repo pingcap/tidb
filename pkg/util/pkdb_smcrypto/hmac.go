@@ -52,12 +52,15 @@ func openHardwareDevice() (unsafe.Pointer, error) {
 	return device, nil
 }
 
-// HMACSM3 returns the HMAC-SM3 digest of data under key.
+// hmacSM3WithKey returns the HMAC-SM3 digest of data under key.
 //
 // When security.sm-crypto is enabled the digest is computed by the configured
 // crypto card; otherwise a software implementation is used. Keys longer than
 // the SM3 block size are hashed first, as required by HMAC (RFC 2104).
-func HMACSM3(key, data []byte) ([]byte, error) {
+//
+// Callers must not pass external keys: production code goes through
+// HMACSM3Managed so the key is never chosen outside the keyring.
+func hmacSM3WithKey(key, data []byte) ([]byte, error) {
 	if !config.GetGlobalConfig().Security.SMCrypto.Enabled {
 		return softwareHMACSM3(key, data)
 	}

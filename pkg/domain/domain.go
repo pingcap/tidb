@@ -98,6 +98,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/memoryusagealarm"
 	"github.com/pingcap/tidb/pkg/util/replayer"
 	"github.com/pingcap/tidb/pkg/util/servermemorylimit"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/tikv/client-go/v2/tikv"
@@ -1696,6 +1697,7 @@ func (do *Domain) Init(
 	ddlInjector func(ddl.DDL, ddl.Executor, *infoschema.InfoCache) *schematracker.Checker,
 ) error {
 	do.sysExecutorFactory = sysExecutorFactory
+	smcrypto.SetStore(&smCryptoKeyringStore{do: do})
 	perfschema.Init()
 	etcdStore, addrs, err := store.GetEtcdAddrs(do.store)
 	if err != nil {

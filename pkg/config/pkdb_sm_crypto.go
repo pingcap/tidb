@@ -28,6 +28,14 @@ type SMCrypto struct {
 	Enabled         bool                    `toml:"enabled" json:"enabled"`
 	Backend         string                  `toml:"backend" json:"backend"`
 	FisecCryptoCard SMCryptoFisecCryptoCard `toml:"fisec-crypto-card" json:"fisec-crypto-card"`
+	Keyring         SMCryptoKeyring         `toml:"keyring" json:"keyring"`
+}
+
+// SMCryptoKeyring configures the cluster managed SM crypto keys.
+type SMCryptoKeyring struct {
+	// AutoCreate creates the managed key on first use. Disable it when key
+	// creation must be an explicit, auditable operation.
+	AutoCreate bool `toml:"auto-create" json:"auto-create"`
 }
 
 // SMCryptoFisecCryptoCard selects the vendor libraries to load on first use.

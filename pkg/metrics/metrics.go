@@ -34,6 +34,10 @@ var (
 
 	// ServerlessClusterID is the cluster ID used in serverless environments.
 	ServerlessClusterID string
+
+	// SMCryptoKeyringKeyCreatedCounter counts keys created by the SM crypto
+	// keyring.
+	SMCryptoKeyringKeyCreatedCounter prometheus.Counter
 )
 
 // metrics labels.
@@ -122,6 +126,14 @@ func InitMetrics() {
 			Name:      "memory_usage",
 			Help:      "Memory Usage",
 		}, []string{LblModule, LblType})
+
+	SMCryptoKeyringKeyCreatedCounter = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "tidb",
+			Subsystem: "sm_crypto",
+			Name:      "keyring_key_created_total",
+			Help:      "Counter of HMAC keys created by the SM crypto keyring.",
+		})
 }
 
 // RegisterMetrics registers the metrics which are ONLY used in TiDB server.
@@ -141,6 +153,7 @@ func RegisterMetrics() {
 	prometheus.MustRegister(DisconnectionCounter)
 	prometheus.MustRegister(PreparedStmtGauge)
 	prometheus.MustRegister(CriticalErrorCounter)
+	prometheus.MustRegister(SMCryptoKeyringKeyCreatedCounter)
 	prometheus.MustRegister(DDLCounter)
 	prometheus.MustRegister(BackfillTotalCounter)
 	prometheus.MustRegister(BackfillProgressGauge)

@@ -956,6 +956,18 @@ const (
 		rule VARCHAR(255) NOT NULL,
 		PRIMARY KEY (user_name, host, policy_name, rule)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
+
+	// CreateSMKeyringTable persists smcrypto.Record values.
+	CreateSMKeyringTable = `CREATE TABLE IF NOT EXISTS mysql.tidb_keyring (
+		version INT UNSIGNED NOT NULL,
+		kek_version INT UNSIGNED NOT NULL,
+		kek_fingerprint VARBINARY(8) NOT NULL,
+		iv VARBINARY(16) NOT NULL,
+		ciphertext BLOB NOT NULL,
+		digest VARBINARY(32) NOT NULL,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (version)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
 )
 
 // CreateTimers is a table to store all timers for tidb
@@ -1029,6 +1041,8 @@ const (
 	eeversion15 = 15
 	// eeversion16 cleans up stale mysql.routines rows left behind by mixed-case schema drops.
 	eeversion16 = 16
+	// eeversion17 adds the table mysql.tidb_keyring for SM crypto keys.
+	eeversion17 = 17
 )
 
 const (
@@ -1478,7 +1492,7 @@ var currentBootstrapVersion int64 = version243
 
 // currentEEBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentEEBootstrapVersion int64 = eeversion16
+var currentEEBootstrapVersion int64 = eeversion17
 
 // DDL owner key's expired time is ManagerSessionTTL seconds, we should wait the time and give more time to have a chance to finish it.
 var internalSQLTimeout = owner.ManagerSessionTTL + 15
@@ -1682,6 +1696,7 @@ var (
 		upgradeToEEVer14,
 		upgradeToEEVer15,
 		upgradeToEEVer16,
+		upgradeToEEVer17,
 	}
 )
 
@@ -3794,6 +3809,13 @@ func upgradeToEEVer16(s sessiontypes.Session, ver int64) {
 	)
 }
 
+func upgradeToEEVer17(s sessiontypes.Session, ver int64) {
+	if ver >= eeversion17 {
+		return
+	}
+	doReentrantDDL(s, CreateSMKeyringTable)
+}
+
 func upgradeToVer243(s sessiontypes.Session, ver int64) {
 	if ver >= version243 {
 		return
@@ -3998,6 +4020,7 @@ func doDDLWorks(s sessiontypes.Session) {
 	mustExecute(s, CreateSecurityLabelsTable)
 	mustExecute(s, CreateUserSecurityLabelsTable)
 	mustExecute(s, CreateUserExemptionsTable)
+	mustExecute(s, CreateSMKeyringTable)
 }
 
 // doBootstrapSQLFile executes SQL commands in a file as the last stage of bootstrap.

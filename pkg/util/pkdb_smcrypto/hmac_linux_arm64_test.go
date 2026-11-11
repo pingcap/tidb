@@ -76,7 +76,7 @@ func TestHMACSM3HardwareConcurrent(t *testing.T) {
 					errs <- fmt.Errorf("worker %d round %d: software HMAC-SM3: %w", worker, round, err)
 					return
 				}
-				got, err := HMACSM3(key, data)
+				got, err := hmacSM3WithKey(key, data)
 				if err != nil {
 					errs <- fmt.Errorf("worker %d round %d: %w", worker, round, err)
 					return

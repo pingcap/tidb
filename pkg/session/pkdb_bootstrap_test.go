@@ -114,3 +114,37 @@ func TestUpgradeKeepsLiveRoutineMetadataWithoutExactCaseMatch(t *testing.T) {
 	require.Equal(t, 1, chk.NumRows())
 	require.Equal(t, "foo", chk.GetRow(0).GetString(0))
 }
+
+func TestUpgradeCreatesSMKeyringTable(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	se := CreateSessionAndSetID(t, store)
+	MustExec(t, se, "drop table if exists mysql.tidb_keyring")
+
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	err = meta.NewMutator(txn).FinishBootstrapEE(eeversion16)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	MustExec(t, se, fmt.Sprintf(
+		"update mysql.tidb set variable_value='%d' where variable_name='tidb_enterprise_edition_server_version'",
+		eeversion16,
+	))
+
+	dom.Close()
+	unsetStoreBootstrapped(store.UUID())
+	domCurVer, err := BootstrapSession(store)
+	require.NoError(t, err)
+	defer domCurVer.Close()
+
+	seCurVer := CreateSessionAndSetID(t, store)
+	ver, err := getBootstrapEEVersion(seCurVer)
+	require.NoError(t, err)
+	require.Equal(t, currentEEBootstrapVersion, ver)
+
+	rows := MustExecToRecodeSet(t, seCurVer, "show create table mysql.tidb_keyring")
+	chk := rows.NewChunk(nil)
+	require.NoError(t, rows.Next(context.Background(), chk))
+	require.Equal(t, 1, chk.NumRows())
+}
