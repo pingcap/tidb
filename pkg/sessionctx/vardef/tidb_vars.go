@@ -397,6 +397,9 @@ const (
 	// TiKV on the classic kernel. It is undocumented and off by default while
 	// queries cannot yet read such an index; it is removed once they can.
 	TiDBEnableTiKVFullTextIndex = "tidb_enable_tikv_fulltext_index"
+	// TiDBEnableLocalMatchAgainst controls whether TiDB may evaluate supported
+	// MATCH ... AGAINST filters locally as no-score predicates.
+	TiDBEnableLocalMatchAgainst = "tidb_enable_local_match_against"
 
 	// TiDBEnableSemiJoinRewrite controls automatic rewrite of semi-join to
 	// inner-join with aggregation (equivalent to SEMI_JOIN_REWRITE() hint).
@@ -1632,6 +1635,7 @@ const (
 	DefOptEnableNoDecorrelateInSelect   = false
 	DefOptEnableAlternativeLogicalPlans = false
 	DefTiDBEnableTiKVFullTextIndex      = false
+	DefTiDBEnableLocalMatchAgainst      = false
 	DefOptEnableSemiJoinRewrite         = false
 	DefBatchInsert                      = false
 	DefBatchDelete                      = false
