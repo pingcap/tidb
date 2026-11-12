@@ -11,6 +11,7 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -80,7 +81,8 @@ func (m *LogManager) Init() (err error) {
 			FileReservedDays:    DefAuditLogFileReservedDays,
 			LogFormat:           DefAuditLogFormat,
 		},
-		Redact: DefAuditLogRedact,
+		Redact:                         DefAuditLogRedact,
+		IntegrityCheckpointIntervalSec: DefAuditLogIntegrityCheckpointIntervalSec,
 	}
 
 	return m.refreshLoggerRef()
@@ -230,6 +232,11 @@ Loop:
 func (m *LogManager) Close() {
 	m.Lock()
 	defer m.Unlock()
+	if logger := m.logger(); logger != nil {
+		if err := logger.checkpointWithReason(logintegrity.ReasonClose); err != nil {
+			logutil.BgLogger().Error("Fail to checkpoint audit log integrity on close", zap.Error(err))
+		}
+	}
 	m.ctx = nil
 	m.loggerCfg = LoggerConfig{}
 	m.loggerRef.Store(&Logger{})
@@ -337,6 +344,24 @@ func (m *LogManager) GetFileMaxLifetime() int64 {
 	return m.loggerCfg.FileMaxLifetime
 }
 
+// SetIntegrityCheckpointInterval sets the interval, in seconds, between audit
+// log integrity checkpoints. Zero disables the timer.
+func (m *LogManager) SetIntegrityCheckpointInterval(val int64) error {
+	m.Lock()
+	defer m.Unlock()
+	m.loggerCfg.IntegrityCheckpointIntervalSec = val
+	return m.refreshLoggerRef()
+}
+
+// GetIntegrityCheckpointInterval returns the audit log integrity checkpoint
+// interval in seconds. Zero means checkpoints only happen on rotation and
+// shutdown.
+func (m *LogManager) GetIntegrityCheckpointInterval() int64 {
+	m.Lock()
+	defer m.Unlock()
+	return m.loggerCfg.IntegrityCheckpointIntervalSec
+}
+
 // SetFileReservedBackups sets the max backup count
 func (m *LogManager) SetFileReservedBackups(val int) error {
 	m.Lock()
@@ -429,6 +454,9 @@ func (m *LogManager) refreshLoggerRef() error {
 
 		if cfg := m.loggerCfg; cfg.Enabled && cfg.FileMaxLifetime > 0 {
 			newLogger.loopCheckLogMaxLifetime(time.Duration(m.loggerCfg.FileMaxLifetime) * time.Second)
+		}
+		if cfg := m.loggerCfg; cfg.Enabled && cfg.IntegrityCheckpointIntervalSec > 0 && newLogger.checkpoint != nil {
+			newLogger.loopCheckpoint(time.Duration(cfg.IntegrityCheckpointIntervalSec) * time.Second)
 		}
 		if oldLogger != nil && oldLogger.cfg.Enabled && oldLogger.cancel != nil {
 			oldLogger.cancel()

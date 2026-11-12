@@ -18,6 +18,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/extension/enterprise/audit"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -32,8 +33,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
+	smcrypto "github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	"go.uber.org/zap"
 	"golang.org/x/exp/slices"
@@ -75,6 +78,12 @@ const (
 	auditLogAuditOPArgs   = "AUDIT_OP_ARGS"
 
 	auditLogInfo = "INFO"
+
+	// auditLogSealTimeFormat is used in integrity diagnostics.
+	auditLogSealTimeFormat = time.RFC3339Nano
+	// auditLogRotateTimeFormat matches lumberjack's backupTimeFormat, which is
+	// inserted between the base name and the extension of a rotated file.
+	auditLogRotateTimeFormat = "2006-01-02T15-04-05.000"
 )
 
 type auditLog struct {
@@ -845,6 +854,98 @@ func (e *auditLogRetriever) getColumnValueFactoryByNameAuditLog(colName string, 
 	}
 }
 
+// loadIntegrityRecords loads and authenticates the audit log manifest. It
+// returns nil when integrity protection is not configured or has no records.
+func (e *auditLogRetriever) loadIntegrityRecords(ctx context.Context, logFilePath string) ([]logintegrity.Record, logintegrity.Signer, error) {
+	if !config.GetGlobalConfig().Security.SMCrypto.IsEnabled() {
+		return nil, nil, nil
+	}
+	manifestPath := filepath.Join(filepath.Dir(logFilePath), "log-integrity", filepath.Base(logFilePath)+".manifest")
+	if _, err := os.Stat(manifestPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	records, err := logintegrity.ReadManifest(manifestPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read audit log integrity manifest %s: %w", manifestPath, err)
+	}
+	if len(records) == 0 {
+		return nil, nil, nil
+	}
+	signer := func(data []byte) ([]byte, uint32, error) {
+		return smcrypto.HMACSM3Managed(ctx, data)
+	}
+	if err := logintegrity.VerifyManifest(records, signer); err != nil {
+		return nil, nil, fmt.Errorf("audit log integrity manifest %s: %w", manifestPath, err)
+	}
+	return records, signer, nil
+}
+
+// verifyAuditLogFile checks one audit log file. A digest or MAC mismatch fails
+// the query; a file without coverage only produces a warning.
+//
+// startTime is the timestamp of the file's first line and rotateTime is the
+// timestamp of the first line of the next newer file. Seal timestamps fall
+// strictly between the two: a seal is written before the file is rotated, and
+// the next file cannot receive a line before that rotation. Therefore the seals
+// belonging to this file are exactly the records in [startTime, rotateTime),
+// and the last one covers all of its durable bytes. No filename parsing is
+// needed.
+func (e *auditLogRetriever) verifyAuditLogFile(sctx sessionctx.Context, logFilePath, path string, startTime, rotateTime time.Time, records []logintegrity.Record, signer logintegrity.Signer) error {
+	active := rotateTime.IsZero()
+	res, err := logintegrity.VerifyFile(path, records, signer, logintegrity.FileVerifyOptions{
+		StartTime:  startTime,
+		RotateTime: rotateTime,
+	})
+	if err != nil {
+		return fmt.Errorf("audit log file %s: %s: %w", path, auditLogSealWindow(logFilePath, startTime, rotateTime, res), err)
+	}
+	if !res.Verified && !active {
+		sctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf(
+			"audit log file %s is not covered by an integrity seal: %s; the file may have been written before integrity protection was enabled, or its seal may be missing",
+			path, auditLogSealWindow(logFilePath, startTime, rotateTime, res)))
+	}
+	return nil
+}
+
+// auditLogSealWindow describes the seal search window and the selected seal of
+// a file for warnings and errors, including a best-effort rotated file name.
+func auditLogSealWindow(logFilePath string, startTime, rotateTime time.Time, res logintegrity.FileVerifyResult) string {
+	windowEnd := "open"
+	if !rotateTime.IsZero() {
+		windowEnd = rotateTime.Format(auditLogSealTimeFormat)
+	}
+	parts := []string{fmt.Sprintf("size %d, seal window [first line %s, %s), %d seal(s)",
+		res.FileSize, startTime.Format(auditLogSealTimeFormat), windowEnd, res.WindowRecords)}
+	if res.Seq == 0 {
+		return strings.Join(append(parts, "no seal selected"), ", ")
+	}
+	parts = append(parts, fmt.Sprintf("selected seal seq %d sealed at %s covers %d bytes",
+		res.Seq, res.SealedAt, res.SealedSize))
+	if !rotateTime.IsZero() {
+		parts = append(parts, fmt.Sprintf("estimated rotated name %q", auditLogRotatedName(logFilePath, rotateTime)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// auditLogRotatedName guesses the name lumberjack gives a rotated audit log
+// file. It is only used to help locate files in warnings.
+func auditLogRotatedName(logFilePath string, rotateTime time.Time) string {
+	ext := filepath.Ext(logFilePath)
+	base := strings.TrimSuffix(filepath.Base(logFilePath), ext)
+	return fmt.Sprintf("%s-%s%s", base, rotateTime.Local().Format(auditLogRotateTimeFormat), ext)
+}
+
+// auditLogFile is an audit log file found in the log directory.
+type auditLogFile struct {
+	path       string
+	file       *os.File
+	start      time.Time
+	compressed bool
+}
+
 // getAllFiles is used to get all audit-log needed to parse, it is exported for test.
 func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Context, logFilePath string) ([]logFile, error) {
 	logFilePath = filepath.Clean(logFilePath)
@@ -856,10 +957,13 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 			e.stats.totalFileNum = totalFileNum
 		}()
 	}
-	var logFiles []logFile
 	logDir := filepath.Dir(logFilePath)
 	ext := filepath.Ext(logFilePath)
 	prefix := logFilePath[:len(logFilePath)-len(ext)]
+	integrityRecords, integritySigner, err := e.loadIntegrityRecords(ctx, logFilePath)
+	if err != nil {
+		return nil, err
+	}
 	handleErr := func(err error) error {
 		// Ignore the error and append warning for usability.
 		if err != io.EOF {
@@ -871,6 +975,19 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 	if err != nil {
 		return nil, err
 	}
+	closeFile := func(f *auditLogFile) {
+		if f.file == nil {
+			return
+		}
+		terror.Log(f.file.Close())
+		f.file = nil
+	}
+	closeAll := func(files []auditLogFile) {
+		for i := range files {
+			closeFile(&files[i])
+		}
+	}
+	var candidates []auditLogFile
 	walkFn := func(path string, info os.DirEntry) error {
 		if info.IsDir() {
 			return nil
@@ -899,7 +1016,37 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 		if err != nil {
 			return handleErr(err)
 		}
-		start := types.NewTime(types.FromGoTime(fileStartTime), mysql.TypeDatetime, types.MaxFsp)
+		candidates = append(candidates, auditLogFile{
+			path:       path,
+			file:       file,
+			start:      fileStartTime,
+			compressed: compressed,
+		})
+		skip = true
+		return nil
+	}
+	for _, file := range files {
+		if err := walkFn(filepath.Join(logDir, file.Name()), file); err != nil {
+			closeAll(candidates)
+			return nil, err
+		}
+	}
+	// Sort by start time. This is also the rotation order, which is the order
+	// the integrity seals were written in.
+	slices.SortFunc(candidates, func(a, b auditLogFile) int {
+		if c := a.start.Compare(b.start); c != 0 {
+			return c
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	// Integrity is checked only for the files this query reads: hashing every
+	// file in the directory on each query is expensive. The search window still
+	// uses the next file in the directory, not just the next returned file, so a
+	// missing file widens the window and is not silently skipped.
+	var kept []int
+	for i := range candidates {
+		file := &candidates[i]
+		start := types.NewTime(types.FromGoTime(file.start), mysql.TypeDatetime, types.MaxFsp)
 		if e.checker.enableTimeCheck {
 			notInAllTimeRanges := true
 			for _, tr := range e.checker.timeRanges {
@@ -909,19 +1056,19 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 				}
 			}
 			if notInAllTimeRanges {
-				return nil
+				closeFile(file)
+				continue
 			}
-		}
-
-		// If we want to get the end time from a compressed file,
-		// we need uncompress the whole file which is very slow and consume a lot of memory.
-		if !compressed {
-			// Get the file end time.
-			fileEndTime, err := e.getFileEndTime(ctx, file)
-			if err != nil {
-				return handleErr(err)
-			}
-			if e.checker.enableTimeCheck {
+			// If we want to get the end time from a compressed file,
+			// we need uncompress the whole file which is very slow and consume
+			// a lot of memory, so it is checked with the next file below.
+			if !file.compressed {
+				fileEndTime, err := e.getFileEndTime(ctx, file.file)
+				if err != nil {
+					closeFile(file)
+					_ = handleErr(err)
+					continue
+				}
 				end := types.NewTime(types.FromGoTime(fileEndTime), mysql.TypeDatetime, types.MaxFsp)
 				inTimeRanges := false
 				for _, tr := range e.checker.timeRanges {
@@ -931,54 +1078,67 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 					}
 				}
 				if !inTimeRanges {
-					return nil
+					closeFile(file)
+					continue
 				}
 			}
 		}
-		_, err = file.Seek(0, io.SeekStart)
-		if err != nil {
-			return handleErr(err)
-		}
-		logFiles = append(logFiles, logFile{
-			file:       file,
-			start:      types.NewTime(types.FromGoTime(fileStartTime), mysql.TypeDatetime, types.MaxFsp),
-			compressed: compressed,
-		})
-		skip = true
-		return nil
+		kept = append(kept, i)
 	}
-	for _, file := range files {
-		err := walkFn(filepath.Join(logDir, file.Name()), file)
-		if err != nil {
-			return nil, err
-		}
-	}
-	// Sort by start time
-	slices.SortFunc(logFiles, func(i, j logFile) int {
-		return i.start.Compare(j.start)
-	})
-	// Assume no time range overlap in log files and remove unnecessary log files for compressed files.
-	var ret []logFile
-	for i, file := range logFiles {
-		if i == len(logFiles)-1 || !file.compressed || !e.checker.enableTimeCheck {
-			ret = append(ret, file)
-			continue
-		}
-		start := logFiles[i].start
-		// use next file.start as endTime
-		end := logFiles[i+1].start
-		inTimeRanges := false
-		for _, tr := range e.checker.timeRanges {
-			if !(start.Compare(tr.endTime) > 0 || end.Compare(tr.startTime) < 0) {
-				inTimeRanges = true
-				break
+	// Assume no time range overlap in log files and remove unnecessary log files
+	// for compressed files: the next file's start time is this file's end.
+	if e.checker.enableTimeCheck {
+		var filtered []int
+		for n, idx := range kept {
+			file := &candidates[idx]
+			if n == len(kept)-1 || !file.compressed {
+				filtered = append(filtered, idx)
+				continue
+			}
+			start := types.NewTime(types.FromGoTime(file.start), mysql.TypeDatetime, types.MaxFsp)
+			end := types.NewTime(types.FromGoTime(candidates[kept[n+1]].start), mysql.TypeDatetime, types.MaxFsp)
+			inTimeRanges := false
+			for _, tr := range e.checker.timeRanges {
+				if !(start.Compare(tr.endTime) > 0 || end.Compare(tr.startTime) < 0) {
+					inTimeRanges = true
+					break
+				}
+			}
+			if inTimeRanges {
+				filtered = append(filtered, idx)
+			} else {
+				closeFile(file)
 			}
 		}
-		if inTimeRanges {
-			ret = append(ret, file)
+		kept = filtered
+	}
+	if integritySigner != nil {
+		for _, idx := range kept {
+			var rotateTime time.Time
+			if idx+1 < len(candidates) {
+				rotateTime = candidates[idx+1].start
+			}
+			if err := e.verifyAuditLogFile(sctx, logFilePath, candidates[idx].path, candidates[idx].start, rotateTime, integrityRecords, integritySigner); err != nil {
+				closeAll(candidates)
+				return nil, err
+			}
 		}
 	}
-	return ret, err
+	ret := make([]logFile, 0, len(kept))
+	for _, idx := range kept {
+		file := &candidates[idx]
+		if _, err := file.file.Seek(0, io.SeekStart); err != nil {
+			closeFile(file)
+			_ = handleErr(err)
+			continue
+		}
+		ret = append(ret, logFile{
+			file:       file.file,
+			start:      types.NewTime(types.FromGoTime(file.start), mysql.TypeDatetime, types.MaxFsp),
+			compressed: file.compressed,
+		})
+	}
+	return ret, nil
 }
 
 func (*auditLogRetriever) getFileStartTime(ctx context.Context, file *os.File, compressed bool) (time.Time, error) {

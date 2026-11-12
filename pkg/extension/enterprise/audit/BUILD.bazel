@@ -23,8 +23,11 @@ go_library(
         "//pkg/sessionctx/stmtctx",
         "//pkg/sessionctx/variable",
         "//pkg/types",
+        "//pkg/util",
         "//pkg/util/chunk",
+        "//pkg/util/logintegrity",
         "//pkg/util/logutil",
+        "//pkg/util/pkdb_smcrypto",
         "//pkg/util/sqlexec",
         "//pkg/util/stringutil",
         "//pkg/util/table-filter",
@@ -44,11 +47,15 @@ go_library(
 go_test(
     name = "audit_test",
     timeout = "short",
-    srcs = ["pkdb_util_test.go"],
+    srcs = [
+        "pkdb_logger_test.go",
+        "pkdb_util_test.go",
+    ],
     embed = [":audit"],
     flaky = True,
     shard_count = 3,
     deps = [
+        "//pkg/config",
         "//pkg/parser",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_zap//:zap",

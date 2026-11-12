@@ -280,6 +280,24 @@ func TestAuditLogMaxLifetime(t *testing.T) {
 	require.Equal(t, 3, len(files), files)
 }
 
+func TestAuditLogIntegrityCheckpointInterval(t *testing.T) {
+	audit.Register4Test()
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustQuery("SELECT @@global.tidb_audit_log_integrity_checkpoint_interval").Check(testkit.Rows("60"))
+	require.Equal(t, audit.DefAuditLogIntegrityCheckpointIntervalSec, audit.GlobalLogManager.GetIntegrityCheckpointInterval())
+
+	tk.MustExec("SET global tidb_audit_log_integrity_checkpoint_interval = 30")
+	tk.MustQuery("SELECT @@global.tidb_audit_log_integrity_checkpoint_interval").Check(testkit.Rows("30"))
+	require.Equal(t, int64(30), audit.GlobalLogManager.GetIntegrityCheckpointInterval())
+
+	tk.MustExec("SET global tidb_audit_log_integrity_checkpoint_interval = 0")
+	tk.MustQuery("SELECT @@global.tidb_audit_log_integrity_checkpoint_interval").Check(testkit.Rows("0"))
+	require.Equal(t, int64(0), audit.GlobalLogManager.GetIntegrityCheckpointInterval())
+}
+
 func TestAuditLogReservedBackups(t *testing.T) {
 	audit.Register4Test()
 	tempDir := t.TempDir()

@@ -24,6 +24,7 @@ import (
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -232,5 +233,48 @@ func TestAuditLogParseLogSkipsMalformed(t *testing.T) {
 	warnings := sctx.GetSessionVars().StmtCtx.GetWarnings()
 	if len(warnings) != 1 || !strings.Contains(warnings[0].Err.Error(), "line 2") {
 		t.Errorf("parseLog warnings = %+v, want one warning for line 2", warnings)
+	}
+}
+
+func TestAuditLogSealWindow(t *testing.T) {
+	// auditLogRotatedName formats the estimated name with time.Local to match
+	// lumberjack's LocalTime=true. Pin time.Local so the expectation does not
+	// depend on the time zone of the machine running the test.
+	zone := time.FixedZone("UTC+8", 8*60*60)
+	origLocal := time.Local
+	time.Local = zone
+	t.Cleanup(func() { time.Local = origLocal })
+
+	start := time.Date(2026, 11, 11, 16, 0, 0, 0, zone)
+	rotate := start.Add(time.Hour)
+
+	got := auditLogSealWindow("/logs/tidb-audit.log", start, rotate, logintegrity.FileVerifyResult{
+		FileSize:      100,
+		Seq:           7,
+		SealedSize:    90,
+		SealedAt:      "2026-11-11T08:30:00Z",
+		WindowRecords: 3,
+	})
+	for _, want := range []string{
+		"size 100",
+		"[first line 2026-11-11T16:00:00+08:00",
+		"2026-11-11T17:00:00+08:00",
+		"3 seal(s)",
+		"selected seal seq 7 sealed at 2026-11-11T08:30:00Z covers 90 bytes",
+		"tidb-audit-2026-11-11T17-00-00.000.log",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("window %q does not contain %q", got, want)
+		}
+	}
+
+	active := auditLogSealWindow("/logs/tidb-audit.log", start, time.Time{}, logintegrity.FileVerifyResult{FileSize: 100})
+	for _, want := range []string{"[first line 2026-11-11T16:00:00+08:00, open)", "no seal selected"} {
+		if !strings.Contains(active, want) {
+			t.Errorf("active window %q does not contain %q", active, want)
+		}
+	}
+	if strings.Contains(active, "estimated rotated name") {
+		t.Errorf("active window %q should not guess a rotated name", active)
 	}
 }

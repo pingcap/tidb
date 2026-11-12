@@ -34,6 +34,10 @@ const (
 	TiDBAuditLogMaxFileSize = "tidb_audit_log_max_filesize"
 	// TiDBAuditLogMaxLifetime is a system variable that used to control the max lifetime of a log file
 	TiDBAuditLogMaxLifetime = "tidb_audit_log_max_lifetime"
+	// TiDBAuditLogIntegrityCheckpointInterval is a system variable that
+	// controls the interval, in seconds, between audit log integrity
+	// checkpoints. Zero seals only on rotation and shutdown.
+	TiDBAuditLogIntegrityCheckpointInterval = "tidb_audit_log_integrity_checkpoint_interval"
 	// TiDBAuditLogReservedBackups is a system variable that used to control the max backup count of the logs
 	TiDBAuditLogReservedBackups = "tidb_audit_log_reserved_backups"
 	// TiDBAuditLogMaxReservedDays is a system variable that used to control the max days of the reserved log
@@ -187,6 +191,22 @@ func extensionOptionsFactory() ([]extension.Option, error) {
 					return err
 				}
 				return GlobalLogManager.SetFileMaxLifetime(val)
+			}),
+			RequireDynamicPrivileges: sysVarPrivileges,
+		},
+		{
+			Name:     TiDBAuditLogIntegrityCheckpointInterval,
+			Scope:    variable.ScopeGlobal,
+			Type:     variable.TypeInt,
+			Value:    strconv.FormatInt(GlobalLogManager.GetIntegrityCheckpointInterval(), 10),
+			MinValue: 0,
+			MaxValue: MaxAuditLogIntegrityCheckpointIntervalSec,
+			SetGlobal: setGlobalFunc(TiDBAuditLogIntegrityCheckpointInterval, func(_ context.Context, _ *variable.SessionVars, s string) error {
+				val, err := strconv.ParseInt(s, 10, 64)
+				if err != nil {
+					return err
+				}
+				return GlobalLogManager.SetIntegrityCheckpointInterval(val)
 			}),
 			RequireDynamicPrivileges: sysVarPrivileges,
 		},

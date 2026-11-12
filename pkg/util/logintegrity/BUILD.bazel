@@ -1,0 +1,23 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "logintegrity",
+    srcs = ["logintegrity.go"],
+    importpath = "github.com/pingcap/tidb/pkg/util/logintegrity",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_github_emmansun_gmsm//sm3",
+        "@org_uber_go_zap//zapcore",
+    ],
+)
+
+go_test(
+    name = "logintegrity_test",
+    srcs = ["logintegrity_test.go"],
+    embed = [":logintegrity"],
+    deps = [
+        "@com_github_emmansun_gmsm//sm3",
+        "@com_github_stretchr_testify//require",
+        "@in_gopkg_natefinch_lumberjack_v2//:lumberjack_v2",
+    ],
+)
