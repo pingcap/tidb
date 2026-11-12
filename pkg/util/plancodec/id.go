@@ -153,6 +153,8 @@ const (
 	TypeAnalyze = "Analyze"
 	// TypeCalcFoundRows returns a page and obtains its unlimited row count.
 	TypeCalcFoundRows = "CalcFoundRows"
+	// TypeFullTextIndexScan is the type of a scan of a FULLTEXT index built in TiKV.
+	TypeFullTextIndexScan = "FullTextIndexScan"
 )
 
 // plan id.
@@ -225,6 +227,7 @@ const (
 	typeMViewDeltaMergeID         int = 65
 	typeMViewCompleteDeltaApplyID int = 66
 	typeCalcFoundRowsID           int = 67
+	typeFullTextIndexScanID       int = 68
 )
 
 // TypeStringToPhysicalID converts the plan type string to plan id.
@@ -364,6 +367,8 @@ func TypeStringToPhysicalID(tp string) int {
 		return typeAnalyzeID
 	case TypeCalcFoundRows:
 		return typeCalcFoundRowsID
+	case TypeFullTextIndexScan:
+		return typeFullTextIndexScanID
 	}
 	// Should never reach here.
 	return 0
@@ -506,6 +511,8 @@ func PhysicalIDToTypeString(id int) string {
 		return TypeAnalyze
 	case typeCalcFoundRowsID:
 		return TypeCalcFoundRows
+	case typeFullTextIndexScanID:
+		return TypeFullTextIndexScan
 	}
 
 	// Should never reach here.

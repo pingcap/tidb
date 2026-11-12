@@ -87,6 +87,7 @@ func TestPlanIDChanged(t *testing.T) {
 		{typeMViewDeltaMergeID, 65},
 		{typeMViewCompleteDeltaApplyID, 66},
 		{typeCalcFoundRowsID, 67},
+		{typeFullTextIndexScanID, 68},
 	}
 
 	for _, testcase := range testCases {
@@ -95,7 +96,7 @@ func TestPlanIDChanged(t *testing.T) {
 }
 
 func TestReverse(t *testing.T) {
-	for i := 1; i <= 67; i++ {
+	for i := 1; i <= 68; i++ {
 		require.Equal(t, TypeStringToPhysicalID(PhysicalIDToTypeString(i)), i)
 	}
 }
