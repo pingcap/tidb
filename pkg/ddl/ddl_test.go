@@ -980,11 +980,18 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 		model.SetJobVerInUse(model.JobVersion1)
 		model.SetGlobalIndexV1Supported(false)
 		vardef.SetLegacyECDSASessionTokenDisabled(kerneltype.IsNextGen())
+		model.SetTiKVFullTextSupported(false)
 	}
+	t.Cleanup(func() {
+		reset()
+		// The rest of the package creates FULLTEXT indexes in TiKV.
+		model.SetTiKVFullTextSupported(true)
+	})
 	// other ut in the same address space might change it
 	reset()
 	require.Equal(t, model.JobVersion1, model.GetJobVerInUse())
 	require.False(t, model.GetGlobalIndexV1Supported())
+	require.False(t, model.GetTiKVFullTextSupported())
 
 	t.Run("in ut", func(t *testing.T) {
 		reset()
@@ -995,6 +1002,7 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 			require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
 		}
 		require.True(t, model.GetGlobalIndexV1Supported())
+		require.True(t, model.GetTiKVFullTextSupported())
 	})
 
 	d.etcdCli = &clientv3.Client{}
@@ -1019,6 +1027,24 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 		d.detectAndUpdateClassicCompatibilityOnce()
 		require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
 		require.True(t, model.GetGlobalIndexV1Supported())
+		// An 8.5 node would maintain a FULLTEXT index built in TiKV as an
+		// ordinary index.
+		require.False(t, model.GetTiKVFullTextSupported())
+	})
+
+	t.Run("all support fulltext index in TiKV", func(t *testing.T) {
+		reset()
+		// These versions also disable legacy ECDSA session tokens, which is
+		// recorded in the store for good, so they get a store of their own.
+		store, err := mockstore.NewMockStore()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		d := &ddl{ddlCtx: &ddlCtx{ctx: ctx, store: store}}
+		mockGetAllServerInfo(t, "8.0.11-TiDB-v9.0.0-beta.2", "8.0.11-TiDB-v9.1.0")
+		require.NoError(t, d.detectAndUpdateClassicCompatibilityOnce())
+		require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
+		require.True(t, model.GetGlobalIndexV1Supported())
+		require.True(t, model.GetTiKVFullTextSupported())
 	})
 
 	t.Run("all support v2 but not global index v1", func(t *testing.T) {
@@ -1076,18 +1102,26 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 				require.True(t, model.GetGlobalIndexV1Supported())
 				require.False(t, vardef.IsLegacyECDSASessionTokenDisabled())
 				mockGetAllServerInfo(t, "8.0.11-TiDB-v8.5.9", "8.0.11-TiDB-v8.5.9")
+			} else if iterateCnt == 8 && kerneltype.IsClassic() || iterateCnt == 7 && kerneltype.IsNextGen() {
+				require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
+				require.True(t, model.GetGlobalIndexV1Supported())
+				require.True(t, vardef.IsLegacyECDSASessionTokenDisabled())
+				require.False(t, model.GetTiKVFullTextSupported())
+				// upgrade to version supporting fulltext index in TiKV
+				mockGetAllServerInfo(t, "8.0.11-TiDB-v9.0.0", "8.0.11-TiDB-v9.0.0", "8.0.11-TiDB-v9.0.0")
 			} else {
 				require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
 				require.True(t, model.GetGlobalIndexV1Supported())
 				require.True(t, vardef.IsLegacyECDSASessionTokenDisabled())
+				require.True(t, model.GetTiKVFullTextSupported())
 			}
 		})
 		d.detectAndUpdateClassicCompatibility()
 		d.wg.Wait()
 		if kerneltype.IsClassic() {
-			require.EqualValues(t, 8, iterateCnt)
+			require.EqualValues(t, 9, iterateCnt)
 		} else {
-			require.EqualValues(t, 7, iterateCnt)
+			require.EqualValues(t, 8, iterateCnt)
 		}
 	})
 

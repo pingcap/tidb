@@ -94,9 +94,13 @@ const (
 )
 
 var (
-	jobV2FirstVer                      = *semver.New("8.4.0")
-	globalIdxV1FirstVer                = *semver.New("8.5.6")
-	modernECDSASessionTokenVer         = *semver.New("8.5.9")
+	jobV2FirstVer              = *semver.New("8.4.0")
+	globalIdxV1FirstVer        = *semver.New("8.5.6")
+	modernECDSASessionTokenVer = *semver.New("8.5.9")
+	// tikvFullTextFirstVer is the first release whose nodes maintain a
+	// FULLTEXT index built in TiKV; older nodes would treat it as an ordinary
+	// index over the column.
+	tikvFullTextFirstVer               = *semver.New("9.0.0")
 	detectClassicCompatibilityInterval = 10 * time.Second
 )
 
@@ -985,6 +989,7 @@ func (d *ddl) detectAndUpdateClassicCompatibility() {
 			model.SetJobVerInUse(model.JobVersion2)
 		}
 		model.SetGlobalIndexV1Supported(true)
+		model.SetTiKVFullTextSupported(true)
 		return
 	}
 
@@ -993,7 +998,7 @@ func (d *ddl) detectAndUpdateClassicCompatibility() {
 		logutil.DDLLogger().Warn("detect Classic cluster compatibility failed", zap.String("err", err.Error()))
 	}
 
-	if model.GetJobVerInUse() == model.JobVersion2 && model.GetGlobalIndexV1Supported() && vardef.IsLegacyECDSASessionTokenDisabled() {
+	if model.GetJobVerInUse() == model.JobVersion2 && model.GetGlobalIndexV1Supported() && vardef.IsLegacyECDSASessionTokenDisabled() && model.GetTiKVFullTextSupported() {
 		return
 	}
 
@@ -1015,7 +1020,7 @@ func (d *ddl) detectAndUpdateClassicCompatibility() {
 				logutil.SampleLogger().Warn("detect Classic cluster compatibility failed", zap.String("err", err.Error()))
 			}
 			failpoint.InjectCall("afterDetectAndUpdateClassicCompatibilityOnce")
-			if model.GetJobVerInUse() == model.JobVersion2 && model.GetGlobalIndexV1Supported() && vardef.IsLegacyECDSASessionTokenDisabled() {
+			if model.GetJobVerInUse() == model.JobVersion2 && model.GetGlobalIndexV1Supported() && vardef.IsLegacyECDSASessionTokenDisabled() && model.GetTiKVFullTextSupported() {
 				logutil.DDLLogger().Info("cluster compatibility checks completed, stop detecting")
 				return
 			}
@@ -1046,6 +1051,7 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 	allSupportV2 := true
 	allSupportGlobalIdxV1 := true
 	allSupportModernECDSA := len(infos) > 0
+	allSupportTiKVFullText := true
 	for _, info := range infos {
 		// we don't store TiDB version directly, but concatenated with a MySQL version,
 		// separated by mysql.VersionSeparator.
@@ -1055,6 +1061,7 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 			allSupportV2 = false
 			allSupportGlobalIdxV1 = false
 			allSupportModernECDSA = false
+			allSupportTiKVFullText = false
 			// see https://github.com/pingcap/tidb/issues/31823
 			logutil.SampleLogger().Warn("unknown server version, might be changed directly in config",
 				zap.String("version", tidbVer))
@@ -1067,6 +1074,7 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 			allSupportV2 = false
 			allSupportGlobalIdxV1 = false
 			allSupportModernECDSA = false
+			allSupportTiKVFullText = false
 			logutil.SampleLogger().Warn("parse server version failed", zap.String("version", info.Version),
 				zap.String("err", err2.Error()))
 			break
@@ -1082,7 +1090,10 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 		if ver.LessThan(globalIdxV1FirstVer) {
 			allSupportGlobalIdxV1 = false
 		}
-		if !allSupportV2 && !allSupportGlobalIdxV1 {
+		if ver.LessThan(tikvFullTextFirstVer) {
+			allSupportTiKVFullText = false
+		}
+		if !allSupportV2 && !allSupportGlobalIdxV1 && !allSupportTiKVFullText {
 			break
 		}
 	}
@@ -1113,6 +1124,12 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 		// security transition rather than a token-lifetime grace period.
 		vardef.SetLegacyECDSASessionTokenDisabled(true)
 		logutil.DDLLogger().Info("disabled legacy ECDSA session tokens after cluster upgrade")
+	}
+	if model.GetTiKVFullTextSupported() != allSupportTiKVFullText {
+		logutil.DDLLogger().Info("change fulltext index in TiKV support",
+			zap.Bool("old", model.GetTiKVFullTextSupported()),
+			zap.Bool("new", allSupportTiKVFullText))
+		model.SetTiKVFullTextSupported(allSupportTiKVFullText)
 	}
 	return nil
 }
