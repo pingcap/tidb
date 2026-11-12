@@ -598,3 +598,20 @@ func TestQueryUsesPrefixPostings(t *testing.T) {
 	var none *Query
 	require.False(t, none.UsesPrefixPostings())
 }
+
+// TestValidateTiKVFullTextIndex covers the analyzer snapshots an index must
+// not be built with, whatever let them through: bounds that admit no token.
+func TestValidateTiKVFullTextIndex(t *testing.T) {
+	require.NoError(t, ValidateTiKVFullTextIndex(&model.TiKVFullTextIndexInfo{
+		ParserType: model.FullTextParserTypeStandardV1, MinTokenSize: 10, MaxTokenSize: 10,
+	}))
+	require.ErrorContains(t, ValidateTiKVFullTextIndex(&model.TiKVFullTextIndexInfo{
+		ParserType: model.FullTextParserTypeStandardV1, MinTokenSize: 16, MaxTokenSize: 10,
+	}), "minimum token size 16 above maximum 10, which admits no token")
+	require.NoError(t, ValidateTiKVFullTextIndex(&model.TiKVFullTextIndexInfo{
+		ParserType: model.FullTextParserTypeNgramV1, NgramTokenSize: 2,
+	}))
+	require.ErrorContains(t, ValidateTiKVFullTextIndex(&model.TiKVFullTextIndexInfo{
+		ParserType: model.FullTextParserTypeNgramV1,
+	}), "ngram token size 0 admits no token")
+}
