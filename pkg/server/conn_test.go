@@ -1251,6 +1251,7 @@ func TestHandleAuthPlugin(t *testing.T) {
 		pkt:          internal.NewPacketIOForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
 		server:       srv,
 		user:         "unativepassword",
+		authPlugin:   mysql.AuthNativePassword,
 	}
 	resp := handshake.Response41{
 		Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,

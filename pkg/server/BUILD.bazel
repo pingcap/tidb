@@ -157,6 +157,7 @@ go_test(
         "driver_tidb_test.go",
         "main_test.go",
         "mock_conn_test.go",
+        "pkdb_conn_test.go",
         "pkdb_login_history_test.go",
         "pkdb_sm_crypto_test.go",
         "pkdb_user_connections_test.go",
