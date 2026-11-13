@@ -968,6 +968,19 @@ const (
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (version)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
+
+	// CreateSMCodeIntegrityTable persists smcrypto.SelfCheckRecord values,
+	// the first-run HMAC-SM3 baselines of the tidb-server image. Hotfix
+	// builds get distinct version suffixes, so the version alone identifies
+	// a build.
+	CreateSMCodeIntegrityTable = `CREATE TABLE IF NOT EXISTS mysql.tidb_code_integrity (
+		version VARCHAR(64) NOT NULL,
+		digest VARBINARY(32) NOT NULL,
+		key_version INT UNSIGNED NOT NULL,
+		file_size BIGINT NOT NULL,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (version)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
 )
 
 // CreateTimers is a table to store all timers for tidb
@@ -1043,6 +1056,9 @@ const (
 	eeversion16 = 16
 	// eeversion17 adds the table mysql.tidb_keyring for SM crypto keys.
 	eeversion17 = 17
+	// eeversion18 adds the table mysql.tidb_code_integrity for the SM crypto
+	// software integrity self check baselines.
+	eeversion18 = 18
 )
 
 const (
@@ -1492,7 +1508,7 @@ var currentBootstrapVersion int64 = version243
 
 // currentEEBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentEEBootstrapVersion int64 = eeversion17
+var currentEEBootstrapVersion int64 = eeversion18
 
 // DDL owner key's expired time is ManagerSessionTTL seconds, we should wait the time and give more time to have a chance to finish it.
 var internalSQLTimeout = owner.ManagerSessionTTL + 15
@@ -1697,6 +1713,7 @@ var (
 		upgradeToEEVer15,
 		upgradeToEEVer16,
 		upgradeToEEVer17,
+		upgradeToEEVer18,
 	}
 )
 
@@ -3816,6 +3833,13 @@ func upgradeToEEVer17(s sessiontypes.Session, ver int64) {
 	doReentrantDDL(s, CreateSMKeyringTable)
 }
 
+func upgradeToEEVer18(s sessiontypes.Session, ver int64) {
+	if ver >= eeversion18 {
+		return
+	}
+	doReentrantDDL(s, CreateSMCodeIntegrityTable)
+}
+
 func upgradeToVer243(s sessiontypes.Session, ver int64) {
 	if ver >= version243 {
 		return
@@ -4021,6 +4045,7 @@ func doDDLWorks(s sessiontypes.Session) {
 	mustExecute(s, CreateUserSecurityLabelsTable)
 	mustExecute(s, CreateUserExemptionsTable)
 	mustExecute(s, CreateSMKeyringTable)
+	mustExecute(s, CreateSMCodeIntegrityTable)
 }
 
 // doBootstrapSQLFile executes SQL commands in a file as the last stage of bootstrap.

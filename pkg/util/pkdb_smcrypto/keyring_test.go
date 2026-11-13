@@ -30,12 +30,16 @@ type memStore struct {
 	identifier []byte
 	salt       []byte
 	keys       map[uint32]*Record
+	baselines  map[string]*SelfCheckRecord
 	idPuts     int
 	saltPuts   int
 }
 
 func newMemStore() *memStore {
-	return &memStore{keys: make(map[uint32]*Record)}
+	return &memStore{
+		keys:      make(map[uint32]*Record),
+		baselines: make(map[string]*SelfCheckRecord),
+	}
 }
 
 func cloneRecord(r *Record) *Record {

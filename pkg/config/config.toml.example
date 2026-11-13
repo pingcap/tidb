@@ -243,7 +243,10 @@ enable-whitelist-plugin = false
 
 # Optional commercial cryptography backend. Disabled by default: no vendor
 # libraries are loaded and no SM crypto key is created. When enabled, the
-# selected backend is initialized on first use.
+# selected backend is initialized on first use, and every startup verifies the
+# tidb-server binary against its first-run HMAC-SM3 baseline recorded in
+# mysql.tidb_code_integrity, refusing to start on a mismatch. This check has
+# no separate switch on purpose: it follows the backend selection above.
 [security.sm-crypto]
 # Supported backends: "software", "fisec-crypto-card".
 backend = ""

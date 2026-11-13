@@ -148,3 +148,37 @@ func TestUpgradeCreatesSMKeyringTable(t *testing.T) {
 	require.NoError(t, rows.Next(context.Background(), chk))
 	require.Equal(t, 1, chk.NumRows())
 }
+
+func TestUpgradeCreatesSMCodeIntegrityTable(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	se := CreateSessionAndSetID(t, store)
+	MustExec(t, se, "drop table if exists mysql.tidb_code_integrity")
+
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	err = meta.NewMutator(txn).FinishBootstrapEE(eeversion17)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	MustExec(t, se, fmt.Sprintf(
+		"update mysql.tidb set variable_value='%d' where variable_name='tidb_enterprise_edition_server_version'",
+		eeversion17,
+	))
+
+	dom.Close()
+	unsetStoreBootstrapped(store.UUID())
+	domCurVer, err := BootstrapSession(store)
+	require.NoError(t, err)
+	defer domCurVer.Close()
+
+	seCurVer := CreateSessionAndSetID(t, store)
+	ver, err := getBootstrapEEVersion(seCurVer)
+	require.NoError(t, err)
+	require.Equal(t, currentEEBootstrapVersion, ver)
+
+	rows := MustExecToRecodeSet(t, seCurVer, "show create table mysql.tidb_code_integrity")
+	chk := rows.NewChunk(nil)
+	require.NoError(t, rows.Next(context.Background(), chk))
+	require.Equal(t, 1, chk.NumRows())
+}

@@ -489,6 +489,13 @@ func (s *Server) run(dom *domain.Domain, onStarted func()) error {
 	metrics.ServerEventCounter.WithLabelValues(metrics.ServerStart).Inc()
 	s.reportConfig()
 
+	// Verify the software integrity baseline before any listener starts so a
+	// mismatched image never serves traffic.
+	if err := s.runSMCryptoSelfCheck(dom); err != nil {
+		log.Error("sm crypto self check failed, refusing to start", zap.Error(err))
+		return err
+	}
+
 	// Start HTTP API to report tidb info such as TPS.
 	if s.cfg.Status.ReportStatus {
 		err := s.startStatusHTTP()

@@ -4,6 +4,7 @@ go_library(
     name = "pkdb_smcrypto",
     srcs = [
         "hmac.go",
+        "integrity.go",
         "kdf.go",
         "keyring.go",
         "wrap.go",
@@ -29,6 +30,7 @@ go_test(
     srcs = [
         "hmac_linux_arm64_test.go",
         "hmac_test.go",
+        "integrity_test.go",
         "keyring_test.go",
         "wrap_test.go",
     ],
