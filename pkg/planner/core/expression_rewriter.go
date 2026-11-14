@@ -2627,34 +2627,8 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 }
 
 func (er *expressionRewriter) collectPrivsForCount() {
-	// dbName -> tableName
-	tableNames := make(map[string]map[string]any)
-	b := er.planCtx.builder
-	if b == nil {
-		return
-	}
-	for _, fieldName := range er.names {
-		tblName := &ast.TableName{
-			Name:   fieldName.OrigTblName,
-			Schema: fieldName.DBName,
-		}
-		if b.is != nil && infoschema.TableIsView(b.is, fieldName.DBName, fieldName.TblName) {
-			tblName.Name = fieldName.TblName
-		}
-		if len(tblName.Name.L) > 0 && len(tblName.Schema.L) > 0 {
-			if _, ok := tableNames[tblName.Schema.L]; !ok {
-				tableNames[tblName.Schema.L] = make(map[string]any)
-			}
-			tableNames[tblName.Schema.L][tblName.Name.L] = 0
-		}
-	}
-
-	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
-	for db, tables := range tableNames {
-		for table := range tables {
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, db, table, "*",
-				plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", user, host, table))
-		}
+	if b := er.planCtx.builder; b != nil {
+		b.collectPrivsForCount(er.names)
 	}
 }
 

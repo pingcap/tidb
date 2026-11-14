@@ -2360,6 +2360,18 @@ func TestSelectColumnPrivilege(t *testing.T) {
 	// The query below compatible with MySQL. Select all fields using wildcard (*) in TiDB requires SELECT privilege in table-level,
 	// OR, SELECT privilege in column-level for all columns.
 	userTk.MustQuery(`SELECT * FROM test.t3`).Check(testkit.Rows(`1 4`))
+	/* count without any column reference reads the table, so it must be privilege checked */
+	tk.MustExec(`CREATE TABLE test.t5 (a int)`) // testuser has no privilege on t5 at all.
+	userTk.MustGetErrCode(`SELECT COUNT(*) FROM test.t5`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT count(*) FROM test.t5`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT COUNT(1) FROM test.t5`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT COUNT(*) FROM test.t5 WHERE 1 = 1`, errno.ErrTableaccessDenied)
+	// Column-level privilege on any column is enough for count(*), compatible with MySQL.
+	userTk.MustQuery(`SELECT COUNT(*) FROM test.t4`).Check(testkit.Rows(`0`))
+	userTk.MustQuery(`SELECT count(1) FROM test.t4`).Check(testkit.Rows(`0`))
+	// A referenced column that is not granted still reports the column-level error.
+	userTk.MustGetErrCode(`SELECT COUNT(b) FROM test.t4`, errno.ErrColumnaccessDenied)
+	userTk.MustQuery(`SELECT COUNT(a) FROM test.t4`).Check(testkit.Rows(`0`))
 
 	/* test `Select` column privilege in clause */
 	// No need to check `Select` column privilege in USING clause

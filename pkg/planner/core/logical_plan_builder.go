@@ -257,6 +257,52 @@ func (b *PlanBuilder) buildExpand(p base.LogicalPlan, gbyItems []expression.Expr
 	return expand, newGbyItems, nil
 }
 
+// collectPrivsForCount adds a table-level SELECT privilege check for every table read by
+// a count aggregate that references no column (COUNT(*), COUNT(1), ...). Such an
+// aggregate produces no column-level visit info, so without this check the table is
+// scanned without any privilege verification. The column wildcard "*" means "any column
+// privilege on the table is enough", which keeps column-level grants usable while still
+// rejecting users without any privilege on the table (1142).
+func (b *PlanBuilder) collectPrivsForCount(names types.NameSlice) {
+	// dbName -> tableName
+	tableNames := make(map[string]map[string]any)
+	for _, fieldName := range names {
+		tblName := &ast.TableName{
+			Name:   fieldName.OrigTblName,
+			Schema: fieldName.DBName,
+		}
+		if b.is != nil && infoschema.TableIsView(b.is, fieldName.DBName, fieldName.TblName) {
+			tblName.Name = fieldName.TblName
+		}
+		if len(tblName.Name.L) > 0 && len(tblName.Schema.L) > 0 {
+			if _, ok := tableNames[tblName.Schema.L]; !ok {
+				tableNames[tblName.Schema.L] = make(map[string]any)
+			}
+			tableNames[tblName.Schema.L][tblName.Name.L] = 0
+		}
+	}
+
+	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+	for db, tables := range tableNames {
+		for table := range tables {
+			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, db, table, "*",
+				plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", user, host, table))
+		}
+	}
+}
+
+// countArgsReferenceColumn reports whether any argument of a count aggregate reads a
+// column. COUNT(*) and COUNT(1) read none, so no column-level privilege check is
+// collected for them.
+func countArgsReferenceColumn(args []expression.Expression) bool {
+	for _, arg := range args {
+		if len(expression.ExtractColumns(arg)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, aggFuncList []*ast.AggregateFuncExpr, gbyItems []expression.Expression,
 	correlatedAggMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[int]int, error) {
 	b.optFlag |= rule.FlagBuildKeyInfo
@@ -302,6 +348,14 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 			}
 			p = np
 			newArgList = append(newArgList, newArg)
+		}
+		if strings.EqualFold(aggFunc.F, ast.AggFuncCount) && !countArgsReferenceColumn(newArgList) {
+			// A count aggregate may reference no column at all (e.g. COUNT(*) or COUNT(1)).
+			// Rewriting its arguments only collects column-level privilege checks, so such
+			// an aggregate would read the table without any privilege verification. Add the
+			// table-level SELECT check here to close that gap; a referenced column keeps
+			// reporting 1143 and already covers its table.
+			b.collectPrivsForCount(p.OutputNames())
 		}
 		newFunc, err := aggregation.NewAggFuncDesc(b.ctx.GetExprCtx(), aggFunc.F, newArgList, aggFunc.Distinct)
 		if err != nil {
