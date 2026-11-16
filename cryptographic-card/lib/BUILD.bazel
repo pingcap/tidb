@@ -11,9 +11,15 @@ go_library(
         "pkdb_runtime_linux_arm64.go",
         "pkdb_runtime_loader.h",
         "pkdb_runtime_unsupported.go",
+        "pkdb_usbkey_linux_arm64.go",
+        "pkdb_usbkey_unsupported.go",
+        "pkdb_util.go",
         "unsupported.go",
     ] + glob(["include/*.h"]) + select({
-        "@io_bazel_rules_go//go/platform:linux_arm64": ["pkdb_runtime_loader_linux_arm64.c"],
+        "@io_bazel_rules_go//go/platform:linux_arm64": [
+            "pkdb_runtime_loader_linux_arm64.c",
+            "pkdb_usbkey_runtime_loader_linux_arm64.c",
+        ],
         "//conditions:default": [],
     }),
     cgo = True,

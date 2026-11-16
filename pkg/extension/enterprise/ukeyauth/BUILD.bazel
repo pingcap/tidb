@@ -1,0 +1,39 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "ukeyauth",
+    srcs = [
+        "binding.go",
+        "cert.go",
+        "hardware.go",
+        "doc.go",
+        "plugin.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/extension/enterprise/ukeyauth",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//cryptographic-card/lib",
+        "//pkg/config",
+        "//pkg/extension",
+        "//pkg/parser/mysql",
+        "//pkg/parser/terror",
+        "@com_github_emmansun_gmsm//sm2",
+        "@com_github_emmansun_gmsm//sm2/sm2ec",
+        "@com_github_emmansun_gmsm//sm3",
+        "@com_github_emmansun_gmsm//smx509",
+    ],
+)
+
+go_test(
+    name = "ukeyauth_test",
+    srcs = [
+        "cert_test.go",
+        "plugin_test.go",
+    ],
+    embed = [":ukeyauth"],
+    deps = [
+        "//pkg/config",
+        "//pkg/extension",
+        "@com_github_stretchr_testify//require",
+    ],
+)

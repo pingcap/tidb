@@ -43,6 +43,9 @@ type SMCrypto struct {
 	// creation must be an explicit, auditable operation.
 	AutoCreate      bool                    `toml:"auto-create" json:"auto-create"`
 	FisecCryptoCard SMCryptoFisecCryptoCard `toml:"fisec-crypto-card" json:"fisec-crypto-card"`
+	// UKeyAuth configures server-side UKey authentication, which relies on the
+	// SM2 implementation. It can only be enabled when a backend is selected.
+	UKeyAuth UKeyAuth `toml:"ukey-auth" json:"ukey-auth"`
 }
 
 // IsEnabled reports whether an SM crypto backend is selected.
@@ -70,6 +73,12 @@ func (c *SMCrypto) Valid() error {
 	}
 	if strings.ContainsRune(c.FisecCryptoCard.SDFLibraryPath, '\x00') || strings.ContainsRune(c.FisecCryptoCard.CPCLibraryPath, '\x00') {
 		return fmt.Errorf("security.sm-crypto library paths must not contain NUL bytes")
+	}
+	if err := c.UKeyAuth.Valid(); err != nil {
+		return err
+	}
+	if c.UKeyAuth.Enabled && !c.IsEnabled() {
+		return fmt.Errorf("security.sm-crypto.ukey-auth.enabled requires security.sm-crypto.backend")
 	}
 	return nil
 }

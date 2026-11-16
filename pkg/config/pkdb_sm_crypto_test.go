@@ -36,6 +36,10 @@ auto-create = false
 sdf-library-path = "/missing/libsgd.so"
 cpc-library-path = "/missing/libfmpcie7api.so"
 hmac-sm3-key-index = 6001
+[security.sm-crypto.ukey-auth]
+enabled = true
+library-path = "/missing/libUSBKEYapi.so"
+sm2-ca-cert = "/missing/ukey-ca.crt"
 `, cfg)
 	require.NoError(t, err)
 	require.Empty(t, metadata.Undecoded())
@@ -45,13 +49,24 @@ hmac-sm3-key-index = 6001
 	require.Equal(t, "/missing/libfmpcie7api.so", cfg.Security.SMCrypto.FisecCryptoCard.CPCLibraryPath)
 	require.Equal(t, uint32(6001), cfg.Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex)
 	require.False(t, cfg.Security.SMCrypto.AutoCreate)
-	// Validation must not check library existence or load any library.
+	require.True(t, cfg.Security.SMCrypto.UKeyAuth.Enabled)
+	require.Equal(t, "/missing/libUSBKEYapi.so", cfg.Security.SMCrypto.UKeyAuth.LibraryPath)
+	require.Equal(t, "/missing/ukey-ca.crt", cfg.Security.SMCrypto.UKeyAuth.CACertPath)
+	// Validation must not check library or CA file existence.
 	require.NoError(t, cfg.Valid())
 	cfg.Security.SMCrypto.Backend = SMCryptoBackendSoftware
 	require.NoError(t, cfg.Valid())
+	cfg.Security.SMCrypto.UKeyAuth.Enabled = true
+	cfg.Security.SMCrypto.Backend = ""
+	require.ErrorContains(t, cfg.Valid(), "security.sm-crypto.ukey-auth.enabled requires security.sm-crypto.backend")
 	cfg.Security.SMCrypto.Backend = "unknown"
 	require.ErrorContains(t, cfg.Valid(), "unsupported security.sm-crypto.backend")
 	cfg.Security.SMCrypto.Backend = SMCryptoBackendFisecCryptoCard
 	cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath = "a\x00b"
+	require.ErrorContains(t, cfg.Valid(), "NUL")
+	cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath = ""
+	cfg.Security.SMCrypto.UKeyAuth.CACertPath = ""
+	require.ErrorContains(t, cfg.Valid(), "security.sm-crypto.ukey-auth.sm2-ca-cert is required")
+	cfg.Security.SMCrypto.UKeyAuth.CACertPath = "a\x00b"
 	require.ErrorContains(t, cfg.Valid(), "NUL")
 }

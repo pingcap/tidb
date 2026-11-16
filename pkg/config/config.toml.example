@@ -263,6 +263,21 @@ cpc-library-path = ""
 # deployment must reserve this slot on the card for TiDB.
 hmac-sm3-key-index = 6000
 
+# Server-side smart-key (UKey) authentication. The UKey is attached to the
+# TiDB server; clients only send the user PIN. It requires an SM crypto backend
+# to be selected above. Disabled by default: no vendor library is loaded and no
+# device is opened. When enabled, the server opens the UKey bound to the
+# account, unlocks it with the client-supplied PIN, and verifies an SM2
+# signature made with the key slot pinned in the account binding after
+# checking the device certificate stored on the UKey.
+[security.sm-crypto.ukey-auth]
+enabled = false
+# Empty uses libUSBKEYapi.so from the system loader's search path.
+library-path = ""
+# The SM2 CA certificate (PEM) that signs UKey device certificates. Required
+# when enabled.
+sm2-ca-cert = ""
+
 [status]
 # If enable status report HTTP service.
 report-status = true

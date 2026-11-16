@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	_ "github.com/pingcap/tidb/pkg/extension/_import"
 	"github.com/pingcap/tidb/pkg/extension/enterprise/audit"
+	"github.com/pingcap/tidb/pkg/extension/enterprise/ukeyauth"
 	"github.com/pingcap/tidb/pkg/extension/enterprise/whitelist"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -293,6 +294,7 @@ func main() {
 	}
 	memory.InitMemoryHook()
 	whitelist.Register()
+	ukeyauth.Register()
 	setupExtensions()
 	setupStmtSummary()
 

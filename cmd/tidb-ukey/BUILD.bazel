@@ -1,0 +1,29 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "tidb-ukey_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/pingcap/tidb/cmd/tidb-ukey",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//cryptographic-card/lib",
+        "//pkg/extension/enterprise/ukeyauth",
+        "//pkg/util/sqlescape",
+        "@org_golang_x_term//:term",
+    ],
+)
+
+go_test(
+    name = "tidb-ukey_test",
+    srcs = ["main_test.go"],
+    embed = [":tidb-ukey_lib"],
+    deps = [
+        "@com_github_stretchr_testify//require",
+    ],
+)
+
+go_binary(
+    name = "tidb-ukey",
+    embed = [":tidb-ukey_lib"],
+    visibility = ["//visibility:public"],
+)

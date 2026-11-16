@@ -7,6 +7,7 @@ go_library(
         "config_util.go",
         "const.go",
         "pkdb_sm_crypto.go",
+        "pkdb_ukey_auth.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/config",
     visibility = ["//visibility:public"],
