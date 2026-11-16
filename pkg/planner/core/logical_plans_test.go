@@ -1848,10 +1848,6 @@ func TestColumnPrivilegeVisitInfo(t *testing.T) {
 			sql: `SELECT b FROM t2 AS t
 						WHERE 2 = (SELECT COUNT(*) FROM t2 WHERE t2.a = t.a);`,
 			ans: []visitInfo{
-				// COUNT(*) in the subquery references no column, so it contributes the
-				// table-level check; it never denies a user that already holds a column
-				// privilege because "*" accepts any column privilege (Gitea #2803).
-				{mysql.SelectPriv, "test", "t2", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t2"), false, nil, false},
 				{mysql.SelectPriv, "test", "t2", "a", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "a", "t2"), false, nil, false},
 				{mysql.SelectPriv, "test", "t2", "b", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "b", "t2"), false, nil, false},
 			},
@@ -1945,9 +1941,6 @@ func TestColumnPrivilegeVisitInfo(t *testing.T) {
 						ON  t.a = derived.a AND ct > 0
 						WHERE derived.a > 0;`,
 			ans: []visitInfo{
-				// COUNT(*) in the derived table references no column, so it contributes
-				// the table-level check (Gitea #2803).
-				{mysql.SelectPriv, "test", "t2", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t2"), false, nil, false},
 				{mysql.SelectPriv, "test", "t2", "a", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "a", "t2"), false, nil, false},
 				{mysql.SelectPriv, "test", "t", "a", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "a", "t"), false, nil, false},
 				{mysql.SelectPriv, "test", "t", "b", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "b", "t"), false, nil, false},
@@ -2060,7 +2053,6 @@ func TestColumnPrivilegeVisitInfo(t *testing.T) {
 			sql: `SELECT count(a) FROM t`,
 			ans: []visitInfo{
 				{mysql.SelectPriv, "test", "t", "a", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "a", "t"), false, nil, false},
-				{mysql.SelectPriv, "test", "t", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t"), false, nil, false},
 			},
 		},
 		{
@@ -2081,13 +2073,31 @@ func TestColumnPrivilegeVisitInfo(t *testing.T) {
 				{mysql.SelectPriv, "test", "t", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t"), false, nil, false},
 			},
 		},
+		// A statement that reads a table without referencing any of its columns still needs a
+		// table-level SELECT check, otherwise the row count/existence leaks (Gitea #2843).
+		{
+			sql: `SELECT 1 FROM t`,
+			ans: []visitInfo{
+				{mysql.SelectPriv, "test", "t", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t"), false, nil, false},
+			},
+		},
+		{
+			sql: `SELECT 1 FROM t WHERE 1 = 1`,
+			ans: []visitInfo{
+				{mysql.SelectPriv, "test", "t", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t"), false, nil, false},
+			},
+		},
+		{
+			sql: `SELECT 1 FROM v`,
+			ans: []visitInfo{
+				{mysql.SelectPriv, "test", "v", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "v"), false, nil, false},
+			},
+		},
 		{
 			sql: `SELECT count(*) FROM t JOIN t2 ON t.a = t2.a`,
 			ans: []visitInfo{
 				{mysql.SelectPriv, "test", "t", "a", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "a", "t"), false, nil, false},
 				{mysql.SelectPriv, "test", "t2", "a", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "a", "t2"), false, nil, false},
-				{mysql.SelectPriv, "test", "t", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t"), false, nil, false},
-				{mysql.SelectPriv, "test", "t2", "*", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t2"), false, nil, false},
 			},
 		},
 	}

@@ -257,15 +257,19 @@ func (b *PlanBuilder) buildExpand(p base.LogicalPlan, gbyItems []expression.Expr
 	return expand, newGbyItems, nil
 }
 
-// collectPrivsForCount adds a table-level SELECT privilege check for every table read by
-// a count aggregate that references no column (COUNT(*), COUNT(1), ...). Such an
-// aggregate produces no column-level visit info, so without this check the table is
-// scanned without any privilege verification. The column wildcard "*" means "any column
-// privilege on the table is enough", which keeps column-level grants usable while still
-// rejecting users without any privilege on the table (1142).
-func (b *PlanBuilder) collectPrivsForCount(names types.NameSlice) {
-	// dbName -> tableName
-	tableNames := make(map[string]map[string]any)
+// tableRefForPrivCheck identifies one table a query block reads from, in the lower-cased
+// form used by visitInfo.
+type tableRefForPrivCheck struct {
+	db    string
+	table string
+}
+
+// collectTableRefsForPrivCheck maps the output names of a FROM clause to the distinct
+// tables the query block reads from. A table alias is ignored; a view is reported by its
+// own name because that is how its columns are named after the view is expanded.
+func (b *PlanBuilder) collectTableRefsForPrivCheck(ctx context.Context, names types.NameSlice) []tableRefForPrivCheck {
+	refs := make([]tableRefForPrivCheck, 0, len(names))
+	seen := make(map[tableRefForPrivCheck]struct{}, len(names))
 	for _, fieldName := range names {
 		tblName := &ast.TableName{
 			Name:   fieldName.OrigTblName,
@@ -274,33 +278,54 @@ func (b *PlanBuilder) collectPrivsForCount(names types.NameSlice) {
 		if b.is != nil && infoschema.TableIsView(b.is, fieldName.DBName, fieldName.TblName) {
 			tblName.Name = fieldName.TblName
 		}
-		if len(tblName.Name.L) > 0 && len(tblName.Schema.L) > 0 {
-			if _, ok := tableNames[tblName.Schema.L]; !ok {
-				tableNames[tblName.Schema.L] = make(map[string]any)
+		if len(tblName.Name.L) == 0 || len(tblName.Schema.L) == 0 {
+			continue
+		}
+		if b.is != nil {
+			// Derived tables and CTEs are not base tables of the current query block: they are
+			// built by their own query block, which adds its own checks.
+			if _, err := b.is.TableByName(ctx, tblName.Schema, tblName.Name); err != nil {
+				continue
 			}
-			tableNames[tblName.Schema.L][tblName.Name.L] = 0
 		}
-	}
-
-	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
-	for db, tables := range tableNames {
-		for table := range tables {
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, db, table, "*",
-				plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", user, host, table))
+		ref := tableRefForPrivCheck{db: tblName.Schema.L, table: tblName.Name.L}
+		if _, ok := seen[ref]; ok {
+			continue
 		}
+		seen[ref] = struct{}{}
+		refs = append(refs, ref)
 	}
+	return refs
 }
 
-// countArgsReferenceColumn reports whether any argument of a count aggregate reads a
-// column. COUNT(*) and COUNT(1) read none, so no column-level privilege check is
-// collected for them.
-func countArgsReferenceColumn(args []expression.Expression) bool {
-	for _, arg := range args {
-		if len(expression.ExtractColumns(arg)) > 0 {
-			return true
-		}
+// checkTableLevelSelectForUnreferencedTables adds a table-level SELECT privilege check for
+// every table read by the query block that produced no column-level check. A statement may
+// read a table without referencing any of its columns (SELECT 1 FROM t, COUNT(*), ...); the
+// expression rewriters then collect no column-level visit info for that table, so without
+// this check the table would be scanned without any privilege verification and its row
+// count/existence would leak (1142 in MySQL). The column wildcard "*" means "any column
+// privilege on the table is enough", which keeps column-level grants usable while still
+// rejecting users without any privilege on the table.
+func (b *PlanBuilder) checkTableLevelSelectForUnreferencedTables(refs []tableRefForPrivCheck) {
+	if len(refs) == 0 {
+		return
 	}
-	return false
+	checked := make(map[tableRefForPrivCheck]struct{}, len(refs))
+	for _, v := range b.visitInfo {
+		if v.privilege != mysql.SelectPriv {
+			continue
+		}
+		checked[tableRefForPrivCheck{db: v.db, table: v.table}] = struct{}{}
+	}
+	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+	for _, ref := range refs {
+		if _, ok := checked[ref]; ok {
+			continue
+		}
+		checked[ref] = struct{}{}
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, ref.db, ref.table, "*",
+			plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", user, host, ref.table))
+	}
 }
 
 func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, aggFuncList []*ast.AggregateFuncExpr, gbyItems []expression.Expression,
@@ -348,14 +373,6 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 			}
 			p = np
 			newArgList = append(newArgList, newArg)
-		}
-		if strings.EqualFold(aggFunc.F, ast.AggFuncCount) && !countArgsReferenceColumn(newArgList) {
-			// A count aggregate may reference no column at all (e.g. COUNT(*) or COUNT(1)).
-			// Rewriting its arguments only collects column-level privilege checks, so such
-			// an aggregate would read the table without any privilege verification. Add the
-			// table-level SELECT check here to close that gap; a referenced column keeps
-			// reporting 1143 and already covers its table.
-			b.collectPrivsForCount(p.OutputNames())
 		}
 		newFunc, err := aggregation.NewAggFuncDesc(b.ctx.GetExprCtx(), aggFunc.F, newArgList, aggFunc.Distinct)
 		if err != nil {
@@ -3977,6 +3994,14 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	if err != nil {
 		return nil, err
 	}
+	// Capture the tables this query block reads before the select fields are rewritten, then
+	// verify at the end of the block which of them never contributed a column-level check.
+	tableRefs := b.collectTableRefsForPrivCheck(ctx, p.OutputNames())
+	defer func() {
+		if err == nil {
+			b.checkTableLevelSelectForUnreferencedTables(tableRefs)
+		}
+	}()
 
 	originalFields := sel.Fields.Fields
 	sel.Fields.Fields, err = b.unfoldWildStar(p, sel.Fields.Fields)

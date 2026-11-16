@@ -2372,6 +2372,25 @@ func TestSelectColumnPrivilege(t *testing.T) {
 	// A referenced column that is not granted still reports the column-level error.
 	userTk.MustGetErrCode(`SELECT COUNT(b) FROM test.t4`, errno.ErrColumnaccessDenied)
 	userTk.MustQuery(`SELECT COUNT(a) FROM test.t4`).Check(testkit.Rows(`0`))
+	/* a statement that reads a table without referencing any of its columns is privilege checked too */
+	userTk.MustGetErrCode(`SELECT 1 FROM test.t5`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT 1 FROM test.t5 LIMIT 1`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT 1+1 FROM test.t5`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT 1 FROM test.t5 AS x`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT 1 FROM test.t5 WHERE 1 = 1`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT 1 FROM test.t5 ORDER BY 1`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT 1 FROM (SELECT 1 FROM test.t5) d`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT 1 FROM test.t5 UNION SELECT 2 FROM test.t5`, errno.ErrTableaccessDenied)
+	// Column-level privilege on any column of the table is enough, compatible with MySQL.
+	tk.MustExec(`INSERT INTO test.t4 VALUES (1, 2)`)
+	userTk.MustQuery(`SELECT 1 FROM test.t4`).Check(testkit.Rows(`1`))
+	userTk.MustQuery(`SELECT 1+1 FROM test.t4`).Check(testkit.Rows(`2`))
+	// `SELECT *` keeps the table-level error and a referenced column keeps the column-level one.
+	userTk.MustGetErrCode(`SELECT * FROM test.t5`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`SELECT a FROM test.t5`, errno.ErrColumnaccessDenied)
+	// A view is a table-like object checked by its own name.
+	tk.MustExec(`CREATE VIEW test.v_select_priv AS SELECT 1 AS one`)
+	userTk.MustGetErrCode(`SELECT 1 FROM test.v_select_priv`, errno.ErrTableaccessDenied)
 
 	/* test `Select` column privilege in clause */
 	// No need to check `Select` column privilege in USING clause

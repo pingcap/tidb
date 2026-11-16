@@ -1506,9 +1506,6 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) (retNode ast.Node, ok
 
 	switch v := inNode.(type) {
 	case *ast.AggregateFuncExpr:
-		if v.F == ast.AggFuncCount {
-			er.collectPrivsForCount()
-		}
 	case *ast.ColumnNameExpr, *ast.ParenthesesExpr, *ast.WhenClause,
 		*ast.SubqueryExpr, *ast.ExistsSubqueryExpr, *ast.CompareSubqueryExpr, *ast.ValuesExpr, *ast.WindowFuncExpr, *ast.TableNameExpr:
 	case *driver.ValueExpr:
@@ -2623,12 +2620,6 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 	} else {
 		function, er.err = er.newGenericFunction(v.Schema.L, v.FnName.L, &v.Type, args...)
 		er.ctxStackAppend(function, types.EmptyName)
-	}
-}
-
-func (er *expressionRewriter) collectPrivsForCount() {
-	if b := er.planCtx.builder; b != nil {
-		b.collectPrivsForCount(er.names)
 	}
 }
 
