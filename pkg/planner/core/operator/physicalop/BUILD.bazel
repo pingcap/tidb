@@ -138,6 +138,11 @@ go_test(
     shard_count = 3,
     deps = [
         "//pkg/planner/core/base",
+        "//pkg/planner/core/operator/logicalop",
+        "//pkg/planner/property",
+        "//pkg/planner/util",
+        "//pkg/types",
+        "//pkg/util/mock",
         "@com_github_pingcap_tipb//go-tipb",
         "@com_github_stretchr_testify//require",
     ],
