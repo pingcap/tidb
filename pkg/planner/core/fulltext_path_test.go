@@ -114,7 +114,7 @@ func TestFullTextIndexPathPlanning(t *testing.T) {
 	// Key columns ahead of the tokenized column: the path exists only when
 	// every key column is pinned to one value, which the index then serves
 	// in place of the table filter.
-	tk.MustExec("create table tc (id int primary key, tenant_id int, region varchar(8), body text, fulltext index idx_tenant (tenant_id, body), fulltext index idx_region (tenant_id, region, body))")
+	tk.MustExec("create table tc (id int primary key, tenant_id int, region varchar(8), body text, fulltext index idx_tenant (body) key_columns (tenant_id), fulltext index idx_region (body) key_columns (tenant_id, region))")
 	// Statistics let the index pinning more columns estimate fewer rows, and
 	// make reading the postings of a rare term cheaper than scanning.
 	values := make([]string, 0, 3000)
@@ -269,7 +269,7 @@ func TestFullTextIndexPathPlanning(t *testing.T) {
 	// and not rebuilt from the conditions when it is reused: a plan is cached
 	// when they are literals, and searches what it was built for, and is not
 	// when they come from parameters.
-	tk.MustExec("create table tp (id int primary key, tenant_id int, body text, fulltext index idx (tenant_id, body))")
+	tk.MustExec("create table tp (id int primary key, tenant_id int, body text, fulltext index idx (body) key_columns (tenant_id))")
 	tk.MustExec("insert into tp values (1, 7, 'hello'), (2, 8, 'hello'), (3, 7, 'hello'), (4, 7, 'bye')")
 	tk.MustExec("prepare stmt from 'select id from tp use index (idx) where tenant_id = 7 and id > 1 and match(body) against(''+hello'' in boolean mode)'")
 	tk.MustQuery("execute stmt").Check(testkit.Rows("3"))
