@@ -1231,6 +1231,21 @@ func TestAlterTableAttributesArgs(t *testing.T) {
 	}
 }
 
+func TestAlterTableAffinityPolicyArgs(t *testing.T) {
+	for _, inArgs := range []*AlterTableAffinityPolicyArgs{
+		{Policy: "fixed"},
+		{Policy: "auto", PartitionNames: []ast.CIStr{ast.NewCIStr("P0")}},
+	} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionAlterTableAffinityPolicy)))
+			args, err := GetAlterTableAffinityPolicyArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
+	}
+}
+
 func TestAddIndexArgs(t *testing.T) {
 	inArgs := &ModifyIndexArgs{
 		IndexArgs: []*IndexArg{{

@@ -707,6 +707,19 @@ PARTITION pCentral VALUES IN (16, 17, 18, 19, 20)
 	execAlter(t, tracker, sql)
 }
 
+// TestAffinityPolicyKeepsTableInfo checks that AFFINITY_POLICY, which PD
+// stores, does not change the table info that the tracker keeps.
+func TestAffinityPolicyKeepsTableInfo(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+	execCreate(t, tracker, "create table test.t (a int) affinity = 'partition' partition by hash(a) partitions 2")
+	before := mustTableByName(t, tracker, "test", "t")
+
+	execAlter(t, tracker, "alter table test.t affinity_policy = 'fixed'")
+	execAlter(t, tracker, "alter table test.t partition p0 affinity_policy = 'auto'")
+	require.Equal(t, before, mustTableByName(t, tracker, "test", "t"))
+}
+
 func TestCreateMaterializedViewLogScheduleExprTypeCheck(t *testing.T) {
 	tracker := schematracker.NewSchemaTracker(2)
 	tracker.CreateTestDB(nil)

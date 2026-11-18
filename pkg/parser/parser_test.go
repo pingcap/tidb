@@ -8994,6 +8994,33 @@ func TestTableAffinityOption(t *testing.T) {
 	RunTest(t, table, false, false)
 }
 
+func TestTableAffinityPolicy(t *testing.T) {
+	table := []testCase{
+		{"alter table t AFFINITY_POLICY = 'fixed'", true, "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'"},
+		{"alter table t affinity_policy 'AUTO'", true, "ALTER TABLE `t` AFFINITY_POLICY = 'AUTO'"},
+		{"alter table t affinity_policy = \"fixed\"", true, "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'"},
+		{"alter table t AFFINITY_POLICY = ''", true, "ALTER TABLE `t` AFFINITY_POLICY = ''"},
+		{"alter table t partition p0 AFFINITY_POLICY = 'auto'", true, "ALTER TABLE `t` PARTITION `p0` AFFINITY_POLICY = 'auto'"},
+		{"alter table t partition `p 1` affinity_policy 'Fixed'", true, "ALTER TABLE `t` PARTITION `p 1` AFFINITY_POLICY = 'Fixed'"},
+		// AFFINITY_POLICY is not a reserved word.
+		{"create table affinity_policy (affinity_policy int)", true, "CREATE TABLE `affinity_policy` (`affinity_policy` INT)"},
+
+		// The value is a string.
+		{"alter table t AFFINITY_POLICY = DEFAULT", false, ""},
+		{"alter table t AFFINITY_POLICY = fixed", false, ""},
+		{"alter table t AFFINITY_POLICY = 1", false, ""},
+		{"alter table t AFFINITY_POLICY", false, ""},
+		// It is only for ALTER TABLE, one table or partition at a time, and the last spec.
+		{"create table t (a int) AFFINITY_POLICY = 'fixed'", false, ""},
+		{"create table t (a int) partition by hash(a) (partition p0 AFFINITY_POLICY = 'fixed')", false, ""},
+		{"alter table t partition p0, p1 AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t AFFINITY_POLICY = 'fixed', AFFINITY_POLICY = 'auto'", false, ""},
+		{"alter table t AFFINITY_POLICY = 'fixed', add column c int", false, ""},
+	}
+
+	RunTest(t, table, false, false)
+}
+
 func TestSplitPartition(t *testing.T) {
 	cases := []testCase{
 		{`create table t (id BIGINT, user_id BIGINT, action_type VARCHAR(20), PRIMARY KEY (id), INDEX idx_user_id (user_id)) SPLIT PRIMARY KEY BETWEEN (0) AND (1000000) REGIONS 4 SPLIT INDEX idx_user_id BETWEEN (1000) AND (100000) REGIONS 3`, true, "CREATE TABLE `t` (`id` BIGINT,`user_id` BIGINT,`action_type` VARCHAR(20),PRIMARY KEY(`id`),INDEX `idx_user_id`(`user_id`)) SPLIT PRIMARY KEY BETWEEN (0) AND (1000000) REGIONS 4 SPLIT INDEX `idx_user_id` BETWEEN (1000) AND (100000) REGIONS 3"},

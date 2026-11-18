@@ -3495,6 +3495,26 @@ func NormalizeTableAffinityLevel(s string) (string, bool) {
 	}
 }
 
+// The values of AFFINITY_POLICY, which PD stores as the balance policy of an affinity group.
+const (
+	// TableAffinityPolicyAuto lets PD balance the affinity groups of the partitions of a table.
+	TableAffinityPolicyAuto = "auto"
+	// TableAffinityPolicyFixed keeps the targets of the affinity groups.
+	TableAffinityPolicyFixed = "fixed"
+)
+
+// NormalizeTableAffinityPolicy lowers the case of an AFFINITY_POLICY value and
+// reports whether it is valid. Unlike AFFINITY, an empty value is invalid.
+func NormalizeTableAffinityPolicy(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	switch lower {
+	case TableAffinityPolicyAuto, TableAffinityPolicyFixed:
+		return lower, true
+	default:
+		return s, false
+	}
+}
+
 // TableOption is used for parsing table option from SQL.
 type TableOption struct {
 	node
@@ -4091,6 +4111,10 @@ const (
 	AlterTableDropMaskingPolicy
 	AlterTableModifyMaskingPolicyExpression
 	AlterTableModifyMaskingPolicyRestrictOn
+	// AlterTableAffinityPolicy sets the balance policy of the affinity groups of a table.
+	AlterTableAffinityPolicy
+	// AlterTablePartitionAffinityPolicy sets the balance policy of the affinity group of a partition.
+	AlterTablePartitionAffinityPolicy
 )
 
 // LockType is the type for AlterTableSpec.
@@ -4197,6 +4221,8 @@ type AlterTableSpec struct {
 	MaskingPolicyState       MaskingPolicyState
 	AttributesSpec           *AttributesSpec
 	StatsOptionsSpec         *StatsOptionsSpec
+	// AffinityPolicy is the value of AFFINITY_POLICY as written in the statement.
+	AffinityPolicy string
 }
 
 type TiFlashReplicaSpec struct {
@@ -4815,6 +4841,18 @@ func (n *AlterTableSpec) Restore(ctx *format.RestoreCtx) error {
 		if err := spec.Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore AlterTableSpec.AttributesSpec")
 		}
+	case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
+		_ = ctx.WriteWithSpecialComments(tidb.FeatureIDAffinity, func() error {
+			if n.Tp == AlterTablePartitionAffinityPolicy {
+				ctx.WriteKeyWord("PARTITION ")
+				ctx.WriteName(n.PartitionNames[0].O)
+				ctx.WritePlain(" ")
+			}
+			ctx.WriteKeyWord("AFFINITY_POLICY ")
+			ctx.WritePlain("= ")
+			ctx.WriteString(n.AffinityPolicy)
+			return nil
+		})
 	case AlterTableCache:
 		ctx.WriteKeyWord("CACHE")
 	case AlterTableNoCache:
