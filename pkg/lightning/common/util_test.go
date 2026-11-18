@@ -16,12 +16,15 @@ package common_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
 
@@ -301,4 +304,114 @@ CREATE TABLE multi_indexes (
 		require.Equal(t, tt.singleSQL, singleSQL)
 		require.Equal(t, tt.multiSQLs, multiSQLs)
 	}
+}
+
+// openTestPool returns a *sql.DB whose pool is managed by database/sql itself but whose
+// driver never talks to a real server, so the tests below can observe pool bookkeeping
+// (Stats().Idle / MaxOpenConnections) without any external dependency.
+func openTestPool(t *testing.T) *sql.DB {
+	t.Helper()
+	db := sql.OpenDB(poolTestConnector{})
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+	return db
+}
+
+// poolTestConnector hands out inert connections; only pool bookkeeping matters here.
+type poolTestConnector struct{}
+
+func (poolTestConnector) Connect(context.Context) (driver.Conn, error) {
+	// database/sql calls this lazily, once per physical connection it wants to open.
+	return &poolTestConn{}, nil
+}
+
+func (poolTestConnector) Driver() driver.Driver { return poolTestDriver{} }
+
+type poolTestDriver struct{}
+
+func (poolTestDriver) Open(string) (driver.Conn, error) { return &poolTestConn{}, nil }
+
+type poolTestConn struct{}
+
+func (*poolTestConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (*poolTestConn) Close() error              { return nil }
+func (*poolTestConn) Begin() (driver.Tx, error) { return nil, errors.New("not implemented") }
+
+// holdPoolConns opens n distinct physical connections and releases all of them, so the
+// resulting number of idle connections equals min(n, configured MaxIdleConns). The caller
+// must keep MaxOpenConns above n, otherwise the n-th acquisition blocks forever; a bounded
+// context turns that mistake into a test failure instead of a hung test binary.
+func holdPoolConns(t *testing.T, db *sql.DB, n int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conns := make([]*sql.Conn, 0, n)
+	for range n {
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		conns = append(conns, conn)
+	}
+	for _, conn := range conns {
+		require.NoError(t, conn.Close())
+	}
+}
+
+// TestMaxIdleConnsForNewPool pins the policy that MySQLConnectParam.Connect applies when it
+// creates a pool. The value itself must not be hard-coded here (it follows GOMAXPROCS), but
+// it must be a usable limit and it must be the single source the pool creator records.
+func TestMaxIdleConnsForNewPool(t *testing.T) {
+	require.Equal(t, runtime.GOMAXPROCS(0), common.MaxIdleConnsForNewPool())
+	require.Greater(t, common.MaxIdleConnsForNewPool(), 0)
+}
+
+// TestRaiseMaxIdleConnsTemporarily checks the borrow/restore balance for a stage that needs
+// a higher idle limit than the creation-time policy: the raised limit must be effective
+// inside the stage and the recorded creation-time limit must be back afterwards. This is the
+// regression test for the schema stage resetting the shared pool to a hard-coded default: the
+// baseline here is deliberately neither Go's default 2 nor GOMAXPROCS, so restoring a literal
+// library default instead of the recorded value fails the assertions.
+func TestRaiseMaxIdleConnsTemporarily(t *testing.T) {
+	db := openTestPool(t)
+	const baseline = 7
+	const raised = 11
+	const maxOpenConns = 64
+	// a pre-existing non-zero MaxOpenConns must survive the borrow/restore untouched
+	db.SetMaxOpenConns(maxOpenConns)
+
+	restore := common.RaiseMaxIdleConnsTemporarily(db, raised, baseline)
+	holdPoolConns(t, db, raised)
+	require.Equal(t, raised, db.Stats().Idle, "the raised limit must be in effect inside the stage")
+
+	restore()
+	holdPoolConns(t, db, raised)
+	require.Equal(t, baseline, db.Stats().Idle, "the recorded creation-time limit must be restored after the stage")
+	require.Equal(t, maxOpenConns, db.Stats().MaxOpenConnections, "the fix must not change MaxOpenConns")
+}
+
+// TestRaiseMaxIdleConnsTemporarilyRestoresOnError covers the failure path of the schema
+// stage: the deferred restore must put the creation-time limit back even when the stage
+// returns an error, otherwise a failed schema import would leave the pool at the raised
+// limit.
+func TestRaiseMaxIdleConnsTemporarilyRestoresOnError(t *testing.T) {
+	db := openTestPool(t)
+	const baseline = 5
+	const raised = 13
+	const maxOpenConns = 64
+	db.SetMaxOpenConns(maxOpenConns)
+
+	runStage := func() error {
+		restore := common.RaiseMaxIdleConnsTemporarily(db, raised, baseline)
+		defer restore()
+		holdPoolConns(t, db, raised)
+		require.Equal(t, raised, db.Stats().Idle)
+		return errors.New("schema stage failed")
+	}
+	require.Error(t, runStage())
+
+	holdPoolConns(t, db, raised)
+	require.Equal(t, baseline, db.Stats().Idle)
+	require.Equal(t, maxOpenConns, db.Stats().MaxOpenConnections)
 }

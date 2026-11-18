@@ -209,10 +209,15 @@ type Controller struct {
 	engineMgr     backend.EngineManager
 	backend       backend.Backend
 	db            *sql.DB
-	pdCli         pd.Client
-	pdHTTPCli     pdhttp.Client
-	etcdCli       *clientv3.Client
-	kvstore       tidbkv.Storage
+	// dbMaxIdleConns is the idle-connection limit that the owner of db applied when it
+	// created the pool, or nil when the owner did not declare it (for example when the
+	// caller supplies db itself). Stages must only change the limit when it is known, so
+	// that they can restore the owner's configuration instead of guessing a default.
+	dbMaxIdleConns *int
+	pdCli          pd.Client
+	pdHTTPCli      pdhttp.Client
+	etcdCli        *clientv3.Client
+	kvstore        tidbkv.Storage
 
 	sysVars       map[string]string
 	tls           *common.TLS
@@ -277,6 +282,11 @@ type ControllerParam struct {
 	Pauser *common.Pauser
 	// DB is a connection pool to TiDB
 	DB *sql.DB
+	// DBMaxIdleConns is the idle-connection limit applied by the owner of DB when the pool
+	// was created. Set it when the caller created the pool with a known limit; leave it nil
+	// when the limit is unknown, in which case the importer never changes the pool
+	// configuration (it could not restore a value it does not know).
+	DBMaxIdleConns *int
 	// storage interface to write file checkpoints
 	CheckpointStorage storage.ExternalStorage
 	// when CheckpointStorage is not nil, save file checkpoint to it with this name
@@ -565,8 +575,23 @@ func NewImportControllerWithPauser(
 		resourceGroupName: p.ResourceGroupName,
 		taskType:          p.TaskType,
 	}
+	rc.takeDBMaxIdleConns(p.DBMaxIdleConns)
 
 	return rc, nil
+}
+
+// takeDBMaxIdleConns records the idle-connection limit declared by the owner of the pool.
+//
+// The value is copied: the Controller owns the number it restores, so a later change through
+// the caller's pointer cannot change what the schema stage gives back. A nil declaration
+// means the pool belongs to the caller and its configuration must not be touched.
+func (rc *Controller) takeDBMaxIdleConns(declared *int) {
+	if declared == nil {
+		rc.dbMaxIdleConns = nil
+		return
+	}
+	declaredMaxIdleConns := *declared
+	rc.dbMaxIdleConns = &declaredMaxIdleConns
 }
 
 // Close closes the controller.
@@ -641,11 +666,10 @@ func (rc *Controller) restoreSchema(ctx context.Context) error {
 	// the minimum 4 comes the fact that when connect to non-owner TiDB, the max
 	// QPS is 2 per connection due to polling every 500ms.
 	concurrency := max(2*rc.cfg.App.RegionConcurrency, 4)
-	// sql.DB is a connection pool, we set it to concurrency + 1(for job generator)
-	// to reuse connections, as we might call db.Conn/conn.Close many times.
-	// there's no API to get sql.DB.MaxIdleConns, so we revert to its default which is 2
-	rc.db.SetMaxIdleConns(concurrency + 1)
-	defer rc.db.SetMaxIdleConns(2)
+	// the schema stage needs a higher idle limit than the rest of the import, see
+	// raiseMaxIdleConnsForSchemaStage for why and for what is restored afterwards.
+	restoreMaxIdleConns := rc.raiseMaxIdleConnsForSchemaStage(concurrency)
+	defer restoreMaxIdleConns()
 	schemaImp := mydump.NewSchemaImporter(logger, rc.cfg.TiDB.SQLMode, rc.db, rc.store, concurrency)
 	err := schemaImp.Run(ctx, rc.dbMetas)
 	if err != nil {
@@ -1333,6 +1357,28 @@ func getEtcdCliByPDCli(pdCli pd.Client, tls *common.TLS, keyspaceName string) (*
 	}
 	etcd.SetEtcdCliByNamespace(etcdCli, keyspace.MakeKeyspaceEtcdNamespace(kvStore.GetCodec()))
 	return etcdCli, kvStore, nil
+}
+
+// raiseMaxIdleConnsForSchemaStage borrows the shared *sql.DB for the schema stage, which
+// needs a higher idle limit than the rest of the import because each schema job holds a
+// dedicated *sql.Conn. The returned function restores the limit that was applied when the
+// pool was created (declared in ControllerParam.DBMaxIdleConns); callers must defer it so the
+// restore also happens when the stage fails, otherwise the whole import stage that follows
+// would keep running with the schema-stage limit.
+func (rc *Controller) raiseMaxIdleConnsForSchemaStage(schemaConcurrency int) (restore func()) {
+	if rc.dbMaxIdleConns == nil {
+		// The pool was supplied without declaring its idle limit, so the importer does not own
+		// that configuration: leave it untouched rather than raise a value that could never be
+		// restored.
+		return func() {}
+	}
+	// +1 is for the job generator, which also needs a connection while the jobs run. Never
+	// lower the limit below the value the owner applied.
+	return common.RaiseMaxIdleConnsTemporarily(
+		rc.db,
+		max(schemaConcurrency+1, *rc.dbMaxIdleConns),
+		*rc.dbMaxIdleConns,
+	)
 }
 
 func (rc *Controller) importTables(ctx context.Context) (finalErr error) {

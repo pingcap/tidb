@@ -46,6 +46,14 @@ type TiDBManager struct {
 
 // DBFromConfig creates a new connection to the TiDB database.
 func DBFromConfig(ctx context.Context, dsn config.DBStore) (*sql.DB, error) {
+	db, _, err := DBFromConfigWithPoolMaxIdleConns(ctx, dsn)
+	return db, err
+}
+
+// DBFromConfigWithPoolMaxIdleConns creates a new connection to the TiDB database and also
+// reports the idle-connection limit applied to the returned pool, so its owner can pass the
+// exact same value to a stage that changes the limit temporarily and has to restore it.
+func DBFromConfigWithPoolMaxIdleConns(ctx context.Context, dsn config.DBStore) (*sql.DB, int, error) {
 	param := common.MySQLConnectParam{
 		Host:                     dsn.Host,
 		Port:                     dsn.Port,
@@ -60,7 +68,7 @@ func DBFromConfig(ctx context.Context, dsn config.DBStore) (*sql.DB, error) {
 
 	db, err := param.Connect()
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, 0, errors.Trace(err)
 	}
 
 	vars := map[string]string{
@@ -98,8 +106,9 @@ func DBFromConfig(ctx context.Context, dsn config.DBStore) (*sql.DB, error) {
 	_ = db.Close()
 
 	param.Vars = vars
-	db, err = param.Connect()
-	return db, errors.Trace(err)
+	// the second pool is the one that is kept, so this is the limit its owner has to know
+	db, maxIdleConns, err := param.ConnectWithPoolMaxIdleConns()
+	return db, maxIdleConns, errors.Trace(err)
 }
 
 // NewTiDBManager creates a new TiDB manager.

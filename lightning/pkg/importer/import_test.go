@@ -16,11 +16,13 @@ package importer
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/errors"
@@ -467,4 +469,160 @@ func TestVerifyLocalFiles(t *testing.T) {
 	require.ErrorContains(t, err, "`db`.`table_one` (engine 1)")
 
 	require.NoError(t, verifyLocalFiles(ctx, nil, dir))
+}
+
+// holdPoolConns opens n distinct physical connections and releases them, so the resulting
+// number of idle connections is min(n, configured MaxIdleConns).
+func holdPoolConns(t *testing.T, db *sql.DB, n int) {
+	t.Helper()
+	// MaxOpenConns of the pool under test must be above n, otherwise the n-th acquisition
+	// blocks forever; the bounded context turns that mistake into a failure, not a hang.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conns := make([]*sql.Conn, 0, n)
+	for range n {
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		conns = append(conns, conn)
+	}
+	for _, conn := range conns {
+		require.NoError(t, conn.Close())
+	}
+}
+
+// TestRaiseMaxIdleConnsForSchemaStage checks that the schema stage borrows the shared pool
+// with the limit it needs and gives back exactly the limit the pool owner declared, in both
+// directions: when the stage concurrency is higher than the declared limit, and when it is
+// lower (the stage must not lower the owner's configuration). The declared limits are
+// deliberately neither Go's default 2 nor GOMAXPROCS, so recomputing a default or restoring
+// a literal fails these assertions.
+func TestRaiseMaxIdleConnsForSchemaStage(t *testing.T) {
+	testCases := []struct {
+		name              string
+		declaredMaxIdle   int
+		schemaConcurrency int
+	}{
+		{
+			name:              "stage concurrency higher than declared limit",
+			declaredMaxIdle:   7,
+			schemaConcurrency: 20,
+		},
+		{
+			name:              "stage concurrency lower than declared limit",
+			declaredMaxIdle:   40,
+			schemaConcurrency: 4,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _, err := sqlmock.New()
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				// sqlmock requires an explicit ExpectClose for a clean close; the pool state
+				// is all this test cares about.
+				_ = db.Close()
+			})
+
+			const maxOpenConns = 64
+			db.SetMaxOpenConns(maxOpenConns)
+
+			declared := tc.declaredMaxIdle
+			rc := &Controller{}
+			rc.takeDBMaxIdleConns(&declared)
+			rc.db = db
+			raised := max(tc.schemaConcurrency+1, tc.declaredMaxIdle)
+
+			restore := rc.raiseMaxIdleConnsForSchemaStage(tc.schemaConcurrency)
+			holdPoolConns(t, db, raised)
+			require.Equal(t, raised, db.Stats().Idle, "the schema stage must run with its raised limit")
+
+			restore()
+			holdPoolConns(t, db, raised)
+			require.Equal(t, tc.declaredMaxIdle, db.Stats().Idle,
+				"the declared limit must be restored, not a default")
+			require.Equal(t, maxOpenConns, db.Stats().MaxOpenConnections, "MaxOpenConns must stay unchanged")
+		})
+	}
+}
+
+// TestRaiseMaxIdleConnsForSchemaStageLeavesUndeclaredPoolUntouched covers a caller-supplied
+// pool whose owner did not declare the idle limit: the importer does not own that
+// configuration and must not raise a value it could never restore.
+func TestRaiseMaxIdleConnsForSchemaStageLeavesUndeclaredPoolUntouched(t *testing.T) {
+	db, _, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// sqlmock requires an explicit ExpectClose for a clean close; the pool state is all
+		// this test cares about.
+		_ = db.Close()
+	})
+	// simulate a caller-managed pool with settings the importer must not change
+	const callerMaxIdle = 5
+	const callerMaxOpen = 64
+	db.SetMaxIdleConns(callerMaxIdle)
+	db.SetMaxOpenConns(callerMaxOpen)
+
+	rc := &Controller{}
+	rc.takeDBMaxIdleConns(nil)
+	rc.db = db
+	restore := rc.raiseMaxIdleConnsForSchemaStage(20)
+	defer restore()
+
+	holdPoolConns(t, db, 30)
+	require.Equal(t, callerMaxIdle, db.Stats().Idle, "the stage must not change a pool it does not own")
+
+	restore()
+	holdPoolConns(t, db, 30)
+	require.Equal(t, callerMaxIdle, db.Stats().Idle)
+	require.Equal(t, callerMaxOpen, db.Stats().MaxOpenConnections)
+}
+
+// TestSchemaStageRestoresPoolOnFailure mirrors the deferred restore in restoreSchema: when
+// the schema stage fails, the pool must still go back to the declared limit, otherwise the
+// following import stage would keep running with the schema-stage limit.
+func TestSchemaStageRestoresPoolOnFailure(t *testing.T) {
+	db, _, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// sqlmock requires an explicit ExpectClose for a clean close; the pool state is all
+		// this test cares about.
+		_ = db.Close()
+	})
+
+	const declaredMaxIdle = 7
+	declared := declaredMaxIdle
+	rc := &Controller{}
+	rc.takeDBMaxIdleConns(&declared)
+	rc.db = db
+
+	runSchemaStage := func() error {
+		restore := rc.raiseMaxIdleConnsForSchemaStage(20)
+		defer restore()
+		holdPoolConns(t, db, 21)
+		require.Equal(t, 21, db.Stats().Idle)
+		return errors.New("schema import failed")
+	}
+	require.Error(t, runSchemaStage())
+
+	holdPoolConns(t, db, 21)
+	require.Equal(t, declaredMaxIdle, db.Stats().Idle, "a failed stage must restore the declared limit")
+}
+
+// TestTakeDBMaxIdleConnsCopiesDeclaredValue checks that the Controller owns the value it
+// restores: mutating the caller's variable after construction must not change what the
+// schema stage gives back, and a nil declaration must stay nil (pool not owned).
+func TestTakeDBMaxIdleConnsCopiesDeclaredValue(t *testing.T) {
+	declared := 7
+	rc := &Controller{}
+	rc.takeDBMaxIdleConns(&declared)
+	require.NotNil(t, rc.dbMaxIdleConns)
+	require.Equal(t, 7, *rc.dbMaxIdleConns)
+
+	// the caller reuses its variable; the Controller must keep the declared snapshot
+	declared = 99
+	require.Equal(t, 7, *rc.dbMaxIdleConns)
+
+	rc.takeDBMaxIdleConns(nil)
+	require.Nil(t, rc.dbMaxIdleConns, "an undeclared pool must stay undeclared")
 }

@@ -541,12 +541,18 @@ func (l *Lightning) run(taskCtx context.Context, taskCfg *config.Config, o *opti
 
 	// db is only not nil in unit test
 	db := o.db
+	// dbMaxIdleConns is the idle-connection limit reported by the code that created the pool,
+	// so the importer can restore that exact value instead of guessing a default. It stays nil
+	// for a caller-supplied pool, whose configuration the importer must not touch.
+	var dbMaxIdleConns *int
 	if db == nil {
 		// initiation of default db should be after BuildTLSConfig
-		db, err = importer.DBFromConfig(ctx, taskCfg.TiDB)
+		maxIdleConns := 0
+		db, maxIdleConns, err = importer.DBFromConfigWithPoolMaxIdleConns(ctx, taskCfg.TiDB)
 		if err != nil {
 			return common.ErrDBConnect.Wrap(err)
 		}
+		dbMaxIdleConns = &maxIdleConns
 	}
 
 	var keyspaceName string
@@ -567,6 +573,7 @@ func (l *Lightning) run(taskCtx context.Context, taskCfg *config.Config, o *opti
 		DumpFileStorage:   s,
 		OwnExtStorage:     o.dumpFileStorage == nil,
 		DB:                db,
+		DBMaxIdleConns:    dbMaxIdleConns,
 		CheckpointStorage: o.checkpointStorage,
 		CheckpointName:    o.checkpointName,
 		DupIndicator:      o.dupIndicator,

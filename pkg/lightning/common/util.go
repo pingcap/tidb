@@ -139,16 +139,62 @@ func ConnectMySQL(cfg *mysql.Config) (*sql.DB, error) {
 
 // Connect creates a new connection to the database.
 func (param *MySQLConnectParam) Connect() (*sql.DB, error) {
+	db, _, err := param.ConnectWithPoolMaxIdleConns()
+	return db, err
+}
+
+// ConnectWithPoolMaxIdleConns creates a new connection to the database and reports the
+// idle-connection limit that was applied to the returned pool.
+//
+// Callers that later change that limit temporarily need the exact value that was applied:
+// database/sql has no getter for MaxIdleConns, so the value has to be captured here, at
+// creation time, and handed to the stage that borrows the pool. Re-deriving it later (for
+// example by calling MaxIdleConnsForNewPool again) is not equivalent, because GOMAXPROCS can
+// change while the process runs.
+func (param *MySQLConnectParam) ConnectWithPoolMaxIdleConns() (*sql.DB, int, error) {
 	db, err := ConnectMySQL(param.ToDriverConfig())
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, 0, errors.Trace(err)
 	}
 	// The actual number of alive connections is controlled by the region concurrency
 	// The setting is required to avoid frequent connection creation and close
+	maxIdleConns := MaxIdleConnsForNewPool()
 	if db != nil {
-		db.SetMaxIdleConns(runtime.GOMAXPROCS(0))
+		db.SetMaxIdleConns(maxIdleConns)
 	}
-	return db, nil
+	return db, maxIdleConns, nil
+}
+
+// MaxIdleConnsForNewPool returns the idle-connection limit that
+// MySQLConnectParam.Connect applies to the *sql.DB it creates.
+//
+// The limit follows GOMAXPROCS because the number of concurrently active connections is
+// bounded by the region/table concurrency and each of those workers reuses one connection
+// for many statements. Closing an idle connection only to open a new one for the next
+// statement burst costs a TCP handshake (and a fresh local port) every time.
+//
+// The function is exported because the component that creates a pool must remember the
+// value it applied: database/sql has no getter for MaxIdleConns, so a later stage that
+// temporarily changes the limit cannot read the previous value back from the pool and has
+// to be told what to restore.
+func MaxIdleConnsForNewPool() int {
+	return runtime.GOMAXPROCS(0)
+}
+
+// RaiseMaxIdleConnsTemporarily raises the idle limit of db to maxIdleConns and returns a
+// function that puts it back to baselineMaxIdleConns.
+//
+// Callers must defer the returned function. baselineMaxIdleConns must be the limit that the
+// owner of the pool applied when it created the pool: database/sql has no getter for the
+// configured value, and DB.Stats().Idle reports how many connections happen to be idle right
+// now, so neither can be used to recover it. Restoring a library default or recomputing the
+// default policy instead would silently override the owner's configuration for every later
+// stage, including when the caller supplied the pool itself.
+func RaiseMaxIdleConnsTemporarily(db *sql.DB, maxIdleConns, baselineMaxIdleConns int) (restore func()) {
+	db.SetMaxIdleConns(maxIdleConns)
+	return func() {
+		db.SetMaxIdleConns(baselineMaxIdleConns)
+	}
 }
 
 // IsDirExists checks if dir exists.
