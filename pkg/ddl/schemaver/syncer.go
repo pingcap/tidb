@@ -34,7 +34,6 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
-	disttaskutil "github.com/pingcap/tidb/pkg/util/disttask"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
@@ -352,7 +351,7 @@ func (s *etcdSyncer) WaitVersionSynced(ctx context.Context, jobID int64, latestV
 			instance2id := make(map[string]string)
 
 			for _, info := range serverInfos {
-				instance := disttaskutil.GenerateExecID(info)
+				instance := mdlInstanceID(info)
 				// if some node shutdown abnormally and start, we might see some
 				// instance with different id, we should use the latest one.
 				if id, ok := instance2id[instance]; ok {

@@ -4,6 +4,7 @@ go_library(
     name = "schemaver",
     srcs = [
         "mem_syncer.go",
+        "pkdb_mdl_membership.go",
         "syncer.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/ddl/schemaver",
@@ -30,6 +31,7 @@ go_test(
     name = "schemaver_test",
     timeout = "short",
     srcs = [
+        "pkdb_mdl_membership_test.go",
         "syncer_nokit_test.go",
         "syncer_test.go",
     ],

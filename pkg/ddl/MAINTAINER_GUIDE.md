@@ -215,6 +215,8 @@ Why it exists:
 Maintainer rule:
 - Any schema-sync change MUST consider both MDL and non-MDL paths, and MUST preserve the commit-then-announce ordering.
 
+In TiDBX fusion mode, Go and Rust share the SQL address but hold separate transactions. Both members must acknowledge each MDL job. For members with `LocalTiKVAddr`, `schemaver.mdlInstanceID` includes the status port when it identifies duplicate registrations. The newest registration still replaces older registrations for the same component. Ordinary TiDB keeps its SQL-address identity.
+
 ## 6. Reorg / Backfill (Long-Running DDL) Invariants
 
 Reorg/backfill is the "data change" phase for many DDLs (add index, some modify column, partition reorganize/drop/truncate, ...).
