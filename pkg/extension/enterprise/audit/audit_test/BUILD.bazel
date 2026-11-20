@@ -18,6 +18,7 @@ go_test(
         "//pkg/extension/enterprise/audit",
         "//pkg/kv",
         "//pkg/parser/auth",
+        "//pkg/privilege/privileges",
         "//pkg/server",
         "//pkg/sessionctx/stmtctx",
         "//pkg/testkit",

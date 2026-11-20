@@ -56,6 +56,7 @@ var (
 
 // GrantExec executes GrantStmt.
 type GrantExec struct {
+	writer privileges.PrivilegeWriter
 	exec.BaseExecutor
 
 	Privs                 []*ast.PrivElem
@@ -232,7 +233,8 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 	}()
 
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(internalCtx, "begin")
+	e.writer = privileges.NewPrivilegeWriter(internalSession)
+	err = e.writer.Begin(internalCtx, privileges.PrivilegeTxnDefault)
 	if err != nil {
 		return err
 	}
@@ -266,9 +268,8 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 			if !ok {
 				return errors.Trace(exeerrors.ErrPasswordFormat)
 			}
-			_, err = internalSession.GetSQLExecutor().ExecuteInternal(internalCtx,
-				`INSERT INTO %n.%n (Host, User, authentication_string, plugin) VALUES (%?, %?, %?, %?);`,
-				mysql.SystemDB, mysql.UserTable, user.User.Hostname, user.User.Username, pwd, authPlugin)
+			err = e.writer.Insert(internalCtx, privileges.UserPrivilegeTable,
+				[]string{"host", "user", "authentication_string", "plugin"}, user.User.Hostname, user.User.Username, pwd, authPlugin)
 			if err != nil {
 				return err
 			}
@@ -288,14 +289,14 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		// Table scope:			mysql.Tables_priv
 		// Column scope:		mysql.Columns_priv
 		if e.AuthTokenOrTLSOptions != nil {
-			err = checkAndInitGlobalPriv(internalSession, user.User.Username, user.User.Hostname)
+			err = e.checkAndInitGlobalPriv(internalSession, user.User.Username, user.User.Hostname)
 			if err != nil {
 				return err
 			}
 		}
 		switch e.Level.Level {
 		case ast.GrantLevelDB:
-			err := checkAndInitDBPriv(internalSession, dbName, user.User.Username, user.User.Hostname)
+			err := e.checkAndInitDBPriv(internalSession, dbName, user.User.Username, user.User.Hostname)
 			if err != nil {
 				return err
 			}
@@ -333,7 +334,7 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 
 		// Grant TLS privs to use in global table
-		err = e.grantGlobalPriv(internalSession, user)
+		err = e.grantGlobalPriv(user)
 		if err != nil {
 			return err
 		}
@@ -354,7 +355,7 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 	}
 
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(internalCtx, "commit")
+	err = e.writer.Commit(internalCtx)
 	if err != nil {
 		return err
 	}
@@ -373,7 +374,7 @@ func containsNonDynamicPriv(privList []*ast.PrivElem) bool {
 
 // checkAndInitGlobalPriv checks if global scope privilege entry exists in mysql.global_priv.
 // If not exists, insert a new one.
-func checkAndInitGlobalPriv(ctx sessionctx.Context, user string, host string) error {
+func (e *GrantExec) checkAndInitGlobalPriv(ctx sessionctx.Context, user string, host string) error {
 	ok, err := globalPrivEntryExists(ctx, user, host)
 	if err != nil {
 		return err
@@ -382,12 +383,13 @@ func checkAndInitGlobalPriv(ctx sessionctx.Context, user string, host string) er
 		return nil
 	}
 	// Entry does not exist for user-host-db. Insert a new entry.
-	return initGlobalPrivEntry(ctx, user, host)
+	internalCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
+	return e.writer.Insert(internalCtx, privileges.GlobalPrivilegeTable, []string{"host", "user", "priv"}, host, user, "{}")
 }
 
 // checkAndInitDBPriv checks if DB scope privilege entry exists in mysql.DB.
 // If unexists, insert a new one.
-func checkAndInitDBPriv(ctx sessionctx.Context, dbName string, user string, host string) error {
+func (e *GrantExec) checkAndInitDBPriv(ctx sessionctx.Context, dbName string, user string, host string) error {
 	ok, err := dbUserExists(ctx, user, host, dbName)
 	if err != nil {
 		return err
@@ -396,7 +398,8 @@ func checkAndInitDBPriv(ctx sessionctx.Context, dbName string, user string, host
 		return nil
 	}
 	// Entry does not exist for user-host-db. Insert a new entry.
-	return initDBPrivEntry(ctx, user, host, dbName)
+	internalCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
+	return e.writer.Insert(internalCtx, privileges.DBPrivilegeTable, []string{"host", "user", "db"}, host, user, dbName)
 }
 
 // checkAndInitTablePriv checks if table scope privilege entry exists in mysql.Tables_priv.
@@ -453,20 +456,6 @@ func (e *GrantExec) checkAndInitColumnPriv(ctx context.Context, user string, hos
 	return nil
 }
 
-// initGlobalPrivEntry inserts a new row into mysql.DB with empty privilege.
-func initGlobalPrivEntry(sctx sessionctx.Context, user string, host string) error {
-	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	_, err := sctx.GetSQLExecutor().ExecuteInternal(ctx, `INSERT INTO %n.%n (Host, User, PRIV) VALUES (%?, %?, %?)`, mysql.SystemDB, mysql.GlobalPrivTable, host, user, "{}")
-	return err
-}
-
-// initDBPrivEntry inserts a new row into mysql.DB with empty privilege.
-func initDBPrivEntry(sctx sessionctx.Context, user string, host string, db string) error {
-	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	_, err := sctx.GetSQLExecutor().ExecuteInternal(ctx, `INSERT INTO %n.%n (Host, User, DB) VALUES (%?, %?, %?)`, mysql.SystemDB, mysql.DBTable, host, user, db)
-	return err
-}
-
 // initTablePrivEntry inserts a new row into mysql.Tables_priv with empty privilege.
 func initTablePrivEntry(sctx sessionctx.Context, user string, host string, db string, tbl string) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
@@ -490,7 +479,7 @@ func initProcsPrivEntry(sctx sessionctx.Context, user string, host string, db st
 }
 
 // grantGlobalPriv grants priv to user in global scope.
-func (e *GrantExec) grantGlobalPriv(sctx sessionctx.Context, user *ast.UserSpec) error {
+func (e *GrantExec) grantGlobalPriv(user *ast.UserSpec) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
 	if len(e.AuthTokenOrTLSOptions) == 0 {
 		return nil
@@ -499,7 +488,7 @@ func (e *GrantExec) grantGlobalPriv(sctx sessionctx.Context, user *ast.UserSpec)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	_, err = sctx.GetSQLExecutor().ExecuteInternal(ctx, `UPDATE %n.%n SET PRIV=%? WHERE User=%? AND Host=%?`, mysql.SystemDB, mysql.GlobalPrivTable, priv, user.User.Username, user.User.Hostname)
+	err = e.writer.Update(ctx, privileges.GlobalPrivilegeKey(user.User.Username, user.User.Hostname), "Priv=%?", priv)
 	return err
 }
 
@@ -587,16 +576,16 @@ func tlsOption2GlobalPriv(authTokenOrTLSOptions []*ast.AuthTokenOrTLSOption) (pr
 // grantLevelPriv grants priv to user in s.Level scope.
 func (e *GrantExec) grantLevelPriv(ctx context.Context, priv *ast.PrivElem, user *ast.UserSpec, internalSession sessionctx.Context) error {
 	if priv.Priv == mysql.ExtendedPriv {
-		return e.grantDynamicPriv(priv.Name, user, internalSession)
+		return e.grantDynamicPriv(priv.Name, user)
 	}
 	if priv.Priv == mysql.UsagePriv {
 		return nil
 	}
 	switch e.Level.Level {
 	case ast.GrantLevelGlobal:
-		return e.grantGlobalLevel(priv, user, internalSession)
+		return e.grantGlobalLevel(priv, user)
 	case ast.GrantLevelDB:
-		return e.grantDBLevel(priv, user, internalSession)
+		return e.grantDBLevel(priv, user)
 	case ast.GrantLevelTable:
 		if len(priv.Cols) == 0 {
 			return e.grantTableLevel(priv, user, internalSession)
@@ -607,7 +596,7 @@ func (e *GrantExec) grantLevelPriv(ctx context.Context, priv *ast.PrivElem, user
 	}
 }
 
-func (e *GrantExec) grantDynamicPriv(privName string, user *ast.UserSpec, internalSession sessionctx.Context) error {
+func (e *GrantExec) grantDynamicPriv(privName string, user *ast.UserSpec) error {
 	privName = strings.ToUpper(privName)
 	if e.Level.Level != ast.GrantLevelGlobal { // DYNAMIC can only be *.*
 		return exeerrors.ErrIllegalPrivilegeLevel.GenWithStackByArgs(privName)
@@ -624,27 +613,25 @@ func (e *GrantExec) grantDynamicPriv(privName string, user *ast.UserSpec, intern
 		grantOption = "Y"
 	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	_, err := internalSession.GetSQLExecutor().ExecuteInternal(ctx, `REPLACE INTO %n.global_grants (user,host,priv,with_grant_option) VALUES (%?, %?, %?, %?)`, mysql.SystemDB, user.User.Username, user.User.Hostname, privName, grantOption)
+	err := e.writer.Replace(ctx, privileges.DynamicPrivilegeTable, []string{"user", "host", "priv", "with_grant_option"}, user.User.Username, user.User.Hostname, privName, grantOption)
 	return err
 }
 
 // grantGlobalLevel manipulates mysql.user table.
-func (*GrantExec) grantGlobalLevel(priv *ast.PrivElem, user *ast.UserSpec, internalSession sessionctx.Context) error {
+func (e *GrantExec) grantGlobalLevel(priv *ast.PrivElem, user *ast.UserSpec) error {
 	sql := new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, `UPDATE %n.%n SET `, mysql.SystemDB, mysql.UserTable)
 	err := composeGlobalPrivUpdate(sql, priv.Priv, "Y")
 	if err != nil {
 		return err
 	}
-	sqlescape.MustFormatSQL(sql, ` WHERE User=%? AND Host=%?`, user.User.Username, user.User.Hostname)
 
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(ctx, sql.String())
+	err = e.writer.Update(ctx, privileges.UserPrivilegeKey(user.User.Username, user.User.Hostname), sql.String())
 	return err
 }
 
 // grantDBLevel manipulates mysql.db table.
-func (e *GrantExec) grantDBLevel(priv *ast.PrivElem, user *ast.UserSpec, internalSession sessionctx.Context) error {
+func (e *GrantExec) grantDBLevel(priv *ast.PrivElem, user *ast.UserSpec) error {
 	for _, v := range mysql.StaticGlobalOnlyPrivs {
 		if v == priv.Priv {
 			return exeerrors.ErrWrongUsage.GenWithStackByArgs("DB GRANT", "GLOBAL PRIVILEGES")
@@ -657,15 +644,13 @@ func (e *GrantExec) grantDBLevel(priv *ast.PrivElem, user *ast.UserSpec, interna
 	}
 
 	sql := new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, "UPDATE %n.%n SET ", mysql.SystemDB, mysql.DBTable)
 	err := composeDBPrivUpdate(sql, priv.Priv, "Y")
 	if err != nil {
 		return err
 	}
-	sqlescape.MustFormatSQL(sql, " WHERE User=%? AND Host=%? AND DB=%?", user.User.Username, user.User.Hostname, dbName)
 
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(ctx, sql.String())
+	err = e.writer.Update(ctx, privileges.DBPrivilegeKey(user.User.Username, user.User.Hostname, dbName), sql.String())
 	return err
 }
 

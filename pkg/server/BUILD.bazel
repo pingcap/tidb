@@ -213,6 +213,8 @@ go_test(
         "//pkg/util/chunk",
         "//pkg/util/context",
         "//pkg/util/dbterror/exeerrors",
+        "//pkg/util/pkdb_smcrypto",
+        "//pkg/util/pkdb_smcrypto/keytest",
         "//pkg/util/plancodec",
         "//pkg/util/replayer",
         "//pkg/util/sqlkiller",

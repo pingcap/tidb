@@ -162,6 +162,11 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 		return true
 	}
 
+	// Reject quarantined accounts before the system-database privilege shortcuts.
+	if p.Handle.Get().integrityBlocked(p.user, p.host) {
+		return false
+	}
+
 	// Skip check for system databases.
 	// See https://dev.mysql.com/doc/refman/5.7/en/information-schema.html
 	dbLowerName := strings.ToLower(db)
@@ -236,6 +241,11 @@ func (p *UserPrivileges) RequestProcedureVerification(activeRoles []*auth.RoleId
 
 	if p.user == "" && p.host == "" {
 		return true
+	}
+
+	// Reject quarantined accounts before the system-database privilege shortcuts.
+	if p.Handle.Get().integrityBlocked(p.user, p.host) {
+		return false
 	}
 
 	// Skip check for system databases.
@@ -993,6 +1003,9 @@ func checkCertSAN(priv *globalPrivRecord, cert *x509.Certificate, sans map[util.
 
 // DBIsVisible implements the Manager interface.
 func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string) bool {
+	if p.Handle.Get().integrityBlocked(p.user, p.host) {
+		return false
+	}
 	if SkipWithGrant {
 		return true
 	}

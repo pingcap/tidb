@@ -725,9 +725,10 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 	}
 	defer e.ReleaseSysSession(internalCtx, restrictedCtx)
 	sqlExecutor := restrictedCtx.GetSQLExecutor()
+	writer := privileges.NewPrivilegeWriter(restrictedCtx)
 
 	// begin a transaction to insert role graph edges.
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "begin"); err != nil {
+	if err := writer.Begin(internalCtx, privileges.PrivilegeTxnDefault); err != nil {
 		return errors.Trace(err)
 	}
 	sql := new(strings.Builder)
@@ -743,7 +744,7 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 			return errors.Trace(err)
 		}
 		if !exists {
-			if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
+			if err := writer.Rollback(internalCtx); err != nil {
 				return errors.Trace(err)
 			}
 			return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", user.String())
@@ -752,10 +753,8 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 			if role.Hostname == "" {
 				role.Hostname = "%"
 			}
-			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE FROM_HOST=%? and FROM_USER=%? and TO_HOST=%? and TO_USER=%?`, mysql.SystemDB, mysql.RoleEdgeTable, role.Hostname, role.Username, user.Hostname, user.Username)
-			if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
-				if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
+			if err := writer.Delete(internalCtx, privileges.RoleEdgePrivilegeKey(role.Username, role.Hostname, user.Username, user.Hostname)); err != nil {
+				if err := writer.Rollback(internalCtx); err != nil {
 					return errors.Trace(err)
 				}
 				return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
@@ -764,7 +763,7 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 			sql.Reset()
 			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE DEFAULT_ROLE_HOST=%? and DEFAULT_ROLE_USER=%? and HOST=%? and USER=%?`, mysql.SystemDB, mysql.DefaultRoleTable, role.Hostname, role.Username, user.Hostname, user.Username)
 			if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
-				if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
+				if err := writer.Rollback(internalCtx); err != nil {
 					return errors.Trace(err)
 				}
 				return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
@@ -781,7 +780,7 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 			}
 		}
 	}
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "commit"); err != nil {
+	if err := writer.Commit(internalCtx); err != nil {
 		return err
 	}
 	checker := privilege.GetPrivilegeManager(e.Ctx())
@@ -1042,7 +1041,7 @@ func readPasswordLockingInfo(ctx context.Context, sqlExecutor sqlexec.SQLExecuto
 }
 
 // deletePasswordLockingAttribute deletes "$.Password_locking" in "User_attributes" when failedLoginAttempts and passwordLockTime both 0.
-func deletePasswordLockingAttribute(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, name string, host string, alterUser *alterUserPasswordLocking) error {
+func deletePasswordLockingAttribute(ctx context.Context, writer privileges.PrivilegeWriter, name string, host string, alterUser *alterUserPasswordLocking) error {
 	// No password_locking information.
 	if alterUser.failedLoginAttemptsNotFound && alterUser.passwordLockTimeChangeNotFound {
 		return nil
@@ -1051,16 +1050,14 @@ func deletePasswordLockingAttribute(ctx context.Context, sqlExecutor sqlexec.SQL
 	if alterUser.failedLoginAttempts != 0 || alterUser.passwordLockTime != 0 {
 		return nil
 	}
-	sql := new(strings.Builder)
+	var assignments string
 	if alterUser.containsNoOthers {
-		// If we use JSON_REMOVE(user_attributes, '$.Password_locking') directly here, the result is not compatible with MySQL.
-		sqlescape.MustFormatSQL(sql, `UPDATE %n.%n SET user_attributes=NULL`, mysql.SystemDB, mysql.UserTable)
+		// If we use JSON_REMOVE directly here, the result is not compatible with MySQL.
+		assignments = "user_attributes=NULL"
 	} else {
-		sqlescape.MustFormatSQL(sql, `UPDATE %n.%n SET user_attributes=JSON_REMOVE(user_attributes, '$.Password_locking') `, mysql.SystemDB, mysql.UserTable)
+		assignments = "user_attributes=JSON_REMOVE(user_attributes, '$.Password_locking')"
 	}
-	sqlescape.MustFormatSQL(sql, " WHERE Host=%? and User=%?;", host, name)
-	_, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
-	return err
+	return writer.Update(ctx, privileges.UserPrivilegeKey(name, host), assignments)
 }
 
 func (e *SimpleExec) isValidatePasswordEnabled() bool {
@@ -1173,15 +1170,12 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		}
 	}
 
-	sql := new(strings.Builder)
+	var userRows [][]any
 	sqlPasswordHistory := new(strings.Builder)
 	passwordInit := true
 	// Get changed user password reuse info.
 	savePasswdHistory := whetherSavePasswordHistory(plOptions)
-	sqlTemplate := "INSERT INTO %n.%n (Host, User, authentication_string, plugin, user_attributes, Account_locked, Token_issuer, Password_expired, Password_lifetime, Max_user_connections, Password_reuse_time, Password_reuse_history) VALUES "
-	valueTemplate := "(%?, %?, %?, %?, %?, %?, %?, %?, %?, %?"
 
-	sqlescape.MustFormatSQL(sql, sqlTemplate, mysql.SystemDB, mysql.UserTable)
 	if savePasswdHistory {
 		sqlescape.MustFormatSQL(sqlPasswordHistory, `INSERT INTO %n.%n (Host, User, Password) VALUES `, mysql.SystemDB, mysql.PasswordHistoryTable)
 	}
@@ -1200,9 +1194,6 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		}
 		if len(spec.User.Hostname) > auth.HostNameMaxLength {
 			return exeerrors.ErrWrongStringLength.GenWithStackByArgs(spec.User.Hostname, "host name", auth.HostNameMaxLength)
-		}
-		if len(users) > 0 {
-			sqlescape.MustFormatSQL(sql, ",")
 		}
 		exists, err1 := userExists(ctx, e.Ctx(), spec.User.Username, spec.User.Hostname)
 		if err1 != nil {
@@ -1279,20 +1270,18 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		}
 
 		hostName := strings.ToLower(spec.User.Hostname)
-		sqlescape.MustFormatSQL(sql, valueTemplate, hostName, spec.User.Username, pwd, authPlugin, userAttributesStr, plOptions.lockAccount, recordTokenIssuer, plOptions.passwordExpired, plOptions.passwordLifetime, userResource.maxUserConnections)
-		// add Password_reuse_time value.
-		if plOptions.passwordReuseIntervalChange && (plOptions.passwordReuseInterval != notSpecified) {
-			sqlescape.MustFormatSQL(sql, `, %?`, plOptions.passwordReuseInterval)
-		} else {
-			sqlescape.MustFormatSQL(sql, `, %?`, nil)
+		var reuseTime, reuseHistory any
+		if plOptions.passwordReuseIntervalChange && plOptions.passwordReuseInterval != notSpecified {
+			reuseTime = plOptions.passwordReuseInterval
 		}
-		// add Password_reuse_history value.
-		if plOptions.passwordHistoryChange && (plOptions.passwordHistory != notSpecified) {
-			sqlescape.MustFormatSQL(sql, `, %?`, plOptions.passwordHistory)
-		} else {
-			sqlescape.MustFormatSQL(sql, `, %?`, nil)
+		if plOptions.passwordHistoryChange && plOptions.passwordHistory != notSpecified {
+			reuseHistory = plOptions.passwordHistory
 		}
-		sqlescape.MustFormatSQL(sql, `)`)
+		userRows = append(userRows, []any{
+			hostName, spec.User.Username, pwd, authPlugin, userAttributesStr,
+			plOptions.lockAccount, recordTokenIssuer, plOptions.passwordExpired,
+			plOptions.passwordLifetime, userResource.maxUserConnections, reuseTime, reuseHistory,
+		})
 		// The empty password does not count in the password history and is subject to reuse at any time.
 		// AuthTiDBAuthToken is the token login method on the cloud,
 		// and the Password Reuse Policy does not take effect.
@@ -1316,23 +1305,31 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 	}
 	defer e.ReleaseSysSession(internalCtx, restrictedCtx)
 	sqlExecutor := restrictedCtx.GetSQLExecutor()
+	writer := privileges.NewPrivilegeWriter(restrictedCtx)
 
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "begin"); err != nil {
+	if err := writer.Begin(internalCtx, privileges.PrivilegeTxnDefault); err != nil {
 		return errors.Trace(err)
 	}
-	_, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String())
-	if err != nil {
-		logutil.BgLogger().Warn("Fail to create user", zap.String("sql", sql.String()))
-		if _, rollbackErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rollbackErr != nil {
-			return rollbackErr
+	for _, row := range userRows {
+		if err = writer.Insert(internalCtx, privileges.UserPrivilegeTable,
+			[]string{
+				"host", "user", "authentication_string", "plugin", "user_attributes",
+				"account_locked", "token_issuer", "password_expired", "password_lifetime",
+				"max_user_connections", "password_reuse_time", "password_reuse_history",
+			}, row...); err != nil {
+			logutil.BgLogger().Warn("Fail to create user",
+				zap.String("host", row[0].(string)), zap.String("user", row[1].(string)), zap.Error(err))
+			if rollbackErr := writer.Rollback(internalCtx); rollbackErr != nil {
+				return errors.Trace(rollbackErr)
+			}
+			return errors.Trace(err)
 		}
-		return err
 	}
 
 	if savePasswdHistory && !passwordInit {
 		_, err = sqlExecutor.ExecuteInternal(internalCtx, sqlPasswordHistory.String())
 		if err != nil {
-			if _, rollbackErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rollbackErr != nil {
+			if rollbackErr := writer.Rollback(internalCtx); rollbackErr != nil {
 				return errors.Trace(rollbackErr)
 			}
 			return errors.Trace(err)
@@ -1340,23 +1337,17 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 	}
 
 	if len(privData) != 0 {
-		sql.Reset()
-		sqlescape.MustFormatSQL(sql, "INSERT IGNORE INTO %n.%n (Host, User, Priv) VALUES ", mysql.SystemDB, mysql.GlobalPrivTable)
-		for i, user := range users {
-			if i > 0 {
-				sqlescape.MustFormatSQL(sql, ",")
+		for _, user := range users {
+			if err = writer.InsertIgnore(internalCtx, privileges.GlobalPrivilegeTable,
+				[]string{"host", "user", "priv"}, user.Hostname, user.Username, string(hack.String(privData))); err != nil {
+				if rollbackErr := writer.Rollback(internalCtx); rollbackErr != nil {
+					return errors.Trace(rollbackErr)
+				}
+				return errors.Trace(err)
 			}
-			sqlescape.MustFormatSQL(sql, `(%?, %?, %?)`, user.Hostname, user.Username, string(hack.String(privData)))
-		}
-		_, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String())
-		if err != nil {
-			if _, rollbackErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rollbackErr != nil {
-				return rollbackErr
-			}
-			return err
 		}
 	}
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "commit"); err != nil {
+	if err := writer.Commit(internalCtx); err != nil {
 		return errors.Trace(err)
 	}
 	return domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege()
@@ -1833,6 +1824,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 	}
 	defer e.ReleaseSysSession(ctx, sysSession)
 	sqlExecutor := sysSession.GetSQLExecutor()
+	writer := privileges.NewPrivilegeWriter(sysSession)
 	// session isolation level changed to READ-COMMITTED.
 	// When tidb is at the RR isolation level, executing `begin` will obtain a consistent state.
 	// When operating the same user concurrently, it may happen that historical versions are read.
@@ -1841,7 +1833,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 	if err != nil {
 		return err
 	}
-	if _, err := sqlExecutor.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
+	if err := writer.Begin(ctx, privileges.PrivilegeTxnPessimistic); err != nil {
 		return err
 	}
 
@@ -1886,6 +1878,14 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			user := fmt.Sprintf(`'%s'@'%s'`, spec.User.Username, spec.User.Hostname)
 			failedUsers = append(failedUsers, user)
 			continue
+		}
+
+		// With integrity enabled, verify and lock the account before reading its
+		// password policy or deriving attribute updates. Verifying only at Update
+		// would leave those reads/calculations exposed to concurrent changes.
+		// The ordinary SQL writer makes this a no-op when SM crypto is disabled.
+		if err := writer.LockUser(ctx, spec.User.Username, spec.User.Hostname); err != nil {
+			return err
 		}
 
 		type AuthTokenOptionHandler int
@@ -2107,15 +2107,13 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 
 		if len(fields) > 0 {
 			sql := new(strings.Builder)
-			sqlescape.MustFormatSQL(sql, "UPDATE %n.%n SET ", mysql.SystemDB, mysql.UserTable)
 			for i, f := range fields {
 				sqlescape.MustFormatSQL(sql, f.expr, f.value)
 				if i < len(fields)-1 {
 					sqlescape.MustFormatSQL(sql, ",")
 				}
 			}
-			sqlescape.MustFormatSQL(sql, " WHERE Host=%? and User=%?;", spec.User.Hostname, spec.User.Username)
-			_, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
+			err := writer.Update(ctx, privileges.UserPrivilegeKey(spec.User.Username, spec.User.Hostname), sql.String())
 			if err != nil {
 				failedUsers = append(failedUsers, spec.User.String())
 				needRollback = true
@@ -2124,7 +2122,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 		}
 
 		// Remove useless Password_locking from User_attributes.
-		err = deletePasswordLockingAttribute(ctx, sqlExecutor, spec.User.Username, spec.User.Hostname, passwordLockingInfo)
+		err = deletePasswordLockingAttribute(ctx, writer, spec.User.Username, spec.User.Hostname, passwordLockingInfo)
 		if err != nil {
 			failedUsers = append(failedUsers, spec.User.String())
 			needRollback = true
@@ -2132,9 +2130,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 		}
 
 		if len(privData) > 0 {
-			sql := new(strings.Builder)
-			sqlescape.MustFormatSQL(sql, "INSERT INTO %n.%n (Host, User, Priv) VALUES (%?,%?,%?) ON DUPLICATE KEY UPDATE Priv = values(Priv)", mysql.SystemDB, mysql.GlobalPrivTable, spec.User.Hostname, spec.User.Username, string(hack.String(privData)))
-			_, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
+			err := writer.Replace(ctx, privileges.GlobalPrivilegeTable, []string{"host", "user", "priv"}, spec.User.Hostname, spec.User.Username, string(hack.String(privData)))
 			if err != nil {
 				failedUsers = append(failedUsers, spec.User.String())
 				needRollback = true
@@ -2151,7 +2147,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			e.Ctx().GetSessionVars().StmtCtx.AppendNote(err)
 		}
 	}
-	if _, err := sqlExecutor.ExecuteInternal(ctx, "commit"); err != nil {
+	if err := writer.Commit(ctx); err != nil {
 		return err
 	}
 	if err = domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege(); err != nil {
@@ -2211,6 +2207,7 @@ func (e *SimpleExec) executeGrantRole(ctx context.Context, s *ast.GrantRoleStmt)
 	}
 	defer e.ReleaseSysSession(internalCtx, restrictedCtx)
 	sqlExecutor := restrictedCtx.GetSQLExecutor()
+	writer := privileges.NewPrivilegeWriter(restrictedCtx)
 
 	err = checkExclusiveRoleGranting(internalCtx, sqlExecutor, s.Roles, s.Users)
 	if err != nil {
@@ -2218,25 +2215,22 @@ func (e *SimpleExec) executeGrantRole(ctx context.Context, s *ast.GrantRoleStmt)
 	}
 
 	// begin a transaction to insert role graph edges.
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "begin"); err != nil {
+	if err := writer.Begin(internalCtx, privileges.PrivilegeTxnDefault); err != nil {
 		return err
 	}
 
-	sql := new(strings.Builder)
 	for _, user := range s.Users {
 		for _, role := range s.Roles {
-			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `INSERT IGNORE INTO %n.%n (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES (%?,%?,%?,%?)`, mysql.SystemDB, mysql.RoleEdgeTable, role.Hostname, role.Username, user.Hostname, user.Username)
-			if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
-				logutil.BgLogger().Error(fmt.Sprintf("Error occur when executing %s", sql))
-				if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
+			if err := writer.InsertIgnore(internalCtx, privileges.RoleEdgePrivilegeTable, []string{"from_host", "from_user", "to_host", "to_user"}, role.Hostname, role.Username, user.Hostname, user.Username); err != nil {
+				logutil.BgLogger().Error("grant role failed", zap.Error(err))
+				if err := writer.Rollback(internalCtx); err != nil {
 					return err
 				}
 				return exeerrors.ErrCannotUser.GenWithStackByArgs("GRANT ROLE", user.String())
 			}
 		}
 	}
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "commit"); err != nil {
+	if err := writer.Commit(internalCtx); err != nil {
 		return err
 	}
 	return domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege()
@@ -2252,8 +2246,9 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 		return err
 	}
 	sqlExecutor := sysSession.GetSQLExecutor()
+	writer := privileges.NewPrivilegeWriter(sysSession)
 
-	if _, err := sqlExecutor.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
+	if err := writer.Begin(ctx, privileges.PrivilegeTxnPessimistic); err != nil {
 		return err
 	}
 	for _, userToUser := range s.UserToUsers {
@@ -2283,59 +2278,59 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 			break
 		}
 
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.UserTable, "User", "Host", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.UserTable, "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.UserTable + " error"
 			break
 		}
 
 		// rename privileges from mysql.global_priv
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.GlobalPrivTable, "User", "Host", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.GlobalPrivTable, "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.GlobalPrivTable + " error"
 			break
 		}
 
 		// rename privileges from mysql.db
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.DBTable, "User", "Host", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.DBTable, "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.DBTable + " error"
 			break
 		}
 
 		// rename privileges from mysql.tables_priv
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.TablePrivTable, "User", "Host", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.TablePrivTable, "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.TablePrivTable + " error"
 			break
 		}
 
 		// rename privileges from mysql.columns_priv
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.ColumnPrivTable, "User", "Host", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.ColumnPrivTable, "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.ColumnPrivTable + " error"
 			break
 		}
 
 		// rename relationship from mysql.role_edges
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.RoleEdgeTable, "TO_USER", "TO_HOST", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.RoleEdgeTable, "to_user", "to_host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.RoleEdgeTable + " (to) error"
 			break
 		}
 
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.RoleEdgeTable, "FROM_USER", "FROM_HOST", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.RoleEdgeTable, "from_user", "from_host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.RoleEdgeTable + " (from) error"
 			break
 		}
 
 		// rename relationship from mysql.default_roles
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.DefaultRoleTable, "DEFAULT_ROLE_USER", "DEFAULT_ROLE_HOST", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.DefaultRoleTable, "default_role_user", "default_role_host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.DefaultRoleTable + " (default role user) error"
 			break
 		}
 
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.DefaultRoleTable, "USER", "HOST", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.DefaultRoleTable, "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.DefaultRoleTable + " error"
 			break
 		}
 
 		// rename passwordhistory from  PasswordHistoryTable.
-		if err = renameUserHostInSystemTable(sqlExecutor, mysql.PasswordHistoryTable, "USER", "HOST", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, mysql.PasswordHistoryTable, "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " " + mysql.PasswordHistoryTable + " error"
 			break
 		}
@@ -2344,33 +2339,28 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 		// TODO: add global_grants into the parser
 		// When that is added, please refactor both executeRenameUser and executeDropUser to use an array of tables
 		// to loop over, so it is easier to maintain.
-		if err = renameUserHostInSystemTable(sqlExecutor, "global_grants", "User", "Host", userToUser); err != nil {
+		if err = renameUserHostInSystemTable(writer, "global_grants", "user", "host", userToUser); err != nil {
 			failedUser = oldUser.String() + " TO " + newUser.String() + " mysql.global_grants error"
 			break
 		}
 	}
 
 	if failedUser != "" {
-		if _, err := sqlExecutor.ExecuteInternal(ctx, "rollback"); err != nil {
+		if err := writer.Rollback(ctx); err != nil {
 			return err
 		}
 		return exeerrors.ErrCannotUser.GenWithStackByArgs("RENAME USER", failedUser)
 	}
-	if _, err := sqlExecutor.ExecuteInternal(ctx, "commit"); err != nil {
+	if err := writer.Commit(ctx); err != nil {
 		return err
 	}
 	return domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege()
 }
 
-func renameUserHostInSystemTable(sqlExecutor sqlexec.SQLExecutor, tableName, usernameColumn, hostColumn string, users *ast.UserToUser) error {
+func renameUserHostInSystemTable(writer privileges.PrivilegeWriter, tableName, usernameColumn, hostColumn string, users *ast.UserToUser) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	sql := new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, `UPDATE %n.%n SET %n = %?, %n = %? WHERE %n = %? and %n = %?;`,
-		mysql.SystemDB, tableName,
-		usernameColumn, users.NewUser.Username, hostColumn, strings.ToLower(users.NewUser.Hostname),
-		usernameColumn, users.OldUser.Username, hostColumn, strings.ToLower(users.OldUser.Hostname))
-	_, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
-	return err
+	return writer.RenameAccountRows(ctx, privileges.PrivilegeTable(strings.ToLower(tableName)), usernameColumn, hostColumn,
+		users.OldUser.Username, strings.ToLower(users.OldUser.Hostname), users.NewUser.Username, strings.ToLower(users.NewUser.Hostname))
 }
 
 func (e *SimpleExec) executeDropQueryWatch(s *ast.DropQueryWatchStmt) error {
@@ -2406,8 +2396,9 @@ func (e *SimpleExec) executeDropUser(ctx context.Context, s *ast.DropUserStmt) e
 		return err
 	}
 	sqlExecutor := sysSession.GetSQLExecutor()
+	writer := privileges.NewPrivilegeWriter(sysSession)
 
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "begin"); err != nil {
+	if err := writer.Begin(internalCtx, privileges.PrivilegeTxnDefault); err != nil {
 		return err
 	}
 
@@ -2437,16 +2428,14 @@ func (e *SimpleExec) executeDropUser(ctx context.Context, s *ast.DropUserStmt) e
 		// any user with SUPER requires a user with SUPER to be able to DROP the user.
 		// We also allow RESTRICTED_USER_ADMIN to count for simplicity.
 		if checker.RequestDynamicVerificationWithUser("SYSTEM_USER", false, user) && !(hasSystemUserPriv || hasRestrictedUserPriv) {
-			if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
+			if err := writer.Rollback(internalCtx); err != nil {
 				return err
 			}
 			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SYSTEM_USER or SUPER")
 		}
 
 		// begin a transaction to delete a user.
-		sql.Reset()
-		sqlescape.MustFormatSQL(sql, `DELETE FROM %n.%n WHERE Host = %? and User = %?;`, mysql.SystemDB, mysql.UserTable, strings.ToLower(user.Hostname), user.Username)
-		if _, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+		if err = writer.DeleteAccountRows(internalCtx, privileges.UserPrivilegeTable, "user", "host", user.Username, strings.ToLower(user.Hostname)); err != nil {
 			failedUsers = append(failedUsers, user.String())
 			break
 		}
@@ -2460,20 +2449,16 @@ func (e *SimpleExec) executeDropUser(ctx context.Context, s *ast.DropUserStmt) e
 		}
 
 		// delete privileges from mysql.global_priv
-		sql.Reset()
-		sqlescape.MustFormatSQL(sql, `DELETE FROM %n.%n WHERE Host = %? and User = %?;`, mysql.SystemDB, mysql.GlobalPrivTable, user.Hostname, user.Username)
-		if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+		if err := writer.DeleteAccountRows(internalCtx, privileges.GlobalPrivilegeTable, "user", "host", user.Username, user.Hostname); err != nil {
 			failedUsers = append(failedUsers, user.String())
-			if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
+			if err := writer.Rollback(internalCtx); err != nil {
 				return err
 			}
 			continue
 		}
 
 		// delete privileges from mysql.db
-		sql.Reset()
-		sqlescape.MustFormatSQL(sql, `DELETE FROM %n.%n WHERE Host = %? and User = %?;`, mysql.SystemDB, mysql.DBTable, user.Hostname, user.Username)
-		if _, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+		if err = writer.DeleteAccountRows(internalCtx, privileges.DBPrivilegeTable, "user", "host", user.Username, user.Hostname); err != nil {
 			failedUsers = append(failedUsers, user.String())
 			break
 		}
@@ -2495,16 +2480,12 @@ func (e *SimpleExec) executeDropUser(ctx context.Context, s *ast.DropUserStmt) e
 		}
 
 		// delete relationship from mysql.role_edges
-		sql.Reset()
-		sqlescape.MustFormatSQL(sql, `DELETE FROM %n.%n WHERE TO_HOST = %? and TO_USER = %?;`, mysql.SystemDB, mysql.RoleEdgeTable, user.Hostname, user.Username)
-		if _, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+		if err = writer.DeleteAccountRows(internalCtx, privileges.RoleEdgePrivilegeTable, "to_user", "to_host", user.Username, user.Hostname); err != nil {
 			failedUsers = append(failedUsers, user.String())
 			break
 		}
 
-		sql.Reset()
-		sqlescape.MustFormatSQL(sql, `DELETE FROM %n.%n WHERE FROM_HOST = %? and FROM_USER = %?;`, mysql.SystemDB, mysql.RoleEdgeTable, user.Hostname, user.Username)
-		if _, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+		if err = writer.DeleteAccountRows(internalCtx, privileges.RoleEdgePrivilegeTable, "from_user", "from_host", user.Username, user.Hostname); err != nil {
 			failedUsers = append(failedUsers, user.String())
 			break
 		}
@@ -2525,9 +2506,7 @@ func (e *SimpleExec) executeDropUser(ctx context.Context, s *ast.DropUserStmt) e
 		}
 
 		// delete relationship from mysql.global_grants
-		sql.Reset()
-		sqlescape.MustFormatSQL(sql, `DELETE FROM %n.%n WHERE Host = %? and User = %?;`, mysql.SystemDB, "global_grants", user.Hostname, user.Username)
-		if _, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+		if err = writer.DeleteAccountRows(internalCtx, privileges.DynamicPrivilegeTable, "user", "host", user.Username, user.Hostname); err != nil {
 			failedUsers = append(failedUsers, user.String())
 			break
 		}
@@ -2552,7 +2531,7 @@ func (e *SimpleExec) executeDropUser(ctx context.Context, s *ast.DropUserStmt) e
 	}
 
 	if len(failedUsers) != 0 {
-		if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
+		if err := writer.Rollback(internalCtx); err != nil {
 			return err
 		}
 		if s.IsDropRole {
@@ -2560,7 +2539,7 @@ func (e *SimpleExec) executeDropUser(ctx context.Context, s *ast.DropUserStmt) e
 		}
 		return exeerrors.ErrCannotUser.GenWithStackByArgs("DROP USER", strings.Join(failedUsers, ","))
 	}
-	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "commit"); err != nil {
+	if err := writer.Commit(internalCtx); err != nil {
 		return err
 	}
 	if s.IsDropRole {
@@ -2613,6 +2592,7 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 	defer e.ReleaseSysSession(ctx, sysSession)
 
 	sqlExecutor := sysSession.GetSQLExecutor()
+	writer := privileges.NewPrivilegeWriter(sysSession)
 	// session isolation level changed to READ-COMMITTED.
 	// When tidb is at the RR isolation level, executing `begin` will obtain a consistent state.
 	// When operating the same user concurrently, it may happen that historical versions are read.
@@ -2621,7 +2601,7 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 	if err != nil {
 		return err
 	}
-	if _, err := sqlExecutor.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
+	if err := writer.Begin(ctx, privileges.PrivilegeTxnPessimistic); err != nil {
 		return err
 	}
 
@@ -2659,6 +2639,11 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 		disableSandboxMode = true
 	}
 
+	// Protect password-policy reads and the derived update in one locked,
+	// verified interval. This is a no-op when SM crypto is disabled.
+	if err := writer.LockUser(ctx, u, h); err != nil {
+		return err
+	}
 	authplugin, err := privilege.GetPrivilegeManager(e.Ctx()).GetAuthPlugin(u, h)
 	if err != nil {
 		return err
@@ -2719,13 +2704,11 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 		}
 	}
 	// update mysql.user
-	sql := new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, `UPDATE %n.%n SET authentication_string=%?,password_expired='N',password_last_changed=current_timestamp() WHERE User=%? AND Host=%?;`, mysql.SystemDB, mysql.UserTable, pwd, u, strings.ToLower(h))
-	_, err = sqlExecutor.ExecuteInternal(ctx, sql.String())
+	err = writer.Update(ctx, privileges.UserPrivilegeKey(u, strings.ToLower(h)), "authentication_string=%?,password_expired='N',password_last_changed=current_timestamp()", pwd)
 	if err != nil {
 		return err
 	}
-	if _, err := sqlExecutor.ExecuteInternal(ctx, "commit"); err != nil {
+	if err := writer.Commit(ctx); err != nil {
 		return err
 	}
 	err = domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege()

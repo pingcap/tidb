@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/extension/enterprise/audit"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/logintegrity"
@@ -64,6 +65,7 @@ func TestAuditLogIntegrityVerifiesAndDetectsTampering(t *testing.T) {
 	// keep the keyring material in memory: key derivation, wrapping, HMAC-SM3,
 	// sealing and verification still run through the production code.
 	smcrypto.SetStore(newMemKeyringStore())
+	defer smcrypto.SetStore(nil)
 
 	// tidb-server wires this hook at startup; tests run without main.
 	executor.GetGlobalAuditLogPathAndType = func() (string, string) {
@@ -72,6 +74,8 @@ func TestAuditLogIntegrityVerifiesAndDetectsTampering(t *testing.T) {
 	defer func() { executor.GetGlobalAuditLogPathAndType = nil }()
 
 	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), tk.Session().GetRestrictedSQLExecutor()))
+	tk.MustExec("flush privileges")
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 
 	ctx := context.Background()

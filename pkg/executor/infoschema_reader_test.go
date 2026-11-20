@@ -1002,22 +1002,22 @@ func TestInfoSchemaDDLJobs(t *testing.T) {
 	tk2 := testkit.NewTestKit(t, store)
 	tk2.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 				   FROM information_schema.ddl_jobs WHERE table_name = "t1";`).Check(testkit.RowsWithSep("|",
-		"169|add index|public|162|167|t1|synced",
-		"168|create table|public|162|167|t1|synced",
-		"155|add index|public|148|153|t1|synced",
-		"154|create table|public|148|153|t1|synced",
+		"171|add index|public|164|169|t1|synced",
+		"170|create table|public|164|169|t1|synced",
+		"157|add index|public|150|155|t1|synced",
+		"156|create table|public|150|155|t1|synced",
 	))
 	tk2.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 				   FROM information_schema.ddl_jobs WHERE db_name = "d1" and JOB_TYPE LIKE "add index%%";`).Check(testkit.RowsWithSep("|",
-		"175|add index|public|162|173|t3|synced",
-		"172|add index|public|162|170|t2|synced",
-		"169|add index|public|162|167|t1|synced",
-		"166|add index|public|162|164|t0|synced",
+		"177|add index|public|164|175|t3|synced",
+		"174|add index|public|164|172|t2|synced",
+		"171|add index|public|164|169|t1|synced",
+		"168|add index|public|164|166|t0|synced",
 	))
 	tk2.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 				   FROM information_schema.ddl_jobs WHERE db_name = "d0" and table_name = "t3";`).Check(testkit.RowsWithSep("|",
-		"161|add index|public|148|159|t3|synced",
-		"160|create table|public|148|159|t3|synced",
+		"163|add index|public|150|161|t3|synced",
+		"162|create table|public|150|161|t3|synced",
 	))
 	tk2.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 					FROM information_schema.ddl_jobs WHERE state = "running";`).Check(testkit.Rows())
@@ -1028,15 +1028,15 @@ func TestInfoSchemaDDLJobs(t *testing.T) {
 		if job.SchemaState == model.StateWriteOnly && loaded.CompareAndSwap(false, true) {
 			tk2.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 				   FROM information_schema.ddl_jobs WHERE table_name = "t0" and state = "running";`).Check(testkit.RowsWithSep("|",
-				"176|add index|write only|148|150|t0|running",
+				"178|add index|write only|150|152|t0|running",
 			))
 			tk2.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 				   FROM information_schema.ddl_jobs WHERE db_name = "d0" and state = "running";`).Check(testkit.RowsWithSep("|",
-				"176|add index|write only|148|150|t0|running",
+				"178|add index|write only|150|152|t0|running",
 			))
 			tk2.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 				   FROM information_schema.ddl_jobs WHERE state = "running";`).Check(testkit.RowsWithSep("|",
-				"176|add index|write only|148|150|t0|running",
+				"178|add index|write only|150|152|t0|running",
 			))
 		}
 	})
@@ -1052,8 +1052,8 @@ func TestInfoSchemaDDLJobs(t *testing.T) {
 	tk.MustExec("create table test2.t1(id int)")
 	tk.MustQuery(`SELECT JOB_ID, JOB_TYPE, SCHEMA_STATE, SCHEMA_ID, TABLE_ID, table_name, STATE
 				   FROM information_schema.ddl_jobs WHERE db_name = "test2" and table_name = "t1"`).Check(testkit.RowsWithSep("|",
-		"185|create table|public|182|184|t1|synced",
-		"180|create table|public|177|179|t1|synced",
+		"187|create table|public|184|186|t1|synced",
+		"182|create table|public|179|181|t1|synced",
 	))
 
 	// Test explain output, since the output may change in future.

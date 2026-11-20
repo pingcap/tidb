@@ -20,6 +20,11 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto/keytest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,4 +67,39 @@ func TestSMCryptoCheckSoftware(t *testing.T) {
 	handleSMCryptoCheck(w, httptest.NewRequest(http.MethodGet, "/sm-crypto/check", nil))
 	require.Equal(t, http.StatusOK, w.Code)
 	require.JSONEq(t, `{"enabled":true,"backend":"software","status":"ok"}`, w.Body.String())
+}
+
+func TestSMCryptoKeyringInitPrivilegeIntegrity(t *testing.T) {
+	defer config.RestoreFunc()()
+	defer smcrypto.SetStore(nil)
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
+		cfg.Security.SMCrypto.AutoCreate = false
+	})
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	srv := &Server{dom: domain.GetDomain(tk.Session())}
+	smcrypto.SetStore(&keytest.Store{})
+	authorized := func() bool {
+		return srv.dom.PrivilegeHandle().Get().RequestVerification(nil, "root", "%", "test", "t", "", mysql.SelectPriv)
+	}
+	tk.MustQuery("select count(*) from mysql.tidb_privilege_integrity").Check(testkit.Rows("0"))
+	require.False(t, authorized(), "startup without a key must deny unsigned privileges")
+	initialize := func() {
+		w := httptest.NewRecorder()
+		srv.handleSMCryptoKeyringInit(w, httptest.NewRequest(http.MethodPost, "/api/v1/admin/sm-crypto/keyring/init", nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.JSONEq(t, `{"result":"ok","version":1}`, w.Body.String())
+	}
+	initialize()
+	require.True(t, authorized(), "explicit initialization must refresh the privilege cache")
+	tk.MustExec("create user signed@'%'")
+	signatures := tk.MustQuery("select hex(digest) from mysql.tidb_privilege_integrity order by record_type,record_key").Rows()
+	require.NotEmpty(t, signatures)
+	// Repeating key initialization must not replace existing signatures, even
+	// when their rows were modified outside the protected writer.
+	tk.MustExec("update mysql.user set Super_priv='N' where User='root'")
+	initialize()
+	require.False(t, authorized())
+	require.Equal(t, signatures, tk.MustQuery("select hex(digest) from mysql.tidb_privilege_integrity order by record_type,record_key").Rows())
 }

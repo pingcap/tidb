@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/privilege"
+	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/table"
@@ -48,6 +49,7 @@ var (
 
 // RevokeExec executes RevokeStmt.
 type RevokeExec struct {
+	writer privileges.PrivilegeWriter
 	exec.BaseExecutor
 
 	Privs      []*ast.PrivElem
@@ -93,7 +95,8 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	}()
 
 	internalSession.GetSessionVars().User = e.ctx.GetSessionVars().User
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(internalCtx, "begin")
+	e.writer = privileges.NewPrivilegeWriter(internalSession)
+	err = e.writer.Begin(internalCtx, privileges.PrivilegeTxnDefault)
 	if err != nil {
 		return err
 	}
@@ -124,7 +127,7 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 	}
 
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(internalCtx, "commit")
+	err = e.writer.Commit(internalCtx)
 	if err != nil {
 		return err
 	}
@@ -208,9 +211,9 @@ func (e *RevokeExec) revokePriv(ctx context.Context, internalSession sessionctx.
 	}
 	switch e.Level.Level {
 	case ast.GrantLevelGlobal:
-		return e.revokeGlobalPriv(internalSession, priv, user, host)
+		return e.revokeGlobalPriv(priv, user, host)
 	case ast.GrantLevelDB:
-		return e.revokeDBPriv(internalSession, priv, user, host)
+		return e.revokeDBPriv(priv, user, host)
 	case ast.GrantLevelTable:
 		if len(priv.Cols) == 0 {
 			return e.revokeTablePriv(ctx, internalSession, priv, user, host, true)
@@ -220,40 +223,38 @@ func (e *RevokeExec) revokePriv(ctx context.Context, internalSession sessionctx.
 	return errors.Errorf("Unknown revoke level: %#v", e.Level)
 }
 
-func (e *RevokeExec) revokeDynamicPriv(internalSession sessionctx.Context, privName string, user, host string) error {
+func (e *RevokeExec) revokeDynamicPriv(privName string, user, host string) error {
 	privName = strings.ToUpper(privName)
 	if !privilege.GetPrivilegeManager(e.Ctx()).IsDynamicPrivilege(privName) { // for MySQL compatibility
 		e.Ctx().GetSessionVars().StmtCtx.AppendWarning(exeerrors.ErrDynamicPrivilegeNotRegistered.FastGenByArgs(privName))
 	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	_, err := internalSession.GetSQLExecutor().ExecuteInternal(ctx, "DELETE FROM mysql.global_grants WHERE user = %? AND host = %? AND priv = %?", user, host, privName)
+	err := e.writer.Delete(ctx, privileges.DynamicPrivilegeKey(user, host, privName))
 	return err
 }
 
-func (e *RevokeExec) revokeGlobalPriv(internalSession sessionctx.Context, priv *ast.PrivElem, user, host string) error {
+func (e *RevokeExec) revokeGlobalPriv(priv *ast.PrivElem, user, host string) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
 	if priv.Priv == mysql.ExtendedPriv {
-		return e.revokeDynamicPriv(internalSession, priv.Name, user, host)
+		return e.revokeDynamicPriv(priv.Name, user, host)
 	}
 	if priv.Priv == mysql.AllPriv { // If ALL, also revoke dynamic privileges
-		_, err := internalSession.GetSQLExecutor().ExecuteInternal(ctx, "DELETE FROM mysql.global_grants WHERE user = %? AND host = %?", user, host)
+		err := e.writer.DeleteAccountRows(ctx, privileges.DynamicPrivilegeTable, "user", "host", user, host)
 		if err != nil {
 			return err
 		}
 	}
 	sql := new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, "UPDATE %n.%n SET ", mysql.SystemDB, mysql.UserTable)
 	err := composeGlobalPrivUpdate(sql, priv.Priv, "N")
 	if err != nil {
 		return err
 	}
-	sqlescape.MustFormatSQL(sql, " WHERE User=%? AND Host=%?", user, strings.ToLower(host))
 
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(ctx, sql.String())
+	err = e.writer.Update(ctx, privileges.UserPrivilegeKey(user, strings.ToLower(host)), sql.String())
 	return err
 }
 
-func (e *RevokeExec) revokeDBPriv(internalSession sessionctx.Context, priv *ast.PrivElem, userName, host string) error {
+func (e *RevokeExec) revokeDBPriv(priv *ast.PrivElem, userName, host string) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
 	dbName := e.Level.DBName
 	if len(dbName) == 0 {
@@ -261,26 +262,21 @@ func (e *RevokeExec) revokeDBPriv(internalSession sessionctx.Context, priv *ast.
 	}
 
 	sql := new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, "UPDATE %n.%n SET ", mysql.SystemDB, mysql.DBTable)
 	err := composeDBPrivUpdate(sql, priv.Priv, "N")
 	if err != nil {
 		return err
 	}
-	sqlescape.MustFormatSQL(sql, " WHERE User=%? AND Host=%? AND DB=%?", userName, host, dbName)
 
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(ctx, sql.String())
+	err = e.writer.Update(ctx, privileges.DBPrivilegeKey(userName, host, dbName), sql.String())
 	if err != nil {
 		return err
 	}
 
-	sql = new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, "DELETE FROM %n.%n WHERE User=%? AND Host=%? AND DB=%?", mysql.SystemDB, mysql.DBTable, userName, host, dbName)
-
+	var empty []string
 	for _, v := range append(mysql.AllDBPrivs, mysql.GrantPriv) {
-		sqlescape.MustFormatSQL(sql, " AND %n='N'", v.ColumnString())
+		empty = append(empty, sqlescape.MustEscapeSQL("%n='N'", v.ColumnString()))
 	}
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(ctx, sql.String())
-	return err
+	return e.writer.DeleteIf(ctx, privileges.DBPrivilegeKey(userName, host, dbName), strings.Join(empty, " AND "))
 }
 
 func prepareRevokeRoutinePriv(ctx context.Context, internalSession sessionctx.Context, priv *ast.PrivElem, user, host, dbName, routineName, routineType string, sql *strings.Builder) error {

@@ -3316,13 +3316,9 @@ func autolockAction(s *session, passwordLocking *privileges.PasswordLocking, use
 }
 
 func (s *session) passwordLocking(user string, host string, newAttributesStr string) error {
-	sql := new(strings.Builder)
-	sqlescape.MustFormatSQL(sql, "UPDATE %n.%n SET ", mysql.SystemDB, mysql.UserTable)
-	sqlescape.MustFormatSQL(sql, "user_attributes=json_merge_patch(coalesce(user_attributes, '{}'), %?)", newAttributesStr)
-	sqlescape.MustFormatSQL(sql, " WHERE Host=%? and User=%?;", host, user)
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
-	_, err := s.ExecuteInternal(ctx, sql.String())
-	return err
+	return privileges.NewPrivilegeWriter(s).Update(ctx, privileges.UserPrivilegeKey(user, host),
+		"user_attributes=json_merge_patch(coalesce(user_attributes, '{}'), %?)", newAttributesStr)
 }
 
 func failedLoginTrackingBegin(s *session) error {
@@ -3985,6 +3981,23 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 
 	// To deal with the location partition failure caused by inconsistent NewCollationEnabled values(see issue #32416).
 	rebuildAllPartitionValueMapAndSorted(ctx, ses[0])
+
+	// Establish privilege baselines once at startup, with system tables and the
+	// keyring store ready, before loading the cache or accepting privilege writes.
+	if cfg.Security.SMCrypto.IsEnabled() {
+		integrityInitStart := time.Now()
+		logutil.BgLogger().Info("start initializing privilege integrity")
+		if err := privileges.InitializePrivilegeIntegrity(ctx, ses[3].GetRestrictedSQLExecutor()); err != nil {
+			// Keep the admin key-provisioning endpoints available when auto-create
+			// is disabled. Cache verification denies privileges without valid
+			// signatures; explicit key initialization retries baseline creation.
+			logutil.BgLogger().Warn("initialize privilege integrity failed",
+				zap.Duration("elapsed", time.Since(integrityInitStart)), zap.Error(err))
+		} else {
+			logutil.BgLogger().Info("initialize privilege integrity finished",
+				zap.Duration("elapsed", time.Since(integrityInitStart)))
+		}
+	}
 
 	if !config.GetGlobalConfig().Security.SkipGrantTable {
 		err = dom.LoadPrivilegeLoop(ses[3])

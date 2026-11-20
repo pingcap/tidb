@@ -969,6 +969,17 @@ const (
 		PRIMARY KEY (version)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
 
+	// CreatePrivilegeIntegrityTable persists HMAC-SM3 integrity values for
+	// privilege records.
+	CreatePrivilegeIntegrityTable = `CREATE TABLE IF NOT EXISTS mysql.tidb_privilege_integrity (
+		record_type VARCHAR(32) NOT NULL,
+		record_key VARBINARY(1024) NOT NULL,
+		digest VARBINARY(32) NOT NULL,
+		key_version INT UNSIGNED NOT NULL,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (record_type, record_key)
+	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
+
 	// CreateSMCodeIntegrityTable persists smcrypto.SelfCheckRecord values,
 	// the first-run HMAC-SM3 baselines of the tidb-server image. Hotfix
 	// builds get distinct version suffixes, so the version alone identifies
@@ -1056,8 +1067,8 @@ const (
 	eeversion16 = 16
 	// eeversion17 adds the table mysql.tidb_keyring for SM crypto keys.
 	eeversion17 = 17
-	// eeversion18 adds the table mysql.tidb_code_integrity for the SM crypto
-	// software integrity self check baselines.
+	// eeversion18 adds mysql.tidb_privilege_integrity for privilege records and
+	// mysql.tidb_code_integrity for SM crypto software self-check baselines.
 	eeversion18 = 18
 )
 
@@ -3837,6 +3848,7 @@ func upgradeToEEVer18(s sessiontypes.Session, ver int64) {
 	if ver >= eeversion18 {
 		return
 	}
+	doReentrantDDL(s, CreatePrivilegeIntegrityTable)
 	doReentrantDDL(s, CreateSMCodeIntegrityTable)
 }
 
@@ -4045,6 +4057,7 @@ func doDDLWorks(s sessiontypes.Session) {
 	mustExecute(s, CreateUserSecurityLabelsTable)
 	mustExecute(s, CreateUserExemptionsTable)
 	mustExecute(s, CreateSMKeyringTable)
+	mustExecute(s, CreatePrivilegeIntegrityTable)
 	mustExecute(s, CreateSMCodeIntegrityTable)
 }
 

@@ -6,6 +6,7 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/util/logintegrity",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/util/pkdb_smcrypto",
         "@com_github_emmansun_gmsm//sm3",
         "@org_uber_go_zap//zapcore",
     ],

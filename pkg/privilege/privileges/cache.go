@@ -293,6 +293,15 @@ type immutable struct {
 	lbacLabels         []lbac.Label
 	lbacUserLabels     []lbac.UserLabel
 	lbacUserExemptions []lbac.UserExemption
+
+	// inIntegritySnapshot keeps verification and decoding in one transaction.
+	inIntegritySnapshot bool
+	integrityDenied     map[auth.RoleIdentity]bool
+	// integrityUnavailable is only ever set to true in place: a metadata or
+	// signature infrastructure error quarantines the snapshot for authorization.
+	// It is reset by replacement, not by assignment: Handle.Update publishes a
+	// brand-new immutable after a successful load, whose zero value is clean.
+	integrityUnavailable bool
 }
 
 type extended struct {
@@ -342,6 +351,10 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 	visited, ret := make(map[string]bool), make([]*auth.RoleIdentity, 0)
 	for head < len(queue) {
 		role := queue[head]
+		if p.integrityBlocked(role.Username, role.Hostname) {
+			head++
+			continue
+		}
 		if _, ok := visited[role.String()]; !ok {
 			visited[role.String()] = true
 			ret = append(ret, role)
@@ -361,6 +374,9 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 
 // FindRole is used to detect whether there is edges between users and roles.
 func (p *MySQLPrivilege) FindRole(user string, host string, role *auth.RoleIdentity) bool {
+	if p.integrityBlocked(user, host) || p.integrityBlocked(role.Username, role.Hostname) {
+		return false
+	}
 	rec := p.matchUser(user, host)
 	r := p.matchUser(role.Username, role.Hostname)
 	if rec != nil && r != nil {
@@ -371,7 +387,21 @@ func (p *MySQLPrivilege) FindRole(user string, host string, role *auth.RoleIdent
 }
 
 // LoadAll loads the tables from database to memory.
+// The receiver is reset first: the loaders below append decoded rows to p's
+// slices instead of replacing them, and the integrity fields (quarantined
+// accounts, integrityUnavailable) describe only the snapshot being loaded.
+// Reloading into a used MySQLPrivilege must therefore not keep rows or
+// quarantine state from the previous load, even after protection has been
+// switched off.
 func (p *MySQLPrivilege) LoadAll(ctx sqlexec.RestrictedSQLExecutor) error {
+	*p = MySQLPrivilege{}
+	if privilegeIntegrityEnabled() {
+		return p.loadAllWithIntegrity(ctx)
+	}
+	return p.loadAllWithoutIntegrity(ctx)
+}
+
+func (p *MySQLPrivilege) loadAllWithoutIntegrity(ctx sqlexec.RestrictedSQLExecutor) error {
 	err := p.LoadUserTable(ctx)
 	if err != nil {
 		logutil.BgLogger().Warn("load mysql.user fail", zap.Error(err))
@@ -947,7 +977,17 @@ func (p *immutable) loadTable(sctx sqlexec.RestrictedSQLExecutor, sql string,
 	decodeTableRow func(chunk.Row, []*resolve.ResultField) error, userList ...string) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
 	sql = addUserFilterCondition(sql, userList)
-	rows, fs, err := sctx.ExecRestrictedSQL(ctx, nil, sql)
+	// While the integrity path drives this load, the metadata and every
+	// privilege table must be read from one repeatable-read snapshot. This
+	// option executes the statement on the caller's session, keeping it
+	// inside the transaction opened by loadAllWithIntegrity; a pooled
+	// session would use an independent snapshot, so a concurrent write
+	// could slip between verification and decoding.
+	var opts []sqlexec.OptionFuncAlias
+	if p.inIntegritySnapshot {
+		opts = []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession}
+	}
+	rows, fs, err := sctx.ExecRestrictedSQL(ctx, opts, sql)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -1454,6 +1494,9 @@ func (p *MySQLPrivilege) matchColumns(user, host, db, table, column string) *col
 // HasExplicitlyGrantedDynamicPrivilege checks if a user has a DYNAMIC privilege
 // without accepting SUPER privilege as a fallback.
 func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*auth.RoleIdentity, user, host, privName string, withGrant bool) bool {
+	if p.integrityBlocked(user, host) {
+		return false
+	}
 	privName = strings.ToUpper(privName)
 	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
 	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
@@ -1478,6 +1521,9 @@ func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*aut
 
 // RequestDynamicVerification checks all roles for a specific DYNAMIC privilege.
 func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIdentity, user, host string, privName string, withGrant bool) bool {
+	if p.integrityBlocked(user, host) {
+		return false
+	}
 	privName = strings.ToUpper(privName)
 	if p.HasExplicitlyGrantedDynamicPrivilege(activeRoles, user, host, privName, withGrant) {
 		return true
@@ -1501,6 +1547,9 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 // RequestVerification checks whether the user have sufficient privileges to do the operation.
 // `column == "*"` means it matches ANY column in the table.
 func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+	if p.integrityBlocked(user, host) {
+		return false
+	}
 	if priv == mysql.UsagePriv {
 		return true
 	}
@@ -1568,6 +1617,9 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 
 // RequestProcedureVerification detect stored procedure user permissions.
 func (p *MySQLPrivilege) RequestProcedureVerification(activeRoles []*auth.RoleIdentity, user, host, db, routineName string, priv mysql.PrivilegeType) bool {
+	if p.integrityBlocked(user, host) {
+		return false
+	}
 	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
 	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
 	var procdurePriv mysql.PrivilegeType
@@ -1595,6 +1647,9 @@ func (p *MySQLPrivilege) matchRoutine(user, host, db, routineName string) *routi
 
 // DBIsVisible checks whether the user can see the db.
 func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
+	if p.integrityBlocked(user, host) {
+		return false
+	}
 	if record := p.matchUser(user, host); record != nil {
 		if record.Privileges&globalDBVisible > 0 {
 			return true
@@ -2100,6 +2155,9 @@ func (p *MySQLPrivilege) getAllRoles(user, host string) []*auth.RoleIdentity {
 type Handle struct {
 	sctx sqlexec.RestrictedSQLExecutor
 	priv atomic.Pointer[MySQLPrivilege]
+	// Integrity reloads drive several statements through one transaction on
+	// the shared sctx; overlapping updates must wait for the session.
+	updateMu sync.Mutex
 	// Only load the active user's data to save memory
 	// username => struct{}
 	activeUsers sync.Map
@@ -2126,6 +2184,14 @@ func (h *Handle) Get() *MySQLPrivilege {
 
 // Update loads all the privilege info from kv storage.
 func (h *Handle) Update() error {
+	// Integrity reloads drive several statements through one transaction on
+	// the shared sctx; serialize them so overlapping updates wait for the
+	// session instead of failing inside each other's transaction. Load
+	// failures keep the previous snapshot, as without integrity protection.
+	if privilegeIntegrityEnabled() {
+		h.updateMu.Lock()
+		defer h.updateMu.Unlock()
+	}
 	var priv MySQLPrivilege
 	err := priv.LoadAll(h.sctx)
 	if err != nil {

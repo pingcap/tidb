@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/privilege/privileges"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
 )
 
@@ -39,14 +41,14 @@ func (s *Server) handleSMCryptoKeyringInit(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "SM crypto keyring requires the software backend", http.StatusServiceUnavailable)
 		return
 	}
-	if s.dom == nil {
-		http.Error(w, "domain is not initialized", http.StatusServiceUnavailable)
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), smCryptoKeyringInitTimeout)
 	defer cancel()
 	version, err := smcrypto.InitializeKeyring(ctx)
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := s.initializePrivilegeIntegrity(ctx); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -75,9 +77,31 @@ func (s *Server) handleSMCryptoHardwareKeyInit(w http.ResponseWriter, r *http.Re
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), smCryptoKeyringInitTimeout)
+	defer cancel()
+	if err := s.initializePrivilegeIntegrity(ctx); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"result":    "ok",
 		"key-index": keyIndex,
 	})
+}
+
+// Explicit key provisioning also finishes baselines that could not be created
+// at startup. Ordinary privilege reloads remain read-only, including when the
+// key service recovers, so they cannot silently bless unsigned rows.
+func (s *Server) initializePrivilegeIntegrity(ctx context.Context) error {
+	pool := s.dom.SysSessionPool()
+	se, err := pool.Get()
+	if err != nil {
+		return err
+	}
+	defer pool.Put(se)
+	if err := privileges.InitializePrivilegeIntegrity(ctx, se.(sessionctx.Context).GetRestrictedSQLExecutor()); err != nil {
+		return err
+	}
+	return s.dom.NotifyUpdatePrivilege()
 }

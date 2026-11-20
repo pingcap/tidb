@@ -53,18 +53,13 @@ import (
 	"time"
 
 	"github.com/emmansun/gmsm/sm3"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
 	"go.uber.org/zap/zapcore"
 )
 
 const (
 	// FormatVersion is the version of the manifest record format.
 	FormatVersion = 1
-	// Domain is prepended to the canonical seal payload before HMAC-SM3. The
-	// cluster key can sign other data too; a fixed context string binds each
-	// MAC to its purpose, so a MAC produced for another use cannot be replayed
-	// as an audit seal (or the reverse). V1 lets a future incompatible record
-	// format use a different domain.
-	Domain = "TIDB-AUDIT-LOG-INTEGRITY-V1"
 
 	fileIDSize = 16
 )
@@ -565,8 +560,8 @@ func (w *Writer) appendRecordLocked(pl Payload) error {
 	if err != nil {
 		return fmt.Errorf("logintegrity: marshal seal payload: %w", err)
 	}
-	input := make([]byte, 0, len(Domain)+1+len(canonical))
-	input = append(input, Domain...)
+	input := make([]byte, 0, len(smcrypto.DomainAuditLog)+1+len(canonical))
+	input = append(input, smcrypto.DomainAuditLog...)
 	input = append(input, '\n')
 	input = append(input, canonical...)
 	mac, keyVersion, err := w.cfg.Signer(input)
@@ -683,8 +678,8 @@ func (r Record) verifyMAC(signer Signer) error {
 	if err != nil {
 		return fmt.Errorf("marshal payload: %w", err)
 	}
-	input := make([]byte, 0, len(Domain)+1+len(canonical))
-	input = append(input, Domain...)
+	input := make([]byte, 0, len(smcrypto.DomainAuditLog)+1+len(canonical))
+	input = append(input, smcrypto.DomainAuditLog...)
 	input = append(input, '\n')
 	input = append(input, canonical...)
 	mac, keyVersion, err := signer(input)

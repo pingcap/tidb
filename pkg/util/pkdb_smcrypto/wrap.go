@@ -28,20 +28,6 @@ import (
 	"github.com/emmansun/gmsm/sm4"
 )
 
-// Key hierarchy used by the keyring:
-//
-//	KEK: key-encryption key derived from the keyring identifier and salt.
-//	data key: the managed HMAC-SM3 key, which is further wrapped and persisted
-//		in the keyring system table (mysql.tidb_keyring).
-//	encryption key: KEK subkey that encrypts the data key with SM4.
-//	authentication key: KEK subkey that authenticates the encrypted data key.
-//	digest: HMAC-SM3 output stored next to the encrypted data key.
-const (
-	wrapAADLabel           = "SMCRYPTO/WRAP/v1"
-	encryptionKeyLabel     = "wrap-key"
-	authenticationKeyLabel = "wrap-mac"
-)
-
 // recordAAD encodes the Additional Authenticated Data (AAD): metadata that is
 // authenticated by the digest but not encrypted. It binds the data key to its
 // version and KEK so a row cannot be moved to different metadata.

@@ -21,13 +21,6 @@ import (
 	"github.com/emmansun/gmsm/sm3"
 )
 
-// The labels keep the key derivation domain separated. Changing any of them
-// changes every derived key, so they are versioned.
-var (
-	kekKDFLabel       = []byte("SMCRYPTO/KEK/v1")
-	kekFingerprintTag = []byte("SMCRYPTO/KEKFP/v1")
-)
-
 // deriveKEK derives the 16-byte SM4 key encryption key from the keyring
 // identifier and salt. Both inputs are public; the KEK only prevents the data
 // key from being readable without access to both stores.
