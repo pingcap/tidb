@@ -463,16 +463,19 @@ func newStorageClassPartitionEvaluator(
 	return evaluator, nil
 }
 
-// matchingDef returns the first scoped definition matching the partition, then
-// the table-level default definition, or nil for the default tier.
+// matchingDef returns the first names_in definition naming the partition, else
+// the first less_than or values_in definition matching it, else the table-level
+// default definition, or nil for the default tier.
 func (e *storageClassPartitionEvaluator) matchingDef(part *model.PartitionDefinition) (*model.StorageClassDef, error) {
+	// Naming a partition explicitly wins over a range match regardless of rule order.
+	for _, def := range e.defs {
+		if len(def.NamesIn) > 0 && isPartitionMatchNamesIn(part, def.NamesIn) {
+			return def, nil
+		}
+	}
 	for i, def := range e.defs {
 		if def.HasNoScopeDef() {
 			continue
-		}
-
-		if len(def.NamesIn) > 0 && isPartitionMatchNamesIn(part, def.NamesIn) {
-			return def, nil
 		}
 
 		if def.LessThan != nil {
