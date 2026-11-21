@@ -6362,7 +6362,9 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(true)
 		defer sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(false)
 	}
+	execStmtNode := explain.Stmt
 	if explain.Stmt != nil && !explain.Explore {
+		origStmtType := stmtCtx.StmtType
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
 		switch {
 		case b.hasUnboundParams:
@@ -6375,12 +6377,20 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		default:
 			targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
 		}
+		stmtCtx.StmtType = origStmtType
 		if err != nil {
 			return nil, err
 		}
+		if execPlan, ok := targetPlan.(*Execute); ok {
+			if !isExplainablePreparedStmt(execPlan.Stmt) {
+				return nil, plannererrors.ErrUnsupportedType.GenWithStack("Unsupported type %T", execPlan.Stmt)
+			}
+			targetPlan = execPlan.Plan
+			execStmtNode = execPlan.Stmt
+		}
 	}
 
-	p, err := b.buildExplainPlan(targetPlan, explain.Format, "", explain.Analyze, explain.Explore, explain.Stmt, nil, explain.SQLDigest, explain.ReplayerFile)
+	p, err := b.buildExplainPlan(targetPlan, explain.Format, "", explain.Analyze, explain.Explore, execStmtNode, nil, explain.SQLDigest, explain.ReplayerFile)
 	if err != nil || !explainVars {
 		return p, err
 	}
@@ -6393,6 +6403,15 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	}
 	e.relevantOptVarsRecorded = true
 	return e, nil
+}
+
+func isExplainablePreparedStmt(stmt ast.StmtNode) bool {
+	switch stmt.(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.AlterTableStmt:
+		return true
+	default:
+		return false
+	}
 }
 
 func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) (base.Plan, error) {
