@@ -15,6 +15,7 @@
 package exec
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"time"
@@ -30,7 +31,6 @@ import (
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
-	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.uber.org/zap"
@@ -104,6 +104,26 @@ func RunAnalyzeStmt(
 	sql string,
 	params ...any,
 ) ([]chunk.Row, []*resolve.ResultField, error) {
+	defer func() {
+		if r := recover(); r != nil {
+			statslogutil.StatsLogger().Warn("panic in execAnalyzeStmt", zap.Any("error", r), zap.Stack("stack"))
+		}
+	}()
+	return RunAnalyzeStmtWithCtx(statsutil.StatsCtx, sctx, procIDs, sysProcTracker, statsVer, needVersionRewriteWarn, sql, params...)
+}
+
+// RunAnalyzeStmtWithCtx is RunAnalyzeStmt that stops when ctx is cancelled. It recovers no panic:
+// an unfinished statement must not look finished. ctx must carry an internal source type.
+func RunAnalyzeStmtWithCtx(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	procIDs statsutil.AutoAnalyzeProcIDGenerator,
+	sysProcTracker sysproctrack.Tracker,
+	statsVer int,
+	needVersionRewriteWarn bool,
+	sql string,
+	params ...any,
+) ([]chunk.Row, []*resolve.ResultField, error) {
 	pruneMode := sctx.GetSessionVars().PartitionPruneMode.Load()
 	analyzeSnapshot := sctx.GetSessionVars().EnableAnalyzeSnapshot
 	autoAnalyzeTracker := statsutil.NewAutoAnalyzeTracker(sysProcTracker.Track, sysProcTracker.UnTrack)
@@ -115,13 +135,8 @@ func RunAnalyzeStmt(
 		sqlexec.ExecOptionUseCurSession,
 		sqlexec.ExecOptionWithSysProcTrack(autoAnalyzeProcID, autoAnalyzeTracker.Track, autoAnalyzeTracker.UnTrack),
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			logutil.BgLogger().Warn("panic in execAnalyzeStmt", zap.Any("error", r), zap.Stack("stack"))
-		}
-		procIDs.ReleaseAutoAnalyzeProcID(autoAnalyzeProcID)
-	}()
-	return statsutil.ExecWithOpts(sctx, optFuncs, sql, params...)
+	defer procIDs.ReleaseAutoAnalyzeProcID(autoAnalyzeProcID)
+	return statsutil.ExecWithOptsWithCtx(ctx, sctx, optFuncs, sql, params...)
 }
 
 // GetAutoAnalyzeParameters gets the auto analyze parameters from mysql.global_variables.
