@@ -49,7 +49,11 @@ func (cc *clientConn) isSQLDispatcherSocket() bool {
 }
 
 func (cc *clientConn) isDispatcherReadinessProbe() bool {
-	if !cc.isSQLDispatcherSocket() || cc.attrs[dispatcherReadinessAttr] != dispatcherReadinessV1 {
+	return cc.attrs[dispatcherReadinessAttr] == dispatcherReadinessV1 && cc.isProtectedSQLDispatcherSocket()
+}
+
+func (cc *clientConn) isProtectedSQLDispatcherSocket() bool {
+	if !cc.isSQLDispatcherSocket() {
 		return false
 	}
 	if cc.server == nil || cc.server.cfg == nil || cc.server.cfg.Socket == "" {

@@ -183,6 +183,9 @@ type clientConn struct {
 		sync.RWMutex
 		*TiDBContext // an interface to execute sql statements.
 	}
+	// Public TLS state received from the protected Dispatcher socket.
+	dispatcherTLSState *tls.ConnectionState
+
 	attrs                 map[string]string     // attributes parsed from client handshake response.
 	serverHost            string                // server host
 	peerHost              string                // peer host
@@ -683,6 +686,9 @@ func (cc *clientConn) readOptionalSecureRequestAndHandshakeResponse(ctx context.
 	cc.dbname = resp.DBName
 	cc.collation = resp.Collation
 	cc.attrs = resp.Attrs
+	if err := cc.readDispatcherTLSState(); err != nil {
+		return err
+	}
 	cc.pkt.SetZstdLevel(zstd.EncoderLevelFromZstd(resp.ZstdLevel))
 	if cc.isDispatcherReadinessProbe() {
 		return errDispatcherReadiness
@@ -911,11 +917,7 @@ func (cc *clientConn) SessionStatusToString() string {
 }
 
 func (cc *clientConn) openSession() error {
-	var tlsStatePtr *tls.ConnectionState
-	if cc.tlsConn != nil {
-		tlsState := cc.tlsConn.ConnectionState()
-		tlsStatePtr = &tlsState
-	}
+	tlsStatePtr := cc.tlsConnectionState()
 	var tlcpStatePtr *tlcp.ConnectionState
 	if cc.tlcpConn != nil {
 		tlcpState := cc.tlcpConn.ConnectionState()
@@ -2927,11 +2929,7 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
 	}
-	var tlsStatePtr *tls.ConnectionState
-	if cc.tlsConn != nil {
-		tlsState := cc.tlsConn.ConnectionState()
-		tlsStatePtr = &tlsState
-	}
+	tlsStatePtr := cc.tlsConnectionState()
 	var tlcpStatePtr *tlcp.ConnectionState
 	if cc.tlcpConn != nil {
 		tlcpState := cc.tlcpConn.ConnectionState()
