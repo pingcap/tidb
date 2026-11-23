@@ -18,6 +18,7 @@ import (
 	"context"
 	"math"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -28,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
+	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -36,44 +38,56 @@ import (
 	"go.uber.org/zap"
 )
 
-func execOptionForAnalyzeVersion(statsVer int, needVersionRewriteWarn bool, sql string, params ...any) sqlexec.OptionFuncAlias {
-	if needVersionRewriteWarn {
-		escapedSQL, err := sqlescape.EscapeSQL(sql, params...)
-		intest.Assert(err == nil, "sql escaping should not fail")
-		// No need to fail the analyze task if the SQL escaping fails, just log the original SQL.
-		if err != nil {
-			escapedSQL = sql
-		}
-		statslogutil.StatsLogger().Warn(
-			"auto analyze rewrites legacy statistics version 1 to version 2",
-			zap.String("sql", escapedSQL),
-		)
-	}
-	intest.Assert(statsVer == statistics.Version2, "auto analyze should use stats version 2")
-	return sqlexec.ExecOptionAnalyzeVer2
+// EnableDistTaskAutoAnalyze makes each Runner give its statements to its dispatcher. It is false
+// by default, and only tests set it.
+// TODO: replace it with the system variable tidb_enable_dist_task_auto_analyze.
+var EnableDistTaskAutoAnalyze atomic.Bool
+
+// Dispatcher runs an auto-analyze statement on some TiDB node and waits for the result.
+type Dispatcher interface {
+	// Dispatch runs the statement. sctx is an idle session of the statement's keyspace.
+	Dispatch(sctx sessionctx.Context, tableID int64, sql string, params ...any) error
 }
+
+// NewDispatcherFunc creates the Dispatcher for a stats handle. The dispatcher shares the stats
+// cache with the handle.
+type NewDispatcherFunc func(statsCache statstypes.StatsCacheLoader) Dispatcher
 
 // Runner runs the auto-analyze statements.
 type Runner struct {
 	procIDs        statsutil.AutoAnalyzeProcIDGenerator
 	sysProcTracker sysproctrack.Tracker
+	dispatcher     Dispatcher
 }
 
 // NewRunner creates a Runner that tracks each statement in sysProcTracker under an ID from procIDs.
-func NewRunner(procIDs statsutil.AutoAnalyzeProcIDGenerator, sysProcTracker sysproctrack.Tracker) *Runner {
-	return &Runner{procIDs: procIDs, sysProcTracker: sysProcTracker}
+// If dispatcher is not nil and EnableDistTaskAutoAnalyze is true, the Runner gives the statements
+// to dispatcher and does not run them itself.
+func NewRunner(procIDs statsutil.AutoAnalyzeProcIDGenerator, sysProcTracker sysproctrack.Tracker, dispatcher Dispatcher) *Runner {
+	return &Runner{procIDs: procIDs, sysProcTracker: sysProcTracker, dispatcher: dispatcher}
 }
 
-// AutoAnalyze runs one auto-analyze statement in sctx and reports whether it succeeded.
+// AutoAnalyze runs one auto-analyze statement of table tableID in sctx and reports whether it succeeded.
 func (r *Runner) AutoAnalyze(
 	sctx sessionctx.Context,
 	statsVer int,
 	needVersionRewriteWarn bool,
+	tableID int64,
 	sql string,
 	params ...any,
 ) bool {
 	startTime := time.Now()
-	_, _, err := RunAnalyzeStmt(sctx, r.procIDs, r.sysProcTracker, statsVer, needVersionRewriteWarn, sql, params...)
+	var err error
+	if r.dispatcher != nil && EnableDistTaskAutoAnalyze.Load() {
+		// The node that runs the task does not know about the version rewrite. Log the warning
+		// here, so that the task meta needs no field for it.
+		if needVersionRewriteWarn {
+			warnAnalyzeVersionRewrite(sql, params...)
+		}
+		err = r.dispatcher.Dispatch(sctx, tableID, sql, params...)
+	} else {
+		_, _, err = RunAnalyzeStmt(sctx, r.procIDs, r.sysProcTracker, statsVer, needVersionRewriteWarn, sql, params...)
+	}
 	dur := time.Since(startTime)
 	metrics.AutoAnalyzeHistogram.Observe(dur.Seconds())
 	if err != nil {
@@ -177,4 +191,25 @@ func ParseAutoAnalysisWindow(start, end string) (_, _ time.Time, err error) {
 	}
 	e, err := time.ParseInLocation(vardef.FullDayTimeFormat, end, time.UTC)
 	return s, e, err
+}
+
+func warnAnalyzeVersionRewrite(sql string, params ...any) {
+	escapedSQL, err := sqlescape.EscapeSQL(sql, params...)
+	intest.Assert(err == nil, "sql escaping should not fail")
+	// No need to fail the analyze task if the SQL escaping fails, just log the original SQL.
+	if err != nil {
+		escapedSQL = sql
+	}
+	statslogutil.StatsLogger().Warn(
+		"auto analyze rewrites legacy statistics version 1 to version 2",
+		zap.String("sql", escapedSQL),
+	)
+}
+
+func execOptionForAnalyzeVersion(statsVer int, needVersionRewriteWarn bool, sql string, params ...any) sqlexec.OptionFuncAlias {
+	if needVersionRewriteWarn {
+		warnAnalyzeVersionRewrite(sql, params...)
+	}
+	intest.Assert(statsVer == statistics.Version2, "auto analyze should use stats version 2")
+	return sqlexec.ExecOptionAnalyzeVer2
 }
