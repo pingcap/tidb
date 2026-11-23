@@ -290,9 +290,19 @@ func UKeyExportECCPublicKeyXY(handle unsafe.Pointer, keyIndex uint32) ([]byte, e
 	return raw[ukeyECCBitsFieldLen:ukeyECCPublicKeyStructLen], nil
 }
 
-// UKeyECCSign signs an SM2 e-value with the key pair stored at keyIndex. The
-// vendor library treats data as the already-computed e-value and does not hash
-// it or prepend the SM2 user ID. The signature is r||s followed by padding.
+// UKeyECCSign performs the bare SM2 signature of the UKey login protocol,
+// the operation the design docs call "P1" for short. P1 strictly means
+// PKCS#1, an RSA signature encoding; SM2 is not RSA, so the object that
+// replaces PKCS#1 here is the SM2WithSM3 signature algorithm (GB/T 32918)
+// with a bare r||s value and no padding (see smx509.SM2WithSM3 in the
+// ukeyauth package). Calling it P1 is only the usual shorthand for that SM2
+// internal signature.
+//
+// The vendor SDF SDF_InternalSign_ECC / FM_SIC_ECCSign operation treats data
+// as the already-computed e-value and does not hash it or prepend the SM2
+// user ID, so the device certificate is not part of what is signed and
+// travels outside the signature as the message's attached value. The returned
+// signature is r||s followed by padding.
 func UKeyECCSign(handle unsafe.Pointer, keyIndex uint32, data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("UKey sign input must not be empty")

@@ -105,6 +105,14 @@ curl -X POST http://127.0.0.1:10080/api/v1/admin/sm-crypto/hardware-key/init
 挑战签名，再用
 账号绑定的公钥在服务端验签。
 
+登录证明采用 **P1 裸签名 + 附加值**：UKey 只返回不含证书的 P1 签名，设备证书
+作为附加值随报文一起从 UKey 容器读出并参与校验，不写入数据库；账号里只保存
+证书的 SM3 指纹。因此验签的两个阶段——先验外挂证书、再验 P1 签名——针对的是
+同一条登录报文。（「P1」习惯上指 PKCS#1 的 RSA 签名；SM2 不是 RSA，这里替换
+它的对象是 **SM2WithSM3** 签名算法（GB/T 32918），由 SDF 的
+`SDF_InternalSign_ECC`（`cryptographic-card/lib` 里的 `UKeyECCSign`）产出裸
+r||s 签名值。）
+
 UKey 认证依赖 SM2，配置位于 `[security.sm-crypto]` 下，并且要求已选择
 SM crypto 后端。配置默认关闭，关闭时不加载厂商库、不访问设备：
 
@@ -140,8 +148,8 @@ sm2-ca-cert = "/etc/tidb/ukey-ca/ca.crt"
 初始化阶段：
 
 1. 在服务器上使用 `tidb-ukey init-ca` 生成 SM2 根 CA：私钥文件 `ca.key` 和自签根证书 `ca.crt`。
-2. 在服务器上插入 UKey，管理员使用 PIN 和 `tidb-ukey enroll -gen` 让 UKey 内部生成密钥对，并将 UKey 公钥导出到服务器。私钥留在 UKey 内部不可导出，防止私钥被拷贝后在别处伪造签名。
-3. 服务器上用 CA 私钥给 UKey 公钥签发设备证书。只有持有 CA 私钥的人才能为 UKey 签出能通过验证的证书。
+2. 在服务器上插入 UKey，管理员使用 PIN 让 UKey 内部生成密钥对，并生成 **PKCS#10 证书请求（CSR）**，请求由 UKey 用内部私钥签名（`tidb-ukey enroll -gen`，外部 CA 场景用 `tidb-ukey csr`）。私钥留在 UKey 内部不可导出，CSR 的自签名同时证明设备持有该私钥。
+3. CA 先校验 CSR 自签名，再签发设备证书（外部 CA 场景由 CA 离线签发，服务器用 `tidb-ukey install-cert` 装回）。只有持有 CA 私钥的人才能为 UKey 签出能通过验证的证书。
 4. 把设备证书写入 UKey 容器，工具读回比对，并让 UKey 签名验证证书公钥与私钥配对，从而在早期就发现错误。
 5. 服务器对设备证书计算 SM3 摘要，与序列号、槽位一起持久化为 `authentication_string`。这是唯一落库的数据。
 6. 将 CA 私钥 `ca.key` 从服务器拷走，服务器只保留 `ca.crt`：服务器被入侵也无法签发新的设备证书。
@@ -150,11 +158,11 @@ sm2-ca-cert = "/etc/tidb/ukey-ca/ca.crt"
 
 7. 服务器解析 `authentication_string`，得到序列号、槽位和期望的 SM3 摘要。
 8. 服务器生成随机挑战：每次验证的输入都不同，防止重放旧签名。
-9. 服务器使用 PIN 打开 UKey，读取设备证书。
-10. 服务器对读取的设备证书计算 SM3 摘要，与第 7 步的摘要比对：防止替换设备，伪造序列号的设备、以及其他用户合法 UKey 的证书摘要都对不上，无法冒充登录。
-11. 服务器使用 `ca.crt` 验证设备证书的签名链和有效期：防止过期证书。
-12. UKey 使用内部私钥对第 8 步的随机挑战签名，返回签名。签名只能由持有对应私钥的这把 UKey 产生。
-13. 服务器使用设备证书中的公钥验证签名：防止只有证书副本、没有私钥的仿冒者。
+9. 服务器使用 PIN 打开 UKey，读取设备证书。此时证书只是 P1 报文的**外挂附加值**，尚未被信任。
+10. UKey 使用内部私钥对第 8 步的随机挑战签名，返回**裸 P1 签名**（签名值里不含证书）。签名只能由持有对应私钥的这把 UKey 产生。
+11. 服务器对第 9 步外挂到报文上的设备证书计算 SM3 摘要，与第 7 步的摘要比对：防止替换设备，伪造序列号的设备、以及其他用户合法 UKey 的证书摘要都对不上，无法冒充登录。
+12. 服务器使用 `ca.crt` 验证该外挂证书的签名链和有效期：防止其他 CA（包括伪造、自签）签发的证书以及过期证书。
+13. 服务器使用该外挂证书中的公钥验证 P1 签名：防止只有证书副本、没有私钥的仿冒者。
 
 ### 登记（生成绑定串）
 
@@ -192,16 +200,45 @@ CREATE USER 'alice'@'%' IDENTIFIED WITH 'tidb_server_side_ukey_sm2' AS 'ukey1:K1
 ```
 
 `-cert-out <path>` 可额外把签发的设备证书以 PEM 形式保存一份，便于审计。
+`-csr-out <path>` 可把 UKey 签名的 CSR 另存一份，交给外部 CA 签发。
+
+### 接入外部 CA（PKCS#10）
+
+> **状态：实验性功能。** 目前尚未声明支持接入外部 CA，下面的 PKCS#10 流程仅作
+> 说明，后续可能调整。
+
+登记链路按 PKCS#10 拆分，便于把签发交给外部 CA：
+
+```sh
+# 1) 服务器上生成 UKey 签名的 CSR（需要 PIN）
+./tidb-ukey csr -serial K1426230902B1477 -key-index 0 -csr-out slot0.csr
+
+# 2) CA 侧签名（外部 CA 用自己的接口；这里用本地 sign-csr 演示）
+./tidb-ukey sign-csr -csr-in slot0.csr \
+    -ca-cert ca.crt -ca-key ca.key -cert-out slot0.pem
+
+# 3) 服务器上校验证书与槽位匹配、能追到 ca.crt，写入 UKey 容器并得到绑定串
+./tidb-ukey install-cert -serial K1426230902B1477 -key-index 0 \
+    -cert-in slot0.pem -ca-cert ca.crt -user alice
+```
+
+CSR 的签名是标准 SM2：按 GB/T 32918 计算 `e = SM3(ZA || CertificationRequestInfo)`，
+其中 `ZA` 由签名者公钥和用户 ID 派生，用户 ID 是 SM2 用来区分不同使用者的标识，
+未显式指定时取国标默认值 `1234567812345678`。因此外部 CA 可直接用常规 SM2
+验签接口校验持有证明；`install-cert` 会核对证书公钥与槽位公钥一致，并校验证书链
+能追到必填的 `-ca-cert`，避免装错或装入不受信任的证书。`enroll` 内部同样走 CSR
+流程，两种方式产出的绑定串格式完全一致。
 `-gen` 会在该槽位重新生成密钥对；已经绑定到该槽位的账号会因此失效，需要重新
 登记。不同账号可以绑定同一把 UKey 的不同槽位，也可以共用同一槽位。
 
 ### 登录
 
-服务端登录时按绑定串中的序列号打开对应 UKey，用 PIN 解锁，从 UKey 容器
-`tidb-cert-<key-index>` 读回设备证书，让绑定的密钥槽对服务端生成的
-32 字节随机挑战签名，然后用证书中的公钥验签。验签前还会校验证书指纹与
-账号一致、证书链能追到 `security.sm-crypto.ukey-auth.sm2-ca-cert` 配置的
-SM2 根证书、当前时间在有效期内。
+服务端登录时按绑定串中的序列号打开对应 UKey，用 PIN 解锁，让绑定的密钥槽对
+服务端生成的 32 字节随机挑战产生 **P1 裸签名**；同时从 UKey 容器
+`tidb-cert-<key-index>` 读回设备证书作为报文的附加值。校验分两个阶段：先验证
+外挂证书（指纹与账号一致、证书链能追到 `security.sm-crypto.ukey-auth.sm2-ca-cert`
+配置的 SM2 根证书、当前时间在有效期内），再用该证书的公钥验证 P1 签名。证书
+不落库。
 
 证书轮换：重新执行 `enroll` 会为同一槽位签发并写入新证书，然后用 SQL 把账号
 改绑到新的绑定串（`ALTER USER ... AS '<new binding>'`）。旧绑定串随即失效，

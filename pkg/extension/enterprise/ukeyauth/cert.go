@@ -56,10 +56,10 @@ func CertFingerprint(certDER []byte) []byte {
 	return sum[:]
 }
 
-// verifyDeviceCert implements steps 10 and 11 of doc.go: it checks that
+// verifyDeviceCert implements steps 11 and 12 of doc.go: it checks that
 // certDER is the certificate pinned by the binding (fingerprint comparison,
-// step 10) and that it chains to the configured root certificate within its
-// validity period (step 11). It returns the public key stored in the
+// step 11) and that it chains to the configured root certificate within its
+// validity period (step 12). It returns the public key stored in the
 // certificate, which is used to verify the login signature.
 func verifyDeviceCert(rootCertPath string, b *binding, certDER []byte) (*ecdsa.PublicKey, error) {
 	if len(b.certFP) == 0 {
@@ -181,10 +181,14 @@ func InitRootCA(caKeyPath, caCertPath string) error {
 	}
 	now := time.Now()
 	template := &smx509.Certificate{
-		SerialNumber:          serialNumber,
-		Subject:               pkix.Name{CommonName: "TiDB UKey SM2 CA"},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(rootCAValidity),
+		SerialNumber: serialNumber,
+		Subject:      pkix.Name{CommonName: "TiDB UKey SM2 CA"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(rootCAValidity),
+		// SM2WithSM3 is the SM2 signature algorithm (GB/T 32918): it is the
+		// object that replaces the PKCS#1 RSA signature algorithms. SM2 is
+		// not RSA, so the "P1" the docs mention is a shorthand and this is
+		// what actually signs the certificates.
 		SignatureAlgorithm:    smx509.SM2WithSM3,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -202,43 +206,6 @@ func InitRootCA(caKeyPath, caCertPath string) error {
 		return fmt.Errorf("write root certificate: %w (removed the half-created %s)", err, caKeyPath)
 	}
 	return nil
-}
-
-// IssueDeviceCert implements step 3 of doc.go: it signs a certificate for
-// the UKey public key in pubXY using the root CA read from
-// caKeyPath/caCertPath. The public key is exported from the device, so no
-// certificate signing request is needed: the CA signs it directly.
-func IssueDeviceCert(caKeyPath, caCertPath, serial string, keyIndex uint32, pubXY []byte) ([]byte, error) {
-	if err := validateSerial(serial); err != nil {
-		return nil, err
-	}
-	pub, err := parseSM2PublicKey(pubXY)
-	if err != nil {
-		return nil, err
-	}
-	caKey, caCert, err := loadRootCA(caKeyPath, caCertPath)
-	if err != nil {
-		return nil, err
-	}
-	serialNumber, err := randomSerial()
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now()
-	template := &smx509.Certificate{
-		SerialNumber:          serialNumber,
-		Subject:               pkix.Name{CommonName: serial, OrganizationalUnit: []string{"key slot " + strconv.FormatUint(uint64(keyIndex), 10)}},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(deviceCertValidity),
-		SignatureAlgorithm:    smx509.SM2WithSM3,
-		BasicConstraintsValid: true,
-		KeyUsage:              smx509.KeyUsageDigitalSignature,
-	}
-	der, err := smx509.CreateCertificate(rand.Reader, template, caCert, pub, caKey)
-	if err != nil {
-		return nil, fmt.Errorf("sign device certificate: %w", err)
-	}
-	return der, nil
 }
 
 func loadRootCA(keyPath, certPath string) (*sm2.PrivateKey, *smx509.Certificate, error) {

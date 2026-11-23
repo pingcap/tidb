@@ -131,6 +131,21 @@ func parseSM2PublicKey(pubXY []byte) (*ecdsa.PublicKey, error) {
 	return pub, nil
 }
 
+// sm2RawSignatureToASN1 converts the vendor r||s signature (followed by
+// padding) to the ASN.1 DER form used by X.509 and PKCS#10. Both components
+// are fixed-width big-endian integers in the vendor output.
+func sm2RawSignatureToASN1(raw []byte) ([]byte, error) {
+	if len(raw) < 2*challengeLength {
+		return nil, fmt.Errorf("UKey signature must be at least %d bytes", 2*challengeLength)
+	}
+	r := new(big.Int).SetBytes(raw[:challengeLength])
+	s := new(big.Int).SetBytes(raw[challengeLength : 2*challengeLength])
+	if r.Sign() <= 0 || s.Sign() <= 0 {
+		return nil, fmt.Errorf("UKey returned an invalid signature")
+	}
+	return asn1.Marshal(struct{ R, S *big.Int }{R: r, S: s})
+}
+
 // verifyBindingSignature implements step 13 of doc.go: it checks that the
 // UKey signature over the challenge was produced by the private key of the
 // given public key. The vendor library signs the challenge directly as the
@@ -140,17 +155,9 @@ func verifyBindingSignature(pub *ecdsa.PublicKey, challenge, signature []byte) e
 	if len(challenge) != challengeLength {
 		return fmt.Errorf("UKey challenge must be %d bytes", challengeLength)
 	}
-	if len(signature) < 2*challengeLength {
-		return fmt.Errorf("UKey signature must be at least %d bytes", 2*challengeLength)
-	}
-	r := new(big.Int).SetBytes(signature[:challengeLength])
-	s := new(big.Int).SetBytes(signature[challengeLength : 2*challengeLength])
-	if r.Sign() <= 0 || s.Sign() <= 0 {
-		return fmt.Errorf("UKey returned an invalid signature")
-	}
-	der, err := asn1.Marshal(struct{ R, S *big.Int }{R: r, S: s})
+	der, err := sm2RawSignatureToASN1(signature)
 	if err != nil {
-		return fmt.Errorf("encode UKey signature: %w", err)
+		return err
 	}
 	if !sm2.VerifyASN1(pub, challenge, der) {
 		return fmt.Errorf("UKey signature does not match the UKey certificate")

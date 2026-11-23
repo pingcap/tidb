@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// tidb-ukey manages server-side UKey credentials. `tidb-ukey enroll` writes a
-// device certificate, signed by the cluster CA, to the UKey attached to the
+// tidb-ukey manages server-side UKey credentials. `tidb-ukey enroll` issues a
+// device certificate, signed by the cluster CA, for a UKey attached to the
 // server and prints the authentication string to store in mysql.user.
+//
+// The enrollment credential is a PKCS#10 certification request signed on the
+// UKey itself: `enroll` runs the whole local flow, while `csr`, `sign-csr` and
+// `install-cert` split it for an external CA (CSR issued on the server,
+// certificate signed elsewhere, certificate installed back on the UKey).
 package main
 
 import (
@@ -38,16 +43,24 @@ import (
 const usage = `usage:
   tidb-ukey init-ca -ca-cert <pem> -ca-key <pem>
   tidb-ukey enroll -serial <serial> -key-index <slot> -ca-cert <pem> -ca-key <pem> [flags]
+  tidb-ukey csr -serial <serial> -key-index <slot> -csr-out <pem> [flags]
+  tidb-ukey sign-csr -csr-in <pem> -ca-cert <pem> -ca-key <pem> -cert-out <pem>
+  tidb-ukey install-cert -serial <serial> -key-index <slot> -cert-in <pem> -ca-cert <pem> [flags]
 
 init-ca generates the SM2 root CA: an SM2 key pair written as a PKCS#8 PEM
 private key (0600) and a self-signed CA certificate (PEM). Move the key file
 offline afterwards; TiDB only needs the certificate, configured in
 security.sm-crypto.ukey-auth.sm2-ca-cert.
 
-enroll unlocks the UKey with the serial number, exports the public key of one
-key slot, signs a device certificate for it with the SM2 CA, writes the
+enroll is the all-in-one local flow: it builds a PKCS#10 request for one key
+slot and has the UKey sign it, signs the request with the SM2 CA, writes the
 certificate into the UKey container and prints the binding to use in
   CREATE USER ... IDENTIFIED WITH 'tidb_server_side_ukey_sm2' AS '<binding>';
+
+csr writes the PKCS#10 request signed by the UKey to a file, for a CA that
+runs elsewhere. sign-csr signs such a request with a local CA. install-cert
+verifies an externally issued certificate against the UKey key slot and the
+given CA, then writes it into the UKey container.
 
 The CA is given as two explicit files matching the CA configured in
 security.sm-crypto.ukey-auth.sm2-ca-cert.
@@ -64,6 +77,12 @@ func main() {
 		err = initCA(os.Args[2:])
 	case "enroll":
 		err = enroll(os.Args[2:])
+	case "csr":
+		err = csr(os.Args[2:])
+	case "sign-csr":
+		err = signCSR(os.Args[2:])
+	case "install-cert":
+		err = installCert(os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Fprint(os.Stdout, usage)
 		return
@@ -95,27 +114,93 @@ func initCA(args []string) error {
 	return nil
 }
 
+// deviceFlags registers the flags shared by the commands that talk to a UKey.
+type deviceFlags struct {
+	serial      *string
+	keyIndex    *uint
+	libraryPath *string
+	generate    *bool
+	pinStdin    *bool
+}
+
+func addDeviceFlags(fs *flag.FlagSet, generate bool) *deviceFlags {
+	d := &deviceFlags{
+		serial:      fs.String("serial", "", "serial number of the UKey to pin"),
+		keyIndex:    fs.Uint("key-index", 0, "key slot to pin (0-65535)"),
+		libraryPath: fs.String("library-path", "libUSBKEYapi.so", "vendor UKey library"),
+		pinStdin:    fs.Bool("pin-stdin", false, "read the PIN from stdin instead of the terminal"),
+	}
+	if generate {
+		d.generate = fs.Bool("gen", false, "generate a new key pair in the slot (invalidates accounts already bound to that slot)")
+	}
+	return d
+}
+
+// validate checks the common flags and opens the device, logging in with the
+// PIN. The returned cleanup closes the device session.
+func (d *deviceFlags) open() (handle unsafe.Pointer, cleanup func(), err error) {
+	if *d.serial == "" {
+		return nil, nil, fmt.Errorf("-serial is required")
+	}
+	if *d.keyIndex > 0xffff {
+		return nil, nil, fmt.Errorf("-key-index must be between 0 and 65535")
+	}
+	if *d.libraryPath == "" {
+		return nil, nil, fmt.Errorf("-library-path must not be empty")
+	}
+	if err := sdfapi.LoadUSBKeyLibrary(*d.libraryPath); err != nil {
+		return nil, nil, err
+	}
+	handle, err = sdfapi.UKeyOpenBySerial(*d.serial)
+	if err != nil {
+		return nil, nil, err
+	}
+	pin, err := readPIN(*d.pinStdin)
+	if err != nil {
+		_ = sdfapi.UKeyCloseDevice(handle)
+		return nil, nil, err
+	}
+	defer sdfapi.ZeroBytes(pin)
+	user, _, err := sdfapi.UKeyLogin(handle, sdfapi.UKeyPINTypeUser, pin)
+	if err != nil {
+		_ = sdfapi.UKeyCloseDevice(handle)
+		return nil, nil, fmt.Errorf("UKey login failed: %w", err)
+	}
+	cleanup = func() {
+		_ = sdfapi.UKeyLogout(handle, user)
+		_ = sdfapi.UKeyCloseDevice(handle)
+	}
+	return handle, cleanup, nil
+}
+
+// prepareKey generates a key pair when -gen is set and exports the slot's
+// public key in the raw X||Y form used by the UKey SDK.
+func (d *deviceFlags) prepareKey(handle unsafe.Pointer) (uint32, []byte, error) {
+	index := uint32(*d.keyIndex)
+	if d.generate != nil && *d.generate {
+		if _, err := sdfapi.UKeyGenECCKeypair(handle, index); err != nil {
+			return 0, nil, err
+		}
+	}
+	pubXY, err := sdfapi.UKeyExportECCPublicKeyXY(handle, index)
+	if err != nil {
+		return 0, nil, err
+	}
+	return index, pubXY, nil
+}
+
 func enroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	serial := fs.String("serial", "", "serial number of the UKey to pin")
-	keyIndex := fs.Uint("key-index", 0, "key slot to pin (0-65535)")
+	dev := addDeviceFlags(fs, true)
 	caCert := fs.String("ca-cert", "", "root CA certificate file (PEM, required)")
 	caKey := fs.String("ca-key", "", "root CA private key file (PEM, required)")
 	certOut := fs.String("cert-out", "", "also write the issued device certificate (PEM) to this file")
-	libraryPath := fs.String("library-path", "libUSBKEYapi.so", "vendor UKey library")
-	generate := fs.Bool("gen", false, "generate a new key pair in the slot (invalidates accounts already bound to that slot)")
+	csrOut := fs.String("csr-out", "", "also write the PKCS#10 request signed by the UKey (PEM) to this file")
 	user := fs.String("user", "", "print a CREATE USER statement for this account")
 	host := fs.String("host", "%", "host of the account printed with -user")
-	pinStdin := fs.Bool("pin-stdin", false, "read the PIN from stdin instead of the terminal")
 	if err := fs.Parse(args); err != nil {
 		return err
-	}
-	if *serial == "" {
-		return fmt.Errorf("-serial is required")
-	}
-	if *keyIndex > 0xffff {
-		return fmt.Errorf("-key-index must be between 0 and 65535")
 	}
 	// The CA is configured as an explicit file path
 	// (security.sm-crypto.ukey-auth.sm2-ca-cert), so it is passed as two explicit
@@ -123,44 +208,127 @@ func enroll(args []string) error {
 	if *caCert == "" || *caKey == "" {
 		return fmt.Errorf("both -ca-cert <pem> and -ca-key <pem> are required")
 	}
-	caKeyPath, caCertPath := *caKey, *caCert
-	if *libraryPath == "" {
-		return fmt.Errorf("-library-path must not be empty")
-	}
-	if err := sdfapi.LoadUSBKeyLibrary(*libraryPath); err != nil {
-		return err
-	}
-
-	handle, err := sdfapi.UKeyOpenBySerial(*serial)
+	handle, cleanup, err := dev.open()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = sdfapi.UKeyCloseDevice(handle) }()
+	defer cleanup()
 
-	pin, err := readPIN(*pinStdin)
+	index, pubXY, err := dev.prepareKey(handle)
 	if err != nil {
 		return err
 	}
-	defer sdfapi.ZeroBytes(pin)
-
-	hUser, _, err := sdfapi.UKeyLogin(handle, sdfapi.UKeyPINTypeUser, pin)
+	csrDER, err := ukeyauth.CreateUKeyCSR(handle, *dev.serial, index, pubXY)
 	if err != nil {
-		return fmt.Errorf("UKey login failed: %w", err)
+		return err
 	}
-	defer func() { _ = sdfapi.UKeyLogout(handle, hUser) }()
-
-	index := uint32(*keyIndex)
-	if *generate {
-		if _, err := sdfapi.UKeyGenECCKeypair(handle, index); err != nil {
+	if *csrOut != "" {
+		if err := writePEM(*csrOut, "CERTIFICATE REQUEST", csrDER); err != nil {
 			return err
 		}
 	}
-	pubXY, err := sdfapi.UKeyExportECCPublicKeyXY(handle, index)
+	certDER, err := ukeyauth.SignCSR(csrDER, *caKey, *caCert)
 	if err != nil {
 		return err
 	}
+	return installAndPrint(handle, *dev.serial, index, pubXY, certDER, *caCert, *certOut, *user, *host)
+}
 
-	binding, certDER, err := buildBinding(handle, *serial, index, pubXY, caKeyPath, caCertPath, *certOut)
+func csr(args []string) error {
+	fs := flag.NewFlagSet("csr", flag.ExitOnError)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	dev := addDeviceFlags(fs, true)
+	csrOut := fs.String("csr-out", "", "PKCS#10 request signed by the UKey (PEM, required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *csrOut == "" {
+		return fmt.Errorf("-csr-out <pem> is required")
+	}
+	handle, cleanup, err := dev.open()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	index, pubXY, err := dev.prepareKey(handle)
+	if err != nil {
+		return err
+	}
+	csrDER, err := ukeyauth.CreateUKeyCSR(handle, *dev.serial, index, pubXY)
+	if err != nil {
+		return err
+	}
+	if err := writePEM(*csrOut, "CERTIFICATE REQUEST", csrDER); err != nil {
+		return err
+	}
+	fmt.Printf("csr: %s\n", *csrOut)
+	return nil
+}
+
+func signCSR(args []string) error {
+	fs := flag.NewFlagSet("sign-csr", flag.ExitOnError)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	csrIn := fs.String("csr-in", "", "PKCS#10 request signed by the UKey (PEM, required)")
+	caCert := fs.String("ca-cert", "", "root CA certificate file (PEM, required)")
+	caKey := fs.String("ca-key", "", "root CA private key file (PEM, required)")
+	certOut := fs.String("cert-out", "", "device certificate file to create (PEM, required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *csrIn == "" || *caCert == "" || *caKey == "" || *certOut == "" {
+		return fmt.Errorf("-csr-in, -ca-cert, -ca-key and -cert-out are required")
+	}
+	csrDER, err := readPEM(*csrIn, "CERTIFICATE REQUEST")
+	if err != nil {
+		return err
+	}
+	certDER, err := ukeyauth.SignCSR(csrDER, *caKey, *caCert)
+	if err != nil {
+		return err
+	}
+	if err := writePEM(*certOut, "CERTIFICATE", certDER); err != nil {
+		return err
+	}
+	fmt.Printf("certificate: %s\n", *certOut)
+	return nil
+}
+
+func installCert(args []string) error {
+	fs := flag.NewFlagSet("install-cert", flag.ExitOnError)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	dev := addDeviceFlags(fs, false)
+	certIn := fs.String("cert-in", "", "device certificate issued for the slot (PEM, required)")
+	caCert := fs.String("ca-cert", "", "CA certificate to verify certificate against (PEM, required)")
+	certOut := fs.String("cert-out", "", "also copy the installed device certificate (PEM) to this file")
+	user := fs.String("user", "", "print a CREATE USER statement for this account")
+	host := fs.String("host", "%", "host of the account printed with -user")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *certIn == "" || *caCert == "" {
+		return fmt.Errorf("both -cert-in <pem> and -ca-cert <pem> are required")
+	}
+	certDER, err := readPEM(*certIn, "CERTIFICATE")
+	if err != nil {
+		return err
+	}
+	handle, cleanup, err := dev.open()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	index, pubXY, err := dev.prepareKey(handle)
+	if err != nil {
+		return err
+	}
+	return installAndPrint(handle, *dev.serial, index, pubXY, certDER, *caCert, *certOut, *user, *host)
+}
+
+// installAndPrint writes the certificate into the container, self-checks the
+// key with a challenge-response, prints the binding and, when asked, a CREATE
+// USER statement.
+func installAndPrint(handle unsafe.Pointer, serial string, index uint32, pubXY, certDER []byte, rootCert, certOut, user, host string) error {
+	binding, err := ukeyauth.InstallDeviceCert(handle, serial, index, pubXY, certDER, rootCert)
 	if err != nil {
 		return err
 	}
@@ -170,6 +338,7 @@ func enroll(args []string) error {
 	if _, err := rand.Read(challenge); err != nil {
 		return fmt.Errorf("generate self-check challenge: %w", err)
 	}
+	// P1 bare signature: the UKey signs the raw challenge as the SM2 e-value.
 	signature, err := sdfapi.UKeyECCSign(handle, index, challenge)
 	if err != nil {
 		return err
@@ -177,21 +346,26 @@ func enroll(args []string) error {
 	if err := ukeyauth.VerifyCertSignature(binding, certDER, challenge, signature); err != nil {
 		return fmt.Errorf("self-check of the exported key failed, refusing to print the binding: %w", err)
 	}
+	if certOut != "" {
+		if err := writePEM(certOut, "CERTIFICATE", certDER); err != nil {
+			return err
+		}
+	}
 
 	fmt.Printf("binding: %s\n", binding)
 	fmt.Printf("container: %s\n", ukeyauth.CertContainerName(index))
-	if *user == "" {
+	if user == "" {
 		return nil
 	}
 	// The binding embeds the device-reported serial number, which is
 	// untrusted input: build the statements with the standard SQL escaper so
 	// a hostile serial cannot inject SQL when an administrator copies the
 	// printed statement.
-	createStmt, err := accountSQL("CREATE", *user, *host, binding)
+	createStmt, err := accountSQL("CREATE", user, host, binding)
 	if err != nil {
 		return err
 	}
-	alterStmt, err := accountSQL("ALTER", *user, *host, binding)
+	alterStmt, err := accountSQL("ALTER", user, host, binding)
 	if err != nil {
 		return err
 	}
@@ -209,36 +383,30 @@ func accountSQL(verb, user, host, binding string) (string, error) {
 		user, host, ukeyauth.PluginName, binding)
 }
 
-// buildBinding issues a device certificate for pubXY, writes it into the UKey
-// container and returns the binding that pins the certificate fingerprint. The
-// issued certificate is also returned so the caller can self-check the key.
-func buildBinding(handle unsafe.Pointer, serial string, index uint32, pubXY []byte, caKeyPath, caCertPath, certOut string) (string, []byte, error) {
-	certDER, err := ukeyauth.IssueDeviceCert(caKeyPath, caCertPath, serial, index, pubXY)
+func readPEM(path, blockType string) ([]byte, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", nil, err
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	container := ukeyauth.CertContainerName(index)
-	if err := sdfapi.UKeyContainerWriteECCCert(handle, sdfapi.UKeyCertSign, container, certDER); err != nil {
-		return "", nil, fmt.Errorf("write certificate to UKey container %q: %w", container, err)
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("%s is not PEM encoded", path)
 	}
-	stored, err := sdfapi.UKeyContainerRead(handle, sdfapi.UKeyCertSign, container)
-	if err != nil {
-		return "", nil, fmt.Errorf("read back certificate from UKey container %q: %w", container, err)
+	if block.Type != blockType {
+		return nil, fmt.Errorf("%s contains a %q block, want %q", path, block.Type, blockType)
 	}
-	if !bytes.Equal(stored, certDER) {
-		return "", nil, fmt.Errorf("certificate read back from UKey container %q differs from the issued one", container)
+	return block.Bytes, nil
+}
+
+func writePEM(path, blockType string, der []byte) error {
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der})
+	if pemBytes == nil {
+		return fmt.Errorf("encode %s", path)
 	}
-	if certOut != "" {
-		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-		if err := os.WriteFile(certOut, pemBytes, 0o644); err != nil {
-			return "", nil, fmt.Errorf("write %s: %w", certOut, err)
-		}
+	if err := os.WriteFile(path, pemBytes, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
 	}
-	binding, err := ukeyauth.FormatBinding(serial, index, ukeyauth.CertFingerprint(certDER))
-	if err != nil {
-		return "", nil, err
-	}
-	return binding, certDER, nil
+	return nil
 }
 
 func readPIN(fromStdin bool) ([]byte, error) {

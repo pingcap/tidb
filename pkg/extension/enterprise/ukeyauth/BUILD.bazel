@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "binding.go",
         "cert.go",
+        "csr.go",
         "hardware.go",
         "doc.go",
         "plugin.go",
@@ -28,6 +29,7 @@ go_test(
     name = "ukeyauth_test",
     srcs = [
         "cert_test.go",
+        "csr_test.go",
         "plugin_test.go",
     ],
     embed = [":ukeyauth"],
