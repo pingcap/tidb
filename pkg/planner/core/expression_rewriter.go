@@ -271,8 +271,16 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
 // over p resolves column references against.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
-	if join, ok := p.(*logicalop.LogicalJoin); ok && join.FullSchema != nil {
-		return join.FullSchema, join.FullNames
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
+	case *logicalop.LogicalApply:
+		// An apply built over a USING/NATURAL join carries that join's FullSchema.
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
 	}
 	return p.Schema(), p.OutputNames()
 }
@@ -1914,9 +1922,9 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		copy(join.OutputNames()[outer.Schema().Len():], np.OutputNames())
 		join.AttachOnConds(onConds)
 		// Preserve qualified references to columns hidden by USING or NATURAL JOIN.
-		if left, ok := outer.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
-			join.FullSchema = left.FullSchema
-			join.FullNames = left.FullNames
+		if fullSchema, fullNames := findJoinFullSchema(outer); fullSchema != nil {
+			join.FullSchema = fullSchema
+			join.FullNames = fullNames
 		}
 		if planCtx.builder.TableHints() != nil {
 			join.SetPreferredJoinTypeAndOrder(planCtx.builder.TableHints())
