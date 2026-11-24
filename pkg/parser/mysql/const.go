@@ -195,7 +195,14 @@ const (
 const (
 	AuthNativePassword      = "mysql_native_password" // #nosec G101
 	AuthCachingSha2Password = "caching_sha2_password" // #nosec G101
-	AuthTiDBSM3Password     = "tidb_sm3_password"     // #nosec G101
+	// TODO: deprecate tidb_sm3_password for new accounts in favor of
+	// tidb_hmac_sm3_password: reject it in CREATE USER, ALTER USER with an
+	// explicit plugin, implicit creation through GRANT, and
+	// default_authentication_plugin, while existing accounts keep working
+	// until migrated manually with
+	// ALTER USER ... IDENTIFIED WITH tidb_hmac_sm3_password.
+	AuthTiDBSM3Password     = "tidb_sm3_password"      // #nosec G101
+	AuthTiDBHMACSM3Password = "tidb_hmac_sm3_password" // #nosec G101
 	AuthMySQLClearPassword  = "mysql_clear_password"
 	AuthSocket              = "auth_socket"
 	AuthTiDBSessionToken    = "tidb_session_token"
@@ -362,6 +369,7 @@ var DefaultAuthPlugins = []string{
 	AuthNativePassword,
 	AuthCachingSha2Password,
 	AuthTiDBSM3Password,
+	AuthTiDBHMACSM3Password,
 	AuthLDAPSASL,
 	AuthLDAPSimple,
 	AuthSocket,

@@ -15,12 +15,18 @@
 package executor
 
 import (
+	"context"
 	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
+	"go.uber.org/zap"
 )
 
 var (
@@ -109,6 +115,26 @@ func (b *batchRetrieverHelper) nextBatch(retrieveRange func(start, end int) erro
 func encodePassword(u *ast.UserSpec, authPluginName string, authPlugin *extension.AuthPlugin) (string, bool) {
 	if u.AuthOpt == nil {
 		return "", true
+	}
+	if authPluginName == mysql.AuthTiDBHMACSM3Password {
+		// HMAC-SM3 digests require the cluster managed key, so they are
+		// produced through pkg/util/pkdb_smcrypto instead of the parser.
+		if u.AuthOpt.ByAuthString {
+			pwd, err := smcrypto.NewAuthPassword(context.Background(), u.AuthOpt.AuthString)
+			if err != nil {
+				logutil.BgLogger().Error("Failed to encode tidb_hmac_sm3_password", zap.Error(err))
+				return "", false
+			}
+			return pwd, true
+		}
+		// 'IDENTIFIED WITH <plugin>' without a password stores an empty string.
+		if u.AuthOpt.HashString == "" {
+			return "", true
+		}
+		if !auth.ValidHMACSM3PasswordHash(u.AuthOpt.HashString) {
+			return "", false
+		}
+		return u.AuthOpt.HashString, true
 	}
 	// If the extension auth plugin is available, use it to encode the password.
 	if authPlugin != nil {

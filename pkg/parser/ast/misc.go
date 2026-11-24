@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/model"
@@ -1520,6 +1521,10 @@ func (n *UserSpec) EncodedPassword() (string, bool) {
 		switch opt.AuthPlugin {
 		case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
 			return auth.NewHashPassword(opt.AuthString, opt.AuthPlugin), true
+		case mysql.AuthTiDBHMACSM3Password:
+			// The executor encodes HMAC-SM3 passwords itself, so this branch is unreachable for well-formed callers.
+			log.Error("UserSpec.EncodedPassword cannot encode tidb_hmac_sm3_password")
+			return "", false
 		case mysql.AuthSocket:
 			return "", true
 		default:
@@ -1550,6 +1555,10 @@ func (n *UserSpec) EncodedPassword() (string, bool) {
 		}
 	case mysql.AuthTiDBSM3Password:
 		if len(opt.HashString) != mysql.SM3PWDHashLen {
+			return "", false
+		}
+	case mysql.AuthTiDBHMACSM3Password:
+		if !auth.ValidHMACSM3PasswordHash(opt.HashString) {
 			return "", false
 		}
 	case "", mysql.AuthNativePassword:

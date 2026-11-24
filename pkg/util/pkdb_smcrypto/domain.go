@@ -22,6 +22,9 @@ const (
 	DomainAuditLog = "TIDB-AUDIT-LOG-INTEGRITY-V1"
 	// DomainPrivilegeRecord separates privilege signatures from other managed HMACs.
 	DomainPrivilegeRecord = "TIDB-PRIVILEGE-RECORD-V1"
+	// DomainAuthPassword separates login password MACs from other managed
+	// HMACs. V1 identifies the tidb_hmac_sm3_password payload format.
+	DomainAuthPassword = "TIDB-AUTH-PASSWORD-V1"
 )
 
 // The labels keep the key derivation domain separated. Changing any of them

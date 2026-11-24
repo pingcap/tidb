@@ -18,7 +18,10 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto/keytest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,4 +37,86 @@ func TestEnsureAuthPluginAllowed(t *testing.T) {
 
 	require.Error(t, ensureAuthPluginAllowed(mysql.AuthNativePassword))
 	require.NoError(t, ensureAuthPluginAllowed(mysql.AuthCachingSha2Password))
+}
+
+func useHMACSM3PasswordBackend(t *testing.T) {
+	original := config.GetGlobalConfig().Security.SMCrypto
+	config.GetGlobalConfig().Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
+	config.GetGlobalConfig().Security.SMCrypto.AutoCreate = true
+	// SetStore also drops any cached key state.
+	smcrypto.SetStore(&keytest.Store{})
+	t.Cleanup(func() {
+		config.GetGlobalConfig().Security.SMCrypto = original
+		smcrypto.SetStore(nil)
+	})
+}
+
+func TestEncodeHMACSM3Password(t *testing.T) {
+	useHMACSM3PasswordBackend(t)
+	ctx := t.Context()
+
+	// CREATE/ALTER USER ... IDENTIFIED WITH tidb_hmac_sm3_password BY '<pwd>'.
+	spec := &ast.UserSpec{
+		AuthOpt: &ast.AuthOption{
+			AuthPlugin:   mysql.AuthTiDBHMACSM3Password,
+			ByAuthString: true,
+			AuthString:   "s3cret pa55w0rd!",
+		},
+	}
+	stored, ok := encodePassword(spec, mysql.AuthTiDBHMACSM3Password, nil)
+	require.True(t, ok)
+	matched, err := smcrypto.CheckAuthPassword(ctx, stored, "s3cret pa55w0rd!")
+	require.NoError(t, err)
+	require.True(t, matched)
+
+	// CREATE/ALTER USER ... IDENTIFIED WITH tidb_hmac_sm3_password AS '<stored hash>'
+	// accepts a well-formed hash and rejects garbage.
+	valid := stored
+	spec = &ast.UserSpec{
+		AuthOpt: &ast.AuthOption{
+			AuthPlugin:   mysql.AuthTiDBHMACSM3Password,
+			ByHashString: true,
+			HashString:   valid,
+		},
+	}
+	got, ok := encodePassword(spec, mysql.AuthTiDBHMACSM3Password, nil)
+	require.True(t, ok)
+	require.Equal(t, valid, got)
+
+	// ... AS '$H1$not-a-hash' is not a valid stored hash.
+	spec.AuthOpt.HashString = "$H1$not-a-hash"
+	_, ok = encodePassword(spec, mysql.AuthTiDBHMACSM3Password, nil)
+	require.False(t, ok)
+
+	// CREATE/ALTER USER ... IDENTIFIED WITH tidb_hmac_sm3_password (no BY/AS)
+	// stores an empty password.
+	spec = &ast.UserSpec{
+		AuthOpt: &ast.AuthOption{AuthPlugin: mysql.AuthTiDBHMACSM3Password},
+	}
+	got, ok = encodePassword(spec, mysql.AuthTiDBHMACSM3Password, nil)
+	require.True(t, ok)
+	require.Equal(t, "", got)
+}
+
+func TestEncodeHMACSM3PasswordWithoutBackend(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Security.SMCrypto.Backend = ""
+	})
+	smcrypto.SetStore(nil)
+	t.Cleanup(func() {
+		smcrypto.SetStore(nil)
+	})
+
+	// IDENTIFIED WITH tidb_hmac_sm3_password BY '<pwd>' fails when no SM
+	// crypto backend is configured.
+	spec := &ast.UserSpec{
+		AuthOpt: &ast.AuthOption{
+			AuthPlugin:   mysql.AuthTiDBHMACSM3Password,
+			ByAuthString: true,
+			AuthString:   "s3cret",
+		},
+	}
+	_, ok := encodePassword(spec, mysql.AuthTiDBHMACSM3Password, nil)
+	require.False(t, ok)
 }

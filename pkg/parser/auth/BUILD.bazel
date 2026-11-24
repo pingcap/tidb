@@ -6,6 +6,7 @@ go_library(
         "auth.go",
         "caching_sha2.go",
         "mysql_native_password.go",
+        "tidb_hmac_sm3.go",
         "tidb_sm3.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/parser/auth",
@@ -24,6 +25,7 @@ go_test(
     srcs = [
         "caching_sha2_test.go",
         "mysql_native_password_test.go",
+        "tidb_hmac_sm3_test.go",
         "tidb_sm3_test.go",
     ],
     embed = [":auth"],

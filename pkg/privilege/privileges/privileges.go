@@ -15,6 +15,7 @@
 package privileges
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -44,6 +45,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	"go.uber.org/zap"
 )
@@ -399,6 +401,12 @@ func (p *UserPrivileges) isValidHash(record *UserRecord) bool {
 		}
 		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a tidb_sm3_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))
 		return false
+	case mysql.AuthTiDBHMACSM3Password:
+		if auth.ValidHMACSM3PasswordHash(pwd) {
+			return true
+		}
+		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a tidb_hmac_sm3_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))
+		return false
 	case mysql.AuthSocket:
 		return true
 	case mysql.AuthTiDBAuthToken:
@@ -730,7 +738,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 	}
 
 	if record.AuthPlugin == mysql.AuthNativePassword && config.InsecureAlgorithmsDisabled() {
-		return info, fmt.Errorf("mysql_native_password uses SHA-1 and is disabled by security.disable-insecure-algorithms; migrate this account to caching_sha2_password or tidb_sm3_password")
+		return info, fmt.Errorf("mysql_native_password uses SHA-1 and is disabled by security.disable-insecure-algorithms; migrate this account to caching_sha2_password or tidb_hmac_sm3_password")
 	}
 	globalPriv := mysqlPriv.matchGlobalPriv(authUser, authHost)
 	if globalPriv != nil {
@@ -811,6 +819,16 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 			authok, err := auth.CheckHashingPassword([]byte(pwd), string(authentication), record.AuthPlugin)
 			if err != nil {
 				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(err))
+			}
+
+			if !authok {
+				info.FailedDueToWrongPassword = true
+				return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
+			}
+		case mysql.AuthTiDBHMACSM3Password:
+			authok, err := smcrypto.CheckAuthPassword(context.Background(), pwd, string(authentication))
+			if err != nil {
+				logutil.BgLogger().Error("Failed to check tidb_hmac_sm3_password", zap.Error(err))
 			}
 
 			if !authok {

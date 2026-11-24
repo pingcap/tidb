@@ -98,5 +98,6 @@ func GetDefaultFieldLengthAndDecimalForCast(tp byte) (flen, decimal int) {
 func IsAuthPluginClearText(authPlugin string) bool {
 	return authPlugin == AuthNativePassword ||
 		authPlugin == AuthTiDBSM3Password ||
+		authPlugin == AuthTiDBHMACSM3Password ||
 		authPlugin == AuthCachingSha2Password
 }

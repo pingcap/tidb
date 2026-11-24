@@ -738,6 +738,11 @@ func (cc *clientConn) readOptionalSecureRequestAndHandshakeResponse(ctx context.
 		if err != nil {
 			return err
 		}
+	case mysql.AuthTiDBHMACSM3Password:
+		resp.Auth, err = cc.authSM3(ctx, resp)
+		if err != nil {
+			return err
+		}
 	case mysql.AuthNativePassword:
 	case mysql.AuthSocket:
 	case mysql.AuthTiDBSessionToken:
@@ -784,6 +789,7 @@ func (cc *clientConn) handleAuthPlugin(ctx context.Context, resp *handshake.Resp
 		switch resp.AuthPlugin {
 		case mysql.AuthCachingSha2Password:
 		case mysql.AuthTiDBSM3Password:
+		case mysql.AuthTiDBHMACSM3Password:
 		case mysql.AuthNativePassword:
 		case mysql.AuthSocket:
 		case mysql.AuthTiDBSessionToken:
@@ -842,8 +848,10 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 	return bytes.Trim(data, "\x00"), nil
 }
 
-// authSM3 implements the tidb_sm3_password specific part of the protocol.
-// tidb_sm3_password is very similar to caching_sha2_password.
+// authSM3 implements the tidb_sm3_password and tidb_hmac_sm3_password
+// specific part of the protocol. Both are very similar to
+// caching_sha2_password: the server always requests full (cleartext)
+// authentication, which must travel over TLS.
 func (cc *clientConn) authSM3(ctx context.Context, resp handshake.Response41) ([]byte, error) {
 	// If no password is specified, we don't send the FastAuthFail to do the full authentication
 	// as that doesn't make sense without a password and confuses the client.

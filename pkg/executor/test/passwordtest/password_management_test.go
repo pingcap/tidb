@@ -16,6 +16,7 @@ package passwordtest
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/json"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -32,12 +34,34 @@ import (
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto/keytest"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/stretchr/testify/require"
 )
 
+// useSMCryptoPasswordBackend installs the software SM crypto backend with an
+// in-memory keyring so tidb_hmac_sm3_password accounts can be managed. The
+// store must already be created; existing privilege rows are signed exactly
+// like node startup does when the backend is enabled.
+func useSMCryptoPasswordBackend(t *testing.T, store kv.Storage) {
+	original := *config.GetGlobalConfig()
+	t.Cleanup(func() {
+		config.StoreGlobalConfig(&original)
+		smcrypto.SetStore(nil)
+	})
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Security.SMCrypto.Backend = config.SMCryptoBackendSoftware
+		c.Security.SMCrypto.AutoCreate = true
+	})
+	smcrypto.SetStore(&keytest.Store{})
+	root := testkit.NewTestKit(t, store)
+	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor()))
+}
+
 func TestValidatePassword(t *testing.T) {
 	store := testkit.CreateMockStore(t)
+	useSMCryptoPasswordBackend(t, store)
 	tk := testkit.NewTestKit(t, store)
 	subtk := testkit.NewTestKit(t, store)
 	err := tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil)
@@ -47,7 +71,7 @@ func TestValidatePassword(t *testing.T) {
 	err = subtk.Session().Auth(&auth.UserIdentity{Hostname: "localhost"}, nil, nil, nil)
 	require.NoError(t, err)
 
-	authPlugins := []string{mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password}
+	authPlugins := []string{mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthTiDBHMACSM3Password}
 	tk.MustQuery("SELECT @@global.validate_password.enable").Check(testkit.Rows("0"))
 	tk.MustExec("SET GLOBAL validate_password.enable = 1")
 	tk.MustQuery("SELECT @@global.validate_password.enable").Check(testkit.Rows("1"))
@@ -1156,4 +1180,36 @@ type metadata struct {
 type userAttributes struct {
 	PasswordLocking passwordLocking `json:"Password_locking"`
 	Metadata        metadata        `json:"metadata"`
+}
+
+func TestHMACSM3PasswordLifecycle(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	useSMCryptoPasswordBackend(t, store)
+	rootTK := testkit.NewTestKit(t, store)
+	require.NoError(t, rootTK.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+
+	rootTK.MustExec("CREATE USER 'hmacu'@'%' IDENTIFIED WITH tidb_hmac_sm3_password BY 'Ue7@11111'")
+	rootTK.MustQuery("SELECT plugin FROM mysql.user WHERE user='hmacu' AND host='%'").
+		Check(testkit.Rows(mysql.AuthTiDBHMACSM3Password))
+	stored, ok := rootTK.MustQuery("SELECT authentication_string FROM mysql.user WHERE user='hmacu' AND host='%'").Rows()[0][0].(string)
+	require.True(t, ok)
+	require.True(t, strings.HasPrefix(stored, "$H1$"), stored)
+	require.True(t, auth.ValidHMACSM3PasswordHash(stored))
+
+	// Login with the correct clear password and reject a wrong one.
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "hmacu", Hostname: "%"}, []byte("Ue7@11111"), nil, nil))
+	err := tk.Session().Auth(&auth.UserIdentity{Username: "hmacu", Hostname: "%"}, []byte("wrong"), nil, nil)
+	require.ErrorContains(t, err, "Access denied for user 'hmacu'@'%' (using password: YES)")
+
+	// SET PASSWORD re-hashes with the account plugin and login follows.
+	tk.MustExec("SET PASSWORD = 'Ve8@22222'")
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "hmacu", Hostname: "%"}, []byte("Ve8@22222"), nil, nil))
+
+	// ALTER USER migrates the account and prunes nothing silently: the new
+	// hash differs from the previous one and the old password stops working.
+	rootTK.MustExec("ALTER USER 'hmacu'@'%' IDENTIFIED WITH tidb_hmac_sm3_password BY 'Xf9@33333'")
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "hmacu", Hostname: "%"}, []byte("Xf9@33333"), nil, nil))
+	err = tk.Session().Auth(&auth.UserIdentity{Username: "hmacu", Hostname: "%"}, []byte("Ve8@22222"), nil, nil)
+	require.ErrorContains(t, err, "Access denied for user 'hmacu'@'%' (using password: YES)")
 }

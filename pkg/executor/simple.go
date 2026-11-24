@@ -67,6 +67,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	pwdValidator "github.com/pingcap/tidb/pkg/util/password-validation"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
@@ -1243,7 +1244,7 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		var pluginImpl *extension.AuthPlugin
 
 		switch authPlugin {
-		case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthSocket, mysql.AuthTiDBAuthToken, mysql.AuthLDAPSimple, mysql.AuthLDAPSASL:
+		case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthTiDBHMACSM3Password, mysql.AuthSocket, mysql.AuthTiDBAuthToken, mysql.AuthLDAPSimple, mysql.AuthLDAPSASL:
 		default:
 			found := false
 			if extensions, err := extension.GetExtensions(); err != nil {
@@ -1483,14 +1484,23 @@ func addHistoricalData(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, use
 	return nil
 }
 
-// checkPasswordsMatch used to compare whether the password encrypted with mysql.AuthCachingSha2Password or mysql.AuthTiDBSM3Password is repeated.
-func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) (bool, error) {
+// checkPasswordsMatch used to compare whether the password encrypted with mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password or mysql.AuthTiDBHMACSM3Password is repeated.
+func checkPasswordsMatch(ctx context.Context, rows []chunk.Row, oldPwd, authPlugin string) (bool, error) {
 	for _, row := range rows {
 		if !row.IsNull(0) {
 			pwd := row.GetString(0)
-			authok, err := auth.CheckHashingPassword([]byte(pwd), oldPwd, authPlugin)
+			var (
+				authok bool
+				err    error
+			)
+			switch authPlugin {
+			case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+				authok, err = auth.CheckHashingPassword([]byte(pwd), oldPwd, authPlugin)
+			case mysql.AuthTiDBHMACSM3Password:
+				authok, err = smcrypto.CheckAuthPassword(ctx, pwd, oldPwd)
+			}
 			if err != nil {
-				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(err))
+				logutil.BgLogger().Error("Failed to check password history match", zap.String("plugin", authPlugin), zap.Error(err))
 				return false, err
 			}
 			if authok {
@@ -1547,7 +1557,7 @@ func fullRecordCheck(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, userD
 			return true, nil
 		}
 		return false, nil
-	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthTiDBHMACSM3Password:
 		sql := new(strings.Builder)
 		sqlescape.MustFormatSQL(sql, `SELECT Password FROM %n.%n WHERE User= %? AND Host= %? ;`, mysql.SystemDB, mysql.PasswordHistoryTable, userDetail.user, strings.ToLower(userDetail.host))
 		recordSet, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
@@ -1563,7 +1573,7 @@ func fullRecordCheck(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, userD
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(ctx, rows, userDetail.authString, authPlugin)
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -1595,7 +1605,7 @@ func checkPasswordHistoryRule(ctx context.Context, sqlExecutor sqlexec.SQLExecut
 			return false, nil
 		}
 		return true, nil
-	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthTiDBHMACSM3Password:
 		sql := new(strings.Builder)
 		checkRows := `SELECT Password FROM %n.%n WHERE User=%? AND Host=%? ORDER BY Password_timestamp DESC LIMIT `
 		checkRows = checkRows + strconv.FormatInt(passwordReuse.passwordHistory, 10)
@@ -1613,7 +1623,7 @@ func checkPasswordHistoryRule(ctx context.Context, sqlExecutor sqlexec.SQLExecut
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(ctx, rows, userDetail.authString, authPlugin)
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -1643,7 +1653,7 @@ func checkPasswordTimeRule(ctx context.Context, sqlExecutor sqlexec.SQLExecutor,
 		if rows[0].GetInt64(0) == 0 {
 			return true, nil
 		}
-	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthTiDBHMACSM3Password:
 		sql := new(strings.Builder)
 		sqlescape.MustFormatSQL(sql, `SELECT Password FROM %n.%n WHERE User=%? AND Host=%? AND Password_timestamp >= %?;`, mysql.SystemDB, mysql.PasswordHistoryTable, userDetail.user, strings.ToLower(userDetail.host), beforeDate)
 		recordSet, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
@@ -1659,7 +1669,7 @@ func checkPasswordTimeRule(ctx context.Context, sqlExecutor sqlexec.SQLExecutor,
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(ctx, rows, userDetail.authString, authPlugin)
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -1927,7 +1937,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			authPlugins := extensions.GetAuthPlugins()
 			var authPluginImpl *extension.AuthPlugin
 			switch spec.AuthOpt.AuthPlugin {
-			case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthSocket, mysql.AuthLDAPSimple, mysql.AuthLDAPSASL, "":
+			case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password, mysql.AuthTiDBHMACSM3Password, mysql.AuthSocket, mysql.AuthLDAPSimple, mysql.AuthLDAPSASL, "":
 				authTokenOptionHandler = noNeedAuthTokenOptions
 			case mysql.AuthTiDBAuthToken:
 				if authTokenOptionHandler != OptionalAuthTokenOptions {
@@ -2667,6 +2677,11 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 	switch authplugin {
 	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
 		pwd = auth.NewHashPassword(s.Password, authplugin)
+	case mysql.AuthTiDBHMACSM3Password:
+		pwd, err = smcrypto.NewAuthPassword(ctx, s.Password)
+		if err != nil {
+			return err
+		}
 	case mysql.AuthSocket:
 		e.Ctx().GetSessionVars().StmtCtx.AppendNote(exeerrors.ErrSetPasswordAuthPlugin.FastGenByArgs(u, h))
 		pwd = ""
