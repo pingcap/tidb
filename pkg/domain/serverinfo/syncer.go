@@ -380,7 +380,7 @@ func (s *Syncer) RevokeSession() {
 }
 
 // ServerInfoSyncLoop syncs the server information periodically.
-func (s *Syncer) ServerInfoSyncLoop(store tidbkv.Storage, exitCh chan struct{}) {
+func (s *Syncer) ServerInfoSyncLoop(ctx context.Context, store tidbkv.Storage, exitCh chan struct{}) {
 	defer func() {
 		logutil.BgLogger().Info("server info sync loop exited.")
 	}()
@@ -399,7 +399,7 @@ func (s *Syncer) ServerInfoSyncLoop(store tidbkv.Storage, exitCh chan struct{}) 
 				return
 			}
 			logutil.BgLogger().Info("server info syncer need to restart")
-			if err := s.Restart(context.Background()); err != nil {
+			if err := s.Restart(ctx); err != nil {
 				logutil.BgLogger().Error("server info syncer restart failed", zap.Error(err))
 			} else {
 				logutil.BgLogger().Info("server info syncer restarted")
