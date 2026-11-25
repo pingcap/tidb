@@ -21,7 +21,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -100,17 +99,6 @@ func newTopNHelper(sample [][]byte, numTop uint32) *topNHelper {
 		}
 	}
 	slices.SortStableFunc(sorted, func(i, j dataCnt) int { return -cmp.Compare(i.cnt, j.cnt) })
-	failpoint.Inject("StabilizeV1AnalyzeTopN", func(val failpoint.Value) {
-		if val.(bool) {
-			// The earlier TopN entry will modify the CMSketch, therefore influence later TopN entry's row count.
-			// So we need to make the order here fully deterministic to make the stats from analyze ver1 stable.
-			// See (*SampleCollector).ExtractTopN(), which calls this function, for details
-			sort.SliceStable(sorted, func(i, j int) bool {
-				return sorted[i].cnt > sorted[j].cnt ||
-					(sorted[i].cnt == sorted[j].cnt && string(sorted[i].data) < string(sorted[j].data))
-			})
-		}
-	})
 
 	var (
 		sumTopN   uint64
@@ -289,23 +277,6 @@ func (c *CMSketch) queryHashValue(_ planctx.PlanContext, h1, h2 uint64) (result 
 		return c.defaultValue
 	}
 	return uint64(res)
-}
-
-// MergeCMSketch merges two CM Sketch.
-func (c *CMSketch) MergeCMSketch(rc *CMSketch) error {
-	if c == nil || rc == nil {
-		return nil
-	}
-	if c.depth != rc.depth || c.width != rc.width {
-		return errors.New("Dimensions of Count-Min Sketch should be the same")
-	}
-	c.count += rc.count
-	for i := range c.table {
-		for j := range c.table[i] {
-			c.table[i][j] += rc.table[i][j]
-		}
-	}
-	return nil
 }
 
 // CMSketchToProto converts CMSketch to its protobuf representation.
