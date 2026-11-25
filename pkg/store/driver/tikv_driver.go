@@ -29,6 +29,11 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
+<<<<<<< HEAD
+=======
+	metricscommon "github.com/pingcap/tidb/pkg/metrics/common"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+>>>>>>> 28be764dba4 (store: initialize PD client options from TiDB defaults (#72439))
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
@@ -247,6 +252,86 @@ func (d TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore kv
 	return store, nil
 }
 
+<<<<<<< HEAD
+=======
+type safePointKVSetup struct {
+	metaServiceInfo *metaservice.Info
+	pdAddrs         []string
+	groupAddrs      []string
+	spkv            *tikv.EtcdSafePointKV
+}
+
+func newSafePointKV(
+	pdCli pd.Client,
+	codec tikv.Codec,
+	tlsConfig *tls.Config,
+) (safePointKVSetup, error) {
+	metaServiceInfo, groupAddrs, err := metaservice.GetInfoAndGroupAddrs(
+		context.Background(), pdCli, codec.GetKeyspaceMeta())
+	if err != nil {
+		return safePointKVSetup{}, errors.Trace(err)
+	}
+	spkv, err := tikv.NewEtcdSafePointKV(groupAddrs, tlsConfig)
+	if err != nil {
+		return safePointKVSetup{}, errors.Trace(err)
+	}
+	return safePointKVSetup{
+		metaServiceInfo: metaServiceInfo,
+		pdAddrs:         metaServiceInfo.PDAddrs,
+		groupAddrs:      groupAddrs,
+		spkv:            spkv,
+	}, nil
+}
+
+func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
+	tsoBatchWaitInterval := time.Duration(float64(time.Millisecond) * vardef.DefTiDBTSOClientBatchMaxWaitTime)
+	tsoRPCConcurrency := vardef.TSOClientRPCModeToConcurrency(vardef.DefTiDBTSOClientRPCMode)
+	if tsoRPCConcurrency == 0 {
+		logutil.BgLogger().Warn("invalid TiDB default for PD client TSO RPC mode; using PD client default",
+			zap.String("variable", vardef.TiDBTSOClientRPCMode),
+			zap.String("value", vardef.DefTiDBTSOClientRPCMode))
+	}
+	opts := make([]opt.ClientOption, 0, 9)
+	opts = append(opts,
+		opt.ClientOption(func(o *opt.Option) {
+			if err := o.SetMaxTSOBatchWaitInterval(tsoBatchWaitInterval); err != nil {
+				logutil.BgLogger().Warn("invalid TiDB default for PD client TSO batch wait interval; using PD client default",
+					zap.String("variable", vardef.TiDBTSOClientBatchMaxWaitTime),
+					zap.Float64("value_ms", vardef.DefTiDBTSOClientBatchMaxWaitTime),
+					zap.Error(err))
+			}
+		}),
+		opt.ClientOption(func(o *opt.Option) {
+			o.SetEnableTSOFollowerProxy(vardef.DefTiDBEnableTSOFollowerProxy)
+		}),
+		opt.WithEnableFollowerHandle(vardef.DefPDEnableFollowerHandleRegion),
+	)
+	if tsoRPCConcurrency != 0 {
+		opts = append(opts, opt.ClientOption(func(o *opt.Option) {
+			o.SetTSOClientRPCConcurrency(tsoRPCConcurrency)
+		}))
+	}
+	opts = append(opts,
+		opt.WithEnableRouterClient(vardef.DefTiDBEnableBatchQueryRegion),
+		opt.WithGRPCDialOptions(
+			// keep the same with etcd, see
+			// https://github.com/etcd-io/etcd/blob/5704c6148d798ea444db26a966394406d8c10526/server/etcdserver/api/v3rpc/grpc.go#L34
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{
+				Time:    time.Duration(d.tikvConfig.GrpcKeepAliveTime) * time.Second,
+				Timeout: time.Duration(d.tikvConfig.GrpcKeepAliveTimeout) * time.Second,
+			}),
+		),
+		opt.WithCustomTimeoutOption(time.Duration(d.pdConfig.PDServerTimeout)*time.Second),
+		opt.WithForwardingOption(config.GetGlobalConfig().EnableForwarding),
+	)
+	if labels := metricscommon.GetConstLabels(); len(labels) > 0 {
+		opts = append(opts, opt.WithMetricsLabels(labels))
+	}
+	return opts
+}
+
+>>>>>>> 28be764dba4 (store: initialize PD client options from TiDB defaults (#72439))
 type tikvStore struct {
 	*tikv.KVStore
 	etcdAddrs []string
