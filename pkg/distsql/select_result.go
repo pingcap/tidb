@@ -469,7 +469,12 @@ func (r *selectResult) fetchRespWithIntermediateResults(ctx context.Context, int
 		// The store evaluated the expressions of the request: its warnings are
 		// recorded as the error context records those of evaluating them here.
 		for _, warning := range r.selectResp.Warnings {
-			r.ctx.ErrCtx.AppendWarning(dbterror.ClassTiKV.Synthesize(terror.ErrCode(warning.Code), warning.Msg))
+			class := dbterror.ClassTiKV
+			if r.label == "mpp" && warning.Code == errno.ErrDataTooLong {
+				// TiFlash uses the same warning as TiDB's virtual TEXT assignment.
+				class = dbterror.ClassTypes
+			}
+			r.ctx.ErrCtx.AppendWarning(class.Synthesize(terror.ErrCode(warning.Code), warning.Msg))
 		}
 
 		r.partialCount++
