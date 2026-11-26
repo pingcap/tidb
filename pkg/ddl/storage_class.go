@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -351,7 +352,7 @@ func checkStorageClassDef(def *model.StorageClassDef) error {
 		return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs(msg)
 	}
 
-	return nil
+	return checkStorageClassIntervalDef(def)
 }
 
 func setStorageClassForTable(tbInfo *model.TableInfo, tier string, transitions []model.StorageClassTransitRule) {
@@ -395,7 +396,7 @@ func BuildStorageClassForPartitions(
 	if settings == nil {
 		return nil
 	}
-	evaluator, err := newStorageClassPartitionEvaluator(tbInfo, partitions, settings)
+	evaluator, err := newStorageClassPartitionEvaluator(tbInfo, partitions, settings, storageClassIntervalNow())
 	if err != nil {
 		return err
 	}
@@ -415,34 +416,55 @@ func BuildStorageClassForPartitions(
 }
 
 // storageClassPartitionEvaluator decides partition storage classes without
-// modifying table metadata.
+// modifying table metadata. Interval cutoffs are computed once per table.
 type storageClassPartitionEvaluator struct {
 	tbInfo     *model.TableInfo
 	defs       []*model.StorageClassDef
 	defaultDef *model.StorageClassDef
+	// lessThanLiterals[i] is the 'less_than' literal of defs[i]; an interval is
+	// converted to the literal it stands for at the evaluation time.
+	lessThanLiterals []string
 }
 
 func newStorageClassPartitionEvaluator(
 	tbInfo *model.TableInfo,
 	partitions []model.PartitionDefinition,
 	settings *model.StorageClassSettings,
+	now time.Time,
 ) (*storageClassPartitionEvaluator, error) {
-	for _, def := range settings.Defs {
+	evaluator := &storageClassPartitionEvaluator{
+		tbInfo:           tbInfo,
+		defs:             settings.Defs,
+		defaultDef:       firstNoScopeStorageClassDef(settings.Defs),
+		lessThanLiterals: make([]string, len(settings.Defs)),
+	}
+	for i, def := range settings.Defs {
 		if err := checkStorageClassPartitionScope(tbInfo, partitions, def); err != nil {
 			return nil, err
 		}
+		if def.LessThan == nil {
+			continue
+		}
+		evaluator.lessThanLiterals[i] = *def.LessThan
+		interval, isInterval, err := parseStorageClassInterval(*def.LessThan)
+		if err != nil {
+			return nil, err
+		}
+		if !isInterval {
+			continue
+		}
+		evaluator.lessThanLiterals[i], err = convertStorageClassIntervalToLessThan(tbInfo, interval, now)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return &storageClassPartitionEvaluator{
-		tbInfo:     tbInfo,
-		defs:       settings.Defs,
-		defaultDef: firstNoScopeStorageClassDef(settings.Defs),
-	}, nil
+	return evaluator, nil
 }
 
 // matchingDef returns the first scoped definition matching the partition, then
 // the table-level default definition, or nil for the default tier.
 func (e *storageClassPartitionEvaluator) matchingDef(part *model.PartitionDefinition) (*model.StorageClassDef, error) {
-	for _, def := range e.defs {
+	for i, def := range e.defs {
 		if def.HasNoScopeDef() {
 			continue
 		}
@@ -452,7 +474,7 @@ func (e *storageClassPartitionEvaluator) matchingDef(part *model.PartitionDefini
 		}
 
 		if def.LessThan != nil {
-			matched, err := isPartitionMatchLessThan(e.tbInfo, part, *def.LessThan)
+			matched, err := isPartitionMatchLessThan(e.tbInfo, part, e.lessThanLiterals[i])
 			if err != nil {
 				return nil, err
 			}

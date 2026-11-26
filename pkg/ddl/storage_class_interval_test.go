@@ -15,11 +15,13 @@
 package ddl
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
@@ -130,6 +132,113 @@ func TestStorageClassIntervalPartitionKeys(t *testing.T) {
 		_, err := getStorageClassIntervalKeyKind(tbInfo)
 		require.ErrorContains(t, err, "'less_than' interval only supports", sql)
 	}
+}
+
+func evalStorageClassTiers(t *testing.T, tbInfo *model.TableInfo, storageClass string, now time.Time) map[string]string {
+	settings, err := BuildStorageClassSettingsFromJSON(json.RawMessage(storageClass))
+	require.NoError(t, err)
+	evaluator, err := newStorageClassPartitionEvaluator(tbInfo, tbInfo.Partition.Definitions, settings, now)
+	require.NoError(t, err)
+	tiers := make(map[string]string)
+	for i := range tbInfo.Partition.Definitions {
+		part := &tbInfo.Partition.Definitions[i]
+		def, err := evaluator.matchingDef(part)
+		require.NoError(t, err)
+		tier := model.StorageClassTierDefault
+		if def != nil {
+			tier = def.Tier
+		}
+		tiers[part.Name.L] = tier
+	}
+	return tiers
+}
+
+func TestStorageClassIntervalMatchesPartitions(t *testing.T) {
+	ctx := metabuild.NewContext()
+	// B4: evaluated at UTC 2026-10-31 18:00 (2026-11-01 02:00 at +08:00), so the
+	// cutoff is 2023-10-31 18:00 and p202311 does not match.
+	now := time.Date(2026, 10, 31, 18, 0, 0, 0, time.UTC)
+	const rule = `{"tier":"IA","less_than":"INTERVAL 3 YEAR"}`
+	ia, std := model.StorageClassTierIA, model.StorageClassTierStandard
+
+	cases := []struct {
+		create   string
+		expected map[string]string
+	}{
+		{
+			create: `create table t (dt date) partition by range columns (dt) (
+partition p202310 values less than ('2023-10-01'), partition p20231031 values less than ('2023-10-31'),
+partition p202311 values less than ('2023-11-01'), partition pmax values less than (maxvalue))`,
+			expected: map[string]string{"p202310": ia, "p20231031": ia, "p202311": std, "pmax": std},
+		},
+		{
+			create: `create table t (dt datetime) partition by range columns (dt) (
+partition p0 values less than ('2023-10-31 18:00:00'), partition p1 values less than ('2023-10-31 18:00:01'),
+partition pmax values less than (maxvalue))`,
+			expected: map[string]string{"p0": ia, "p1": std, "pmax": std},
+		},
+		{
+			create: `create table t (dt date) partition by range (to_days(dt)) (
+partition p202310 values less than (to_days('2023-10-31')), partition p202311 values less than (to_days('2023-11-01')),
+partition pmax values less than maxvalue)`,
+			expected: map[string]string{"p202310": ia, "p202311": std, "pmax": std},
+		},
+		{
+			create: `create table t (ts timestamp) partition by range (unix_timestamp(ts)) (
+partition p0 values less than (unix_timestamp('2023-10-31 18:00:00')), partition p1 values less than (unix_timestamp('2023-10-31 18:00:01')),
+partition pmax values less than maxvalue)`,
+			expected: map[string]string{"p0": ia, "p1": std, "pmax": std},
+		},
+		{
+			create: `create table t (dt datetime) partition by range (to_seconds(dt)) (
+partition p0 values less than (to_seconds('2023-10-31 18:00:00')), partition p1 values less than (to_seconds('2023-10-31 18:00:01')),
+partition pmax values less than maxvalue)`,
+			expected: map[string]string{"p0": ia, "p1": std, "pmax": std},
+		},
+		{
+			// Rows of p2023 run until 2024-01-01, after the cutoff.
+			create: `create table t (dt date) partition by range (year(dt)) (
+partition p2022 values less than (2023), partition p2023 values less than (2024),
+partition pmax values less than maxvalue)`,
+			expected: map[string]string{"p2022": ia, "p2023": std, "pmax": std},
+		},
+	}
+	for _, c := range cases {
+		tbInfo := buildStorageClassTableInfo(t, ctx, c.create)
+		require.Equal(t, c.expected, evalStorageClassTiers(t, tbInfo, rule, now), c.create)
+	}
+
+	// names_in and a literal less_than keep their position in the rule order.
+	tbInfo := buildStorageClassTableInfo(t, ctx, cases[0].create)
+	tiers := evalStorageClassTiers(t, tbInfo,
+		`[{"tier":"STANDARD","names_in":["p202310"]},{"tier":"IA","less_than":"INTERVAL 3 YEAR"},{"tier":"IA","less_than":"maxvalue"}]`, now)
+	require.Equal(t, map[string]string{"p202310": std, "p20231031": ia, "p202311": ia, "pmax": ia}, tiers)
+}
+
+func TestCheckStorageClassIntervalDef(t *testing.T) {
+	for _, storageClass := range []string{
+		`{"tier":"STANDARD","less_than":"INTERVAL 1 YEAR"}`,
+		`[{"tier":"IA"},{"tier":"STANDARD","less_than":"INTERVAL 1 YEAR"}]`,
+	} {
+		_, err := BuildStorageClassSettingsFromJSON(json.RawMessage(storageClass))
+		require.ErrorContains(t, err, "only supports tier 'IA'", storageClass)
+	}
+	_, err := BuildStorageClassSettingsFromJSON(json.RawMessage(
+		`{"tier":"IA","less_than":"INTERVAL 1 YEAR","transitions":[{"tier":"IA","after_days":1}]}`))
+	require.Error(t, err)
+	err = checkStorageClassIntervalDef(&model.StorageClassDef{
+		Tier: model.StorageClassTierIA, LessThan: new(string), Transitions: []model.StorageClassTransitRule{{Tier: "IA", AfterDays: 1}},
+	})
+	require.NoError(t, err)
+	lessThan := "INTERVAL 1 YEAR"
+	err = checkStorageClassIntervalDef(&model.StorageClassDef{
+		Tier: model.StorageClassTierIA, LessThan: &lessThan, Transitions: []model.StorageClassTransitRule{{Tier: "IA", AfterDays: 1}},
+	})
+	require.ErrorContains(t, err, "'transitions' together")
+	_, err = BuildStorageClassSettingsFromJSON(json.RawMessage(`{"tier":"ia","less_than":"interval 1 year"}`))
+	require.NoError(t, err)
+	_, err = BuildStorageClassSettingsFromJSON(json.RawMessage(`{"tier":"IA","less_than":"INTERVAL 1 HOUR"}`))
+	require.ErrorContains(t, err, "invalid 'less_than' interval")
 }
 
 func TestCheckStorageClassIntervalPartitionKey(t *testing.T) {
