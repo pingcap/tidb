@@ -69,6 +69,9 @@ func (tp Type) IsClusterTable() bool {
 var (
 	// ErrColumnCantNull is used for inserting null to a not null column.
 	ErrColumnCantNull = dbterror.ClassTable.NewStd(mysql.ErrBadNull)
+	// ErrColumnCantNullNotIgnored is ErrColumnCantNull for a column that has no zero value,
+	// a geometry column, which neither IGNORE nor the SQL mode turns into a warning.
+	ErrColumnCantNullNotIgnored = dbterror.ClassTable.NewStd(mysql.ErrBadNullNotIgnored)
 	// ErrUnknownColumn is returned when accessing an unknown column.
 	ErrUnknownColumn   = dbterror.ClassTable.NewStd(mysql.ErrBadField)
 	errDuplicateColumn = dbterror.ClassTable.NewStd(mysql.ErrFieldSpecifiedTwice)

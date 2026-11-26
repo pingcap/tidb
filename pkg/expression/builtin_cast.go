@@ -2618,6 +2618,9 @@ func BuildCastFunctionWithCheck(ctx BuildContext, expr Expression, tp *types.Fie
 		tp.DelFlag(mysql.NotNullFlag)
 	}
 	expr = TryPushCastIntoControlFunctionForHybridType(ctx, expr, tp)
+	if argType.GetType() == mysql.TypeGeometry && tp.GetType() != mysql.TypeGeometry {
+		expr = BuildGeometryToBareFunction(ctx, expr)
+	}
 	var fc functionClass
 	switch tp.EvalType() {
 	case types.ETInt:

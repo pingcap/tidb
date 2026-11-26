@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -583,6 +584,14 @@ func (w *encodeWorker) parserData2TableData(
 		}
 		row = append(row, d)
 	}
+	if w.valueTypes == nil {
+		// The fields read from the file come first, and hold a geometry in MySQL's binary
+		// format. The values of the SET clause follow, typed by their expressions.
+		w.valueTypes = make([]*types.FieldType, len(row)-len(w.colAssignExprs), len(row))
+		for _, expr := range w.colAssignExprs {
+			w.valueTypes = append(w.valueTypes, expr.GetType(w.Ctx().GetExprCtx().GetEvalCtx()))
+		}
+	}
 
 	// a new row buffer will be allocated in getRow
 	newRow, err := w.getRow(ctx, row)
@@ -596,6 +605,16 @@ func (w *encodeWorker) parserData2TableData(
 		if dbterror.ErrInvalidAutoRandom.Equal(err) {
 			return nil, err
 		}
+		// A value that is no geometry of its column is an error whatever the SQL mode
+		// and IGNORE, as in MySQL, and so are NULL and no value for a NOT NULL geometry
+		// column, which has no zero value. LOAD DATA is not restrictive here, so
+		// setNonRestrictiveFlags has made ErrGroupBadNull and ErrGroupNoDefault warnings:
+		// table.Column.HandleBadNull returns ErrWarnNullToNotnull only for a geometry
+		// column, which it exempts, and InsertValues.handleErr returns ErrNoDefaultValue
+		// only for one; isGeometryNoDefault checks the latter.
+		if table.IsGeometryValueError(err) || table.ErrWarnNullToNotnull.Equal(err) || w.isGeometryNoDefault(err) {
+			return nil, err
+		}
 		w.handleWarning(err)
 		logutil.Logger(ctx).Error("failed to get row", zap.Error(err))
 		// TODO: shall we ignore this row? Returning nil will make the caller panic.
@@ -603,6 +622,24 @@ func (w *encodeWorker) parserData2TableData(
 	}
 
 	return newRow, nil
+}
+
+// isGeometryNoDefault reports whether err is ERROR 1364 for a geometry column. Only a
+// NOT NULL column without a default that the statement gives no value raises it, and in
+// LOAD DATA it is an error only for a geometry column, which has no zero value: any other
+// column gets a warning and its zero value. So the error is a geometry column's if the
+// statement leaves out such a column.
+func (w *encodeWorker) isGeometryNoDefault(err error) bool {
+	if !table.ErrNoDefaultValue.Equal(err) {
+		return false
+	}
+	for _, col := range w.Table.Cols() {
+		if col.GetType() == mysql.TypeGeometry && mysql.HasNotNullFlag(col.GetFlag()) && !col.DefaultIsExpr &&
+			!slices.ContainsFunc(w.insertColumns, func(c *table.Column) bool { return c.ID == col.ID }) {
+			return true
+		}
+	}
+	return false
 }
 
 // commitWorker is a sub-worker of LoadDataWorker that dedicated to commit data.

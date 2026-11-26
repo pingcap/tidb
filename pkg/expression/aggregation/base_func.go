@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -43,6 +44,19 @@ type baseFuncDesc struct {
 
 func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression.Expression) (baseFuncDesc, error) {
 	b := baseFuncDesc{Name: strings.ToLower(name), Args: args}
+	if err := b.TypeInfer(ctx); err != nil {
+		return b, err
+	}
+	// An aggregate that does not return a geometry, such as GROUP_CONCAT, sees a GEOMETRY
+	// argument as bytes: the bare value. COUNT does not look at the bytes.
+	if b.RetTp.GetType() == mysql.TypeGeometry || b.Name == ast.AggFuncCount || b.Name == ast.AggFuncApproxCountDistinct {
+		return b, nil
+	}
+	wrapped := slices.Clone(args)
+	if !expression.WrapGeometryArgs(ctx, b.Name, wrapped) {
+		return b, nil
+	}
+	b = baseFuncDesc{Name: b.Name, Args: wrapped}
 	err := b.TypeInfer(ctx)
 	return b, err
 }

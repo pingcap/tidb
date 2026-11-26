@@ -15,6 +15,7 @@
 package geosrs
 
 import (
+	"errors"
 	"math"
 	"testing"
 
@@ -27,5 +28,24 @@ func TestSupported(t *testing.T) {
 	// 3857 is in MySQL's catalog but not in TiDB's.
 	for _, srid := range []uint32{1, 3857, 4269, 4325, 4327, math.MaxUint32} {
 		require.False(t, Supported(srid), "SRID %d", srid)
+	}
+}
+
+func TestCheckEnvelope(t *testing.T) {
+	require.NoError(t, CheckEnvelope(SRID4326, -180, -90, 180, 90))
+	for _, c := range []struct {
+		minX, minY, maxX, maxY float64
+		want                   RangeError
+	}{
+		{0, -91, 0, 100, RangeError{Latitude: true, Value: -91}},
+		{0, 0, 0, 100, RangeError{Latitude: true, Value: 100}},
+		{-181, 0, 181, 0, RangeError{Value: -181}},
+		{0, 0, 181, 0, RangeError{Value: 181}},
+	} {
+		err := CheckEnvelope(SRID4326, c.minX, c.minY, c.maxX, c.maxY)
+		var re *RangeError
+		require.True(t, errors.As(err, &re), "%v: %v", c, err)
+		require.Equal(t, c.want, *re)
+		require.NoError(t, CheckEnvelope(SRID0, c.minX, c.minY, c.maxX, c.maxY))
 	}
 }

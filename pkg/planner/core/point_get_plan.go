@@ -1309,11 +1309,15 @@ func buildOrderedList(ctx base.PlanContext, plan base.Plan, list []*ast.Assignme
 		// This applies to more than integer columns. Unsigned decimal/real also uses the
 		// CAST path which treats negative inputs as uint64 (e.g. -1 -> 1844...),
 		// diverging from assignment semantics.
+		//
+		// Geometry targets are not CAST either: the CAST would type a value in MySQL's
+		// binary format as GEOMETRY without converting it, and the executor decides that
+		// conversion from the type of the value (table.CastGeometryValue).
 		isUnsignedNumericTarget := mysql.HasUnsignedFlag(castToTP.GetFlag()) &&
 			(castToTP.EvalType() == types.ETInt ||
 				castToTP.EvalType() == types.ETDecimal ||
 				castToTP.EvalType() == types.ETReal)
-		if !isUnsignedNumericTarget {
+		if !isUnsignedNumericTarget && castToTP.GetType() != mysql.TypeGeometry {
 			expr = expression.BuildCastFunction(ctx.GetExprCtx(), expr, castToTP)
 		}
 		if allAssignmentsAreConstant {
