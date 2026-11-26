@@ -424,6 +424,7 @@ type storageClassPartitionEvaluator struct {
 	// lessThanLiterals[i] is the 'less_than' literal of defs[i]; an interval is
 	// converted to the literal it stands for at the evaluation time.
 	lessThanLiterals []string
+	hasInterval      bool
 }
 
 func newStorageClassPartitionEvaluator(
@@ -457,6 +458,7 @@ func newStorageClassPartitionEvaluator(
 		if err != nil {
 			return nil, err
 		}
+		evaluator.hasInterval = true
 	}
 	return evaluator, nil
 }
