@@ -22,6 +22,7 @@ import (
 	"path"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/tidb/br/pkg/mock/mocklocal"
@@ -149,6 +150,100 @@ func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
 	logEntries := observedLogs.FilterMessage("cleanup all local engines failed").All()
 	require.Len(t, logEntries, 1)
 	require.Contains(t, logEntries[0].ContextMap()["error"], "injected finishWrite error")
+
+	// Partial open failure (e.g. PD GetTS error) rolls back the engine and releases
+	// the Pebble lock without blocking CleanupAllLocalEngines or subsequent retries.
+	partialID := uuid.New()
+	healthyID := uuid.New()
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, healthyID))
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
+	require.ErrorContains(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, partialID), "pd get ts failed")
+	_, ok = em.engines.Load(partialID)
+	require.False(t, ok)
+
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, partialID))
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	t.Run("concurrent open rollback preserves later open directories", func(t *testing.T) {
+		sameID := uuid.New()
+		secondDone := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			secondErr error
+		)
+
+		firstCall := storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
+		storeHelper.EXPECT().GetTS(gomock.Any()).After(firstCall).Return(int64(1), int64(0), nil)
+
+		em.beforeOpenRollbackCleanupForTest = func(id uuid.UUID) {
+			if id != sameID {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer close(secondDone)
+				secondErr = em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, sameID)
+			}()
+			require.Eventually(t, func() bool {
+				select {
+				case <-secondDone:
+					return true
+				default:
+				}
+				em.uuidLocksMu.Lock()
+				defer em.uuidLocksMu.Unlock()
+				entry := em.uuidLocks[sameID]
+				return entry != nil && entry.refs >= 2
+			}, 5*time.Second, time.Millisecond)
+		}
+		t.Cleanup(func() {
+			em.beforeOpenRollbackCleanupForTest = nil
+		})
+
+		firstErr := em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, sameID)
+		wg.Wait()
+
+		require.ErrorContains(t, firstErr, "pd get ts failed")
+		require.NoError(t, secondErr)
+		_, ok := em.engines.Load(sameID)
+		require.True(t, ok)
+		require.DirExists(t, path.Join(backendConfig.LocalStoreDir, sameID.String()))
+		require.DirExists(t, engineSSTDir(backendConfig.LocalStoreDir, sameID))
+		require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, sameID))
+		require.NoError(t, em.cleanupEngine(ctx, sameID))
+		em.uuidLocksMu.Lock()
+		require.Empty(t, em.uuidLocks)
+		em.uuidLocksMu.Unlock()
+	})
+
+	t.Run("GetTS failure rollback preserves pre-existing KeepSortDir SST directory", func(t *testing.T) {
+		keepSSTID := uuid.New()
+		sstDir := engineSSTDir(backendConfig.LocalStoreDir, keepSSTID)
+		require.NoError(t, os.MkdirAll(sstDir, 0o750))
+		sentinelSST := path.Join(sstDir, "existing.sst")
+		require.NoError(t, os.WriteFile(sentinelSST, []byte("sst"), 0o600))
+		t.Cleanup(func() {
+			_ = os.RemoveAll(sstDir)
+		})
+
+		storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
+		err := em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, keepSSTID)
+		require.ErrorContains(t, err, "pd get ts failed")
+		require.NoDirExists(t, path.Join(backendConfig.LocalStoreDir, keepSSTID.String()))
+		require.FileExists(t, sentinelSST)
+		require.NoError(t, os.RemoveAll(sstDir))
+	})
+
+	var nilBackend *Backend
+	nilBackend.CleanupAllLocalEngines(ctx)
+	(&Backend{}).CleanupAllLocalEngines(ctx)
 
 	em.close()
 }
