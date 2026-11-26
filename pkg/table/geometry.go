@@ -24,20 +24,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 )
 
-// CastGeometryValue prepares val, a value a statement or a file gives for the column col,
-// ahead of CastValue. For a geometry column it returns the stored value, after checking
-// that val is a geometry of the column's subtype and SRID; for any other column it strips
-// the version byte off a GEOMETRY-typed value, so the column gets the bare value.
-//
-// srcType is the type of the expression val comes from, nil for a field read from a file.
-// A GEOMETRY-typed value is already stored; anything else is a bare value from a client,
-// checked by geocodec.ParseColumnValue, and on a geographic SRS its coordinates must be
-// in range.
-//
-// A value that is not a valid geometry of the column's subtype is ERROR 1416, and one of
-// another SRID than the column's is ERROR 3643, as in MySQL. Neither depends on the SQL
-// mode or IGNORE, also as in MySQL, so callers return them as they are; see
-// IsGeometryValueError.
+// CastGeometryValue converts val for col ahead of CastValue: into the stored format for a
+// geometry column, checked against its subtype and 4326's range (1416) and SRID (3643);
+// into the bare value for another column. srcType is val's type, nil for a field read
+// from a file; a value not typed GEOMETRY is a bare value from a client.
 func CastGeometryValue(val types.Datum, srcType *types.FieldType, col *model.ColumnInfo) (types.Datum, error) {
 	fromGeometry := srcType != nil && srcType.GetType() == mysql.TypeGeometry
 	if val.IsNull() || col.GetType() != mysql.TypeGeometry && !fromGeometry {
@@ -83,10 +73,8 @@ func CastGeometryValue(val types.Datum, srcType *types.FieldType, col *model.Col
 	return types.NewBytesDatum(geocodec.BareToStored(bare)), nil
 }
 
-// CastGeometryExprValue is CastGeometryValue for val, the value of expr. It asks expr
-// for its type only when the type can matter, since the type of a prepared-statement
-// parameter is built anew on every call, which INSERT and UPDATE would otherwise pay for
-// every value of every row.
+// CastGeometryExprValue is CastGeometryValue for the value of expr. It skips expr's type
+// where it cannot matter, since a parameter's type is built anew on every call.
 func CastGeometryExprValue(ctx expression.EvalContext, val types.Datum, expr expression.Expression, col *model.ColumnInfo) (types.Datum, error) {
 	if col.GetType() != mysql.TypeGeometry && !isGeometryExpr(ctx, expr) {
 		return val, nil
@@ -94,8 +82,7 @@ func CastGeometryExprValue(ctx expression.EvalContext, val types.Datum, expr exp
 	return CastGeometryValue(val, expr.GetType(ctx), col)
 }
 
-// isGeometryExpr reports whether expr is typed GEOMETRY. A prepared-statement parameter
-// never is.
+// isGeometryExpr is false for a parameter, which is never typed GEOMETRY.
 func isGeometryExpr(ctx expression.EvalContext, expr expression.Expression) bool {
 	if c, ok := expr.(*expression.Constant); ok && c.ParamMarker != nil {
 		return false
@@ -103,16 +90,13 @@ func isGeometryExpr(ctx expression.EvalContext, expr expression.Expression) bool
 	return expr.GetType(ctx).GetType() == mysql.TypeGeometry
 }
 
-// IsGeometryValueError reports whether err is an error CastGeometryValue returns for a
-// value that is no geometry of its column, which neither the SQL mode nor IGNORE turns
-// into a warning.
+// IsGeometryValueError reports whether err is CastGeometryValue's 1416 or 3643, which the
+// SQL mode and IGNORE leave errors, as in MySQL.
 func IsGeometryValueError(err error) bool {
 	return types.ErrCantCreateGeometryObject.Equal(err) || types.ErrWrongSRIDForColumn.Equal(err)
 }
 
-// geometryTypeFits reports whether a geometry of type typ can be stored in a column of
-// subtype colType. GEOMETRY takes any type, GEOMETRYCOLLECTION also takes the MULTI*
-// types, and every other subtype takes only its own type, as in MySQL.
+// geometryTypeFits follows MySQL: GEOMETRYCOLLECTION also takes the MULTI* types.
 func geometryTypeFits(colType field_types.GeometryType, typ geocodec.Type) bool {
 	switch colType {
 	case field_types.GeomGeometry:

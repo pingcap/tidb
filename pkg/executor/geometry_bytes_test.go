@@ -20,14 +20,13 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 )
 
-// TestGeometryBytes is the shared acceptance test of decision 76's prototypes A and B:
-// whatever TiDB holds in memory, every path that shows a geometry as bytes shows the bare
-// value (MySQL's bytes for a 2D value), on every read path.
+// TestGeometryBytes checks that a geometry used as bytes is its bare value, on every read
+// path.
 func TestGeometryBytes(t *testing.T) {
 	const (
 		// POINT(1 2) at SRID 0: MySQL's bytes.
 		p = "000000000101000000000000000000F03F0000000000000040"
-		// POINT Z(1 2 3) at SRID 4326: the bare value extends MySQL's format.
+		// POINT Z(1 2 3) at SRID 4326.
 		z = "E61000000101000080000000000000F03F00000000000000400000000000000840"
 	)
 	store := testkit.CreateMockStore(t)
@@ -57,8 +56,7 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustExec("update g set g = unhex(hex(g)) where id = 2")
 	tk.MustQuery("select hex(g) from g where id = 2").Check(testkit.Rows(z))
 
-	// A geometry written into a BLOB column holds the bare value: by UPDATE, by INSERT ...
-	// SELECT, and through a user variable.
+	// Into a BLOB column and a user variable.
 	tk.MustExec("update g set b = g")
 	tk.MustQuery("select hex(b) from g where id = 1").Check(testkit.Rows(p))
 	tk.MustExec("insert into g (id, b) select 10 + id, g from g where id <= 2")
@@ -66,7 +64,7 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustExec("set @v = (select g from g where id = 1)")
 	tk.MustQuery("select hex(@v)").Check(testkit.Rows(p))
 
-	// Order, group and distinct: SRID first, as MySQL.
+	// SRID first, as in MySQL.
 	tk.MustQuery("select id from g where id <= 2 order by g").Check(testkit.Rows("1", "2"))
 	tk.MustQuery("select count(distinct g) from g where id <= 2").Check(testkit.Rows("2"))
 	tk.MustQuery("select hex(g), count(*) from g where id <= 2 group by g order by g").Check(testkit.Rows(p+" 1", z+" 1"))

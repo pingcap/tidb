@@ -58,8 +58,7 @@ func TestCastGeometryValue(t *testing.T) {
 	geometryType := &anyGeometry.FieldType
 	blobType := types.NewFieldType(mysql.TypeBlob)
 
-	// The bare value, MySQL's binary format as MySQL 9.7.2 returns each value for a bare
-	// SELECT, and the stored format: the version byte and the bare value.
+	// Bare values as MySQL 9.7.2 returns them, and their stored values.
 	const (
 		point0       = "000000000101000000000000000000F03F0000000000000040"
 		storedPoint0 = "01" + point0
@@ -80,23 +79,19 @@ func TestCastGeometryValue(t *testing.T) {
 			got, err := CastGeometryValue(types.NewBytesDatum(mustUnhex(t, c.mysqlHex)), srcType, c.col)
 			require.NoError(t, err)
 			require.Equal(t, mustUnhex(t, c.storedHex), got.GetBytes())
-			// A stored value is checked by its header and returned as it is.
 			again, err := CastGeometryValue(got, geometryType, c.col)
 			require.NoError(t, err)
 			require.Equal(t, got.GetBytes(), again.GetBytes())
-			// CastValue takes the stored value unchanged.
 			casted, err := CastColumnValue(mock.NewContext(), got, c.col, false, false)
 			require.NoError(t, err)
 			require.Equal(t, got.GetBytes(), casted.GetBytes())
 		}
 	}
 
-	// A string literal holds the same bytes.
 	got, err := CastGeometryValue(types.NewStringDatum(string(mustUnhex(t, point0))), nil, anyGeometry)
 	require.NoError(t, err)
 	require.Equal(t, mustUnhex(t, storedPoint0), got.GetBytes())
 
-	// NULL and a column of another type are left alone.
 	got, err = CastGeometryValue(types.Datum{}, nil, anyGeometry)
 	require.NoError(t, err)
 	require.True(t, got.IsNull())
@@ -105,8 +100,7 @@ func TestCastGeometryValue(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte{1, 2}, got.GetBytes())
 
-	// Each subtype takes only its own type, GEOMETRYCOLLECTION also takes the MULTI*
-	// types, and GEOMETRY takes them all, as in MySQL 9.7.2.
+	// As in MySQL 9.7.2.
 	values := []struct {
 		typ      field_types.GeometryType
 		mysqlHex string
@@ -143,8 +137,7 @@ func TestCastGeometryValue(t *testing.T) {
 		}
 	}
 
-	// A geometry of another SRID than the column's is 3643. The SRID attribute 0 counts,
-	// and the SRID is checked before the coordinates are.
+	// SRID 0 is an attribute too, and the SRID is checked before the coordinates.
 	for _, c := range []struct {
 		mysqlHex  string
 		srid      uint32
@@ -166,8 +159,7 @@ func TestCastGeometryValue(t *testing.T) {
 		require.True(t, types.ErrWrongSRIDForColumn.Equal(err), "%v", err)
 	}
 
-	// On 4326 a latitude is within [-90, 90] and a longitude within [-180, 180]. An SRID
-	// outside the catalog is stored as it is, without a range check.
+	// No range check outside the catalog.
 	for _, ok := range []string{
 		"E6100000010100000000000000008066C000000000008056C0", // longitude -180, latitude -90
 		"E6100000010100000000000000008066400000000000805640", // longitude 180, latitude 90
@@ -177,8 +169,8 @@ func TestCastGeometryValue(t *testing.T) {
 		require.NoError(t, err, ok)
 	}
 
-	// Anything that is not a valid MySQL value is 1416, as MySQL 9.7.2 returns for each of
-	// these except NaN, infinite and out-of-range coordinates, which MySQL stores.
+	// As in MySQL 9.7.2, except that MySQL stores NaN, infinite and out-of-range
+	// coordinates.
 	for _, bad := range []string{
 		"",
 		"00000000",
@@ -189,10 +181,9 @@ func TestCastGeometryValue(t *testing.T) {
 		"000000000101000000000000000000F07F0000000000000040", // infinity
 		"E6100000010100000000000000000000400000000000005940", // latitude 100 at 4326
 		"E610000001010000000000000000006940000000000000F03F", // longitude 200 at 4326
-		// Latitude 100 at 4326 in an interior ring only, which MySQL 9.7.2's functions
-		// reject too (ERROR 3617).
+		// Latitude 100 in an interior ring only; MySQL 9.7.2's functions raise 3617.
 		"E61000000103000000020000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000040000009A9999999999C93F9A9999999999C93F9A9999999999C93F00000000000059409A9999999999D93F9A9999999999D93F9A9999999999C93F9A9999999999C93F",
-		// A linestring of one point and a polygon ring of three, as MySQL 9.7.2 rejects them.
+		// A linestring of one point and a ring of three.
 		"0000000001020000000100000000000000000000000000000000000000",
 		"00000000010300000001000000030000000000000000000000000000000000000000000000000000F03F00000000000000000000000000000000",
 	} {
@@ -203,11 +194,10 @@ func TestCastGeometryValue(t *testing.T) {
 		_, err := CastGeometryValue(bad, nil, anyGeometry)
 		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v: %v", bad, err)
 	}
-	// MySQL's format is not a stored value.
+	// A bare value typed GEOMETRY is not a stored value.
 	_, err = CastGeometryValue(types.NewBytesDatum(mustUnhex(t, point0)), geometryType, anyGeometry)
 	require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 
-	// The bare value also holds what MySQL's format cannot: Z, M and empty geometries.
 	for _, bare := range []string{
 		"E61000000101000080000000000000F03F00000000000000400000000000000840", // POINT Z(1 2 3) at 4326
 		"00000000010200000000000000",                                         // LINESTRING EMPTY
@@ -216,20 +206,16 @@ func TestCastGeometryValue(t *testing.T) {
 		require.NoError(t, err, bare)
 		require.Equal(t, geocodec.BareToStored(mustUnhex(t, bare)), got.GetBytes())
 	}
-	// Bytes in the stored format are not a bare value.
 	for _, srcType := range []*types.FieldType{nil, blobType} {
 		_, err = CastGeometryValue(types.NewBytesDatum(mustUnhex(t, storedPoint0)), srcType, anyGeometry)
 		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 	}
 
-	// A GEOMETRY value written into another column is the bare value.
 	got, err = CastGeometryValue(types.NewBytesDatum(mustUnhex(t, storedPoint0)), geometryType, blobCol)
 	require.NoError(t, err)
 	require.Equal(t, mustUnhex(t, point0), got.GetBytes())
 
-	// For the value of an expression, the expression's type is asked for once, to tell a
-	// GEOMETRY value, and never for a prepared-statement parameter, which builds its type
-	// on every call.
+	// GetType is called once, and never for a parameter.
 	expr := &typeCounter{Constant: &expression.Constant{Value: types.NewBytesDatum(mustUnhex(t, point0)), RetType: blobType}}
 	evalCtx := mock.NewContext().GetExprCtx().GetEvalCtx()
 	got, err = CastGeometryExprValue(evalCtx, expr.Value, expr, blobCol)
@@ -246,7 +232,7 @@ func TestCastGeometryValue(t *testing.T) {
 	require.Equal(t, mustUnhex(t, point0), got.GetBytes())
 }
 
-// typeCounter is an expression that counts the calls of GetType.
+// typeCounter counts the calls of GetType.
 type typeCounter struct {
 	*expression.Constant
 	calls int

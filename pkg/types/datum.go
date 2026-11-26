@@ -1040,8 +1040,7 @@ func (d *Datum) ConvertTo(ctx Context, target *FieldType) (Datum, error) {
 		return d.convertToFloat(ctx, target)
 	case mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob,
 		mysql.TypeString, mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeGeometry:
-		// A geometry value is a binary string, in the stored format once it reaches its
-		// column: see table.CastGeometryValue.
+		// Kept as bytes; table.CastGeometryValue checks them for a geometry column.
 		return d.convertToString(ctx, target)
 	case mysql.TypeTimestamp:
 		return d.convertToMysqlTimestamp(ctx, target)

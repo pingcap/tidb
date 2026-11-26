@@ -103,10 +103,8 @@ var (
 	ErrTimestampInDSTTransition = dbterror.ClassExecutor.NewStd(mysql.ErrTimeStampInDSTTransition)
 	// ErrSRSNotFound is returned when an SRID is not in the spatial reference system catalog.
 	ErrSRSNotFound = dbterror.ClassTypes.NewStd(mysql.ErrSRSNotFound)
-	// ErrCantCreateGeometryObject is returned when a value stored into a geometry column is
-	// not a valid geometry of the column's subtype.
+	// ErrCantCreateGeometryObject is error 1416: not a geometry of the column's subtype.
 	ErrCantCreateGeometryObject = dbterror.ClassTypes.NewStd(mysql.ErrCantCreateGeometryObject)
-	// ErrWrongSRIDForColumn is returned when the SRID of a geometry differs from the SRID
-	// attribute of the column it is stored into.
+	// ErrWrongSRIDForColumn is error 3643: the geometry's SRID differs from the column's.
 	ErrWrongSRIDForColumn = dbterror.ClassTypes.NewStd(mysql.ErrWrongSRIDForColumn)
 )

@@ -850,9 +850,8 @@ func TestInsertNullIntoNotNullGenerated(t *testing.T) {
 	tk.MustQuery(`select * from t3`).Check(testkit.Rows())
 }
 
-// geometryRows runs a query and returns its rows with each value in upper-case hex, NULL
-// as <nil>. For a geometry column that is the stored value, the version byte and EWKB,
-// as the chunk holds it, independent of what a client receives or what HEX() shows.
+// geometryRows gives each value in upper-case hex: for a geometry column, the stored value
+// the chunk holds.
 func geometryRows(tk *testkit.TestKit, sql string, args ...any) []string {
 	rows := tk.MustQuery(sql, args...).Rows()
 	out := make([]string, 0, len(rows))
@@ -870,12 +869,8 @@ func geometryRows(tk *testkit.TestKit, sql string, args ...any) []string {
 	return out
 }
 
-// TestGeometryBinaryBoundary covers geometry values that cross the client boundary as
-// bytes. A value that is not typed GEOMETRY, such as a binary literal, a parameter or a
-// BLOB, is in MySQL's binary format: a little-endian SRID and then WKB. A geometry column
-// holds the stored format: a version byte and then EWKB with the SRID flag. Both are
-// longitude first on SRID 4326, so the conversion rewrites only the header. The values
-// in MySQL's format are what MySQL 9.7.2 returns for a bare SELECT of the same geometry.
+// TestGeometryBinaryBoundary covers bare values given for geometry columns. The bare
+// values are MySQL 9.7.2's bytes for the same geometries.
 func TestGeometryBinaryBoundary(t *testing.T) {
 	const (
 		// POINT(1 2) at SRID 0.
@@ -911,7 +906,6 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	tk.MustExec("INSERT INTO g (id, p, gc) VALUES (2, 0x" + point4326 + ", 0x" + multiPoint0 + "), (3, NULL, 0x" + emptyCollection0 + ")")
 	tk.MustExec("INSERT INTO g SET id = 4, g = 0x" + line0 + ", q = X'" + point34 + "'")
 	tk.MustExec("REPLACE INTO g (id, g) VALUES (5, 0x" + point12345 + ")")
-	// A prepared-statement parameter bound to bytes is a bare value too.
 	tk.MustExec("INSERT INTO g (id, p) VALUES (?, ?)", 6, mustDecodeHex(t, point4326))
 	tk.MustExec("PREPARE ins FROM 'INSERT INTO g (id, q) VALUES (?, ?)'")
 	tk.MustExec("SET @id = 7, @v = 0x" + point56)
@@ -922,15 +916,14 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 		"<nil> " + storedPoint4326 + " <nil> " + storedMultiPoint0,
 		"<nil> <nil> <nil> " + storedEmptyCollection0,
 		storedLine0 + " <nil> " + storedPoint34 + " <nil>",
-		// An SRID outside the catalog is stored as it is, with no range check.
+		// No range check outside the catalog.
 		storedPoint12345 + " <nil> <nil> <nil>",
 		"<nil> " + storedPoint4326 + " <nil> <nil>",
 		"<nil> <nil> " + storedPoint56 + " <nil>",
 	}, geometryRows(tk, all))
 
-	// Anything that is not a valid MySQL value of the column's subtype is ERROR 1416, and a
-	// geometry of another SRID than the column's is ERROR 3643, as in MySQL 9.7.2. Unlike
-	// MySQL, NaN, infinite and out-of-range coordinates are rejected too.
+	// As in MySQL 9.7.2, except that MySQL takes NaN, infinite and out-of-range
+	// coordinates.
 	for _, v := range []string{
 		"0x" + point0[:len(point0)-2],                          // a byte short
 		"0x" + point0 + "00",                                   // a byte long
@@ -945,14 +938,14 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 		tk.MustGetErrCode("INSERT INTO g (id, q) VALUES (10, "+v+")", errno.ErrCantCreateGeometryObject)
 	}
 	tk.MustGetErrCode("INSERT INTO g (id, gc) VALUES (10, 0x"+point0+")", errno.ErrCantCreateGeometryObject)
-	// A value that is not a constant, here one that refers to another column.
+	// Not a constant.
 	tk.MustGetErrCode("INSERT INTO g SET id = 10, q = CONCAT(0x0001, id)", errno.ErrCantCreateGeometryObject)
 	tk.MustGetErrCode("INSERT INTO g (id, p) VALUES (10, 0x"+point0+")", errno.ErrWrongSRIDForColumn)
 	tk.MustGetErrCode("INSERT INTO g (id, q) VALUES (10, 0x"+point4326+")", errno.ErrWrongSRIDForColumn)
 	// Latitude 100 and longitude 200 at 4326.
 	tk.MustGetErrCode("INSERT INTO g (id, g) VALUES (10, 0xE6100000010100000000000000000000400000000000005940)", errno.ErrCantCreateGeometryObject)
 	tk.MustGetErrCode("INSERT INTO g (id, g) VALUES (10, 0xE610000001010000000000000000006940000000000000F03F)", errno.ErrCantCreateGeometryObject)
-	// Neither depends on IGNORE or the SQL mode, as in MySQL 9.7.2.
+	// IGNORE and the SQL mode leave them errors, as in MySQL 9.7.2.
 	tk.MustGetErrCode("INSERT IGNORE INTO g (id, q) VALUES (10, 0x0001)", errno.ErrCantCreateGeometryObject)
 	tk.MustGetErrCode("INSERT IGNORE INTO g (id, p) VALUES (10, 0x"+point0+")", errno.ErrWrongSRIDForColumn)
 	tk.MustGetErrCode("UPDATE IGNORE g SET q = 0x0001 WHERE id = 4", errno.ErrCantCreateGeometryObject)
@@ -963,9 +956,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	tk.MustExec("SET sql_mode = DEFAULT")
 	require.Len(t, geometryRows(tk, all), 7)
 
-	// UPDATE by primary key takes the point-update fast path, which must not CAST the
-	// bare value to the column type; so do its batch form and a prepared statement,
-	// whose plan is cached.
+	// The point-update fast path, its batch form and a cached plan.
 	update := "UPDATE g SET q = 0x" + point56 + " WHERE id = 4"
 	require.Contains(t, tk.MustQuery("EXPLAIN " + update).Rows()[1][0], "Point_Get")
 	tk.MustExec(update)
@@ -977,13 +968,11 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	tk.MustExec("EXECUTE upd USING @v, @id")
 	tk.MustQuery("SELECT @@last_plan_from_cache").Check(testkit.Rows("1"))
 	tk.MustGetErrCode("UPDATE g SET p = 0x"+point0+" WHERE id = 2", errno.ErrWrongSRIDForColumn)
-	// UPDATE by any other condition, and ON DUPLICATE KEY UPDATE, take the general path.
 	tk.MustExec("UPDATE g SET q = 0x" + point34 + " WHERE gc IS NOT NULL")
 	tk.MustExec("INSERT INTO g (id, q) VALUES (1, NULL) ON DUPLICATE KEY UPDATE q = 0x" + point56)
-	// ON DUPLICATE KEY UPDATE checks the SRID attribute too, whatever IGNORE.
 	tk.MustGetErrCode("INSERT INTO g (id) VALUES (2) ON DUPLICATE KEY UPDATE p = 0x"+point0, errno.ErrWrongSRIDForColumn)
 	tk.MustGetErrCode("INSERT IGNORE INTO g (id) VALUES (2) ON DUPLICATE KEY UPDATE p = 0x"+point0, errno.ErrWrongSRIDForColumn)
-	// VALUES() and a column are typed GEOMETRY, so they are stored values already.
+	// VALUES() and a column are stored values already.
 	tk.MustExec("INSERT INTO g (id, g) VALUES (5, 0x" + point0 + ") ON DUPLICATE KEY UPDATE g = VALUES(g), q = q")
 	tk.MustExec("UPDATE g SET gc = gc, q = q WHERE id = 2")
 	require.Equal(t, []string{
@@ -996,8 +985,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 		"<nil> <nil> " + storedPoint56 + " <nil>",
 	}, geometryRows(tk, all))
 
-	// Values typed GEOMETRY pass through INSERT ... SELECT, a scalar subquery and a
-	// multiple-table UPDATE unconverted, and are checked against the target column.
+	// Values typed GEOMETRY are checked against the target column, not converted.
 	tk.MustExec("CREATE TABLE g2 LIKE g")
 	tk.MustExec("INSERT INTO g2 SELECT * FROM g")
 	require.Equal(t, geometryRows(tk, all), geometryRows(tk, "SELECT g, p, q, gc FROM g2 ORDER BY id"))
@@ -1013,7 +1001,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	require.Equal(t, []string{
 		storedPoint56, storedPoint56, storedPoint34, storedPoint34, storedPoint56, "<nil>", "<nil>",
 	}, geometryRows(tk, "SELECT q FROM g2 ORDER BY id"))
-	// A BLOB holds MySQL's format, as in MySQL.
+	// A BLOB holds the bare value.
 	tk.MustExec("CREATE TABLE b (id INT PRIMARY KEY, b BLOB)")
 	tk.MustExec("INSERT INTO b VALUES (1, 0x" + point0 + "), (2, 0x0001)")
 	tk.MustExec("INSERT INTO pts SELECT id + 10, b FROM b WHERE id = 1")
@@ -1021,8 +1009,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	tk.MustGetErrCode("INSERT INTO pts SELECT id + 10, b FROM b WHERE id = 2", errno.ErrCantCreateGeometryObject)
 	require.Equal(t, []string{storedPoint0, storedPoint0}, geometryRows(tk, "SELECT p FROM pts WHERE id IN (2, 11) ORDER BY id"))
 
-	// Geometry sorts, compares, groups and hashes as its stored bytes, the version byte and
-	// the bare value, so by SRID first, as in MySQL.
+	// Sorting, grouping and joins go by the stored bytes, so SRID first, as in MySQL.
 	tk.MustExec("DELETE FROM g2")
 	tk.MustExec("INSERT INTO g2 (id, g) VALUES (1, 0x" + line0 + "), (2, 0x" + point4326 + "), (3, 0x" + point0 + "), (4, 0x" + line0 + "), (5, NULL)")
 	tk.MustQuery("SELECT id FROM g2 ORDER BY g, id").Check(testkit.Rows("5", "3", "1", "4", "2"))
@@ -1040,22 +1027,19 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	}
 	tk.MustQuery("SELECT id FROM g WHERE g IN (SELECT g FROM g2) ORDER BY id").Check(testkit.Rows("1", "4", "5"))
 	tk.MustQuery("SELECT id FROM g2 WHERE g = (SELECT g FROM g WHERE id = 1) ORDER BY id").Check(testkit.Rows("3"))
-	// A UNION of GEOMETRY columns, and INSERT ... SELECT of it.
 	require.Equal(t, []string{"<nil>", storedPoint0, storedLine0, storedPoint4326},
 		geometryRows(tk, "SELECT g FROM g UNION SELECT g FROM g2 ORDER BY g"))
 	tk.MustExec("INSERT INTO g2 (id, g) SELECT id + 10, g FROM g2 WHERE g IS NOT NULL UNION ALL SELECT id + 20, g FROM g WHERE id = 1")
 	tk.MustQuery("SELECT COUNT(*) FROM g2 a JOIN g2 b ON a.g = b.g AND a.id + 10 = b.id").Check(testkit.Rows("4"))
 
-	// DELETE by primary key, by a geometry condition and through a join on geometry.
 	tk.MustExec("DELETE FROM g2 WHERE id = 21")
 	tk.MustExec("DELETE FROM g2 WHERE g IS NULL")
 	tk.MustExec("DELETE a FROM g2 a JOIN g b ON a.g = b.g WHERE b.id = 4")
 	tk.MustQuery("SELECT id FROM g2 ORDER BY id").Check(testkit.Rows("2", "3", "12", "13"))
 	tk.MustExec("ADMIN CHECK TABLE g2")
 
-	// A geometry column has no zero value, so NULL or no value for a NOT NULL one is an
-	// error whatever IGNORE and the SQL mode, with MySQL 9.7.2's codes: 3673 for NULL,
-	// where other columns raise 1048, and 1364 for no value.
+	// Geometry has no zero value: MySQL 9.7.2 raises 3673 for NULL (not 1048) and 1364 for
+	// no value, whatever IGNORE and the SQL mode.
 	tk.MustExec("CREATE TABLE nn (id INT PRIMARY KEY, g GEOMETRY NOT NULL)")
 	tk.MustExec("INSERT INTO nn VALUES (1, 0x" + point0 + ")")
 	for _, sqlMode := range []string{"DEFAULT", "''"} {
@@ -1087,21 +1071,18 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	require.Equal(t, []string{"31 " + storedPoint0}, geometryRows(tk, "SELECT id, g FROM nn"))
 }
 
-// TestGeometryStoredFormatBack covers bytes in the stored format given for a geometry
-// column. HEX(g), LENGTH(g) and the other string functions see a column's stored value,
-// so its bytes are taken back as well as MySQL's binary format, told apart by the sixth
-// byte, and checked as MySQL's format is.
+// TestGeometryStoredFormatBack covers a geometry's bytes, its bare value, given back for a
+// geometry column.
 func TestGeometryStoredFormatBack(t *testing.T) {
 	const (
-		// POINT(1 2) at SRID 0 and at 4326, and LINESTRING(0 0,1 1) at SRID 0: the bare
-		// value, and the stored format, the version byte and the bare value.
+		// POINT(1 2) at SRID 0 and at 4326, and LINESTRING(0 0,1 1) at SRID 0.
 		point0, storedPoint0 = "000000000101000000000000000000F03F0000000000000040",
 			"01000000000101000000000000000000F03F0000000000000040"
 		point4326, storedPoint4326 = "E610000001010000000000000000000040000000000000F03F",
 			"01E610000001010000000000000000000040000000000000F03F"
 		line0, storedLine0 = "0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F",
 			"010000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F"
-		// POINT Z(1 2 3) at SRID 0, which MySQL's format cannot hold.
+		// POINT Z(1 2 3) at SRID 0.
 		pointZ, storedPointZ = "000000000101000080000000000000F03F00000000000000400000000000000840",
 			"01000000000101000080000000000000F03F00000000000000400000000000000840"
 	)
@@ -1110,21 +1091,18 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("CREATE TABLE g (id INT PRIMARY KEY, g GEOMETRY, p POINT SRID 4326, l LINESTRING)")
 	tk.MustExec("INSERT INTO g VALUES (1, 0x" + point0 + ", 0x" + point4326 + ", 0x" + line0 + "), (2, NULL, NULL, NULL)")
-	// A string function sees the bare value.
 	tk.MustQuery("SELECT HEX(g), LENGTH(p), HEX(l) FROM g WHERE id = 1").Check(testkit.Rows(point0 + " 25 " + line0))
 	all := "SELECT g, p, l FROM g ORDER BY id"
 	before := geometryRows(tk, all)
 
-	// The bytes a string function returns go back unchanged, by the general path and by
-	// the point-update fast path.
+	// By the general path and the point-update fast path.
 	tk.MustExec("UPDATE g SET g = UNHEX(HEX(g)), p = CONCAT(p), l = UNHEX(HEX(l))")
 	update := "UPDATE g SET g = 0x" + point0 + ", l = 0x" + line0 + " WHERE id = 1"
 	require.Contains(t, tk.MustQuery("EXPLAIN " + update).Rows()[1][0], "Point_Get")
 	tk.MustExec(update)
 	require.Equal(t, before, geometryRows(tk, all))
 
-	// So do a prepared-statement parameter, a user variable and a BLOB, which holds the
-	// bare value.
+	// Through a parameter, a user variable and a BLOB.
 	tk.MustExec("INSERT INTO g (id, l) VALUES (?, ?)", 5, mustDecodeHex(t, line0))
 	tk.MustExec("SET @v = (SELECT g FROM g WHERE id = 1), @id = 6")
 	tk.MustQuery("SELECT HEX(@v)").Check(testkit.Rows(point0))
@@ -1135,7 +1113,6 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 	tk.MustQuery("SELECT HEX(b) FROM b").Check(testkit.Rows(point4326))
 	tk.MustExec("INSERT INTO g (id, p) SELECT id + 6, b FROM b")
 	tk.MustExec("UPDATE g, b SET g.p = b.b WHERE g.id = 2")
-	// A value MySQL's format cannot hold, such as one with a Z coordinate, is stored too.
 	tk.MustExec("INSERT INTO g (id, g) VALUES (8, 0x" + pointZ + ")")
 	require.Equal(t, []string{
 		storedPoint0 + " " + storedPoint4326 + " " + storedLine0,
@@ -1146,9 +1123,7 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 		storedPointZ + " <nil> <nil>",
 	}, geometryRows(tk, all))
 
-	// Bytes in the stored format are not a bare value, and a bare value has the checks
-	// MySQL's format has: the subtype and the structure (ERROR 1416), the SRID attribute
-	// (ERROR 3643) and the range on SRID 4326, whatever IGNORE and the SQL mode.
+	// A stored value is not a bare value.
 	tk.MustGetErrCode("UPDATE g SET l = UNHEX(HEX(g)) WHERE id = 1", errno.ErrCantCreateGeometryObject)
 	tk.MustGetErrCode("UPDATE g SET p = UNHEX(HEX(g)) WHERE id = 1", errno.ErrWrongSRIDForColumn)
 	tk.MustGetErrCode("UPDATE IGNORE g SET p = UNHEX(HEX(g))", errno.ErrWrongSRIDForColumn)
@@ -1156,7 +1131,7 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 		storedPoint0,
 		// LINESTRING(0 0), which MySQL 9.7.2 rejects.
 		"0000000001020000000100000000000000000000000000000000000000",
-		// POLYGON((0 0,1 0,0 0)), a ring of three points.
+		// POLYGON((0 0,1 0,0 0)).
 		"00000000010300000001000000030000000000000000000000000000000000000000000000000000F03F00000000000000000000000000000000",
 		// Latitude 100 at 4326.
 		"E6100000010100000000000000000000400000000000005940",
@@ -1166,18 +1141,15 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 		tk.MustGetErrCode("INSERT INTO g (id, g) VALUES (10, 0x"+v+")", errno.ErrCantCreateGeometryObject)
 		tk.MustGetErrCode("INSERT IGNORE INTO g (id, g) VALUES (10, 0x"+v+")", errno.ErrCantCreateGeometryObject)
 	}
-	// MySQL 9.7.2 takes a ring that is not closed in its format, and so does TiDB.
+	// MySQL 9.7.2 takes a ring that is not closed.
 	tk.MustExec("INSERT INTO g (id, g) VALUES (10, 0x000000000103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F)")
 	tk.MustExec("INSERT INTO g (id, g) SELECT 11, UNHEX(HEX(g)) FROM g WHERE id = 10")
 	tk.MustQuery("SELECT COUNT(DISTINCT g) FROM g WHERE id IN (10, 11)").Check(testkit.Rows("1"))
 	tk.MustExec("ADMIN CHECK TABLE g")
 }
 
-// TestGeometryDefaultExpression covers a default expression on a geometry column. The
-// DDL takes the expressions TiDB allows in DEFAULT, and the value one gives is checked as
-// a value given for the column is. So DEFAULT (rand()) on a POINT column fails every
-// statement that uses it with ERROR 1416, whatever IGNORE and the SQL mode, as in MySQL
-// 9.7.2.
+// TestGeometryDefaultExpression checks a geometry default's value as a value given for the
+// column, whatever IGNORE and the SQL mode, as in MySQL 9.7.2.
 func TestGeometryDefaultExpression(t *testing.T) {
 	const point0, storedPoint0 = "000000000101000000000000000000F03F0000000000000040",
 		"01000000000101000000000000000000F03F0000000000000040"
@@ -1201,8 +1173,8 @@ func TestGeometryDefaultExpression(t *testing.T) {
 		}
 	}
 	tk.MustExec("SET sql_mode = DEFAULT")
-	// A row that gives the column a value does not use the default, and the column reads
-	// as NULL until it is set, as in MySQL 9.7.2.
+	// A row that sets the column does not use the default, which reads as NULL until then,
+	// as in MySQL 9.7.2.
 	tk.MustExec("INSERT INTO t VALUES (1, NULL, NULL)")
 	tk.MustExec("INSERT INTO t SET id = 2, n = p IS NULL, p = 0x" + point0)
 	tk.MustExec("INSERT INTO t SET id = 3, p = NULL, n = p IS NULL")
@@ -1213,10 +1185,8 @@ func TestGeometryDefaultExpression(t *testing.T) {
 	require.Equal(t, []string{"31 <nil> <nil>", "32 31 " + storedPoint0, "33 31 <nil>", "34 <nil> " + storedPoint0},
 		geometryRows(tk, "SELECT id, n, p FROM t ORDER BY id"))
 
-	// ADD COLUMN evaluates the default once, for the rows already there, so one that gives
-	// no geometry fails the DDL with ERROR 1416 and the column is not added, as MySQL 9.7.2
-	// fails it on a table with rows. TiDB evaluates it on an empty table too, for every
-	// type, where MySQL waits for the first INSERT.
+	// ADD COLUMN evaluates the default once, so it fails, as in MySQL 9.7.2 on a table with
+	// rows; on an empty table MySQL waits for the first INSERT.
 	tk.MustExec("CREATE TABLE e (id INT PRIMARY KEY)")
 	for _, tbl := range []string{"t", "e"} {
 		for _, col := range []string{

@@ -24,21 +24,18 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geocodec"
 )
 
-// InternalFuncGeometryToBare shows a geometry, held in the stored format, as bytes: the
-// bare value.
+// InternalFuncGeometryToBare turns a stored geometry value into its bare value.
 const InternalFuncGeometryToBare = "geometry_to_bare"
 
-// geometryFuncs are the functions that take a geometry as it is held, so their GEOMETRY
-// arguments are not shown as bytes.
+// geometryFuncs take their GEOMETRY arguments in the stored format.
 var geometryFuncs = map[string]struct{}{}
 
-// isGeometryExpr reports whether e is typed GEOMETRY.
 func isGeometryExpr(ctx BuildContext, e Expression) bool {
 	return e.GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeGeometry
 }
 
-// WrapGeometryArgs shows each GEOMETRY argument of funcName as its bare value, unless
-// funcName takes a geometry as it is held. It reports whether it wrapped any.
+// WrapGeometryArgs wraps each GEOMETRY argument in geometry_to_bare, unless funcName is
+// in geometryFuncs, and reports whether it wrapped any.
 func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool {
 	if _, ok := geometryFuncs[funcName]; ok {
 		return false

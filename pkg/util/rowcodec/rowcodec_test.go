@@ -316,7 +316,7 @@ func TestTypesNewRowCodec(t *testing.T) {
 	geomTp := types.NewFieldType(mysql.TypeGeometry)
 	geomTp.SetCharset(charset.CharsetBin)
 	geomTp.SetCollate(charset.CollationBin)
-	// POINT(1 2) at SRID 0 in the stored format: the version byte, then EWKB.
+	// POINT(1 2) at SRID 0 in the stored format.
 	geomVal := "\x01\x01\x01\x00\x00\x20\x00\x00\x00\x00" +
 		"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40"
 

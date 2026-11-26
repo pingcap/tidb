@@ -399,7 +399,6 @@ func newAllTypes() []*types.FieldType {
 }
 
 func TestCompare(t *testing.T) {
-	// A geometry value is a binary string, and compares as one.
 	geomTp := types.NewFieldType(mysql.TypeGeometry)
 	geomTp.SetCharset(charset.CharsetBin)
 	geomTp.SetCollate(charset.CollationBin)

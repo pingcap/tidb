@@ -366,9 +366,7 @@ func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.Co
 
 // castColumnValue casts a value based on column type.
 func castColumnValue(tc types.Context, ec errctx.Context, sqlMode mysql.SQLMode, val types.Datum, ft *types.FieldType, colName string, connID uint64, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
-	// Every path that takes in a value for a geometry column converts it into the stored
-	// format first, with CastGeometryValue or CastGeometryExprValue. A bare value here
-	// comes from a path that does not.
+	// CastGeometryValue must have run first.
 	intest.AssertFunc(func() bool {
 		if ft.GetType() != mysql.TypeGeometry || val.IsNull() {
 			return true
@@ -549,8 +547,7 @@ func (c *Column) CheckNotNull(data *types.Datum, rowCntInLoadData uint64) error 
 			return ErrWarnNullToNotnull.GenWithStackByArgs(c.Name, rowCntInLoadData)
 		}
 		if c.GetType() == mysql.TypeGeometry {
-			// A geometry column has no zero value either, and MySQL raises 3673 for it,
-			// not 1048.
+			// MySQL raises 3673 here, not 1048.
 			return ErrColumnCantNullNotIgnored.GenWithStackByArgs(c.Name)
 		}
 		return ErrColumnCantNull.GenWithStackByArgs(c.Name)
@@ -568,8 +565,7 @@ func (c *Column) HandleBadNull(
 	d *types.Datum,
 	rowCntInLoadData uint64) error {
 	if err := c.CheckNotNull(d, rowCntInLoadData); err != nil {
-		// A geometry column has no zero value, so NULL in a NOT NULL one is an error
-		// whatever IGNORE and the SQL mode, as in MySQL.
+		// Geometry has no zero value, so this stays an error, as in MySQL.
 		if c.GetType() != mysql.TypeGeometry && ec.HandleError(err) == nil {
 			*d = GetZeroValue(c.ToInfo())
 			return nil
@@ -637,7 +633,6 @@ func EvalColDefaultExpr(ctx expression.BuildContext, col *model.ColumnInfo, defa
 	if err != nil {
 		return types.Datum{}, err
 	}
-	// A geometry default is converted and checked as a value given for the column is.
 	if d, err = CastGeometryValue(d, nil, col); err != nil {
 		return types.Datum{}, err
 	}
@@ -660,7 +655,6 @@ func getColDefaultExprValue(ctx expression.BuildContext, col *model.ColumnInfo, 
 	if err != nil {
 		return types.Datum{}, err
 	}
-	// A geometry default is converted and checked as a value given for the column is.
 	if d, err = CastGeometryValue(d, nil, col); err != nil {
 		return types.Datum{}, err
 	}
@@ -735,8 +729,7 @@ func getColDefaultValueFromNil(ctx expression.BuildContext, col *model.ColumnInf
 		return GetZeroValue(col), nil
 	}
 	if col.GetType() == mysql.TypeGeometry {
-		// A geometry column has no zero value, so a NOT NULL one without a default is an
-		// error whatever the SQL mode, as in MySQL.
+		// Geometry has no zero value, so this stays an error, as in MySQL.
 		return types.Datum{}, ErrNoDefaultValue.GenWithStackByArgs(col.Name)
 	}
 	evalCtx := ctx.GetEvalCtx()

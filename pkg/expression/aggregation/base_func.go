@@ -47,8 +47,8 @@ func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression
 	if err := b.TypeInfer(ctx); err != nil {
 		return b, err
 	}
-	// An aggregate that does not return a geometry, such as GROUP_CONCAT, sees a GEOMETRY
-	// argument as bytes: the bare value. COUNT does not look at the bytes.
+	// An aggregate that does not return a geometry takes a GEOMETRY argument as its bare
+	// value; COUNT does not read it.
 	if b.RetTp.GetType() == mysql.TypeGeometry || b.Name == ast.AggFuncCount || b.Name == ast.AggFuncApproxCountDistinct {
 		return b, nil
 	}
