@@ -2578,6 +2578,18 @@ func (cc *clientConn) writeResultSet(ctx context.Context, rs resultset.ResultSet
 	}()
 	cc.initResultEncoder(ctx)
 	defer cc.rsEncoder.Clean()
+	if variable.EnableEAL.Load() {
+		for _, col := range rs.Columns() {
+			id := col.TableID
+			if id == 0 || cc.rsEncoder.ColumnEncryptionKeys[id] != nil {
+				continue
+			}
+			if cc.rsEncoder.ColumnEncryptionKeys == nil {
+				cc.rsEncoder.ColumnEncryptionKeys = make(map[int64][]byte)
+			}
+			cc.rsEncoder.ColumnEncryptionKeys[id] = cc.ctx.GetDomainInfoSchema().ColumnEncryptionKey(ctx, id)
+		}
+	}
 	if mysql.HasCursorExistsFlag(serverStatus) {
 		crs, ok := rs.(resultset.CursorResultSet)
 		if !ok {

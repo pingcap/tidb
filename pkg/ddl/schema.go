@@ -223,6 +223,9 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			if err := teardownSPFreshIndexesForTable(jobCtx.stepCtx, jobCtx.store, tblInfo); err != nil {
 				return ver, errors.Trace(err)
 			}
+			if err := metaMut.DropColumnEncryptionKey(tblInfo.ID); err != nil {
+				return ver, errors.Trace(err)
+			}
 		}
 
 		dbInfo.State = model.StateNone

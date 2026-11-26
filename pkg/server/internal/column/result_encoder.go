@@ -46,6 +46,9 @@ import (
 
 // ResultEncoder encodes a column value to a byte slice.
 type ResultEncoder struct {
+	// ColumnEncryptionKeys holds table-schema key references for the current result.
+	ColumnEncryptionKeys map[int64][]byte
+
 	encoding charset.Encoding
 
 	// dataEncoding can be updated to match the column data charset.
@@ -76,6 +79,7 @@ func NewResultEncoder(chs string) *ResultEncoder {
 // Clean prevent the ResultEncoder from holding too much memory.
 func (d *ResultEncoder) Clean() {
 	d.buffer = nil
+	d.ColumnEncryptionKeys = nil
 }
 
 // UpdateDataEncoding updates the data encoding.

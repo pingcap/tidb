@@ -2958,6 +2958,9 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 	// Used below to update the partitioned table's stats meta.
 	originalPartitionDef := partDef.Clone()
 	originalNt := nt.Clone()
+	if err = metaMut.MoveColumnEncryptionKey(nt.ID, partDef.ID); err != nil {
+		return ver, errors.Trace(err)
+	}
 	partDef.ID, nt.ID = nt.ID, partDef.ID
 	pt.Partition.DDLState = model.StateNone
 	pt.Partition.DDLAction = model.ActionNone
@@ -3642,6 +3645,9 @@ func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver 
 			}
 			err = metaMut.DropTableOrView(job.SchemaID, tblInfo.ID)
 			if err != nil {
+				return ver, errors.Trace(err)
+			}
+			if err = metaMut.MoveColumnEncryptionKey(tblInfo.ID, partInfo.NewTableID); err != nil {
 				return ver, errors.Trace(err)
 			}
 			tblInfo.ID = partInfo.NewTableID

@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/session"
@@ -231,6 +232,9 @@ func (t *TikvHandlerTool) HandleMvccGetByHex(params map[string]string) (*mvccKV,
 	encodedKey, err := hex.DecodeString(params[HexKey])
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	if meta.IsColumnEncryptionKey(encodedKey) {
+		return nil, errors.New("access to column encryption keys is denied")
 	}
 	data, err := t.GetMvccByEncodedKey(encodedKey)
 	if err != nil {

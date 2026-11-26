@@ -782,6 +782,10 @@ func (m *Mutator) CreateTableOrView(dbID int64, tableInfo *model.TableInfo) erro
 		return errors.Trace(err)
 	}
 
+	if err := m.createColumnEncryptionKey(tableInfo); err != nil {
+		return errors.Trace(err)
+	}
+
 	data, err := json.Marshal(tableInfo)
 	if err != nil {
 		return errors.Trace(err)
@@ -1043,6 +1047,10 @@ func (m *Mutator) UpdateTable(dbID int64, tableInfo *model.TableInfo) error {
 
 	tableInfo.Revision++
 
+	if err := m.createColumnEncryptionKey(tableInfo); err != nil {
+		return errors.Trace(err)
+	}
+
 	data, err := json.Marshal(tableInfo)
 	if err != nil {
 		return errors.Trace(err)
@@ -1066,12 +1074,10 @@ func (m *Mutator) IterTables(dbID int64, fn func(info *model.TableInfo) error) e
 			return nil
 		}
 
-		tbInfo := &model.TableInfo{}
-		err := json.Unmarshal(r.Value, tbInfo)
+		tbInfo, err := m.decodeTableInfo(dbID, r.Value)
 		if err != nil {
 			return errors.Trace(err)
 		}
-		tbInfo.DBID = dbID
 
 		err = fn(tbInfo)
 		return errors.Trace(err)
@@ -1119,14 +1125,14 @@ func IterAllTables(ctx context.Context, store kv.Storage, startTs uint64, concur
 		snapshot := store.GetSnapshot(kv.NewVersion(startTs))
 		snapshot.SetOption(kv.RequestSourceInternal, true)
 		snapshot.SetOption(kv.RequestSourceType, kv.InternalTxnMeta)
-		t := structure.NewStructure(snapshot, nil, mMetaPrefix)
+		m := &Mutator{txn: structure.NewStructure(snapshot, nil, mMetaPrefix)}
 		workGroup.Go(func() error {
 			startKey := []byte(fmt.Sprintf("%s:", mDBPrefix))
 			startKey = codec.EncodeBytes(startKey, []byte(kvRanges[i][0]))
 			endKey := []byte(fmt.Sprintf("%s:", mDBPrefix))
 			endKey = codec.EncodeBytes(endKey, []byte(kvRanges[i][1]))
 
-			return t.IterateHashWithBoundedKey(startKey, endKey, func(key []byte, field []byte, value []byte) error {
+			return m.txn.IterateHashWithBoundedKey(startKey, endKey, func(key []byte, field []byte, value []byte) error {
 				select {
 				case <-egCtx.Done():
 					return egCtx.Err()
@@ -1138,16 +1144,14 @@ func IterAllTables(ctx context.Context, store kv.Storage, startTs uint64, concur
 					return nil
 				}
 
-				tbInfo := &model.TableInfo{}
-				err := json.Unmarshal(value, tbInfo)
-				if err != nil {
-					return errors.Trace(err)
-				}
 				dbID, err := ParseDBKey(key)
 				if err != nil {
 					return errors.Trace(err)
 				}
-				tbInfo.DBID = dbID
+				tbInfo, err := m.decodeTableInfo(dbID, value)
+				if err != nil {
+					return errors.Trace(err)
+				}
 
 				mu.Lock()
 				err = fn(tbInfo)
@@ -1264,12 +1268,10 @@ func (m *Mutator) GetAllNameToIDAndTheMustLoadedTableInfo(dbID int64) (map[strin
 		key := Unescape(nameLMatch[1])
 		res[strings.Clone(key)] = int64(id)
 		if isTableInfoMustLoad(value, true, checkAttributesInOrder...) {
-			tbInfo := &model.TableInfo{}
-			err = json.Unmarshal(value, tbInfo)
+			tbInfo, err := m.decodeTableInfo(dbID, value)
 			if err != nil {
 				return errors.Trace(err)
 			}
-			tbInfo.DBID = dbID
 			tableInfos = append(tableInfos, tbInfo)
 		}
 		return nil
@@ -1293,12 +1295,10 @@ func GetTableInfoWithAttributes(m *Mutator, dbID int64, filterAttrs ...string) (
 		}
 
 		if isTableInfoMustLoad(value, false, filterAttrs...) {
-			tbInfo := &model.TableInfo{}
-			err := json.Unmarshal(value, tbInfo)
+			tbInfo, err := m.decodeTableInfo(dbID, value)
 			if err != nil {
 				return errors.Trace(err)
 			}
-			tbInfo.DBID = dbID
 			tableInfos = append(tableInfos, tbInfo)
 		}
 		return nil
@@ -1325,12 +1325,10 @@ func (m *Mutator) ListTables(ctx context.Context, dbID int64) ([]*model.TableInf
 			return nil, errors.Trace(ctx.Err())
 		}
 
-		tbInfo := &model.TableInfo{}
-		err = json.Unmarshal(r.Value, tbInfo)
+		tbInfo, err := m.decodeTableInfo(dbID, r.Value)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		tbInfo.DBID = dbID
 
 		tables = append(tables, tbInfo)
 	}
@@ -1617,10 +1615,24 @@ func (m *Mutator) GetTable(dbID int64, tableID int64) (*model.TableInfo, error) 
 		return nil, errors.Trace(err)
 	}
 
+	return m.decodeTableInfo(dbID, value)
+}
+
+// decodeTableInfo loads the table metadata and its runtime-only encryption key.
+func (m *Mutator) decodeTableInfo(dbID int64, value []byte) (*model.TableInfo, error) {
 	tableInfo := &model.TableInfo{}
-	err = json.Unmarshal(value, tableInfo)
+	if err := json.Unmarshal(value, tableInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
 	tableInfo.DBID = dbID
-	return tableInfo, errors.Trace(err)
+	if tableInfo.HasEncryption() {
+		key, err := m.GetColumnEncryptionKey(tableInfo.ID)
+		if err != nil {
+			return nil, err
+		}
+		tableInfo.ColumnEncryptionKey = key
+	}
+	return tableInfo, nil
 }
 
 // CheckTableExists checks if the table is existed with dbID and tableID.

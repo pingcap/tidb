@@ -267,6 +267,18 @@ type TableInfo struct {
 	StorageClassTransitions []StorageClassTransitRule `json:"storage_class_transitions,omitempty"`
 
 	Encryption bool `json:"encryption,omitempty"`
+	// ColumnEncryptionKey is read-only runtime data loaded with the table schema.
+	ColumnEncryptionKey []byte `json:"-"`
+}
+
+// HasEncryption reports whether the table has any encrypted columns.
+func (t *TableInfo) HasEncryption() bool {
+	for _, col := range t.Columns {
+		if col.Encryption {
+			return true
+		}
+	}
+	return false
 }
 
 // SepAutoInc decides whether _rowid and auto_increment id use separate allocator.

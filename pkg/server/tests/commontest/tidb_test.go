@@ -15,9 +15,14 @@
 package commontest
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -38,9 +43,13 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/extension"
+	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	tmysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/plugin"
 	server2 "github.com/pingcap/tidb/pkg/server"
@@ -53,6 +62,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
+	"github.com/pingcap/tidb/pkg/structure"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
@@ -3959,6 +3969,23 @@ INSERT INTO mysql.login_history(Time, Server_host, User, User_host, DB, Connecti
 	})
 }
 
+// decryptColumnCiphertext verifies ciphertext returned through the MySQL protocol.
+func decryptColumnCiphertext(t *testing.T, key []byte, encrypted string) string {
+	t.Helper()
+	payload, err := base64.StdEncoding.DecodeString(encrypted)
+	require.NoError(t, err)
+	block, err := aes.NewCipher(key)
+	require.NoError(t, err)
+	gcm, err := cipher.NewGCM(block)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(payload), 9+gcm.NonceSize()+gcm.Overhead())
+	require.Equal(t, byte(1), payload[0])
+	require.Positive(t, int64(binary.BigEndian.Uint64(payload[1:9])))
+	plaintext, err := gcm.Open(nil, payload[9:9+gcm.NonceSize()], payload[9+gcm.NonceSize():], payload[:9])
+	require.NoError(t, err)
+	return string(plaintext)
+}
+
 func TestXCTableColumnEncryption(t *testing.T) {
 	ts := servertestkit.CreateTidbTestSuite(t)
 	// Helper function to read rows into a slice of string slices for easier assertion.
@@ -3990,14 +4017,23 @@ func TestXCTableColumnEncryption(t *testing.T) {
 		return result
 	}
 
-	const (
-		cipherSecret       = "cItGwno5I07EgTHgC/itqDWqkibLkHfE7G5zHZtD1fMKd/J8" // "this is secret"
-		cipherSecretConcat = "cItGwno5I07EgTHgC/itqDWqkS/goOG2k4pboJdAh5RsFNYI" // "this is secretx"
-		cipherEnumA        = "TZ0Tj4BtjoKfAjy9lMZr21yystQ="                     // "a"
-		cipherSetXY        = "cY9Wh+ltgwIVpV0sU2wjlftfvSc="                     // "x,y"
-		cipherJSONK1       = "cbVkwFAqDlnqoEOnc5Ao4hj7str/X5Dgj/hqeA=="         // {"k": 1}
-		cipherSecretShort  = "d/542HotNw5I6gEefA/IsZSpxRXQxgXs"                 // "this is secret" truncated to 16 bytes and encrypted
-	)
+	tableKey := func(name string) []byte {
+		t.Helper()
+		tbl, err := ts.Domain.InfoSchema().TableByName(t.Context(), pmodel.NewCIStr("test"), pmodel.NewCIStr(name))
+		require.NoError(t, err)
+		key, err := meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(tbl.Meta().ID)
+		require.NoError(t, err)
+		return key
+	}
+	checkEncrypted := func(tableName string, rows *sql.Rows, want string) string {
+		t.Helper()
+		values := readRowValues(t, rows)
+		require.Len(t, values, 1)
+		require.Len(t, values[0], 1)
+		encrypted := values[0][0]
+		require.Equal(t, want, decryptColumnCiphertext(t, tableKey(tableName), encrypted))
+		return encrypted
+	}
 
 	// Basic table and column encryption behavior.
 	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
@@ -4013,28 +4049,28 @@ func TestXCTableColumnEncryption(t *testing.T) {
 		ts.CheckRows(t, rows, "t ENCRYPTION='Y'")
 
 		rows = dbt.MustQuery("select * from t;")
-		ts.CheckRows(t, rows, cipherSecret)
+		cipherSecret := checkEncrypted("t", rows, "this is secret")
 
 		rows = dbt.MustQuery("select lower(a) from t;")
-		ts.CheckRows(t, rows, cipherSecret)
+		checkEncrypted("t", rows, "this is secret")
 
 		rows = dbt.MustQuery("select lower(lower(a)) from t;")
-		ts.CheckRows(t, rows, cipherSecret)
+		checkEncrypted("t", rows, "this is secret")
 
 		// Test binary protocol with prepared statements.
 		stmt := dbt.MustPrepare("select a from t")
 		rows = dbt.MustQueryPrepared(stmt)
-		ts.CheckRows(t, rows, cipherSecret)
+		checkEncrypted("t", rows, "this is secret")
 		require.NoError(t, stmt.Close())
 
 		rows = dbt.MustQuery("select column_decryption(a) from t;")
 		ts.CheckRows(t, rows, "this is secret")
 
-		rows = dbt.MustQuery(fmt.Sprintf("select column_decryption('%s');", cipherSecret))
+		rows = dbt.MustQuery("select column_decryption(?)", cipherSecret)
 		ts.CheckRows(t, rows, "this is secret")
 
 		rows = dbt.MustQuery("select concat(a,'x') from t;")
-		ts.CheckRows(t, rows, cipherSecretConcat)
+		checkEncrypted("t", rows, "this is secretx")
 
 		rows = dbt.MustQuery("select column_decryption(concat(a,'x')) from t;")
 		ts.CheckRows(t, rows, "this is secretx")
@@ -4147,14 +4183,22 @@ func TestXCTableColumnEncryption(t *testing.T) {
 		plainValues := plainRows[0]
 		require.Equal(t, allTypePlainExpected, plainValues)
 
-		for i, cipherVal := range cipherValues {
-			require.NotEqual(t, allTypePlainExpected[i], cipherVal)
-		}
-
 		stmt := dbt.MustPrepare("select " + strings.Join(allTypeCols, ", ") + " from t_all_types")
 		rows = dbt.MustQueryPrepared(stmt)
 		binaryRows := readRowValues(t, rows)
-		require.Equal(t, cipherRows, binaryRows)
+		require.Len(t, binaryRows, 1)
+		rawExpected := []string{
+			"1", "2", "3", "4", "5", "1.25", "2.5", "1234.56",
+			"2024-01-02", "2024-01-02 03:04:05", "2024-01-02 03:04:05", "12:34:56", "2024",
+			"c1234", "v12345", "\x01\x02\x03\x04", "\x0a\x0b\x0c", "\xaa",
+			"abc", "def", "ghi", "jkl", "textval", "a", "x,y", "{\"k\": 1}",
+		}
+		key := tableKey("t_all_types")
+		for i, want := range rawExpected {
+			for _, encrypted := range []string{cipherValues[i], binaryRows[0][i]} {
+				require.Equal(t, want, decryptColumnCiphertext(t, key, encrypted))
+			}
+		}
 		require.NoError(t, stmt.Close())
 	})
 
@@ -4170,7 +4214,7 @@ func TestXCTableColumnEncryption(t *testing.T) {
 		dbt.MustExec("insert into t_alter values (1, 'secret');")
 
 		rows := dbt.MustQuery("select a from t_alter;")
-		ts.CheckRows(t, rows, cipherSecretShort)
+		checkEncrypted("t_alter", rows, "secret")
 
 		rows = dbt.MustQuery("show create table t_alter;")
 		createRows := ts.Rows(t, rows)
@@ -4325,4 +4369,267 @@ func TestLoadDataLocalRetryDesyncExplicitTxn(t *testing.T) {
 		require.NoError(t, err, "connection should be usable after failed explicit txn")
 		require.Equal(t, 1, val)
 	})
+}
+
+func TestColumnEncryptionTableKeys(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+		dbt.MustExec("set global pkdb_eal=ON")
+		defer dbt.MustExec("set global pkdb_eal=OFF")
+		dbt.MustExec("use test")
+		dbt.MustExec("create table key_a(id int primary key, a varchar(40) encryption='Y', b varchar(40) encryption='Y')")
+		dbt.MustExec("create table key_b like key_a")
+		dbt.MustExec("insert into key_a values (1,'same','same')")
+		dbt.MustExec("insert into key_b values (1,'same','same')")
+
+		tableID := func(name string) int64 {
+			tbl, err := ts.Domain.InfoSchema().TableByName(t.Context(), pmodel.NewCIStr("test"), pmodel.NewCIStr(name))
+			require.NoError(t, err)
+			return tbl.Meta().ID
+		}
+		ciphertext := func(query string, args ...any) string {
+			t.Helper()
+			var value string
+			require.NoError(t, dbt.GetDB().QueryRow(query, args...).Scan(&value))
+			return value
+		}
+		idA, idB := tableID("key_a"), tableID("key_b")
+		m := meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion))
+		keyA, err := m.GetColumnEncryptionKey(idA)
+		require.NoError(t, err)
+		keyB, err := m.GetColumnEncryptionKey(idB)
+		require.NoError(t, err)
+		require.False(t, bytes.Equal(keyA, keyB), "different tables must have different keys")
+		checkEncrypted := func(value, want string) {
+			t.Helper()
+			require.Equal(t, want, decryptColumnCiphertext(t, keyA, value))
+			ts.CheckRows(t, dbt.MustQuery("select column_decryption(?)", value), want)
+		}
+
+		a := ciphertext("select a from key_a where id=1")
+		b := ciphertext("select b from key_a where id=1")
+		other := ciphertext("select a from key_b where id=1")
+		require.NotEqual(t, a, b)
+		require.NotEqual(t, a, other)
+		for _, value := range []string{a, b} {
+			checkEncrypted(value, "same")
+		}
+		require.Equal(t, "same", decryptColumnCiphertext(t, keyB, other))
+		decryptStmt := dbt.MustPrepare("select column_decryption(?)")
+		defer decryptStmt.Close()
+		literalStmt := dbt.MustPrepare(fmt.Sprintf("select column_decryption('%s')", a))
+		defer literalStmt.Close()
+		for _, value := range []string{a, other} {
+			ts.CheckRows(t, dbt.MustQueryPrepared(decryptStmt, value), "same")
+		}
+		ts.CheckRows(t, dbt.MustQueryPrepared(literalStmt), "same")
+		raw, err := base64.StdEncoding.DecodeString(a)
+		require.NoError(t, err)
+		require.Equal(t, idA, int64(binary.BigEndian.Uint64(raw[1:9])))
+		for _, change := range []func([]byte){
+			func(p []byte) { p[0] = 2 },         // Unsupported version.
+			func(p []byte) { p[len(p)-1] ^= 1 }, // Failed authentication.
+		} {
+			altered := bytes.Clone(raw)
+			change(altered)
+			value := base64.StdEncoding.EncodeToString(altered)
+			ts.CheckRows(t, dbt.MustQueryPrepared(decryptStmt, value), value)
+		}
+		for _, value := range []string{"plain text", base64.StdEncoding.EncodeToString(raw[:20])} {
+			ts.CheckRows(t, dbt.MustQueryPrepared(decryptStmt, value), value)
+		}
+		// Ciphertext stored as an ordinary string can also be decrypted in a query.
+		dbt.MustExec("create table saved_ciphertext(value text)")
+		dbt.MustExec("insert into saved_ciphertext values (?), (?)", a, other)
+		ts.CheckRows(t, dbt.MustQuery("select column_decryption(value) from saved_ciphertext"), "same", "same")
+		// Internal SQL sees plaintext because encryption happens only on the wire.
+		tk := testkit.NewTestKit(t, ts.Store)
+		tk.MustQuery("select a,b from test.key_a where id=1").Check(testkit.Rows("same same"))
+		dbt.MustExec("create view key_view as select a,id from key_a")
+		for _, query := range []string{
+			"select min(a) from key_a",
+			"select a from key_a where id=1 union all select b from key_a where id=1 limit 1",
+			"select a from key_view where id=1",
+			"with c as (select a,id from key_a) select a from c where id=1",
+			"with recursive c(v,n) as (select a,1 from key_a where id=1 union all select v,n+1 from c where n<2) select v from c limit 1",
+			"select first_value(lower(a)) over(order by id) from key_a limit 1",
+		} {
+			checkEncrypted(ciphertext(query), "same")
+		}
+		_, err = dbt.GetDB().Exec("create temporary table key_temp(a varchar(20) encryption='Y')")
+		require.ErrorContains(t, err, "local temporary tables")
+		for _, query := range []string{
+			"select concat(key_a.a,key_b.a) from key_a join key_b using(id)",
+			"select a from key_a union all select a from key_b",
+			"with recursive c(v,n) as (select a,1 from key_a where id=1 union all select key_b.a,c.n+1 from c join key_b on key_b.id=1 where c.n<2) select v from c",
+		} {
+			_, err := dbt.GetDB().Query(query)
+			require.ErrorContains(t, err, "different tables")
+		}
+		ts.CheckRows(t, dbt.MustQuery("select concat(column_decryption(key_a.a),column_decryption(key_b.a)) from key_a join key_b using(id)"), "samesame")
+
+		dbt.MustExec("truncate table key_a")
+		newIDA := tableID("key_a")
+		var value string
+		require.ErrorContains(t, decryptStmt.QueryRow(a).Scan(&value), "is not cached")
+		require.ErrorContains(t, literalStmt.QueryRow().Scan(&value), "is not cached")
+		// Rewriting the table ID cannot make old ciphertext valid under the moved key.
+		binary.BigEndian.PutUint64(raw[1:9], uint64(newIDA))
+		rewritten := base64.StdEncoding.EncodeToString(raw)
+		ts.CheckRows(t, dbt.MustQueryPrepared(decryptStmt, rewritten), rewritten)
+		dbt.MustExec("insert into key_a values (1,'after','after')")
+		after := ciphertext("select a from key_a where id=1")
+		checkEncrypted(after, "after")
+
+		encodedKey := structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte(fmt.Sprintf("ColumnEncryptionKey:%d", newIDA)))
+		storedKey, err := ts.Store.GetSnapshot(kv.MaxVersion).Get(t.Context(), encodedKey)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(keyA, storedKey))
+		resp, err := ts.FetchStatus("/mvcc/hex/" + hex.EncodeToString(encodedKey))
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Contains(t, string(body), "access to column encryption keys is denied")
+		dbt.MustExec("drop table key_b")
+		_, err = meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(idB)
+		require.ErrorContains(t, err, "missing or invalid")
+		require.ErrorContains(t, decryptStmt.QueryRow(other).Scan(&value), "is not cached")
+
+		dbt.MustExec("create table key_p(id int, a varchar(40) encryption='Y') partition by range(id) (partition p0 values less than(10), partition p1 values less than(maxvalue))")
+		dbt.MustExec("create table key_np(id int, a varchar(40) encryption='Y')")
+		dbt.MustExec("insert into key_p values(1,'partition')")
+		dbt.MustExec("insert into key_np values(2,'standalone')")
+		idNP := tableID("key_np")
+		keyNP, err := meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(idNP)
+		require.NoError(t, err)
+		dbt.MustExec("alter table key_p exchange partition p0 with table key_np")
+		m = meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion))
+		_, err = m.GetColumnEncryptionKey(idNP)
+		require.ErrorContains(t, err, "missing or invalid")
+		movedKey, err := m.GetColumnEncryptionKey(tableID("key_np"))
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(keyNP, movedKey))
+		require.Equal(t, "partition", decryptColumnCiphertext(t, keyNP, ciphertext("select a from key_np")))
+		keyP, err := m.GetColumnEncryptionKey(tableID("key_p"))
+		require.NoError(t, err)
+		require.Equal(t, "standalone", decryptColumnCiphertext(t, keyP, ciphertext("select a from key_p")))
+
+		for _, query := range []string{
+			"alter table key_p remove partitioning",
+			"alter table key_p partition by range(id) (partition p0 values less than(10), partition p1 values less than(maxvalue))",
+		} {
+			oldID := tableID("key_p")
+			dbt.MustExec(query)
+			m = meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion))
+			_, err = m.GetColumnEncryptionKey(oldID)
+			require.ErrorContains(t, err, "missing or invalid")
+			movedKey, err := m.GetColumnEncryptionKey(tableID("key_p"))
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(keyP, movedKey))
+			require.Equal(t, "standalone", decryptColumnCiphertext(t, movedKey, ciphertext("select a from key_p")))
+		}
+	})
+}
+
+func TestColumnEncryptionSchemaCache(t *testing.T) {
+	for _, cacheSize := range []uint64{0, 1 << 30} {
+		t.Run(fmt.Sprintf("schema_cache_size_%d", cacheSize), func(t *testing.T) {
+			ts := servertestkit.CreateTidbTestSuite(t)
+			ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+				dbt.MustExec("set global pkdb_eal=ON")
+				defer dbt.MustExec("set global pkdb_eal=OFF")
+				oldSize := variable.SchemaCacheSize.Load()
+				defer dbt.MustExec(fmt.Sprintf("set global tidb_schema_cache_size=%d", oldSize))
+				dbt.MustExec(fmt.Sprintf("set global tidb_schema_cache_size=%d", cacheSize))
+				dbt.MustExec("create database key_cache")
+				dbt.MustExec("create table key_cache.t(id int primary key)")
+				tableID := func(name string) int64 {
+					t.Helper()
+					tbl, err := ts.Domain.InfoSchema().TableByName(t.Context(), pmodel.NewCIStr("key_cache"), pmodel.NewCIStr(name))
+					require.NoError(t, err)
+					return tbl.Meta().ID
+				}
+				id := tableID("t")
+				_, err := meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(id)
+				require.ErrorContains(t, err, "missing or invalid")
+				dbt.MustExec("alter table key_cache.t add column a varchar(40) encryption='Y'")
+				dbt.MustExec("insert into key_cache.t values(1,'cached')")
+				key, err := meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(id)
+				require.NoError(t, err)
+				writeKey := func(id int64, value []byte) {
+					t.Helper()
+					encodedKey := structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte(fmt.Sprintf("ColumnEncryptionKey:%d", id)))
+					txn, err := ts.Store.Begin()
+					require.NoError(t, err)
+					if value == nil {
+						require.NoError(t, txn.Delete(encodedKey))
+					} else {
+						require.NoError(t, txn.Set(encodedKey, value))
+					}
+					require.NoError(t, txn.Commit(t.Context()))
+					require.NoError(t, ts.Domain.Reload())
+				}
+				query := func(sql string, args ...any) string {
+					t.Helper()
+					var value string
+					require.NoError(t, dbt.GetDB().QueryRow(sql, args...).Scan(&value))
+					return value
+				}
+				ciphertext := query("select a from key_cache.t where id=1")
+				stmt := dbt.MustPrepare("select column_decryption(?)")
+				defer stmt.Close()
+
+				// Cached table schemas retain their keys across queries and unrelated DDL.
+				writeKey(id, nil)
+				dbt.MustExec("create table key_cache.plain(a varchar(40)) encryption='Y'")
+				require.Equal(t, "cached", decryptColumnCiphertext(t, key, query("select a from key_cache.t where id=1")))
+				ts.CheckRows(t, dbt.MustQueryPrepared(stmt, ciphertext), "cached")
+				isV2, v2 := infoschema.IsV2(ts.Domain.InfoSchema())
+				require.Equal(t, cacheSize > 0, isV2)
+				if isV2 {
+					v2.EvictTable(pmodel.NewCIStr("key_cache"), pmodel.NewCIStr("t"))
+					var value string
+					require.ErrorContains(t, stmt.QueryRow(ciphertext).Scan(&value), "is not cached")
+				}
+				writeKey(id, key)
+				// Standalone decryption loads and caches the table through the schema path.
+				ts.CheckRows(t, dbt.MustQueryPrepared(stmt, ciphertext), "cached")
+				writeKey(id, nil)
+				ts.CheckRows(t, dbt.MustQueryPrepared(stmt, ciphertext), "cached")
+				require.Equal(t, "cached", decryptColumnCiphertext(t, key, query("select a from key_cache.t where id=1")))
+				writeKey(id, key)
+
+				// Table-level ENCRYPTION alone must not create a key, including during DDL.
+				for _, ddl := range []string{
+					"alter table key_cache.plain comment='reload schema'",
+					"truncate table key_cache.plain",
+				} {
+					_, err = meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(tableID("plain"))
+					require.ErrorContains(t, err, "missing or invalid")
+					dbt.MustExec(ddl)
+				}
+				_, err = meta.NewReader(ts.Store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(tableID("plain"))
+				require.ErrorContains(t, err, "missing or invalid")
+
+				// Removing the last encrypted column replaces the schema without a key.
+				dbt.MustExec("alter table key_cache.t drop column a")
+				var value string
+				require.ErrorContains(t, stmt.QueryRow(ciphertext).Scan(&value), "is not cached")
+				dbt.MustExec("alter table key_cache.t add column a varchar(40) encryption='Y'")
+				ts.CheckRows(t, dbt.MustQueryPrepared(stmt, ciphertext), "cached")
+
+				// A full schema load also skips keys of tables without encrypted columns.
+				otherSize := uint64(1 << 30)
+				if isV2 {
+					otherSize = 0
+				}
+				dbt.MustExec(fmt.Sprintf("set global tidb_schema_cache_size=%d", otherSize))
+				require.NoError(t, ts.Domain.Reload())
+				ts.CheckRows(t, dbt.MustQueryPrepared(stmt, ciphertext), "cached")
+				dbt.MustExec("drop database key_cache")
+				require.ErrorContains(t, stmt.QueryRow(ciphertext).Scan(&value), "is not cached")
+			})
+		})
+	}
 }

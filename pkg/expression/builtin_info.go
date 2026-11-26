@@ -1621,7 +1621,7 @@ func (b *builtinTiDBDecodePlanSig) evalString(ctx EvalContext, row chunk.Row) (s
 	return planTree, false, nil
 }
 
-// ColumnDecryptionFunctionClass is used to decrypt a column value.
+// ColumnDecryptionFunctionClass decrypts ciphertext and marks an expression for plaintext output.
 type ColumnDecryptionFunctionClass struct {
 	baseFunctionClass
 }
@@ -1639,6 +1639,11 @@ func (c *ColumnDecryptionFunctionClass) getFunction(ctx BuildContext, args []Exp
 
 type builtinColumnDecryptionSig struct {
 	baseBuiltinFunc
+	expropt.InfoSchemaPropReader
+}
+
+func (b *builtinColumnDecryptionSig) RequiredOptionalEvalProps() OptionalEvalPropKeySet {
+	return b.InfoSchemaPropReader.RequiredOptionalEvalProps()
 }
 
 func (b *builtinColumnDecryptionSig) Clone() builtinFunc {
@@ -1652,13 +1657,23 @@ func (b *builtinColumnDecryptionSig) evalString(ctx EvalContext, row chunk.Row) 
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	cipherBytes := []byte(encoded)
-
-	plaintext, err := encrypt.AESDecryptWithGCM(cipherBytes)
+	tableID, payload, err := encrypt.DecodeColumnCiphertext(encoded)
 	if err != nil {
 		return encoded, false, nil
 	}
-
+	is, err := b.GetDomainInfoSchema(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	// EvalContext does not expose a context.Context.
+	key := is.ColumnEncryptionKey(context.TODO(), tableID)
+	if key == nil {
+		return "", false, errors.Errorf("column encryption key for table %d is not cached", tableID)
+	}
+	plaintext, err := encrypt.AESDecryptWithGCM(payload, key)
+	if err != nil {
+		return encoded, false, nil
+	}
 	return string(plaintext), false, nil
 }
 

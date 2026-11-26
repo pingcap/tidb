@@ -223,6 +223,15 @@ func (is *infoSchema) base() *infoSchema {
 	return is
 }
 
+// ColumnEncryptionKey returns the read-only key cached in the table schema.
+func (is *infoSchema) ColumnEncryptionKey(ctx stdctx.Context, tableID int64) []byte {
+	tbl, ok := is.TableByID(ctx, tableID)
+	if !ok {
+		return nil
+	}
+	return tbl.Meta().ColumnEncryptionKey
+}
+
 func newInfoSchema() *infoSchema {
 	return &infoSchema{
 		infoSchemaMisc: infoSchemaMisc{

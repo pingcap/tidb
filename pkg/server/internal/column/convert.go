@@ -33,7 +33,6 @@ func ConvertColumnInfo(fld *resolve.ResultField) (ci *Info) {
 		Type:         fld.Column.GetType(),
 		SubType:      fld.Column.FieldType.GetSubType(),
 		DefaultValue: fld.Column.GetDefaultValue(),
-		Encryption:   fld.Column.Encryption,
 	}
 
 	if fld.EmptyOrgName {
@@ -41,6 +40,9 @@ func ConvertColumnInfo(fld *resolve.ResultField) (ci *Info) {
 	}
 	if fld.Table != nil {
 		ci.OrgTable = fld.Table.Name.O
+		if fld.Column.Encryption {
+			ci.TableID = fld.Table.ID
+		}
 	}
 	if fld.Column.GetFlen() != types.UnspecifiedLength {
 		ci.ColumnLength = uint32(fld.Column.GetFlen())

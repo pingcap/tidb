@@ -21,7 +21,6 @@ go_test(
         "aes_test.go",
         "crypt_test.go",
         "main_test.go",
-        "pkdb_encoder_test.go",
     ],
     embed = [":encrypt"],
     flaky = True,

@@ -105,6 +105,9 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 			return ver, errors.Trace(err)
 		}
 		metaMut := jobCtx.metaMut
+		if err = metaMut.DropColumnEncryptionKey(tblInfo.ID); err != nil {
+			return ver, errors.Trace(err)
+		}
 		if tblInfo.IsSequence() {
 			if err = metaMut.DropSequence(job.SchemaID, job.TableID); err != nil {
 				return ver, errors.Trace(err)
@@ -583,6 +586,9 @@ func (w *worker) onTruncateTableReplaceMeta(
 		tblInfo.TiFlashReplica.Available = false
 	}
 
+	if err = metaMut.MoveColumnEncryptionKey(tblInfo.ID, args.NewTableID); err != nil {
+		return ver, errors.Trace(err)
+	}
 	tblInfo.ID = args.NewTableID
 
 	// build table & partition bundles if any.

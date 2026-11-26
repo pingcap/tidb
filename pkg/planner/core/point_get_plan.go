@@ -1736,6 +1736,13 @@ func buildSchemaFromFields(
 	[]bool,
 ) {
 	columns := make([]*expression.Column, 0, len(tbl.Columns)+1)
+	newColumn := func(col *model.ColumnInfo) *expression.Column {
+		column := colInfoToColumn(col, len(columns))
+		if col.Encryption {
+			column.EncryptionID = tbl.ID
+		}
+		return column
+	}
 	names := make([]*types.FieldName, 0, len(tbl.Columns)+1)
 	if len(fields) > 0 {
 		unfold := make([]bool, 0, len(tbl.Columns)+1)
@@ -1753,7 +1760,7 @@ func buildSchemaFromFields(
 						ColName:     col.Name,
 					})
 					unfold = append(unfold, true)
-					columns = append(columns, colInfoToColumn(col, len(columns)))
+					columns = append(columns, newColumn(col))
 				}
 				continue
 			}
@@ -1786,7 +1793,7 @@ func buildSchemaFromFields(
 				ColName:     asName,
 			})
 			unfold = append(unfold, false)
-			columns = append(columns, colInfoToColumn(col, len(columns)))
+			columns = append(columns, newColumn(col))
 		}
 		return expression.NewSchema(columns...), names, unfold
 	}
@@ -1799,7 +1806,7 @@ func buildSchemaFromFields(
 			OrigColName: col.Name,
 			ColName:     col.Name,
 		})
-		column := colInfoToColumn(col, len(columns))
+		column := newColumn(col)
 		columns = append(columns, column)
 	}
 	schema := expression.NewSchema(columns...)

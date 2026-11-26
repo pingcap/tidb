@@ -355,9 +355,14 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 			position := len(plan4Agg.AggFuncs)
 			aggIndexMap[i] = position
 			plan4Agg.AggFuncs = append(plan4Agg.AggFuncs, newFunc)
+			tableID, err := columnEncryptionID(newArgList...)
+			if err != nil {
+				return nil, nil, err
+			}
 			column := expression.Column{
-				UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
-				RetType:  newFunc.RetTp,
+				EncryptionID: tableID,
+				UniqueID:     b.ctx.GetSessionVars().AllocPlanColumnID(),
+				RetType:      newFunc.RetTp,
 			}
 			schema4Agg.Append(&column)
 			names = append(names, types.EmptyName)
@@ -1154,13 +1159,16 @@ func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPl
 	if cc, ok := expr.(*expression.CorrelatedColumn); ok {
 		correlatedColUniqueID = cc.UniqueID
 	}
-	encryption := containsEncryptedColumn(expr)
+	tableID, err := columnEncryptionID(expr)
+	if err != nil {
+		return nil, nil, err
+	}
 	// for expr projection, we should record the map relationship <hashcode, uniqueID> down.
 	newCol := &expression.Column{
 		UniqueID:              b.ctx.GetSessionVars().AllocPlanColumnID(),
 		RetType:               expr.GetType(b.ctx.GetExprCtx().GetEvalCtx()),
 		CorrelatedColUniqueID: correlatedColUniqueID,
-		Encryption:            encryption,
+		EncryptionID:          tableID,
 	}
 	if b.ctx.GetSessionVars().OptimizerEnableNewOnlyFullGroupByCheck {
 		if b.ctx.GetSessionVars().MapHashCode2UniqueID4ExtendedCol == nil {
@@ -1172,23 +1180,36 @@ func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPl
 	return newCol, name, nil
 }
 
-// containsEncryptedColumn recursively checks if any column in the expression tree is marked as encrypted.
-// If the expression contains a column_decryption function, that subtree is treated as already decrypted.
-func containsEncryptedColumn(expr expression.Expression) bool {
-	switch e := expr.(type) {
-	case *expression.Column:
-		return e.Encryption
-	case *expression.ScalarFunction:
-		if e.FuncName.L == ast.ColumnDecryption {
-			return false
-		}
-		for _, arg := range e.GetArgs() {
-			if containsEncryptedColumn(arg) {
-				return true
+// columnEncryptionID propagates the encryption source table ID, stopping at
+// column_decryption. A result cannot be encrypted with two different table keys.
+func columnEncryptionID(exprs ...expression.Expression) (int64, error) {
+	var tableID int64
+	for _, expr := range exprs {
+		var id int64
+		switch e := expr.(type) {
+		case *expression.Column:
+			id = e.EncryptionID
+		case *expression.CorrelatedColumn:
+			id = e.EncryptionID
+		case *expression.ScalarFunction:
+			if e.FuncName.L == ast.ColumnDecryption {
+				continue
+			}
+			var err error
+			id, err = columnEncryptionID(e.GetArgs()...)
+			if err != nil {
+				return 0, err
 			}
 		}
+		if id == 0 {
+			continue
+		}
+		if tableID != 0 && tableID != id {
+			return 0, errors.New("result combines encrypted columns from different tables; use column_decryption explicitly")
+		}
+		tableID = id
 	}
-	return false
+	return tableID, nil
 }
 
 type userVarTypeProcessor struct {
@@ -1647,9 +1668,14 @@ func (b *PlanBuilder) buildProjection4Union(_ context.Context, u *logicalop.Logi
 		resultTp.SetCollate(collation.Collation)
 		b.setUnionFlen(resultTp, tmpExprs)
 		names = append(names, &types.FieldName{ColName: u.Children()[0].OutputNames()[i].ColName})
+		tableID, err := columnEncryptionID(tmpExprs...)
+		if err != nil {
+			return err
+		}
 		unionCols = append(unionCols, &expression.Column{
-			RetType:  resultTp,
-			UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
+			EncryptionID: tableID,
+			RetType:      resultTp,
+			UniqueID:     b.ctx.GetSessionVars().AllocPlanColumnID(),
 		})
 	}
 	u.SetSchema(expression.NewSchema(unionCols...))
@@ -4829,12 +4855,14 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 			NotExplicitUsable: col.State != model.StatePublic,
 		})
 		newCol := &expression.Column{
-			UniqueID:   sessionVars.AllocPlanColumnID(),
-			ID:         col.ID,
-			RetType:    col.FieldType.Clone(),
-			OrigName:   names[i].String(),
-			IsHidden:   col.Hidden,
-			Encryption: col.Encryption,
+			UniqueID: sessionVars.AllocPlanColumnID(),
+			ID:       col.ID,
+			RetType:  col.FieldType.Clone(),
+			OrigName: names[i].String(),
+			IsHidden: col.Hidden,
+		}
+		if col.Encryption {
+			newCol.EncryptionID = tableInfo.ID
 		}
 		if col.IsPKHandleColumn(tableInfo) {
 			handleCols = util.NewIntHandleCols(newCol)
@@ -5336,8 +5364,9 @@ func (b *PlanBuilder) buildProjUponView(_ context.Context, dbName pmodel.CIStr, 
 			DBName:      dbName,
 		})
 		projSchema.Append(&expression.Column{
-			UniqueID: cols[i].UniqueID,
-			RetType:  cols[i].GetStaticType(),
+			EncryptionID: cols[i].EncryptionID,
+			UniqueID:     cols[i].UniqueID,
+			RetType:      cols[i].GetStaticType(),
 		})
 		projExprs = append(projExprs, cols[i])
 	}
@@ -6615,9 +6644,14 @@ func (b *PlanBuilder) buildProjectionForWindow(ctx context.Context, p base.Logic
 		}
 		proj.Exprs = append(proj.Exprs, newArg)
 		proj.SetOutputNames(append(proj.OutputNames(), types.EmptyName))
+		tableID, err := columnEncryptionID(newArg)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
 		col := &expression.Column{
-			UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
-			RetType:  newArg.GetType(b.ctx.GetExprCtx().GetEvalCtx()),
+			EncryptionID: tableID,
+			UniqueID:     b.ctx.GetSessionVars().AllocPlanColumnID(),
+			RetType:      newArg.GetType(b.ctx.GetExprCtx().GetEvalCtx()),
 		}
 		proj.Schema().Append(col)
 		newArgList = append(newArgList, col)
@@ -6954,9 +6988,14 @@ func (b *PlanBuilder) buildWindowFunctions(ctx context.Context, p base.LogicalPl
 			desc.WrapCastForAggArgs(b.ctx.GetExprCtx())
 			descs = append(descs, desc)
 			windowMap[windowFunc] = schema.Len()
+			tableID, err := columnEncryptionID(desc.Args...)
+			if err != nil {
+				return nil, nil, err
+			}
 			schema.Append(&expression.Column{
-				UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
-				RetType:  desc.RetTp,
+				EncryptionID: tableID,
+				UniqueID:     b.ctx.GetSessionVars().AllocPlanColumnID(),
+				RetType:      desc.RetTp,
 			})
 			window.SetOutputNames(append(window.OutputNames(), types.EmptyName))
 		}
@@ -7887,6 +7926,12 @@ func (b *PlanBuilder) buildProjection4CTEUnion(_ context.Context, seed base.Logi
 	exprs := make([]expression.Expression, len(seed.Schema().Columns))
 	resSchema := getResultCTESchema(seed.Schema(), b.ctx.GetSessionVars())
 	for i, col := range recur.Schema().Columns {
+		tableID, err := columnEncryptionID(seed.Schema().Columns[i], col)
+		if err != nil {
+			return nil, err
+		}
+		seed.Schema().Columns[i].EncryptionID = tableID
+		resSchema.Columns[i].EncryptionID = tableID
 		if !resSchema.Columns[i].RetType.Equal(col.RetType) {
 			exprs[i] = expression.BuildCastFunction4Union(b.ctx.GetExprCtx(), col, resSchema.Columns[i].RetType)
 		} else {

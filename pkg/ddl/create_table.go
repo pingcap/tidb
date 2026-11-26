@@ -968,7 +968,13 @@ func BuildSessionTemporaryTableInfo(ctx *metabuild.Context, store kv.Storage, is
 	} else {
 		tbInfo, err = buildTableInfoWithCheck(ctx, store, s, dbCharset, dbCollate, placementPolicyRef)
 	}
-	return tbInfo, err
+	if err != nil {
+		return nil, err
+	}
+	if tbInfo.HasEncryption() {
+		return nil, errors.New("column encryption is not supported on local temporary tables")
+	}
+	return tbInfo, nil
 }
 
 // BuildTableInfoWithStmt builds model.TableInfo from a SQL statement without validity check

@@ -15,6 +15,7 @@
 package serial
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -797,12 +798,29 @@ func TestTruncateTableUpdateSchemaVersionErr(t *testing.T) {
 	require.NoError(t, err)
 	defer tk.MustExec(fmt.Sprintf("set @@global.tidb_ddl_error_count_limit = %d", limit))
 
-	tk.MustExec("create table t (a int)")
+	tk.MustExec("set global pkdb_eal=ON")
+	defer tk.MustExec("set global pkdb_eal=OFF")
+	tk.MustExec("create table t (a int encryption='Y')")
+	oldID := external.GetTableByName(t, tk, "test", "t").Meta().ID
+	key, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(oldID)
+	require.NoError(t, err)
 	err = tk.ExecToErr("truncate table t")
 	require.EqualError(t, err, "[ddl:-1]DDL job rollback, error msg: mock update version error")
+	require.Equal(t, oldID, external.GetTableByName(t, tk, "test", "t").Meta().ID)
+	keyAfter, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetColumnEncryptionKey(oldID)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(key, keyAfter), "failed TRUNCATE must retain the original key")
 	// Disable fail point.
 	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockTruncateTableUpdateVersionError"))
 	tk.MustExec("truncate table t")
+	newID := external.GetTableByName(t, tk, "test", "t").Meta().ID
+	require.NotEqual(t, oldID, newID)
+	m := meta.NewReader(store.GetSnapshot(kv.MaxVersion))
+	_, err = m.GetColumnEncryptionKey(oldID)
+	require.ErrorContains(t, err, "missing or invalid")
+	keyAfter, err = m.GetColumnEncryptionKey(newID)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(key, keyAfter), "retried TRUNCATE must move the original key")
 }
 
 func TestCanceledJobTakeTime(t *testing.T) {

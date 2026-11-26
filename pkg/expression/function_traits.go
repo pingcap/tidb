@@ -47,6 +47,8 @@ var UnCacheableFunctions = map[string]struct{}{
 
 // unFoldableFunctions stores functions which can not be folded duration constant folding stage.
 var unFoldableFunctions = map[string]struct{}{
+	ast.ColumnDecryption: {}, // Depends on the current table key metadata.
+
 	ast.Sysdate:         {},
 	ast.FoundRows:       {},
 	ast.Rand:            {},

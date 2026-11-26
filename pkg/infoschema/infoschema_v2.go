@@ -1010,6 +1010,15 @@ func (is *infoschemaV2) TableByID(ctx context.Context, id int64) (val table.Tabl
 	return ret, true
 }
 
+// ColumnEncryptionKey uses the existing table schema cache, including lazy loading.
+func (is *infoschemaV2) ColumnEncryptionKey(ctx context.Context, tableID int64) []byte {
+	tbl, ok := is.TableByID(WithRefillOption(ctx, true), tableID)
+	if !ok {
+		return nil
+	}
+	return tbl.Meta().ColumnEncryptionKey
+}
+
 // TableItemByID implements the InfoSchema interface.
 // It only contains memory operations, no worries about accessing the storage.
 func (is *infoschemaV2) TableItemByID(tableID int64) (TableItem, bool) {

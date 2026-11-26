@@ -190,10 +190,10 @@ func colNames2ResultFields(schema *expression.Schema, names []*types.FieldName, 
 			emptyOrgName = true
 		}
 		rf := &resolve.ResultField{
-			Column:       &model.ColumnInfo{Name: origColName, FieldType: *schema.Columns[i].RetType, Encryption: schema.Columns[i].Encryption},
+			Column:       &model.ColumnInfo{Name: origColName, FieldType: *schema.Columns[i].RetType, Encryption: schema.Columns[i].EncryptionID != 0},
 			ColumnAsName: names[i].ColName,
 			EmptyOrgName: emptyOrgName,
-			Table:        &model.TableInfo{Name: names[i].OrigTblName},
+			Table:        &model.TableInfo{Name: names[i].OrigTblName, ID: schema.Columns[i].EncryptionID},
 			TableAsName:  names[i].TblName,
 			DBName:       dbName,
 		}

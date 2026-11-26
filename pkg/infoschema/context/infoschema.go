@@ -99,6 +99,8 @@ type TableInfoResult struct {
 // Due to circular dependency cannot return the complete interface.
 // But MetaOnlyInfoSchema is widely used for scenes that require meta only, so we give a convenience for that.
 type MetaOnlyInfoSchema interface {
+	// ColumnEncryptionKey returns a read-only key, loading its table schema if needed.
+	ColumnEncryptionKey(ctx stdctx.Context, tableID int64) []byte
 	SchemaMetaVersion() int64
 	SchemaByName(schema pmodel.CIStr) (*model.DBInfo, bool)
 	SchemaExists(schema pmodel.CIStr) bool

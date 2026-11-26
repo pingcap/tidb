@@ -322,7 +322,8 @@ type Column struct {
 
 	CorrelatedColUniqueID int64
 
-	Encryption bool
+	// EncryptionID identifies the table used for column encryption, or zero for plaintext output.
+	EncryptionID int64
 }
 
 // SafeToShareAcrossSession returns if the function can be shared across different sessions.

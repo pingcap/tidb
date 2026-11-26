@@ -47,7 +47,9 @@ type Info struct {
 	Decimal      uint8
 	Type         uint8
 	SubType      uint8
-	Encryption   bool
+
+	// TableID identifies the table used for column encryption, or zero for plaintext output.
+	TableID int64
 }
 
 // Dump dumps Info to bytes.
@@ -81,7 +83,7 @@ func (column *Info) dump(buffer []byte, d *ResultEncoder, withDefault bool) []by
 	buffer = append(buffer, 0x0c)
 	buffer = dump.Uint16(buffer, d.ColumnTypeInfoCharsetID(column))
 	buffer = dump.Uint32(buffer, column.dumpLength())
-	if column.Encryption && variable.EnableEAL.Load() {
+	if column.TableID != 0 && variable.EnableEAL.Load() {
 		buffer = append(buffer, dumpType(mysql.TypeVarString))
 	} else {
 		buffer = append(buffer, dumpType(column.Type))
@@ -155,9 +157,9 @@ func dumpType(tp byte) byte {
 	}
 }
 
-func dumpEncyptedData(d *ResultEncoder, col *Info, i int, row chunk.Row) ([]byte, bool) {
-	if !col.Encryption || !variable.EnableEAL.Load() {
-		return nil, false
+func dumpEncryptedData(d *ResultEncoder, col *Info, i int, row chunk.Row) ([]byte, bool, error) {
+	if col.TableID == 0 || !variable.EnableEAL.Load() {
+		return nil, false, nil
 	}
 	tmp := make([]byte, 0, 20)
 	switch col.Type {
@@ -213,10 +215,10 @@ func dumpEncyptedData(d *ResultEncoder, col *Info, i int, row chunk.Row) ([]byte
 		d.UpdateDataEncoding(mysql.DefaultCollationID)
 		tmp = hack.Slice(row.GetVectorFloat32(i).String())
 	default:
-		return nil, false
+		return nil, true, err.ErrInvalidType.GenWithStack("invalid encrypted column type %v", col.Type)
 	}
-	tmp = encrypt.AESEncryptWithGCM(tmp)
-	return tmp, true
+	encrypted, encryptErr := encrypt.AESEncryptWithGCM(tmp, d.ColumnEncryptionKeys[col.TableID], col.TableID)
+	return encrypted, true, encryptErr
 }
 
 // DumpTextRow dumps a row to bytes.
@@ -230,7 +232,9 @@ func DumpTextRow(buffer []byte, columns []*Info, row chunk.Row, d *ResultEncoder
 			buffer = append(buffer, 0xfb)
 			continue
 		}
-		if encryptedData, ok := dumpEncyptedData(d, col, i, row); ok {
+		if encryptedData, ok, encryptErr := dumpEncryptedData(d, col, i, row); encryptErr != nil {
+			return nil, encryptErr
+		} else if ok {
 			buffer = dump.LengthEncodedString(buffer, d.EncodeData(encryptedData))
 			continue
 		}
@@ -330,7 +334,9 @@ func DumpBinaryRow(buffer []byte, columns []*Info, row chunk.Row, d *ResultEncod
 			buffer[nullBitmapOff+bytePos] |= 1 << bitPos
 			continue
 		}
-		if encryptedData, ok := dumpEncyptedData(d, col, i, row); ok {
+		if encryptedData, ok, encryptErr := dumpEncryptedData(d, col, i, row); encryptErr != nil {
+			return nil, encryptErr
+		} else if ok {
 			buffer = dump.LengthEncodedString(buffer, d.EncodeData(encryptedData))
 			continue
 		}
