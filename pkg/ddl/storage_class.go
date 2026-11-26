@@ -395,56 +395,77 @@ func BuildStorageClassForPartitions(
 	if settings == nil {
 		return nil
 	}
-	for _, def := range settings.Defs {
-		if err := checkStorageClassPartitionScope(tbInfo, partitions, def); err != nil {
-			return err
-		}
+	evaluator, err := newStorageClassPartitionEvaluator(tbInfo, partitions, settings)
+	if err != nil {
+		return err
 	}
-
-	defaultDef := firstNoScopeStorageClassDef(settings.Defs)
-
-PartitionLoop:
 	for i := range partitions {
 		part := &partitions[i]
-		for _, def := range settings.Defs {
-			if def.HasNoScopeDef() {
-				continue
-			}
-
-			if len(def.NamesIn) > 0 {
-				if isPartitionMatchNamesIn(part, def.NamesIn) {
-					setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
-					continue PartitionLoop
-				}
-			}
-
-			if def.LessThan != nil {
-				matched, err := isPartitionMatchLessThan(tbInfo, part, *def.LessThan)
-				if err != nil {
-					return err
-				}
-				if matched {
-					setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
-					continue PartitionLoop
-				}
-			}
-
-			if len(def.ValuesIn) > 0 {
-				if isPartitionMatchValuesIn(part, def.ValuesIn) {
-					setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
-					continue PartitionLoop
-				}
-			}
+		def, err := evaluator.matchingDef(part)
+		if err != nil {
+			return err
 		}
-
-		if defaultDef != nil {
-			setStorageClassTierForPartition(tbInfo, part, defaultDef.Tier, defaultDef.Transitions)
+		if def == nil {
+			setStorageClassTierForPartition(tbInfo, part, model.StorageClassTierDefault, nil)
 			continue
 		}
-		setStorageClassTierForPartition(tbInfo, part, model.StorageClassTierDefault, nil)
+		setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
 	}
-
 	return nil
+}
+
+// storageClassPartitionEvaluator decides partition storage classes without
+// modifying table metadata.
+type storageClassPartitionEvaluator struct {
+	tbInfo     *model.TableInfo
+	defs       []*model.StorageClassDef
+	defaultDef *model.StorageClassDef
+}
+
+func newStorageClassPartitionEvaluator(
+	tbInfo *model.TableInfo,
+	partitions []model.PartitionDefinition,
+	settings *model.StorageClassSettings,
+) (*storageClassPartitionEvaluator, error) {
+	for _, def := range settings.Defs {
+		if err := checkStorageClassPartitionScope(tbInfo, partitions, def); err != nil {
+			return nil, err
+		}
+	}
+	return &storageClassPartitionEvaluator{
+		tbInfo:     tbInfo,
+		defs:       settings.Defs,
+		defaultDef: firstNoScopeStorageClassDef(settings.Defs),
+	}, nil
+}
+
+// matchingDef returns the first scoped definition matching the partition, then
+// the table-level default definition, or nil for the default tier.
+func (e *storageClassPartitionEvaluator) matchingDef(part *model.PartitionDefinition) (*model.StorageClassDef, error) {
+	for _, def := range e.defs {
+		if def.HasNoScopeDef() {
+			continue
+		}
+
+		if len(def.NamesIn) > 0 && isPartitionMatchNamesIn(part, def.NamesIn) {
+			return def, nil
+		}
+
+		if def.LessThan != nil {
+			matched, err := isPartitionMatchLessThan(e.tbInfo, part, *def.LessThan)
+			if err != nil {
+				return nil, err
+			}
+			if matched {
+				return def, nil
+			}
+		}
+
+		if len(def.ValuesIn) > 0 && isPartitionMatchValuesIn(part, def.ValuesIn) {
+			return def, nil
+		}
+	}
+	return e.defaultDef, nil
 }
 
 func firstNoScopeStorageClassDef(defs []*model.StorageClassDef) *model.StorageClassDef {
