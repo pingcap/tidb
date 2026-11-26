@@ -1844,11 +1844,11 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 	// schema but the subquery can still name it, so count it against the full schema.
 	// Otherwise the subquery looks uncorrelated and is rewritten to an inner join
 	// that leaves that reference unbound.
-	outerSchema := planCtx.plan.Schema()
+	corScope := planCtx.plan.Schema()
 	if fullSchema, _ := findJoinFullSchema(planCtx.plan); fullSchema != nil {
-		outerSchema = fullSchema
+		corScope = fullSchema
 	}
-	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, outerSchema)
+	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, corScope)
 	noDecorrelate := isNoDecorrelate(planCtx, corCols, hintFlags, handlingInSubquery)
 	// When EnableCorrelateSubquery is ON (set by the correlate alternative round),
 	// prevent decorrelation of correlated IN subqueries so they stay as Apply with index lookups.
