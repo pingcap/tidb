@@ -74,6 +74,13 @@ impl<T: Default> PerKeyspace<T> {
         )
     }
 
+    /// Keyspace `keyspace_id`'s entry, or the shared one for a holder that
+    /// names no keyspace.
+    #[must_use]
+    pub fn of_or_shared(&self, keyspace_id: Option<u32>) -> Arc<T> {
+        keyspace_id.map_or_else(|| self.shared(), |keyspace_id| self.of(keyspace_id))
+    }
+
     /// Every keyspace's entry and the shared one, for a check across
     /// keyspaces.
     #[must_use]

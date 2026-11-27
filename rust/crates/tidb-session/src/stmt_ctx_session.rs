@@ -23,6 +23,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self
     }
 
+    fn store_keyspace_id(&self) -> u32 {
+        self.store_keyspace_id
+    }
+
 
 
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle> {

@@ -662,6 +662,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             snapshot.init_chunk_size,
             snapshot.max_chunk_size,
         )
+        .in_keyspace(self.store_keyspace_id())
     }
 
     /// The statement's snapshot of the session time zone, which
@@ -2499,6 +2500,11 @@ impl From<&StmtOutput> for StatementCompletion {
 pub struct ResultMaterializationAuthority {
     current_tso: Option<crate::CurrentTso>,
     start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    /// The keyspace ID of the producing session's store, whose
+    /// min-start-ts report the retained snapshot holds back; `None` for a
+    /// caller that names none, which holds back every keyspace's (design
+    /// §6.5).
+    keyspace_id: Option<u32>,
     memory: crate::StatementMemory,
     init_chunk_size: usize,
     max_chunk_size: usize,
@@ -2523,7 +2529,23 @@ impl ResultMaterializationAuthority {
             max_chunk_size,
             start_ts_guard: None,
             current_tso: None,
+            keyspace_id: None,
         }
+    }
+
+    /// The same authority for a statement over keyspace `keyspace_id`'s
+    /// store (`Session::store_keyspace_id`).
+    #[must_use]
+    pub fn in_keyspace(mut self, keyspace_id: u32) -> Self {
+        self.keyspace_id = Some(keyspace_id);
+        self
+    }
+
+    /// The keyspace whose min-start-ts report the retained snapshot holds
+    /// back, if the producer named one.
+    #[must_use]
+    pub fn keyspace_id(&self) -> Option<u32> {
+        self.keyspace_id
     }
 
     /// The same statement's authority under the chunk bounds a later build
@@ -2538,10 +2560,9 @@ impl ResultMaterializationAuthority {
     /// Retains the snapshot across transaction completion until result/cursor close.
     #[must_use]
     pub fn with_start_ts(mut self, start_ts: u64) -> Self {
-        // The result does not know its store's keyspace: it holds back
-        // every keyspace's GC (design §6.5).
-        self.start_ts_guard = (start_ts != 0 && start_ts != u64::MAX)
-            .then(|| Arc::new(tidb_kv::ACTIVE_START_TS.shared().hold(start_ts)));
+        self.start_ts_guard = (start_ts != 0 && start_ts != u64::MAX).then(|| {
+            Arc::new(tidb_kv::ACTIVE_START_TS.of_or_shared(self.keyspace_id).hold(start_ts))
+        });
         self
     }
 
@@ -2588,6 +2609,9 @@ pub type StatementChunkPool = (
 pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// The session facts Go's preprocessor reads through `sctx`.
     fn preprocess_context(&self) -> &dyn tidb_planner::preprocess::PreprocessContext;
+    /// Go `session.GetStore().GetCodec().GetKeyspaceID()`: the keyspace a
+    /// statement result's retained snapshot holds back GC for.
+    fn store_keyspace_id(&self) -> u32;
 
     /// Go `domain.GetDomain(ctx).StatsHandle()`.
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;
