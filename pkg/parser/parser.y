@@ -61,6 +61,76 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	}
 	return ast.MaskingPolicyRestrictOpNone, false
 }
+func mergeFullTextNgramParserParams(dst, src *ast.FullTextNgramParserParams) string {
+	if src.MinGram != nil && dst.MinGram != nil {
+		return "MIN_GRAM"
+	}
+	if src.MaxGram != nil && dst.MaxGram != nil {
+		return "MAX_GRAM"
+	}
+	if src.Granularity != nil && dst.Granularity != nil {
+		return "GRANULARITY"
+	}
+	if src.LowerCase != nil && dst.LowerCase != nil {
+		return "LOWER_CASE"
+	}
+	if src.MinGram != nil {
+		dst.MinGram = src.MinGram
+	}
+	if src.MaxGram != nil {
+		dst.MaxGram = src.MaxGram
+	}
+	if src.Granularity != nil {
+		dst.Granularity = src.Granularity
+	}
+	if src.LowerCase != nil {
+		dst.LowerCase = src.LowerCase
+	}
+	return ""
+}
+
+func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
+	if src.Ngram != nil {
+		if dst.Ngram == nil {
+			dst.Ngram = &ast.FullTextNgramParserParams{}
+		}
+		if duplicate := mergeFullTextNgramParserParams(dst.Ngram, src.Ngram); duplicate != "" {
+			return duplicate
+		}
+	}
+	if src.PathHierarchy != nil && src.PathHierarchy.Delimiter != nil {
+		if dst.PathHierarchy != nil && dst.PathHierarchy.Delimiter != nil {
+			return "DELIMITER"
+		}
+		if dst.PathHierarchy == nil {
+			dst.PathHierarchy = &ast.FullTextPathHierarchyParserParams{}
+		}
+		dst.PathHierarchy.Delimiter = src.PathHierarchy.Delimiter
+	}
+	return ""
+}
+
+func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
+	switch spec.ParserType {
+	case ast.FullTextParserTypeInvalid:
+		// Unsupported parser names are rejected by the preprocessor.
+		return ""
+	case ast.FullTextParserTypeNgramV1:
+		if spec.PathHierarchy != nil {
+			return "fulltext parser NGRAM does not support DELIMITER"
+		}
+	case ast.FullTextParserTypePathHierarchyV1:
+		if spec.Ngram != nil {
+			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
+		}
+	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1, ast.FullTextParserTypeExactV1:
+		if spec.Ngram != nil || spec.PathHierarchy != nil {
+			return "fulltext parser " + spec.ParserType.SQLName() + " does not support parameters"
+		}
+	}
+	return ""
+}
+
 %}
 
 %union {
@@ -432,6 +502,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	declare                    "DECLARE"
 	definer                    "DEFINER"
 	delayKeyWrite              "DELAY_KEY_WRITE"
+	delimiter                  "DELIMITER"
 	delta                      "DELTA"
 	digest                     "DIGEST"
 	directory                  "DIRECTORY"
@@ -459,6 +530,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	event                      "EVENT"
 	events                     "EVENTS"
 	evolve                     "EVOLVE"
+	exact                      "EXACT"
 	exchange                   "EXCHANGE"
 	exclusive                  "EXCLUSIVE"
 	execute                    "EXECUTE"
@@ -485,6 +557,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	geometryCollection         "GEOMETRYCOLLECTION"
 	global                     "GLOBAL"
 	grants                     "GRANTS"
+	granularity                "GRANULARITY"
 	handler                    "HANDLER"
 	hash                       "HASH"
 	help                       "HELP"
@@ -526,10 +599,12 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	location                   "LOCATION"
 	locked                     "LOCKED"
 	logs                       "LOGS"
+	lowerCase                  "LOWER_CASE"
 	masking                    "MASKING"
 	master                     "MASTER"
 	materialized               "MATERIALIZED"
 	maxConnectionsPerHour      "MAX_CONNECTIONS_PER_HOUR"
+	maxGram                    "MAX_GRAM"
 	max_idxnum                 "MAX_IDXNUM"
 	max_minutes                "MAX_MINUTES"
 	maxQueriesPerHour          "MAX_QUERIES_PER_HOUR"
@@ -543,12 +618,14 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	microsecond                "MICROSECOND"
 	minute                     "MINUTE"
 	minValue                   "MINVALUE"
+	minGram                    "MIN_GRAM"
 	minRows                    "MIN_ROWS"
 	mode                       "MODE"
 	modify                     "MODIFY"
 	monitor                    "MONITOR"
 	month                      "MONTH"
 	multiLineString            "MULTILINESTRING"
+	multilingual               "MULTILINGUAL"
 	multiPoint                 "MULTIPOINT"
 	multiPolygon               "MULTIPOLYGON"
 	names                      "NAMES"
@@ -557,6 +634,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	never                      "NEVER"
 	next                       "NEXT"
 	nextval                    "NEXTVAL"
+	ngram                      "NGRAM"
 	no                         "NO"
 	nocache                    "NOCACHE"
 	nocycle                    "NOCYCLE"
@@ -592,6 +670,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	partitions                 "PARTITIONS"
 	password                   "PASSWORD"
 	passwordLockTime           "PASSWORD_LOCK_TIME"
+	pathHierarchy              "PATH_HIERARCHY"
 	pause                      "PAUSE"
 	percent                    "PERCENT"
 	per_db                     "PER_DB"
@@ -693,6 +772,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	sqlTsiWeek                 "SQL_TSI_WEEK"
 	sqlTsiYear                 "SQL_TSI_YEAR"
 	srid                       "SRID"
+	standard                   "STANDARD"
 	start                      "START"
 	statsAutoRecalc            "STATS_AUTO_RECALC"
 	statsColChoice             "STATS_COL_CHOICE"
@@ -791,7 +871,6 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	dryRun                "DRYRUN"
 	dump                  "DUMP"
 	endTime               "END_TIME"
-	exact                 "EXACT"
 	execElapsed           "EXEC_ELAPSED"
 	exprPushdownBlacklist "EXPR_PUSHDOWN_BLACKLIST"
 	extract               "EXTRACT"
@@ -1288,6 +1367,14 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	ForceOpt                               "Force opt"
 	InstanceOption                         "Instance option"
 	FulltextSearchModifierOpt              "Fulltext modifier"
+	FullTextIndexPartSpecification         "fulltext index column and parsers"
+	FullTextIndexPartSpecificationList     "list of fulltext index columns and parsers"
+	FullTextParserSpec                     "typed fulltext parser specification"
+	FullTextParserSpecList                 "list of typed fulltext parser specifications"
+	FullTextParserSpecListOpt              "optional list of typed fulltext parser specifications"
+	FullTextParserParamListOpt             "optional fulltext parser parameter list"
+	FullTextParserParamList                "fulltext parser parameter list"
+	FullTextParserParam                    "fulltext parser parameter"
 	PluginNameList                         "Plugin Name List"
 	ShowImportJobTarget                    "IMPORT JOB target with optional RAW keyword"
 	ShowImportJobsTarget                   "IMPORT JOBS target with optional RAW keyword"
@@ -1706,6 +1793,8 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	CurdateSym        "CURDATE or CURRENT_DATE"
 	DefaultKwdOpt     "optional DEFAULT keyword"
 	DatabaseSym       "DATABASE or SCHEMA"
+	ProcedureIdentifier "Procedure identifier"
+	ExtendedPrivName  "Privilege or role name"
 	ExplainSym        "EXPLAIN or DESCRIBE or DESC"
 	RegexpSym         "REGEXP or RLIKE"
 	IntoOpt           "INTO or EmptyString"
@@ -1745,6 +1834,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	UnReservedKeyword               "MySQL unreserved keywords"
 	TiDBKeyword                     "TiDB added keywords"
 	FunctionNameConflict            "Built-in function call names which are conflict with keywords"
+	BuiltinFunctionNameKeyword      "Built-in function call names which are the new FTS keywords"
 	FunctionNameOptionalBraces      "Function with optional braces, all of them are reserved keywords."
 	FunctionNameDatetimePrecision   "Function with optional datetime precision, all of them are reserved keywords."
 	FunctionNameDateArith           "Date arith function call names (date_add or date_sub)"
@@ -4372,14 +4462,15 @@ ConstraintElem:
 		}
 		$$ = c
 	}
-|	"FULLTEXT" KeyOrIndexOpt IndexName '(' IndexPartSpecificationList ')' IndexOptionList
+|	"FULLTEXT" KeyOrIndexOpt IndexName '(' FullTextIndexPartSpecificationList ')' IndexOptionList
 	{
 		c := &ast.Constraint{
-			Tp:           ast.ConstraintFulltext,
-			Keys:         $5.([]*ast.IndexPartSpecification),
-			Name:         $3.(*ast.NullString).String,
-			IsEmptyIndex: $3.(*ast.NullString).Empty,
+			Tp:                              ast.ConstraintFulltext,
+			FullTextIndexPartSpecifications: $5.([]*ast.FullTextIndexPartSpecification),
+			Name:                            $3.(*ast.NullString).String,
+			IsEmptyIndex:                    $3.(*ast.NullString).Empty,
 		}
+		c.Keys = ast.FullTextIndexPartsToIndexParts(c.FullTextIndexPartSpecifications)
 		if $7 != nil {
 			c.Option = $7.(*ast.IndexOption)
 		} else {
@@ -4616,6 +4707,31 @@ BuiltinFunction:
 			Args:   $3.([]ast.ExprNode),
 		}
 	}
+|	BuiltinFunctionNameKeyword '(' ')'
+	{
+		$$ = &ast.FuncCallExpr{
+			FnName: ast.NewCIStr($1),
+		}
+	}
+|	BuiltinFunctionNameKeyword '(' ExpressionList ')'
+	{
+		$$ = &ast.FuncCallExpr{
+			FnName: ast.NewCIStr($1),
+			Args:   $3.([]ast.ExprNode),
+		}
+	}
+
+BuiltinFunctionNameKeyword:
+	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 NowSymOptionFractionParentheses:
 	'(' NowSymOptionFractionParentheses ')'
@@ -4819,6 +4935,39 @@ CreateIndexStmt:
 			LockAlg:                 indexLockAndAlgorithm,
 		}
 	}
+|	"CREATE" "FULLTEXT" "INDEX" IfNotExists Identifier IndexTypeOpt "ON" TableName '(' FullTextIndexPartSpecificationList ')' IndexOptionList IndexLockAndAlgorithmOpt
+	{
+		var indexOption *ast.IndexOption
+		if $12 != nil {
+			indexOption = $12.(*ast.IndexOption)
+			if indexOption.Tp == ast.IndexTypeInvalid && $6 != nil {
+				indexOption.Tp = $6.(ast.IndexType)
+			}
+		} else {
+			indexOption = &ast.IndexOption{}
+			if $6 != nil {
+				indexOption.Tp = $6.(ast.IndexType)
+			}
+		}
+		var indexLockAndAlgorithm *ast.IndexLockAndAlgorithm
+		if $13 != nil {
+			indexLockAndAlgorithm = $13.(*ast.IndexLockAndAlgorithm)
+			if indexLockAndAlgorithm.LockTp == ast.LockTypeDefault && indexLockAndAlgorithm.AlgorithmTp == ast.AlgorithmTypeDefault {
+				indexLockAndAlgorithm = nil
+			}
+		}
+
+		$$ = &ast.CreateIndexStmt{
+			IfNotExists:                     $4.(bool),
+			IndexName:                       $5,
+			Table:                           $8.(*ast.TableName),
+			FullTextIndexPartSpecifications: $10.([]*ast.FullTextIndexPartSpecification),
+			IndexPartSpecifications:         ast.FullTextIndexPartsToIndexParts($10.([]*ast.FullTextIndexPartSpecification)),
+			IndexOption:                     indexOption,
+			KeyType:                         ast.IndexKeyTypeFulltext,
+			LockAlg:                         indexLockAndAlgorithm,
+		}
+	}
 
 IndexPartSpecificationListOpt:
 	{
@@ -4847,6 +4996,44 @@ IndexPartSpecification:
 |	'(' Expression ')' OptOrder
 	{
 		$$ = &ast.IndexPartSpecification{Expr: $2, Desc: $4.(bool)}
+	}
+
+FullTextIndexPartSpecificationList:
+	FullTextIndexPartSpecification
+	{
+		$$ = []*ast.FullTextIndexPartSpecification{$1.(*ast.FullTextIndexPartSpecification)}
+	}
+|	FullTextIndexPartSpecificationList ',' FullTextIndexPartSpecification
+	{
+		$$ = append($1.([]*ast.FullTextIndexPartSpecification), $3.(*ast.FullTextIndexPartSpecification))
+	}
+
+FullTextIndexPartSpecification:
+	ColumnName FullTextParserSpecListOpt
+	{
+		$$ = &ast.FullTextIndexPartSpecification{
+			Column:      $1.(*ast.ColumnName),
+			ParserSpecs: $2.([]*ast.FullTextParserSpec),
+		}
+	}
+
+FullTextParserSpecListOpt:
+	{
+		$$ = []*ast.FullTextParserSpec{}
+	}
+|	"WITH" '(' FullTextParserSpecList ')'
+	{
+		$$ = $3
+	}
+
+FullTextParserSpecList:
+	FullTextParserSpec
+	{
+		$$ = []*ast.FullTextParserSpec{$1.(*ast.FullTextParserSpec)}
+	}
+|	FullTextParserSpecList ',' FullTextParserSpec
+	{
+		$$ = append($1.([]*ast.FullTextParserSpec), $3.(*ast.FullTextParserSpec))
 	}
 
 IndexLockAndAlgorithmOpt:
@@ -4893,10 +5080,6 @@ IndexKeyTypeOpt:
 |	"SPATIAL"
 	{
 		$$ = ast.IndexKeyTypeSpatial
-	}
-|	"FULLTEXT"
-	{
-		$$ = ast.IndexKeyTypeFulltext
 	}
 |	"VECTOR"
 	{
@@ -7158,7 +7341,12 @@ NUM:
 Boolean:
 	NUM
 	{
-		$$ = $1.(int64) != 0
+		v, rangeErrMsg := getInt64FromNUM($1)
+		if len(rangeErrMsg) != 0 {
+			yylex.AppendError(yylex.Errorf("%s", rangeErrMsg))
+			return 1
+		}
+		$$ = v != 0
 	}
 |	"FALSE"
 	{
@@ -7741,8 +7929,8 @@ IndexOptionList:
 				opt1.Tp = opt2.Tp
 			} else if opt2.KeyBlockSize > 0 {
 				opt1.KeyBlockSize = opt2.KeyBlockSize
-			} else if len(opt2.ParserName.O) > 0 {
-				opt1.ParserName = opt2.ParserName
+			} else if opt2.FullTextParser != nil {
+				opt1.FullTextParser = opt2.FullTextParser
 			} else if opt2.Visibility != ast.IndexVisibilityDefault {
 				opt1.Visibility = opt2.Visibility
 			} else if opt2.PrimaryKeyTp != ast.PrimaryKeyTypeDefault {
@@ -7788,10 +7976,10 @@ IndexOption:
 			Tp: $1.(ast.IndexType),
 		}
 	}
-|	"WITH" "PARSER" Identifier
+|	"WITH" "PARSER" FullTextParserSpec
 	{
 		$$ = &ast.IndexOption{
-			ParserName: ast.NewCIStr($3),
+			FullTextParser: $3.(*ast.FullTextParserSpec),
 		}
 	}
 |	"COMMENT" stringLit
@@ -7853,6 +8041,73 @@ IndexOption:
 		$$ = &ast.IndexOption{
 			Condition: $2.(ast.ExprNode),
 		}
+	}
+
+FullTextParserSpec:
+	Identifier FullTextParserParamListOpt
+	{
+		parserName := $1
+		spec := $2.(*ast.FullTextParserSpec)
+		spec.ParserType = ast.GetFullTextParserTypeBySQLName(parserName)
+		if spec.ParserType == ast.FullTextParserTypeInvalid {
+			spec.ParserName = ast.NewCIStr(parserName)
+		}
+		if errMsg := validateFullTextParserParams(spec); errMsg != "" {
+			yylex.AppendError(yylex.Errorf("%s", errMsg))
+			return 1
+		}
+		$$ = spec
+	}
+
+FullTextParserParamListOpt:
+	{
+		$$ = &ast.FullTextParserSpec{}
+	}
+|	'(' FullTextParserParamList ')'
+	{
+		$$ = $2
+	}
+
+FullTextParserParamList:
+	FullTextParserParam
+	{
+		$$ = $1
+	}
+|	FullTextParserParamList ',' FullTextParserParam
+	{
+		params := $1.(*ast.FullTextParserSpec)
+		if duplicate := mergeFullTextParserParams(params, $3.(*ast.FullTextParserSpec)); duplicate != "" {
+			yylex.AppendError(yylex.Errorf("duplicate fulltext parser parameter %s", duplicate))
+			return 1
+		}
+		$$ = params
+	}
+
+FullTextParserParam:
+	"MIN_GRAM" EqOpt LengthNum
+	{
+		value := $3.(uint64)
+		$$ = &ast.FullTextParserSpec{Ngram: &ast.FullTextNgramParserParams{MinGram: &value}}
+	}
+|	"MAX_GRAM" EqOpt LengthNum
+	{
+		value := $3.(uint64)
+		$$ = &ast.FullTextParserSpec{Ngram: &ast.FullTextNgramParserParams{MaxGram: &value}}
+	}
+|	"GRANULARITY" EqOpt stringLit
+	{
+		value := $3
+		$$ = &ast.FullTextParserSpec{Ngram: &ast.FullTextNgramParserParams{Granularity: &value}}
+	}
+|	"LOWER_CASE" EqOpt Boolean
+	{
+		value := $3.(bool)
+		$$ = &ast.FullTextParserSpec{Ngram: &ast.FullTextNgramParserParams{LowerCase: &value}}
+	}
+|	"DELIMITER" EqOpt stringLit
+	{
+		value := $3
+		$$ = &ast.FullTextParserSpec{PathHierarchy: &ast.FullTextPathHierarchyParserParams{Delimiter: &value}}
 	}
 
 /*
@@ -7999,6 +8254,7 @@ UnReservedKeyword:
 |	"DATETIME"
 |	"DAY"
 |	"DEALLOCATE"
+|	"DELIMITER"
 |	"DO"
 |	"DUPLICATE"
 |	"DYNAMIC"
@@ -8018,6 +8274,7 @@ UnReservedKeyword:
 |	"EVOLVE"
 |	"EXECUTE"
 |	"EXPLORE" %prec lowerThanReplayer
+|	"EXACT" %prec lowerThanStringLitToken
 |	"EXTENDED"
 |	"FIELDS"
 |	"FILE"
@@ -8030,6 +8287,7 @@ UnReservedKeyword:
 |	"FULL"
 |	"GENERAL"
 |	"GLOBAL"
+|	"GRANULARITY"
 |	"HASH"
 |	"HELP"
 |	"HOUR"
@@ -8037,6 +8295,7 @@ UnReservedKeyword:
 |	"IMMEDIATE"
 |	"LESS"
 |	"LOCAL"
+|	"LOWER_CASE"
 |	"LAST"
 |	"NAMES"
 |	"NVARCHAR"
@@ -8089,6 +8348,7 @@ UnReservedKeyword:
 |	"WARNINGS"
 |	"YEAR"
 |	"MODE"
+|	"MULTILINGUAL"
 |	"WEEK"
 |	"WEIGHT_STRING"
 |	"ANY"
@@ -8105,10 +8365,13 @@ UnReservedKeyword:
 |	"KEY_BLOCK_SIZE"
 |	"MASTER"
 |	"MATERIALIZED"
+|	"MAX_GRAM"
 |	"MAX_ROWS"
+|	"MIN_GRAM"
 |	"MIN_ROWS"
 |	"NATIONAL"
 |	"NCHAR"
+|	"NGRAM"
 |	"ROW_FORMAT"
 |	"QUARTER"
 |	"GRANTS"
@@ -8128,6 +8391,8 @@ UnReservedKeyword:
 |	"SQL_CACHE"
 |	"INDEXES"
 |	"PROCESSLIST"
+|	"PATH_HIERARCHY"
+|	"STANDARD"
 |	"SQL_NO_CACHE"
 |	"DISABLE"
 |	"DISABLED"
@@ -8504,7 +8769,6 @@ NotKeywordToken:
 |	"EXPR_PUSHDOWN_BLACKLIST"
 |	"OPT_RULE_BLACKLIST"
 |	"BOUND"
-|	"EXACT" %prec lowerThanStringLitToken
 |	"STALENESS"
 |	"STRONG"
 |	"FLASHBACK"
@@ -8574,7 +8838,7 @@ CallStmt:
 	}
 
 ProcedureCall:
-	identifier
+	ProcedureIdentifier
 	{
 		$$ = &ast.FuncCallExpr{
 			Tp:     ast.FuncCallExprTypeGeneric,
@@ -8591,7 +8855,7 @@ ProcedureCall:
 			Args:   []ast.ExprNode{},
 		}
 	}
-|	identifier '(' ExpressionListOpt ')'
+|	ProcedureIdentifier '(' ExpressionListOpt ')'
 	{
 		$$ = &ast.FuncCallExpr{
 			Tp:     ast.FuncCallExprTypeGeneric,
@@ -8608,6 +8872,19 @@ ProcedureCall:
 			Args:   $5.([]ast.ExprNode),
 		}
 	}
+
+ProcedureIdentifier:
+	identifier
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 /************************************************************************************
  *
@@ -9447,6 +9724,16 @@ FunctionNameConflict:
 |	"UUID"
 |	"WEEK"
 |	"YEAR"
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 OptionalBraces:
 	{}
@@ -12548,6 +12835,16 @@ AuthString:
 RoleNameString:
 	stringLit
 |	identifier
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 RolenameComposed:
 	StringName '@' StringName
@@ -16365,14 +16662,27 @@ WithGrantOptionOpt:
 	}
 
 ExtendedPriv:
-	identifier
+	ExtendedPrivName
 	{
 		$$ = []string{$1}
 	}
-|	ExtendedPriv identifier
+|	ExtendedPriv ExtendedPrivName
 	{
 		$$ = append($1.([]string), $2)
 	}
+
+ExtendedPrivName:
+	identifier
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 RoleOrPrivElem:
 	"CREATE" "MASKING" "POLICY"
@@ -18171,7 +18481,7 @@ ProcedureDecl:
 		}
 		$$ = x
 	}
-|	"DECLARE" identifier "CURSOR" "FOR" ProcedureCursorSelectStmt
+|	"DECLARE" ProcedureIdentifier "CURSOR" "FOR" ProcedureCursorSelectStmt
 	{
 		name := strings.ToLower($2)
 		$$ = &ast.ProcedureCursor{
@@ -18256,7 +18566,7 @@ optValue:
 |	"VALUE"
 
 ProcedureOpenCur:
-	"OPEN" identifier
+	"OPEN" ProcedureIdentifier
 	{
 		name := strings.ToLower($2)
 		$$ = &ast.ProcedureOpenCur{
@@ -18265,7 +18575,7 @@ ProcedureOpenCur:
 	}
 
 ProcedureFetchInto:
-	"FETCH" ProcedureOptFetchNo identifier "INTO" ProcedureFetchList
+	"FETCH" ProcedureOptFetchNo ProcedureIdentifier "INTO" ProcedureFetchList
 	{
 		name := strings.ToLower($3)
 		$$ = &ast.ProcedureFetchInto{
@@ -18275,7 +18585,7 @@ ProcedureFetchInto:
 	}
 
 ProcedureCloseCur:
-	"CLOSE" identifier
+	"CLOSE" ProcedureIdentifier
 	{
 		name := strings.ToLower($2)
 		$$ = &ast.ProcedureCloseCur{
@@ -18290,11 +18600,11 @@ ProcedureOptFetchNo:
 |	"FROM"
 
 ProcedureFetchList:
-	identifier
+	ProcedureIdentifier
 	{
 		$$ = []string{strings.ToLower($1)}
 	}
-|	ProcedureFetchList ',' identifier
+|	ProcedureFetchList ',' ProcedureIdentifier
 	{
 		l := $1.([]string)
 		l = append(l, strings.ToLower($3))
@@ -18504,7 +18814,7 @@ ProcedureUnlabelLoopStmt:
 	}
 
 ProcedureLabeledBlock:
-	identifier ':' ProcedureBlockContent ProcedurceLabelOpt
+	ProcedureIdentifier ':' ProcedureBlockContent ProcedurceLabelOpt
 	{
 		labelBlock := &ast.ProcedureLabelBlock{
 			LabelName: $1,
@@ -18522,13 +18832,13 @@ ProcedurceLabelOpt:
 	{
 		$$ = ""
 	}
-|	identifier
+|	ProcedureIdentifier
 	{
 		$$ = $1
 	}
 
 ProcedurelabeledLoopStmt:
-	identifier ':' ProcedureUnlabelLoopStmt ProcedurceLabelOpt
+	ProcedureIdentifier ':' ProcedureUnlabelLoopStmt ProcedurceLabelOpt
 	{
 		labelLoop := &ast.ProcedureLabelLoop{
 			LabelName: $1,
@@ -18542,7 +18852,7 @@ ProcedurelabeledLoopStmt:
 	}
 
 ProcedureIterate:
-	"ITERATE" identifier
+	"ITERATE" ProcedureIdentifier
 	{
 		$$ = &ast.ProcedureJump{
 			Name:    $2,
@@ -18551,7 +18861,7 @@ ProcedureIterate:
 	}
 
 ProcedureLeave:
-	"LEAVE" identifier
+	"LEAVE" ProcedureIdentifier
 	{
 		$$ = &ast.ProcedureJump{
 			Name:    $2,

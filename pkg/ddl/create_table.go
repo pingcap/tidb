@@ -1274,6 +1274,14 @@ func checkConstraintNames(tableName ast.CIStr, constraints []*ast.Constraint) er
 	return nil
 }
 
+// AssignAnonymousConstraintNames assigns names to anonymous constraints in the
+// statement, using the same rules as CREATE TABLE execution. The schema tracker
+// calls it before replacing the constraints it does not maintain, so that the
+// remaining anonymous indexes keep the names they would get upstream.
+func AssignAnonymousConstraintNames(stmt *ast.CreateTableStmt) error {
+	return checkConstraintNames(stmt.Table.Name, stmt.Constraints)
+}
+
 func checkDuplicateConstraint(namesMap map[string]bool, name string, constraintType ast.ConstraintType) error {
 	if name == "" {
 		return nil
@@ -1656,6 +1664,7 @@ func BuildTableInfo(
 			unique,
 			columnarIndexType,
 			constr.Keys,
+			constr.FullTextIndexPartSpecifications,
 			constr.Option,
 			model.StatePublic,
 		)
@@ -1819,7 +1828,7 @@ func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) erro
 				Length: types.UnspecifiedLength,
 			})
 		}
-		idxInfo, err := BuildIndexInfo(ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, model.StatePublic)
+		idxInfo, err := BuildIndexInfo(ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, nil, model.StatePublic)
 		if err != nil {
 			return errors.Trace(err)
 		}
