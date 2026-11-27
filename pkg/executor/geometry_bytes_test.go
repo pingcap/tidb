@@ -69,3 +69,17 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustQuery("select count(distinct g) from g where id <= 2").Check(testkit.Rows("2"))
 	tk.MustQuery("select hex(g), count(*) from g where id <= 2 group by g order by g").Check(testkit.Rows(p+" 1", z+" 1"))
 }
+
+func TestGeometryUnionSubtypes(t *testing.T) {
+	const (
+		p = "000000000101000000000000000000F03F0000000000000040"
+		l = "0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F"
+	)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table u (p point, l linestring)")
+	tk.MustExec("insert into u values (x'" + p + "', x'" + l + "')")
+	tk.MustQuery("select hex(g) from (select p as g from u union all select l from u) t order by length(g)").Check(testkit.Rows(p, l))
+	tk.MustQuery("select hex(g) from (select p as g from u union select l from u) t order by length(g)").Check(testkit.Rows(p, l))
+}
