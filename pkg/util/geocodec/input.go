@@ -95,15 +95,15 @@ func (c *inputConverter) floats(big bool, n int) error {
 }
 
 // splitInputType splits a type word whose Z and M are EWKB flags or ISO codes (1000s).
-func splitInputType(word uint32) (typ Type, d dims, hasSRID, ok bool) {
+func splitInputType(word uint32) (typ GeomType, d dims, hasSRID, ok bool) {
 	if word&ewkbFlags != 0 || word < 1000 {
 		return splitType(word)
 	}
-	typ = Type(word % 1000)
+	typ = GeomType(word % 1000)
 	return typ, dims(word / 1000), false, word < 4000 && typ >= TypePoint && typ <= TypeGeometryCollection
 }
 
-func (c *inputConverter) geometry(depth int, want Type, parentDims dims) error {
+func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) error {
 	if depth > MaxDepth {
 		return ErrTooDeep
 	}

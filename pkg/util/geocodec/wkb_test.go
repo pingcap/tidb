@@ -46,7 +46,7 @@ func flagsOf(d dims) uint32 {
 }
 
 // le is a little-endian geometry of type typ with coordinates d, its body body.
-func le(typ Type, d dims, body ...[]byte) []byte {
+func le(typ GeomType, d dims, body ...[]byte) []byte {
 	b := []byte{byteOrderLittle}
 	b = binary.LittleEndian.AppendUint32(b, uint32(typ)|flagsOf(d))
 	for _, part := range body {
@@ -77,7 +77,7 @@ func emptyPoint(d dims) []byte {
 }
 
 // collectionOf is a collection of type typ with coordinates d holding members.
-func collectionOf(typ Type, d dims, members ...[]byte) []byte {
+func collectionOf(typ GeomType, d dims, members ...[]byte) []byte {
 	return le(typ, d, append([][]byte{count(len(members))}, members...)...)
 }
 
@@ -86,12 +86,6 @@ func collectionOf(typ Type, d dims, members ...[]byte) []byte {
 func bareOf(srid uint32, g []byte) []byte {
 	return append(binary.LittleEndian.AppendUint32(nil, srid), g...)
 }
-
-// stored makes a little-endian root geometry g without an SRID a stored value at srid.
-func stored(srid uint32, g []byte) []byte { return storedFromBare(bareOf(srid, g)) }
-
-// storedFromBare prefixes a bare value with the version byte.
-func storedFromBare(b []byte) []byte { return append([]byte{Version1}, b...) }
 
 // nestedCollections returns WKB (little-endian, no SRID) for depth GEOMETRYCOLLECTIONs,
 // each holding the next, the innermost empty.
@@ -147,19 +141,6 @@ func multiPointWKB(n int) []byte {
 	return b
 }
 
-// hostileCounts returns a 1 MiB value in MySQL's format of collections nested to the
-// depth bound, each claiming as many members as the rest of the value could hold.
-func hostileCounts() []byte {
-	const size = 1 << 20
-	b := make([]byte, 4, size)
-	for range MaxDepth {
-		b = append(b, byteOrderLittle)
-		b = binary.LittleEndian.AppendUint32(b, 7)
-		b = binary.LittleEndian.AppendUint32(b, uint32((size-len(b)-4)/minGeometrySize))
-	}
-	return append(b, make([]byte, size-len(b))...)
-}
-
 // wkbGen generates random WKB of every type, byte by byte, and knows whether what it
 // generates has a big-endian member, which the bare value cannot hold.
 type wkbGen struct {
@@ -209,7 +190,7 @@ func (g *wkbGen) float64s(b []byte, order binary.AppendByteOrder, n int) []byte 
 // genMaxDepth bounds how deep generated collections nest.
 const genMaxDepth = 4
 
-var allTypes = []Type{
+var allTypes = []GeomType{
 	TypePoint, TypeLineString, TypePolygon, TypeMultiPoint, TypeMultiLineString,
 	TypeMultiPolygon, TypeGeometryCollection,
 }
@@ -237,7 +218,7 @@ func (g *wkbGen) float() float64 {
 
 // geometry returns random WKB of type typ, little-endian at the root, and whether a member
 // is big-endian.
-func (g *wkbGen) geometry(typ Type, depth int) (b []byte, bigEndian bool) {
+func (g *wkbGen) geometry(typ GeomType, depth int) (b []byte, bigEndian bool) {
 	if depth == 1 {
 		g.canon, g.env, g.short = nil, Envelope{}, false
 	}

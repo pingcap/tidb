@@ -59,7 +59,7 @@ func FromWKB(wkb []byte, srid uint32, swapXY bool, check func(x, y float64) erro
 // GEOMETRYCOLLECTION is ErrInvalid.
 func ToWKB(bare []byte, swapXY bool) ([]byte, error) {
 	out := append([]byte(nil), bare[sridSize:]...)
-	w := walker{b: out, geometry: func(word int, typ Type, d dims, n int) error {
+	w := walker{b: out, geometry: func(word int, typ GeomType, d dims, n int) error {
 		if err := noEmpty(word, typ, d, n); err != nil {
 			return err
 		}
@@ -79,7 +79,7 @@ func ToWKB(bare []byte, swapXY bool) ([]byte, error) {
 	return out, nil
 }
 
-func noEmpty(_ int, typ Type, _ dims, n int) error {
+func noEmpty(_ int, typ GeomType, _ dims, n int) error {
 	if n == 0 && typ != TypeGeometryCollection {
 		return ErrInvalid
 	}
@@ -99,7 +99,7 @@ func swapPosition(p []byte) {
 type walker struct {
 	b        []byte
 	pos      int
-	geometry func(word int, typ Type, d dims, n int) error
+	geometry func(word int, typ GeomType, d dims, n int) error
 	position func(p []byte) error
 }
 
