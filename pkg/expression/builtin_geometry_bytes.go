@@ -27,9 +27,6 @@ import (
 // InternalFuncGeometryToBare turns a stored geometry value into its bare value.
 const InternalFuncGeometryToBare = "geometry_to_bare"
 
-// geometryFuncs take their GEOMETRY arguments in the stored format.
-var geometryFuncs = map[string]struct{}{}
-
 func isGeometryExpr(ctx BuildContext, e Expression) bool {
 	return e.GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeGeometry
 }
