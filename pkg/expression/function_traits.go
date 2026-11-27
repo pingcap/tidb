@@ -147,7 +147,9 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	// Geometry functions, unlike in MySQL.
 	ast.StAsBinary:         {},
 	ast.StAsEWKB:           {},
+	ast.StAsText:           {},
 	ast.StAsWKB:            {},
+	ast.StAsWKT:            {},
 	ast.StGeomFromEWKB:     {},
 	ast.StGeomFromText:     {},
 	ast.StGeomFromWKB:      {},
