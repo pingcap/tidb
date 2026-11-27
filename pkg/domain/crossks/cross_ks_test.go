@@ -570,7 +570,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 		require.NoError(t, err)
 		defer pool.Destroy(resource)
 		output := make(chan importer.QueryChunk, 4)
-		err = executor.RunImportQuery(ctx, resource.(sessionctx.Context), captured, sql, 1<<20, output)
+		err = executor.RunImportQuery(ctx, resource.(sessionctx.Context), captured, sql, 2, 1<<20, output)
 		require.NoError(t, err)
 		close(output)
 		result := make(map[int64]int64)
@@ -587,7 +587,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 	})
 	t.Run("job check and ordinary holder share a runtime", func(t *testing.T) {
 		ctx := util.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
-		check, err := sysKSDom.AcquireKSRuntime(targetKS, "test/job-check")
+		check, err := sysKSDom.AcquireKSRuntimeWithContext(ctx, targetKS, "test/job-check")
 		require.NoError(t, err)
 		defer check.Release(true)
 		require.Same(t, handle.SysSessionPool(), check.SysSessionPool())
