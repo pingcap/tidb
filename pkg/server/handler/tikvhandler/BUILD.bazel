@@ -6,6 +6,7 @@ go_library(
         "dxf.go",
         "flash_replica.go",
         "global_variables.go",
+        "keyspace_jobs.go",
         "tikv_handler.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/server/handler/tikvhandler",
@@ -72,7 +73,11 @@ go_library(
 go_test(
     name = "tikvhandler_test",
     timeout = "short",
-    srcs = ["dxf_test.go"],
+    srcs = [
+        "dxf_test.go",
+        "keyspace_jobs_runtime_test.go",
+        "keyspace_jobs_test.go",
+    ],
     embed = [":tikvhandler"],
     flaky = True,
     shard_count = 2,
