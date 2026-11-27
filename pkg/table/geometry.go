@@ -47,7 +47,7 @@ func CastGeometryValue(val types.Datum, srcType *types.FieldType, col *model.Col
 	var (
 		bare []byte
 		srid uint32
-		typ  geocodec.Type
+		typ  geocodec.GeomType
 		sum  geocodec.Summary
 	)
 	if fromGeometry {
@@ -97,7 +97,7 @@ func IsGeometryValueError(err error) bool {
 }
 
 // geometryTypeFits follows MySQL: GEOMETRYCOLLECTION also takes the MULTI* types.
-func geometryTypeFits(colType field_types.GeometryType, typ geocodec.Type) bool {
+func geometryTypeFits(colType field_types.GeometryType, typ geocodec.GeomType) bool {
 	switch colType {
 	case field_types.GeomGeometry:
 		return true
