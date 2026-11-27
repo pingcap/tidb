@@ -6,7 +6,8 @@ to the test password for both accounts. TIDB_TEST_HOST / TIDB_TEST_PORT select
 the listener. TIDB_TEST_TENANT_A / TIDB_TEST_TENANT_B select the keyspaces.
 TIDB_TEST_PD selects the PD whose keyspace-qualified objects the PD cases read.
 The PD cases run DDL in both tenants and need each tenant's DDL owner to make
-the PD writes; they compare PD's rule ranges byte for byte. `--self-test` runs
+the PD writes; they compare PD's rule ranges byte for byte. The concurrent DDL
+case needs both tenants' DDL owners on the node under test. `--self-test` runs
 the offline checks of those guards over recorded responses.
 Each case creates and removes its own databases. Use dedicated development
 tenants with similar DDL histories for the physical table-ID collision case.
@@ -393,11 +394,15 @@ class TenantSQLTests(unittest.TestCase):
         """Phase 3d's gate, live: both tenants alter their same-named table
         at once and plan with asynchronous statistics loads (job-ID and
         table-ID keyed state on a node), and each keeps only its own
-        schema, rows and job history. ADD INDEX and ANALYZE are left to the
-        serial test `two_keyspaces_run_ddl_with_colliding_ids_at_once`: a
-        tenant's DDL owner and peers may be other nodes of the fleet (an
-        older playground build runs neither this node's reorganization nor
-        its ANALYZE broadcast)."""
+        schema, rows and job history. Both jobs must run on this node:
+        each tenant's DDL owner is this node before and after the ALTERs
+        (`require_local_owners`), checked after the schema and history so
+        a failed run still shows them. ADD INDEX and ANALYZE are left to
+        the serial test `two_keyspaces_run_ddl_with_colliding_ids_at_once`
+        (an older playground peer runs neither this node's reorganization
+        nor its ANALYZE broadcast)."""
+        before = [self.ddl_owner_and_self(cursor) for cursor in self.clients]
+
         def alter(index):
             cursor = self.connect(self.tenants[index]).cursor()
             cursor.execute("USE " + self.schema)
@@ -423,6 +428,8 @@ class TenantSQLTests(unittest.TestCase):
             self.assertEqual(len(queries), 2, queries)
             self.assertTrue(all("_t%d_" % index in query and "_t%d_" % other not in query for query in queries),
                             queries)
+        after = [self.ddl_owner_and_self(cursor) for cursor in self.clients]
+        require_local_owners(self.tenants, before, after)
 
     def test_process_wide_sources_are_refused_or_empty(self):
         for cursor in self.clients:
@@ -448,6 +455,13 @@ class TenantSQLTests(unittest.TestCase):
         """The address of the tenant's DDL owner (ADMIN SHOW DDL)."""
         cursor.execute("ADMIN SHOW DDL")
         return cursor.fetchone()[2]
+
+    def ddl_owner_and_self(self, cursor):
+        """The tenant's DDL owner ID, its address and this node's DDL ID
+        (ADMIN SHOW DDL's OWNER_ID, OWNER_ADDRESS and SELF_ID)."""
+        cursor.execute("ADMIN SHOW DDL")
+        row = cursor.fetchone()
+        return row[1], row[2], row[4]
 
     def run_pd_ddl(self, index, sql, owners):
         """Runs DDL that writes PD in tenant `index` until it succeeds, and
@@ -583,6 +597,19 @@ def require_owner_coverage(tenants, owners):
         raise AssertionError("no DDL ran on the DDL owner of %s (exercised: %r)" % (missing, owners))
 
 
+def require_local_owners(tenants, before, after):
+    """Each tenant's DDL owner was the node under test before and after its
+    DDL (`before`, `after`: per tenant, ADMIN SHOW DDL's owner ID, owner
+    address and the node's own DDL ID), so both tenants' jobs ran on that
+    one node."""
+    remote = ["%s %s: owner %s at %s, this node %s" % (tenant, when, owner_id, address, self_id)
+              for when, rows in (("before", before), ("after", after))
+              for tenant, (owner_id, address, self_id) in zip(tenants, rows)
+              if owner_id != self_id]
+    if remote:
+        raise AssertionError("a tenant's DDL did not run on this node: " + "; ".join(remote))
+
+
 def encode_bytes(key):
     """Go `codec.EncodeBytes`: memcomparable groups of eight bytes."""
     out = bytearray()
@@ -672,6 +699,18 @@ class SelfTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             require_owner_coverage(self.tenants, {"keyspace2": "127.0.0.1:4000"})
         require_owner_coverage(self.tenants, {"keyspace1": "127.0.0.1:4001", "keyspace2": "127.0.0.1:4000"})
+
+    def test_a_remote_ddl_owner_is_rejected(self):
+        """The playground's answer on port 4000 (2026-11-27): keyspace1's
+        DDL owner is the node on port 4002."""
+        here = ("6f72a98e-8367-4c90-8d0b-f0c7c25b0929", "127.0.0.1:4000", "6f72a98e-8367-4c90-8d0b-f0c7c25b0929")
+        remote = ("42414255-8ead-410e-81aa-adb27f8a32b0", "127.0.0.1:4002", "45358760-1005-4fb9-9766-9b756fb80b91")
+        local = (remote[2], "127.0.0.1:4000", remote[2])
+        for before, after in (([remote, here], [remote, here]), ([local, here], [remote, here]),
+                              ([local, here], [local, remote])):
+            with self.assertRaises(AssertionError):
+                require_local_owners(self.tenants, before, after)
+        require_local_owners(self.tenants, [local, here], [local, here])
 
     def test_an_accepted_1105_is_rejected(self):
         class SplitError(Exception):
