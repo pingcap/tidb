@@ -28,6 +28,11 @@ func FromWKB(wkb []byte, srid uint32, swapXY bool, check func(x, y float64) erro
 	if err != nil {
 		return nil, err
 	}
+	return finishInput(stored, srid, swapXY, check)
+}
+
+// finishInput is FromWKB after the conversion; it sets stored's SRID.
+func finishInput(stored []byte, srid uint32, swapXY bool, check func(x, y float64) error) ([]byte, error) {
 	binary.LittleEndian.PutUint32(stored[1:], srid)
 	if _, _, _, err := ParseColumnValue(stored[1:]); err != nil {
 		return nil, err

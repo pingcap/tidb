@@ -72,12 +72,14 @@ func requireSQLError(t *testing.T, tk *testkit.TestKit, sql string, want sqlErro
 
 // geometryFunctions calls each function the I/O functions add, with valid arguments.
 var geometryFunctions = map[string]string{
-	"st_geomfromwkb":     "ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040)",
-	"st_geometryfromwkb": "ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040)",
-	"st_geomfromewkb":    "ST_GeomFromEWKB(0x0101000020E6100000000000000000F03F0000000000000040)",
-	"st_asbinary":        "ST_AsBinary(0x000000000101000000000000000000F03F0000000000000040)",
-	"st_aswkb":           "ST_AsWKB(0x000000000101000000000000000000F03F0000000000000040)",
-	"st_asewkb":          "ST_AsEWKB(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_geomfromtext":     "ST_GeomFromText('POINT(1 2)')",
+	"st_geometryfromtext": "ST_GeometryFromText('POINT(1 2)')",
+	"st_geomfromwkb":      "ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040)",
+	"st_geometryfromwkb":  "ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040)",
+	"st_geomfromewkb":     "ST_GeomFromEWKB(0x0101000020E6100000000000000000F03F0000000000000040)",
+	"st_asbinary":         "ST_AsBinary(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_aswkb":            "ST_AsWKB(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_asewkb":           "ST_AsEWKB(0x000000000101000000000000000000F03F0000000000000040)",
 }
 
 // TestGeometryFunctionGate checks that the geometry functions exist only while
@@ -134,6 +136,55 @@ func TestGeometryGeneratedColumns(t *testing.T) {
 	}
 	requireSQLError(t, tk, "CREATE TABLE t2 (w BLOB, g GEOMETRY AS (ST_GeomFromEWKB(w)) STORED)",
 		sqlError{errno.ErrGeneratedColumnFunctionIsNotAllowed, "HY000", "Expression of generated column 'g' contains a disallowed function."})
+}
+
+// TestGeometryFromWKT checks what ST_GeomFromText reads, shown as WKB: MySQL's grammar, in
+// which case and white space are free, a sign may lead a number, a MULTIPOINT's points may
+// go without parentheses and only a GEOMETRYCOLLECTION may be empty, written EMPTY or ();
+// and TiDB's Z and M, read as PostGIS 3.6.1 reads them.
+func TestGeometryFromWKT(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	for wkt, want := range map[string]string{
+		"POINT(1 2)":                     "0101000000000000000000F03F0000000000000040",
+		" point ( 1  2 ) ":               "0101000000000000000000F03F0000000000000040",
+		"POINT(+.5 1.)":                  "0101000000000000000000E03F000000000000F03F",
+		"POINT(1-2)":                     "0101000000000000000000F03F00000000000000C0",
+		"POINT(1e20 1e-7)":               "0101000000408CB5781DAF154448AFBC9AF2D77A3E",
+		"LINESTRING(0 0, 1 1, 2 2)":      "01020000000300000000000000000000000000000000000000000000000000F03F000000000000F03F00000000000000400000000000000040",
+		"MULTIPOINT(1 2, 3 4)":           "0104000000020000000101000000000000000000F03F0000000000000040010100000000000000000008400000000000001040",
+		"MULTIPOINT((1 2),(3 4))":        "0104000000020000000101000000000000000000F03F0000000000000040010100000000000000000008400000000000001040",
+		"POLYGON((0 0,2 2,2 0,0 2,0 0))": "010300000001000000050000000000000000000000000000000000000000000000000000400000000000000040000000000000004000000000000000000000000000000000000000000000004000000000000000000000000000000000",
+		"GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION EMPTY)": "0107000000020000000101000000000000000000F03F0000000000000040010700000000000000",
+		"geometrycollection empty":                                "010700000000000000",
+		"GEOMETRYCOLLECTION( )":                                   "010700000000000000",
+		// TiDB only: Z and M, where MySQL 9.7.2 raises ERROR 3037. An unmarked third number is Z.
+		"POINT(1 2 3)":                    "01E9030000000000000000F03F00000000000000400000000000000840",
+		"pointm(1 2 4)":                   "01D1070000000000000000F03F00000000000000400000000000001040",
+		"LINESTRING ZM (0 0 1 2,1 1 3 4)": "01BA0B00000200000000000000000000000000000000000000000000000000F03F0000000000000040000000000000F03F000000000000F03F00000000000008400000000000001040",
+	} {
+		tk.MustQuery("SELECT HEX(ST_AsBinary(ST_GeomFromText('" + wkt + "')))").Check(testkit.Rows(want))
+	}
+	tk.MustQuery("SELECT HEX(ST_AsBinary(ST_GeometryFromText('POINT(1 2)', 4326), 'axis-order=long-lat'))").Check(
+		testkit.Rows("01010000000000000000000040000000000000F03F"))
+	tk.MustQuery("SELECT ST_GeomFromText(NULL) IS NULL, ST_GeomFromText('POINT(1 2)', NULL) IS NULL, ST_GeometryFromText(NULL) IS NULL").Check(
+		testkit.Rows("1 1 1"))
+
+	for _, wkt := range []string{
+		"POINT(1 2) x", "POINT(1 2),", "POINT(1,2)", "POINT(1)", "POINT EMPTY", "POINT Z EMPTY", "POINT Z (1 2)",
+		"POINT(1 2-3)", "GEOMETRYCOLLECTION M(POINT(1 2 3))", "POINT()", "POINT(- 1 2)", "POINT(1_000 2)", "POINT(0x10 2)", "POINT(1e400 2)", "POINT(inf 2)",
+		"POINT(nan 2)", "LINESTRING(0 0)", "LINESTRING EMPTY", "POLYGON((0 0,1 0,1 1,0 1))", "POLYGON((0 0,1 0,0 0))",
+		"POLYGON EMPTY", "MULTIPOINT((1 2),3 4)", "MULTIPOINT EMPTY", "MULTIPOINT()", "MULTILINESTRING((0 0))",
+		"GEOMETRYCOLLECTION(POINT EMPTY)", "GEOMETRYCOLLECTION(POINT(1 2),)", "GEOMCOLLECTION(POINT(1 2))",
+		"GEOMETRYCOLLECTIONEMPTY", "GEOMETRYCOLLECTION(EMPTY)", "SRID=4326;POINT(1 2)", "", "POINT(1 2))",
+	} {
+		requireSQLError(t, tk, fmt.Sprintf("SELECT ST_GeomFromText('%s')", wkt),
+			sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromtext."})
+	}
+	requireSQLError(t, tk, "SELECT ST_GeometryFromText('x')",
+		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geometryfromtext."})
 }
 
 func TestGeometryWKB(t *testing.T) {
@@ -325,6 +376,7 @@ func TestGeometryOptions(t *testing.T) {
 	// Each function names itself, and the synonyms of ST_AsText and ST_AsBinary are named
 	// as those.
 	for sql, fn := range map[string]string{
+		"SELECT ST_GeometryFromText('POINT(1 2)', 4326, 'axis-order=bad')":                                   "st_geometryfromtext",
 		"SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":        "st_geomfromwkb",
 		"SELECT ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":    "st_geometryfromwkb",
 		"SELECT ST_AsBinary(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040), 'axis-order=bad')": "st_aswkb",
@@ -574,6 +626,18 @@ func TestGeometryNestedValues(t *testing.T) {
 			tk.MustQuery(fmt.Sprintf("%s WHERE id = %d", sql, depth)).Check(testkit.Rows(wkbLen))
 		}
 	}
+	// WKT nested as deep is read too.
+	points := make([]string, 10000)
+	for i := range points {
+		points[i] = fmt.Sprintf("(%d %d)", i%360-180, i%180-90)
+	}
+	nested := func(depth int) string {
+		return strings.Repeat("GEOMETRYCOLLECTION(", depth-1) + "MULTIPOINT(" + strings.Join(points, ",") + ")" + strings.Repeat(")", depth-1)
+	}
+	tk.MustQuery("SELECT LENGTH(ST_AsBinary(ST_GeomFromText('" + nested(100) + "')))").Check(testkit.Rows("210900"))
+	tk.MustQuery("SELECT LENGTH(ST_AsBinary(ST_GeometryFromText('" + nested(100) + "', 4326, 'axis-order=long-lat')))").Check(testkit.Rows("210900"))
+	tk.MustQuery("SELECT LENGTH(ST_AsBinary(ST_GeomFromText('" + nested(3) + "')))").Check(testkit.Rows("210027"))
+
 	tk.MustQuery("SELECT id, LENGTH(g), LENGTH(HEX(g)), LENGTH(ST_AsEWKB(g)), LENGTH(CAST(g AS BINARY)) FROM d ORDER BY id").Check(testkit.Rows(
 		"100 210904 421808 210904 210904", "1023 2109211 4218422 2109211 2109211"))
 	stored := tk.MustQuery("SELECT g FROM d WHERE id = 100").Rows()[0][0].(string)

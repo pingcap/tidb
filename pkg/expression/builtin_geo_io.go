@@ -33,6 +33,7 @@ import (
 // first, so they swap X and Y unless axis-order says otherwise. EWKB is longitude first.
 
 var (
+	_ functionClass = &stGeomFromTextFunctionClass{}
 	_ functionClass = &stGeomFromWKBFunctionClass{}
 	_ functionClass = &stGeomFromEWKBFunctionClass{}
 	_ functionClass = &stAsBinaryFunctionClass{}
@@ -40,6 +41,8 @@ var (
 )
 
 var (
+	_ builtinFunc = &builtinStGeomFromTextSig{}
+	_ builtinFunc = &builtinStGeometryFromTextSig{}
 	_ builtinFunc = &builtinStGeomFromWKBSig{}
 	_ builtinFunc = &builtinStGeometryFromWKBSig{}
 	_ builtinFunc = &builtinStGeomFromEWKBSig{}
@@ -199,11 +202,18 @@ func evalGeomFromWKB(ctx EvalContext, fn string, args []Expression, row chunk.Ro
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	var check func(x, y float64) error
-	if geosrs.Geographic(srid) {
-		check = func(x, y float64) error { return geosrs.CheckXY(srid, x, y) }
+	stored, err := geocodec.FromWKB(hack.Slice(wkb), srid, swapXY(srid, order), rangeCheck(srid))
+	return storedResult(fn, stored, err)
+}
+
+func rangeCheck(srid uint32) func(x, y float64) error {
+	if !geosrs.Geographic(srid) {
+		return nil
 	}
-	stored, err := geocodec.FromWKB(hack.Slice(wkb), srid, swapXY(srid, order), check)
+	return func(x, y float64) error { return geosrs.CheckXY(srid, x, y) }
+}
+
+func storedResult(fn string, stored []byte, err error) (string, bool, error) {
 	if err != nil {
 		var re *geosrs.RangeError
 		if errors.As(err, &re) {
@@ -212,6 +222,68 @@ func evalGeomFromWKB(ctx EvalContext, fn string, args []Expression, row chunk.Ro
 		return "", false, errGeometryData(fn)
 	}
 	return string(hack.String(stored)), false, nil
+}
+
+type stGeomFromTextFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *stGeomFromTextFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, geomFromArgTps(len(args))...)
+	if err != nil {
+		return nil, err
+	}
+	setGeometryResultType(bf)
+	if c.funcName == ast.StGeometryFromText {
+		return &builtinStGeometryFromTextSig{bf}, nil
+	}
+	return &builtinStGeomFromTextSig{bf}, nil
+}
+
+// evalGeomFromText checks only the structure, as MySQL: a self-intersecting polygon is
+// accepted.
+func evalGeomFromText(ctx EvalContext, fn string, args []Expression, row chunk.Row) (string, bool, error) {
+	wkt, isNull, err := args[0].EvalString(ctx, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, args, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	stored, err := geocodec.FromWKT(wkt, srid, swapXY(srid, order), rangeCheck(srid))
+	return storedResult(fn, stored, err)
+}
+
+type builtinStGeomFromTextSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStGeomFromTextSig) Clone() builtinFunc {
+	newSig := &builtinStGeomFromTextSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStGeomFromTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	return evalGeomFromText(ctx, ast.StGeomFromText, b.args, row)
+}
+
+type builtinStGeometryFromTextSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStGeometryFromTextSig) Clone() builtinFunc {
+	newSig := &builtinStGeometryFromTextSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStGeometryFromTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	return evalGeomFromText(ctx, ast.StGeometryFromText, b.args, row)
 }
 
 type builtinStGeomFromWKBSig struct {
