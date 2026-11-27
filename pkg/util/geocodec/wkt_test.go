@@ -148,13 +148,13 @@ func TestParseWKT(t *testing.T) {
 		require.Equal(t, c.out, mustToWKT(t, mustFromWKT(t, c.in)), c.in)
 	}
 	for wkt, want := range map[string][]byte{
-		"POINT(1 2)":                 stored(0, le(TypePoint, dimsXY, coords(1, 2))),
-		"POINT(1 2 3 4)":             stored(0, le(TypePoint, dimsXYZM, coords(1, 2, 3, 4))),
-		"LINESTRING M (1 2 3,4 5 6)": stored(0, line(dimsXYM, 1, 2, 3, 4, 5, 6)),
-		"POLYGON((0 0,1 0,1 1,0 0))": stored(0, polygon(dimsXY, []float64{0, 0, 1, 0, 1, 1, 0, 0})),
-		"MULTIPOINT Z (1 2 3,4 5 6)": stored(0, collectionOf(TypeMultiPoint, dimsXYZ,
+		"POINT(1 2)":                 storedOf(0, le(TypePoint, dimsXY, coords(1, 2))),
+		"POINT(1 2 3 4)":             storedOf(0, le(TypePoint, dimsXYZM, coords(1, 2, 3, 4))),
+		"LINESTRING M (1 2 3,4 5 6)": storedOf(0, line(dimsXYM, 1, 2, 3, 4, 5, 6)),
+		"POLYGON((0 0,1 0,1 1,0 0))": storedOf(0, polygon(dimsXY, []float64{0, 0, 1, 0, 1, 1, 0, 0})),
+		"MULTIPOINT Z (1 2 3,4 5 6)": storedOf(0, collectionOf(TypeMultiPoint, dimsXYZ,
 			le(TypePoint, dimsXYZ, coords(1, 2, 3)), le(TypePoint, dimsXYZ, coords(4, 5, 6)))),
-		"GEOMETRYCOLLECTION(POINT(1 2 3),GEOMETRYCOLLECTION Z EMPTY)": stored(0, collectionOf(TypeGeometryCollection, dimsXYZ,
+		"GEOMETRYCOLLECTION(POINT(1 2 3),GEOMETRYCOLLECTION Z EMPTY)": storedOf(0, collectionOf(TypeGeometryCollection, dimsXYZ,
 			le(TypePoint, dimsXYZ, coords(1, 2, 3)), collectionOf(TypeGeometryCollection, dimsXYZ))),
 	} {
 		require.Equal(t, want, mustFromWKT(t, wkt), wkt)
@@ -166,7 +166,7 @@ func TestParseWKT(t *testing.T) {
 	// Z and M stay when X and Y swap.
 	got, err := FromWKT("POINT Z (1 2 3)", 4326, true, nil)
 	require.NoError(t, err)
-	require.Equal(t, stored(4326, le(TypePoint, dimsXYZ, coords(2, 1, 3))), got)
+	require.Equal(t, storedOf(4326, le(TypePoint, dimsXYZ, coords(2, 1, 3))), got)
 	out, err := ToWKT(got[1:], true)
 	require.NoError(t, err)
 	require.Equal(t, "POINT Z (1 2 3)", out)
@@ -201,7 +201,7 @@ func TestWriteWKT(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "POINT ZM (0.30000000000000004 1e20 0.0000001 -0)", out)
 	// MySQL has no form for an empty geometry but a collection.
-	empty := func(typ Type, d dims) []byte { return le(typ, d, count(0)) }
+	empty := func(typ GeomType, d dims) []byte { return le(typ, d, count(0)) }
 	for name, g := range map[string][]byte{
 		"POINT EMPTY":                      emptyPoint(dimsXY),
 		"POINT Z EMPTY":                    emptyPoint(dimsXYZ),
@@ -289,7 +289,7 @@ func TestFormatsRoundTrip(t *testing.T) {
 	for _, d := range []dims{dimsXY, dimsXYZ, dimsXYM, dimsXYZM} {
 		gen.d = d
 		for i := range 400 {
-			checkFormatsRoundTrip(t, stored(0, gen.geometry(i%7, 1)))
+			checkFormatsRoundTrip(t, storedOf(0, gen.geometry(i%7, 1)))
 		}
 	}
 }
@@ -381,3 +381,5 @@ func (gen structureGen) geometry(kind, depth int) []byte {
 	}
 	return collectionOf(TypeGeometryCollection, gen.d, members...)
 }
+
+func storedOf(srid uint32, g []byte) []byte { return BareToStored(bareOf(srid, g)) }
