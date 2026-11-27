@@ -2221,6 +2221,41 @@ error = '''
 Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required.
 '''
 
+["expression:3558"]
+error = '''
+Invalid option key '%.192s' in function %.192s.
+'''
+
+["expression:3559"]
+error = '''
+Invalid value '%.192s' for option '%.192s' in function '%.192s'.
+'''
+
+["expression:3560"]
+error = '''
+The string '%.192s' is not a valid key %s value pair in function %.192s.
+'''
+
+["expression:3561"]
+error = '''
+The options argument in function %.192s starts with the invalid character '%s'.
+'''
+
+["expression:3562"]
+error = '''
+The options argument in function %.192s ends with the invalid character '%s'.
+'''
+
+["expression:3563"]
+error = '''
+The options argument in function %.192s contains the invalid character sequence '%.192s'.
+'''
+
+["expression:3564"]
+error = '''
+Duplicate option key '%.192s' in function '%.192s'.
+'''
+
 ["expression:3616"]
 error = '''
 Longitude %f is out of range in function %.192s. It must be within (%f, %f].

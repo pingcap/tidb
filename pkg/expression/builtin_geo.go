@@ -16,12 +16,16 @@ package expression
 
 import (
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/geosrs"
+	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
 func isGeometry(ctx EvalContext, e Expression) bool {
@@ -118,6 +122,28 @@ func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	}
 }
 
+// evalBare evaluates a geometry argument of fn into a bare value that CheckBare accepted: a
+// GEOMETRY value is stored, any other bytes are a bare value.
+func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte, bool, error) {
+	val, isNull, err := arg.EvalString(ctx, row)
+	if isNull || err != nil {
+		return nil, isNull, err
+	}
+	b := hack.Slice(val)
+	stored := isGeometry(ctx, arg)
+	bare := b
+	if stored {
+		bare, err = geocodec.StoredToBare(b)
+	}
+	if err == nil {
+		err = geocodec.CheckBare(bare)
+	}
+	if err != nil {
+		return nil, false, errGeometryBytes(fn, b, stored)
+	}
+	return bare, false, nil
+}
+
 // errGeometryBytes is MySQL's error for bytes given as a geometry: 3055 for a bare value of
 // 13 bytes or more whose root is not little-endian, else 3037.
 func errGeometryBytes(fn string, b []byte, stored bool) error {
@@ -129,6 +155,19 @@ func errGeometryBytes(fn string, b []byte, stored bool) error {
 
 func errGeometryData(fn string) error {
 	return ErrGISInvalidData.GenWithStackByArgs(fn)
+}
+
+// evalSRID evaluates an SRID argument, which must fit in 32 bits unsigned (ERROR 1690).
+func evalSRID(ctx EvalContext, fn string, arg Expression, row chunk.Row) (uint32, bool, error) {
+	v, isNull, err := arg.EvalInt(ctx, row)
+	if isNull || err != nil {
+		return 0, isNull, err
+	}
+	unsigned := mysql.HasUnsignedFlag(arg.GetType(ctx).GetFlag())
+	if (!unsigned && v < 0) || uint64(v) > math.MaxUint32 {
+		return 0, false, types.ErrOverflow.GenWithStackByArgs("SRID", fn)
+	}
+	return uint32(v), false, nil
 }
 
 // errCoordinateRange converts a *geosrs.RangeError into ERROR 3616 or 3617, which print a

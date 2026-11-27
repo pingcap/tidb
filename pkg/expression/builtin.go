@@ -1009,8 +1009,12 @@ var funcs = map[string]functionClass{
 // an unknown function) and take their GEOMETRY arguments in the stored format. Each is also
 // in IllegalFunctions4GeneratedColumns.
 var geometryFuncs = map[string]functionClass{
-	ast.StGeomFromEWKB: &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
-	ast.StAsEWKB:       &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
+	ast.StGeomFromWKB:     &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeomFromWKB, 1, 3}},
+	ast.StGeometryFromWKB: &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeometryFromWKB, 1, 3}},
+	ast.StGeomFromEWKB:    &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
+	ast.StAsBinary:        &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsBinary, 1, 2}},
+	ast.StAsWKB:           &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsWKB, 1, 2}},
+	ast.StAsEWKB:          &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
 }
 
 func lookupFunctionClass(name string) (functionClass, bool) {

@@ -76,3 +76,23 @@ func CheckEnvelope(srid uint32, minX, minY, maxX, maxY float64) error {
 	}
 	return nil
 }
+
+// Geographic reports whether srid is a geographic SRS; one outside the catalog is not known
+// to be.
+func Geographic(srid uint32) bool {
+	return srid == SRID4326
+}
+
+// CheckXY checks a position, in stored axis order, against its SRS, longitude first.
+func CheckXY(srid uint32, x, y float64) error {
+	if srid != SRID4326 {
+		return nil
+	}
+	switch {
+	case x < -maxLongitude || x > maxLongitude:
+		return &RangeError{Value: x}
+	case y < -maxLatitude || y > maxLatitude:
+		return &RangeError{Latitude: true, Value: y}
+	}
+	return nil
+}
