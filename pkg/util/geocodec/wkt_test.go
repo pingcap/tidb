@@ -141,13 +141,13 @@ func TestParseWKT(t *testing.T) {
 		require.Equal(t, mustFromWKT(t, c.out), mustFromWKT(t, c.in), c.in)
 	}
 	for wkt, want := range map[string][]byte{
-		"POINT(1 2)":                 stored(0, le(TypePoint, dimsXY, coords(1, 2))),
-		"POINT(1 2 3 4)":             stored(0, le(TypePoint, dimsXYZM, coords(1, 2, 3, 4))),
-		"LINESTRING M (1 2 3,4 5 6)": stored(0, line(dimsXYM, 1, 2, 3, 4, 5, 6)),
-		"POLYGON((0 0,1 0,1 1,0 0))": stored(0, polygon(dimsXY, []float64{0, 0, 1, 0, 1, 1, 0, 0})),
-		"MULTIPOINT Z (1 2 3,4 5 6)": stored(0, collectionOf(TypeMultiPoint, dimsXYZ,
+		"POINT(1 2)":                 storedOf(0, le(TypePoint, dimsXY, coords(1, 2))),
+		"POINT(1 2 3 4)":             storedOf(0, le(TypePoint, dimsXYZM, coords(1, 2, 3, 4))),
+		"LINESTRING M (1 2 3,4 5 6)": storedOf(0, line(dimsXYM, 1, 2, 3, 4, 5, 6)),
+		"POLYGON((0 0,1 0,1 1,0 0))": storedOf(0, polygon(dimsXY, []float64{0, 0, 1, 0, 1, 1, 0, 0})),
+		"MULTIPOINT Z (1 2 3,4 5 6)": storedOf(0, collectionOf(TypeMultiPoint, dimsXYZ,
 			le(TypePoint, dimsXYZ, coords(1, 2, 3)), le(TypePoint, dimsXYZ, coords(4, 5, 6)))),
-		"GEOMETRYCOLLECTION(POINT(1 2 3),GEOMETRYCOLLECTION Z EMPTY)": stored(0, collectionOf(TypeGeometryCollection, dimsXYZ,
+		"GEOMETRYCOLLECTION(POINT(1 2 3),GEOMETRYCOLLECTION Z EMPTY)": storedOf(0, collectionOf(TypeGeometryCollection, dimsXYZ,
 			le(TypePoint, dimsXYZ, coords(1, 2, 3)), collectionOf(TypeGeometryCollection, dimsXYZ))),
 	} {
 		require.Equal(t, want, mustFromWKT(t, wkt), wkt)
@@ -159,7 +159,7 @@ func TestParseWKT(t *testing.T) {
 	// Z and M stay when X and Y swap.
 	got, err := FromWKT("POINT Z (1 2 3)", 4326, true, nil)
 	require.NoError(t, err)
-	require.Equal(t, stored(4326, le(TypePoint, dimsXYZ, coords(2, 1, 3))), got)
+	require.Equal(t, storedOf(4326, le(TypePoint, dimsXYZ, coords(2, 1, 3))), got)
 }
 
 func TestWKTDepthBound(t *testing.T) {
@@ -207,3 +207,5 @@ func FuzzParseWKT(f *testing.F) {
 		require.Equal(t, stored, again, "%q", wkt)
 	})
 }
+
+func storedOf(srid uint32, g []byte) []byte { return BareToStored(bareOf(srid, g)) }

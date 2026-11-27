@@ -177,7 +177,7 @@ func (p *wktParser) list(item func() error) error {
 	}
 }
 
-func (p *wktParser) header(typ Type) {
+func (p *wktParser) header(typ GeomType) {
 	p.out = append(p.out, byteOrderLittle)
 	p.words = append(p.words, len(p.out))
 	p.out = binary.LittleEndian.AppendUint32(p.out, uint32(typ))
@@ -249,7 +249,7 @@ var wktMarkers = map[string]dims{"Z": dimsXYZ, "M": dimsXYM, "ZM": dimsXYZM}
 
 // keyword reads a geometry keyword and its marker, written apart (POINT Z) or joined
 // (POINTZ).
-func (p *wktParser) keyword() (Type, wktDims) {
+func (p *wktParser) keyword() (GeomType, wktDims) {
 	word := p.word()
 	for _, m := range []string{"ZM", "Z", "M"} {
 		if base, ok := strings.CutSuffix(word, m); ok && wktTypes[base] != 0 {
@@ -264,7 +264,7 @@ func (p *wktParser) keyword() (Type, wktDims) {
 	return wktTypes[word], wktDims{}
 }
 
-var wktTypes = map[string]Type{
+var wktTypes = map[string]GeomType{
 	"POINT": TypePoint, "LINESTRING": TypeLineString, "POLYGON": TypePolygon,
 	"MULTIPOINT": TypeMultiPoint, "MULTILINESTRING": TypeMultiLineString,
 	"MULTIPOLYGON": TypeMultiPolygon, "GEOMETRYCOLLECTION": TypeGeometryCollection,

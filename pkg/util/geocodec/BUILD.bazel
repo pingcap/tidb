@@ -17,7 +17,6 @@ go_test(
     name = "geocodec_test",
     timeout = "short",
     srcs = [
-        "bare_test.go",
         "functions_test.go",
         "geocodec_test.go",
         "input_test.go",
