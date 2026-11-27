@@ -557,7 +557,11 @@ func (w *encodeWorker) parserData2TableData(
 				var err error
 				d, err = w.getColDefaultValue(col.Offset, col)
 				if err != nil {
-					return nil, err
+					// A geometry column without a default gets NULL, so NOT NULL is 1263, as in MySQL.
+					if col.GetType() != mysql.TypeGeometry || !table.ErrNoDefaultValue.Equal(err) {
+						return nil, err
+					}
+					d = types.Datum{}
 				}
 			}
 
