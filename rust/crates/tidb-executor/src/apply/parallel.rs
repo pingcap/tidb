@@ -24,7 +24,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, MutexGuard,
 };
-use std::thread::JoinHandle;
+use tidb_goruntime::goroutine::GoHandle;
 use tidb_chunk::{
     chunk::Chunk,
     iterator::{ChunkIterator, Iterator4List, LendingIterator, ListIteratorPosition},
@@ -536,7 +536,7 @@ impl Workers {
     }
     /// Go `ParallelNestedLoopApplyExec.notifyWorker` (ordered mode's bridge
     /// uses the same join, with orderedResultCh closed by its last sender).
-    fn notify_worker(&self, handles: &Mutex<Vec<JoinHandle<()>>>, ordered: bool) {
+    fn notify_worker(&self, handles: &Mutex<Vec<GoHandle<()>>>, ordered: bool) {
         for handle in lock(handles).drain(..) {
             let _ = handle.join();
         }
@@ -588,8 +588,8 @@ pub(crate) struct ParallelNestedLoopApplyExec {
     shared: Option<Arc<Workers>>,
     outer_row_tx: Option<Sender<OuterRow>>,
     exit: Option<Sender<()>>,
-    worker_wg: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    notify_wg: Vec<JoinHandle<()>>,
+    worker_wg: Arc<Mutex<Vec<GoHandle<()>>>>,
+    notify_wg: Vec<GoHandle<()>>,
     started: bool,
     drained: bool,
     opened: bool,
@@ -713,10 +713,8 @@ impl ParallelNestedLoopApplyExec {
     }
 }
 /// Go `ParallelNestedLoopApplyExec.Next`: launch workers with the parent's RU context.
-fn spawn_worker(work: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, ExecError> {
-    std::thread::Builder::new()
-        .name("parallel-apply".to_owned())
-        .spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(work))
+fn spawn_worker(work: impl FnOnce() + Send + 'static) -> Result<GoHandle<()>, ExecError> {
+    tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(work))
         .map_err(|error| {
             ExecError::internal(format!("cannot start parallel Apply worker: {error}"))
         })

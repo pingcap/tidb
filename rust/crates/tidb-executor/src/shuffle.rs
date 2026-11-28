@@ -26,7 +26,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::goroutine::GoHandle;
 
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 
@@ -550,8 +550,8 @@ pub struct ShuffleExec<C: Columns> {
     output: Option<Receiver<ShuffleOutput>>,
     /// Go's session context, shared by the splitter goroutines.
     ctx: Arc<C>,
-    source_threads: Vec<JoinHandle<(Box<dyn Executor>, Box<dyn PartitionSplitter<C>>)>>,
-    worker_threads: Vec<JoinHandle<ShuffleWorker>>,
+    source_threads: Vec<GoHandle<(Box<dyn Executor>, Box<dyn PartitionSplitter<C>>)>>,
+    worker_threads: Vec<GoHandle<ShuffleWorker>>,
     #[cfg(test)]
     fail_spawn_after: Option<usize>,
     #[cfg(test)]
@@ -661,7 +661,7 @@ impl<C: Columns + Send + Sync + 'static> ShuffleExec<C> {
         &mut self,
         job: T,
         run: impl FnOnce(&mut T) + Send + 'static,
-    ) -> Result<JoinHandle<T>, (std::io::Error, T)> {
+    ) -> Result<GoHandle<T>, (std::io::Error, T)> {
         #[cfg(test)]
         if let Err(error) = self.check_thread_spawn() {
             return Err((error, job));
@@ -671,7 +671,7 @@ impl<C: Columns + Send + Sync + 'static> ShuffleExec<C> {
         // directly into that closure would prevent Close from releasing it.
         let (sender, receiver) = bounded(1);
         // Go's worker goroutines inherit the statement's profiler labels.
-        match std::thread::Builder::new().spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+        match tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
             let mut job = receiver.recv().expect("shuffle startup job");
             run(&mut job);
             job

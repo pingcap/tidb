@@ -409,12 +409,12 @@ where
         .unwrap_or_else(|_| panic!("exec pool worker dropped the task result"))
 }
 
-/// Runs a long-lived lane on a thread of its own and returns a receiver for
-/// its result: Go's goroutine for a worker that blocks on a channel or on
-/// TiKV for a query's lifetime. Such a lane must not occupy one of the
-/// pool's per-core workers, where it would starve the short compute tasks
-/// (and deadlock a core-sized pool when the tasks it waits for are queued
-/// behind it). A thread costs tens of microseconds, once per lane per query.
+/// Runs a long-lived lane as a goroutine ([`crate::goroutine::go`]) and
+/// returns a receiver for its result: Go's goroutine for a worker that
+/// blocks on a channel or on TiKV for a query's lifetime. Such a lane must
+/// not occupy one of the pool's per-core workers, where it would starve the
+/// short compute tasks (and deadlock a core-sized pool when the tasks it
+/// waits for are queued behind it).
 pub fn spawn_lane<F, R>(name: &'static str, task: F) -> std::sync::mpsc::Receiver<R>
 where
     F: FnOnce() -> R + Send + 'static,
@@ -436,10 +436,8 @@ where
 {
     // Go's runtime aborts the process when it cannot create a thread
     // (`newosproc`); a lane that cannot start has no other home either.
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(task)
-        .expect("spawn exec lane thread");
+    let _ = name;
+    drop(crate::goroutine::go(task).expect("spawn exec lane goroutine"));
 }
 
 /// Submits `task` without blocking and returns a receiver for its result.

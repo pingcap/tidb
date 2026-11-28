@@ -31,7 +31,7 @@ use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::thread::JoinHandle;
+use tidb_goruntime::goroutine::GoHandle;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
 
@@ -67,8 +67,8 @@ struct HashKeys {
 pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     meta: ExecutorMeta,
     outer_child: Option<Box<dyn Executor>>,
-    outer_worker: Option<JoinHandle<Box<dyn Executor>>>,
-    inner_workers: Vec<JoinHandle<()>>,
+    outer_worker: Option<GoHandle<Box<dyn Executor>>>,
+    inner_workers: Vec<GoHandle<()>>,
     source: Arc<IndexLookupSource>,
     shared: Arc<IndexTaskShared<C>>,
     outer_filter: Vec<Expression>,
@@ -187,9 +187,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         let span = tidb_tracing::current_span();
         let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
         self.outer_worker = Some(
-            std::thread::Builder::new()
-                .name("IndexHashJoinOuterWorker".to_owned())
-                .spawn(move || {
+            tidb_goruntime::goroutine::go(move || {
                     let _span = tidb_tracing::with_thread_span(span);
                     let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
                     outer.run(child.as_mut(), &inner_tx, &task_tx, unordered_errors.as_ref());
@@ -227,9 +225,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             let span = tidb_tracing::current_span();
             let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
             self.inner_workers.push(
-                std::thread::Builder::new()
-                    .name("IndexHashJoinInnerWorker".to_owned())
-                    .spawn(move || {
+                tidb_goruntime::goroutine::go(move || {
                         let _span = tidb_tracing::with_thread_span(span);
                         let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
                         worker.run(&inner_rx);

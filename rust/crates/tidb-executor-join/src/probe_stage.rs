@@ -266,9 +266,7 @@ impl ProbeStage {
             requests: Some(requests_tx),
             completion: completion_rx,
         });
-        std::thread::Builder::new()
-            .name("hash-join-probe-fetcher".to_owned())
-            .spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || fetcher.run(held)))
+        tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || fetcher.run(held)))
             .map_err(|error| ExecError::internal(format!("hash join probe fetcher creation failure: {error}")))?;
         Ok(stage)
     }

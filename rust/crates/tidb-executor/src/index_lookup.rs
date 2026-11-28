@@ -255,7 +255,7 @@ pub struct IndexLookUpExecutor {
     /// Go `cancelFunc` of `workerCtx`, which an index worker waiting for
     /// adaptive admission listens on.
     worker_cancel: Option<tidb_gocontext::CancelFunc>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    workers: Vec<tidb_goruntime::goroutine::GoHandle<()>>,
     worker_started: bool,
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
@@ -829,7 +829,7 @@ impl IndexLookUpExecutor {
             let table_request = Arc::clone(&table_request);
             // Go's table workers run under `e.workerCtx`, the context of the
             // `Next` that started them.
-            self.workers.push(std::thread::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || loop {
+            self.workers.push(tidb_goruntime::goroutine::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || loop {
                 let next = work_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
                 let Ok(task) = next else {
                     return;
@@ -880,7 +880,7 @@ impl IndexLookUpExecutor {
             pending_handles: Vec::new(),
             pending_handles_mem_usage: 0,
         };
-        self.workers.push(std::thread::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+        self.workers.push(tidb_goruntime::goroutine::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
             index_worker.run(&result_tx, &work_tx);
         })));
         self.worker_started = true;

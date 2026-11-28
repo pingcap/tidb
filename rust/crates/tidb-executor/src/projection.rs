@@ -117,7 +117,7 @@ struct ParallelProjection {
     /// Each worker's Go `inputCh` and `outputCh`.
     worker_chs: Vec<(Receiver<ProjectionInput>, Receiver<OutputSlot>)>,
     /// Go `e.wg`.
-    threads: Vec<std::thread::JoinHandle<()>>,
+    threads: Vec<tidb_goruntime::goroutine::GoHandle<()>>,
     /// The child while the fetcher owns it (Go's fetcher goroutine calls
     /// `exec.Next(f.child)` and the projection does not touch the child
     /// until `Close` has waited for it). The fetcher takes it on start and
@@ -364,9 +364,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
         }
 
         let mut threads = Vec::with_capacity(num_workers + 1);
-        let spawn = |threads: &mut Vec<std::thread::JoinHandle<()>>, body: Box<dyn FnOnce() + Send>| {
-            std::thread::Builder::new()
-                .spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(body))
+        let spawn = |threads: &mut Vec<tidb_goruntime::goroutine::GoHandle<()>>, body: Box<dyn FnOnce() + Send>| {
+            tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(body))
                 .map(|handle| threads.push(handle))
                 .map_err(|error| ExecError::internal(format!("projection thread creation failure: {error}")))
         };

@@ -17,7 +17,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use tidb_goruntime::goroutine::GoHandle;
 
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 
@@ -50,7 +50,7 @@ pub struct UnionExec {
     finished_rx: Option<Receiver<()>>,
     resource_pools: Vec<Sender<Chunk>>,
     result_pool: Option<Receiver<UnionWorkerResult>>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<GoHandle<()>>,
     initialized: bool,
     /// Go `mu.maxOpenedChildID`.
     max_opened_child_id: Arc<Mutex<i64>>,
@@ -122,8 +122,7 @@ impl UnionExec {
             };
             // Go's `go e.resultPuller(ctx, i)` inherits the statement's
             // profiler labels.
-            let spawned = std::thread::Builder::new()
-                .spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || puller.run()));
+            let spawned = tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || puller.run()));
             match spawned {
                 Ok(handle) => self.workers.push(handle),
                 Err(error) => {
