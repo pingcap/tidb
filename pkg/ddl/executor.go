@@ -1167,7 +1167,7 @@ func (e *executor) CreateTable(ctx sessionctx.Context, s *ast.CreateTableStmt) (
 	}
 	// CREATE TABLE ... LIKE copies a rule that was validated when it was set.
 	if s.ReferTable == nil {
-		if err = checkStorageClassIntervalPartitionKey(tbInfo.EngineAttribute, tbInfo); err != nil {
+		if err = checkStorageClassLessThanPartitionKey(tbInfo.EngineAttribute, tbInfo); err != nil {
 			return err
 		}
 	}

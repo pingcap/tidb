@@ -121,6 +121,8 @@ select table_name,partition_name,TIDB_STORAGE_CLASS FROM information_schema.part
 drop table if exists t;
 create table t (dt datetime) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}' partition by range (to_seconds(dt)) (partition p2000 values less than (to_seconds('2000-01-01 00:00:00')), partition p9000 values less than (to_seconds('9000-01-01 00:00:00')));
 select table_name,partition_name,TIDB_STORAGE_CLASS FROM information_schema.partitions WHERE table_name = 't' and table_schema = 'ddl__storage_class';
+-- error 8271
+alter table t ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"2023-02-01"}}';
 drop table if exists t;
 -- error 8271
 create table t (id int) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}' partition by range (id) (partition p0 values less than (100));

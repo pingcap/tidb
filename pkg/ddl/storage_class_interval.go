@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -211,11 +212,17 @@ func checkStorageClassIntervalDef(def *model.StorageClassDef) error {
 	return nil
 }
 
-// checkStorageClassIntervalPartitionKey rejects an interval selector on a table
-// whose partition key it cannot map a cutoff onto. Only new CREATE/ALTER
-// requests are checked; existing rules keep their behavior when partitions are
-// rebuilt or intervals are recalculated.
-func checkStorageClassIntervalPartitionKey(engineAttribute string, tbInfo *model.TableInfo) error {
+// storageClassDateLiteralPattern matches a 'less_than' literal written as a
+// date or datetime, optionally single-quoted.
+var storageClassDateLiteralPattern = regexp.MustCompile(`^'?\d{4}-\d{1,2}-\d{1,2}([ T]\d{1,2}:\d{1,2}(:\d{1,2}(\.\d*)?)?)?'?$`)
+
+// checkStorageClassLessThanPartitionKey rejects a 'less_than' selector that
+// cannot be compared with the partition key of tbInfo: an interval on a key it
+// cannot map a cutoff onto, or a date literal on an integer RANGE key, which
+// would be evaluated as arithmetic (2023-02-01 = 2020) and silently match no
+// partition. Only new CREATE/ALTER requests are checked; existing rules keep
+// their behavior when partitions are rebuilt or intervals are recalculated.
+func checkStorageClassLessThanPartitionKey(engineAttribute string, tbInfo *model.TableInfo) error {
 	if engineAttribute == "" || tbInfo == nil {
 		return nil
 	}
@@ -230,6 +237,7 @@ func checkStorageClassIntervalPartitionKey(engineAttribute string, tbInfo *model
 	if err != nil {
 		return err
 	}
+	integerRangeKey := tbInfo.Partition != nil && tbInfo.Partition.Type == ast.PartitionTypeRange && len(tbInfo.Partition.Columns) == 0
 	for _, def := range settings.Defs {
 		if def.LessThan == nil {
 			continue
@@ -239,6 +247,10 @@ func checkStorageClassIntervalPartitionKey(engineAttribute string, tbInfo *model
 			return err
 		}
 		if !isInterval {
+			if integerRangeKey && storageClassDateLiteralPattern.MatchString(strings.TrimSpace(*def.LessThan)) {
+				return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs(fmt.Sprintf(
+					"'less_than' value '%-.64s' is a date, but the RANGE partition key is an integer; use 'INTERVAL <n> <unit>' or an integer value", *def.LessThan))
+			}
 			continue
 		}
 		if _, err := getStorageClassIntervalKeyKind(tbInfo); err != nil {

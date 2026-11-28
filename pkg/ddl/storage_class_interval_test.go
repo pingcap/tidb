@@ -241,7 +241,7 @@ func TestCheckStorageClassIntervalDef(t *testing.T) {
 	require.ErrorContains(t, err, "invalid 'less_than' interval")
 }
 
-func TestCheckStorageClassIntervalPartitionKey(t *testing.T) {
+func TestCheckStorageClassLessThanPartitionKey(t *testing.T) {
 	ctx := metabuild.NewContext()
 	toDays := buildStorageClassTableInfo(t, ctx, `create table t (dt date) partition by range (to_days(dt)) (
 partition p0 values less than (to_days('2023-02-01')))`)
@@ -253,12 +253,22 @@ partition p0 values less than ('2023-02-01'))`)
 	}
 
 	for _, lessThan := range []string{"744913", "'744913'", "TO_DAYS('2023-02-01')", "MAXVALUE", "INTERVAL 3 YEAR"} {
-		require.NoError(t, checkStorageClassIntervalPartitionKey(attr(lessThan), toDays), lessThan)
+		require.NoError(t, checkStorageClassLessThanPartitionKey(attr(lessThan), toDays), lessThan)
 	}
-	require.NoError(t, checkStorageClassIntervalPartitionKey(attr("2023-02-01"), rangeColumns))
-	require.ErrorContains(t, checkStorageClassIntervalPartitionKey(attr("INTERVAL 3 YEAR"), nonPartitioned), "only supports")
-	require.NoError(t, checkStorageClassIntervalPartitionKey(`{"storage_class":"IA"}`, nonPartitioned))
-	require.NoError(t, checkStorageClassIntervalPartitionKey("", toDays))
+	require.NoError(t, checkStorageClassLessThanPartitionKey(attr("2023-02-01"), rangeColumns))
+	// B11: a date literal on an integer RANGE key would be evaluated as 2023-2-1 = 2020.
+	rangeInt := buildStorageClassTableInfo(t, ctx, `create table t (id int) partition by range (id) (partition p0 values less than (100))`)
+	for _, tbInfo := range []*model.TableInfo{toDays, rangeInt} {
+		for _, lessThan := range []string{"2023-02-01", "'2023-02-01'", " 2023-2-1 ", "2023-02-01 10:00:00", "'2023-02-01 10:00:00.5'"} {
+			require.ErrorContains(t, checkStorageClassLessThanPartitionKey(attr(lessThan), tbInfo), "is a date", lessThan)
+		}
+		require.ErrorContains(t, checkStorageClassLessThanPartitionKey(
+			`{"storage_class":[{"tier":"IA","names_in":["p0"]},{"tier":"IA","less_than":"2023-02-01"}]}`, tbInfo), "is a date")
+	}
+	require.NoError(t, checkStorageClassLessThanPartitionKey(attr("20230201"), rangeInt))
+	require.ErrorContains(t, checkStorageClassLessThanPartitionKey(attr("INTERVAL 3 YEAR"), nonPartitioned), "only supports")
+	require.NoError(t, checkStorageClassLessThanPartitionKey(`{"storage_class":"IA"}`, nonPartitioned))
+	require.NoError(t, checkStorageClassLessThanPartitionKey("", toDays))
 }
 
 func TestEvalStorageClassIntervalChanges(t *testing.T) {

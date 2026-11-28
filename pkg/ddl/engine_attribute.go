@@ -352,7 +352,7 @@ func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.I
 	if _, err = model.ParseEngineAttributeFromString(engineAttribute); err != nil {
 		return dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
 	}
-	if err = checkStorageClassIntervalPartitionKey(engineAttribute, tb.Meta()); err != nil {
+	if err = checkStorageClassLessThanPartitionKey(engineAttribute, tb.Meta()); err != nil {
 		return err
 	}
 

@@ -203,6 +203,8 @@ select table_name,partition_name,TIDB_STORAGE_CLASS FROM information_schema.part
 table_name	partition_name	TIDB_STORAGE_CLASS
 t	p2000	IA
 t	p9000	STANDARD
+alter table t ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"2023-02-01"}}';
+Error 8271 (HY000): Invalid storage class: 'less_than' value '2023-02-01' is a date, but the RANGE partition key is an integer; use 'INTERVAL <n> <unit>' or an integer value
 drop table if exists t;
 create table t (id int) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}' partition by range (id) (partition p0 values less than (100));
 Error 8271 (HY000): Invalid storage class: 'less_than' interval only supports RANGE COLUMNS(DATE/DATETIME), RANGE(TO_DAYS(col)), RANGE(TO_SECONDS(col)), RANGE(YEAR(col)) or RANGE(UNIX_TIMESTAMP(col)) partitions
