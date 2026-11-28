@@ -708,10 +708,20 @@ impl DecorrelateSolver {
             return Ok(PullUpAggregation::NotFired);
         }
         // Go `aggDefaultValueMap` (`rule_decorrelate.go:122`): COUNT, BIT_OR
-        // and BIT_XOR answer 0, BIT_AND all ones, over an empty input.
+        // and BIT_XOR answer 0, BIT_AND all ones, over an empty input. "The
+        // default values only describe a *scalar* aggregation, which yields
+        // one row over an empty input. An aggregation carrying an explicit
+        // GROUP BY yields no row at all for an outer row with no matching
+        // group, and the outer join's NULL extension is then the correct
+        // answer." (Go master d152e4b78d3, reachable from LEFT JOIN LATERAL)
         let agg_schema = aggregation.base.base.schema().cloned().unwrap_or_default();
         let mut default_values = Vec::new();
-        for (index, func) in aggregation.agg_funcs.iter().enumerate() {
+        let scalar_agg_funcs = if aggregation.group_by_items.is_empty() {
+            aggregation.agg_funcs.as_slice()
+        } else {
+            &[]
+        };
+        for (index, func) in scalar_agg_funcs.iter().enumerate() {
             let default = match func.name().to_ascii_lowercase().as_str() {
                 "bit_or" | "bit_xor" | "count" => {
                     tidb_expr::constant::Constant::new_zero()
@@ -817,7 +827,7 @@ impl DecorrelateSolver {
         projection: LogicalProjection,
     ) -> Result<Option<Option<LogicalProjection>>, PlanError> {
         if apply.join.join_type == LogicalJoinType::LeftOuter
-            && skip_decorrelate_projection_for_left_outer_apply(apply, &projection)
+            && skip_decorrelate_projection_for_left_outer_apply(ctx, apply, &projection)
         {
             return Ok(None);
         }
@@ -986,6 +996,7 @@ impl DecorrelateSolver {
 /// or when every output reads only the OUTER side (the projection would then
 /// be evaluated on unmatched rows and break the left-outer NULL extension).
 fn skip_decorrelate_projection_for_left_outer_apply(
+    ctx: &RuleContext<'_>,
     apply: &LogicalApply,
     projection: &LogicalProjection,
 ) -> bool {
@@ -1008,10 +1019,45 @@ fn skip_decorrelate_projection_for_left_outer_apply(
     // plain column of the expression is an outer one, vacuously so for an
     // expression with none (a correlated column only, as a lifted
     // `sum(outer.a)` reads), whose value the join cannot null-extend either.
-    projection.exprs.iter().any(|expr| {
+    if projection.exprs.iter().any(|expr| {
         extract_columns(expr)
             .iter()
             .all(|column| outer_schema.contains(column))
+    }) {
+        return true;
+    }
+    // Go master d152e4b78d3: "Pulling the projection above the join means it
+    // is evaluated on the null-extended rows too, so an expression over inner
+    // columns must still produce NULL once those columns are NULL. A
+    // non-null-preserving expression such as ifnull(b, 'z') or `b IS NULL`
+    // would otherwise turn a non-match into a real value." The expressions
+    // are written against the projection's input.
+    let inner_schema = projection
+        .base
+        .children()
+        .first()
+        .and_then(LogicalPlan::schema)
+        .cloned()
+        .unwrap_or_default();
+    let opts = SubstituteOptions::new(ctx.builder);
+    projection.exprs.iter().any(|expr| {
+        if tidb_expr::expr_util::extract::extract_column_set(std::slice::from_ref(expr)).is_empty() {
+            return false;
+        }
+        match tidb_expr::expr_util::substitute::evaluate_expr_with_null(
+            expr,
+            &inner_schema,
+            true,
+            &tidb_exprctx::NoColumns,
+            &opts,
+        ) {
+            Ok(Expression::Constant(constant)) => {
+                constant.deferred_expr.is_some()
+                    || constant.param_marker.is_some()
+                    || !constant.value.is_null()
+            }
+            _ => true,
+        }
     })
 }
 
