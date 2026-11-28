@@ -16,6 +16,10 @@
 //! The store and session setup (Go `InitTableTest`) belongs to the test
 //! that builds a node; these helpers need only a `TaskManager`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod context;
 mod disttest_util;
 mod scheduler_util;

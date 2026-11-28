@@ -17,6 +17,10 @@
 //! MIN/MAX ordering (`func_max_min.go`) shared by the root aggregation and
 //! the partial stage a scan computes over its staged rows.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod agg_builder;
 pub mod agg_func;
 pub mod aggfuncs;

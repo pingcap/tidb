@@ -18,3 +18,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-resolve = { path = "../tidb-resolve" }
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

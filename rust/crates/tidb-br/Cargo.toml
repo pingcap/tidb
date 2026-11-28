@@ -73,5 +73,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-stats-util = { path = "../tidb-stats-util" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tempfile.workspace = true

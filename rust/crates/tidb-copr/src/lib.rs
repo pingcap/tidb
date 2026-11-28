@@ -19,6 +19,10 @@
 // past the default depth of the `Send` check.
 #![recursion_limit = "256"]
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod key_ranges;
 pub mod range_diagnostics;
 pub mod mpp_probe;

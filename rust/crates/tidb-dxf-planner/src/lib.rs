@@ -15,6 +15,10 @@
 //! Go `pkg/dxf/framework/planner`: a task's logical plan becomes its task
 //! meta, and its physical plan the subtask metas of each step.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod plan;
 mod planner;
 

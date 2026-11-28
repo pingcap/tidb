@@ -18,5 +18,6 @@ tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-datatype = { path = "../tidb-datatype" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-resolve = { path = "../tidb-resolve" }

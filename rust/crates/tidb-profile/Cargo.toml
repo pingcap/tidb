@@ -18,3 +18,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-texttree = { path = "../tidb-texttree" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

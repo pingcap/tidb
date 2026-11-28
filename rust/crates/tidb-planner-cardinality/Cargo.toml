@@ -27,3 +27,6 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -15,4 +15,8 @@
 //! Go `pkg/statistics/handle/autoanalyze`: the `mysql.analyze_jobs` rows an
 //! ANALYZE inserts, starts, advances, finishes, deletes and cleans up.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod analyze_jobs;

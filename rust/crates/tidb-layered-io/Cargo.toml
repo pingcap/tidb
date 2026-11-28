@@ -11,3 +11,6 @@ description = "TiDB util/encrypt: Go pkg/util/encrypt (Rust rewrite)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

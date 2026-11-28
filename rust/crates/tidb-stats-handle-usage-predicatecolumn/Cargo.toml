@@ -18,3 +18,6 @@ tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

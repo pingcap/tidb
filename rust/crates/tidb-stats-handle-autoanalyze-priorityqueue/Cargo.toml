@@ -24,4 +24,5 @@ tidb-stats = { path = "../tidb-stats" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }

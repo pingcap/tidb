@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-parser-util = { path = "../tidb-parser-util" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

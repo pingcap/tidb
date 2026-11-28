@@ -17,6 +17,10 @@
 //! metadata (`BuildTableInfoWithStmt` and the builders under it), below the
 //! executor. The job workers that publish the metadata are `tidb-ddl`'s.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_terror::MysqlError;
 
 pub mod plan_error;

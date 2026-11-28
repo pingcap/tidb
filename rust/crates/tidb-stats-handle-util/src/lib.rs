@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/util`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod auto_analyze_proc_id_generator;
 mod lease_getter;
 mod pool;

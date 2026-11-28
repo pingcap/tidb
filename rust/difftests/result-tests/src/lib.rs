@@ -16,6 +16,10 @@
 //! `integration_corpus_matches_recordings` runs it over the production
 //! stack) and shared support for the result differential suites.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod enrolled_topics;
 pub mod mysql_tester;
 pub mod mysqltest_script;

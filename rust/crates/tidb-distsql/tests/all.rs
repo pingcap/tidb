@@ -15,6 +15,9 @@
 //! All ordinary `tidb-distsql` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod chblock_source;
 mod chunk_decode_source;
 mod cop_paging_source;

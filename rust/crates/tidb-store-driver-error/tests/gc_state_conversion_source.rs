@@ -15,6 +15,9 @@
 //! `ToTiDBErr` over the GC safe-point check's failure: the SQL error keeps
 //! the client error's text, Go's local times included, under TiKV's 9006.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_store_driver_error::driver_error::{to_tidb_driver_error, ConvertedDriverError};
 use tidb_txnkv::VisibilityError;
 

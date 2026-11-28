@@ -13,6 +13,10 @@
 // limitations under the License.
 
 //! Go `pkg/store/driver/error` (`ToTiDBErr`) and the client-visible statement error built on it.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod backoff;
 pub mod coordinator;
 pub mod driver_error;

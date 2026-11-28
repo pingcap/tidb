@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 crossbeam-channel = "0.5"
 tempfile.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -25,3 +25,6 @@ tidb-model = { path = "../tidb-model" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

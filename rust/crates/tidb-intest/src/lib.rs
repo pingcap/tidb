@@ -26,6 +26,10 @@
 //! callers use `format!(...)` before the `_with_message` variants. This removes
 //! an untyped variadic edge while preserving every observable panic message.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;

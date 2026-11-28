@@ -14,6 +14,10 @@
 
 //! Go `pkg/planner/core/access/access_obj.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 
 use tidb_proto::tipb;

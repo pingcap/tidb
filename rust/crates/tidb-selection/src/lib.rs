@@ -18,6 +18,10 @@
 //! recursion becomes deep. [`Selectable`] is the Rust-native equivalent of
 //! Go's `sort.Interface`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_fastrand as fastrand;
 
 /// A collection whose elements can be compared and swapped by index, mirroring

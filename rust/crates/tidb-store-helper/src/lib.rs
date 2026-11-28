@@ -23,6 +23,10 @@
 //! Go walks an `infoschema.SchemaAndTable`; here that is the caller's `all_schemas`,
 //! built from the session's catalog in Go's infoschema v2 order.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{BTreeMap, HashMap};
 
 use tidb_tablecodec::table_key::{

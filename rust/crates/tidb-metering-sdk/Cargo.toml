@@ -28,4 +28,5 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true

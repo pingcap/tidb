@@ -11,3 +11,6 @@ description = "TiDB pkg/server/internal/dump (Rust)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

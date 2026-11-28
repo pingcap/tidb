@@ -200,6 +200,10 @@
 //! - **`util.go`'s `distinctChecker`** and `bench_test.go` remain unported.
 //!   `calculateSum` is shared by the distributed SUM/AVG evaluator.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_expr::expression::Expression;
 use tidb_expr::infer_pushdown::{is_push_down_enabled};
 use tidb_kv::store_type::StoreType;

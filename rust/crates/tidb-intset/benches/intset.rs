@@ -15,6 +15,9 @@
 //! Executable translations of the six benchmarks in
 //! `pkg/util/intset/fast_int_set_bench_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::{BTreeSet, HashSet};
 use std::hint::black_box;
 use std::time::Instant;

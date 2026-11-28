@@ -16,4 +16,5 @@ tidb-format-textrow = { path = "../tidb-format-textrow" }
 tidb-hack = { path = "../tidb-hack" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-protocol = { path = "../tidb-protocol" }

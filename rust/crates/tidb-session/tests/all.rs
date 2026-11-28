@@ -15,6 +15,9 @@
 //! All topology-independent `tidb-session` integration tests in one process.
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 tidb_planner_init::link!();
 
 mod support;

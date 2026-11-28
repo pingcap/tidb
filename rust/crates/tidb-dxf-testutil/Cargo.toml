@@ -33,3 +33,6 @@ tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

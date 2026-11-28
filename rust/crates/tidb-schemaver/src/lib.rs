@@ -61,6 +61,10 @@
 //!   seam, because they are the exact retry/CAS loops the syncer's contract
 //!   rests on.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod etcd_syncer;
 pub mod mem_syncer;
 

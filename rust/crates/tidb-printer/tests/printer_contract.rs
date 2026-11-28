@@ -14,6 +14,9 @@
 
 //! Go `pkg/util/printer/printer_test.go::TestPrintTiDBInfo`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_logutil::{init_logger, new_log_config, FileLogConfig, DEFAULT_LOG_FORMAT};
 use tidb_printer::print_tidb_info;
 

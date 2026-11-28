@@ -18,6 +18,10 @@
 //! package reuses its native Rust owner. `OutputFormat` is intentionally owned
 //! here because the util package additionally doubles backslashes.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_goruntime::go_chars;
 use tidb_goruntime::GoStringSource;
 

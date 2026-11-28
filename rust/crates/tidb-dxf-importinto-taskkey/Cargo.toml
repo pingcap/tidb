@@ -15,4 +15,5 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-keyspace = { path = "../tidb-keyspace" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-config = { path = "../tidb-config" }

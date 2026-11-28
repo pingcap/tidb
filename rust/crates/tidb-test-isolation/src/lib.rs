@@ -20,6 +20,10 @@
 /// inside the body still exercise the real publication races. Returns `true`
 /// in the parent, which then skips the body, and `false` in the child, which
 /// runs it.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub fn isolate_process_globals() -> bool {
     const MARKER: &str = "TIDB_SERVER_ISOLATED_GLOBALS_TEST";
     let thread = std::thread::current();

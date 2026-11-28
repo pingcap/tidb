@@ -61,3 +61,6 @@ serde_json.workspace = true
 tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-kv = { path = "../tidb-kv" }
 chrono-tz = { workspace = true }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

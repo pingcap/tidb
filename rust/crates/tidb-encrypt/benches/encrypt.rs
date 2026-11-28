@@ -16,6 +16,9 @@
 
 #![allow(non_snake_case)]
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};

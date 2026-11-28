@@ -14,6 +14,9 @@
 
 //! Receipts for pinned `pkg/statistics/handle/globalstats/topn_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use chrono::Utc;
 use tidb_codec::encode_key;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};

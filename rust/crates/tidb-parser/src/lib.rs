@@ -22,6 +22,10 @@
 //! shared parser state, token-cursor primitives, public [`parse`] and
 //! [`parse_multi`] entry points, and source-ordered statement dispatch.
 //! Tests mirror those domains under `src/tests/`.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 mod admin;
 mod analyze;
 pub mod parser_errors;

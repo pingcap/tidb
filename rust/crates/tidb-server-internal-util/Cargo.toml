@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 memchr = "2"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

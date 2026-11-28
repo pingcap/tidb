@@ -33,3 +33,6 @@ tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-vardef = { path = "../tidb-vardef" }
 chrono = { workspace = true }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

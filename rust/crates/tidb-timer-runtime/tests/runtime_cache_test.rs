@@ -14,6 +14,9 @@
 
 //! Transcreation of Go `pkg/timer/runtime/cache_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 #[path = "common/mod.rs"]
 mod common;
 

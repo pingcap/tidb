@@ -38,3 +38,6 @@ getrandom.workspace = true
 sha1.workspace = true
 sha2 = "0.11"
 subtle.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

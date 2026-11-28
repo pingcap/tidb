@@ -21,6 +21,9 @@
 //! in-memory getter over the same three `PolicyInfo` values; nothing else in
 //! this file changes.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 
 use tidb_ast::CiString;

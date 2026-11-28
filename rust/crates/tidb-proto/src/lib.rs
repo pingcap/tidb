@@ -8,6 +8,10 @@
 #![allow(missing_docs)]
 
 /// The generated `tipb` package.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod tipb {
     include!(concat!(env!("OUT_DIR"), "/tipb.rs"));
 

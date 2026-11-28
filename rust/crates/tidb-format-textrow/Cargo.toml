@@ -18,4 +18,5 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-datatype = { path = "../tidb-datatype" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-server-internal-column = { path = "../tidb-server-internal-column" }

@@ -17,6 +17,10 @@
 //! synchronous-load workers. It is NOT part of the schema image
 //! (`tidb-infoschema`); a statement reads it through its context.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_stats_handle_syncload::sync_load::{StatisticsItemLoader, StatisticsLoadWorkers};
 use std::collections::HashMap;
 use std::sync::Arc;

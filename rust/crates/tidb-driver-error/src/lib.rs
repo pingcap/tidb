@@ -26,6 +26,10 @@
 //! below lift them into the executor's. The Go error prototypes are
 //! `tidb_error`'s and `tidb_dbterror`'s.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 
 mod driver_error;
 mod exec;

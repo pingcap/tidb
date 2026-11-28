@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 prometheus = { version = "0.14", default-features = false }
 tidb-metrics = { path = "../tidb-metrics" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

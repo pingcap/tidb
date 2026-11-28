@@ -35,5 +35,6 @@ tidb-sessmgr = { path = "../tidb-sessmgr" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }

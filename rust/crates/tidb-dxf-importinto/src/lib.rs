@@ -5,6 +5,10 @@
 //! engine into local engines, then ingest them) and `post-process`
 //! (rebase the allocators and verify the checksum).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod clean_up;
 mod collect_conflicts;
 mod conflict_resolution;

@@ -15,6 +15,10 @@
 //! Go `pkg/dxf/framework/dxfutil`: the runtime of a task's keyspace, which
 //! the scheduler and the task executor reach the keyspace through.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 use tidb_domain_sqlsvrapi::Runtime;

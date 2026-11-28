@@ -16,6 +16,9 @@
 //! `task_manager_test.go`, `timer_test.go`, `job_manager_test.go`). The tests
 //! that drive a live TiDB run in `tidb-session` over the embedded store.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

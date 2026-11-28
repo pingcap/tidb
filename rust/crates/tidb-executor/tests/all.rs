@@ -15,6 +15,9 @@
 //! All topology-independent `tidb-executor` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod base_join_probe_source;
 mod concurrent_entry_map_source;
 mod cteutil_source;

@@ -18,6 +18,10 @@
 //! byte slices. Unicode pattern operations use Rust `char`, while binary
 //! pattern operations retain the source bytes exactly.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;

@@ -19,6 +19,10 @@
 //! rules, while extractor regular expressions concatenate capture groups in
 //! source order. Configuration field names retain the Go JSON/TOML/YAML tags.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_table_rule_selector::{InsertType, Selector, TrieSelector};
 use regex::Regex;
 use serde::{Deserialize, Serialize};

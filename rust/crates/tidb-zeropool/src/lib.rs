@@ -18,6 +18,10 @@
 //! secondary pointer pool to avoid interface boxing. A poisoned Rust mutex is
 //! recovered instead of becoming a new failure mode; Go mutexes do not poison.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 

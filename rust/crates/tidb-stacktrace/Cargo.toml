@@ -18,3 +18,6 @@ all = "warn"
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 backtrace = "=0.3.77"
 libc = "0.2"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

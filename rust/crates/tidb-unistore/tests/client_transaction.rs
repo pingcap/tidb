@@ -14,6 +14,9 @@
 
 //! The client-rust transaction engine must work over TiDB's actual embedded
 //! transport, not only client-rust's separate mocktikv implementation.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,

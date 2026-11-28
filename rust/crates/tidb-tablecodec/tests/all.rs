@@ -15,6 +15,9 @@
 //! All `tidb-tablecodec` source tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod index_prefix_truncation_go_vectors;
 mod init_source;
 mod tablecodec_package_source;

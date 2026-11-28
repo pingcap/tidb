@@ -24,6 +24,7 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-objstore = { path = "../tidb-objstore" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true
 flate2.workspace = true
 serde_json.workspace = true

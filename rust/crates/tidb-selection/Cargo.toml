@@ -18,6 +18,7 @@ tidb-fastrand = { path = "../tidb-fastrand" }
 
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 standard-fastrand = { package = "fastrand", version = "2" }
 
 [[bench]]

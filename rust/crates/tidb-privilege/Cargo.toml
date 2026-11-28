@@ -44,5 +44,6 @@ tidb-parser = { path = "../tidb-parser" }
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-session = { path = "../tidb-session" }

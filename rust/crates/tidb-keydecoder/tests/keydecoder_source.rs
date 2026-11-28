@@ -14,6 +14,9 @@
 
 //! Go `pkg/util/keydecoder/keydecoder_test.go::TestDecodeKey`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_ast::CiString;
 use tidb_tablecodec::table_key::{
     encode_index_seek_key, encode_row_key_with_handle, RecordHandle,

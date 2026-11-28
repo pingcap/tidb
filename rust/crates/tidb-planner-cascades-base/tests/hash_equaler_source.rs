@@ -18,6 +18,9 @@
 //! 88, and `TestHash64a` at line 113 in
 //! `pkg/planner/cascades/base/hash_equaler_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 
 #[test]

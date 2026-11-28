@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-datatype = { path = "../tidb-datatype" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

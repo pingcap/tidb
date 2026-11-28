@@ -14,4 +14,7 @@
 
 //! Go `pkg/timer/tablestore` tests.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 mod table_store_sql_test;

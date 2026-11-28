@@ -27,6 +27,7 @@ prometheus = { version = "0.14", default-features = false }
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-cgroup = { path = "../tidb-cgroup" }
 rand = "0.8.7"
 tidb-build-tags = { path = "../tidb-build-tags", features = ["intest"] }

@@ -15,6 +15,10 @@
 //! Native Prometheus metric factories and registries from Go
 //! `pkg/util/promutil`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use prometheus::{
     core::Collector, Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec,
 };

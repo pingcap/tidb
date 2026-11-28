@@ -15,3 +15,6 @@ tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 serde.workspace = true
 serde_json.workspace = true
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

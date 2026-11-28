@@ -33,6 +33,7 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-parser = { path = "../tidb-parser" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-session = { path = "../tidb-session" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }

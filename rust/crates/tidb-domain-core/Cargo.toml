@@ -123,6 +123,7 @@ serde_json.workspace = true
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 flate2.workspace = true
 tidb-executor = { path = "../tidb-executor" }

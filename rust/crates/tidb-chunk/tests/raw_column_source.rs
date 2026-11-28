@@ -14,6 +14,9 @@
 
 //! Source-shaped coverage for `pkg/util/chunk/codec.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_chunk::raw_column::{decode_columns, ColumnCodecError, ColumnLayout};
 use tidb_datatype::{FieldType, FieldTypeCode};
 

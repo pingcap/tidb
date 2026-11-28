@@ -121,6 +121,10 @@
 //! - Go shares one reader across the goroutines of the parallel tests; the
 //!   borrowing reader is shared the same way through scoped threads.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod evicted;
 pub mod reader;
 pub mod statement_summary;

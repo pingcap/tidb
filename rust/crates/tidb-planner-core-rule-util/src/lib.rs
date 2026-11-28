@@ -14,6 +14,10 @@
 
 //! Pinned Go package `pkg/planner/core/rule/util` (`misc.go`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_expr::column::Column;

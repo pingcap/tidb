@@ -17,6 +17,10 @@
 //! adapters are not ported; JSON is [`Version::marshal_json`] and
 //! [`Version::unmarshal_json`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::cmp::Ordering;
 use std::fmt;
 

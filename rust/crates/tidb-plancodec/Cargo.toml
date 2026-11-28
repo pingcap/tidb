@@ -25,4 +25,5 @@ snap.workspace = true
 tidb-proto = { path = "../tidb-proto" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

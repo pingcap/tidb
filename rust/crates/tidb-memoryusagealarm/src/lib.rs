@@ -19,6 +19,10 @@
 //! The process list it reads is Go `pkg/session/sessmgr`'s
 //! ([`tidb_sessmgr::processinfo`]), as Go's package imports `sessmgr`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;

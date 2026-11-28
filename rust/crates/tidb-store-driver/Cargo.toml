@@ -19,4 +19,5 @@ tidb-txnkv = { path = "../tidb-txnkv" }
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }

@@ -22,4 +22,5 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-model = { path = "../tidb-model" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }

@@ -15,6 +15,10 @@
 //! Go `pkg/statistics/handle/types`: the values the statistics handle's
 //! interfaces pass between its packages.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod analyze_jobs;
 pub mod stats_cache;
 pub mod stats_lock_table;

@@ -28,3 +28,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-log = { path = "../tidb-log" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

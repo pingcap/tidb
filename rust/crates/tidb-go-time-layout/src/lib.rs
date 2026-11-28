@@ -26,6 +26,10 @@
 //! It also renders `time.Time.String()`, the layout `%v` prints a time with
 //! (Go errors such as `ErrTxnAbortedByGC` and `ErrSnapshotTooOld` embed it).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 

@@ -1,5 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `github.com/aliyun/alibabacloud-oss-go-sdk-v2` as consumed by TiDB.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 mod assume_role;
 pub mod credentials;
 mod default_provider;

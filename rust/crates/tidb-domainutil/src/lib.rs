@@ -24,6 +24,10 @@
 //! Go holds one package-level `RepairInfo` guarded by an embedded `RWMutex`;
 //! the same shape here is the process-wide [`REPAIR_INFO`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, RwLock};
 

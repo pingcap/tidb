@@ -19,6 +19,7 @@ aes.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-checksum = { path = "../tidb-checksum" }
 
 [[bench]]

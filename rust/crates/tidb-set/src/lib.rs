@@ -19,6 +19,10 @@
 //! memory-aware types report the same checkpoint deltas and expose trackers
 //! only on the three source types that support one.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod keyset;
 
 use std::borrow::Cow;

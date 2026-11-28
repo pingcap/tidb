@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/cache/metrics`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::{LazyLock, Mutex};
 
 use prometheus::core::{Atomic, AtomicU64, GenericCounter, GenericCounterVec};

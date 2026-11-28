@@ -17,6 +17,10 @@
 //! variables, and the slow-log rules. It sits below the executor, as Go's
 //! package does.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod connection_info;
 pub mod domain_slots;
 mod error;

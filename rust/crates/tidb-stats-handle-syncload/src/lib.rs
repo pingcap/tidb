@@ -16,6 +16,10 @@
 //! node's shared statistics image and its loaders (`stats_watch`), and the
 //! initial, refresh and on-demand loads over real TiKV (`real_tikv_stats`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod sync_load;
 pub mod stats_watch;
 pub mod real_tikv_stats;

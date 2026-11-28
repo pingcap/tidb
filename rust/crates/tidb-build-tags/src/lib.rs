@@ -19,3 +19,7 @@
 //! per crate, so this crate is the one switch: enabling `failpoints` here
 //! enables it in every package crate that reads it. It has no Go package and
 //! no code of its own.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;

@@ -43,6 +43,7 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-variable = { path = "../tidb-variable" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 
 [lints]

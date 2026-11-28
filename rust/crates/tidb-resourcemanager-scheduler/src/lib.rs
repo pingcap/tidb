@@ -14,6 +14,10 @@
 
 //! Scheduler commands from `pkg/resourcemanager/scheduler`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 

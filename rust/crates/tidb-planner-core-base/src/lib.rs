@@ -43,6 +43,10 @@
 //!   Rust's own layout; the absolute number is not Go's, only the shape
 //!   (`base size + len(tp)`) is.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;

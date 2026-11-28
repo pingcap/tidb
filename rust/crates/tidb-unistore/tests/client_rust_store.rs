@@ -17,6 +17,9 @@
 //! embedded store the same way: transactions, region splits answered by the
 //! store's region errors, PD's GC-state calls, and GC lock resolution.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 use tidb_unistore::cluster::{bootstrap_with_single_store, Cluster};

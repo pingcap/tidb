@@ -26,3 +26,6 @@ tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-codec = { path = "../tidb-codec" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

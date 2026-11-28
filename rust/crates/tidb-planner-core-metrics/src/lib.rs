@@ -20,6 +20,10 @@
 //! labels (including Go's own leading spaces), help strings, and the
 //! 1ms→1.5d exponential lookup buckets are copied verbatim.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::LazyLock;
 
 use prometheus::{

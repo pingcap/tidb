@@ -43,6 +43,10 @@
 //! `rebase_auto_increment`, `truncate` -- stay with the table in
 //! `tidb-table` (Go `pkg/table/tables`), above this package.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod cluster_sequence;
 pub mod sequence;
 pub mod autoid_errors;

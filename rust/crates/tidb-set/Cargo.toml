@@ -26,6 +26,7 @@ tidb-hack = { path = "../tidb-hack" }
 
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 
 [[bench]]

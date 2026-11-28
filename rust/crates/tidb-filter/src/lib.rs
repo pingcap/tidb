@@ -19,6 +19,10 @@
 //! Regex look-around (`(?!...)`, `(?=...)`) is rejected. The selector and
 //! result cache are internally synchronized for concurrent callers.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod schema;
 pub use schema::{is_system_schema, DM_HEARTBEAT_SCHEMA, INSPECTION_SCHEMA_NAME};
 

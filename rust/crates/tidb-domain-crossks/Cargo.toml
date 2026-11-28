@@ -19,6 +19,7 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-syssession = { path = "../tidb-syssession" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 
 [lints]

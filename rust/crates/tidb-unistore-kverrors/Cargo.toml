@@ -14,3 +14,6 @@ workspace = true
 hex = "0.4"
 tidb-unistore-lockwaiter = { path = "../tidb-unistore-lockwaiter" }
 tidb-proto = { path = "../tidb-proto" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

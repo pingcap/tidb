@@ -17,5 +17,6 @@ regex.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 serde_json.workspace = true
 tidb-filter = { path = "../tidb-filter" }

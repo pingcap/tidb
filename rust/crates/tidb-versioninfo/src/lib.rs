@@ -14,6 +14,10 @@
 
 //! Build identity globals from Go `pkg/util/versioninfo`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::{OnceLock, RwLock};
 
 /// Go `CommunityEdition`.

@@ -11,3 +11,6 @@ description = "TiDB util/tls: Go pkg/util/tls (Rust rewrite)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

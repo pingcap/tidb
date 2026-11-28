@@ -46,6 +46,10 @@
 //! and the expression-context default is applied only after all options ran
 //! — is identical.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_infoschema_context::MetaOnlyInfoSchema;
 use std::sync::Arc;
 

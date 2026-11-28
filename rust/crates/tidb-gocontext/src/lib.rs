@@ -19,6 +19,10 @@
 //! `WithTimeout`, and `WithValue` / `Value` (a value chain every derived
 //! context inherits, keyed by a key type as Go keys are by their type).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod timer;
 
 use std::collections::HashMap;

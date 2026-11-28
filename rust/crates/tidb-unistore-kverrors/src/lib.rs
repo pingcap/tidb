@@ -16,6 +16,10 @@
 //! TiKV answers a key request with, which its server converts to
 //! `kvrpcpb.KeyError`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_proto::KvrpcLockInfo;
 
 /// The `kverrors` subset the optimistic slice raises, each Go error by name.

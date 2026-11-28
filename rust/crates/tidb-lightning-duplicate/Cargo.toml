@@ -18,5 +18,6 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-log = { path = "../tidb-log" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true
 

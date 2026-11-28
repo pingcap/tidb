@@ -21,6 +21,10 @@
 //! order. Bare columns can compare chunk cells directly, and other grouping
 //! expressions use the expression evaluator.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_datatype::RuntimeCollator;
 use tidb_datatype::CollationCollator;
 use tidb_chunk::chunk::Chunk;

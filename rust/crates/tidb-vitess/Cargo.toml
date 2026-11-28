@@ -11,4 +11,5 @@ description = "TiDB util/vitess: Go pkg/util/vitess (Rust rewrite)."
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 des.workspace = true

@@ -15,6 +15,10 @@
 //! Go `pkg/server/internal/column`: a result column's protocol metadata
 //! (`Info`) and its column-definition packet (`Dump`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_server_internal_dump::append_length_encoded_bytes;
 use tidb_format_textrow::result_encoder::ResultEncoder;
 

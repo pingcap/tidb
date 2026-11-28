@@ -29,4 +29,5 @@ tidb-execdetails = { path = "../tidb-execdetails" }
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tokio-stream = { workspace = true, features = ["net"] }

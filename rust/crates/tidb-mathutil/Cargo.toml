@@ -19,4 +19,5 @@ tidb-intest = { path = "../tidb-intest" }
 num-traits.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

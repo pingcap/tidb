@@ -16,3 +16,6 @@ tidb-errno = { path = "../tidb-errno" }
 serde.workspace = true
 tracing = "0.1"
 base64.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

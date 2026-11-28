@@ -20,6 +20,9 @@
 //! `keys()`/`values()` walk the list from the front (most recently used), and
 //! `get`/`delete` answer the membership questions the element lookups did.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

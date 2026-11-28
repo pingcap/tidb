@@ -67,6 +67,7 @@ chrono.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-sqlexec-mock = { path = "../tidb-sqlexec-mock" }
 tidb-model = { path = "../tidb-model" }
 tidb-parser = { path = "../tidb-parser" }

@@ -23,3 +23,6 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-txnkv = { path = "../tidb-txnkv" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

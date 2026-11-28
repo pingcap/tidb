@@ -19,4 +19,5 @@ indexmap = "2"
 tikv-client.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 standard-fastrand = { package = "fastrand", version = "2" }

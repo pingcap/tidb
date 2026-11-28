@@ -21,6 +21,10 @@
 /// This mirrors Go `param.BinaryParam`. `val` holds the raw little-endian /
 /// text bytes exactly as they arrived, except that the string group is decoded
 /// from the connection's client charset to UTF-8 as Go does.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BinaryParam<B = Vec<u8>> {
     /// The MySQL field type declared for this parameter (a `TYPE_*` code).

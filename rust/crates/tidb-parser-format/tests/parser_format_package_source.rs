@@ -14,6 +14,9 @@
 
 //! Complete formatter/output half of `pkg/parser/format`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::io::{self, Write};
 
 use tidb_parser_format::{

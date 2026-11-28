@@ -15,6 +15,9 @@
 //! Shared integration-test harness for module-safe `tidb-proto` suites.
 //! Register new module-safe suites here; isolated suites belong in Cargo.toml.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 mod analyze_wire_source;
 mod batch_commands_wire_source;
 mod coprocessor_mpp_wire_source;

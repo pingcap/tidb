@@ -18,6 +18,9 @@
 //! worker's buffered channel and then waits one second on an unbuffered
 //! response channel.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 #[path = "common/mod.rs"]
 mod common;
 

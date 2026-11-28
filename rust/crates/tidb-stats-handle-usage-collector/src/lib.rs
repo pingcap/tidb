@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/usage/collector`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use crossbeam_channel::{bounded, select, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};

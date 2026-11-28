@@ -14,6 +14,9 @@
 
 //! Tests transcreated from Go `pkg/util/errmsg/errmsg_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Mutex;
 
 use tidb_config::config_tree::config::{get_global_config, store_global_config};

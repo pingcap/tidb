@@ -17,6 +17,10 @@
 //! `parallelHashAggSpillHelper` spill) and `StreamAggExec`, over Go's
 //! `aggfuncs` (`tidb-executor-aggfuncs`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod agg_spill;
 pub(crate) mod agg_hash_base_worker;
 pub mod agg_hash_executor;

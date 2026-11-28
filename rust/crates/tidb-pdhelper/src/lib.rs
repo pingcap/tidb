@@ -23,6 +23,10 @@
 //! the cluster node's PD-backed provider and the in-process catalog's
 //! PD-less store.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 

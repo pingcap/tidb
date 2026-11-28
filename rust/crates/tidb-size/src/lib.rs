@@ -18,6 +18,10 @@
 //! accounting. In particular, they do not claim that an arbitrary Rust
 //! container has the same header size as its Go counterpart.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 const WORD_SIZE: i64 = std::mem::size_of::<usize>() as i64;
 
 /// One kibibyte, named `KB` to match the source API.

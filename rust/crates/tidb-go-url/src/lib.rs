@@ -6,6 +6,10 @@
 //! percent-escape can decode to bytes that are not UTF-8.
 //! `ResolveReference`, `JoinPath` and the binary marshalers are not ported.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod escape;
 mod netip;
 mod parse;

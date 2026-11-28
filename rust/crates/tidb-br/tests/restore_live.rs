@@ -22,6 +22,9 @@
 //! --test restore_live -- --ignored --nocapture`; `E07_SPLIT_ON_TABLE=0`
 //! merges ranges across tables, so the regions are split at their ends.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;

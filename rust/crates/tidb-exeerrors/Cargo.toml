@@ -15,3 +15,6 @@ tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-terror = { path = "../tidb-terror" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

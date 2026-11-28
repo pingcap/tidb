@@ -25,3 +25,6 @@ tidb-metadef = { path = "../tidb-metadef" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-util = { path = "../tidb-util" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

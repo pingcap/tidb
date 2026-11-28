@@ -24,6 +24,10 @@
 //! a closed Rust enum would silently narrow the source contract.
 
 /// Maximum remote regions per TiFlash node under closest-replicas policy.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub const MAX_REMOTE_READ_COUNT_PER_NODE_FOR_CLOSEST_REPLICAS: usize = 3;
 
 /// Policy used to select TiFlash nodes for analytic reads.

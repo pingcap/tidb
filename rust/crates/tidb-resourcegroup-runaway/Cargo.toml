@@ -28,5 +28,6 @@ tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-resolve = { path = "../tidb-resolve" }

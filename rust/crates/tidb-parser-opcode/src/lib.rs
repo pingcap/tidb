@@ -14,6 +14,10 @@
 
 //! SQL operator identity and restore metadata from `pkg/parser/opcode`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::{fmt, io};
 
 use tidb_parser_format::{RestoreCtx, RestoreWriter};

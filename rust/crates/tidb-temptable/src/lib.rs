@@ -16,6 +16,10 @@
 //! session that runs it -- creating, dropping and truncating the session's LOCAL
 //! temporary tables (Go `SessionVars.LocalTemporaryTables`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_driver_error::DriverError;
 use tidb_hack::go_to_lower;
 use tidb_infoschema::session_tables::{self, SessionTables};

@@ -14,6 +14,9 @@
 
 //! Source test for Go `pkg/util/systimemon`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;

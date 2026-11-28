@@ -11,3 +11,6 @@ description = "TiDB resourcemanager/pool: Go pkg/resourcemanager/pool (Rust rewr
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

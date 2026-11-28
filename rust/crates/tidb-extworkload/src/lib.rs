@@ -17,6 +17,10 @@
 //! controller. TiDB only creates a Manager in Starter deploy mode when
 //! `[external-workload]` is enabled.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod client;
 
 use std::time::Duration;

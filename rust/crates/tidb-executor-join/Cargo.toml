@@ -40,5 +40,6 @@ tidb-mysql = { path = "../tidb-mysql" }
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-vardef = { path = "../tidb-vardef" }

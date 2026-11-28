@@ -1,5 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go AWS SDK credential configuration shared by objstore and metering_sdk.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 use aws_credential_types::provider::ProvideCredentials;
 
 /// Go AWS SDK profile credentials: explicit profiles bypass ambient credentials,

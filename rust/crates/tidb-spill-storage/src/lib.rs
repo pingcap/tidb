@@ -18,6 +18,10 @@
 //! Directory locking and stale-file cleanup remain in [`tidb_disk`], exactly
 //! where Go owns them.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};

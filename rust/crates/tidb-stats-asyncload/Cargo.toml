@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-model = { path = "../tidb-model" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

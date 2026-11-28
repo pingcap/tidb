@@ -23,6 +23,10 @@
 //! remains the single source of session request metadata rather than
 //! inventing a second replica-read or paging contract.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod chblock;
 mod chunk_decode;
 mod context;

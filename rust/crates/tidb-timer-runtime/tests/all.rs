@@ -14,6 +14,9 @@
 
 //! Go `pkg/timer/runtime` tests.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 mod runtime_cache_test;
 mod runtime_runtime_test;
 mod runtime_worker_test;

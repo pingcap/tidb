@@ -1,5 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `azidentity.DefaultAzureCredential` as consumed by TiDB object storage.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 mod username_password;
 use azure_core::credentials::TokenCredential;
 use chrono::{TimeZone, Utc};

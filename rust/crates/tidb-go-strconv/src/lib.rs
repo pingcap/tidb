@@ -6,6 +6,10 @@
 //! generated ranges source-faithful avoids host-language Unicode
 //! classification differences in `%q` compatibility formatting.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod unquote;
 pub use unquote::{unquote, unquote_char, unquote_view, SyntaxError};
 

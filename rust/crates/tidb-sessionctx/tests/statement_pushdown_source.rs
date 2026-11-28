@@ -14,6 +14,9 @@
 
 //! Source-backed tests for statement push-down flag synthesis.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_datatype::{ConversionFlags, STRICT_FLAGS};
 use tidb_errctx::{ErrGroup, Level, LevelMap};
 use tidb_sessionctx::statement_pushdown::{

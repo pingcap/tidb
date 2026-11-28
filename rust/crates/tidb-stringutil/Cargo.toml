@@ -21,3 +21,6 @@ simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 [[bench]]
 name = "stringutil"
 harness = false
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

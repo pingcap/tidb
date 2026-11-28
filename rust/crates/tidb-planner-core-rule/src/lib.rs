@@ -19,6 +19,10 @@
 //! predicate simplification and index pruning -- and the rule flags
 //! (`logical_rules.go`). Core's rule list (`optRuleList`) runs them.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod rule_collect_plan_stats;
 pub mod rule_constant_propagation;
 pub mod rule_join_key_type_cast;

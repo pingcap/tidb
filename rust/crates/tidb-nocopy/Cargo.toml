@@ -11,3 +11,6 @@ description = "TiDB util/nocopy: Go pkg/util/nocopy (Rust rewrite)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

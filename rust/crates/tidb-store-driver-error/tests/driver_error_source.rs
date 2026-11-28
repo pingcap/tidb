@@ -18,6 +18,9 @@
 //! callers invoke this converter only for the `Err` arm of a `Result`, so the
 //! `Ok` arm constructs no `StorageDriverError` and needs no sentinel value.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_terror::{TerrorClass, CODE_RESULT_UNDETERMINED};
 use tidb_errno as tidb;
 use tidb_txnkv::{MysqlErrorCode, StorageDriverError};

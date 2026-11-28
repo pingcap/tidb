@@ -54,6 +54,7 @@ tonic.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tonic-prost.workspace = true

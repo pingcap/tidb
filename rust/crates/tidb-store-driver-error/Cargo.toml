@@ -24,4 +24,5 @@ tidb-txnkv = { path = "../tidb-txnkv" }
 tikv-client.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }

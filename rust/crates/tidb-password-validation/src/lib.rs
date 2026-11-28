@@ -14,6 +14,10 @@
 
 //! Go `pkg/util/password-validation`: password-policy validation.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_goruntime::GoString;
 use tidb_vardef::option_values::tidb_opt_on;
 

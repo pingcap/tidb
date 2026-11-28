@@ -25,6 +25,10 @@
 //! dependency on kvproto's `kvrpcpb` package is the `tidb-proto` dependency
 //! used below.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 use tidb_proto::KvrpcLockInfo;

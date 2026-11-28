@@ -14,6 +14,10 @@
 
 //! Schema/table column mapping with prefix, suffix, and partition-ID rules.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;

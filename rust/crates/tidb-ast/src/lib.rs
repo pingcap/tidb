@@ -37,6 +37,10 @@
 //! root statement envelope stays here; session/system-variable payloads live
 //! under their source-owned statement modules.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod ast_errors;
 #[path = "stmt/admin.rs"]
 mod admin;

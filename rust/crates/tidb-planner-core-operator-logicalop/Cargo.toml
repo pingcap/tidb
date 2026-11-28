@@ -47,3 +47,6 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-vardef = { path = "../tidb-vardef" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

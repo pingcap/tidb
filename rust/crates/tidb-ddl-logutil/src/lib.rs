@@ -14,6 +14,10 @@
 
 //! Complete transcreation of pinned Go `pkg/ddl/logutil`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::LazyLock;
 use std::time::Duration;
 

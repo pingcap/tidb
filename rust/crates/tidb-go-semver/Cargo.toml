@@ -11,6 +11,7 @@ description = "github.com/coreos/go-semver v0.3.1, the semantic versions Go BR c
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 serde_json = { workspace = true }
 
 [lints]

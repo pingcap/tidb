@@ -24,6 +24,7 @@ tonic.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-ddl = { path = "../tidb-ddl" }
 tokio-stream = { workspace = true, features = ["net"] }

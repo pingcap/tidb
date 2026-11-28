@@ -27,6 +27,10 @@
 //! the byte-equality filter. Go's returned `[][]byte` alias the internal arenas;
 //! the Rust equivalent returns `&[u8]` borrowed from `&self`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod fnv;
 
 use fnv::fnv_hash64;

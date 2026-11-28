@@ -23,6 +23,10 @@
 //! [`AdvisorSession`] (Go's `sessionctx.Context`), and the what-if planner an
 //! [`Optimizer`] (Go's `Optimizer` interface); the executor implements both.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod algorithm;
 mod model;
 mod options;

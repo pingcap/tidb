@@ -17,6 +17,10 @@
 //! This crate translates the production formats consumed by row handles. It
 //! intentionally contains no opaque fixture-only handle representation.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod bytes;
 mod datum;
 mod decimal;

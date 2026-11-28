@@ -16,3 +16,6 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

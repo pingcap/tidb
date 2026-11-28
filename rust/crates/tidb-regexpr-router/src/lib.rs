@@ -19,6 +19,10 @@
 //! one selected rule is rejected. Rule validation and extractor configuration
 //! are shared with [`tidb_table_router`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_filter::{Filter, Rules};
 use tidb_table_filter::Table as FilterTable;
 use tidb_table_router::TableRule;

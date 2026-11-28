@@ -15,6 +15,10 @@
 //! Resource-group tag decoding and request-key extraction from
 //! `pkg/util/resourcegrouptag`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
 use prost::Message;
 use tidb_proto::{

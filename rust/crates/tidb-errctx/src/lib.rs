@@ -31,6 +31,10 @@
 //! Go's `intest.Assert(handler != nil)` nil checks disappear: the handler is
 //! an `Arc<dyn WarnAppender>`, which cannot be null.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::error::Error;
 use std::fmt;
 use std::ops::{Index, IndexMut};

@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 prometheus = { version = "0.14", default-features = false }
 tidb-zeropool = { path = "../tidb-zeropool" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

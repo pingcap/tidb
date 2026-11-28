@@ -15,6 +15,10 @@
 //! Go `pkg/parser/util`: `UnescapeChar` (`escape.go`) and the `IHasher`
 //! contract (`hash64.go`) the parser's types implement hashing against.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod escape;
 mod hash64;
 

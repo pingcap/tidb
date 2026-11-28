@@ -16,6 +16,10 @@
 //!
 //! The package provides a concurrent map and a fixed-capacity best-N heap.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod bounded_min_heap;
 mod sync_map;
 

@@ -19,6 +19,10 @@
 //! parent labels ([`tidb_cpuprofile::labels::goroutine_labels`]) and set the
 //! result on the running thread.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::{Arc, LazyLock, RwLock};
 
 use tidb_cpuprofile::labels::{set_goroutine_labels, LabelSet};

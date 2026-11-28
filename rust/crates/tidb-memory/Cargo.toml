@@ -35,5 +35,6 @@ tidb-logutil = { path = "../tidb-logutil" }
 libproc = "=0.14.11"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-fastrand = { path = "../tidb-fastrand" }

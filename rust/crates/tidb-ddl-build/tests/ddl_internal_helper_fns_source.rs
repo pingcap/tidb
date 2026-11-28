@@ -14,6 +14,9 @@
 
 //! Behavioral tests retained from Go.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_ddl_build::cluster::{merge_continuous_key_ranges, KeyRangeMayExclude};
 use tidb_model::{PartitionDefinition, PartitionInfo};
 use tidb_goruntime::go_runtime::GoSharedSlice;

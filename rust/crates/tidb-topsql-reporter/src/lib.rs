@@ -29,6 +29,10 @@
 //!   the configured `top-sql.receiver-address` agent.
 //! - [`report_ticker`] — `report_ticker.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod datamodel;
 pub mod datasink;
 pub mod pubsub;

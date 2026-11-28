@@ -29,6 +29,9 @@
 //!
 //! The playground lifecycle is the runner's; nothing here is mocked.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 

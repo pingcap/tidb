@@ -36,6 +36,7 @@ tidb-allocator-stats = { path = "../tidb-allocator-stats" }
 
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 
 [[bench]]

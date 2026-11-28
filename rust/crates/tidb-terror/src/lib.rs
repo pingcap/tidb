@@ -18,6 +18,10 @@
 //! registration and freeze behavior, RFC identities, MySQL conversion,
 //! compatible JSON, equality, logging/termination helpers, and stack capture.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod catalog_support;
 mod mysql_error;
 

@@ -50,6 +50,10 @@
 //!   because the upstream tests reassign them.
 //! - Go's `idleWatchChan`, a channel that is never ready, is `None`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod cache;
 mod callback_workers;
 pub mod worker;

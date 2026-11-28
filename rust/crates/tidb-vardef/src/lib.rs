@@ -29,6 +29,10 @@
 //! lives in [`global_sysvar_initial`]. The complete Go `vardef` and `variable`
 //! package obligations remain tracked in the structural parity audit.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 // Go's `vardef.DefTiDBEnableMDL` defaults to true.  Keep the process flag at

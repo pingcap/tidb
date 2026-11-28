@@ -17,6 +17,10 @@
 //! partition routing and auto ids -- below the executor, which reads and
 //! writes through it, and the DDL package, which builds it from a
 //! `TableInfo` (`TableFromMeta`).
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod table_errors;
 pub mod tables_errors;
 pub mod table_write_policy;

@@ -30,6 +30,7 @@ tidb-lexer = { path = "../tidb-lexer" }
 tidb-mysql = { path = "../tidb-mysql" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 serde_json.workspace = true
 # `pkg/parser/ast`'s own Go tests live in external package `ast_test` and
 # import `github.com/pingcap/tidb/pkg/parser` to drive their Restore tests;

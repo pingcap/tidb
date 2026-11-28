@@ -22,4 +22,5 @@ tidb-stats-handle-cache-metrics = { path = "../tidb-stats-handle-cache-metrics" 
 tidb-zeropool = { path = "../tidb-zeropool" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-stats-handle-cache-internal-testutil = { path = "../tidb-stats-handle-cache-internal-testutil" }

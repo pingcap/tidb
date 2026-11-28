@@ -11,3 +11,6 @@ description = "TiDB util/prefetch: Go pkg/util/prefetch (Rust rewrite)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

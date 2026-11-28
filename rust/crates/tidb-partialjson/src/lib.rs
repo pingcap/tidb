@@ -25,6 +25,10 @@
 //! A compatibility retry preserves the decoder's scalar cutoff and errors.
 //! `BUILD.bazel`'s `fastjson` and `partialjson` aliases both map to this module.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;

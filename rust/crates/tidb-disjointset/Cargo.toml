@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 foldhash.workspace = true
 hashbrown.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

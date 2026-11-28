@@ -26,6 +26,10 @@
 //!   S3/GCS/Azure credential fields changed by Go, and preserves gogo's
 //!   compact protobuf text without mutating the source task.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::borrow::Cow;
 
 use tidb_proto::backup;

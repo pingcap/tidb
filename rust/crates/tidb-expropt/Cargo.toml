@@ -24,3 +24,6 @@ tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-memory = { path = "../tidb-memory" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

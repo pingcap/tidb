@@ -14,6 +14,10 @@
 
 //! Cardinality-estimation helpers from `pkg/planner/cardinality`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod selectivity_greedy;
 pub mod ranger_stats_bridge;
 

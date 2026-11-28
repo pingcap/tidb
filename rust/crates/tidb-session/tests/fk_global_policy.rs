@@ -9,6 +9,9 @@
 
 //! Go vardef/sysvar and ddl/foreign_key policy in an isolated process, so OFF
 //! cannot race the other suites' ordinary ON fixtures.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 use std::sync::atomic::Ordering;
 use tidb_infoschema::TableEntry;
 use tidb_session::Session;

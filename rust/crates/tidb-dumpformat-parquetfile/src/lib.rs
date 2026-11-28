@@ -7,6 +7,10 @@
 //! `tidb-objstore` range requests, so a remote file is never downloaded
 //! whole. The writer (`writer.go`, used by dump tools) is not ported.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod spark_rebase;
 #[rustfmt::skip]
 mod spark_rebase_micros_generated;

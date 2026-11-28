@@ -14,3 +14,6 @@ workspace = true
 tidb-filter = { path = "../tidb-filter" }
 tidb-table-filter = { path = "../tidb-table-filter" }
 tidb-table-router = { path = "../tidb-table-router" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -14,6 +14,10 @@
 
 //! Cgroup CPU and memory-limit monitoring from `pkg/util/cgmon`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 #[cfg(any(target_os = "linux", test))]
 use std::io;
 #[cfg(any(target_os = "linux", test))]

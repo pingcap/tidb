@@ -14,3 +14,6 @@ workspace = true
 tidb-unistore-lockstore = { path = "../tidb-unistore-lockstore" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-proto = { path = "../tidb-proto" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

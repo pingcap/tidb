@@ -14,6 +14,9 @@
 
 //! Rust counterpart of `pkg/parser/generate_keyword/genkeyword.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::{env, fs, process::ExitCode};
 
 const RESERVED_KEYWORD_START: &str = "The following tokens belong to ReservedKeyword";

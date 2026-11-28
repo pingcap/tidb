@@ -21,6 +21,10 @@
 
 #![allow(unsafe_code)]
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod map;
 pub mod raw_bytes;
 

@@ -25,6 +25,10 @@
 //! arrives as an `Option`, where `None` is Go's unset role — the case Go's
 //! `default` arm answers "deny nothing".
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_ast::{BdrRole, ColumnOption};
 use tidb_datatype::FieldType;
 

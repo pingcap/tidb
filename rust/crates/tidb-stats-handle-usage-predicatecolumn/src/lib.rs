@@ -15,5 +15,9 @@
 //! Go `pkg/statistics/handle/usage/predicatecolumn`: reading
 //! `mysql.column_stats_usage` (`LoadColumnStatsUsage`, `GetPredicateColumns`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod cluster_predicate_column;
 pub mod predicate_column;

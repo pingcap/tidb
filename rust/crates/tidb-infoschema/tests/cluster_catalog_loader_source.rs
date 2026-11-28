@@ -19,6 +19,9 @@
 //! `tidb-meta` key codec a live cluster writes. Go source of truth:
 //! `pkg/meta/meta.go` `ListDatabases`/`ListTables`/`GetMetasByDBID`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 
 use tidb_infoschema::cluster_catalog::{

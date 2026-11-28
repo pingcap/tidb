@@ -22,6 +22,10 @@
 //! package, exactly like the sibling DDL table. `NewStdErr` entries carry
 //! `Message(text, nil)` composed literals with no redaction positions.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::LazyLock;
 
 use tidb_terror::TerrorError;

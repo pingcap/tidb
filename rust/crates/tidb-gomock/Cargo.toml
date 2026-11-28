@@ -9,3 +9,6 @@ description = "go.uber.org/mock/gomock's Controller, as the ports of Go's genera
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

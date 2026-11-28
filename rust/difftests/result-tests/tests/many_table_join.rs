@@ -79,6 +79,9 @@
 //! cartesian until the OS kills the process. That is a memory-accounting
 //! gap, not a join-planning one, and nothing in this file addresses it.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::time::{Duration, Instant};
 
 use tidb_datatype::Datum;

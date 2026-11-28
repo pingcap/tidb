@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

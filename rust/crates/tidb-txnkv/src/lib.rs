@@ -18,6 +18,10 @@
 //! transaction, coprocessor read and MPP request shares -- client-rust is
 //! the Rust client-go.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod assertion;
 pub mod batch_getter;
 mod cache_db;

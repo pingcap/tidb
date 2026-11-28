@@ -17,6 +17,10 @@
 //! metrics (`metric.go`) and its task and subtask collector
 //! (`collector.go`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 

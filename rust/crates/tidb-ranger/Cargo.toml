@@ -26,6 +26,7 @@ tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-model = { path = "../tidb-model" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 
 [lints]

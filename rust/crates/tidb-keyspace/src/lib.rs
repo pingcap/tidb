@@ -26,6 +26,10 @@
 //! [`keyspace_name_log_field`] supplies for this workspace's logger
 //! composition.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::OnceLock;
 
 use tidb_config::config_tree::config::get_global_keyspace_name;

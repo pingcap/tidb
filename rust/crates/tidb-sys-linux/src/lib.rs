@@ -18,6 +18,10 @@
 //! name is historical: Linux has richer implementations while other targets
 //! retain the same public operations.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::io;
 
 /// Returns the operating-system identity reported by Go `OSVersion`.

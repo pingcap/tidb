@@ -16,3 +16,6 @@ uuid = { version = "1", features = ["v5"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

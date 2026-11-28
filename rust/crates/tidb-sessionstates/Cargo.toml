@@ -28,6 +28,7 @@ tidb-mysql = { path = "../tidb-mysql" }
 x509-parser = { version = "=0.18.1", default-features = false }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tempfile = { workspace = true }
 # The package's own failpoints, on in its test build.

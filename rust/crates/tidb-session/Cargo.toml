@@ -228,6 +228,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-resolve = { path = "../tidb-resolve" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-session = { path = ".", features = ["testkit"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-go-rand = { path = "../tidb-go-rand" }

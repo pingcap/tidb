@@ -57,6 +57,7 @@ test-util = []
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-driver-error = { path = "../tidb-driver-error" }

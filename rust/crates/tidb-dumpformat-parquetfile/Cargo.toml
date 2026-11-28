@@ -17,6 +17,7 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 base64.workspace = true
 serde_json.workspace = true
 

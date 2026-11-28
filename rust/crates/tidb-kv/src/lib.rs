@@ -16,6 +16,10 @@
 //! through (with the store's `kv.Client` and `kv.MPPClient`), and a
 //! transaction's staged writes. The coprocessor request a reader builds is
 //! `pkg/distsql`'s (`tidb_distsql::remote_scan`).
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod tikv_region_store;
 pub mod lock_waits;
 pub mod tiflash_system_table;

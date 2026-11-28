@@ -14,6 +14,9 @@
 
 //! Source-backed tests for the approximate table-count cache boundary.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::time::Duration;
 
 use tidb_pdhelper::{approximate_table_count_key, ApproximateTableCountCache};

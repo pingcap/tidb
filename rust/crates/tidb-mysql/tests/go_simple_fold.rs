@@ -15,6 +15,9 @@
 //! Go `strings.EqualFold` and `strings.ToLower` equality, the two identifier
 //! comparisons TiDB makes. The expected values are what Go answers.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::borrow::Cow;
 
 use tidb_mysql::{equal_fold, lowercase_equal, simple_fold, to_lowercase_cow, to_uppercase_cow};

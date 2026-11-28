@@ -20,3 +20,6 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-planner-cascades-base = { path = "../tidb-planner-cascades-base" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

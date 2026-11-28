@@ -17,6 +17,10 @@
 //! scheduler is this crate; the [`Helper`] that runs each task's SQL on a
 //! system session is the session layer's.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod backpressure;
 mod consistenthash;
 mod executor;

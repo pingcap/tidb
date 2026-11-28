@@ -18,6 +18,10 @@
 //! `runtime.GOMAXPROCS` mutation has no process-global Rust equivalent; the
 //! quota conversion remains available through [`cpu_quota_to_gomaxprocs`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::io;
 
 #[cfg(any(target_os = "linux", test))]

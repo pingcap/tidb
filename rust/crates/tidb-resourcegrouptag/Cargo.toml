@@ -15,3 +15,6 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-tablecodec-rowindexcodec = { path = "../tidb-tablecodec-rowindexcodec" }
 prost.workspace = true
 tidb-proto = { path = "../tidb-proto" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

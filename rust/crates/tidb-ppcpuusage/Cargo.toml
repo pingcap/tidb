@@ -11,3 +11,6 @@ description = "TiDB util/ppcpuusage: Go pkg/util/ppcpuusage (Rust rewrite)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

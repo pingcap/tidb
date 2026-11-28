@@ -11,3 +11,6 @@ workspace = true
 
 [dependencies]
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

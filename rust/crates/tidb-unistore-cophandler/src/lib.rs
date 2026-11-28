@@ -27,6 +27,10 @@
 //!   selection, aggregation and TopN use the same zone.
 //! * `mppCtx` / `HandleMPPDAGReq`: the MPP arm follows the MPP course.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod analyze;
 mod eval_context;
 mod mpp;

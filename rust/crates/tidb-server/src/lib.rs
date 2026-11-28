@@ -24,6 +24,10 @@
 //! `CLIENT_SSL` only when material is available, upgrades an `SSLRequest`,
 //! then reads the handshake response from the encrypted stream.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 
 mod cluster_stack;
 mod brie_node;

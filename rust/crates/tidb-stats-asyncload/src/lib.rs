@@ -15,6 +15,10 @@
 //! Go `pkg/statistics/asyncload`: the process-wide set of column and index
 //! statistics whose histogram payload is still needed.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 

@@ -49,3 +49,6 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-proto = { path = "../tidb-proto" }
 prost.workspace = true
 tidb-variable = { path = "../tidb-variable" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

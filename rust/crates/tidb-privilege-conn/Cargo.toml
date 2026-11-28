@@ -9,3 +9,6 @@ description = "Go pkg/privilege/conn (the authentication exchange on a connectio
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

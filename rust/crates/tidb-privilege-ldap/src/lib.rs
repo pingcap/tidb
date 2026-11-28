@@ -20,6 +20,10 @@
 //! [`ldap_conn`] is the subset of `github.com/go-ldap/ldap/v3` (TiDB's
 //! `YangKeao/ldap` fork) this package calls.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod consts;
 mod ldap_common;
 pub mod ldap_conn;

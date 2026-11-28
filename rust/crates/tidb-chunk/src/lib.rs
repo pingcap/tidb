@@ -36,6 +36,10 @@
 //! [`chunk_util`]; [`row_in_disk`] carries the read-while-writing reader it
 //! needs.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod alloc;
 pub mod chunk;
 pub mod chunk_in_disk;

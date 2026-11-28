@@ -32,6 +32,10 @@
 //! boundary — see [`cache`]'s header. Every place a narrowing remains is named
 //! with a `// boundary:` comment at its own definition site.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod cache;
 pub mod session;
 pub mod sql_builder;

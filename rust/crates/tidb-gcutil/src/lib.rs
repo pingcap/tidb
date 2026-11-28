@@ -14,6 +14,10 @@
 
 //! GC session utilities transcreated from Go `pkg/util/gcutil`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::{convert::Infallible, fmt};
 
 const SELECT_VARIABLE_VALUE_SQL: &str =

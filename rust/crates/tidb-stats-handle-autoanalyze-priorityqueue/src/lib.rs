@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/autoanalyze/priorityqueue`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::value::RawValue;

@@ -18,6 +18,9 @@
 //! the batch manifest (`tidb-metadef`). Go tests already pinned verbatim by
 //! `#[cfg(test)]` modules inside `tidb-model` are not repeated here.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_ast::CiString;
 use tidb_model::{
     find_index_by_columns_for_foreign_key, get_job_ver_in_use, is_index_prefix_covered,

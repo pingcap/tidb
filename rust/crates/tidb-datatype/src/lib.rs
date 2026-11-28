@@ -21,6 +21,10 @@
 //! [`Decimal`] arithmetic. It has no dependency on the AST, expression
 //! evaluator, or executor.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod binary_json;
 mod binary_json_ops;
 mod binary_literal;

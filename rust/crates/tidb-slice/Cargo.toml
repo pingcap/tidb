@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 itoa = "1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

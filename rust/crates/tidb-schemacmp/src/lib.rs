@@ -30,6 +30,10 @@
 //! is [`map_lattice`]. Error messages are byte-exact renderings of the Go
 //! `ErrMsg*` templates.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod charset_collation;
 mod lattice;
 mod table;

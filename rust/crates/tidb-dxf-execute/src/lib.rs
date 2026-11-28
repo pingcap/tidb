@@ -17,6 +17,10 @@
 //! to run the subtasks of a step (`StepExecutor`), and the summary of a
 //! running subtask the framework stores in the subtask table.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;

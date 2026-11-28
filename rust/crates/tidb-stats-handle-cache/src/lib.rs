@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/cache` full-table cache core.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod table_size_stats;
 mod stats_table_row_cache;
 

@@ -14,6 +14,9 @@
 
 //! All topology-independent `tidb-store-driver-txn` integration tests in one process.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 mod async_commit_one_pc_realtikv_source;
 mod batch_getter_source;
 mod driver_transaction_error_source;

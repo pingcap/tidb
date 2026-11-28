@@ -43,4 +43,5 @@ tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 tidb-sem-compat = { path = "../tidb-sem-compat" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-sem = { path = "../tidb-sem" }

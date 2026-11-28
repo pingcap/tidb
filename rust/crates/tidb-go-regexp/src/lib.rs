@@ -14,6 +14,10 @@
 
 //! Shared compatibility with Go's `regexp` character-class semantics.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use memchr::memchr2_iter;
 use regex::{Regex, RegexBuilder};
 use regex_syntax::ast::parse::ParserBuilder;

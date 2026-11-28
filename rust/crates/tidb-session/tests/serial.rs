@@ -19,6 +19,9 @@
 //! `update_global_config` or `serial()`) while it runs.
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 tidb_planner_init::link!();
 
 #[allow(dead_code)]

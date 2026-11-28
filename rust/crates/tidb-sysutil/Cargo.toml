@@ -32,5 +32,6 @@ tonic.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }

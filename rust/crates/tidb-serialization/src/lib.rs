@@ -17,6 +17,10 @@
 //! This format is deliberately architecture-native. It is an in-process spill
 //! format, not a portable storage or network format.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::mem::size_of;
 
 use tidb_datatype::{deserialize_vector_float32, BinaryJSON, MyDecimal, MySqlDuration, MysqlEnum, MysqlSet, Opaque, Time, VectorFloat32, MYDECIMAL_STRUCT_SIZE};

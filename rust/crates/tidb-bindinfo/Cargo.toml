@@ -47,6 +47,7 @@ chrono = { workspace = true }
 prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-resolve = { path = "../tidb-resolve" }
 

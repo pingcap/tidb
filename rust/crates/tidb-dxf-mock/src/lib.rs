@@ -20,6 +20,10 @@
 //! the tuple each method documents. The other generated mocks come with
 //! their tests.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::error::Error as StdError;
 use std::sync::{Arc, Mutex};
 

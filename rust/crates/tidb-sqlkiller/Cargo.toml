@@ -27,4 +27,5 @@ tracing = "0.1"
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

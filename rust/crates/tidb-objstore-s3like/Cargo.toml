@@ -16,4 +16,5 @@ tidb-proto = { path = "../tidb-proto" }
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 serde_json = { workspace = true }

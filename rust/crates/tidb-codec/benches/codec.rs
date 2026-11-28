@@ -15,6 +15,9 @@
 //! Executable equivalents of every benchmark in `pkg/util/codec` and
 //! `pkg/util/rowcodec`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::time::Instant;
 

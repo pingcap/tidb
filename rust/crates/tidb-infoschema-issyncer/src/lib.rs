@@ -17,6 +17,10 @@
 //! current while the node serves (`syncer.go`), and the `mysql.tidb_mdl_info`
 //! read the syncer does after every reload (`refreshMDLCheckTableInfo`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod catalog_reload;
 pub mod catalog_watch;
 pub mod real_tikv_catalog;

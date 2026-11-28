@@ -44,6 +44,7 @@ tidb-unistore-dbreader = { path = "../tidb-unistore-dbreader" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-util = { path = "../tidb-util" }
 
 [features]

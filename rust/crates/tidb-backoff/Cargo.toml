@@ -11,3 +11,6 @@ description = "TiDB util/backoff: Go pkg/util/backoff (Rust rewrite)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

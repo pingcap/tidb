@@ -14,6 +14,10 @@
 
 //! Go `pkg/util/rowcodec`: TiDB's row format v2 (Rust).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod row_decoder;
 mod row_encoder;
 mod row_layout;

@@ -23,6 +23,10 @@
 //! manifest. The package has no benchmarks, fuzz targets, examples, fixtures,
 //! generated files, or build-tag variants.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod exponential_average;
 mod math;
 mod rand;

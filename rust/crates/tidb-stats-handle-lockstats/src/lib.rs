@@ -17,6 +17,10 @@
 //! lock policy (`lock_stats`) and its statements on a statistics session
 //! (`session_stats_lock`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod cluster_stats_lock;
 pub mod lock_stats;
 pub mod session_stats_lock;

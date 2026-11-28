@@ -20,6 +20,10 @@
 //! uses a local directory: the log file's directory when its `replayer`
 //! subdirectory is writable, else the configured temp dir.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 

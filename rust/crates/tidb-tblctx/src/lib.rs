@@ -18,6 +18,10 @@
 //! (Go's `exprstatic`-backed contexts); the table layer never sees the
 //! session or the executor.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_datatype::ConversionFlags;
 
 mod static_mutate;

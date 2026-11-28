@@ -15,3 +15,6 @@ tidb-hack = { path = "../tidb-hack" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

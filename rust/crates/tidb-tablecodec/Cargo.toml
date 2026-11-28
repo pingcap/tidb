@@ -26,6 +26,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-txnkv = { path = "../tidb-txnkv" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 prost.workspace = true
 tidb-proto = { path = "../tidb-proto" }
 

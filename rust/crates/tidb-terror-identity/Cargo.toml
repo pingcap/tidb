@@ -11,3 +11,6 @@ description = "The class/code identity of a TiDB terror error and Go's class reg
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

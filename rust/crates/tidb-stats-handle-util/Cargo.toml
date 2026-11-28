@@ -32,3 +32,6 @@ tidb-sqlexec-mock = { path = "../tidb-sqlexec-mock" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

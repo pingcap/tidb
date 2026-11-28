@@ -15,6 +15,9 @@
 //! Source-derived checks for the bounded scalar leaf over
 //! `pkg/util/chunk/codec.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_chunk::raw_column::{decode_column_datums, decode_columns, ColumnLayout, TypedColumnError};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;

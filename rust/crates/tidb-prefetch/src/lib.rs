@@ -19,6 +19,10 @@
 //! [`new_reader`] accepts the separate close operation needed to represent
 //! Go's `io.ReadCloser` with Rust's standard I/O traits.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::io::{self, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};

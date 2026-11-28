@@ -21,6 +21,10 @@
 //! benchmarks, build tags, generated files, fixtures, or other support data.
 
 /// Go `time.Duration`, represented as its signed nanosecond count.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub type Duration = i64;
 
 /// Source `Backoffer` interface.

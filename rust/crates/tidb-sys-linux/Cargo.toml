@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 nix.workspace = true
 rustix = { workspace = true, features = ["fs", "pipe", "stdio", "system", "thread"] }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

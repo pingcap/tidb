@@ -14,6 +14,10 @@
 
 //! Captures the native caller stack of a TiDB error and resolves it on demand.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 

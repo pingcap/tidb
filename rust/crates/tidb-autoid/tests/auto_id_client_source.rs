@@ -1,3 +1,6 @@
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use autoid::auto_id_alloc_server::{AutoIdAlloc, AutoIdAllocServer};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -9,3 +9,6 @@ description = "TiDB ASCII name validation"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

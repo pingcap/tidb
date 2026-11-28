@@ -14,6 +14,10 @@
 
 //! Safe Rust implementation of Go `pkg/util/arena` (`arena.go`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::cell::Cell;
 use std::rc::Rc;
 

@@ -17,6 +17,10 @@
 //! with their callers' ports.
 
 /// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub const DDL_OWNER_KEY: &str = "/tidb/ddl/fg/owner";
 /// Go `DDLAllSchemaVersions`: the path on etcd that is used to store all
 /// servers current schema versions.

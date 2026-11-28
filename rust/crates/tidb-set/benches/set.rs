@@ -15,6 +15,9 @@
 //! Executable translations of the three benchmarks in
 //! `pkg/util/set/set_with_memory_usage_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::time::Instant;
 

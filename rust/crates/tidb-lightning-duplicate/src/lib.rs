@@ -14,6 +14,10 @@
 
 //! Duplicate-key detection from Go `pkg/lightning/duplicate`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::cmp::Ordering;
 use std::error::Error as StdError;
 use std::fmt;

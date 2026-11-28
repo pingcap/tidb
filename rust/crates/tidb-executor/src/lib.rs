@@ -43,6 +43,10 @@
 //! Ordinary executor timing and row counts use the statement's Go-compatible
 //! `RuntimeStatsColl` when execution-info collection is enabled.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod executor_errors;
 mod expression_codec_fn;
 pub mod inspection_profile;

@@ -30,6 +30,9 @@
 //! surface keeps Go's typed-dispatch semantics via `dyn Any` downcasting, so a
 //! cross-type comparison still reports unequal.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::any::Any;
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};

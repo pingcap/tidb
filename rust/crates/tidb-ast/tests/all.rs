@@ -15,6 +15,9 @@
 //! Single integration-test binary for all `tidb-ast` source tests.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod parser_ast_ddl_package_source;
 mod parser_ast_dml_import_package_source;
 mod parser_ast_dml_package_source;

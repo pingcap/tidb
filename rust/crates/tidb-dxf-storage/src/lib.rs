@@ -19,6 +19,10 @@
 //! histories and `mysql.dist_framework_meta`). Every method runs Go's SQL text
 //! on a session from the framework's session pool.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod converter;
 mod history;
 mod nodes;

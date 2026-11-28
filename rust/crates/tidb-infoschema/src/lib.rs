@@ -22,6 +22,10 @@
 //! once a name has reached a table, it binds the column references in that
 //! table's scope.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_table::sequence::SequenceDef;
 use std::collections::HashMap;
 use std::sync::Arc;

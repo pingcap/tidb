@@ -11,3 +11,6 @@ description = "TiDB util/monotime: Go pkg/util/monotime (Rust rewrite)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

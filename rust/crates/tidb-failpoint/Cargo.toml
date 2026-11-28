@@ -20,4 +20,5 @@ fail = "0.4"
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = ".", features = ["failpoints"] }

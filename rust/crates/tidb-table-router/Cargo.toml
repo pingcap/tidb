@@ -17,3 +17,6 @@ tidb-mysql = { path = "../tidb-mysql" }
 regex.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

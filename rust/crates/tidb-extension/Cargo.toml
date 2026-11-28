@@ -22,3 +22,6 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-stmtsummary = { path = "../tidb-stmtsummary" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-pd-client = { path = "../tidb-pd-client" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

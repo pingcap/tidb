@@ -8,6 +8,9 @@
 
 //! Transcreation of pinned `log_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 

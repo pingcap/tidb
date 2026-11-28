@@ -61,6 +61,10 @@
 //!   with `oracle.GetTimeFromTS` are still derived the same way, from the
 //!   TSO the caller supplies — see [`get_time_from_ts`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::time::Duration;

@@ -27,6 +27,10 @@
 //! (an unorderable key kind) is captured during the sort and returned from
 //! `Next`, as Go returns it from `Next`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod parallel_sort;
 pub mod topn;
 pub mod topn_chunk_heap;

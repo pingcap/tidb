@@ -15,6 +15,10 @@
 //! Optimizer-hint interpretation and AST hint transfer, transcreated from
 //! pinned Go package `pkg/util/hint`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod hint_errors;
 mod plan;
 mod processor;

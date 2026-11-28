@@ -11,3 +11,6 @@ description = "TiDB pkg/parser/tidb (Rust)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

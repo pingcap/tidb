@@ -17,6 +17,10 @@
 //! (`handle`), its `mysql.tidb_workload_values` cache (`cache`) and the
 //! metrics they exchange (`metrics`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod cache;
 pub mod handle;
 pub mod metrics;

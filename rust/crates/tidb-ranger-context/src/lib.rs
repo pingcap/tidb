@@ -31,6 +31,10 @@
 //! `RangerContext`; Rust exposes them as public `Arc` fields instead, so
 //! callers reach the same methods through one explicit field hop.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -14,6 +14,10 @@
 
 //! Go `pkg/ingestor/errdef`: the errors of the ingest API.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::error::Error;
 use std::sync::LazyLock;
 

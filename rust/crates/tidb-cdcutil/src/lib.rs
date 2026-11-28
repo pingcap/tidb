@@ -14,6 +14,10 @@
 
 //! TiCDC changefeed compatibility checks from `pkg/util/cdcutil`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 

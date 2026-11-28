@@ -25,3 +25,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-util = { path = "../tidb-util" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

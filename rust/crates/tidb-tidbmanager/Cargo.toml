@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-go-url = { path = "../tidb-go-url" }
 reqwest = { workspace = true, features = ["blocking"] }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

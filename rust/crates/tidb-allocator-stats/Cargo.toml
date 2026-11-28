@@ -19,3 +19,6 @@ tikv-jemalloc-sys = { version = "0.7", optional = true, features = ["profiling"]
 [features]
 default = []
 jemalloc = ["dep:tikv-jemalloc-sys"]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

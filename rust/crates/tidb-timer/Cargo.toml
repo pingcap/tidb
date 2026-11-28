@@ -27,3 +27,6 @@ tidb-syssession = { path = "../tidb-syssession" }
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

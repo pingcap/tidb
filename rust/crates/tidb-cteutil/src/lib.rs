@@ -19,6 +19,10 @@
 //! marker, done flag, producer error, reopen, and data-swap behavior match the
 //! Go storage contract.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::sync::Arc;
 

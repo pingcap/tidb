@@ -14,6 +14,10 @@
 
 //! Go `pkg/util/vitess`: vitess shard-key hashing.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod null_des;
 
 /// Implements Vitess' method of calculating a hash used for determining a shard

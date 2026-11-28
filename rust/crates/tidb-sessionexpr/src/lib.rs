@@ -109,6 +109,10 @@
 //!   line for a failing stale-TSO provider is dropped with it; Go proceeds to
 //!   the `timestamp` variable in exactly the same way after logging.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::any::Any;
 use std::sync::{Arc, Weak};
 

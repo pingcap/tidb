@@ -19,6 +19,10 @@
 //! cache. The process recorder owns synchronization, duration admission and
 //! rendering; session/storage completion and server configuration share it.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{hash_map::Entry, HashMap, VecDeque};
 
 /// One retained SQL-digest sequence and its transaction digest.

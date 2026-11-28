@@ -26,6 +26,10 @@
 //! Go's ldflag-injected global-kill-test widths map to the corresponding
 //! `TIDB_GLOBAL_KILL_*` compile-time build values.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod pool;
 
 pub use pool::{AutoIncPool, IdPool, LockFreeCircularPool, ID_POOL_INVALID_VALUE};

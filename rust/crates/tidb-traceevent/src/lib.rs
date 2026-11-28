@@ -23,6 +23,10 @@
 //! dropped at [`Trace::discard_or_flush`] time by evaluating the compiled
 //! dump-trigger truth table against the trigger bits the statement accumulated.
 //!
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 mod adapter;
 mod flightrecorder;
 

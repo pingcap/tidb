@@ -22,3 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 tracing = "0.1"
 base64.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

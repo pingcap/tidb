@@ -14,6 +14,10 @@
 
 //! Complete transcreation of pinned Go `pkg/ddl/resourcegroup`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_model::{ResourceGroupRunawayAction, ResourceGroupRunawayWatch, ResourceGroupSettings};
 use tikv_client::proto::resource_manager as rmpb;
 

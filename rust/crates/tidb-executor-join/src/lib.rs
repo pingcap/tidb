@@ -31,6 +31,10 @@
 //! opens/closes children and shares the built table with those workers. SQL
 //! builder selection, full probe accounting and spill restoration remain open.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod merge_join_plan;
 pub mod hash_join;
 pub mod index_lookup;

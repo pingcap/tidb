@@ -19,6 +19,9 @@
 //! threads. Every test in this file therefore takes [`SERIAL`] first, which
 //! restores Go's one-at-a-time guarantee without a `--test-threads=1` flag.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 #[path = "common/mod.rs"]
 mod common;
 

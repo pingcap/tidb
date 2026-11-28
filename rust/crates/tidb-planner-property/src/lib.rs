@@ -19,6 +19,10 @@
 //! Full expression columns are retained for structural hashing and equality;
 //! order and partition matching use their Go `UniqueID` where the source does.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod stats_info;
 pub mod task_type;
 

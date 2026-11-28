@@ -14,6 +14,10 @@
 
 //! Block-based arena and quota limiter from Go `pkg/lightning/membuf`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut, Range};

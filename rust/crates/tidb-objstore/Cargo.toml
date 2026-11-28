@@ -43,6 +43,7 @@ uuid = { version = "1", features = ["v4"] }
 zstd = { workspace = true }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 prost = { workspace = true }
 tempfile = { workspace = true }
 

@@ -19,6 +19,10 @@
 //! without a cluster ([`Service::mock_for_test`], Go `MockForTest`) the
 //! process serves itself.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;

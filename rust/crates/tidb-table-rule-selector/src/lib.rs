@@ -18,6 +18,10 @@
 //! `[!a-c]`. Nodes and items live in indexed arenas, while one internal lock
 //! owns mutation and cache coherence for concurrent callers.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};

@@ -25,6 +25,10 @@
 //! Phase 0 of the rewrite is safe Rust end-to-end (`unsafe` is forbidden in the
 //! workspace) and depends on no external crates.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod keyword_catalog;
 mod keywords;
 mod reader;

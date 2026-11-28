@@ -19,6 +19,10 @@
 //! TLS, authentication, socket deadlines, metrics, and server dispatch remain
 //! explicit server obligations.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod compression;
 mod error;
 mod packet;

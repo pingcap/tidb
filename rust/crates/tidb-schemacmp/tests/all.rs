@@ -15,6 +15,9 @@
 //! All topology-independent `tidb-schemacmp` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod charset_collation_test;
 mod lattice_test;
 mod table_test;

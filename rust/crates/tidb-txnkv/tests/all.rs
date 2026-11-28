@@ -15,6 +15,9 @@
 //! All topology-independent `tidb-txnkv` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod gc_safe_point_realtikv_source;
 mod gc_safe_point_source;
 mod interface_source;

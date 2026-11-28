@@ -18,6 +18,7 @@ tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-model = { path = "../tidb-model" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }

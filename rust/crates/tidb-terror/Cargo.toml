@@ -17,3 +17,6 @@ tidb-terror-identity = { path = "../tidb-terror-identity" }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

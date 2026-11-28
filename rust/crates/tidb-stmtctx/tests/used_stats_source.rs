@@ -14,6 +14,9 @@
 
 //! Source-backed tests for used-statistics slow-log formatting.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 
 use tidb_stmtctx::used_stats::UsedStatsInfoForTable;

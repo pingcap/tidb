@@ -20,6 +20,10 @@
 /// The executor's shuffle and the MPP exchange partition rows with it, and the
 /// assignment must agree with Go bit for bit -- a different hash silently
 /// reshuffles which worker a row lands on.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 #[must_use]
 pub fn sum32(data: &[u8]) -> u32 {
     const C1: u32 = 0xcc9e_2d51;

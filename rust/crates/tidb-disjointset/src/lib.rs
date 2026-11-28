@@ -14,6 +14,10 @@
 
 //! Dense and sparse disjoint-set data structures.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod int_set;
 mod set;
 

@@ -19,6 +19,10 @@
 //! kept in its own crate below both consumers while [`KeyInfoCatalog`] supplies the small
 //! metadata view the decoder needs.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod infoschema;
 
 use std::fmt::Write as _;

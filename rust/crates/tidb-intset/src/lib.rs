@@ -22,6 +22,10 @@
 //! that value preserves the spill storage. `equals` handles a spilled set
 //! containing only small values.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::borrow::Borrow;
 use std::fmt;
 

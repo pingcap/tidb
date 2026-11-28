@@ -16,6 +16,10 @@
 //! and `miss` label values. The server metrics exporter can sample this
 //! process-global source without coupling the DistSQL crate to Prometheus.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 static EVICT: AtomicU64 = AtomicU64::new(0);

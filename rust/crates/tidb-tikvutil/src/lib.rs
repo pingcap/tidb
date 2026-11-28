@@ -14,6 +14,10 @@
 
 //! Process-wide TiKV client settings owned by `pkg/util/tikvutil`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::AtomicI32;
 
 /// Go `CommitterConcurrency`.

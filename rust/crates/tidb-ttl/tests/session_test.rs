@@ -41,6 +41,9 @@
 //!   need the system-variable catalog plus a live session to run `SET`/`SELECT
 //!   @@`, both outside this crate.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::{Arc, Mutex};
 
 use tidb_datatype::{CoreTime, Datum, Time, TimeType};

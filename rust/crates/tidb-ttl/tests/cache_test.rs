@@ -38,6 +38,9 @@
 //!   table lists are built here from `TableInfo` values rather than from DDL,
 //!   because `createTTLTable` runs `CREATE TABLE` on a live store.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::time::Duration;
 
 use chrono::TimeZone as _;

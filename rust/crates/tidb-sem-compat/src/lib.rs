@@ -14,6 +14,10 @@
 
 //! Go `pkg/util/sem/compat`: dispatch between SEM v1 and SEM v2.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod testhelper;
 
 pub use testhelper::{switch_to_sem_for_test, V1, V2};

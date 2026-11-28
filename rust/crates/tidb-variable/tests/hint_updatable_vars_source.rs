@@ -14,6 +14,9 @@
 
 //! Source-backed tests for SET_VAR hint-updatable variables.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_variable::hint_updatable_vars::{
     is_hint_updatable_verified, HINT_UPDATABLE_VARIABLES,
     SYSVAR_DECLARED_HINT_UPDATABLE_VARIABLES,

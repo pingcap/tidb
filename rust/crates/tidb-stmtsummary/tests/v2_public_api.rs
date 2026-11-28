@@ -14,6 +14,9 @@
 
 //! External-construction coverage for the v2 history-reader cancellation API.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_stmtsummary::v2::reader::CancelToken;
 
 #[test]

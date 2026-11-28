@@ -16,6 +16,10 @@
 //! handler reads committed data through. The tikv server builds the reader over
 //! its MVCC store and hands it to `cophandler`, which never sees the store.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_proto::{coprocessor, errorpb, metapb};
 use tidb_unistore_kverrors::KvError;
 

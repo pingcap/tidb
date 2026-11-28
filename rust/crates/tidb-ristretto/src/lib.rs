@@ -19,6 +19,10 @@
 
 #![cfg_attr(test, feature(test))]
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod key;
 mod metrics;
 mod policy;

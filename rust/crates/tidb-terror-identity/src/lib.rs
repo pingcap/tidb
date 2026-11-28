@@ -21,6 +21,10 @@
 //! where Go passes the `error` -- so the identity sits beneath both
 //! `parser/mysql`'s errors and `parser/terror`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod go_error_codes;
 
 use std::backtrace::Backtrace;

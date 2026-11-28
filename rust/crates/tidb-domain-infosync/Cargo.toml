@@ -36,4 +36,5 @@ tidb-config = { path = "../tidb-config" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-session-cursor = { path = "../tidb-session-cursor" }

@@ -17,6 +17,10 @@
 //! the index entry's MVCC history under the session's redaction mode, and
 //! returned as Go's error.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};

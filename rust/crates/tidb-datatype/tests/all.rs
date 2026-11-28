@@ -15,6 +15,9 @@
 //! Single integration-test binary for all `tidb-datatype` source tests.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod collation_key_go_vectors;
 mod conversion_context_source;
 mod datum_sentinel_order_source;

@@ -31,4 +31,5 @@ tidb-datatype = { path = "../tidb-datatype" }
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-goruntime = { path = "../tidb-goruntime" }

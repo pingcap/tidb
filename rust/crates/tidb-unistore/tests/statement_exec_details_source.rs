@@ -23,6 +23,9 @@
 
 #![allow(missing_docs)]
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 

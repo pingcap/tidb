@@ -22,4 +22,5 @@ tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true

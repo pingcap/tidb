@@ -18,6 +18,10 @@
 //! carries up to 1,020 payload bytes. Readers verify each complete or trailing
 //! partial block before exposing payload bytes.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::Arc;

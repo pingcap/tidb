@@ -20,6 +20,10 @@
 //! `pdhttp.Client` this package calls. With none (Go `InitManager(nil)`, a
 //! store without PD such as unistore) the manager is the in-memory mock.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;

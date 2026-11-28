@@ -30,6 +30,7 @@ prost.workspace = true
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 
 [[test]]

@@ -14,6 +14,9 @@
 
 //! Executable translations of both `pkg/util/mvmap` benchmarks.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::time::Instant;
 
 use tidb_mvmap::MVMap;

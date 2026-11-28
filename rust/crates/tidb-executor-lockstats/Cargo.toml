@@ -20,3 +20,6 @@ tidb-plannererrors = { path = "../tidb-plannererrors" }
 tidb-stats-handle-lockstats = { path = "../tidb-stats-handle-lockstats" }
 tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-table = { path = "../tidb-table" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

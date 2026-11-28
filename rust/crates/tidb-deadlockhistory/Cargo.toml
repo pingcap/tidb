@@ -19,4 +19,5 @@ tracing = "0.1"
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-txnkv = { path = "../tidb-txnkv" }

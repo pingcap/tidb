@@ -2,6 +2,10 @@
 //! Go `pkg/ingestor/engineapi`: what the local and the external (global
 //! sort) engines share with the ingest backend.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use serde::{Deserialize, Serialize};
 
 /// Go `Range`: `[start, end)`, keys not encoded by duplicate detection.

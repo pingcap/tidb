@@ -15,6 +15,10 @@
 //! Pinned Go `pkg/ddl/jobsubmit`: job construction, admission, ID allocation,
 //! active-table insertion, and retry-attempt cleanup.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeSet;
 use std::fmt;
 

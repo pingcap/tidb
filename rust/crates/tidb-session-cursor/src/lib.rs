@@ -22,6 +22,10 @@
 //! created it. Go's `Tracker`/`Handle` interfaces each have exactly one
 //! implementation, so the concrete types carry their methods directly.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};

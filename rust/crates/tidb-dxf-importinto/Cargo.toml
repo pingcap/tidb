@@ -72,5 +72,6 @@ tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 chrono.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tempfile.workspace = true

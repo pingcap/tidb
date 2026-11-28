@@ -43,6 +43,10 @@
 //!   GENERICALLY so the bundle's shape survives without inventing one.
 //! * `y.SafeCopy` is a plain owned copy.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod db_writer;
 pub mod tikv;
 

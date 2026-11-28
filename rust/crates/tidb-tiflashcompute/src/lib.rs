@@ -16,6 +16,10 @@
 //! dispatch policy. The HTTP client and timestamped cache belong to the fetcher,
 //! never to a SQL session. See the package inventory in the batch receipt.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod tiflashcompute_errors;
 
 use reqwest::blocking::Client;

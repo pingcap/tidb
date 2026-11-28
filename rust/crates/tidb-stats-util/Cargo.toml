@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

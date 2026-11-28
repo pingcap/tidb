@@ -14,6 +14,10 @@
 
 //! Transaction write-throughput SLI accounting from `pkg/util/sli`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::sync::OnceLock;
 

@@ -23,6 +23,10 @@
 //! mock called on a thread whose panic is only logged still fails
 //! [`Controller::finish`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 

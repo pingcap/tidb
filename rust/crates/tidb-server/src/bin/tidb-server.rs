@@ -14,14 +14,11 @@
 
 //! Executable entry point for the bounded read-only Rust SQL node.
 
-use std::process::ExitCode;
+// Go's runtime owns its own allocator; the node's statement path is
+// allocation-heavy, so the binary runs on jemalloc like production TiKV.
+use tidb_jemalloc as _;
 
-// Go's runtime owns its own allocator; the Rust node's statement path is
-// allocation-heavy (parse/plan/stage churn dominates its CPU profile), so the
-// binary runs on jemalloc like production TiKV instead of glibc malloc.
-#[cfg(feature = "jemalloc")]
-#[global_allocator]
-static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+use std::process::ExitCode;
 
 use tidb_server::{run_configured_node, NodeConfigError};
 

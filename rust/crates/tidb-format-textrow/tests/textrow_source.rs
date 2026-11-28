@@ -14,6 +14,9 @@
 
 #![allow(missing_docs)]
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_server_internal_column::TYPE_ENUM;
 use tidb_server_internal_column::TYPE_JSON;
 use tidb_server_internal_column::TYPE_SET;

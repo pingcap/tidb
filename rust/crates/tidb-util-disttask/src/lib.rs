@@ -19,6 +19,10 @@
 //! `pkg/domain/{infosync,serverinfo}`. The test-only lookup accepts the mock
 //! server map explicitly in place of Go's package-global mock manager.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 
 use tidb_domain_serverinfo::serverinfo::ServerInfo;

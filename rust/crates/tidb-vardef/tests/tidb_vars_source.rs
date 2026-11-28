@@ -14,6 +14,9 @@
 
 //! Source tests for `pkg/sessionctx/vardef/tidb_vars_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_vardef::{
     is_mdl_enabled, is_read_only_var_in_next_gen,
     plan_replayer_file_retention_time, set_enable_mdl, set_plan_replayer_file_retention_time,

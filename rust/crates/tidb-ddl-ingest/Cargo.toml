@@ -45,5 +45,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-lightning-common = { path = "../tidb-lightning-common" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

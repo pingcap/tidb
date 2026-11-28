@@ -22,3 +22,6 @@ tidb-log = { path = "../tidb-log" }
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

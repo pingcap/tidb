@@ -14,6 +14,10 @@
 
 //! Native Rust mapping of the Go `pkg/util/texttree` package.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::borrow::Cow;
 use tidb_goruntime::decode_go_utf8_lossy;
 use tidb_goruntime::GoString;

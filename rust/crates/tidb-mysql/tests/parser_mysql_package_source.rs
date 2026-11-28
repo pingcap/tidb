@@ -6,6 +6,9 @@
 
 #![allow(non_upper_case_globals)]
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_mysql::*;
 
 #[test]

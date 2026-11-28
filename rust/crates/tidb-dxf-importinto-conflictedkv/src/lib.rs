@@ -19,6 +19,10 @@
 //! already handled, in memory up to a bound. Past the bound the checksum
 //! cannot be exact and post-process skips it.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod collector;
 mod deleter;
 mod handler;

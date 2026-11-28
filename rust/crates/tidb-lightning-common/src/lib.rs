@@ -17,6 +17,10 @@
 //! `errors.go` and `util.go` the KV encoder reads; the package's other files
 //! come with their callers.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod errors;
 mod util;
 pub use util::{

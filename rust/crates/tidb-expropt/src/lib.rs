@@ -67,6 +67,10 @@
 //! half of `exprctx`. `OptionalEvalPropProviders::add`'s per-key type
 //! assertion *is* reproduced, as a `debug_assert`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;

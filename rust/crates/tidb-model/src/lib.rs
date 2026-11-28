@@ -17,6 +17,10 @@
 //! This remains a Go-package seed. Individual modules are not independent
 //! whole-package completion claims.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod action_type;
 pub mod bdr;
 pub mod column;

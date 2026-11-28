@@ -14,6 +14,10 @@
 
 //! Encoding and display of TiDB's textual and protobuf execution plans.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;

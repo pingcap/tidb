@@ -22,6 +22,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 chrono.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-replayer = { path = "../tidb-replayer" }
 http = "1"
 percent-encoding = "2"

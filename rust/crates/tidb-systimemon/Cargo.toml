@@ -20,4 +20,5 @@ crossbeam-channel = "0.5"
 tidb-log = { path = "../tidb-log" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

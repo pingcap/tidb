@@ -404,6 +404,7 @@ members = [
     "crates/tidb-schemaver",
     "difftests",
     "difftests/result-tests",
+    "crates/tidb-jemalloc",
 ]
 # `third_party/tikv-client-rs` is a vendored, re-synced copy of
 # `ngaut/client-rust` and

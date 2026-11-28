@@ -21,6 +21,9 @@
 //! `pkg/infoschema/issyncer/loader.go` `tryLoadSchemaDiffs`, and
 //! `pkg/infoschema/builder.go` `ApplyDiff`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 
 use tidb_infoschema_issyncer::catalog_reload::{

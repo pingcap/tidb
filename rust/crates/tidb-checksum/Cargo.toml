@@ -15,4 +15,5 @@ tidb-layered-io = { path = "../tidb-layered-io" }
 crc32fast.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-encrypt = { path = "../tidb-encrypt" }

@@ -24,6 +24,10 @@
 //! matching is covered by package vectors; regex/io diagnostics retain
 //! library-owned wording.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod column_filter;
 mod compat;
 mod matchers;

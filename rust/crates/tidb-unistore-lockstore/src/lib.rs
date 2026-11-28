@@ -78,6 +78,10 @@
 //! `main_test.go` is likewise skipped: it is `goleak` plus TiDB's global
 //! `testsetup` for the Go test binary, neither of which has an analogue here.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod arena;
 pub mod iterator;
 pub mod load_dump;

@@ -33,6 +33,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 sha2 = { workspace = true }
 
 [lints]

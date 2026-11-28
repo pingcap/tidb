@@ -18,3 +18,6 @@ tidb-mysql = { path = "../tidb-mysql" }
 tidb-printer = { path = "../tidb-printer" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-variable = { path = "../tidb-variable" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

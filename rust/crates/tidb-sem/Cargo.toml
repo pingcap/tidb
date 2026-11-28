@@ -29,4 +29,5 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

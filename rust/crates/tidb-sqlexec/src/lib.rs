@@ -14,6 +14,10 @@
 
 //! Shared SQL execution contracts from `pkg/util/sqlexec`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::any::Any;
 use std::error::Error;
 use std::sync::Arc;

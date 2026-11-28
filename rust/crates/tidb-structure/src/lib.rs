@@ -32,6 +32,10 @@
 //! (the transaction's own failures, a visitor's error) passes through as the
 //! transaction's [`RawTransaction::Error`], as Go returns the `error` it got.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod error;
 pub mod structure_errors;
 pub mod transaction;

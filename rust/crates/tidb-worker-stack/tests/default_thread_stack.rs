@@ -17,6 +17,9 @@
 //! `RUST_MIN_STACK`, as a server started by TiUP runs, and the child spawns an
 //! unsized thread that needs about 8 MiB of stack.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 const CHILD: &str = "TIDB_WORKER_STACK_CHILD";
 
 /// About 8 MiB of stack: far past a 2 MB default, inside the worker stack.

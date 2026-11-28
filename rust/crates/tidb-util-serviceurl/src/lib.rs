@@ -16,6 +16,10 @@
 //! meta service reads it and the store driver reads the meta service, while
 //! `tidb-util` sits above the driver. `tidb_util::service_url` is this crate.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::borrow::Cow;
 
 use tidb_go_net::split_host_port;

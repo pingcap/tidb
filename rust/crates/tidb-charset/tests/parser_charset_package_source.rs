@@ -14,6 +14,9 @@
 
 //! Complete original-test translation for `pkg/parser/charset`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_charset::{
     add_charset, add_collation, count_valid_bytes, find_encoding, get_charset_info,
     get_collation_by_id, get_collation_by_name, get_default_collation,

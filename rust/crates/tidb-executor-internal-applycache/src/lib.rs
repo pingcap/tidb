@@ -56,6 +56,10 @@
 //! memory control); this module owns Apply's retained-byte quota and the
 //! synchronization Go gets from `syncutil.Mutex`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 use tidb_kvcache::SimpleLruCache;
 

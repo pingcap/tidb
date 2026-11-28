@@ -23,6 +23,10 @@
 //! `Enable` and `Disable` also write the two process defaults Go changes
 //! through `variable.SetSysVar` (`tidb_enable_enhanced_security`, `hostname`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // SEM's restricted system-table names (Go's package-local constants).

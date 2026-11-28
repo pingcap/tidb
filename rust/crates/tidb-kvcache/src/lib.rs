@@ -19,6 +19,10 @@
 //! slots instead of Go's `container/list`; the ordering and eviction contract
 //! are unchanged. The cache is intentionally not synchronized.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use hashbrown::HashTable;
 use std::error::Error;
 use std::fmt;

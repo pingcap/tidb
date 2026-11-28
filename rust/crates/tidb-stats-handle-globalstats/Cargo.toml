@@ -33,3 +33,6 @@ tidb-terror = { path = "../tidb-terror" }
 [[bench]]
 name = "global_stats"
 harness = false
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

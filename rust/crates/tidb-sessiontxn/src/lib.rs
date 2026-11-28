@@ -21,6 +21,10 @@
 //! `LazyTxn`, X12), `kv.Snapshot` is [`ClusterSnapshot`], and an error is
 //! [`SqlQueryError`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod isolation;
 pub mod staleread;
 

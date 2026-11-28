@@ -13,6 +13,9 @@
 // limitations under the License.
 
 // Global size settings must be isolated from parallel transaction fixtures.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 use std::sync::Arc;
 use tidb_store_driver_txn::{TikvTransactionDriver, TikvTransactionError};
 use tidb_txnkv::Key;

@@ -21,3 +21,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-funcdep = { path = "../tidb-funcdep" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

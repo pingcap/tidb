@@ -20,3 +20,6 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

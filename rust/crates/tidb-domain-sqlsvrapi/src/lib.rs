@@ -19,6 +19,10 @@
 //! `sessionctx.Context`; here the pool's session type `C` is the view its
 //! user declares (DXF's `tidb_dxf_storage::SessionContext`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 /// Go `Runtime`: the view for reaching a keyspace through its store and

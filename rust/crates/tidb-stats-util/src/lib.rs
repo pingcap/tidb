@@ -15,6 +15,10 @@
 //! Go `pkg/statistics/util/json_objects.go`: the complete statistics dump
 //! object model shared by dump/load and historical statistics paths.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

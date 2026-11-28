@@ -8,6 +8,10 @@
 //! [`RangeProperty`] records, one every `propSizeDist` bytes or
 //! `propKeysDist` keys.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod byte_reader;
 mod codec;
 mod file;

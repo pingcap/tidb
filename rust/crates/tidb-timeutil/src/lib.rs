@@ -14,6 +14,10 @@
 
 //! TiDB time-zone utilities and context-aware sleep.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod timeutil_errors;
 mod time_zone;
 

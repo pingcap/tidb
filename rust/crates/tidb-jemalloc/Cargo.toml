@@ -1,0 +1,14 @@
+[package]
+name = "tidb-jemalloc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The global allocator every TiDB Rust binary and test binary links: jemalloc."
+
+[lints]
+workspace = true
+
+[dependencies]
+tikv-jemallocator = "0.7"

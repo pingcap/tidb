@@ -12,3 +12,6 @@ crossbeam-channel = "0.5"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

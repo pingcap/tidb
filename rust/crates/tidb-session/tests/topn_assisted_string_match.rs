@@ -18,6 +18,9 @@
 //! Keep these fixtures in one test process so the temporary mode cannot leak
 //! into other session tests.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use serde_json::Value;
 use tidb_datatype::{new_collation_enabled, set_new_collation_enabled_for_test};
 use tidb_session::{Session, StmtResult};

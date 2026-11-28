@@ -16,3 +16,6 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 [dependencies]
 prometheus = { version = "0.14", default-features = false }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -19,3 +19,6 @@ tidb-log = { path = "../tidb-log" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

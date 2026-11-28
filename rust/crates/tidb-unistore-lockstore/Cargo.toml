@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 arc-swap = "1.9.2"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

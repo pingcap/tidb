@@ -14,6 +14,10 @@
 
 //! Stateful text formatting from `pkg/parser/format/format.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod restore;
 
 pub use restore::{

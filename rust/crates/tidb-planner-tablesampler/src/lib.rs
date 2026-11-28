@@ -14,6 +14,10 @@
 
 //! Pinned Go `pkg/planner/util/tablesampler/sample.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::mem::size_of;
 
 use tidb_ast::TableSample;

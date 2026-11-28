@@ -20,6 +20,10 @@
 //! clone, direct single-owner access, and memory accounting preserve the
 //! package's observable contracts.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use zerocopy::FromZeros;

@@ -20,4 +20,5 @@ tidb-sem = { path = "../tidb-sem" }
 tidb-sem-v2 = { path = "../tidb-sem-v2" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

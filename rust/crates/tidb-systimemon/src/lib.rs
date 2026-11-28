@@ -14,6 +14,10 @@
 
 //! System-wall-clock regression monitoring from `pkg/util/systimemon`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::time::{Duration, SystemTime};
 
 use crossbeam_channel::tick;

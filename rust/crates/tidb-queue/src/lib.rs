@@ -19,6 +19,10 @@
 //! `backing_allocated` preserves the distinction between a Go zero-value
 //! queue and an explicit `NewQueue(0)`. `Cap` reports the configured slot count.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 enum Elements<T> {
     Inline([Option<T>; 2]),
     Heap(Vec<Option<T>>),

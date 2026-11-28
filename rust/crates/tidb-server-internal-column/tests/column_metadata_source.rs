@@ -14,6 +14,9 @@
 
 #![allow(missing_docs)]
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_format_textrow::result_encoder::ResultEncoder;
 use tidb_server_internal_column::dump_column;
 use tidb_server_internal_column::dump_column_with_default;

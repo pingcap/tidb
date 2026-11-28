@@ -2,6 +2,10 @@
 //! Go `pkg/dxf/importinto/conflictrows`: the retention of the conflict row
 //! files IMPORT INTO writes under `conflicted-rows/`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

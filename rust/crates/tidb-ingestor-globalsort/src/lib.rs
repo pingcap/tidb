@@ -5,6 +5,10 @@
 //! ingest subtasks (`RangeSplitter`), and loads a subtask's ranges into
 //! memory as an ingest engine (`Engine`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod engine;
 mod kvgroup;
 mod merge;

@@ -1340,6 +1340,7 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
+ "tidb-jemalloc",
  "tidb-lexer",
  "tidb-parser",
 ]
@@ -1356,6 +1357,7 @@ dependencies = [
  "tidb-executor",
  "tidb-expr",
  "tidb-format-textrow",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-parser",
  "tidb-planner-init",
@@ -4921,12 +4923,16 @@ dependencies = [
 name = "tidb-allocator-stats"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tikv-jemalloc-sys",
 ]
 
 [[package]]
 name = "tidb-arena"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-ast"
@@ -4937,6 +4943,7 @@ dependencies = [
  "tidb-charset",
  "tidb-go-url",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-lexer",
  "tidb-mysql",
  "tidb-parser",
@@ -4954,6 +4961,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-errno",
  "tidb-execdetails",
+ "tidb-jemalloc",
  "tidb-meta",
  "tidb-model",
  "tidb-pd-client",
@@ -4978,6 +4986,7 @@ dependencies = [
  "tidb-ddl",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-meta",
@@ -5001,6 +5010,7 @@ dependencies = [
  "chrono",
  "reqsign",
  "reqwest 0.12.28",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -5020,6 +5030,7 @@ dependencies = [
  "roxmltree",
  "serde_json",
  "tempfile",
+ "tidb-jemalloc",
  "tokio",
  "url",
  "uuid",
@@ -5028,6 +5039,9 @@ dependencies = [
 [[package]]
 name = "tidb-backoff"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-bindinfo"
@@ -5047,6 +5061,7 @@ dependencies = [
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-lexer",
  "tidb-logutil",
@@ -5079,6 +5094,7 @@ name = "tidb-bitmap"
 version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
+ "tidb-jemalloc",
  "zerocopy",
 ]
 
@@ -5119,6 +5135,7 @@ dependencies = [
  "tidb-go-url",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-lightning-common",
  "tidb-log",
  "tidb-meta",
@@ -5154,6 +5171,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-context",
  "tidb-failpoint",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -5168,6 +5186,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-intest",
  "tidb-israce",
+ "tidb-jemalloc",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
@@ -5196,6 +5215,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-domain-serverinfo",
+ "tidb-jemalloc",
  "tracing",
 ]
 
@@ -5205,6 +5225,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
  "tidb-cgroup",
+ "tidb-jemalloc",
  "tidb-memory",
  "tracing",
 ]
@@ -5216,11 +5237,15 @@ dependencies = [
  "rustix 1.1.4",
  "tempfile",
  "tidb-failpoint",
+ "tidb-jemalloc",
 ]
 
 [[package]]
 name = "tidb-channel"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-charset"
@@ -5228,6 +5253,7 @@ version = "0.0.0"
 dependencies = [
  "encoding_rs",
  "simdutf8",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
 ]
@@ -5238,6 +5264,7 @@ version = "0.0.0"
 dependencies = [
  "crc32fast",
  "tidb-encrypt",
+ "tidb-jemalloc",
  "tidb-layered-io",
 ]
 
@@ -5258,6 +5285,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-rand",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-layered-io",
  "tidb-memory",
  "tidb-spill-storage",
@@ -5278,6 +5306,7 @@ dependencies = [
  "tidb-chunk",
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-rowcodec",
  "tidb-tablecodec",
 ]
@@ -5289,6 +5318,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-table-rule-selector",
 ]
@@ -5299,6 +5329,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "snap",
+ "tidb-jemalloc",
  "tidb-zeropool",
 ]
 
@@ -5317,6 +5348,7 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-hack",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-naming",
  "tidb-tikvutil",
  "toml",
@@ -5328,6 +5360,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tidb-jemalloc",
  "toml",
 ]
 
@@ -5339,12 +5372,16 @@ dependencies = [
  "serde_json",
  "tidb-config-kerneltype",
  "tidb-hack",
+ "tidb-jemalloc",
  "toml",
 ]
 
 [[package]]
 name = "tidb-config-kerneltype"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-context"
@@ -5352,6 +5389,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
 ]
@@ -5385,6 +5423,7 @@ dependencies = [
  "tidb-infoschema",
  "tidb-infoschema-perfschema",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -5423,6 +5462,9 @@ dependencies = [
 [[package]]
 name = "tidb-copr-metrics"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-cpu"
@@ -5435,6 +5477,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-failpoint",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-mathutil",
  "tracing",
  "windows-sys 0.61.2",
@@ -5448,6 +5491,7 @@ dependencies = [
  "nix 0.26.4",
  "pprof",
  "prost 0.14.4",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-metrics",
@@ -5461,6 +5505,7 @@ dependencies = [
  "tidb-chunk",
  "tidb-datatype",
  "tidb-driver-error",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-variable",
 ]
@@ -5490,6 +5535,7 @@ dependencies = [
  "tidb-go-strconv",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-kvcache",
  "tidb-mysql",
  "tidb-parser-format",
@@ -5505,6 +5551,7 @@ name = "tidb-dbterror"
 version = "0.0.0"
 dependencies = [
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
 ]
@@ -5578,6 +5625,7 @@ dependencies = [
  "tidb-ingestor-ingestctrl",
  "tidb-ingestor-simplesst",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-kv",
  "tidb-lightning-common",
@@ -5638,6 +5686,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-model",
 ]
 
@@ -5674,6 +5723,7 @@ dependencies = [
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-context",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-lexer",
  "tidb-metabuild",
@@ -5712,6 +5762,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-expr",
  "tidb-exprctx",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
 ]
@@ -5737,6 +5788,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-ingestor-ingestctrl",
  "tidb-ingestor-simplesst",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-lightning-common",
  "tidb-log",
@@ -5765,6 +5817,7 @@ dependencies = [
  "tidb-filter",
  "tidb-goruntime",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-meta",
  "tidb-metadef",
  "tidb-model",
@@ -5784,6 +5837,7 @@ dependencies = [
  "tidb-codec",
  "tidb-config-kerneltype",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-tablecodec",
  "tikv-client",
@@ -5793,6 +5847,7 @@ dependencies = [
 name = "tidb-ddl-logutil"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
 ]
@@ -5803,6 +5858,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ddl",
  "tidb-ddl-systable",
+ "tidb-jemalloc",
  "tidb-model",
 ]
 
@@ -5814,6 +5870,7 @@ dependencies = [
  "serde_json",
  "tidb-ast",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -5824,6 +5881,7 @@ dependencies = [
 name = "tidb-ddl-resourcegroup"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-model",
  "tikv-client",
 ]
@@ -5838,6 +5896,7 @@ dependencies = [
  "tidb-ddl-logutil",
  "tidb-ddl-util",
  "tidb-failpoint",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-metrics",
  "tidb-model",
@@ -5853,6 +5912,7 @@ dependencies = [
  "tidb-ast",
  "tidb-datatype",
  "tidb-failpoint",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-resolve",
  "tidb-sqlescape",
@@ -5871,6 +5931,7 @@ dependencies = [
  "tidb-ddl-session",
  "tidb-goruntime",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-model",
  "tidb-sqlexec",
@@ -5882,10 +5943,16 @@ dependencies = [
 [[package]]
 name = "tidb-ddl-testargsv1"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-ddl-util"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-deadlockhistory"
@@ -5894,6 +5961,7 @@ dependencies = [
  "tidb-charset",
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-resourcegrouptag",
  "tidb-txnkv",
  "tikv-client",
@@ -5906,6 +5974,7 @@ version = "0.0.0"
 dependencies = [
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -5917,6 +5986,7 @@ dependencies = [
  "tempfile",
  "tidb-config",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-logutil",
  "tidb-memory",
  "tracing",
@@ -5940,6 +6010,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-expr",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-memory",
  "tidb-mysql",
@@ -5981,6 +6052,7 @@ dependencies = [
  "tidb-globalconn",
  "tidb-go-net",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memory",
@@ -6021,6 +6093,7 @@ dependencies = [
  "serde",
  "tidb-errno",
  "tidb-go-url",
+ "tidb-jemalloc",
  "tracing",
 ]
 
@@ -6071,6 +6144,7 @@ dependencies = [
  "tidb-infoschema-perfschema",
  "tidb-ingestor-ingestctrl",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-kv",
  "tidb-lightning-common",
@@ -6149,6 +6223,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-infoschema-issyncer",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-syssession",
  "tidb-txnkv",
@@ -6158,6 +6233,7 @@ dependencies = [
 name = "tidb-domain-globalconfigsync"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-proto",
  "tracing",
 ]
@@ -6177,6 +6253,7 @@ dependencies = [
  "tidb-errno",
  "tidb-failpoint",
  "tidb-go-net",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -6204,6 +6281,7 @@ dependencies = [
  "tidb-ddl-util",
  "tidb-failpoint",
  "tidb-go-net",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-owner",
  "tracing",
@@ -6214,6 +6292,7 @@ name = "tidb-domain-sqlsvrapi"
 version = "0.0.0"
 dependencies = [
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-owner",
  "tidb-syssession",
@@ -6225,6 +6304,7 @@ name = "tidb-domainutil"
 version = "0.0.0"
 dependencies = [
  "tidb-ast",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
 ]
@@ -6240,6 +6320,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-mysql",
  "tidb-spill-storage",
@@ -6265,6 +6346,7 @@ dependencies = [
  "serde_json",
  "tidb-datatype",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-objstore",
  "tidb-timeutil",
 ]
@@ -6277,6 +6359,7 @@ dependencies = [
  "rand 0.8.7",
  "serde",
  "serde_json",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -6286,6 +6369,7 @@ dependencies = [
  "chrono",
  "prometheus 0.14.0",
  "tidb-dxf",
+ "tidb-jemalloc",
  "tidb-metrics",
 ]
 
@@ -6296,6 +6380,7 @@ dependencies = [
  "tidb-domain-sqlsvrapi",
  "tidb-dxf-storage",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-meta",
  "tidb-model",
  "tidb-owner",
@@ -6316,6 +6401,7 @@ dependencies = [
  "tidb-dxf-storage",
  "tidb-dxf-taskexecutor",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
 ]
@@ -6330,6 +6416,7 @@ dependencies = [
  "tidb-dxf",
  "tidb-dxf-metering",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-objstore-recording",
 ]
 
@@ -6349,6 +6436,7 @@ dependencies = [
  "tidb-dxf-storage",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-meta",
@@ -6409,6 +6497,7 @@ dependencies = [
  "tidb-ingestor-globalsort",
  "tidb-ingestor-ingestctrl",
  "tidb-ingestor-simplesst",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-lightning-backend",
  "tidb-lightning-backend-kv",
@@ -6451,6 +6540,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-ingestor-globalsort",
  "tidb-ingestor-simplesst",
+ "tidb-jemalloc",
  "tidb-lightning-backend-encode",
  "tidb-lightning-backend-kv",
  "tidb-lightning-common",
@@ -6473,6 +6563,7 @@ dependencies = [
 name = "tidb-dxf-importinto-conflictpath"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "uuid",
 ]
 
@@ -6489,6 +6580,7 @@ dependencies = [
  "tidb-dxf-storage",
  "tidb-executor-importer",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-objstore",
@@ -6507,6 +6599,7 @@ dependencies = [
  "tidb-dxf-storage",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-sqlescape",
 ]
 
@@ -6517,6 +6610,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-kerneltype",
  "tidb-dxf",
+ "tidb-jemalloc",
  "tidb-keyspace",
 ]
 
@@ -6535,6 +6629,7 @@ dependencies = [
  "tidb-dxf-dxfmetric",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-metering-sdk",
  "tidb-objstore-recording",
 ]
@@ -6550,6 +6645,7 @@ dependencies = [
  "tidb-dxf-taskexecutor",
  "tidb-gocontext",
  "tidb-gomock",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -6558,6 +6654,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "regex",
+ "tidb-jemalloc",
  "tidb-resourcemanager",
  "tidb-resourcemanager-pool-workerpool",
  "tidb-resourcemanager-poolmanager",
@@ -6572,6 +6669,7 @@ dependencies = [
  "tidb-dxf-handle",
  "tidb-dxf-storage",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-txnkv",
 ]
 
@@ -6598,6 +6696,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-ingestor-errdef",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-meta",
@@ -6628,6 +6727,7 @@ dependencies = [
  "tidb-dxf-execute",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-meta",
  "tidb-sqlescape",
@@ -6663,6 +6763,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-gomock",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-lightning-log",
  "tidb-log",
  "tidb-logutil",
@@ -6697,6 +6798,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-gomock",
+ "tidb-jemalloc",
  "tidb-logutil",
  "tidb-sqlescape",
  "tidb-sqlexec",
@@ -6711,6 +6813,7 @@ dependencies = [
  "aes 0.9.1",
  "getrandom 0.3.4",
  "tidb-checksum",
+ "tidb-jemalloc",
  "tidb-layered-io",
 ]
 
@@ -6719,6 +6822,7 @@ name = "tidb-errctx"
 version = "0.0.0"
 dependencies = [
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-terror",
 ]
 
@@ -6727,6 +6831,7 @@ name = "tidb-errmsg"
 version = "0.0.0"
 dependencies = [
  "tidb-config",
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -6734,6 +6839,7 @@ dependencies = [
 name = "tidb-errno"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -6745,6 +6851,7 @@ dependencies = [
  "prost 0.14.4",
  "tidb-config",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-model",
@@ -6857,6 +6964,7 @@ dependencies = [
  "tidb-ingestor-ingestctrl",
  "tidb-ingestor-simplesst",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-keydecoder",
  "tidb-keyspace",
  "tidb-kv",
@@ -6985,7 +7093,6 @@ dependencies = [
  "tidb-vardef",
  "tidb-variable",
  "tikv-client",
- "tikv-jemallocator",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -7010,6 +7117,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-parser-types",
  "tidb-selection",
  "tidb-serialization",
@@ -7035,6 +7143,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-model",
  "tidb-murmur3",
@@ -7082,6 +7191,7 @@ dependencies = [
  "tidb-infoschema",
  "tidb-ingestor-ingestctrl",
  "tidb-ingestor-simplesst",
+ "tidb-jemalloc",
  "tidb-lightning-backend",
  "tidb-lightning-backend-encode",
  "tidb-lightning-backend-kv",
@@ -7116,6 +7226,7 @@ dependencies = [
 name = "tidb-executor-internal-applycache"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-kvcache",
 ]
 
@@ -7135,6 +7246,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-ppcpuusage",
@@ -7156,6 +7268,7 @@ dependencies = [
  "tidb-chunk",
  "tidb-datatype",
  "tidb-driver-error",
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -7171,6 +7284,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-expr",
  "tidb-exprctx",
+ "tidb-jemalloc",
  "tidb-sessionctx",
  "tidb-terror",
 ]
@@ -7196,6 +7310,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-mysql",
  "tidb-planner",
@@ -7213,6 +7328,9 @@ dependencies = [
 [[package]]
 name = "tidb-executor-join-joinversion"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-executor-lockstats"
@@ -7221,6 +7339,7 @@ dependencies = [
  "tidb-ast",
  "tidb-hack",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-parser",
  "tidb-plannererrors",
@@ -7243,6 +7362,7 @@ dependencies = [
  "tidb-executor-internal-util",
  "tidb-expr",
  "tidb-expression-aggregation",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-mysql",
@@ -7269,6 +7389,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-rand",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-spill-storage",
  "tidb-sqlkiller",
@@ -7292,6 +7413,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-expression-aggregation",
+ "tidb-jemalloc",
  "tidb-planner",
  "tidb-planner-core-operator-logicalop",
 ]
@@ -7302,6 +7424,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
 ]
@@ -7312,6 +7435,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "tidb-config",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memoryusagealarm",
@@ -7368,6 +7492,7 @@ dependencies = [
  "tidb-hack",
  "tidb-infoschema-context",
  "tidb-intset",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-mathutil",
  "tidb-memory",
@@ -7404,6 +7529,7 @@ dependencies = [
  "tidb-ast",
  "tidb-context",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-printer",
  "tidb-terror",
@@ -7422,6 +7548,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-failpoint",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-mysql",
  "tidb-parser-types",
@@ -7438,6 +7565,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-exprctx",
  "tidb-infoschema-context",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-memory",
  "tidb-mysql",
@@ -7463,6 +7591,7 @@ dependencies = [
  "tidb-expropt",
  "tidb-hack",
  "tidb-infoschema-context",
+ "tidb-jemalloc",
  "tidb-mathutil",
  "tidb-mysql",
  "tidb-parser",
@@ -7480,6 +7609,7 @@ dependencies = [
  "tidb-chunk",
  "tidb-datatype",
  "tidb-exprctx",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-parser",
  "tidb-pd-client",
@@ -7496,6 +7626,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tidb-jemalloc",
  "tidb-log",
 ]
 
@@ -7504,6 +7635,7 @@ name = "tidb-extworkload"
 version = "0.0.0"
 dependencies = [
  "tidb-config",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-metrics",
@@ -7520,6 +7652,7 @@ dependencies = [
  "fail",
  "tidb-failpoint",
  "tidb-go-strconv",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7528,6 +7661,7 @@ version = "0.0.0"
 dependencies = [
  "fastrand",
  "getrandom 0.3.4",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7535,6 +7669,7 @@ name = "tidb-filter"
 version = "0.0.0"
 dependencies = [
  "tidb-go-regexp",
+ "tidb-jemalloc",
  "tidb-metadef",
  "tidb-mysql",
  "tidb-table-filter",
@@ -7545,6 +7680,7 @@ dependencies = [
 name = "tidb-fixcontrol"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -7554,6 +7690,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7564,6 +7701,7 @@ dependencies = [
  "tidb-charset",
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-server-internal-column",
 ]
@@ -7575,6 +7713,7 @@ dependencies = [
  "tidb-ast",
  "tidb-datatype",
  "tidb-intset",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7585,6 +7724,7 @@ dependencies = [
  "tidb-ast",
  "tidb-datatype",
  "tidb-go-time-layout",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-resolve",
  "tidb-sqlescape",
@@ -7616,6 +7756,7 @@ dependencies = [
  "tidb-extworkload",
  "tidb-go-time-layout",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-metrics",
@@ -7643,11 +7784,15 @@ dependencies = [
 [[package]]
 name = "tidb-generic"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-globalconn"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tracing",
 ]
 
@@ -7657,6 +7802,7 @@ version = "0.0.0"
 dependencies = [
  "itoa",
  "memchr",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7664,6 +7810,7 @@ name = "tidb-go-rand"
 version = "0.0.0"
 dependencies = [
  "tidb-fastrand",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7675,6 +7822,7 @@ dependencies = [
  "regex-automata",
  "regex-lite",
  "regex-syntax",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7683,6 +7831,7 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "tidb-go-strconv",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7690,6 +7839,7 @@ name = "tidb-go-strconv"
 version = "0.0.0"
 dependencies = [
  "memchr",
+ "tidb-jemalloc",
  "utf8_iter",
 ]
 
@@ -7699,6 +7849,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "tidb-jemalloc",
  "tidb-timeutil",
 ]
 
@@ -7711,6 +7862,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-go-strconv",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7718,11 +7870,15 @@ name = "tidb-gocontext"
 version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
+ "tidb-jemalloc",
 ]
 
 [[package]]
 name = "tidb-gomock"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-goruntime"
@@ -7734,6 +7890,7 @@ dependencies = [
  "serde_json",
  "simdutf8",
  "tidb-hack",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -7742,6 +7899,7 @@ version = "0.0.0"
 dependencies = [
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -7753,6 +7911,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
  "tidb-parser",
@@ -7785,6 +7944,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema-context",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-meta",
  "tidb-metadef",
@@ -7811,6 +7971,9 @@ dependencies = [
 [[package]]
 name = "tidb-infoschema-context"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-infoschema-issyncer"
@@ -7825,6 +7988,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-infoschema",
  "tidb-infoschema-isvalidator",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -7844,6 +8008,7 @@ dependencies = [
 name = "tidb-infoschema-isvalidator"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-vardef",
  "tikv-client",
 ]
@@ -7863,6 +8028,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-hack",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -7884,12 +8050,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-gocontext",
+ "tidb-jemalloc",
 ]
 
 [[package]]
 name = "tidb-ingestor-errdef"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-terror",
 ]
 
@@ -7911,6 +8079,7 @@ dependencies = [
  "tidb-ingestor-engineapi",
  "tidb-ingestor-errdef",
  "tidb-ingestor-simplesst",
+ "tidb-jemalloc",
  "tidb-lightning-log",
  "tidb-log",
  "tidb-logutil",
@@ -7944,6 +8113,7 @@ dependencies = [
  "tidb-ingestor-errdef",
  "tidb-ingestor-globalsort",
  "tidb-ingestor-simplesst",
+ "tidb-jemalloc",
  "tidb-lightning-backend",
  "tidb-lightning-backend-encode",
  "tidb-lightning-backend-kv",
@@ -7984,6 +8154,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-ingestor-engineapi",
+ "tidb-jemalloc",
  "tidb-lightning-backend",
  "tidb-lightning-common",
  "tidb-lightning-log",
@@ -7999,14 +8170,30 @@ dependencies = [
 [[package]]
 name = "tidb-intest"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-intset"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-israce"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
+
+[[package]]
+name = "tidb-jemalloc"
+version = "0.0.0"
+dependencies = [
+ "tikv-jemallocator",
+]
 
 [[package]]
 name = "tidb-keydecoder"
@@ -8017,6 +8204,7 @@ dependencies = [
  "tidb-codec",
  "tidb-datatype",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-planner-init",
  "tidb-table",
@@ -8032,6 +8220,7 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-mysql",
  "tidb-terror",
@@ -8050,6 +8239,7 @@ dependencies = [
  "tidb-errno",
  "tidb-exeerrors",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-terror",
  "tidb-txnkv",
  "tikv-client",
@@ -8062,12 +8252,16 @@ version = "0.0.0"
 dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.15.5",
+ "tidb-jemalloc",
  "tidb-memory",
 ]
 
 [[package]]
 name = "tidb-layered-io"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-lexer"
@@ -8076,6 +8270,7 @@ dependencies = [
  "memchr",
  "tidb-charset",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-parser-tidb",
  "tidb-parser-util",
@@ -8087,6 +8282,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-gocontext",
  "tidb-ingestor-engineapi",
+ "tidb-jemalloc",
  "tidb-lightning-verification",
  "tidb-objstore",
  "uuid",
@@ -8097,6 +8293,7 @@ name = "tidb-lightning-backend-encode"
 version = "0.0.0"
 dependencies = [
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-lightning-verification",
  "tidb-model",
 ]
@@ -8112,6 +8309,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-go-rand",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-lightning-backend-encode",
  "tidb-lightning-common",
@@ -8140,6 +8338,7 @@ dependencies = [
  "tidb-errno",
  "tidb-gocontext",
  "tidb-ingestor-errdef",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-terror",
  "tonic",
@@ -8153,6 +8352,7 @@ dependencies = [
  "tempfile",
  "tidb-codec",
  "tidb-extsort",
+ "tidb-jemalloc",
  "tidb-lightning-log",
  "tidb-log",
 ]
@@ -8162,6 +8362,7 @@ name = "tidb-lightning-importdef"
 version = "0.0.0"
 dependencies = [
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-model",
 ]
 
@@ -8174,6 +8375,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tonic",
@@ -8183,6 +8385,7 @@ dependencies = [
 name = "tidb-lightning-manual"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-lightning-membuf",
 ]
 
@@ -8192,6 +8395,7 @@ version = "0.0.0"
 dependencies = [
  "fastrand",
  "getrandom 0.3.4",
+ "tidb-jemalloc",
  "tracing",
 ]
 
@@ -8200,6 +8404,7 @@ name = "tidb-lightning-metric"
 version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
+ "tidb-jemalloc",
  "tidb-promutil",
  "tikv-client",
 ]
@@ -8221,6 +8426,7 @@ dependencies = [
  "tidb-dumpformat-parquetfile",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-objstore",
 ]
 
@@ -8231,6 +8437,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-log",
 ]
 
@@ -8239,6 +8446,7 @@ name = "tidb-lightning-worker"
 version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
+ "tidb-jemalloc",
  "tidb-lightning-metric",
  "tikv-client",
 ]
@@ -8252,6 +8460,7 @@ dependencies = [
  "tidb-driver-error",
  "tidb-hack",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-metadef",
  "tidb-model",
  "tidb-mysql",
@@ -8267,6 +8476,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-config-configtypes",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -8281,6 +8491,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-tracing",
  "tracing",
@@ -8295,6 +8506,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -8314,6 +8526,7 @@ dependencies = [
  "aes 0.9.1",
  "getrandom 0.3.4",
  "tempfile",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
 ]
@@ -8324,6 +8537,7 @@ version = "0.0.0"
 dependencies = [
  "num-traits",
  "tidb-intest",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -8340,6 +8554,7 @@ dependencies = [
  "tidb-errno",
  "tidb-fastrand",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-mysql",
@@ -8361,6 +8576,7 @@ dependencies = [
  "tidb-disk",
  "tidb-goruntime",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memory",
@@ -8388,6 +8604,7 @@ dependencies = [
  "tidb-errno",
  "tidb-go-strconv",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-metadef",
  "tidb-model",
@@ -8401,6 +8618,9 @@ dependencies = [
 [[package]]
 name = "tidb-meta-tidbvar"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-metabuild"
@@ -8413,6 +8633,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-exprstatic",
  "tidb-infoschema-context",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-vardef",
 ]
@@ -8426,6 +8647,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-kerneltype",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
 ]
@@ -8434,6 +8656,7 @@ dependencies = [
 name = "tidb-metaservice"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-log",
  "tidb-logutil",
@@ -8457,6 +8680,7 @@ dependencies = [
  "tidb-aws-sdk",
  "tidb-azure-sdk",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-oss-sdk",
  "tidb-stringutil",
  "tokio",
@@ -8471,6 +8695,7 @@ dependencies = [
  "prometheus 0.14.0",
  "serde",
  "serde_json",
+ "tidb-jemalloc",
  "tidb-terror",
  "tikv-client",
 ]
@@ -8490,6 +8715,7 @@ dependencies = [
  "tidb-errno",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-lexer",
  "tidb-mysql",
  "tidb-parser",
@@ -8501,10 +8727,16 @@ dependencies = [
 [[package]]
 name = "tidb-monotime"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-murmur3"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-mviewutil"
@@ -8514,6 +8746,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-metadef",
  "tidb-model",
  "tidb-mysql",
@@ -8524,6 +8757,9 @@ dependencies = [
 [[package]]
 name = "tidb-mvmap"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-mvservice"
@@ -8538,6 +8774,7 @@ dependencies = [
  "tidb-ddl-build",
  "tidb-ddl-notifier",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memory",
@@ -8563,16 +8800,23 @@ name = "tidb-mysql"
 version = "0.0.0"
 dependencies = [
  "tidb-go-strconv",
+ "tidb-jemalloc",
  "tidb-terror-identity",
 ]
 
 [[package]]
 name = "tidb-naming"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-nocopy"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-objstore"
@@ -8605,6 +8849,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-url",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-objstore-recording",
  "tidb-objstore-s3like",
  "tidb-oss-sdk",
@@ -8618,6 +8863,9 @@ dependencies = [
 [[package]]
 name = "tidb-objstore-recording"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-objstore-s3like"
@@ -8626,6 +8874,7 @@ dependencies = [
  "base64 0.22.1",
  "serde_json",
  "tidb-go-url",
+ "tidb-jemalloc",
  "tidb-proto",
 ]
 
@@ -8650,6 +8899,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "tidb-jemalloc",
  "tokio",
  "url",
  "uuid",
@@ -8661,6 +8911,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-pd-client",
  "tidb-util",
 ]
@@ -8668,10 +8919,16 @@ dependencies = [
 [[package]]
 name = "tidb-paging"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-param"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-parser"
@@ -8687,6 +8944,7 @@ dependencies = [
  "tidb-charset",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-lexer",
  "tidb-mysql",
  "tidb-parser-format",
@@ -8700,6 +8958,7 @@ name = "tidb-parser-format"
 version = "0.0.0"
 dependencies = [
  "memchr",
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -8707,12 +8966,16 @@ dependencies = [
 name = "tidb-parser-opcode"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-parser-format",
 ]
 
 [[package]]
 name = "tidb-parser-tidb"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-parser-types"
@@ -8722,6 +8985,7 @@ dependencies = [
  "serde_json",
  "tidb-charset",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-parser-format",
  "tidb-terror",
@@ -8730,6 +8994,9 @@ dependencies = [
 [[package]]
 name = "tidb-parser-util"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-partialjson"
@@ -8738,6 +9005,7 @@ dependencies = [
  "memchr",
  "serde",
  "serde_json",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -8746,6 +9014,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-vardef",
 ]
@@ -8758,6 +9027,7 @@ dependencies = [
  "prost 0.14.4",
  "rustls",
  "tidb-ddl-util",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-proto",
@@ -8773,6 +9043,7 @@ name = "tidb-pdhelper"
 version = "0.0.0"
 dependencies = [
  "tidb-codec",
+ "tidb-jemalloc",
  "tidb-tablecodec",
  "tidb-txnkv",
  "tikv-client",
@@ -8791,6 +9062,7 @@ dependencies = [
  "tidb-ast",
  "tidb-codec",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-tablecodec",
 ]
@@ -8803,6 +9075,7 @@ dependencies = [
  "prost 0.14.4",
  "snap",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-proto",
  "tidb-texttree",
@@ -8850,6 +9123,7 @@ dependencies = [
  "tidb-infoschema",
  "tidb-infoschema-perfschema",
  "tidb-intset",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-kvcache",
  "tidb-lexer",
@@ -8927,6 +9201,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-expr",
  "tidb-exprctx",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-planner-core-base",
  "tidb-planner-core-cost",
@@ -8942,6 +9217,7 @@ dependencies = [
 name = "tidb-planner-cascades-base"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-parser-util",
 ]
 
@@ -8949,6 +9225,7 @@ dependencies = [
 name = "tidb-planner-core-access"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-proto",
 ]
 
@@ -8960,6 +9237,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-planner-cascades-base",
  "tidb-planner-property",
  "tidb-plannererrors",
@@ -8975,6 +9253,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-expr",
  "tidb-exprctx",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -8982,6 +9261,7 @@ name = "tidb-planner-core-cost"
 version = "0.0.0"
 dependencies = [
  "tidb-expression-aggregation",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -8995,6 +9275,7 @@ dependencies = [
  "tidb-hint",
  "tidb-infoschema",
  "tidb-intset",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
  "tidb-planner-cardinality",
@@ -9012,6 +9293,7 @@ name = "tidb-planner-core-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
+ "tidb-jemalloc",
  "tidb-metrics",
 ]
 
@@ -9033,6 +9315,7 @@ dependencies = [
  "tidb-hack",
  "tidb-infoschema",
  "tidb-intset",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-mysql",
@@ -9072,6 +9355,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-hack",
  "tidb-hint",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-plancodec",
@@ -9102,6 +9386,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-datatype",
  "tidb-expr",
+ "tidb-jemalloc",
  "tidb-ranger",
 ]
 
@@ -9120,6 +9405,7 @@ dependencies = [
  "tidb-filter",
  "tidb-hack",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-mysql",
@@ -9150,6 +9436,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-expr",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-model",
 ]
 
@@ -9161,6 +9448,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-goruntime",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-parser",
 ]
@@ -9172,6 +9460,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-expression-aggregation",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9179,6 +9468,7 @@ name = "tidb-planner-costusage"
 version = "0.0.0"
 dependencies = [
  "tidb-datatype",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9193,6 +9483,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-kerneltype",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-log",
  "tidb-logutil",
@@ -9214,6 +9505,7 @@ dependencies = [
  "tidb-driver-error",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-metadef",
  "tidb-parser",
  "tidb-set",
@@ -9227,6 +9519,7 @@ dependencies = [
 name = "tidb-planner-init"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-planner",
 ]
 
@@ -9240,6 +9533,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-funcdep",
  "tidb-intset",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
  "tidb-size",
@@ -9253,6 +9547,7 @@ dependencies = [
  "tidb-ast",
  "tidb-datatype",
  "tidb-expr",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9267,6 +9562,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-hint",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-mysql",
@@ -9282,6 +9578,7 @@ name = "tidb-planner-util-domainmisc"
 version = "0.0.0"
 dependencies = [
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-model",
 ]
 
@@ -9290,6 +9587,7 @@ name = "tidb-plannererrors"
 version = "0.0.0"
 dependencies = [
  "tidb-dbterror",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
 ]
@@ -9297,10 +9595,16 @@ dependencies = [
 [[package]]
 name = "tidb-ppcpuusage"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-prefetch"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-printer"
@@ -9313,6 +9617,7 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-intest",
  "tidb-israce",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-mysql",
@@ -9337,6 +9642,7 @@ dependencies = [
  "tidb-fastrand",
  "tidb-hack",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -9361,6 +9667,9 @@ dependencies = [
 [[package]]
 name = "tidb-privilege-conn"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-privilege-ldap"
@@ -9371,6 +9680,7 @@ dependencies = [
  "rustls-pemfile 2.2.0",
  "tidb-go-net",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-privilege-conn",
@@ -9385,6 +9695,7 @@ dependencies = [
  "tidb-cpuprofile",
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-proto",
  "tidb-texttree",
 ]
@@ -9394,6 +9705,7 @@ name = "tidb-promutil"
 version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9402,6 +9714,7 @@ version = "0.0.0"
 dependencies = [
  "prost 0.14.4",
  "prost-types 0.14.4",
+ "tidb-jemalloc",
  "tikv-client-kvproto",
  "tonic",
  "tonic-prost",
@@ -9413,6 +9726,7 @@ name = "tidb-protocol"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "tidb-jemalloc",
  "zlib-rs",
  "zstd",
 ]
@@ -9420,6 +9734,9 @@ dependencies = [
 [[package]]
 name = "tidb-queue"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-ranger"
@@ -9437,6 +9754,7 @@ dependencies = [
  "tidb-go-strconv",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-parser",
  "tidb-planner-init",
@@ -9451,6 +9769,7 @@ dependencies = [
  "tidb-context",
  "tidb-datatype",
  "tidb-errctx",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9459,6 +9778,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-proto",
 ]
@@ -9468,6 +9788,7 @@ name = "tidb-regexpr-router"
 version = "0.0.0"
 dependencies = [
  "tidb-filter",
+ "tidb-jemalloc",
  "tidb-table-filter",
  "tidb-table-router",
 ]
@@ -9481,6 +9802,7 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-objstore",
 ]
 
@@ -9489,6 +9811,7 @@ name = "tidb-resolve"
 version = "0.0.0"
 dependencies = [
  "tidb-ast",
+ "tidb-jemalloc",
  "tidb-model",
 ]
 
@@ -9500,6 +9823,7 @@ dependencies = [
  "tidb-ast",
  "tidb-datatype",
  "tidb-exeerrors",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-metrics",
@@ -9520,6 +9844,7 @@ version = "0.0.0"
 dependencies = [
  "prost 0.14.4",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-proto",
  "tidb-tablecodec-rowindexcodec",
 ]
@@ -9537,6 +9862,7 @@ dependencies = [
  "tidb-cpu",
  "tidb-failpoint",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-resourcemanager-scheduler",
  "tidb-resourcemanager-util",
  "tracing",
@@ -9545,6 +9871,9 @@ dependencies = [
 [[package]]
 name = "tidb-resourcemanager-pool"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-resourcemanager-pool-spool"
@@ -9552,6 +9881,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "prometheus 0.14.0",
+ "tidb-jemalloc",
  "tidb-resourcemanager",
  "tidb-resourcemanager-pool",
  "tidb-resourcemanager-poolmanager",
@@ -9567,6 +9897,7 @@ dependencies = [
  "rand 0.8.7",
  "tidb-build-tags",
  "tidb-failpoint",
+ "tidb-jemalloc",
  "tidb-resourcemanager-poolmanager",
  "tidb-resourcemanager-util",
  "tracing",
@@ -9577,6 +9908,7 @@ name = "tidb-resourcemanager-poolmanager"
 version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9584,6 +9916,7 @@ name = "tidb-resourcemanager-scheduler"
 version = "0.0.0"
 dependencies = [
  "tidb-cpu",
+ "tidb-jemalloc",
  "tidb-resourcemanager-util",
 ]
 
@@ -9592,6 +9925,7 @@ name = "tidb-resourcemanager-util"
 version = "0.0.0"
 dependencies = [
  "tidb-intest",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9603,6 +9937,7 @@ dependencies = [
  "foldhash 0.1.5",
  "parking_lot",
  "rand 0.10.2",
+ "tidb-jemalloc",
  "tidb-zeropool",
  "xxhash-rust",
 ]
@@ -9616,6 +9951,7 @@ dependencies = [
  "smallvec",
  "tidb-codec",
  "tidb-datatype",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9627,6 +9963,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-ddl-build",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
  "tidb-parser",
@@ -9645,6 +9982,7 @@ dependencies = [
  "tidb-domain-serverinfo",
  "tidb-go-strconv",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-vardef",
@@ -9656,6 +9994,7 @@ version = "0.0.0"
 dependencies = [
  "fastrand",
  "tidb-fastrand",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9665,6 +10004,7 @@ dependencies = [
  "fs4",
  "rustix 1.1.4",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-logutil",
  "tidb-variable",
  "windows-sys 0.61.2",
@@ -9675,6 +10015,7 @@ name = "tidb-sem-compat"
 version = "0.0.0"
 dependencies = [
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-sem",
  "tidb-sem-v2",
 ]
@@ -9688,6 +10029,7 @@ dependencies = [
  "tempfile",
  "tidb-hack",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-mysql",
@@ -9701,6 +10043,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9810,6 +10153,7 @@ dependencies = [
  "tidb-ingestor-ingestctrl",
  "tidb-ingestor-simplesst",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-kv",
  "tidb-kvcache",
@@ -9922,6 +10266,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-terror",
 ]
 
@@ -9931,6 +10276,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-format-textrow",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-protocol",
  "tidb-server-internal-dump",
 ]
@@ -9938,12 +10284,16 @@ dependencies = [
 [[package]]
 name = "tidb-server-internal-dump"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-server-internal-util"
 version = "0.0.0"
 dependencies = [
  "memchr",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -9955,6 +10305,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-net",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memory",
@@ -10073,6 +10424,7 @@ dependencies = [
  "tidb-infoschema-isvalidator",
  "tidb-infoschema-perfschema",
  "tidb-ingestor-globalsort",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-kv",
  "tidb-lexer",
@@ -10206,6 +10558,9 @@ dependencies = [
 [[package]]
 name = "tidb-session-cursor"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-sessionctx"
@@ -10230,6 +10585,7 @@ dependencies = [
  "tidb-fixcontrol",
  "tidb-hack",
  "tidb-infoschema-context",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-lexer",
  "tidb-mathutil",
@@ -10272,6 +10628,7 @@ dependencies = [
  "tidb-expropt",
  "tidb-exprstatic",
  "tidb-infoschema-context",
+ "tidb-jemalloc",
  "tidb-mathutil",
  "tidb-mysql",
  "tidb-parser",
@@ -10303,6 +10660,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-model",
  "tidb-mysql",
@@ -10319,6 +10677,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-domain-core",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-planner",
  "tidb-planner-core-operator-physicalop",
@@ -10333,6 +10692,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-parser",
  "tidb-ppcpuusage",
@@ -10351,6 +10711,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-mysql",
 ]
@@ -10358,6 +10719,9 @@ dependencies = [
 [[package]]
 name = "tidb-size"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-sli"
@@ -10365,6 +10729,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
  "tidb-failpoint",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10372,6 +10737,7 @@ name = "tidb-slice"
 version = "0.0.0"
 dependencies = [
  "itoa",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10381,6 +10747,7 @@ dependencies = [
  "tempfile",
  "tidb-disk",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-memory",
  "tidb-sys-storage",
 ]
@@ -10393,6 +10760,7 @@ dependencies = [
  "itoa",
  "memchr",
  "tidb-goruntime",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10402,6 +10770,7 @@ dependencies = [
  "tidb-ast",
  "tidb-chunk",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-parser",
  "tidb-resolve",
  "tidb-sqlescape",
@@ -10414,6 +10783,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-resolve",
  "tidb-sqlescape",
  "tidb-sqlexec",
@@ -10429,6 +10799,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-fastrand",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
  "tracing",
@@ -10440,6 +10811,7 @@ version = "0.0.0"
 dependencies = [
  "backtrace",
  "libc",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10452,6 +10824,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-log",
  "tidb-logutil",
@@ -10479,6 +10852,7 @@ dependencies = [
  "tidb-fastrand",
  "tidb-generic",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-mathutil",
  "tidb-memory",
  "tidb-model",
@@ -10495,6 +10869,7 @@ dependencies = [
 name = "tidb-stats-asyncload"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-model",
 ]
 
@@ -10510,6 +10885,7 @@ dependencies = [
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memory",
@@ -10540,6 +10916,7 @@ dependencies = [
  "chrono",
  "tidb-datatype",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -10562,6 +10939,7 @@ dependencies = [
  "tidb-ast",
  "tidb-charset",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-resolve",
@@ -10585,6 +10963,7 @@ dependencies = [
  "serde_json",
  "tidb-ast",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-logutil",
  "tidb-metadef",
  "tidb-model",
@@ -10598,6 +10977,7 @@ name = "tidb-stats-handle-autoanalyze-refresher"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "tidb-jemalloc",
  "tidb-stats-handle-autoanalyze-exec",
  "tidb-stats-handle-autoanalyze-priorityqueue",
 ]
@@ -10611,6 +10991,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-failpoint",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-logutil",
  "tidb-stats",
  "tidb-stats-handle-cache-internal-lfu",
@@ -10628,6 +11009,7 @@ version = "0.0.0"
 dependencies = [
  "foldhash 0.1.5",
  "rand 0.10.2",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memory",
@@ -10644,6 +11026,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-stats",
 ]
@@ -10653,6 +11036,7 @@ name = "tidb-stats-handle-cache-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
+ "tidb-jemalloc",
  "tidb-zeropool",
 ]
 
@@ -10661,6 +11045,7 @@ name = "tidb-stats-handle-ddl"
 version = "0.0.0"
 dependencies = [
  "tidb-ddl-notifier",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -10684,6 +11069,7 @@ dependencies = [
  "tidb-codec",
  "tidb-cpuprofile",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -10704,6 +11090,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "tidb-config",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
 ]
@@ -10712,6 +11099,7 @@ dependencies = [
 name = "tidb-stats-handle-internal"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-stats",
 ]
 
@@ -10723,6 +11111,7 @@ dependencies = [
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-session",
@@ -10744,6 +11133,7 @@ dependencies = [
 name = "tidb-stats-handle-logutil"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
 ]
@@ -10753,6 +11143,7 @@ name = "tidb-stats-handle-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10772,6 +11163,7 @@ dependencies = [
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -10807,6 +11199,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -10829,6 +11222,7 @@ dependencies = [
 name = "tidb-stats-handle-types"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-stats",
 ]
 
@@ -10839,6 +11233,7 @@ dependencies = [
  "chrono",
  "tidb-datatype",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-sqlescape",
  "tidb-sqlexec",
@@ -10856,6 +11251,7 @@ name = "tidb-stats-handle-usage-collector"
 version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10863,6 +11259,7 @@ name = "tidb-stats-handle-usage-indexusage"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-stats-handle-usage-collector",
 ]
@@ -10873,6 +11270,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-datatype",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-sqlescape",
  "tidb-sqlexec",
@@ -10891,6 +11289,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -10907,6 +11306,7 @@ dependencies = [
 name = "tidb-stats-handle-util-test"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-txnkv",
  "tikv-client",
 ]
@@ -10916,6 +11316,7 @@ name = "tidb-stats-util"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10924,6 +11325,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "tidb-ast",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -10943,6 +11345,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-gocontext",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-kvcache",
  "tidb-log",
  "tidb-logutil",
@@ -10961,6 +11364,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-config",
  "tidb-copr",
+ "tidb-jemalloc",
  "tidb-pd-client",
  "tidb-store-driver-txn",
  "tidb-tablecodec",
@@ -10976,6 +11380,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-errno",
  "tidb-exeerrors",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-mysql",
  "tidb-proto",
@@ -11002,6 +11407,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-meta",
  "tidb-metrics",
@@ -11031,6 +11437,7 @@ dependencies = [
  "serde",
  "tidb-codec",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -11050,6 +11457,7 @@ dependencies = [
  "serde_json",
  "simdutf8",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -11060,6 +11468,7 @@ dependencies = [
  "tidb-codec",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-meta",
  "tidb-terror",
@@ -11071,6 +11480,7 @@ version = "0.0.0"
 dependencies = [
  "nix 0.31.3",
  "rustix 1.1.4",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11080,6 +11490,7 @@ dependencies = [
  "fs4",
  "rustix 1.1.4",
  "tempfile",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11095,6 +11506,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-infoschema",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-meta",
  "tidb-metabuild",
@@ -11118,6 +11530,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
 ]
@@ -11133,6 +11546,7 @@ dependencies = [
  "regex",
  "tempfile",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-proto",
  "tokio",
@@ -11168,6 +11582,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-metabuild",
  "tidb-metrics",
@@ -11201,6 +11616,7 @@ dependencies = [
  "serde_json",
  "tidb-filter",
  "tidb-go-regexp",
+ "tidb-jemalloc",
  "tidb-mysql",
 ]
 
@@ -11212,6 +11628,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-go-regexp",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-table-rule-selector",
 ]
@@ -11219,6 +11636,9 @@ dependencies = [
 [[package]]
 name = "tidb-table-rule-selector"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-tablecodec"
@@ -11234,6 +11654,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-errno",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-proto",
  "tidb-rowcodec",
  "tidb-terror",
@@ -11243,6 +11664,9 @@ dependencies = [
 [[package]]
 name = "tidb-tablecodec-rowindexcodec"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-tblctx"
@@ -11254,6 +11678,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-exprctx",
  "tidb-fastrand",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-mysql",
@@ -11276,6 +11701,7 @@ dependencies = [
  "tidb-config",
  "tidb-datatype",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-memory",
@@ -11296,6 +11722,7 @@ dependencies = [
  "tidb-driver-error",
  "tidb-hack",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-model",
  "tidb-table",
@@ -11310,6 +11737,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-stacktrace",
  "tidb-terror-identity",
@@ -11319,10 +11747,16 @@ dependencies = [
 [[package]]
 name = "tidb-terror-identity"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-test-isolation"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-texttree"
@@ -11330,6 +11764,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-datatype",
  "tidb-goruntime",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11338,12 +11773,14 @@ version = "0.0.0"
 dependencies = [
  "reqwest 0.13.4",
  "tidb-go-url",
+ "tidb-jemalloc",
 ]
 
 [[package]]
 name = "tidb-tiflash"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-vardef",
 ]
 
@@ -11357,6 +11794,7 @@ dependencies = [
  "tidb-config",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-terror",
 ]
@@ -11364,6 +11802,9 @@ dependencies = [
 [[package]]
 name = "tidb-tikvutil"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-timer"
@@ -11374,6 +11815,7 @@ dependencies = [
  "crossbeam-channel",
  "getrandom 0.3.4",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-parser",
@@ -11388,6 +11830,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "crossbeam-channel",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-timer",
@@ -11403,6 +11846,7 @@ dependencies = [
  "crossbeam-channel",
  "tidb-ast",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -11425,6 +11869,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-jemalloc",
  "tidb-terror",
  "tracing",
 ]
@@ -11432,12 +11877,16 @@ dependencies = [
 [[package]]
 name = "tidb-tls"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-topsql"
 version = "0.0.0"
 dependencies = [
  "tidb-cpuprofile",
+ "tidb-jemalloc",
  "tidb-parser",
  "tidb-plancodec",
  "tidb-proto",
@@ -11454,6 +11903,7 @@ dependencies = [
  "hex",
  "prost 0.14.4",
  "tidb-cpuprofile",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-proto",
@@ -11471,6 +11921,7 @@ dependencies = [
  "tidb-config",
  "tidb-failpoint",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-pd-client",
@@ -11490,6 +11941,7 @@ name = "tidb-topsql-reporter-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
+ "tidb-jemalloc",
  "tidb-metrics",
 ]
 
@@ -11497,6 +11949,7 @@ dependencies = [
 name = "tidb-topsql-state"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tracing",
 ]
 
@@ -11507,6 +11960,7 @@ dependencies = [
  "crossbeam-channel",
  "fastrand",
  "indexmap",
+ "tidb-jemalloc",
  "tidb-pd-client",
  "tidb-topsql-reporter-metrics",
  "tidb-topsql-state",
@@ -11526,6 +11980,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-tracing",
@@ -11541,6 +11996,7 @@ dependencies = [
  "serde",
  "tidb-config-kerneltype",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-log",
 ]
 
@@ -11548,6 +12004,7 @@ dependencies = [
 name = "tidb-trxevents"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-proto",
 ]
 
@@ -11567,6 +12024,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-exprstatic",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
  "tidb-parser-format",
@@ -11589,6 +12047,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-gocontext",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-pd-client",
@@ -11600,6 +12059,7 @@ name = "tidb-ttl-metrics"
 version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
+ "tidb-jemalloc",
  "tidb-metrics",
 ]
 
@@ -11618,6 +12078,7 @@ dependencies = [
  "tidb-extworkload",
  "tidb-gocontext",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -11644,6 +12105,7 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "tidb-datatype",
+ "tidb-jemalloc",
  "tikv-client",
 ]
 
@@ -11670,6 +12132,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-log",
  "tidb-logutil",
@@ -11712,6 +12175,7 @@ dependencies = [
  "tidb-domain",
  "tidb-domain-infosync",
  "tidb-failpoint",
+ "tidb-jemalloc",
  "tidb-proto",
  "tidb-store-driver-txn",
  "tidb-tablecodec",
@@ -11742,6 +12206,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tidb-model",
  "tidb-mysql",
  "tidb-proto",
@@ -11759,6 +12224,7 @@ dependencies = [
 name = "tidb-unistore-dbreader"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-proto",
  "tidb-unistore-kverrors",
 ]
@@ -11768,6 +12234,7 @@ name = "tidb-unistore-kverrors"
 version = "0.0.0"
 dependencies = [
  "hex",
+ "tidb-jemalloc",
  "tidb-proto",
  "tidb-unistore-lockwaiter",
 ]
@@ -11777,17 +12244,22 @@ name = "tidb-unistore-lockstore"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "tidb-jemalloc",
 ]
 
 [[package]]
 name = "tidb-unistore-lockwaiter"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-unistore-mvcc"
 version = "0.0.0"
 dependencies = [
  "tidb-codec",
+ "tidb-jemalloc",
  "tidb-proto",
  "tidb-unistore-lockstore",
 ]
@@ -11798,6 +12270,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-codec",
  "tidb-failpoint",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-proto",
  "tidb-txnkv",
@@ -11821,6 +12294,7 @@ dependencies = [
  "tidb-errno",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-jemalloc",
  "tidb-metrics",
  "tidb-model",
  "tidb-mysql",
@@ -11836,6 +12310,7 @@ dependencies = [
 name = "tidb-util-config"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-variable",
@@ -11847,6 +12322,7 @@ name = "tidb-util-disttask"
 version = "0.0.0"
 dependencies = [
  "tidb-domain-serverinfo",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11855,6 +12331,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-go-net",
  "tidb-go-url",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11865,6 +12342,7 @@ dependencies = [
  "tidb-executor-join-joinversion",
  "tidb-go-time-layout",
  "tidb-hack",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11893,6 +12371,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
+ "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -11931,6 +12410,7 @@ name = "tidb-versioninfo"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11938,6 +12418,7 @@ name = "tidb-vitess"
 version = "0.0.0"
 dependencies = [
  "des",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11946,11 +12427,15 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "tempfile",
+ "tidb-jemalloc",
 ]
 
 [[package]]
 name = "tidb-worker-stack"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tidb-workloadlearning"
@@ -11964,6 +12449,7 @@ dependencies = [
  "tidb-config-configtypes",
  "tidb-datatype",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
  "tidb-model",
@@ -11986,6 +12472,7 @@ dependencies = [
  "tidb-errno",
  "tidb-executor",
  "tidb-infoschema",
+ "tidb-jemalloc",
  "tidb-mysql",
  "tidb-owner",
  "tidb-pd-client",
@@ -11999,6 +12486,9 @@ dependencies = [
 [[package]]
 name = "tidb-zeropool"
 version = "0.0.0"
+dependencies = [
+ "tidb-jemalloc",
+]
 
 [[package]]
 name = "tikv-client"

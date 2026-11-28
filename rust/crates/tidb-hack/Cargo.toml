@@ -24,3 +24,6 @@ hashbrown.workspace = true
 [[bench]]
 name = "hack"
 harness = false
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

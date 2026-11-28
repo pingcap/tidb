@@ -37,6 +37,10 @@
 //! [`crate::real_tikv_ddl::DdlSessionPool`] the node hands
 //! [`RealClusterDdl`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod cluster_bdr;
 /// Go `pkg/ddl/index.go` distributed-task control.
 pub mod index;

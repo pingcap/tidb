@@ -24,6 +24,10 @@
 //!   encoding — with [`CodecV1`] as the classic, keyspace-less
 //!   implementation.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 

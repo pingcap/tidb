@@ -14,6 +14,10 @@
 
 //! Key-value checksums from Go `pkg/lightning/verification`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 
 use tidb_goruntime::go_crc64::update_ecma;

@@ -29,6 +29,7 @@ tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-stats-handle-cache-internal-testutil = { path = "../tidb-stats-handle-cache-internal-testutil" }
 
 [[bench]]

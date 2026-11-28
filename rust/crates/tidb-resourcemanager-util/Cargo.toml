@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-intest = { path = "../tidb-intest" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

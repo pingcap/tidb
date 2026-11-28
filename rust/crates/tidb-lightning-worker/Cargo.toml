@@ -14,3 +14,6 @@ workspace = true
 tidb-lightning-metric = { path = "../tidb-lightning-metric" }
 crossbeam-channel = "0.5"
 tikv-client.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

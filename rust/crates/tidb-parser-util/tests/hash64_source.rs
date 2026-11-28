@@ -14,6 +14,9 @@
 
 //! Direct source contract for `pkg/parser/util/hash64.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_parser_util::IHasher;
 
 #[derive(Default)]

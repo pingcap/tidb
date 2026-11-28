@@ -23,6 +23,10 @@
 //! block read at position 0, and the txn-entry-size limit is checked only
 //! when a token spans blocks.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod parser;
 mod router;
 mod loader;

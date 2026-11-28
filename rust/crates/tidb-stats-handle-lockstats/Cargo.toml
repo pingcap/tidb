@@ -30,5 +30,6 @@ tidb-txnkv = { path = "../tidb-txnkv" }
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-session = { path = "../tidb-session" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }

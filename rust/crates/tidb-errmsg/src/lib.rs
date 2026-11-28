@@ -14,6 +14,10 @@
 
 //! Configured SQL-error suffixes from Go `pkg/util/errmsg`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_mysql::errors::SqlError;
 
 /// Go `Extend`: append the first matching configured suffix to an SQL error.

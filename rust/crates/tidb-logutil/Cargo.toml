@@ -27,4 +27,5 @@ tracing = "0.1"
 log = { version = "0.4", features = ["kv_serde"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

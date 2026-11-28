@@ -18,3 +18,6 @@ tidb-resourcemanager = { path = "../tidb-resourcemanager" }
 crossbeam-channel = "0.5"
 prometheus = { version = "0.14", default-features = false }
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -15,6 +15,10 @@
 //! Go `pkg/server/internal/util` (`util.go`): the length-encoded and
 //! NUL-terminated field parsers the protocol reads with.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::io;
 
 /// Decodes one MySQL length-encoded integer from the front of `bytes`.

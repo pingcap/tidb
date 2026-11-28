@@ -29,6 +29,7 @@ name = "all"
 path = "tests/all.rs"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 chrono-tz.workspace = true
 tidb-ast = { path = "../tidb-ast" }
 tidb-model = { path = "../tidb-model" }

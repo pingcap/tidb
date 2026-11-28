@@ -39,6 +39,7 @@ tokio.workspace = true
 async-trait.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-copr = { path = "../tidb-copr" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-domain = { path = "../tidb-domain" }

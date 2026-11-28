@@ -22,6 +22,7 @@ tonic-prost-build.workspace = true
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 prost-types = "0.14.4"
 
 [[test]]

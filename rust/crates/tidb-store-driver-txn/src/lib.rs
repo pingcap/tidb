@@ -13,6 +13,10 @@
 // limitations under the License.
 
 //! Go `pkg/store/driver/txn`: the TiKV transaction (`tikvTxn`) a session statement locks, stages and commits through.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod batch_getter;
 pub mod cluster_http;
 pub mod cluster_storage;

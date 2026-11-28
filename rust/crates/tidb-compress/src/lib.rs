@@ -20,6 +20,10 @@
 //! A caller resets a stream before use and returns it after the normal close or
 //! read lifecycle, just as the Go consumers do.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Arc, LazyLock};
 

@@ -14,6 +14,9 @@
 
 //! Stable Rust owner for Go's `BenchmarkConvertBinaryStringLiterals`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 
 use tidb_ast::NodeText;

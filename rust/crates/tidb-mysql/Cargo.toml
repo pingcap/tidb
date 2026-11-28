@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-terror-identity = { path = "../tidb-terror-identity" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

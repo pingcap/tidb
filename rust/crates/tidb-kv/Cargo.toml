@@ -24,5 +24,6 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 [lints]
 workspace = true

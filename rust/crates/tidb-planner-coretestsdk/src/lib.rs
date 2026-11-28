@@ -18,6 +18,10 @@
 //! metadata fixtures through the planner's existing [`TableSource`] seam; it
 //! does not add a production optimizer path.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_ast::{CiString, PartitionType, ViewSecurity};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
 use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};

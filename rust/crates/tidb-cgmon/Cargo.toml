@@ -15,3 +15,6 @@ tidb-cgroup = { path = "../tidb-cgroup" }
 tidb-memory = { path = "../tidb-memory" }
 prometheus = { version = "0.14", default-features = false }
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

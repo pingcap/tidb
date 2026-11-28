@@ -19,4 +19,8 @@
 /// Go `DXFSchedulePauseScaleIn`: the pause-scale-in flag that lets the
 /// cluster controller pause scale-in of DXF worker resources, a workaround
 /// for the scale-in/schedule conflict.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub const DXF_SCHEDULE_PAUSE_SCALE_IN: &str = "dxf_schedule_pause_scale_in";

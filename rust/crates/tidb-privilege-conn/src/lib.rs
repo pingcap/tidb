@@ -15,6 +15,10 @@
 //! Go `pkg/privilege/conn`.
 
 /// Go `AuthConn`: the authentication exchange on this connection.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub trait AuthConn {
     /// Go `AuthConn.WriteAuthMoreData`: writes a `(u8)1` before `data` (the
     /// MySQL client's `client_mpvio_read_packet` skips it).

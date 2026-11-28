@@ -32,6 +32,7 @@ tracing = "0.1"
 
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 
 [[bench]]

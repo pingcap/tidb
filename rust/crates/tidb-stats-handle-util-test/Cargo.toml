@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-txnkv = { path = "../tidb-txnkv" }
 tikv-client.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

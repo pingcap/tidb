@@ -14,6 +14,10 @@
 
 //! Shared planner helpers from Go `pkg/planner/util/coreusage`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_expression_aggregation::{AggDescError, AggFuncDesc, AggFunctionMode};
 use tidb_exprctx::Columns;
 

@@ -14,6 +14,10 @@
 
 //! Go `pkg/owner`: etcd-backed owner election and its local-store stand-in.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod mock;
 
 pub use mock::{MockGlobalState, MockGlobalStateSelector, MockManager, MOCK_GLOBAL_STATE_ENTRY};

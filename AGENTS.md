@@ -51,4 +51,5 @@ Go unit tests in a package that uses failpoints MUST enable failpoints before th
 - `docs/agents/architecture-index.md` maps subsystems to paths. Skills live in `.agents/skills`.
 - Rust ports of Go failpoints use `tidb-failpoint` with Go's full failpoint path (`github.com/pingcap/tidb/pkg/<pkg>/<name>`): `tidb_failpoint::eval`/`inject` at the Go `Inject` site, `tidb_failpoint::enable_for_test(path, terms)` with Go's terms in the test. Do not hand-write seam modules.
 - DDL changes: treat `docs/agents/ddl/*` as hypotheses to verify in code, and update them when the code differs.
+- Every Rust binary and test target runs on jemalloc: a new crate adds the `tidb-jemalloc` dev-dependency (a normal one for a crate with binaries) and `#[cfg(test)] use tidb_jemalloc as _;` in its library root; a new integration test, bench or bin target adds `use tidb_jemalloc as _;`.
 - When finishing, report what changed, the exact verification commands, and what was not verified.

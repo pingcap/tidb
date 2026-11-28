@@ -20,6 +20,10 @@
 //! `tidb_server::resultset_stream::ResultSetStream` applies the column/session
 //! charset policy exactly once.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod result_encoder;
 
 use std::fmt;

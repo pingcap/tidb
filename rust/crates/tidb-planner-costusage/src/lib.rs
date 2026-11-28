@@ -14,6 +14,10 @@
 
 //! Cost-model trace primitives from `pkg/planner/util/costusage/cost_misc.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 
 /// Cost flag that forces a fresh cost calculation.

@@ -3,6 +3,10 @@
 //! row-id sharding reads. A ported caller that seeds Go's generator must
 //! draw the same numbers, because they are written into keys.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod cooked;
 
 use cooked::RNG_COOKED;

@@ -19,3 +19,6 @@ memchr = "2"
 [[bench]]
 name = "sqlescape"
 harness = false
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

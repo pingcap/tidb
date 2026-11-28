@@ -24,3 +24,6 @@ tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-metadef = { path = "../tidb-metadef" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

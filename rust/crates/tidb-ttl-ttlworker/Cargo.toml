@@ -41,4 +41,5 @@ tidb-extworkload = { path = "../tidb-extworkload" }
 tidb-owner = { path = "../tidb-owner" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 chrono-tz = { workspace = true }

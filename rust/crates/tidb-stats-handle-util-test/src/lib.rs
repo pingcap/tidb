@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/util/test`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::any::Any;
 use std::fmt;
 

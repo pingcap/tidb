@@ -12,6 +12,7 @@ memchr = "2"
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 hex = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }

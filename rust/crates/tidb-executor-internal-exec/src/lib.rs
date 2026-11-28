@@ -15,6 +15,10 @@
 //! `pkg/executor/internal/exec`: the [`Executor`] trait and the [`ExecutorMeta`]
 //! shared base state.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod adaptive_limit_controller;
 pub mod fast_bytes_map;
 pub mod ruv2;

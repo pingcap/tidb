@@ -22,6 +22,10 @@
 //! and `block` profiles are empty until their rates are set), and it runs no
 //! goroutines. A name `pprof.Lookup` does not know is Go's error.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod flamegraph;
 
 use std::io::Read as _;
