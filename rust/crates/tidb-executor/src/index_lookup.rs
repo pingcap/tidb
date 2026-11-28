@@ -1256,6 +1256,16 @@ impl IndexWorker {
                 adaptive_limit_reservation: std::mem::take(&mut adaptive.reservation),
                 handles: handle_count,
             };
+            // Go's index worker that reached its pushed limit runs on through
+            // its next `extractTaskHandles` and `results.Close` before the
+            // table worker it just woke is scheduled -- the woken goroutine
+            // waits in the sender's `runnext` -- so the index response's
+            // memory is released before the task's is charged. A table
+            // worker here is a thread that starts at once; closing the
+            // result first keeps Go's order. (The later close is a no-op.)
+            if self.reached_pushed_limit() {
+                let _ = source.close();
+            }
             if work_tx.send(task).is_err() {
                 let mut reservation = done.adaptive_limit_reservation;
                 abort_adaptive_limit_reservation(self.adaptive_limit_controller.as_deref(), &mut reservation);
