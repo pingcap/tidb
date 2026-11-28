@@ -80,6 +80,26 @@ struct ParallelExec<C: Columns + Send + Sync + 'static> {
     final_output_ch: Receiver<AfFinalResult>,
     /// The workers and the fetcher's ends, started by the first `Next`.
     pending: Option<PendingWorkers<C>>,
+    /// The child while the fetcher owns it: Go's `fetchChildData` calls
+    /// `exec.Next(e.Children(0))` and the executor does not touch the child
+    /// until `Close` has drained `finalOutputCh`, which closes only after
+    /// the fetcher ends. The fetcher gives it back when it ends.
+    child_back: Option<Receiver<Box<dyn Executor>>>,
+}
+
+/// The fetcher's hold on the child: dropping it, however the fetcher
+/// ends, gives the child back.
+struct FetcherChild {
+    child: Option<Box<dyn Executor>>,
+    back: Sender<Box<dyn Executor>>,
+}
+
+impl Drop for FetcherChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            let _ = self.back.send(child);
+        }
+    }
 }
 
 struct PendingWorkers<C: Columns + Send + Sync + 'static> {
@@ -96,7 +116,9 @@ struct PendingWorkers<C: Columns + Send + Sync + 'static> {
 /// Go `HashAggExec`.
 pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     meta: ExecutorMeta,
-    child: Arc<Mutex<Box<dyn Executor>>>,
+    /// `None` while the parallel path's fetcher owns it
+    /// ([`ParallelExec::child_back`]).
+    child: Option<Box<dyn Executor>>,
     child_schema: Schema,
     child_field_types: Vec<FieldType>,
     ctx: Arc<C>,
@@ -160,7 +182,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let mem_tracker = memory.operator_tracker(meta.id());
         Self {
             meta,
-            child: Arc::new(Mutex::new(child)),
+            child: Some(child),
             child_schema,
             child_field_types,
             ctx: Arc::new(ctx),
@@ -208,8 +230,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.runtime_stats = source.map(|source| (source, plan_id));
     }
 
-    fn stmt_child(&self) -> std::sync::MutexGuard<'_, Box<dyn Executor>> {
-        self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn stmt_child(&mut self) -> &mut Box<dyn Executor> {
+        self.child.as_mut().expect("the executor owns its child outside the parallel run")
     }
 
     /// Go `OpenSelf`: the executor opened over its already open child
@@ -400,6 +422,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 partial_states,
                 inflight_chunk_sync,
             }),
+            child_back: None,
         });
         self.parallel_exec_valid = true;
         self.executed = false;
@@ -416,8 +439,16 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let spill_helper = Arc::clone(self.spill_helper.as_ref().expect("the parallel path has its spill helper"));
 
         // Go `fetchChildData`.
+        let (child_tx, child_rx) = bounded::<Box<dyn Executor>>(1);
+        if let Some(parallel) = self.parallel.as_mut() {
+            parallel.child_back = Some(child_rx);
+        }
+        let fetcher_child = FetcherChild {
+            child: Some(self.child.take().expect("the executor owns its child before the parallel run")),
+            back: child_tx,
+        };
         let fetcher = {
-            let child = Arc::clone(&self.child);
+            let mut fetcher_child = fetcher_child;
             let mem_tracker = Arc::clone(&self.mem_tracker);
             let finish_rx = finish_rx.clone();
             let input_ch = input_ch.clone();
@@ -473,7 +504,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         },
                     };
                     let m_size = input.chk.memory_usage();
-                    let result = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next(&mut input.chk);
+                    let result = fetcher_child.child.as_mut().expect("the fetcher holds the child").next(&mut input.chk);
                     if let Err(error) = result {
                         let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
                         mem_tracker.consume(-m_size);
@@ -739,8 +770,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     fn get_next_chunk(&mut self) -> Result<(), ExecError> {
         self.child_result.reset();
         if !self.is_child_drained {
-            let child = Arc::clone(&self.child);
-            child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next(&mut self.child_result)?;
+            self.child.as_mut().expect("the serial path owns its child").next(&mut self.child_result)?;
             if self.child_result.num_rows() != 0 {
                 return Ok(());
             }
@@ -814,10 +844,15 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
         }
         if self.parallel_exec_valid {
             if let Some(mut parallel) = self.parallel.take() {
-                // Go `close(e.finishCh)`, then the channels drain.
+                // Go `close(e.finishCh)`, then `channel.Clear(e.finalOutputCh)`,
+                // which returns once the fetcher and every worker have ended
+                // and `waitAllWorkersAndCloseFinalOutputCh` closed it.
                 parallel.pending = None;
                 parallel.finish_ch = None;
-                while parallel.final_output_ch.try_recv().is_ok() {}
+                while parallel.final_output_ch.recv().is_ok() {}
+                if let Some(child_back) = parallel.child_back.take() {
+                    self.child = Some(child_back.recv().expect("the fetcher gives the child back when it ends"));
+                }
             }
             self.executed = false;
             self.mem_tracker.replace_bytes_used(0);

@@ -33,7 +33,15 @@ use tidb_expr::schema::Schema;
 /// chunk.
 pub struct UnionExec {
     meta: ExecutorMeta,
-    children: Arc<[Mutex<Box<dyn Executor>>]>,
+    /// A child is `None` while a puller holds it: Go's `resultPuller` takes
+    /// a child ID from `childIDChan` and is then the only one to call that
+    /// child, until `Close` has waited for every puller.
+    children: Vec<Option<Box<dyn Executor>>>,
+    /// Go `childIDChan`, carrying the child itself; `Close` takes back the
+    /// children no puller reached.
+    child_ids: Option<Receiver<(usize, Box<dyn Executor>)>>,
+    /// The children the pullers give back.
+    child_back: Option<Receiver<(usize, Box<dyn Executor>)>>,
     concurrency: usize,
 
     stop_fetch_data: Arc<AtomicBool>,
@@ -60,7 +68,9 @@ impl UnionExec {
     pub fn new(meta: ExecutorMeta, children: Vec<Box<dyn Executor>>, concurrency: usize) -> Self {
         Self {
             meta,
-            children: children.into_iter().map(Mutex::new).collect(),
+            children: children.into_iter().map(Some).collect(),
+            child_ids: None,
+            child_back: None,
             concurrency,
             stop_fetch_data: Arc::new(AtomicBool::new(false)),
             finished: None,
@@ -82,24 +92,27 @@ impl UnionExec {
         };
         let (result_tx, result_rx) = bounded(self.concurrency);
         self.result_pool = Some(result_rx);
+        // Go's `NewFirstChunk(e.Children(0))`, before a puller takes child 0.
+        let firsts: Vec<Chunk> = {
+            let child = self.children[0].as_deref().expect("the union owns its children before the pullers start");
+            (0..self.concurrency).map(|_| tidb_executor_internal_exec::new_first_chunk(child)).collect()
+        };
         let (child_id_tx, child_id_rx) = bounded(self.children.len());
-        for child_id in 0..self.children.len() {
-            child_id_tx.send(child_id).expect("childIDChan holds every child");
+        for (child_id, child) in self.children.iter_mut().enumerate() {
+            let child = child.take().expect("the union owns its children before the pullers start");
+            child_id_tx.send((child_id, child)).expect("childIDChan holds every child");
         }
         drop(child_id_tx);
-        // Go's `NewFirstChunk(e.Children(0))` reads child 0 unlocked; every
-        // chunk is made before a worker can hold child 0 and wait on its pool.
-        let firsts: Vec<Chunk> = {
-            let child = self.children[0].lock().unwrap_or_else(PoisonError::into_inner);
-            (0..self.concurrency).map(|_| tidb_executor_internal_exec::new_first_chunk(child.as_ref())).collect()
-        };
+        let (child_back_tx, child_back_rx) = bounded(self.children.len());
+        self.child_ids = Some(child_id_rx.clone());
+        self.child_back = Some(child_back_rx);
         for (worker_id, first) in firsts.into_iter().enumerate() {
             let (resource_tx, resource_rx) = bounded(1);
             resource_tx.send(first).expect("a fresh resource pool has room");
             self.resource_pools.push(resource_tx.clone());
             let puller = ResultPuller {
                 worker_id,
-                children: Arc::clone(&self.children),
+                child_back: child_back_tx.clone(),
                 child_ids: child_id_rx.clone(),
                 resource_pool: (resource_tx, resource_rx),
                 result_pool: result_tx.clone(),
@@ -123,11 +136,27 @@ impl UnionExec {
     }
 }
 
+/// A puller's hold on a child: dropping it, however the puller leaves
+/// the child, gives the child back to the union.
+struct PulledChild<'a> {
+    child_id: usize,
+    child: Option<Box<dyn Executor>>,
+    back: &'a Sender<(usize, Box<dyn Executor>)>,
+}
+
+impl Drop for PulledChild<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            let _ = self.back.send((self.child_id, child));
+        }
+    }
+}
+
 /// Go `resultPuller`'s state: one worker of the union.
 struct ResultPuller {
     worker_id: usize,
-    children: Arc<[Mutex<Box<dyn Executor>>]>,
-    child_ids: Receiver<usize>,
+    child_back: Sender<(usize, Box<dyn Executor>)>,
+    child_ids: Receiver<(usize, Box<dyn Executor>)>,
     resource_pool: (Sender<Chunk>, Receiver<Chunk>),
     result_pool: Sender<UnionWorkerResult>,
     finished: Receiver<()>,
@@ -154,12 +183,13 @@ impl ResultPuller {
     }
 
     fn pull(&self) {
-        for child_id in &self.child_ids {
+        for (child_id, child) in &self.child_ids {
             {
                 let mut max_opened = self.max_opened_child_id.lock().unwrap_or_else(PoisonError::into_inner);
                 *max_opened = (*max_opened).max(child_id as i64);
             }
-            let mut child = self.children[child_id].lock().unwrap_or_else(PoisonError::into_inner);
+            let mut child = PulledChild { child_id, child: Some(child), back: &self.child_back };
+            let child = child.child.as_mut().expect("the puller holds the child");
             if let Err(err) = child.open() {
                 self.stop_fetch_data.store(true, Ordering::SeqCst);
                 let result = UnionWorkerResult { chk: None, err: Some(err), src: self.worker_id };
@@ -255,11 +285,17 @@ impl Executor for UnionExec {
         self.finished_rx = None;
         self.result_pool = None;
         self.resource_pools.clear();
-        // Every worker has exited, so no child is in use.
+        // Every worker has exited: each child is back, or still queued.
+        for receiver in [self.child_back.take(), self.child_ids.take()].into_iter().flatten() {
+            while let Ok((child_id, child)) = receiver.try_recv() {
+                self.children[child_id] = Some(child);
+            }
+        }
         let max_opened = *self.max_opened_child_id.lock().unwrap_or_else(PoisonError::into_inner);
         let mut first_err = None;
-        for child in self.children.iter().take(usize::try_from(max_opened + 1).unwrap_or(0)) {
-            if let Err(err) = child.lock().unwrap_or_else(PoisonError::into_inner).close() {
+        for child in self.children.iter_mut().take(usize::try_from(max_opened + 1).unwrap_or(0)) {
+            let child = child.as_mut().expect("every puller has given its child back");
+            if let Err(err) = child.close() {
                 first_err.get_or_insert(err);
             }
         }

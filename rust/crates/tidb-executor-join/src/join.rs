@@ -626,7 +626,7 @@ pub enum IndexLookupSource {
 }
 
 impl IndexLookupSource {
-    fn close(&mut self) -> Result<(), ExecError> {
+    fn close(&self) -> Result<(), ExecError> {
         Ok(())
     }
 

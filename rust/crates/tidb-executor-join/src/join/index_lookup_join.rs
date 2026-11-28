@@ -31,7 +31,6 @@ use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
@@ -61,7 +60,7 @@ pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
     outer_child: Option<Box<dyn Executor>>,
     outer_worker: Option<JoinHandle<Box<dyn Executor>>>,
     inner_workers: Vec<JoinHandle<()>>,
-    source: Arc<Mutex<IndexLookupSource>>,
+    source: Arc<IndexLookupSource>,
     shared: Arc<IndexTaskShared<C>>,
     outer_filter: Vec<Expression>,
     outer_not_null: Vec<usize>,
@@ -229,7 +228,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             outer_child: Some(parts.outer),
             outer_worker: None,
             inner_workers: Vec::new(),
-            source: Arc::new(Mutex::new(parts.source)),
+            source: Arc::new(parts.source),
             shared: parts.shared,
             outer_filter: parts.outer_filter,
             outer_not_null: parts.outer_not_null,
@@ -547,7 +546,7 @@ impl<C: Columns> OuterWorker<C> {
 /// Go `innerWorker.run`.
 fn inner_worker_run<C: Columns>(
     shared: &IndexTaskShared<C>,
-    source: &Mutex<IndexLookupSource>,
+    source: &IndexLookupSource,
     finished: &AtomicBool,
     task_ch: &crossbeam_channel::Receiver<InnerTask>,
 ) {
@@ -569,7 +568,7 @@ fn inner_worker_run<C: Columns>(
 /// with the task.
 fn handle_task<C: Columns>(
     shared: &IndexTaskShared<C>,
-    source: &Mutex<IndexLookupSource>,
+    source: &IndexLookupSource,
     mut outer: OuterBatch,
     charge: TrackerCharge,
 ) -> Result<LookUpJoinTask, ExecError> {
@@ -588,7 +587,7 @@ fn handle_task<C: Columns>(
 /// worker's charges are reset when the lookup ends.
 pub(super) fn handle_lookup<C: Columns>(
     shared: &IndexTaskShared<C>,
-    source: &Mutex<IndexLookupSource>,
+    source: &IndexLookupSource,
     outer: &mut OuterBatch,
     max_fetch_rows: Option<usize>,
     mut on_window: impl FnMut(&OuterBatch, &PreparedIndexInner, bool) -> Result<(), ExecError>,
@@ -609,7 +608,7 @@ pub(super) fn handle_lookup<C: Columns>(
         };
         // Go `fetchInnerResults`: the task's inner executor, built for its
         // lookup contents and read to the end (which closes it).
-        let IndexLookupSource::Builder(builder) = &*source.lock().unwrap();
+        let IndexLookupSource::Builder(builder) = source;
         let builder = Arc::clone(builder);
         let (keys, bound_values) = probes.into_iter().map(|probe| (probe.key, probe.bounds)).unzip();
         let mut inner_exec = builder.build_executor_for_index_join(crate::index_lookup::IndexJoinProbes {
@@ -682,7 +681,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         }
         self.prepared = false;
         let closed = if self.shared.inner_opened.swap(false, Ordering::SeqCst) {
-            self.source.lock().unwrap().close()
+            self.source.close()
         } else {
             Ok(())
         };

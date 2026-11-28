@@ -1352,12 +1352,13 @@ impl Executor for IndexMergeReaderExecutor {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         let result = (|| {
             let memory = self.decode_context.expression().statement_memory();
-            memory.check().map_err(ExecError::from)?;
             if !self.started {
                 self.start_workers()?;
             }
             req.reset();
             loop {
+                // Go's table tasks charge memory in `Consume`, which panics
+                // on a kill; the task just executed here was charged.
                 memory.check().map_err(ExecError::from)?;
                 if let Some(task) = self.current.as_mut() {
                     let count = (task.rows.len() - task.cursor)

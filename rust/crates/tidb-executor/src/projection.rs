@@ -23,7 +23,7 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_expr::evaluator::{EvaluatorError, EvaluatorProgram, EvaluatorSuite};
@@ -81,22 +81,25 @@ struct ProjectionInput {
     target_worker: usize,
 }
 
-/// Go `projectionOutput`: the chunk a worker evaluates into, shared with the
-/// parent, which takes it once `done` reports.
+/// Go `projectionOutput`'s `done chan error`, which the parent waits on in
+/// fetch order. Go's `chk` field travels with it: the worker (or, at the
+/// end, the fetcher) sends the chunk through `done`, so the one goroutine
+/// using it owns it, and the parent takes it from there.
 struct ProjectionOutput {
-    chk: Mutex<Chunk>,
-    /// Go `done chan error` (capacity one).
-    done: (Sender<Result<(), ExecError>>, Receiver<Result<(), ExecError>>),
+    done: (Sender<Result<Chunk, ExecError>>, Receiver<Result<Chunk, ExecError>>),
 }
 
 impl ProjectionOutput {
-    fn new(chk: Chunk) -> Arc<Self> {
-        Arc::new(Self { chk: Mutex::new(chk), done: bounded(1) })
+    fn new() -> Arc<Self> {
+        Arc::new(Self { done: bounded(1) })
     }
+}
 
-    fn chk(&self) -> MutexGuard<'_, Chunk> {
-        self.chk.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+/// A free Go `projectionOutput`: its `done` and its chunk, on the
+/// fetcher's and the workers' `outputCh`.
+struct OutputSlot {
+    output: Arc<ProjectionOutput>,
+    chk: Chunk,
 }
 
 /// Go `prepare`'s channels and goroutines: the parent reads `output_ch`
@@ -110,9 +113,9 @@ struct ParallelProjection {
     /// Go `e.fetcher.inputCh`.
     fetcher_input_ch: (Sender<ProjectionInput>, Receiver<ProjectionInput>),
     /// Go `e.fetcher.outputCh`.
-    fetcher_output_ch: (Sender<Arc<ProjectionOutput>>, Receiver<Arc<ProjectionOutput>>),
+    fetcher_output_ch: (Sender<OutputSlot>, Receiver<OutputSlot>),
     /// Each worker's Go `inputCh` and `outputCh`.
-    worker_chs: Vec<(Receiver<ProjectionInput>, Receiver<Arc<ProjectionOutput>>)>,
+    worker_chs: Vec<(Receiver<ProjectionInput>, Receiver<OutputSlot>)>,
     /// Go `e.wg`.
     threads: Vec<std::thread::JoinHandle<()>>,
     /// The child while the fetcher owns it (Go's fetcher goroutine calls
@@ -286,9 +289,9 @@ impl ParallelProjection {
                 consume(tracker, -item.chk.memory_usage());
             }
         };
-        let drain_outputs = |ch: &Receiver<Arc<ProjectionOutput>>| {
+        let drain_outputs = |ch: &Receiver<OutputSlot>| {
             while let Ok(item) = ch.try_recv() {
-                consume(tracker, -item.chk().memory_usage());
+                consume(tracker, -item.chk.memory_usage());
             }
         };
         // clear fetcher
@@ -318,17 +321,14 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
             return Ok(());
         };
         let fetcher_output_ch = parallel.fetcher_output_ch.0.clone();
-        if let Ok(err) = output.done.1.recv() {
-            err?;
-        }
-        let m_size = {
-            let mut chk = output.chk();
-            let m_size = chk.memory_usage();
-            req.swap_columns(&mut chk);
-            chk.memory_usage() - m_size
+        let Ok(chk) = output.done.1.recv() else {
+            return Ok(());
         };
-        self.consume(m_size);
-        let _ = fetcher_output_ch.send(output);
+        let mut chk = chk?;
+        let m_size = chk.memory_usage();
+        req.swap_columns(&mut chk);
+        self.consume(chk.memory_usage() - m_size);
+        let _ = fetcher_output_ch.send(OutputSlot { output, chk });
         Ok(())
     }
 
@@ -339,12 +339,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
         let (finish_tx, finish_rx) = bounded::<()>(0);
         let output_ch = bounded::<Arc<ProjectionOutput>>(num_workers);
         let fetcher_input_ch = bounded::<ProjectionInput>(num_workers);
-        let fetcher_output_ch = bounded::<Arc<ProjectionOutput>>(num_workers);
+        let fetcher_output_ch = bounded::<OutputSlot>(num_workers);
         let mut worker_chs = Vec::with_capacity(num_workers);
         let mut worker_txs = Vec::with_capacity(num_workers);
         for i in 0..num_workers {
             let input_ch = bounded::<ProjectionInput>(1);
-            let output_ch = bounded::<Arc<ProjectionOutput>>(1);
+            let output_ch = bounded::<OutputSlot>(1);
             worker_txs.push((input_ch.0, output_ch.0));
             worker_chs.push((input_ch.1, output_ch.1));
 
@@ -359,7 +359,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
             self.consume(output_chk.memory_usage());
             fetcher_output_ch
                 .0
-                .send(ProjectionOutput::new(output_chk))
+                .send(OutputSlot { output: ProjectionOutput::new(), chk: output_chk })
                 .expect("the fetcher's output channel holds every worker's output");
         }
 
@@ -429,9 +429,9 @@ struct ProjectionInputFetcher {
     global_finish_ch: Receiver<()>,
     global_output_ch: Sender<Arc<ProjectionOutput>>,
     input_ch: Receiver<ProjectionInput>,
-    output_ch: Receiver<Arc<ProjectionOutput>>,
+    output_ch: Receiver<OutputSlot>,
     /// Each worker's Go `inputCh` and `outputCh`, sending ends.
-    worker_chs: Vec<(Sender<ProjectionInput>, Sender<Arc<ProjectionOutput>>)>,
+    worker_chs: Vec<(Sender<ProjectionInput>, Sender<OutputSlot>)>,
 }
 
 impl ProjectionInputFetcher {
@@ -461,13 +461,13 @@ impl ProjectionInputFetcher {
             };
             let target_worker = input.target_worker;
 
-            let Some(output) = read_projection(&self.output_ch, &self.global_finish_ch) else {
+            let Some(slot) = read_projection(&self.output_ch, &self.global_finish_ch) else {
                 consume(self.mem_tracker.as_ref(), -input.chk.memory_usage());
                 return;
             };
-            *current_output = Some(Arc::clone(&output));
+            *current_output = Some(Arc::clone(&slot.output));
 
-            if self.global_output_ch.send(Arc::clone(&output)).is_err() {
+            if self.global_output_ch.send(Arc::clone(&slot.output)).is_err() {
                 return;
             }
 
@@ -480,13 +480,13 @@ impl ProjectionInputFetcher {
             let err = child.next(&mut input.chk);
             consume(self.mem_tracker.as_ref(), input.chk.memory_usage() - m_size);
             if err.is_err() || input.chk.num_rows() == 0 {
-                let _ = output.done.0.send(err);
+                let _ = slot.output.done.0.send(err.map(|()| slot.chk));
                 consume(self.mem_tracker.as_ref(), -input.chk.memory_usage());
                 return;
             }
 
             let (input_ch, output_ch) = &self.worker_chs[target_worker];
-            if input_ch.send(input).is_err() || output_ch.send(output).is_err() {
+            if input_ch.send(input).is_err() || output_ch.send(slot).is_err() {
                 return;
             }
             *current_output = None;
@@ -503,7 +503,7 @@ struct ProjectionWorker<C> {
     global_finish_ch: Receiver<()>,
     input_give_back_ch: Sender<ProjectionInput>,
     input_ch: Receiver<ProjectionInput>,
-    output_ch: Receiver<Arc<ProjectionOutput>>,
+    output_ch: Receiver<OutputSlot>,
 }
 
 impl<C: Columns + Send + Sync> ProjectionWorker<C> {
@@ -524,13 +524,12 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
             let Some(mut input) = read_projection(&self.input_ch, &self.global_finish_ch) else {
                 return;
             };
-            let Some(output) = read_projection(&self.output_ch, &self.global_finish_ch) else {
+            let Some(OutputSlot { output, mut chk }) = read_projection(&self.output_ch, &self.global_finish_ch) else {
                 return;
             };
             *current_output = Some(Arc::clone(&output));
 
             let err = {
-                let mut chk = output.chk();
                 let m_size = chk.memory_usage() + input.chk.memory_usage();
                 let err = suite.run(&self.ctx, &mut input.chk, &mut chk);
                 consume(self.mem_tracker.as_ref(), chk.memory_usage() + input.chk.memory_usage() - m_size);
@@ -543,7 +542,7 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
                 EvaluatorError::Chunk(message) => ExecError::internal(message),
             });
             let failed = err.is_err();
-            let _ = output.done.0.send(err);
+            let _ = output.done.0.send(err.map(|()| chk));
             *current_output = None;
 
             if failed {

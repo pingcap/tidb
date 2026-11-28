@@ -98,6 +98,15 @@ impl InboxHandle {
         *self.0.lock().unwrap() = Inbox::default();
     }
 
+    fn receiver_ends(&self, finish: &FinishFlag) -> ReceiverEnds {
+        let inbox = self.0.lock().unwrap();
+        ReceiverEnds {
+            incoming: inbox.incoming.clone(),
+            holder: inbox.holder.clone(),
+            finished: finish.receiver(),
+        }
+    }
+
     fn recycle(&self, chunk: Chunk) {
         let holder = self.0.lock().unwrap().holder.clone();
         let _ = holder.send(chunk);
@@ -112,14 +121,6 @@ impl InboxHandle {
         }
     }
 
-    fn receive(&self, finish: &FinishFlag) -> Option<Chunk> {
-        let incoming = self.0.lock().unwrap().incoming.clone();
-        let closed = finish.receiver();
-        select_biased! {
-            recv(closed) -> _ => None,
-            recv(incoming) -> chunk => chunk.ok(),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -165,6 +166,17 @@ pub struct ShuffleReceiver {
     finish: FinishFlag,
     executed: bool,
     inbox: InboxHandle,
+    /// Go's `inputCh`, `inputHolderCh` and `finishCh`, read directly by
+    /// `Next`: taken at `Open`, after `ShuffleExec.Open` made this run's
+    /// channels.
+    ends: Option<ReceiverEnds>,
+}
+
+/// One run's channel ends of a receiver.
+struct ReceiverEnds {
+    incoming: Receiver<Chunk>,
+    holder: Sender<Chunk>,
+    finished: Receiver<()>,
 }
 
 impl ShuffleReceiver {
@@ -178,6 +190,7 @@ impl ShuffleReceiver {
             finish,
             executed: false,
             inbox,
+            ends: None,
         }
     }
 }
@@ -186,6 +199,7 @@ impl Executor for ShuffleReceiver {
     /// Go `shuffleReceiver.Open` (`shuffle.go:361`).
     fn open(&mut self) -> Result<(), ExecError> {
         self.executed = false;
+        self.ends = Some(self.inbox.receiver_ends(&self.finish));
         Ok(())
     }
 
@@ -195,7 +209,15 @@ impl Executor for ShuffleReceiver {
         if self.executed {
             return Ok(());
         }
-        match self.inbox.receive(&self.finish) {
+        let ends = match &self.ends {
+            Some(ends) => ends,
+            None => self.ends.insert(self.inbox.receiver_ends(&self.finish)),
+        };
+        let result = select_biased! {
+            recv(ends.finished) -> _ => None,
+            recv(ends.incoming) -> chunk => chunk.ok(),
+        };
+        match result {
             None => self.executed = true,
             Some(mut result) => {
                 if result.num_rows() == 0 {
@@ -203,7 +225,7 @@ impl Executor for ShuffleReceiver {
                     return Ok(());
                 }
                 req.swap_columns(&mut result);
-                self.inbox.recycle(result);
+                let _ = ends.holder.send(result);
             }
         }
         Ok(())
@@ -526,7 +548,8 @@ pub struct ShuffleExec<C: Columns> {
 
     finish: FinishFlag,
     output: Option<Receiver<ShuffleOutput>>,
-    ctx: Arc<Mutex<C>>,
+    /// Go's session context, shared by the splitter goroutines.
+    ctx: Arc<C>,
     source_threads: Vec<JoinHandle<(Box<dyn Executor>, Box<dyn PartitionSplitter<C>>)>>,
     worker_threads: Vec<JoinHandle<ShuffleWorker>>,
     #[cfg(test)]
@@ -581,7 +604,7 @@ impl<C: Columns> ShuffleExec<C> {
             data_sources,
             finish,
             output: None,
-            ctx: Arc::new(Mutex::new(ctx)),
+            ctx: Arc::new(ctx),
             source_threads: Vec::new(),
             worker_threads: Vec::new(),
             #[cfg(test)]
@@ -619,7 +642,7 @@ impl<C: Columns> ShuffleExec<C> {
     }
 }
 
-impl<C: Columns + Send + 'static> ShuffleExec<C> {
+impl<C: Columns + Send + Sync + 'static> ShuffleExec<C> {
     #[cfg(test)]
     fn check_thread_spawn(&mut self) -> std::io::Result<()> {
         if let Some(remaining) = &mut self.fail_spawn_after {
@@ -766,7 +789,7 @@ impl<C: Columns> Drop for ShuffleExec<C> {
 fn fetch_data_and_split<C: Columns>(
     source: &mut dyn Executor,
     splitter: &mut dyn PartitionSplitter<C>,
-    ctx: &Mutex<C>,
+    ctx: &C,
     inboxes: &[InboxHandle],
     finish: &FinishFlag,
     output: &Sender<ShuffleOutput>,
@@ -782,10 +805,8 @@ fn fetch_data_and_split<C: Columns>(
         if chk.num_rows() == 0 {
             break;
         }
-        // Columns permits non-Sync evaluation contexts. Share the same context
-        // and serialize evaluation rather than cloning session warning state.
         let split = splitter.split(
-            &*ctx.lock().unwrap_or_else(|e| e.into_inner()),
+            ctx,
             &chk,
             &mut worker_indices,
         );
@@ -819,7 +840,7 @@ fn fetch_data_and_split<C: Columns>(
     }
 }
 
-impl<C: Columns + Send + 'static> Executor for ShuffleExec<C> {
+impl<C: Columns + Send + Sync + 'static> Executor for ShuffleExec<C> {
     /// Go `ShuffleExec.Open` (`shuffle.go:113`).
     fn open(&mut self) -> Result<(), ExecError> {
         for source in &mut self.data_sources {

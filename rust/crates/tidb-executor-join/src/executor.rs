@@ -619,7 +619,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV2Executor
             return Err(ExecError::internal("V2 Next before Open"));
         }
         let result = recover_worker_panic(|| {
-            self.memory.check()?;
             loop {
                 if self.probe.is_none() {
                     self.prepare(output.required_rows())?;

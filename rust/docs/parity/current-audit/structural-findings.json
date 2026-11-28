@@ -2,8 +2,8 @@
   "date": "2026-11-23",
   "scope": "Where the Rust rewrite's structure still differs from the Go owner it ports, from the 2026-11-23 symbol-level re-audit (method in structural-audit-2026-11-23.md).",
   "counts": {
-    "unresolved": 8,
-    "open": 8,
+    "unresolved": 3,
+    "open": 3,
     "partial": 0
   },
   "findings": [
@@ -11,36 +11,15 @@
       "id": "T26",
       "status": "open",
       "area": "Executor, DML and expressions",
-      "gap": "An executor's child sits behind `Arc<Mutex<Box<dyn Executor>>>` and every `Next` locks it: `HashAggExec.child` (the serial path too), `UnionExec.children`, `ParallelNestedLoopApplyExec.outer_exec`, `MinMaxRecomputeSingleRowWorker.exec`, `ProbeFetcher.source`, the index-join inner `IndexLookupSource` (`IndexLookUpJoin`, `IndexNestedLoopHashJoin`, `HashJoinInnerWorker`), `SharedShuffleReceiver.receiver`. Go hands the executor to one goroutine at a time and never locks it; the owner moves it to the worker and takes it back after the wait.",
-      "go_owner": "`executor.HashAggExec`, `unionexec.UnionExec`, `executor.ParallelNestedLoopApplyExec`, `join.IndexLookUpJoin`, `executor.ShuffleExec`"
-    },
-    {
-      "id": "T27",
-      "status": "open",
-      "area": "Executor, DML and expressions",
-      "gap": "Chunks passed between threads live inside a `Mutex`: `ProjectionOutput.chk` (Go sends `*chunk.Chunk` through `inputCh`/`outputCh`; the receiver owns it), `StmtContextData.result_write_chunk`.",
-      "go_owner": "`executor.projectionOutput`, `executor.projectionInput`"
+      "gap": "A parallel apply's inner workers read each outer row through `outer_list` under a lock (`RowPtr` into the shared list). Go's outer worker alone owns `outerList` and sends the row itself (`outerRow{row: chunk.Row}`).",
+      "go_owner": "`executor.ParallelNestedLoopApplyExec.outerWorker`"
     },
     {
       "id": "T28",
       "status": "open",
       "area": "Executor, DML and expressions",
-      "gap": "`CorrelatedColumn.data` is `Arc<RwLock<Datum>>`, locked on every set and every evaluation. Go's is `*types.Datum`; a parallel apply gives each worker its own inner plan and correlated columns (`ParallelNestedLoopApplyExec.corCols[i]`).",
-      "go_owner": "`expression.CorrelatedColumn`, `executor.ParallelNestedLoopApplyExec`"
-    },
-    {
-      "id": "T29",
-      "status": "open",
-      "area": "Executor, DML and expressions",
-      "gap": "A column aliased between chunks (`MakeRef`, `SwapColumn`, a projection's column evaluator) becomes `ColumnSlot::Shared(Arc<SharedOwner { RwLock<Column> }>)`, read-locked on every access. Go shares the `*Column` pointer.",
-      "go_owner": "`chunk.Chunk.MakeRef`, `chunk.Column`"
-    },
-    {
-      "id": "T30",
-      "status": "open",
-      "area": "Executor, DML and expressions",
-      "gap": "Session-owned statement fields sit behind `Arc<Mutex<_>>` in `StmtContextData` / `StmtSessionVars` and are locked per row: `last_insert_id`, `current_insert_values`, `row_id_shards`, `retry_auto_ids`, `reserved_row_id_alloc`, `rand_seeded`, `table_runtime_statistics`, `block_as_names`, `telemetry_info`, `skip_plan_cache_reason`. Go keeps them as plain `StatementContext` / `SessionVars` fields; its `mu` guards warnings and the row counters only.",
-      "go_owner": "`stmtctx.StatementContext`, `variable.SessionVars`"
+      "gap": "Go shares a pointer that one goroutine at a time uses; the Rust ports share the same object and need interior mutability for it: `CorrelatedColumn.data` (`Arc<RwLock<Datum>>`), an aliased chunk column (`ColumnSlot::Shared`, `RwLock<Column>`), `StmtContextData`'s per-statement fields (`last_insert_id`, `current_insert_values`, `row_id_shards`, `retry_auto_ids`, `reserved_row_id_alloc`, `rand_seeded`, `result_write_chunk`, ...), the shuffle receiver the planner stub and the worker tree both hold, the MV recompute worker slots. The structure is Go's; a scalar field can take an atomic, the rest a lock, unless the single-goroutine discipline is expressed with `unsafe`.",
+      "go_owner": "`expression.CorrelatedColumn`, `chunk.Chunk.MakeRef`, `stmtctx.StatementContext`, `executor.shuffleReceiver`, `mvdeltamergeagg.MinMaxRecomputeSingleRowWorker`"
     },
     {
       "id": "T31",
@@ -48,23 +27,9 @@
       "area": "Executor, DML and expressions",
       "gap": "Each staged write takes two locks, `MutationBuffer.state` and then the bound native access, which locks `SessionTransactionState`. Each snapshot read locks `ClusterTableStorage.snapshot: Arc<Mutex<dyn ClusterSnapshot>>`. Go writes to the transaction's MemDB (one RWMutex, skipped while one goroutine owns it) and reads through the transaction's snapshot pointer.",
       "go_owner": "`driver/txn.tikvTxn`, client-go `unionstore.MemDB`, `txnsnapshot.KVSnapshot`"
-    },
-    {
-      "id": "T32",
-      "status": "open",
-      "area": "Executor, DML and expressions",
-      "gap": "Statement kill checks Go does not make: an up-front `memory.check()` in `ExpandExec.Next` and in each loop turn of `IndexMergeReaderExecutor.Next`. Go checks in `exec.Next` (`HandleSQLKillerSignal`, before and after) and inside `Tracker.Consume`; a check right after a `Consume` is the port of the latter and stays.",
-      "go_owner": "`exec.Next`, `memory.Tracker.Consume`"
-    },
-    {
-      "id": "T33",
-      "status": "open",
-      "area": "Executor, DML and expressions",
-      "gap": "`ShuffleExec` serializes every splitter's evaluation behind one `Arc<Mutex<C>>` evaluation context. Go's splitter goroutines evaluate concurrently.",
-      "go_owner": "`executor.ShuffleExec`, `executor.partitionHashSplitter`"
     }
   ],
-  "unresolved": 8,
-  "open": 8,
+  "unresolved": 3,
+  "open": 3,
   "partial": 0
 }

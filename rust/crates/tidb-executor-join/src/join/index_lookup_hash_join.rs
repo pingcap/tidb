@@ -31,7 +31,6 @@ use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
@@ -70,7 +69,7 @@ pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     outer_child: Option<Box<dyn Executor>>,
     outer_worker: Option<JoinHandle<Box<dyn Executor>>>,
     inner_workers: Vec<JoinHandle<()>>,
-    source: Arc<Mutex<IndexLookupSource>>,
+    source: Arc<IndexLookupSource>,
     shared: Arc<IndexTaskShared<C>>,
     outer_filter: Vec<Expression>,
     outer_not_null: Vec<usize>,
@@ -129,7 +128,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             outer_child: Some(parts.outer),
             outer_worker: None,
             inner_workers: Vec::new(),
-            source: Arc::new(Mutex::new(parts.source)),
+            source: Arc::new(parts.source),
             shared: parts.shared,
             outer_filter: parts.outer_filter,
             outer_not_null: parts.outer_not_null,
@@ -348,7 +347,7 @@ impl<C: Columns> HashJoinOuterWorker<C> {
 /// Go `indexHashJoinInnerWorker`.
 struct HashJoinInnerWorker<C: Columns> {
     shared: Arc<IndexTaskShared<C>>,
-    source: Arc<Mutex<IndexLookupSource>>,
+    source: Arc<IndexLookupSource>,
     finished: Arc<AtomicBool>,
     joiner: Box<dyn Joiner>,
     outer_hash: HashKeys,
@@ -720,7 +719,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
         }
         self.prepared = false;
         let closed = if self.shared.inner_opened.swap(false, Ordering::SeqCst) {
-            self.source.lock().unwrap().close()
+            self.source.close()
         } else {
             Ok(())
         };

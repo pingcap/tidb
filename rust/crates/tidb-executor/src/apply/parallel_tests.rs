@@ -302,17 +302,17 @@ fn native_parallel_apply_unordered_results_and_shared_cache_retire() {
 fn native_parallel_apply_early_close_joins_full_output_queues_and_reopens() {
     let (mut executor, opens, closes) = fixture(true, true, 100, 0, None);
     for _ in 0..3 {
-        let mut input = lock(&executor.outer_exec).new_chunk();
+        let mut input = executor.outer_exec.as_ref().unwrap().new_chunk();
         for n in [1, 2, 3, 4] {
             input.append_datum(0, &Datum::Int(n));
         }
         // Replenish the reusable source fixture, just as a storage Open does.
         let feed = Arc::new(Mutex::new((Some(input), false)));
-        let schema = lock(&executor.outer_exec).schema().clone();
-        *lock(&executor.outer_exec) = Box::new(WorkerOuter::new(
+        let schema = executor.outer_exec.as_ref().unwrap().schema().clone();
+        executor.outer_exec = Some(Box::new(WorkerOuter::new(
             ExecutorMeta::new(schema.clone(), 1, 1, 4),
             feed,
-        ));
+        )));
         executor.open().unwrap();
         executor.next(&mut executor.new_chunk()).unwrap();
         executor.close().unwrap();

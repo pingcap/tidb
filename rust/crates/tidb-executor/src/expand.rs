@@ -82,7 +82,8 @@ impl<C: Columns + Send> Executor for ExpandExec<C> {
         if self.done || self.levels.is_empty() {
             return Ok(());
         }
-        self.memory.check()?;
+        // The kill check before the call is `exec.Next`'s; the one after the
+        // charge below stands for Go's `memTracker.Consume`.
         if self.level >= self.levels.len() {
             self.input
                 .set_required_rows(req.required_rows() as isize, self.meta.max_chunk_size());
