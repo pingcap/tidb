@@ -11409,6 +11409,7 @@ dependencies = [
  "tidb-deadlockhistory",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-jemalloc",
  "tidb-kv",

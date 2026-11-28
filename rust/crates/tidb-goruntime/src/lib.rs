@@ -27,6 +27,7 @@ pub mod go_heap;
 pub mod go_hex;
 pub mod go_pdqsort;
 pub mod worker_pool;
+pub mod wait_group;
 pub mod go_runtime;
 pub mod go_strconv;
 mod go_string;

@@ -92,7 +92,34 @@ pub struct SessionTransactionOptions {
     /// `prepareTxn`): the source every request of the transaction carries.
     /// `None` leaves the client's.
     pub request_source: Option<tidb_txnkv::RequestSource>,
+    /// Go `kv.BackgroundGoroutineLifecycleHooks`, set at activation
+    /// (`baseTxnContextProvider.ActivateTxn`): the session's commit wait
+    /// group counts every background secondary-commit goroutine.
+    pub background_goroutine_lifecycle_hooks: Option<BackgroundGoroutineLifecycleHooks>,
 }
+
+/// Go `kv.BackgroundGoroutineLifecycleHooks`' `transaction.LifecycleHooks`.
+/// Equal when they are the same hooks.
+#[derive(Clone)]
+pub struct BackgroundGoroutineLifecycleHooks(pub tikv_client::transaction::LifecycleHooks);
+
+impl std::fmt::Debug for BackgroundGoroutineLifecycleHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackgroundGoroutineLifecycleHooks")
+    }
+}
+
+impl PartialEq for BackgroundGoroutineLifecycleHooks {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0.pre, &other.0.pre) {
+            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for BackgroundGoroutineLifecycleHooks {}
 
 /// Go `kv.CommitTSUpperBoundCheck`'s `func(commitTS uint64) bool`: a commit
 /// ts it refuses fails the commit.
@@ -164,6 +191,23 @@ impl SessionTransactionOptions {
         if let Some(context) = self.kv_context {
             transaction.set_statement_kv_context(context);
         }
+        if let Some(hooks) = self.background_goroutine_lifecycle_hooks {
+            transaction.set_background_goroutine_lifecycle_hooks(hooks.0);
+        }
+    }
+
+    /// Go `txn.SetOption(kv.BackgroundGoroutineLifecycleHooks, ...)` over the
+    /// session's commit wait group (`GetCommitWaitGroup`).
+    #[must_use]
+    pub fn with_commit_wait_group(mut self, group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>) -> Self {
+        let (pre, post) = (std::sync::Arc::clone(group), std::sync::Arc::clone(group));
+        self.background_goroutine_lifecycle_hooks = Some(BackgroundGoroutineLifecycleHooks(
+            tikv_client::transaction::LifecycleHooks {
+                pre: Some(std::sync::Arc::new(move || pre.add(1))),
+                post: Some(std::sync::Arc::new(move || post.done())),
+            },
+        ));
+        self
     }
 
     /// The source every request of the transaction carries.
@@ -291,6 +335,7 @@ impl From<CommitProtocol> for SessionTransactionOptions {
             kill_signal: None,
             commit_ts_upper_bound_check: None,
             request_source: None,
+            background_goroutine_lifecycle_hooks: None,
         }
     }
 }

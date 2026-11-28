@@ -406,6 +406,9 @@ pub struct Session {
     /// The chunk an executor took from `chunk_alloc` for the connection to
     /// write the statement's result through (Go `ExplainExec`'s record set).
     result_write_chunk: std::sync::Arc<std::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>,
+    /// Go `session.commitWaitGroup` (`GetCommitWaitGroup`): the background
+    /// secondary-commit goroutines of this session's transactions.
+    commit_wait_group: std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>,
     /// Whether a connection writes this session's results (Go `clientConn`'s
     /// `writeChunks`); an in-process caller reads them unpooled, as Go's
     /// testkit `rs.NewChunk(nil)` does.
@@ -1042,6 +1045,7 @@ impl Session {
             statement_chunk_pool: std::sync::Arc::default(),
             chunk_pool_valid: std::sync::Arc::default(),
             result_write_chunk: std::sync::Arc::default(),
+            commit_wait_group: std::sync::Arc::default(),
             connection_writes_results: false,
             chunk_alloc_failed: false,
             nested_chunk_alloc: false,
@@ -3057,6 +3061,13 @@ impl Session {
     /// allocator.
     pub fn attach_client_conn_writer(&mut self) {
         self.connection_writes_results = true;
+    }
+
+    /// Go `GetCommitWaitGroup`: the wait group for async commit and
+    /// secondary lock cleanup background goroutines.
+    #[must_use]
+    pub fn commit_wait_group(&self) -> &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup> {
+        &self.commit_wait_group
     }
 
     /// The chunk an executor of the current statement took for its result's

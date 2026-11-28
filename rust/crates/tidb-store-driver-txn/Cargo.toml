@@ -33,6 +33,7 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-deadlockhistory = { path = "../tidb-deadlockhistory" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-kv = { path = "../tidb-kv" }
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-rowcodec = { path = "../tidb-rowcodec" }

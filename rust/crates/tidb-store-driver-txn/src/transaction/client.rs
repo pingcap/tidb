@@ -374,6 +374,13 @@ impl<S: PdClient> TikvTxn<S> {
             .inner_mut()
             .set_assertion_level(level);
     }
+    /// Go `KVTxn.SetBackgroundGoroutineLifecycleHooks`.
+    pub fn set_background_goroutine_lifecycle_hooks(&mut self, hooks: tikv_client::transaction::LifecycleHooks) {
+        self.engine
+            .transaction_mut()
+            .inner_mut()
+            .set_background_task_lifecycle_hooks(hooks);
+    }
     /// Go `KVTxn.SetVars(sessVars.KVVars)`: the backoff knobs the client's
     /// lock-fast and weighted backoffs read, and the session's kill signal
     /// and handler (a transaction no session owns keeps its own signal).

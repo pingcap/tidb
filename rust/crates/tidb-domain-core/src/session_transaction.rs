@@ -130,6 +130,7 @@ pub fn options_from_values(
         kill_signal: None,
         commit_ts_upper_bound_check: None,
         request_source: None,
+        background_goroutine_lifecycle_hooks: None,
     }
 }
 

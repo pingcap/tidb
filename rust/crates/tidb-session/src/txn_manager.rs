@@ -422,6 +422,7 @@ impl TxnManager {
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
             .with_kill_signal(session.kv_kill_signal())
+            .with_commit_wait_group(session.commit_wait_group())
     }
 
     /// Ends the explicit transaction's hold on the slot (its commit or
@@ -617,6 +618,7 @@ impl TxnManager {
             .with_guarantee_linearizability(session.guarantee_linearizability())
             .with_low_resolution_tso(session.vars().use_low_resolution_tso())
             .with_kill_signal(session.kv_kill_signal())
+            .with_commit_wait_group(session.commit_wait_group())
     }
 
     /// Go `LazyTxn`'s activation sets `kv.SizeLimits` from the session's

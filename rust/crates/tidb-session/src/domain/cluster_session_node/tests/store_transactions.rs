@@ -175,6 +175,7 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
             kill_signal: None,
             commit_ts_upper_bound_check: None,
             request_source: None,
+            background_goroutine_lifecycle_hooks: None,
         };
         let pending = transactions
             .prepare_autocommit_txn("default", pessimistic, false, false, None, options)

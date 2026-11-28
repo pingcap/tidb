@@ -32,7 +32,15 @@ fn create(tk: &mut TestKit, sql: &str) {
 /// Go `h.DumpStatsDeltaToKV(true)`, `analyze table`, then `h.Update`: a late
 /// delta flush would raise the modify count and fall back to pseudo stats,
 /// which disables pruning.
+///
+/// ANALYZE reads committed data only (unistore's analyze handler checks no
+/// locks), so the INSERT's background secondary commit must have landed
+/// first. Go's test relies on its slower path to ANALYZE for that: with
+/// client-go's `tikvclient/beforeCommitSecondaries` delaying the
+/// secondaries, Go's own run sees `count = 0` and the pseudo plan. The
+/// session's commit wait group (Go `GetCommitWaitGroup`) is that order.
 fn analyze(tk: &mut TestKit, table: &str) {
+    tk.session().commit_wait_group().wait();
     tk.must_exec(&format!("flush stats_delta test.{table}"));
     tk.must_exec(&format!("analyze table {table}"));
     tk.session().update_stats_cache().unwrap();
