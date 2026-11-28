@@ -25,6 +25,8 @@ use tidb_proto::KvrpcOp;
 use tidb_unistore_lockstore::{Hint, MemStore};
 use tidb_unistore_mvcc::{encode_extra_txn_status_key, DbUserMeta, Lock};
 
+use tidb_unistore_kverrors::KvError;
+
 use crate::mvcc_store::MemEngine;
 
 /// Go `writeBatch` (`write.go`): what one request writes, applied by
@@ -112,7 +114,8 @@ pub(crate) type LockEntry = (Vec<u8>, Option<Vec<u8>>);
 /// requester's `wg`.
 struct Job<T> {
     entries: Vec<T>,
-    done: mpsc::SyncSender<()>,
+    /// The batch's `err`, then its `wg.Done()`.
+    done: mpsc::SyncSender<Result<(), String>>,
 }
 
 /// Go `dbWriter`: the channels to its two workers (Go `Open`), closed when
@@ -149,7 +152,7 @@ impl DbWriter {
                             }
                         }
                     }
-                    finish(group);
+                    finish(group.into_iter().map(|job| (job, Ok(()))));
                 }
             })
             .expect("spawn the unistore db writer");
@@ -158,20 +161,38 @@ impl DbWriter {
             .spawn(move || {
                 // Go `writeLockWorker.run`: one hint over the group.
                 while let Some(group) = drain(&lock_rx) {
+                    let mut results = Vec::with_capacity(group.len());
                     {
                         let mut writer = lock_store.writer();
                         let mut hint = Hint::new();
                         for job in &group {
+                            let mut result = Ok(());
                             for (key, value) in &job.entries {
                                 match value {
-                                    Some(value) => writer.put_with_hint(key, value, &mut hint),
+                                    Some(value) => {
+                                        // Make sure it fits into an arena block.
+                                        // (Go's `break` leaves the switch only:
+                                        // the batch's other entries are written.)
+                                        let max = writer.max_entry_size();
+                                        if key.len() + value.len() > max {
+                                            result = Err(format!(
+                                                "unistore lock entry too big {} > {max}",
+                                                key.len() + value.len()
+                                            ));
+                                            continue;
+                                        }
+                                        writer.put_with_hint(key, value, &mut hint);
+                                    }
                                     // "Ignore if the key doesn't exist".
-                                    None => writer.delete_with_hint(key, &mut hint),
-                                };
+                                    None => {
+                                        writer.delete_with_hint(key, &mut hint);
+                                    }
+                                }
                             }
+                            results.push(result);
                         }
                     }
-                    finish(group);
+                    finish(group.into_iter().zip(results));
                 }
             })
             .expect("spawn the unistore lock writer");
@@ -185,20 +206,22 @@ impl DbWriter {
     /// Go `dbWriter.Write`: the engine entries, then the lock entries -- "We
     /// must delete lock after commit succeed, or there will be
     /// inconsistency."
-    pub(crate) fn write(&self, batch: WriteBatch) {
+    pub(crate) fn write(&self, batch: WriteBatch) -> Result<(), KvError> {
         if !batch.db.is_empty() {
-            send_and_wait(self.db_ch.as_ref(), batch.db);
+            send_and_wait(self.db_ch.as_ref(), batch.db).map_err(KvError::Message)?;
         }
         if !batch.locks.is_empty() {
-            send_and_wait(self.lock_ch.as_ref(), batch.locks);
+            send_and_wait(self.lock_ch.as_ref(), batch.locks).map_err(KvError::Message)?;
         }
+        Ok(())
     }
 
     /// Go `deleteKeysInBatch`'s `writer.dbCh <- dbBatch; dbBatch.wg.Wait()`.
-    pub(crate) fn write_db(&self, entries: Vec<DbEntry>) {
+    pub(crate) fn write_db(&self, entries: Vec<DbEntry>) -> Result<(), KvError> {
         if !entries.is_empty() {
-            send_and_wait(self.db_ch.as_ref(), entries);
+            send_and_wait(self.db_ch.as_ref(), entries).map_err(KvError::Message)?;
         }
+        Ok(())
     }
 }
 
@@ -213,12 +236,12 @@ impl Drop for DbWriter {
     }
 }
 
-fn send_and_wait<T>(ch: Option<&mpsc::Sender<Job<T>>>, entries: Vec<T>) {
+fn send_and_wait<T>(ch: Option<&mpsc::Sender<Job<T>>>, entries: Vec<T>) -> Result<(), String> {
     let (done, wait) = mpsc::sync_channel(1);
     ch.expect("the writer is open")
         .send(Job { entries, done })
         .expect("the unistore writer is running");
-    wait.recv().expect("the unistore writer applied the batch");
+    wait.recv().expect("the unistore writer applied the batch")
 }
 
 /// Go's `case batch := <-w.batchCh` then `for range len(w.batchCh)`: the
@@ -232,9 +255,9 @@ fn drain<T>(rx: &mpsc::Receiver<Job<T>>) -> Option<Vec<Job<T>>> {
     Some(group)
 }
 
-/// Go `batch.wg.Done()` for each batch of the group.
-fn finish<T>(group: Vec<Job<T>>) {
-    for job in group {
-        let _ = job.done.send(());
+/// Go `batch.err = ...; batch.wg.Done()` for each batch of the group.
+fn finish<T>(group: impl Iterator<Item = (Job<T>, Result<(), String>)>) {
+    for (job, result) in group {
+        let _ = job.done.send(result);
     }
 }

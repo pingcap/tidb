@@ -409,7 +409,7 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
 
     // MustPessimisticRollback(pk, startTs, startTs) leaves the key free:
     // a fresh optimistic prewrite lands where the standing lock used to be.
-    store.pessimistic_rollback(&[pk_here.to_vec()], start_ts, start_ts);
+    store.pessimistic_rollback(&[pk_here.to_vec()], start_ts, start_ts).unwrap();
     let start_version = 44_u64;
     store
         .prewrite(&PrewriteReq {

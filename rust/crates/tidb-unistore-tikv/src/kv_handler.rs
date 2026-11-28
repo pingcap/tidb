@@ -893,18 +893,25 @@ impl KvHandler {
         req: &kvrpcpb::PessimisticRollbackRequest,
     ) -> kvrpcpb::PessimisticRollbackResponse {
         let req_ctx = region_checked!(self, req, kvrpcpb::PessimisticRollbackResponse);
-        if req.keys.is_empty() {
+        let rolled_back = if req.keys.is_empty() {
             self.store.pessimistic_rollback_with_scan_first(
                 req_ctx.raw_start(),
                 req_ctx.raw_end(),
                 req.start_version,
                 req.for_update_ts,
-            );
+            )
         } else {
             self.store
-                .pessimistic_rollback(&req.keys, req.start_version, req.for_update_ts);
+                .pessimistic_rollback(&req.keys, req.start_version, req.for_update_ts)
+        };
+        // Go `convertToPBErrors(err)`.
+        kvrpcpb::PessimisticRollbackResponse {
+            errors: rolled_back
+                .err()
+                .map(|err| vec![convert_to_key_error(&err)])
+                .unwrap_or_default(),
+            ..kvrpcpb::PessimisticRollbackResponse::default()
         }
-        kvrpcpb::PessimisticRollbackResponse::default()
     }
 
     /// Go `Server.KvTxnHeartBeat`.

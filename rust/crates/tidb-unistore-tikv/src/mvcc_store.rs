@@ -355,8 +355,8 @@ impl MvccStore {
     }
 
     /// Go `store.dbWriter.Write(batch)`.
-    fn write(&self, batch: WriteBatch) {
-        self.db_writer.write(batch);
+    fn write(&self, batch: WriteBatch) -> Result<(), KvError> {
+        self.db_writer.write(batch)
     }
 
     /// Whether any transaction still holds a lock in this store.
@@ -542,7 +542,7 @@ impl MvccStore {
             let lock = build_prewrite_lock(mutation, item.as_ref(), req)?;
             batch.commit(&mutation.key, &lock);
         }
-        self.write(batch);
+        self.write(batch)?;
         Ok(Some(min_commit_ts))
     }
 
@@ -639,7 +639,7 @@ impl MvccStore {
             let lock = build_prewrite_lock(mutation, item.as_ref(), &req)?;
             batch.prewrite(&mutation.key, &lock);
         }
-        self.write(batch);
+        self.write(batch)?;
         Ok(outcome)
     }
 
@@ -712,7 +712,7 @@ impl MvccStore {
             let lock = build_prewrite_lock(mutation, item.as_ref(), &dummy_prewrite_req)?;
             batch.prewrite(&mutation.key, &lock);
         }
-        self.write(batch);
+        self.write(batch)?;
         Ok(())
     }
 
@@ -806,14 +806,14 @@ impl MvccStore {
             is_pessimistic_txn = lock.hdr.for_update_ts > 0;
             batch.commit(&key, &lock);
         }
-        self.write(batch);
+        let written = self.write(batch);
         self.lock_waiter_manager
             .wake_up(start_ts, commit_ts, &hash_vals);
         if is_pessimistic_txn {
             self.deadlock_detector.clean_up(start_ts);
         }
         drop(latches);
-        Ok(())
+        written
     }
 
     /// Go `MVCCStore.updateLatestTS`.
@@ -936,7 +936,7 @@ impl MvccStore {
         for action in batch {
             write_batch.rollback(&action.key, action.delete_lock);
         }
-        self.write(write_batch);
+        self.write(write_batch)?;
         Ok(())
     }
 
@@ -978,9 +978,9 @@ impl MvccStore {
         }
         let mut batch = WriteBatch::new(start_ts, 0);
         batch.rollback(key, delete_lock);
-        self.write(batch);
+        let written = self.write(batch);
         self.lock_waiter_manager.wake_up(start_ts, 0, &hash_vals);
-        Ok(())
+        written
     }
 
     /// Go `rollbackKeyReadLock` with `currentTs == 0`, the `Rollback` call
@@ -1278,13 +1278,13 @@ impl MvccStore {
         raw_end: &[u8],
         start_ts: u64,
         for_update_ts: u64,
-    ) {
+    ) -> Result<(), KvError> {
         let keys: Vec<Vec<u8>> = self
             .scan_pessimistic_locks(raw_start, raw_end, start_ts, for_update_ts)
             .into_iter()
             .map(|lock| lock.key)
             .collect();
-        self.pessimistic_rollback(&keys, start_ts, for_update_ts);
+        self.pessimistic_rollback(&keys, start_ts, for_update_ts)
     }
 
     /// Go `MVCCStore.ReadBufferFromLock`: a pipelined transaction's own
@@ -1390,7 +1390,7 @@ impl MvccStore {
                 batch.delete_version(key, version + 1);
             }
             let _latches = self.latches.acquire(&hash_vals_of(&keys));
-            self.db_writer.write_db(batch.db);
+            self.db_writer.write_db(batch.db)?;
         }
         Ok(())
     }
@@ -2023,7 +2023,7 @@ impl MvccStore {
                         // Go `batch.PessimisticRollback` (`write.go:284`):
                         // the lock dies, nothing else is written.
                         batch.pessimistic_rollback(&req.primary_key);
-                        self.write(batch);
+                        self.write(batch)?;
                         return Ok(TxnStatus {
                             commit_ts: 0,
                             action: KvrpcTxnAction::TtlExpirePessimisticRollback,
@@ -2031,7 +2031,7 @@ impl MvccStore {
                         });
                     }
                     batch.rollback(&req.primary_key, true);
-                    self.write(batch);
+                    self.write(batch)?;
                     return Ok(TxnStatus {
                         commit_ts: 0,
                         action: KvrpcTxnAction::TtlExpireRollback,
@@ -2052,7 +2052,7 @@ impl MvccStore {
                         // Go persists through `batch.PessimisticLock`, which
                         // is a lock-store overwrite (`write.go:280`).
                         batch.pessimistic_lock(&req.primary_key, &lock);
-                        self.write(batch);
+                        self.write(batch)?;
                     }
                 }
                 return Ok(TxnStatus {
@@ -2096,7 +2096,7 @@ impl MvccStore {
             // Go `batch.Rollback(key, false)`: the tombstone that makes a
             // late prewrite refuse, without a lock to delete.
             batch.rollback(&req.primary_key, false);
-            self.write(batch);
+            self.write(batch)?;
             return Ok(TxnStatus {
                 commit_ts: 0,
                 action: KvrpcTxnAction::LockNotExistRollback,
@@ -2175,7 +2175,7 @@ impl MvccStore {
                 batch.rollback(key, true);
             }
         }
-        self.write(batch);
+        self.write(batch)?;
         Ok(())
     }
 }
@@ -2328,7 +2328,7 @@ impl MvccStore {
                     batch.pessimistic_lock(&mutation.key, &lock);
                 }
             }
-            self.write(batch);
+            self.write(batch)?;
         }
         let mut result = PessimisticLockResult::default();
         // Go's `req.Force` arm answers the FIRST key's latest committed
@@ -2461,7 +2461,12 @@ impl MvccStore {
     /// Go `MVCCStore.PessimisticRollback` (`mvcc.go:435`): only OUR
     /// pessimistic locks with a for-update ts at or below the request's die;
     /// everything else survives.
-    pub fn pessimistic_rollback(&self, keys: &[Vec<u8>], start_ts: u64, for_update_ts: u64) {
+    pub fn pessimistic_rollback(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: u64,
+        for_update_ts: u64,
+    ) -> Result<(), KvError> {
         let mut keys = keys.to_vec();
         keys.sort();
         let hash_vals = hash_vals_of(&keys);
@@ -2480,9 +2485,10 @@ impl MvccStore {
                 batch.pessimistic_rollback(key);
             }
         }
-        self.write(batch);
+        let written = self.write(batch);
         self.lock_waiter_manager.wake_up(start_ts, 0, &hash_vals);
         self.deadlock_detector.clean_up(start_ts);
+        written
     }
 
     /// Go `MVCCStore.TxnHeartBeat` (`mvcc.go:465`): advise the primary's TTL
@@ -2506,7 +2512,7 @@ impl MvccStore {
                     lock.hdr.ttl = u32::try_from(advise_ttl).unwrap_or(u32::MAX);
                     let mut batch = WriteBatch::new(start_ts, 0);
                     batch.pessimistic_lock(primary, &lock);
-                    self.write(batch);
+                    self.write(batch)?;
                 }
                 return Ok(u64::from(lock.hdr.ttl));
             }
@@ -2659,7 +2665,7 @@ impl MvccStore {
                     // Go `batch.Rollback(key, false)`: the tombstone lands
                     // NOW, so the answer it gives is the answer that stays.
                     batch.rollback(key, false);
-                    self.write(batch);
+                    self.write(batch)?;
                 }
                 return Ok(SecondaryLocksStatus::default());
             }
@@ -2669,7 +2675,7 @@ impl MvccStore {
                 // death — the prewrite never replaced this lock, so the
                 // transaction cannot commit.
                 batch.rollback(key, true);
-                self.write(batch);
+                self.write(batch)?;
                 self.lock_waiter_manager
                     .wake_up(start_ts, 0, &hash_vals_of(&[key.clone()]));
                 self.deadlock_detector.clean_up(start_ts);
@@ -3304,7 +3310,7 @@ mod tests {
                 ..PessimisticLockReq::default()
             })
             .expect("locks at 35");
-        store.pessimistic_rollback(&[key.to_vec()], 20, 35);
+        store.pessimistic_rollback(&[key.to_vec()], 20, 35).unwrap();
         assert!(store.lock_bytes(key).is_empty(), "rolled back cleanly");
     }
 
@@ -5341,7 +5347,7 @@ mod tests {
         // Rollback.
         must_acquire_pessimistic_lock(&mut store, k, k, 18, 18);
         store.rollback(&[k.to_vec()], 18).expect("rollback");
-        store.pessimistic_rollback(&[k.to_vec()], 18, 18);
+        store.pessimistic_rollback(&[k.to_vec()], 18, 18).unwrap();
         must_unlocked(&store, k);
         must_prewrite_op(&mut store, k, mutation(KvrpcOp::Put, k, v), 19);
         must_commit(&mut store, k, 19, 20);
@@ -5384,7 +5390,7 @@ mod tests {
         // Go's "Currently we cannot avoid this TODO": a lock at a NEWER
         // for-update ts still succeeds over the committed key.
         must_acquire_pessimistic_lock(&mut store, k, k, 26, 29);
-        store.pessimistic_rollback(&[k.to_vec()], 26, 29);
+        store.pessimistic_rollback(&[k.to_vec()], 26, 29).unwrap();
         must_unlocked(&store, k);
 
         // Rollback collapsed.

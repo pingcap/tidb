@@ -711,6 +711,12 @@ impl MemStoreWriter<'_> {
     pub fn delete_with_hint(&mut self, key: &[u8], hint: &mut Hint) -> bool {
         self.ls.delete_with_hint_locked(&mut self.writer, key, hint)
     }
+
+    /// Go `MaxEntrySize`, read by the writer that holds the store.
+    #[must_use]
+    pub fn max_entry_size(&self) -> usize {
+        self.writer.arena.block_size - NODE_HEADER_SIZE - self.ls.get_height() * 8
+    }
 }
 
 /// Go `findSpliceForLevel`: returns `(before, after)` with
