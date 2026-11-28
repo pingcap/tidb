@@ -758,29 +758,27 @@ impl MvccStore {
         start_ts: u64,
         commit_ts: u64,
     ) -> Result<(), KvError> {
-        let mut keys = keys.to_vec();
-        keys.sort();
+        // Go `sortKeys(keys)` sorts the request's keys in place.
+        let mut keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        keys.sort_unstable();
         self.update_latest_ts(commit_ts);
-        let hash_vals = hash_vals_of(&keys);
+        let hash_vals = keys_to_hash_vals(&keys);
         let mut batch = WriteBatch::new(start_ts, commit_ts);
         let latches = self.latches.acquire(&hash_vals);
         let mut is_pessimistic_txn = false;
-        struct Pending {
-            key: Vec<u8>,
+        struct Pending<'k> {
+            key: &'k [u8],
             lock: Lock,
         }
         let mut pending = Vec::with_capacity(keys.len());
-        for key in &keys {
+        for &key in &keys {
             let buf = self.lock_bytes(key);
             let lock_err = if buf.is_empty() {
                 Some(KvError::LockNotFound)
             } else {
                 let lock = decode_lock(&buf);
                 if lock.hdr.start_ts == start_ts {
-                    pending.push(Pending {
-                        key: key.clone(),
-                        lock,
-                    });
+                    pending.push(Pending { key, lock });
                     None
                 } else {
                     Some(KvError::Replaced)
@@ -798,13 +796,13 @@ impl MvccStore {
                     start_ts,
                     commit_ts,
                     min_commit_ts: lock.hdr.min_commit_ts,
-                    key: key.clone(),
+                    key: key.to_vec(),
                 });
             }
         }
         for Pending { key, lock } in pending {
             is_pessimistic_txn = lock.hdr.for_update_ts > 0;
-            batch.commit(&key, &lock);
+            batch.commit_owned(key, lock);
         }
         let written = self.write(batch);
         self.lock_waiter_manager

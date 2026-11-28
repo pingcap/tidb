@@ -407,7 +407,7 @@ impl tikv_client::tikv::Client for RpcClient {
         macro_rules! serve {
             ($request:ty, $method:ident) => {
                 if let Some(request) = any.downcast_ref::<$request>() {
-                    let response = self.handler.$method(request);
+                    let response = serve_blocking(|| self.handler.$method(request));
                     return Ok(Box::new(response));
                 }
             };
@@ -418,14 +418,14 @@ impl tikv_client::tikv::Client for RpcClient {
         if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
             self.handle_delay(request.start_version, request.context.as_ref())
                 .await;
-            return Ok(Box::new(self.handler.kv_prewrite(request)));
+            return Ok(Box::new(serve_blocking(|| self.handler.kv_prewrite(request))));
         }
         if let Some(request) = any.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
             self.handle_delay(request.start_version, request.context.as_ref())
                 .await;
             // Go `Server.KvPessimisticLock`: a conflicting lock is waited for
             // with the store released, so its holder can finish.
-            let (response, wait) = self.handler.kv_pessimistic_lock_begin(request);
+            let (response, wait) = serve_blocking(|| self.handler.kv_pessimistic_lock_begin(request));
             let Some(wait) = wait else {
                 return Ok(Box::new(response));
             };
@@ -549,6 +549,21 @@ impl tikv_client::tikv::Client for RpcClient {
             "not support this request type {}",
             req.label()
         )))
+    }
+}
+
+/// Go `RPCClient.SendRequest` calls the unistore server on the client's own
+/// goroutine, which parks while the server waits on latches or its writer
+/// and lets the other goroutines run. The server is synchronous here, so on
+/// the multi-thread runtime it runs in `block_in_place`: the worker's queued
+/// tasks move to another thread while it blocks. A current-thread runtime
+/// has no other thread to hand them to, and runs it inline.
+fn serve_blocking<T>(serve: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(serve)
+        }
+        _ => serve(),
     }
 }
 

@@ -53,6 +53,21 @@ impl WriteBatch {
 
     /// Go `writeDBBatch.set` for a committed delete marker, the entry
     /// `dbWriter.DeleteRange` writes one version above a key's newest.
+    /// Go `writeBatch.Commit` of a lock the caller owns: its value moves
+    /// into the batch (Go's entry shares the decoded lock's value slice).
+    pub(crate) fn commit_owned(&mut self, key: &[u8], lock: Lock) {
+        let user_meta = DbUserMeta::new(self.start_ts, self.commit_ts);
+        if lock.hdr.op == KvrpcOp::PessimisticLock as i32 as u8 {
+            // "Write nothing as if PessimisticRollback is called."
+        } else if lock.hdr.op != KvrpcOp::Lock as i32 as u8 {
+            self.db.push((key.to_vec(), self.commit_ts, lock.value, user_meta));
+        } else if key == lock.primary.as_slice() {
+            let op_lock_key = encode_extra_txn_status_key(key, self.start_ts);
+            self.db.push((op_lock_key, self.start_ts, Vec::new(), user_meta));
+        }
+        self.locks.push((key.to_vec(), None));
+    }
+
     pub(crate) fn delete_version(&mut self, key: &[u8], version: u64) {
         self.db
             .push((key.to_vec(), version, Vec::new(), DbUserMeta::new(0, version)));
@@ -114,8 +129,10 @@ pub(crate) type LockEntry = (Vec<u8>, Option<Vec<u8>>);
 /// requester's `wg`.
 struct Job<T> {
     entries: Vec<T>,
-    /// The batch's `err`, then its `wg.Done()`.
-    done: mpsc::SyncSender<Result<(), String>>,
+    /// The batch's `err`, then its `wg.Done()`; the applied entries go back
+    /// with it, freed by the requester (in Go the garbage collector frees
+    /// them, off the writer goroutine).
+    done: mpsc::SyncSender<(Result<(), String>, Vec<T>)>,
 }
 
 /// Go `dbWriter`: the channels to its two workers (Go `Open`), closed when
@@ -241,7 +258,9 @@ fn send_and_wait<T>(ch: Option<&mpsc::Sender<Job<T>>>, entries: Vec<T>) -> Resul
     ch.expect("the writer is open")
         .send(Job { entries, done })
         .expect("the unistore writer is running");
-    wait.recv().expect("the unistore writer applied the batch")
+    // The applied entries drop here, on the requester's thread.
+    let (result, _applied) = wait.recv().expect("the unistore writer applied the batch");
+    result
 }
 
 /// Go's `case batch := <-w.batchCh` then `for range len(w.batchCh)`: the
@@ -258,6 +277,6 @@ fn drain<T>(rx: &mpsc::Receiver<Job<T>>) -> Option<Vec<Job<T>>> {
 /// Go `batch.err = ...; batch.wg.Done()` for each batch of the group.
 fn finish<T>(group: impl Iterator<Item = (Job<T>, Result<(), String>)>) {
     for (job, result) in group {
-        let _ = job.done.send(result);
+        let _ = job.done.send((result, job.entries));
     }
 }
