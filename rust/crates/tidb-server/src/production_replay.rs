@@ -535,9 +535,10 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// lists SOUNDEX (7844a33138d) in `SHOW BUILTINS`; Go master's
 /// `ddl/column_modify` result (307fb3d6ead) allows converting a binary
 /// column to utf8, utf8mb4 and latin1, leaving it `varchar(10) CHARACTER SET
-/// latin1 COLLATE latin1_bin`. An entry starting with `[topic]` matches that
-/// topic's statement only. Exact: a statement that stops diverging leaves
-/// the list.
+/// latin1 COLLATE latin1_bin`; Go master (d152e4b78d3) answers LEFT JOIN
+/// LATERAL where the recording has `Error 3809`. An entry starting with
+/// `[topic]` matches that topic's statement only. Exact: a statement that
+/// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
     "batch on a limit 10 dry run insert into t1 select /*+ USE_INDEX(t) */ * from t;",
     "batch on a limit 10 dry run insert into t1 select /*+ USE_INDEX(t) */ * from t on duplicate key update t1.b=t.b;",
@@ -547,6 +548,7 @@ const STALE_RECORDINGS: &[&str] = &[
     "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8mb4 collate utf8mb4_bin;",
     "[ddl/column_modify] alter table t modify column a varchar(10) charset latin1 collate latin1_bin;",
     "[ddl/column_modify] show create table t;",
+    "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
