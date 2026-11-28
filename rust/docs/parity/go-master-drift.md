@@ -9,7 +9,6 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 ## Verified gaps
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
-- d152e4b78d3 (`planner/core/lateral_join`): LEFT JOIN LATERAL is refused ("Invalid use of LATERAL: LEFT JOIN is not supported with LATERAL"), 34 statements; 684ced8facb in the same topic.
 - 2bb0d68d5da (`expression/noop_functions`): native SQL_CALC_FOUND_ROWS / FOUND_ROWS(), 5 statements.
 - 72f98c5258b, 6bc5d4ccbac, cae12c19861 (`sessionctx/setvar`): `tidb_paging_size_bytes` (global budget applied to existing sessions), 5 statements.
 - 9e298833cf8, 7a3dacb52ef (`planner/core/indexjoin`): no index-join ranges below an aggregation on ungrouped columns, 4 statements.
