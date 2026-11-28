@@ -295,8 +295,9 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.grow_and_reset(self.max_chunk_size());
         // Go keeps no end-of-input state: a call after the child ran dry
-        // asks the child again, which answers empty again.
-        self.memory.check()?;
+        // asks the child again, which answers empty again. The kill check
+        // before the call is `exec.Next`'s; the ones below stand for Go's
+        // `memTracker.Consume`, which panics on a kill signal.
         if self.batched {
             loop {
                 while self.input_row < self.selected.len() {

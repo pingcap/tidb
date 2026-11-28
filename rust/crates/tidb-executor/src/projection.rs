@@ -115,6 +115,11 @@ struct ParallelProjection {
     worker_chs: Vec<(Receiver<ProjectionInput>, Receiver<Arc<ProjectionOutput>>)>,
     /// Go `e.wg`.
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// The child while the fetcher owns it (Go's fetcher goroutine calls
+    /// `exec.Next(f.child)` and the projection does not touch the child
+    /// until `Close` has waited for it). The fetcher takes it on start and
+    /// puts it back when it ends, so `close` finds it here in every case.
+    child_ch: (Sender<Box<dyn Executor>>, Receiver<Box<dyn Executor>>),
 }
 
 /// Go `readProjection`: the next item, or `None` once `finish_ch` closes or
@@ -131,8 +136,9 @@ pub struct ProjectionExec<C: Columns> {
     meta: ExecutorMeta,
     evaluator_suite: EvaluatorSuite,
     program: Arc<EvaluatorProgram>,
-    /// Shared with the input-fetcher thread while the parallel path runs.
-    child: Arc<Mutex<Box<dyn Executor>>>,
+    /// `None` while the parallel path's fetcher owns it
+    /// ([`ParallelProjection::child_ch`]).
+    child: Option<Box<dyn Executor>>,
     ctx: C,
     child_chunk: Chunk,
     /// Go `numWorkers`: the projection workers, zero for the serial path.
@@ -179,7 +185,7 @@ impl<C: Columns> ProjectionExec<C> {
             meta,
             evaluator_suite,
             program,
-            child: Arc::new(Mutex::new(child)),
+            child: Some(child),
             ctx,
             child_chunk,
             num_workers: 0,
@@ -201,8 +207,16 @@ impl<C: Columns> ProjectionExec<C> {
         consume(self.mem_tracker.as_ref(), bytes);
     }
 
-    fn child(&self) -> MutexGuard<'_, Box<dyn Executor>> {
-        self.child.lock().unwrap_or_else(PoisonError::into_inner)
+    fn child(&mut self) -> &mut Box<dyn Executor> {
+        self.child.as_mut().expect("the projection owns its child outside the parallel run")
+    }
+
+    /// Go `Close`'s wait for the fetcher and workers, which hands the child
+    /// back.
+    fn close_parallel(&mut self) {
+        if let Some(parallel) = self.parallel.take() {
+            self.child = Some(parallel.close(self.mem_tracker.as_ref()));
+        }
     }
 
     /// Go `isUnparallelExec`.
@@ -246,9 +260,7 @@ impl<C: Columns> Drop for ProjectionExec<C> {
     fn drop(&mut self) {
         // Rust callers can drop without an explicit Close. Retire evaluation
         // before field destruction can release the child or statement state.
-        if let Some(parallel) = self.parallel.take() {
-            parallel.close(self.mem_tracker.as_ref());
-        }
+        self.close_parallel();
         if let Some(tracker) = &self.mem_tracker {
             tracker.replace_bytes_used(0);
         }
@@ -258,11 +270,17 @@ impl<C: Columns> Drop for ProjectionExec<C> {
 impl ParallelProjection {
     /// Go `Close`'s parallel half: close `finishCh`, wait for the fetcher and
     /// workers, then drain the fetcher's and each worker's resources.
-    fn close(mut self, tracker: Option<&Arc<tidb_memory::Tracker>>) {
+    /// Returns the child the fetcher held.
+    fn close(mut self, tracker: Option<&Arc<tidb_memory::Tracker>>) -> Box<dyn Executor> {
         drop(self.finish_ch.take());
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        let child = self
+            .child_ch
+            .1
+            .try_recv()
+            .expect("the fetcher gives the child back when it ends");
         let drain_inputs = |ch: &Receiver<ProjectionInput>| {
             while let Ok(item) = ch.try_recv() {
                 consume(tracker, -item.chk.memory_usage());
@@ -281,6 +299,7 @@ impl ParallelProjection {
             drain_inputs(input_ch);
             drain_outputs(output_ch);
         }
+        child
     }
 }
 
@@ -352,8 +371,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
                 .map_err(|error| ExecError::internal(format!("projection thread creation failure: {error}")))
         };
 
+        let child_ch = bounded::<Box<dyn Executor>>(1);
+        child_ch
+            .0
+            .send(self.child.take().expect("the projection owns its child before the parallel run"))
+            .expect("the child channel has room");
         let fetcher = ProjectionInputFetcher {
-            child: Arc::clone(&self.child),
+            child_ch: child_ch.clone(),
             mem_tracker: self.mem_tracker.clone(),
             parent_req_rows: Arc::clone(&self.parent_req_rows),
             max_chunk_size: self.meta.max_chunk_size(),
@@ -370,6 +394,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
             fetcher_output_ch,
             worker_chs,
             threads: Vec::new(),
+            child_ch,
         };
         let mut result = spawn(&mut threads, Box::new(move || fetcher.run()));
         for (input_ch, output_ch) in parallel.worker_chs.iter().map(|(i, o)| (i.clone(), o.clone())) {
@@ -396,7 +421,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
 
 /// Go `projectionInputFetcher`.
 struct ProjectionInputFetcher {
-    child: Arc<Mutex<Box<dyn Executor>>>,
+    /// Go `child`, taken from and given back to the projection.
+    child_ch: (Sender<Box<dyn Executor>>, Receiver<Box<dyn Executor>>),
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
     parent_req_rows: Arc<AtomicI64>,
     max_chunk_size: usize,
@@ -415,14 +441,20 @@ impl ProjectionInputFetcher {
     /// fails, or the projection closes. Ends by closing `globalOutputCh`
     /// (dropping its sender).
     fn run(self) {
+        let Ok(mut child) = self.child_ch.1.recv() else {
+            return;
+        };
         let mut output: Option<Arc<ProjectionOutput>> = None;
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.fetch(&mut output)));
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.fetch(child.as_mut(), &mut output)
+        }));
+        let _ = self.child_ch.0.send(child);
         if let Err(payload) = run {
             recovery_projection(output.as_deref(), payload.as_ref());
         }
     }
 
-    fn fetch(&self, current_output: &mut Option<Arc<ProjectionOutput>>) {
+    fn fetch(&self, child: &mut dyn Executor, current_output: &mut Option<Arc<ProjectionOutput>>) {
         loop {
             let Some(mut input) = read_projection(&self.input_ch, &self.global_finish_ch) else {
                 return;
@@ -445,7 +477,7 @@ impl ProjectionInputFetcher {
                 .chk
                 .set_required_rows(isize::try_from(required_rows).unwrap_or(isize::MAX), self.max_chunk_size);
             let m_size = input.chk.memory_usage();
-            let err = self.child.lock().unwrap_or_else(PoisonError::into_inner).next(&mut input.chk);
+            let err = child.next(&mut input.chk);
             consume(self.mem_tracker.as_ref(), input.chk.memory_usage() - m_size);
             if err.is_err() || input.chk.num_rows() == 0 {
                 let _ = output.done.0.send(err);
@@ -547,9 +579,7 @@ impl<C: ProjectionContext> ProjectionExec<C> {
     /// Go `ProjectionExec.open`: the executor's own state over a child that
     /// is already open (`buildProjectionForIndexJoin`).
     pub(crate) fn open_self(&mut self) -> Result<(), ExecError> {
-        if let Some(parallel) = self.parallel.take() {
-            parallel.close(self.mem_tracker.as_ref());
-        }
+        self.close_parallel();
         self.child_chunk.reset();
         if self.is_unparallel_exec() {
             let child_chunk = self.child().new_chunk();
@@ -564,7 +594,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
     /// Go `skipAdaptiveLimitProjections`: a projection preserves row
     /// cardinality, so the adaptive LIMIT budget passes to its child.
     fn adaptive_limit_node(&mut self) -> Option<&mut dyn std::any::Any> {
-        Arc::get_mut(&mut self.child)?.get_mut().ok()?.adaptive_limit_node()
+        self.child.as_mut()?.adaptive_limit_node()
     }
 
     /// Go `ProjectionExec.Detach`: not when its `evaluatorSuit` requires any
@@ -574,9 +604,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
-        if let Some(parallel) = self.parallel.take() {
-            parallel.close(self.mem_tracker.as_ref());
-        }
+        self.close_parallel();
         self.child().open()?;
         self.child_chunk.reset();
         // Go `open`: the serial path takes its child result from the pool
@@ -607,7 +635,11 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
         self.child_chunk
             .set_required_rows(required_rows, max_chunk_size);
         let m_size = self.child_chunk.memory_usage();
-        let fetched = self.child.lock().unwrap_or_else(PoisonError::into_inner).next(&mut self.child_chunk);
+        let fetched = self
+            .child
+            .as_mut()
+            .expect("the serial projection owns its child")
+            .next(&mut self.child_chunk);
         self.consume(self.child_chunk.memory_usage() - m_size);
         fetched?;
         let child_rows = self.child_chunk.num_rows();
@@ -639,9 +671,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
         // Go closes finishCh, waits for the fetcher and workers, drains their
         // resources, then closes the child. Releasing every chunk still held
         // leaves the tracker at zero.
-        if let Some(parallel) = self.parallel.take() {
-            parallel.close(self.mem_tracker.as_ref());
-        }
+        self.close_parallel();
         if let Some(tracker) = &self.mem_tracker {
             tracker.replace_bytes_used(0);
         }
