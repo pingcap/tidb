@@ -361,7 +361,7 @@ pub trait PessimisticDmlSession {
         &self,
         keys: Vec<Vec<u8>>,
         presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
-        duplicate_hints: std::collections::BTreeMap<Vec<u8>, tidb_kv::cluster_storage::DuplicateKeyHint>,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
         shared: bool,
     ) -> Option<Result<tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome, String>>;
@@ -480,15 +480,9 @@ pub trait PessimisticDmlSession {
         if keys.is_empty() {
             return Ok(PessimisticStep::Done);
         }
-        // Go `ExtractKeyExistsErrFromHandle` also decodes keys staged by earlier statements.
-        let duplicate_hints = keys
-            .iter()
-            .filter_map(|key| {
-                self.statement_buffer()
-                    .duplicate_key_hint_for(key)
-                    .map(|hint| (key.clone(), hint))
-            })
-            .collect();
+        // Go `extractKeyExistsErr` names a duplicate the lock meets from the
+        // transaction's cached table infos, keys of earlier statements too.
+        let duplicate_hints = self.statement_buffer().table_info_cache();
         // Every error exit rolls the STATEMENT back -- Go's `StmtRollback`
         // runs on any statement error, transport failures included.
         self.publish_lock_waiting(true);

@@ -148,7 +148,7 @@ mod transaction_buffer_tests {
                 (key.clone(), None, false, AssertionOp::AssertNone),
             ])
             .unwrap();
-        buffer.mark_presume_key_not_exists_with_hint(&key, "existing", "PRIMARY");
+        buffer.mark_presume_key_not_exists(&key);
         let error = transaction
             .commit(&buffer)
             .expect_err("deleting a lazy insert must retain its native CheckNotExists mutation");

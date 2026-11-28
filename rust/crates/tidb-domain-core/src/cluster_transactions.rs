@@ -56,7 +56,7 @@
 //!
 //! `LOCK IN SHARE MODE` is Go's own documented no-op and stays one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,7 +70,7 @@ use tidb_store_driver_txn::cluster_table_storage::{
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
-use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint};
+use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
 use tidb_txnkv::driver::transaction_error::{RedactArg, Redaction};
@@ -586,7 +586,7 @@ pub trait OpenClusterTransaction: Send {
         &self,
         keys: Vec<Vec<u8>>,
         _presume_not_exists: BTreeSet<Vec<u8>>,
-        _duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
+        _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         _wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         self.lock_staged_keys(keys)
@@ -1450,7 +1450,7 @@ where
         &self,
         keys: Vec<Vec<u8>>,
         presume_not_exists: BTreeSet<Vec<u8>>,
-        duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         SessionTransaction::lock_keys_with_assertions(

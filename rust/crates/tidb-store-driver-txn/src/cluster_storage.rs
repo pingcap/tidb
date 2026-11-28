@@ -63,6 +63,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+use tidb_model::{GoShared, TableInfo};
 use tidb_txnkv::Key;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
@@ -75,8 +76,8 @@ use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorag
 /// the membuffer rather than a copy of it -- which a statement rollback or a
 /// savepoint returns to.
 ///
-/// MemDB owns rollback. The SQL change position records only statement deltas
-/// and duplicate-key hints; it does not replay values or lock state.
+/// MemDB owns rollback. The SQL change position records only statement
+/// deltas; it does not replay values or lock state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferCheckpoint {
     change_len: usize,
@@ -217,11 +218,56 @@ impl NativeMemBuffer {
     }
 }
 
+/// Go `tikvTxn.idxNameCache`: the tables whose keys a transaction wrote,
+/// by physical and logical ID, so a duplicate found later -- by prewrite or
+/// a lock -- is named from the key and the schema
+/// (`extractKeyExistsErr`). A leaf lock: it is read while the transaction's
+/// own state is held.
+#[derive(Clone, Default)]
+pub struct TableInfoCache(Arc<Mutex<HashMap<i64, GoShared<TableInfo>>>>);
+
+impl TableInfoCache {
+    /// Go `tikvTxn.CacheTableInfo`.
+    pub fn cache_table_info(&self, id: i64, info: &GoShared<TableInfo>) {
+        let mut cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(id, GoShared::clone(info));
+        // For partition table, also cached tblInfo with TableID for global index.
+        let table_id = info.read().id;
+        if table_id != id {
+            cache.insert(table_id, GoShared::clone(info));
+        }
+    }
+
+    /// Go `tikvTxn.extractKeyExistsErr` once `value`, the transaction's
+    /// staged value for `key` (`SelectValueHistory`), is read.
+    #[must_use]
+    pub fn extract_key_exists_err(&self, key: &[u8], value: &[u8]) -> DuplicateKeyHint {
+        let cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::txn_error::extract_key_exists_err(key, value, |id| cache.get(&id).cloned())
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
+/// Go `GetMemDB().SelectValueHistory(key, len(value) != 0)`: the last
+/// non-delete value the transaction staged for `key`, empty without one.
+pub fn select_staged_value(buffer: &mut tikv_client::transaction::unionstore::MemDb, key: &[u8]) -> Vec<u8> {
+    buffer
+        .select_value_history(key, |value| !value.is_empty())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 /// SQL access to the client's MemDB. SQL retains only duplicate-key text and
 /// statement deltas; values, flags, checkpoints and rollback belong to MemDB.
 #[derive(Clone, Default)]
 pub struct MutationBuffer {
     state: Arc<Mutex<BufferState>>,
+    /// Go `tikvTxn.idxNameCache`.
+    idx_name_cache: TableInfoCache,
     /// Go `LazyTxn.inStmtBufCleanup`: the statement-buffer owner sets this
     /// only while the cleanup synchronously reports its memory footprint.
     /// The cleanup must reconcile accounting without another cancellation
@@ -232,7 +278,6 @@ pub struct MutationBuffer {
 #[derive(Default)]
 struct BufferState {
     memdb: NativeMemBuffer,
-    hints: BTreeMap<Key, DuplicateKeyHint>,
     changes: Vec<StatementChange>,
 }
 impl std::fmt::Debug for MutationBuffer {
@@ -515,29 +560,26 @@ impl MutationBuffer {
     pub fn mark_presume_key_not_exists(&self, key: &Key) {
         self.state().mark_presume(key);
     }
-    /// Retains SQL duplicate-key text alongside a native absence check.
-    pub fn mark_presume_key_not_exists_with_hint(
-        &self,
-        key: &Key,
-        value: impl Into<String>,
-        index: impl Into<String>,
-    ) {
-        let mut state = self.state();
-        state.mark_presume(key);
-        state.hints.insert(
-            key.clone(),
-            DuplicateKeyHint {
-                value: value.into(),
-                key: index.into(),
-            },
-        );
+    /// Go `tikvTxn.CacheTableInfo`: a table whose keys this transaction
+    /// writes, to name a duplicate a deferred absence check finds.
+    pub fn cache_table_info(&self, id: i64, info: &GoShared<TableInfo>) {
+        self.idx_name_cache.cache_table_info(id, info);
     }
-    /// Looks up SQL error text retained for a deferred duplicate.
-    pub fn duplicate_key_hint_for(&self, key: &[u8]) -> Option<DuplicateKeyHint> {
-        self.state()
-            .hints
-            .get(&Key::from_bytes(key.to_vec()))
-            .cloned()
+    /// The transaction's table-info cache, which a lock or commit holding
+    /// the transaction's MemDB reads to name a duplicate it meets.
+    #[must_use]
+    pub fn table_info_cache(&self) -> TableInfoCache {
+        self.idx_name_cache.clone()
+    }
+    /// Go `tikvTxn.extractKeyExistsErr` over this buffer's own MemDB: the
+    /// `ErrKeyExists` arguments for a key a deferred absence check found
+    /// present.
+    pub fn duplicate_key_hint_for(&self, key: &[u8]) -> DuplicateKeyHint {
+        let value = self
+            .state()
+            .memdb
+            .write(|buffer| select_staged_value(buffer, key));
+        self.idx_name_cache.extract_key_exists_err(key, &value)
     }
     /// Lists current native absence checks.
     pub fn presume_not_exists_keys(&self) -> BTreeSet<Vec<u8>> {
@@ -665,14 +707,21 @@ impl MutationBuffer {
             // Go `extractKeyErr`: a key the flush found present is the
             // statement's `ErrKeyExists`, named by the row it staged.
             Err(tikv_client::transaction::unionstore::PipelinedError::KeyExists(error)) => {
-                let key = Key::from(error.already_exist.key.clone());
-                match state.hints.get(&key) {
-                    Some(hint) => Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
-                        &tidb_kv::kv_errors::ERR_KEY_EXISTS
-                            .gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()]),
-                    ))),
-                    None => Err(StorageError::Backend(error.to_string())),
-                }
+                // A pipelined transaction names the row by the value its
+                // flush carried (Go `errExist.Value`).
+                let hint = if error.value.is_empty() {
+                    DuplicateKeyHint {
+                        value: tidb_tablecodec::table_key::hex(&error.already_exist.key),
+                        key: "UNKNOWN".to_owned(),
+                    }
+                } else {
+                    self.idx_name_cache
+                        .extract_key_exists_err(&error.already_exist.key, &error.value)
+                };
+                Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
+                    &tidb_kv::kv_errors::ERR_KEY_EXISTS
+                        .gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()]),
+                )))
             }
             // Go `extractKeyErr` -> `newWriteConflictError`.
             Err(tikv_client::transaction::unionstore::PipelinedError::Client(error)) => {
@@ -828,14 +877,13 @@ impl MutationBuffer {
         let mut state = self.state();
         state.memdb = NativeMemBuffer::default();
         state.changes.clear();
-        state.hints.clear();
+        self.idx_name_cache.clear();
     }
     /// Rolls back through native staging while retaining the checkpoint for another retry.
     pub fn restore(&self, checkpoint: BufferCheckpoint) {
         let mut state = self.state();
         if state.memdb.detach_finished() {
             state.changes.clear();
-            state.hints.clear();
             return;
         }
         // Go `LazyTxn.cleanupStmtBuf` skips a pipelined transaction: what it
@@ -843,7 +891,6 @@ impl MutationBuffer {
         // back as a whole.
         if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
             state.changes.clear();
-            state.hints.clear();
             return;
         }
         // Go `cleanupStmtBuf`: the flag holds while the cleanup (here also
@@ -877,7 +924,6 @@ impl MutationBuffer {
                 key.as_bytes(),
                 &[tikv_client::kv::FlagsOp::DelPresumeKeyNotExists],
             );
-            state.hints.remove(&key);
         }
         state.changes.truncate(checkpoint.change_len);
     }
@@ -1666,9 +1712,8 @@ impl TableStorage for ClusterTableStorage {
         self.buffer.mark_presume_key_not_exists(key);
     }
 
-    fn mark_presume_key_not_exists_with_hint(&mut self, key: &Key, value: &str, index: &str) {
-        self.buffer
-            .mark_presume_key_not_exists_with_hint(key, value, index);
+    fn cache_table_info(&mut self, id: i64, info: &GoShared<TableInfo>) {
+        self.buffer.cache_table_info(id, info);
     }
 
     fn batch_get(&mut self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
@@ -2366,19 +2411,20 @@ mod tests {
         let buffer = MutationBuffer::new();
         let first = key(b"k1");
         let second = key(b"k2");
-        buffer.mark_presume_key_not_exists_with_hint(&first, "1", "t.PRIMARY");
+        buffer.mark_presume_key_not_exists(&first);
         buffer.set(first.clone(), b"v1".to_vec()).unwrap();
         // The statement's savepoint: the mark and its write are both in.
         let savepoint = buffer.checkpoint();
         assert!(buffer
             .presume_not_exists_keys()
             .contains(&first.as_bytes().to_vec()));
+        // Go `extractKeyExistsErr` on a key that is no table key.
         assert_eq!(
             buffer.duplicate_key_hint_for(first.as_bytes()),
-            Some(DuplicateKeyHint {
-                value: "1".to_owned(),
-                key: "t.PRIMARY".to_owned(),
-            })
+            DuplicateKeyHint {
+                value: "6b31".to_owned(),
+                key: "UNKNOWN".to_owned(),
+            }
         );
         // A second statement inserts another presumed-absent row ...
         buffer.mark_presume_key_not_exists(&second);

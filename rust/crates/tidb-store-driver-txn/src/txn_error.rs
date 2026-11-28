@@ -18,7 +18,15 @@
 //! `prettyLockNotFoundKey`), and hands every other storage error to
 //! `ToTiDBErr` (`tidb_store_driver_error::driver_error::to_tidb_driver_error`).
 
+use std::collections::BTreeMap;
 use std::fmt;
+
+use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
+use tidb_kv::cluster_storage::DuplicateKeyHint;
+use tidb_model::{GoShared, TableInfo};
+use tidb_tablecodec::table_key::{decode_key_head, KeyHead, RecordHandle};
+use tidb_tablecodec::{decode_handle_to_datum_map, decode_table_row_to_map, render_index_values_from_columns, INDEX_ID_MASK};
+use tidb_txnkv::{CommonHandle, Handle, IntHandle};
 
 use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
 use tidb_txnkv::driver::transaction_error::{RedactArg, Redaction, WriteConflict, WriteConflictArgs};
@@ -217,4 +225,202 @@ pub fn extract_key_err(error: &StorageDriverError) -> ExtractedKeyError {
         }
         other => ExtractedKeyError::Driver(tidb_store_driver_error::driver_error::to_tidb_driver_error(other)),
     }
+}
+
+/// Go `genKeyExistsError`: the fallback when the key's columns cannot be
+/// extracted for `kv.GenKeyExistsErr`. Returns `ErrKeyExists`'s arguments.
+fn gen_key_exists_error(name: &str, value: String, error: Option<&dyn fmt::Display>) -> DuplicateKeyHint {
+    if let Some(error) = error {
+        tidb_logutil::bg_logger().info(
+            "extractKeyExistsErr meets error",
+            &[tidb_logutil::zap_error(error)],
+        );
+    }
+    DuplicateKeyHint { value, key: name.to_owned() }
+}
+
+/// Go `kv.GenKeyExistsErr`'s arguments: the key columns joined by `-`.
+fn gen_key_exists_err(key_cols: &[Vec<u8>], name: &str) -> DuplicateKeyHint {
+    DuplicateKeyHint {
+        value: String::from_utf8_lossy(&key_cols.join(&b'-')).into_owned(),
+        key: name.to_owned(),
+    }
+}
+
+/// Go `tikvTxn.extractKeyExistsErr` once the duplicated key's staged
+/// `value` is read: the `ErrKeyExists` arguments for `key`, decoded from
+/// the schema of the table `table_info` finds by ID (Go `GetTableInfo`).
+#[must_use]
+pub fn extract_key_exists_err(
+    key: &[u8],
+    value: &[u8],
+    table_info: impl Fn(i64) -> Option<GoShared<TableInfo>>,
+) -> DuplicateKeyHint {
+    let (table_id, index_id) = match decode_key_head(key) {
+        Ok(KeyHead::Record { table_id }) => (table_id, None),
+        Ok(KeyHead::Index { table_id, index_id }) => (table_id, Some(index_id & INDEX_ID_MASK)),
+        Err(error) => return gen_key_exists_error("UNKNOWN", hex(key), Some(&format!("{error:?}"))),
+    };
+    let Some(tbl_info) = table_info(table_id) else {
+        return gen_key_exists_error("UNKNOWN", hex(key), Some(&"cannot find table info"));
+    };
+    let tbl_info = tbl_info.read();
+    match index_id {
+        None => extract_key_exists_err_from_handle(key, value, &tbl_info),
+        Some(index_id) => extract_key_exists_err_from_index(key, value, &tbl_info, index_id),
+    }
+}
+
+/// Go `ExtractKeyExistsErrFromHandle`: `ErrKeyExists`'s arguments for a
+/// record key.
+#[must_use]
+pub fn extract_key_exists_err_from_handle(key: &[u8], value: &[u8], tbl_info: &TableInfo) -> DuplicateKeyHint {
+    let name = format!("{}.PRIMARY", tbl_info.name.original());
+    let handle = match decode_record_key(key) {
+        Ok((_, RecordHandle::Int(handle))) => Handle::Int(IntHandle::new(handle)),
+        Ok((_, RecordHandle::Common(encoded))) => match CommonHandle::new(encoded) {
+            Ok(handle) => Handle::Common(handle),
+            Err(error) => return gen_key_exists_error(&name, hex(key), Some(&error)),
+        },
+        Ok((_, other)) => return gen_key_exists_error(&name, hex(key), Some(&format!("{other:?}"))),
+        Err(error) => return gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
+    };
+
+    if let Ok((_, RecordHandle::Int(int_value))) = decode_record_key(key) {
+        if let Some(pk_info) = tbl_info.get_pk_col_info() {
+            if pk_info.read().field_type.has_flag(FieldTypeFlags::UNSIGNED) {
+                let handle_str = (int_value as u64).to_string();
+                return gen_key_exists_err(&[handle_str.into_bytes()], &name);
+            }
+        }
+        return gen_key_exists_err(&[handle.to_string().into_bytes()], &name);
+    }
+
+    if value.is_empty() {
+        return gen_key_exists_error(&name, handle.to_string(), Some(&"missing value"));
+    }
+
+    let Some(idx_info) = tidb_table::tables::scan_from_infos::find_primary_index(tbl_info) else {
+        return gen_key_exists_error(&name, handle.to_string(), Some(&"cannot find index info"));
+    };
+    let idx_info = idx_info.read();
+
+    let cols: BTreeMap<i64, FieldType> = tbl_info
+        .columns
+        .iter_deref()
+        .map(|col| {
+            let col = col.read();
+            (col.id, col.field_type.clone())
+        })
+        .collect();
+    let handle_col_ids: Vec<i64> = idx_info
+        .columns
+        .iter_deref()
+        .map(|col| tbl_info.columns.get(col.read().offset as usize).expect("index column offset").read().id)
+        .collect();
+
+    let local = SessionTimeZone::Local;
+    let mut row = match decode_table_row_to_map(value, &cols, Some(&local)) {
+        Ok(row) => row,
+        Err(error) => return gen_key_exists_error(&name, handle.to_string(), Some(&format!("{error:?}"))),
+    };
+    if let Err(error) = decode_handle_to_datum_map(Some(&handle), &handle_col_ids, &cols, Some(&local), &mut row) {
+        return gen_key_exists_error(&name, handle.to_string(), Some(&format!("{error:?}")));
+    }
+
+    let mut value_str = Vec::with_capacity(row.len());
+    for col in idx_info.columns.iter_deref() {
+        let col = col.read();
+        let column = tbl_info.columns.get(col.offset as usize).expect("index column offset");
+        let column = column.read();
+        let Some(d) = row.get(&column.id) else {
+            return gen_key_exists_error(&name, hex(key), Some(&"missing handle column"));
+        };
+        let mut str = match d.sql_bytes() {
+            Ok(str) => str,
+            Err(error) => return gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
+        };
+        if col.length > 0 && str.len() > col.length as usize {
+            str.truncate(col.length as usize);
+        }
+        if column.field_type.is_binary_string() || column.field_type.code() == FieldTypeCode::Bit {
+            str = fmt_non_ascii_printable_char_to_hex(&str);
+        }
+        value_str.push(str);
+    }
+    gen_key_exists_err(&value_str, &name)
+}
+
+/// Go `ExtractKeyExistsErrFromIndex`: `ErrKeyExists`'s arguments for an
+/// index key.
+#[must_use]
+pub fn extract_key_exists_err_from_index(
+    key: &[u8],
+    value: &[u8],
+    tbl_info: &TableInfo,
+    index_id: i64,
+) -> DuplicateKeyHint {
+    let mut idx_info = None;
+    for index in tbl_info.indices.iter_deref() {
+        if index.read().id == index_id {
+            idx_info = Some(index);
+        }
+    }
+    let Some(idx_info) = idx_info else {
+        return gen_key_exists_error("UNKNOWN", hex(key), Some(&"cannot find index info"));
+    };
+    let idx_info = idx_info.read();
+    let name = format!("{}.{}", tbl_info.name.original(), idx_info.name.original());
+
+    if value.is_empty() {
+        return gen_key_exists_error(&name, hex(key), Some(&"missing value"));
+    }
+
+    let col_info = build_rowcodec_col_info_for_index_columns(&idx_info, tbl_info);
+    match render_index_values_from_columns(
+        tidb_datatype::new_collation_enabled(),
+        Some(&SessionTimeZone::Local),
+        &col_info,
+        key,
+        value,
+    ) {
+        Ok(values) => gen_key_exists_error(&name, String::from_utf8_lossy(&values.join(&b'-')).into_owned(), None),
+        Err(error) => gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
+    }
+}
+
+/// Go `tables.BuildRowcodecColInfoForIndexColumns`.
+fn build_rowcodec_col_info_for_index_columns(
+    idx_info: &tidb_model::IndexInfo,
+    tbl_info: &TableInfo,
+) -> Vec<tidb_rowcodec::ColumnInfo> {
+    idx_info
+        .columns
+        .iter_deref()
+        .map(|idx_col| {
+            let idx_col = idx_col.read();
+            let col = tbl_info.columns.get(idx_col.offset as usize).expect("index column offset");
+            let col = col.read();
+            let ft = tidb_model::get_idx_changing_field_type(&idx_col, &col).clone();
+            tidb_rowcodec::ColumnInfo {
+                id: col.id,
+                is_pk_handle: tbl_info.pk_is_handle && ft.has_flag(FieldTypeFlags::PRI_KEY),
+                virtual_generated: false,
+                field_type: ft,
+            }
+        })
+        .collect()
+}
+
+/// Go `util.FmtNonASCIIPrintableCharToHex(str, len(str), true)`.
+fn fmt_non_ascii_printable_char_to_hex(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        if (0x20..=0x7e).contains(&byte) {
+            out.push(byte);
+        } else {
+            out.extend_from_slice(format!("\\x{byte:02X}").as_bytes());
+        }
+    }
+    out
 }

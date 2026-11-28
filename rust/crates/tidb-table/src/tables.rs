@@ -4328,10 +4328,10 @@ impl TableCommon {
         };
         let value = self.encode_row_value(row, &zone, row_encoding, &handle)?;
         // Go attaches the presumption with the encoded write. A failed
-        // encode must leave no deferred conflict hint behind.
+        // encode must leave no deferred presumption behind.
         if set_presume {
-            let (duplicate_value, duplicate_key) = diagnostic();
-            store.mark_presume_key_not_exists_with_hint(&key, &duplicate_value, &duplicate_key);
+            self.cache_table_info_for(store, &key);
+            store.mark_presume_key_not_exists(&key);
         }
         let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
         let check_in_prewrite =

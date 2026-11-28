@@ -965,7 +965,7 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         &self,
         keys: Vec<Vec<u8>>,
         presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
-        duplicate_hints: std::collections::BTreeMap<Vec<u8>, tidb_kv::cluster_storage::DuplicateKeyHint>,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
         shared: bool,
     ) -> Option<Result<LockKeysOutcome, String>> {

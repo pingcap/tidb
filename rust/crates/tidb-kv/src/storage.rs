@@ -258,12 +258,12 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         let _ = key;
     }
 
-    /// Marks a presumed-absent key and retains the Go duplicate text for a
-    /// deferred prewrite assertion. Backends without a commit boundary keep
-    /// the ordinary mark only.
-    fn mark_presume_key_not_exists_with_hint(&mut self, key: &Key, value: &str, index: &str) {
-        let _ = (value, index);
-        self.mark_presume_key_not_exists(key);
+    /// Go `kv.Transaction.CacheTableInfo`: the table whose keys this write
+    /// presumes absent, so a duplicate found later (at prewrite or a lock)
+    /// is named from the key and the schema. A backend without a deferred
+    /// check has nothing to name and ignores it.
+    fn cache_table_info(&mut self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
+        let _ = (id, info);
     }
 
     /// Attaches the transaction's staged-write log for one table write, or

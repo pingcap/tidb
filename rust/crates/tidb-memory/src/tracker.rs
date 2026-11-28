@@ -18,7 +18,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+
+// Go's zero-value `sync.Mutex` costs nothing to create or drop; parking_lot's
+// is the same, where std's allocates a pthread mutex on first lock (macOS).
+use parking_lot::{Mutex, MutexGuard};
 
 use super::action::ArcAction;
 use super::{
@@ -28,7 +32,21 @@ use super::{
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
+}
+
+/// Go `Tracker.Killer`, a pointer that is nil until a session sets it: the
+/// killer is created on first use, so the trackers an executor creates per
+/// row container or per iteration never allocate one.
+#[derive(Default)]
+pub struct TrackerKiller(OnceLock<Arc<SqlKiller>>);
+
+impl std::ops::Deref for TrackerKiller {
+    type Target = Arc<SqlKiller>;
+
+    fn deref(&self) -> &Arc<SqlKiller> {
+        self.0.get_or_init(Default::default)
+    }
 }
 
 /// Atomic pointer to the session tracker currently consuming the most memory.
@@ -454,17 +472,22 @@ impl TrackerArbitration {
     }
 }
 
+/// Go's `mu.children` map, keyed by label. A fixed hasher: the map is
+/// created with every tracker, and std's random one reads thread-local keys
+/// each time (Go's map is nil until the first child attaches).
+type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
+
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
 pub struct Tracker {
     parent: Mutex<Weak<Tracker>>,
     // Published under the parent lock so unattached trackers can skip it.
     has_parent: AtomicBool,
-    children: Mutex<HashMap<i64, Vec<Arc<Tracker>>>>,
+    children: Mutex<Children>,
     action_for_hard_limit: ActionSlot,
     action_for_soft_limit: ActionSlot,
     bytes_limit: AtomicI64,
-    label: Mutex<i64>,
+    label: AtomicI64,
     bytes_consumed: AtomicI64,
     bytes_released: AtomicI64,
     max_consumed: AtomicI64,
@@ -474,7 +497,7 @@ pub struct Tracker {
     pub is_root_tracker_of_sess: AtomicBool,
     is_global: bool,
     /// The query killer polled during consumption (Go `Killer`).
-    pub killer: Arc<SqlKiller>,
+    pub killer: TrackerKiller,
     kill_signal_transport: AtomicU8,
     // Updated under the arbitration lock at registration and removal.
     has_arbitration: AtomicBool,
@@ -482,6 +505,11 @@ pub struct Tracker {
     /// Go `t.MemArbitrator.AwaitAlloc` of the last `InitMemArbitrator`.
     await_alloc: Mutex<Option<Arc<AwaitAlloc>>>,
 }
+
+// std's mutexes were unwind-safe and every lock here ignores poisoning, so
+// a tracker stays usable across a caught panic exactly as before.
+impl std::panic::RefUnwindSafe for Tracker {}
+impl std::panic::UnwindSafe for Tracker {}
 
 impl std::fmt::Debug for Tracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -509,21 +537,21 @@ impl Tracker {
         Arc::new(Tracker {
             parent: Mutex::new(Weak::new()),
             has_parent: AtomicBool::new(false),
-            children: Mutex::new(HashMap::new()),
+            children: Mutex::new(Children::default()),
             action_for_hard_limit: ActionSlot {
                 action: Mutex::new(Some(Arc::new(super::LogOnExceed::default()))),
             },
             action_for_soft_limit: ActionSlot::default(),
             // Go NewTracker retains the initial limit even when it is disabled.
             bytes_limit: AtomicI64::new(bytes_limit),
-            label: Mutex::new(label),
+            label: AtomicI64::new(label),
             bytes_consumed: AtomicI64::new(0),
             bytes_released: AtomicI64::new(0),
             max_consumed: AtomicI64::new(0),
             session_id: AtomicU64::new(0),
             is_root_tracker_of_sess: AtomicBool::new(false),
             is_global,
-            killer: Arc::new(SqlKiller::default()),
+            killer: TrackerKiller::default(),
             kill_signal_transport: AtomicU8::new(KillSignalTransport::Panic as u8),
             has_arbitration: AtomicBool::new(false),
             arbitration: Mutex::new(None),
@@ -732,14 +760,14 @@ impl Tracker {
 
     /// The tracker's label (Go `Label`).
     pub fn label(&self) -> i64 {
-        *self.label.lock().unwrap()
+        self.label.load(SeqCst)
     }
 
     /// Re-labels the tracker, re-attaching under its parent (Go `SetLabel`).
     pub fn set_label(self: &Arc<Self>, label: i64) {
         let parent = self.get_parent();
         self.detach();
-        *self.label.lock().unwrap() = label;
+        self.label.store(label, SeqCst);
         if let Some(parent) = parent {
             self.attach_to(&parent);
         }
@@ -758,7 +786,6 @@ impl Tracker {
         parent
             .children
             .lock()
-            .unwrap()
             .entry(self.label())
             .or_default()
             .push(Arc::clone(self));
@@ -789,7 +816,7 @@ impl Tracker {
         let label = old_child.label();
         let mut found = false;
         {
-            let mut children = self.children.lock().unwrap();
+            let mut children = self.children.lock();
             if let Some(list) = children.get_mut(&label) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
                     list.remove(i);
@@ -826,7 +853,7 @@ impl Tracker {
         new_child.set_parent(Some(self));
 
         {
-            let mut children = self.children.lock().unwrap();
+            let mut children = self.children.lock();
             if let Some(list) = children.get_mut(&old_child.label()) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
                     new_consumed -= old_child.bytes_consumed();
@@ -1028,14 +1055,13 @@ impl Tracker {
         }
         self.children
             .lock()
-            .unwrap()
             .get(&label)
             .and_then(|list| list.first().cloned())
     }
 
     /// Go `SearchTrackerConsumedMoreThanNBytes`.
     pub fn search_tracker_consumed_more_than_n_bytes(&self, limit: i64) -> Vec<Arc<Tracker>> {
-        let children = self.children.lock().unwrap();
+        let children = self.children.lock();
         let mut res = Vec::new();
         for list in children.values() {
             for tracker in list {
@@ -1065,7 +1091,7 @@ impl Tracker {
             "{indent}  \"consumed\": {}",
             format_bytes(self.bytes_consumed())
         );
-        let children = self.children.lock().unwrap();
+        let children = self.children.lock();
         let mut labels: Vec<i64> = children.keys().copied().collect();
         labels.sort_unstable();
         let deeper = format!("{indent}  ");
@@ -1129,19 +1155,19 @@ impl Tracker {
     pub fn reset(self: &Arc<Self>) {
         self.detach();
         self.replace_bytes_used(0);
-        self.children.lock().unwrap().clear();
+        self.children.lock().clear();
     }
 
     fn get_parent(&self) -> Option<Arc<Tracker>> {
         if self.has_parent.load(SeqCst) {
-            self.parent.lock().unwrap().upgrade()
+            self.parent.lock().upgrade()
         } else {
             None
         }
     }
 
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
-        let mut current = self.parent.lock().unwrap();
+        let mut current = self.parent.lock();
         *current = parent.map(Arc::downgrade).unwrap_or_default();
         self.has_parent.store(parent.is_some(), SeqCst);
     }
@@ -1155,7 +1181,6 @@ impl Tracker {
     pub fn get_children_for_test(&self) -> Vec<Arc<Tracker>> {
         self.children
             .lock()
-            .unwrap()
             .values()
             .flat_map(|list| list.iter().cloned())
             .collect()
@@ -1176,7 +1201,7 @@ fn count_child_mem(t: &Arc<Tracker>, family: &str, map: &mut HashMap<String, i64
         format!("{family} <- [{}]", t.label())
     };
     *map.entry(name.clone()).or_insert(0) += t.bytes_consumed();
-    let children = t.children.lock().unwrap();
+    let children = t.children.lock();
     for list in children.values() {
         for child in list {
             count_child_mem(child, &name, map);
@@ -1331,10 +1356,10 @@ mod tests {
 
     impl ActionOnExceed for BlockingAction {
         fn action(&self, _tracker: &Arc<Tracker>) {
-            if let Some(entered) = self.entered.lock().unwrap().take() {
+            if let Some(entered) = self.entered.lock().take() {
                 entered.send(()).unwrap();
             }
-            self.release.lock().unwrap().recv().unwrap();
+            self.release.lock().recv().unwrap();
         }
 
         fn set_fallback(&self, action: Option<ArcAction>) {

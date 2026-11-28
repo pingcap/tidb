@@ -24,6 +24,7 @@ tidb-cgroup = { path = "../tidb-cgroup" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 crossbeam-channel = "0.5"
+parking_lot = "0.12"
 tidb-sysutil = { path = "../tidb-sysutil" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

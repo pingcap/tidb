@@ -500,6 +500,7 @@ mod tests {
             receipt: receipt(),
             cause: TransactionCause::AlreadyExists {
                 key: b"encoded-primary".to_vec(),
+                value: Vec::new(),
                 detail: "key already exists".to_owned(),
             },
         });

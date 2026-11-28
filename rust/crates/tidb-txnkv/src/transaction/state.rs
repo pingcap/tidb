@@ -29,6 +29,10 @@ pub enum TransactionCause {
     AlreadyExists {
         /// Exact encoded existing key.
         key: Vec<u8>,
+        /// The value this transaction staged for `key` (client-go
+        /// `ErrKeyExist.Value`; TiDB's `SelectValueHistory` read when the
+        /// engine leaves it empty), which names the duplicated row.
+        value: Vec<u8>,
         /// TiKV diagnostic detail.
         detail: String,
     },

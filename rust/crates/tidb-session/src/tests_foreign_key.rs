@@ -2726,8 +2726,8 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn mark_presume_key_not_exists(&mut self, key: &Key) {
             self.inner.mark_presume_key_not_exists(key);
         }
-        fn mark_presume_key_not_exists_with_hint(&mut self, key: &Key, value: &str, index: &str) {
-            self.inner.mark_presume_key_not_exists_with_hint(key, value, index);
+        fn cache_table_info(&mut self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
+            self.inner.cache_table_info(id, info);
         }
         fn attach_txn_staging(&mut self, staging: Option<tidb_kv::staged_writes::TxnStaging>) {
             self.inner.attach_txn_staging(staging);

@@ -650,9 +650,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         }
         for key in buffer.presume_not_exists_keys() {
             if self.data.contains_key(&key) {
-                let hint = buffer
-                    .duplicate_key_hint_for(&key)
-                    .expect("a presumed INSERT key carries its duplicate error text");
+                let hint = buffer.duplicate_key_hint_for(&key);
                 buffer.reset();
                 return Err(SqlQueryError::new(
                     1062,
@@ -740,7 +738,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         &self,
         keys: Vec<Vec<u8>>,
         _presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
-        _duplicate_hints: std::collections::BTreeMap<Vec<u8>, DuplicateKeyHint>,
+        _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         self.cluster.lock_waits.lock().unwrap().push(wait);

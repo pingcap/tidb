@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
-use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
 use tidb_txnkv::transaction::{LockWaitTime, SchemaLeaseChecker};
@@ -525,7 +525,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         &self,
         keys: Vec<Vec<u8>>,
         presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
-        duplicate_hints: std::collections::BTreeMap<Vec<u8>, DuplicateKeyHint>,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         self.shared.with_open(|transaction| {

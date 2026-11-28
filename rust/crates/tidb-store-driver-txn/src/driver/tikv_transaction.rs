@@ -503,10 +503,19 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
                 }
                 // Every other failure is definitive. The client schedules its
                 // own cleanup on the store context, as Go does.
-                OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-                    receipt,
-                    cause: classify_cause(&error),
-                })
+                let mut cause = classify_cause(&error);
+                // Go `extractKeyExistsErr` reads the duplicated key's staged
+                // value from the transaction's MemDB, which outlives the
+                // failed commit there; here the commit's owner drops it next.
+                if let TransactionCause::AlreadyExists { key, value, .. } = &mut cause {
+                    if value.is_empty() {
+                        *value = crate::cluster_storage::select_staged_value(
+                            self.transaction.get_mem_buffer(),
+                            key,
+                        );
+                    }
+                }
+                OptimisticCommitOutcome::RolledBack(RolledBackTransaction { receipt, cause })
             }
         }
     }
@@ -577,6 +586,7 @@ pub(crate) fn classify_client_cause(
         },
         ClientError::KeyExists(exists) => TransactionCause::AlreadyExists {
             key: exists.already_exist.key.clone(),
+            value: exists.value.clone(),
             detail: client_error.to_string(),
         },
         ClientError::AssertionFailed(failed) => TransactionCause::AssertionFailed {

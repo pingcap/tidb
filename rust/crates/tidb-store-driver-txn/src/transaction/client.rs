@@ -842,6 +842,11 @@ impl<S: PdClient> TikvTxn<S> {
                 error: self.schema_error.clone(),
             }));
     }
+    /// Go `GetMemDB().SelectValueHistory(key, len(value) != 0)` on this
+    /// transaction's buffer, empty without a non-delete value.
+    pub fn select_staged_value(&mut self, key: &[u8]) -> Vec<u8> {
+        crate::cluster_storage::select_staged_value(self.engine.transaction_mut().get_mem_buffer(), key)
+    }
     /// TiDB's SQL staging handle borrows the exact buffer committed by the client.
     pub fn mem_buffer(&mut self) -> &mut tikv_client::transaction::unionstore::MemDb {
         self.sql_staging = true;

@@ -33,6 +33,11 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-deadlockhistory = { path = "../tidb-deadlockhistory" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-kv = { path = "../tidb-kv" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-datatype = { path = "../tidb-datatype" }
+tidb-rowcodec = { path = "../tidb-rowcodec" }
+tidb-model = { path = "../tidb-model" }
+tidb-table = { path = "../tidb-table" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tikv-client.workspace = true

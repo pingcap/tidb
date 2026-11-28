@@ -65,7 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
-use crate::cluster_storage::{ClusterTableStorage, MutationBuffer};
+use crate::cluster_storage::{ClusterTableStorage, MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_hack::GoToLower;
 use tidb_txnkv::rpc::{UnaryCallContext, UnaryCancellation};
@@ -227,7 +227,7 @@ fn acquire_statement_locks<S: StoreClient>(
     lock_values: &mut PessimisticLockCache,
     keys: &[Vec<u8>],
     presume_not_exists: &BTreeSet<Vec<u8>>,
-    duplicate_hints: &BTreeMap<Vec<u8>, DuplicateKeyHint>,
+    duplicate_hints: &TableInfoCache,
     return_values: bool,
     lock_only_if_exists: bool,
     in_share_mode: bool,
@@ -281,12 +281,13 @@ fn acquire_statement_locks<S: StoreClient>(
             // locks (StmtRollback), hinted message or not.
             if let PessimisticLockFailure::Transaction(cause) = &failure {
                 if duplicate_cause(cause) {
-                    return LockKeysOutcome::StatementError(
-                        match duplicate_hints.get(cause.key()) {
-                            Some(hint) => duplicate_key_sql_error(hint),
-                            None => lock_failure_to_sql_error(&failure),
-                        },
-                    );
+                    let value = match cause {
+                        TransactionCause::AlreadyExists { value, .. } if !value.is_empty() => value.clone(),
+                        _ => transaction.select_staged_value(cause.key()),
+                    };
+                    return LockKeysOutcome::StatementError(duplicate_key_sql_error(
+                        &duplicate_hints.extract_key_exists_err(cause.key(), &value),
+                    ));
                 }
             }
             if is_retryable_statement_failure(&failure) {
@@ -762,7 +763,7 @@ fn lock_pessimistic<S: StoreClient>(
     timeout: Duration,
     keys: &[Vec<u8>],
     presume_not_exists: &BTreeSet<Vec<u8>>,
-    duplicate_hints: &BTreeMap<Vec<u8>, DuplicateKeyHint>,
+    duplicate_hints: &TableInfoCache,
     return_values: bool,
     only_if_exists: bool,
     in_share_mode: bool,
@@ -1193,7 +1194,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.lock_keys_with_assertions(
             keys,
             BTreeSet::new(),
-            BTreeMap::new(),
+            TableInfoCache::default(),
             false,
             LockWaitTime::default(),
         )
@@ -1216,7 +1217,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             self.timeout,
             &keys,
             &BTreeSet::new(),
-            &BTreeMap::new(),
+            &TableInfoCache::default(),
             true,
             true,
             false,
@@ -1244,7 +1245,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         return_values: bool,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_with_assertions(keys, BTreeSet::new(), BTreeMap::new(), return_values, wait)
+        self.lock_keys_with_assertions(keys, BTreeSet::new(), TableInfoCache::default(), return_values, wait)
     }
 
     /// Acquires statement locks with the lazy INSERT assertions selected by
@@ -1253,7 +1254,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         &self,
         keys: Vec<Vec<u8>>,
         presume_not_exists: BTreeSet<Vec<u8>>,
-        duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
+        duplicate_hints: TableInfoCache,
         return_values: bool,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
@@ -1266,14 +1267,14 @@ impl<S: StoreClient> SessionTransaction<S> {
         keys: Vec<Vec<u8>>,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_in_mode(keys, BTreeSet::new(), BTreeMap::new(), false, true, wait)
+        self.lock_keys_in_mode(keys, BTreeSet::new(), TableInfoCache::default(), false, true, wait)
     }
 
     fn lock_keys_in_mode(
         &self,
         keys: Vec<Vec<u8>>,
         presume_not_exists: BTreeSet<Vec<u8>>,
-        duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
+        duplicate_hints: TableInfoCache,
         return_values: bool,
         in_share_mode: bool,
         wait: LockWaitTime,
@@ -1845,7 +1846,7 @@ pub fn lock_pessimistic_statement_with<T>(
     mut lock: impl FnMut(
         Vec<Vec<u8>>,
         BTreeSet<Vec<u8>>,
-        BTreeMap<Vec<u8>, DuplicateKeyHint>,
+        TableInfoCache,
     ) -> Result<LockKeysOutcome, String>,
     mut advance_for_update_ts: impl FnMut() -> Result<u64, String>,
     mut build: impl FnMut(Box<dyn ClusterSnapshot>, u64) -> Result<(T, Vec<BufferMutation>), String>,
@@ -1904,7 +1905,7 @@ pub fn lock_pessimistic_statement_with<T>(
             .map(|mutation| mutation.key().to_vec())
             .filter(|key| keys.binary_search(key).is_ok())
             .collect::<BTreeSet<_>>();
-        let duplicate_hints = BTreeMap::new();
+        let duplicate_hints = TableInfoCache::default();
         match lock(keys, presume_not_exists, duplicate_hints)
             .map_err(PessimisticStatementTransactionError::Build)?
         {
@@ -2370,20 +2371,12 @@ impl<S: StoreClient> SessionSnapshot<S> {
             // cache (`e.lock`), whichever statement shape opened this handle.
             self.locking = true;
         }
-        let hints: BTreeMap<Vec<u8>, DuplicateKeyHint> = self
+        let hints = self
             .bound_buffer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|buffer| {
-                keys.iter()
-                    .filter_map(|key| {
-                        buffer
-                            .duplicate_key_hint_for(key)
-                            .map(|hint| (key.clone(), hint))
-                    })
-                    .collect()
-            })
+            .map(MutationBuffer::table_info_cache)
             .unwrap_or_default();
         let outcome = lock_pessimistic(
             &mut state,
@@ -2466,7 +2459,9 @@ fn deferred_duplicate_hint(
         _ => return None,
     };
     match key {
-        TransactionCause::AlreadyExists { key, .. } => buffer.duplicate_key_hint_for(key),
+        TransactionCause::AlreadyExists { key, value, .. } => {
+            Some(buffer.table_info_cache().extract_key_exists_err(key, value))
+        }
         _ => None,
     }
 }

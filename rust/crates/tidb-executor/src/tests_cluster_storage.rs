@@ -148,7 +148,7 @@ use tidb_txnkv::Key;
         ));
         assert!(buffer.get_flags(key.as_bytes()).unwrap().has_presume_key_not_exists());
         assert_eq!(
-            buffer.duplicate_key_hint_for(key.as_bytes()).unwrap().value,
+            buffer.duplicate_key_hint_for(key.as_bytes()).value,
             "2"
         );
     }

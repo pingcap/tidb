@@ -135,10 +135,18 @@ impl TableCommon {
     ) -> Result<bool, KvTableError> {
         let presume = self.probe_insert_key(store, key, lazy, &hint)?;
         if presume {
-            let (value, index) = hint();
-            store.mark_presume_key_not_exists_with_hint(key, &value, &index);
+            self.cache_table_info_for(store, key);
+            store.mark_presume_key_not_exists(key);
         }
         Ok(presume)
+    }
+
+    /// Go `txn.CacheTableInfo(physicalTableID, tblInfo)` (`addRecord`,
+    /// `index.create`): the table a deferred duplicate check names its key
+    /// by when prewrite or a lock finds it present.
+    pub(super) fn cache_table_info_for(&self, store: &mut dyn TableStorage, key: &Key) {
+        let physical_id = tidb_tablecodec::table_key::decode_table_id(key.as_bytes());
+        store.cache_table_info(physical_id, &self.meta);
     }
 
     /// Checks for a duplicate and reports whether a local miss defers the check.
@@ -1837,7 +1845,7 @@ mod tests {
     use tidb_model::{ColumnInfo, GoShared, IndexColumn, IndexInfo};
 
     #[test]
-    fn unique_index_diagnostic_runs_for_conflict_and_deferred_check() {
+    fn unique_index_diagnostic_runs_only_for_a_conflict() {
         let table = TableCommon::with_collation(1, Vec::new(), false);
         let mut store = MemTableStorage::new();
         let key = Key::from_bytes(b"unique".to_vec());
@@ -1849,8 +1857,10 @@ mod tests {
 
         assert!(!table.check_insert_key_with_hint(&mut store, &key, false, diagnostic).unwrap());
         assert_eq!(calls.get(), 0);
+        // Go's deferred check only flags the key; the text is decoded from
+        // the key when prewrite or a lock finds it (`extractKeyExistsErr`).
         assert!(table.check_insert_key_with_hint(&mut store, &key, true, diagnostic).unwrap());
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.get(), 0);
 
         store.set(key.clone(), vec![1]).unwrap();
         let err = table.check_insert_key_with_hint(&mut store, &key, false, diagnostic).unwrap_err();
@@ -1859,7 +1869,7 @@ mod tests {
         };
         assert!(err.message.contains("'abc'"));
         assert!(err.message.contains("'table.idx'"));
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
