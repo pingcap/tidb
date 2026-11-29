@@ -3,7 +3,7 @@
 //! client-go `txnkv/txnsnapshot.KVSnapshot` as a point read uses it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::backoff::Backoff;
@@ -37,11 +37,23 @@ use crate::{Key, Result, Value, ValueEntry};
 /// this instead. Its settings and their setters are the snapshot half of
 /// [`crate::Transaction`]'s, and its [`Self::get`] sends the same request.
 pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
-    timestamp: Timestamp,
     rpc: Arc<PdC>,
     keyspace: Keyspace,
     keyspace_name: Option<String>,
     lock_backoff: Backoff,
+    read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
+    visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
+    lock_resolver_context: ResolveLocksContext,
+    /// client-go `KVSnapshot.mu`: the settings its setters change and the
+    /// read cache. A read copies what it needs under the read lock and runs
+    /// its RPC without it.
+    mu: RwLock<KvSnapshotMu>,
+}
+
+/// client-go `KVSnapshot.mu` (and the settings Go's setters write beside
+/// it, which a statement sets before its readers start).
+struct KvSnapshotMu {
+    timestamp: Timestamp,
     priority: Priority,
     rpc_interceptor: Option<RpcInterceptorChain>,
     runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
@@ -61,13 +73,10 @@ pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
     resource_group_tagger: Option<SnapshotResourceGroupTagger>,
     transaction_resource_group_tagger: Option<TransactionResourceGroupTagger>,
     read_timeout: Option<Duration>,
-    read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
-    visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
     read_replica_scope: String,
     read_lock_context: ReadLockContext,
-    lock_resolver_context: ResolveLocksContext,
     request_source: RequestSource,
-    cache: Mutex<SnapshotCache>,
+    cache: SnapshotCache,
 }
 
 /// client-go `KVSnapshot.mu.cached` and `cachedSize`: the values the
@@ -133,38 +142,40 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             "try to get snapshot with a large ts {version}"
         );
         KvSnapshot {
-            timestamp,
             rpc,
             keyspace,
             keyspace_name,
             // An optimistic transaction's (`TransactionOptions::new_optimistic`).
             lock_backoff: crate::request::RetryOptions::default_optimistic().lock_backoff,
-            priority: Priority::Normal,
-            rpc_interceptor: None,
-            runtime_stats: None,
-            variables: DEFAULT_VARIABLES.clone(),
-            resource_group_name: None,
-            snapshot_resource_group_name: None,
-            resource_control: None,
-            ru_details: None,
-            exec_details: None,
-            caller_context: None,
-            replica_read_config: ReplicaReadConfig::default(),
-            replica_read_adjuster: None,
-            not_fill_cache: false,
-            isolation_level: kvrpcpb::IsolationLevel::Si,
-            task_id: 0,
-            resource_group_tag: None,
-            resource_group_tagger: None,
-            transaction_resource_group_tagger: None,
-            read_timeout: None,
             read_timestamp_validator,
             visibility_validator,
-            read_replica_scope: String::new(),
-            read_lock_context: ReadLockContext::default(),
             lock_resolver_context,
-            request_source: RequestSource::default(),
-            cache: Mutex::default(),
+            mu: RwLock::new(KvSnapshotMu {
+                timestamp,
+                priority: Priority::Normal,
+                rpc_interceptor: None,
+                runtime_stats: None,
+                variables: DEFAULT_VARIABLES.clone(),
+                resource_group_name: None,
+                snapshot_resource_group_name: None,
+                resource_control: None,
+                ru_details: None,
+                exec_details: None,
+                caller_context: None,
+                replica_read_config: ReplicaReadConfig::default(),
+                replica_read_adjuster: None,
+                not_fill_cache: false,
+                isolation_level: kvrpcpb::IsolationLevel::Si,
+                task_id: 0,
+                resource_group_tag: None,
+                resource_group_tagger: None,
+                transaction_resource_group_tagger: None,
+                read_timeout: None,
+                read_replica_scope: String::new(),
+                read_lock_context: ReadLockContext::default(),
+                request_source: RequestSource::default(),
+                cache: SnapshotCache::default(),
+            }),
         }
     }
 
@@ -173,238 +184,276 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     /// the locks the read meets. A read at `u64::MAX` is never cached.
     pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
         let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
-        let internal = self.request_source.is_internal();
+        let (internal, trace) = {
+            let mu = self.read_mu();
+            (
+                mu.request_source.is_internal(),
+                snapshot_read_trace_context_of(
+                    mu.exec_details.as_ref(),
+                    mu.caller_context.as_ref(),
+                    mu.timestamp.version(),
+                ),
+            )
+        };
         let read = async move {
             let _timer = crate::stats::snapshot_command_timer("get", internal);
-            if let Some(value) = self.cache().cached.get(&key) {
-                return Ok(value.clone());
+            let (cached, point_get) = {
+                let mu = self.read_mu();
+                (mu.cache.cached.get(&key).cloned(), self.point_get(&mu))
+            };
+            if let Some(value) = cached {
+                return Ok(value);
             }
+            let cache_read = point_get.timestamp.version() != u64::MAX;
             // client-go `KVSnapshot.get` opens its span and discards the
             // derived ctx.
             let value = crate::trace::detached_client_span(
                 "tikvSnapshot.get",
-                self.point_get().run(key.clone()),
+                point_get.run(key.clone()),
             )
             .await?;
             // `UpdateSnapshotCache`: a read at `MaxUint64` always reads the
             // latest data, so it is not cached.
-            if self.timestamp.version() != u64::MAX {
-                self.cache().update(key, value.clone());
+            if cache_read {
+                self.write_mu().cache.update(key, value.clone());
             }
             Ok(value)
         };
-        match snapshot_read_trace_context_of(
-            self.exec_details.as_ref(),
-            self.caller_context.as_ref(),
-            self.timestamp.version(),
-        ) {
+        match trace {
             Some(statement) => crate::trace::with_trace_context(statement, Box::pin(read)).await,
             None => read.await,
         }
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, SnapshotCache> {
-        self.cache.lock().expect("snapshot cache lock poisoned")
+    fn read_mu(&self) -> std::sync::RwLockReadGuard<'_, KvSnapshotMu> {
+        self.mu.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn point_get(&self) -> PointGet<PdC> {
-        let mut replica_read_config = self.replica_read_config.clone();
+    fn write_mu(&self) -> std::sync::RwLockWriteGuard<'_, KvSnapshotMu> {
+        self.mu.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn point_get(&self, mu: &KvSnapshotMu) -> PointGet<PdC> {
+        let mut replica_read_config = mu.replica_read_config.clone();
         if replica_read_config.read_type.is_follower_read() {
-            if let Some(adjuster) = &self.replica_read_adjuster {
+            if let Some(adjuster) = &mu.replica_read_adjuster {
                 replica_read_config.apply_adjustment(adjuster(1));
             }
         }
         PointGet {
-            timestamp: self.timestamp.clone(),
+            timestamp: mu.timestamp.clone(),
             rpc: self.rpc.clone(),
             keyspace: self.keyspace,
             keyspace_name: self.keyspace_name.clone(),
             lock_backoff: self.lock_backoff.clone(),
             rpc_interceptor: snapshot_runtime_interceptor(
-                self.rpc_interceptor.clone(),
-                self.runtime_stats.clone(),
+                mu.rpc_interceptor.clone(),
+                mu.runtime_stats.clone(),
             ),
-            runtime_stats: self.runtime_stats.clone(),
-            variables: self.variables.clone(),
-            resource_group_name: self
+            runtime_stats: mu.runtime_stats.clone(),
+            variables: mu.variables.clone(),
+            resource_group_name: mu
                 .snapshot_resource_group_name
                 .as_deref()
-                .or(self.resource_group_name.as_deref())
+                .or(mu.resource_group_name.as_deref())
                 .map(str::to_owned),
-            resource_control: self.resource_control.clone(),
-            ru_details: self.ru_details.clone(),
-            priority: self.priority,
-            not_fill_cache: self.not_fill_cache,
-            isolation_level: self.isolation_level,
-            task_id: self.task_id,
-            resource_group_tag: self.resource_group_tag.clone(),
-            resource_group_tagger: self.resource_group_tagger.clone(),
-            transaction_resource_group_tagger: self.transaction_resource_group_tagger.clone(),
-            read_timeout: self.read_timeout,
+            resource_control: mu.resource_control.clone(),
+            ru_details: mu.ru_details.clone(),
+            priority: mu.priority,
+            not_fill_cache: mu.not_fill_cache,
+            isolation_level: mu.isolation_level,
+            task_id: mu.task_id,
+            resource_group_tag: mu.resource_group_tag.clone(),
+            resource_group_tagger: mu.resource_group_tagger.clone(),
+            transaction_resource_group_tagger: mu.transaction_resource_group_tagger.clone(),
+            read_timeout: mu.read_timeout,
             read_timestamp_validator: self.read_timestamp_validator.clone(),
             visibility_validator: self.visibility_validator.clone(),
-            read_replica_scope: self.read_replica_scope.clone(),
+            read_replica_scope: mu.read_replica_scope.clone(),
             replica_read_config,
-            read_lock_context: self.read_lock_context.clone(),
+            read_lock_context: mu.read_lock_context.clone(),
             lock_resolver_context: self.lock_resolver_context.clone(),
-            request_source: self.request_source.context_value(),
+            request_source: mu.request_source.context_value(),
         }
     }
 
     /// The snapshot's version.
-    pub fn timestamp(&self) -> &Timestamp {
-        &self.timestamp
+    pub fn timestamp(&self) -> Timestamp {
+        self.read_mu().timestamp.clone()
     }
 
     /// See [`crate::Transaction::set_replica_read`].
-    pub fn set_replica_read(&mut self, read_type: crate::ReplicaReadType) {
-        self.replica_read_config = ReplicaReadConfig {
+    pub fn set_replica_read(&self, read_type: crate::ReplicaReadType) {
+        let mut mu = self.write_mu();
+        mu.replica_read_config = ReplicaReadConfig {
             read_type,
             ..Default::default()
         };
     }
 
     /// See [`crate::Transaction::set_stale_read`].
-    pub fn set_stale_read(&mut self, stale_read: bool) {
-        self.replica_read_config.stale_read = stale_read;
+    pub fn set_stale_read(&self, stale_read: bool) {
+        let mut mu = self.write_mu();
+        mu.replica_read_config.stale_read = stale_read;
     }
 
     /// See [`crate::Transaction::set_match_store_labels`].
-    pub fn set_match_store_labels(&mut self, labels: Vec<crate::proto::metapb::StoreLabel>) {
-        self.replica_read_config.labels = labels;
+    pub fn set_match_store_labels(&self, labels: Vec<crate::proto::metapb::StoreLabel>) {
+        let mut mu = self.write_mu();
+        mu.replica_read_config.labels = labels;
     }
 
     /// See [`crate::Transaction::set_load_based_replica_read_threshold`].
-    pub fn set_load_based_replica_read_threshold(&mut self, busy_threshold: Duration) {
-        self.replica_read_config.busy_threshold_ms = u32::try_from(busy_threshold.as_millis())
+    pub fn set_load_based_replica_read_threshold(&self, busy_threshold: Duration) {
+        let mut mu = self.write_mu();
+        mu.replica_read_config.busy_threshold_ms = u32::try_from(busy_threshold.as_millis())
             .ok()
             .filter(|threshold| *threshold != 0)
             .unwrap_or_default();
     }
 
     /// See [`crate::Transaction::set_replica_read_adjuster`].
-    pub fn set_replica_read_adjuster(&mut self, adjuster: ReplicaReadAdjuster) {
-        self.replica_read_adjuster = Some(adjuster);
+    pub fn set_replica_read_adjuster(&self, adjuster: ReplicaReadAdjuster) {
+        let mut mu = self.write_mu();
+        mu.replica_read_adjuster = Some(adjuster);
     }
 
     /// See [`crate::Transaction::set_isolation_level`].
-    pub fn set_isolation_level(&mut self, isolation_level: kvrpcpb::IsolationLevel) {
-        self.isolation_level = isolation_level;
+    pub fn set_isolation_level(&self, isolation_level: kvrpcpb::IsolationLevel) {
+        let mut mu = self.write_mu();
+        mu.isolation_level = isolation_level;
     }
 
     /// See [`crate::Transaction::set_read_replica_scope`].
-    pub fn set_read_replica_scope(&mut self, scope: impl Into<String>) {
-        self.read_replica_scope = scope.into();
+    pub fn set_read_replica_scope(&self, scope: impl Into<String>) {
+        let mut mu = self.write_mu();
+        mu.read_replica_scope = scope.into();
     }
 
     /// See [`crate::Transaction::set_snapshot_read_timeout`].
-    pub fn set_snapshot_read_timeout(&mut self, timeout: Duration) {
-        self.read_timeout = (!timeout.is_zero()).then_some(timeout);
+    pub fn set_snapshot_read_timeout(&self, timeout: Duration) {
+        let mut mu = self.write_mu();
+        mu.read_timeout = (!timeout.is_zero()).then_some(timeout);
     }
 
     /// See [`crate::Transaction::set_snapshot_resource_group_name`].
-    pub fn set_snapshot_resource_group_name(&mut self, name: Option<String>) {
-        self.snapshot_resource_group_name = name;
+    pub fn set_snapshot_resource_group_name(&self, name: Option<String>) {
+        let mut mu = self.write_mu();
+        mu.snapshot_resource_group_name = name;
     }
 
     /// See [`crate::Transaction::set_resource_group_name`].
-    pub fn set_resource_group_name(&mut self, resource_group_name: impl Into<String>) {
-        self.resource_group_name = Some(resource_group_name.into());
-        self.snapshot_resource_group_name = None;
+    pub fn set_resource_group_name(&self, resource_group_name: impl Into<String>) {
+        let mut mu = self.write_mu();
+        mu.resource_group_name = Some(resource_group_name.into());
+        mu.snapshot_resource_group_name = None;
     }
 
     /// See [`crate::Transaction::set_resource_control`].
-    pub fn set_resource_control(&mut self, controller: ResourceGroupControllerHandle) {
-        self.resource_control = Some(controller);
+    pub fn set_resource_control(&self, controller: ResourceGroupControllerHandle) {
+        let mut mu = self.write_mu();
+        mu.resource_control = Some(controller);
     }
 
     /// See [`crate::Transaction::set_ru_details`].
-    pub fn set_ru_details(&mut self, ru_details: Arc<crate::RuDetails>) {
-        self.ru_details = Some(ru_details);
+    pub fn set_ru_details(&self, ru_details: Arc<crate::RuDetails>) {
+        let mut mu = self.write_mu();
+        mu.ru_details = Some(ru_details);
     }
 
     /// See [`crate::Transaction::set_exec_details`].
-    pub fn set_exec_details(&mut self, exec_details: Arc<crate::util::ExecDetails>) {
-        self.exec_details = Some(exec_details);
+    pub fn set_exec_details(&self, exec_details: Arc<crate::util::ExecDetails>) {
+        let mut mu = self.write_mu();
+        mu.exec_details = Some(exec_details);
     }
 
     /// See [`crate::Transaction::set_caller_context`]: the ctx client-go's
     /// `KVSnapshot.Get(ctx, k)` is called with, whose RPC interceptor the
     /// read runs.
-    pub fn set_caller_context(&mut self, context: crate::trace::TraceContext) {
-        self.caller_context = Some(context);
+    pub fn set_caller_context(&self, context: crate::trace::TraceContext) {
+        let mut mu = self.write_mu();
+        mu.caller_context = Some(context);
     }
 
     /// See [`crate::Transaction::set_resource_group_tagger`]: the tagger a
     /// transaction's requests share, which a snapshot read applies after its
     /// own tag and tagger.
     pub fn set_resource_group_tagger(
-        &mut self,
+        &self,
         resource_group_tagger: Option<TransactionResourceGroupTagger>,
     ) {
-        self.transaction_resource_group_tagger = resource_group_tagger;
+        self.write_mu().transaction_resource_group_tagger = resource_group_tagger;
     }
 
     /// See [`crate::Transaction::set_snapshot_resource_group_tagger`].
     pub fn set_snapshot_resource_group_tagger(
-        &mut self,
+        &self,
         resource_group_tagger: Option<SnapshotResourceGroupTagger>,
     ) {
-        self.resource_group_tagger = resource_group_tagger;
+        self.write_mu().resource_group_tagger = resource_group_tagger;
     }
 
     /// See [`crate::Transaction::set_resource_group_tag`].
-    pub fn set_resource_group_tag(&mut self, resource_group_tag: Option<Vec<u8>>) {
-        self.resource_group_tag = resource_group_tag;
+    pub fn set_resource_group_tag(&self, resource_group_tag: Option<Vec<u8>>) {
+        let mut mu = self.write_mu();
+        mu.resource_group_tag = resource_group_tag;
     }
 
     /// See [`crate::Transaction::set_request_source_type`].
-    pub fn set_request_source_type(&mut self, source_type: impl Into<String>) {
-        self.request_source.source_type = source_type.into();
+    pub fn set_request_source_type(&self, source_type: impl Into<String>) {
+        let mut mu = self.write_mu();
+        mu.request_source.source_type = source_type.into();
     }
 
     /// See [`crate::Transaction::set_request_source_internal`].
-    pub fn set_request_source_internal(&mut self, internal: bool) {
-        self.request_source.internal = internal;
+    pub fn set_request_source_internal(&self, internal: bool) {
+        let mut mu = self.write_mu();
+        mu.request_source.internal = internal;
     }
 
     /// See [`crate::Transaction::add_rpc_interceptor`].
-    pub fn add_rpc_interceptor(&mut self, interceptor: RpcInterceptorHandle) {
-        match &mut self.rpc_interceptor {
+    pub fn add_rpc_interceptor(&self, interceptor: RpcInterceptorHandle) {
+        let mut mu = self.write_mu();
+        match &mut mu.rpc_interceptor {
             Some(chain) => {
                 chain.link(interceptor);
             }
             None => {
                 let mut chain = RpcInterceptorChain::new();
                 chain.link(interceptor);
-                self.rpc_interceptor = Some(chain);
+                mu.rpc_interceptor = Some(chain);
             }
         }
     }
 
     /// See [`crate::Transaction::set_snapshot_runtime_stats`].
-    pub fn set_snapshot_runtime_stats(&mut self, stats: Option<Arc<SnapshotRuntimeStats>>) {
-        self.runtime_stats = stats;
+    pub fn set_snapshot_runtime_stats(&self, stats: Option<Arc<SnapshotRuntimeStats>>) {
+        let mut mu = self.write_mu();
+        mu.runtime_stats = stats;
     }
 
     /// See [`crate::Transaction::set_snapshot_variables`].
-    pub fn set_snapshot_variables(&mut self, variables: Arc<Variables>) {
-        self.variables = variables;
+    pub fn set_snapshot_variables(&self, variables: Arc<Variables>) {
+        let mut mu = self.write_mu();
+        mu.variables = variables;
     }
 
     /// See [`crate::Transaction::set_priority`].
-    pub fn set_priority(&mut self, priority: Priority) {
-        self.priority = priority;
+    pub fn set_priority(&self, priority: Priority) {
+        let mut mu = self.write_mu();
+        mu.priority = priority;
     }
 
     /// See [`crate::Transaction::set_not_fill_cache`].
-    pub fn set_not_fill_cache(&mut self, not_fill_cache: bool) {
-        self.not_fill_cache = not_fill_cache;
+    pub fn set_not_fill_cache(&self, not_fill_cache: bool) {
+        let mut mu = self.write_mu();
+        mu.not_fill_cache = not_fill_cache;
     }
 
     /// See [`crate::Transaction::set_task_id`].
-    pub fn set_task_id(&mut self, task_id: u64) {
-        self.task_id = task_id;
+    pub fn set_task_id(&self, task_id: u64) {
+        let mut mu = self.write_mu();
+        mu.task_id = task_id;
     }
 }
 
