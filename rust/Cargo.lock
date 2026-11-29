@@ -7297,6 +7297,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "tidb-ast",
+ "tidb-bitmap",
  "tidb-charset",
  "tidb-chunk",
  "tidb-codec",

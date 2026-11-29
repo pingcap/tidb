@@ -116,6 +116,24 @@ impl ConcurrentBitmap {
         }
     }
 
+    /// Go `UnsafeIsSet` through a shared bitmap: an atomic load, for a reader
+    /// that runs after the concurrent [`Self::set`]s have finished, as Go's
+    /// callers do, but holds the bitmap by `&` (e.g. behind an `Arc`).
+    #[inline]
+    pub fn is_set(&self, bit_index: isize) -> bool {
+        if bit_index < 0 || bit_index >= self.bit_len {
+            return false;
+        }
+        let index = (bit_index >> SEGMENT_WIDTH_POWER) as usize;
+        let segment = if index < INLINE_SEGMENTS {
+            &self.inline[index]
+        } else {
+            &self.segments[index - INLINE_SEGMENTS]
+        };
+        let mask = BIT_MASK >> (bit_index % SEGMENT_WIDTH as isize) as u32;
+        segment.load(Ordering::Acquire) & mask != 0
+    }
+
     /// Sets the bit on `bit_index` to be 1 (`bit_index` starts from 0).
     ///
     /// A `bit_index` bigger than the initialized bit length is ignored. This
@@ -219,6 +237,20 @@ mod tests {
                 assert!(!bm.unsafe_is_set(i as isize));
             }
         }
+    }
+
+    /// `is_set` reads what `unsafe_is_set` reads, in the inline segments and
+    /// past them.
+    #[test]
+    fn shared_reads_agree_with_unsafe_is_set() {
+        let mut bm = ConcurrentBitmap::new(1000);
+        for bit in [0, 31, 32, 255, 256, 257, 999] {
+            assert!(bm.set(bit));
+        }
+        for bit in -1..1001 {
+            assert_eq!(bm.is_set(bit), bm.unsafe_is_set(bit), "bit {bit}");
+        }
+        assert!(bm.is_set(256) && bm.is_set(999) && !bm.is_set(998));
     }
 
     // Go spawns `competitorsPerSet` goroutines per iteration (500k total), all
