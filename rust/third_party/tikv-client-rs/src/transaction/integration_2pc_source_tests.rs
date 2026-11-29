@@ -71,7 +71,7 @@ async fn source_2pc_assert_values(
     pd: &Arc<crate::mock::mocktikv::MockPdClient>,
     pairs: &[(&[u8], &[u8])],
 ) {
-    let mut transaction = source_integration_transaction(pd, false).await;
+    let transaction = source_integration_transaction(pd, false).await;
     for (key, value) in pairs {
         assert_eq!(
             transaction.get(key.to_vec()).await.unwrap().as_deref(),
@@ -2181,7 +2181,7 @@ fn source_go_integration_tests_2pc_test_TestDeleteYourWriteCauseGhostPrimary() {
         assert!(cluster.engine().mvcc_get_by_key(&k2).lock.is_none());
         assert!(cluster.engine().mvcc_get_by_key(&k3).lock.is_some());
 
-        let mut reader = source_integration_transaction(&pd, false).await;
+        let reader = source_integration_transaction(&pd, false).await;
         assert_eq!(reader.get(k3.clone()).await.unwrap(), Some(vec![2]));
         assert!(cluster.engine().mvcc_get_by_key(&k3).lock.is_none());
     });
@@ -2256,7 +2256,7 @@ fn source_go_integration_tests_2pc_test_TestDeleteAllYourWrites() {
         for key in &keys {
             let info = cluster.engine().mvcc_get_by_key(key);
             assert!(info.lock.is_none());
-            let mut reader = source_integration_transaction(&pd, false).await;
+            let reader = source_integration_transaction(&pd, false).await;
             assert_eq!(reader.get(key.clone()).await.unwrap(), None);
         }
     });
@@ -3121,7 +3121,7 @@ fn source_go_integration_tests_2pc_test_TestFailCommitTimeout() {
         assert!(Box::pin(transaction.commit()).await.is_err());
         fail::remove("tikvclient/rpcCommitTimeout");
 
-        let mut reader = source_integration_transaction(&pd, false).await;
+        let reader = source_integration_transaction(&pd, false).await;
         assert!(reader.get(keys[0].clone()).await.unwrap().is_some());
         assert!(reader.get(keys[1].clone()).await.unwrap().is_some());
         scenario.teardown();
@@ -3153,7 +3153,7 @@ fn source_go_integration_tests_2pc_test_TestCommitMultipleRegions() {
             transaction.put(key.clone(), value.clone()).await.unwrap();
         }
         Box::pin(transaction.commit()).await.unwrap();
-        let mut reader = source_integration_transaction(&pd, false).await;
+        let reader = source_integration_transaction(&pd, false).await;
         for (key, value) in &small {
             assert_eq!(reader.get(key.clone()).await.unwrap().as_ref(), Some(value));
         }
@@ -3173,7 +3173,7 @@ fn source_go_integration_tests_2pc_test_TestCommitMultipleRegions() {
             transaction.put(key.clone(), value.clone()).await.unwrap();
         }
         Box::pin(transaction.commit()).await.unwrap();
-        let mut reader = source_integration_transaction(&pd, false).await;
+        let reader = source_integration_transaction(&pd, false).await;
         for (key, value) in &large {
             assert_eq!(reader.get(key.clone()).await.unwrap().as_ref(), Some(value));
         }

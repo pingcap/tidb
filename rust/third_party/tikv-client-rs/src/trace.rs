@@ -1968,7 +1968,7 @@ mod client_span_tests {
 
     #[tokio::test]
     async fn point_get_reports_a_snapshot_get_beside_its_region_request() {
-        let mut transaction = mock_transaction(mock_pd(default_response));
+        let transaction = mock_transaction(mock_pd(default_response));
         let (handler, recorded) = recorder();
         let value = with_client_spans(handler, transaction.get(vec![5_u8])).await;
         assert_eq!(value.unwrap(), Some(b"v".to_vec()));
@@ -1997,7 +1997,7 @@ mod client_span_tests {
 
     #[tokio::test]
     async fn batch_get_reports_one_region_request_per_region_task() {
-        let mut transaction = mock_transaction(mock_pd(default_response));
+        let transaction = mock_transaction(mock_pd(default_response));
         let (handler, recorded) = recorder();
         let pairs = with_client_spans(handler, transaction.batch_get(vec![vec![5_u8], vec![11]]))
             .await
@@ -2091,7 +2091,7 @@ mod client_span_tests {
 
     async fn get_lines(rpc: Arc<crate::mock::MockPdClient>, key: u8) -> Vec<String> {
         let (handler, recorded) = recorder();
-        let mut transaction = mock_transaction(rpc);
+        let transaction = mock_transaction(rpc);
         with_client_spans(handler, transaction.get(vec![key]))
             .await
             .unwrap();

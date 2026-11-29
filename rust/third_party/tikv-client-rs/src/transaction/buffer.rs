@@ -1217,7 +1217,7 @@ mod tests {
     #[test]
     fn source_transaction_uses_the_exact_staged_memdb_for_reads_flags_and_commit() {
         let key = Key::from(b"direct".to_vec());
-        let mut buffer = Buffer::new(false);
+        let buffer = Buffer::new(false);
 
         let discarded = buffer.mem_buffer().staging();
         buffer
@@ -1274,7 +1274,7 @@ mod tests {
     #[test]
     fn source_api_v2_memdb_surface_keeps_logical_keys_and_commit_encodes_once() {
         let keyspace = Keyspace::try_enable(42).unwrap();
-        let mut buffer = Buffer::new_with_keyspace(false, keyspace);
+        let buffer = Buffer::new_with_keyspace(false, keyspace);
         buffer.mem_buffer().set(b"key", b"value").unwrap();
 
         let physical = Key::from(b"key".to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
@@ -1288,7 +1288,7 @@ mod tests {
 
     #[test]
     fn source_direct_memdb_lock_flags_are_authoritative() {
-        let mut buffer = Buffer::new(true);
+        let buffer = Buffer::new(true);
         buffer.mem_buffer().update_flags(
             b"shared",
             &[

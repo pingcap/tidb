@@ -3,7 +3,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_combined_key_shapes_node_capacities_and_bounds_are_ordered() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for i in 0..256u16 {
             let key = [i as u8];
             tree.set(&key, Some(&key), &[]).unwrap();
@@ -33,7 +33,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_combined_prefix_flags_handles_and_discard_contracts_hold() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for key in [b"a".as_slice(), b"aa", b"aaa", &[1, 1, 1], &[1, 1, 2]] {
             tree.set(key, Some(key), &[]).unwrap();
             assert_eq!(tree.get(key).unwrap(), key);
@@ -71,7 +71,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn cleanup_of_a_write_over_flags_alone_keeps_only_persistent_flags() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         let stage = tree.staging();
         tree.set(b"plain", None, &[FlagsOp::SetPresumeKeyNotExists])
             .unwrap();
@@ -90,7 +90,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_staging_history_persistent_flags_and_handles_match_art() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         let stage = tree.staging();
         tree.set(b"ephemeral", Some(b"one"), &[]).unwrap();
         tree.set(b"persistent", Some(b"two"), &[FlagsOp::SetKeyLocked])
@@ -142,7 +142,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_ordinary_iterators_invalidate_but_snapshots_remain_stable() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         tree.set(b"a", Some(b"one"), &[]).unwrap();
         let snapshot = tree.snapshot();
         let iterator = tree.iter(None, None);
@@ -158,7 +158,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_limits_hooks_cache_stage_inspection_and_reset_are_source_compatible() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         let observed = Arc::new(AtomicU64::new(0));
         let result = observed.clone();
         tree.set_memory_footprint_change_hook(Arc::new(move |memory| {
@@ -192,7 +192,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_hundred_thousand_decimal_keys_and_long_common_prefixes_are_retrievable() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for number in 0..100_000 {
             let key = format!("{number:010}").into_bytes();
             tree.set(&key, Some(&key), &[]).unwrap();
@@ -214,7 +214,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_snapshot_iterators_are_stable_and_shareable_after_tree_writes() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for value in 0..48u8 {
             let key = [0, value];
             tree.set(&key, Some(&key), &[]).unwrap();
@@ -245,7 +245,7 @@ use crate::error::TransactionTooLargeError;
     /// appear, and an inverted window is empty in both directions.
     #[test]
     fn an_iterator_window_is_seeked_and_an_inverted_one_is_empty() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for key in [b"a".as_slice(), b"b", b"c", b"d"] {
             tree.set(key, Some(key), &[]).unwrap();
         }
@@ -281,7 +281,7 @@ use crate::error::TransactionTooLargeError;
                 tree.allocator.vlog_allocator.arena().capacity(),
             )
         };
-        let mut tree = Art::new();
+        let tree = Art::new();
         assert_eq!(tree.memory_footprint(), 0);
         tree.set(b"a", Some(b"one"), &[]).unwrap();
         assert_eq!(arenas(&tree), (4096, 4096));
@@ -299,7 +299,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_discard_values_releases_storage_and_invalidates_value_readers() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         let observed = Arc::new(AtomicU64::new(0));
         let hook_observed = observed.clone();
         tree.set_memory_footprint_change_hook(Arc::new(move |memory| {
@@ -329,7 +329,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_inspect_stage_follows_reverse_value_log_order() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         let stage = tree.staging();
         tree.set(b"b", Some(b"first"), &[]).unwrap();
         tree.set(b"a", Some(b"second"), &[]).unwrap();
@@ -353,7 +353,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_flags_only_set_enforces_total_buffer_limit() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         tree.set_entry_size_limit(u64::MAX, 1);
         let error = tree.set(b"ab", None, &[FlagsOp::SetKeyLocked]).unwrap_err();
         assert!(error.downcast_ref::<TransactionTooLargeError>().is_some());
@@ -363,7 +363,7 @@ use crate::error::TransactionTooLargeError;
 
     #[test]
     fn source_uncovered_finished_snapshot_iterator_next_is_idempotent() {
-        let mut tree = Art::new();
+        let tree = Art::new();
         tree.set(b"a", Some(b"value"), &[]).unwrap();
         let mut iterator = tree.snapshot().iter(None, None, false);
         iterator.next().unwrap();
@@ -378,7 +378,7 @@ use crate::error::TransactionTooLargeError;
 /// so does Cleanup, after which the value log counts only its used bytes.
 #[test]
 fn mem_and_its_hook_match_a_go_memdb() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     let hooks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = hooks.clone();
     tree.set_memory_footprint_change_hook(Arc::new(move |memory| {

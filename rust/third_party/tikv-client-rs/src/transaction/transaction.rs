@@ -13742,7 +13742,7 @@ mod tests {
                 panic!("unexpected request while testing commit-ts snapshot reads");
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -13846,7 +13846,7 @@ mod tests {
                 }) as Box<dyn Any>)
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -13888,7 +13888,7 @@ mod tests {
                 }) as Box<dyn Any>)
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -13975,7 +13975,7 @@ mod tests {
                 }) as Box<dyn Any>)
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(u64::MAX),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -14228,7 +14228,7 @@ mod tests {
                 panic!("a different latest point-get lock must not be resolved");
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(u64::MAX),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -14286,7 +14286,7 @@ mod tests {
                 panic!("unexpected point-get lock-skip request");
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(u64::MAX),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -14340,7 +14340,7 @@ mod tests {
                 panic!("unexpected resolve-TS point-get request");
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(u64::MAX),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -14541,7 +14541,7 @@ mod tests {
                 panic!("unexpected response-level BatchGet retry request");
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(3),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -14701,7 +14701,7 @@ mod tests {
                 Ok(Box::new(kvrpcpb::BatchGetResponse::default()) as Box<dyn Any>)
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -14824,7 +14824,7 @@ mod tests {
                 }
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -15838,7 +15838,7 @@ mod tests {
                 }) as Box<dyn Any>)
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -16082,7 +16082,7 @@ mod tests {
                 Ok(response)
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -16810,7 +16810,7 @@ mod tests {
                 panic!("unexpected request")
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(100),
             rpc,
             TransactionOptions::new_optimistic()
@@ -16894,7 +16894,7 @@ mod tests {
             Error::TransactionAbortedByGc(_)
         ));
 
-        let mut scan_transaction = make_transaction(200);
+        let scan_transaction = make_transaction(200);
         cache.update(210, Instant::now());
         let scan_error = match scan_transaction.scan(b"~safepoint/".to_vec().., 10).await {
             Ok(_) => panic!("scan older than the safe point must fail"),
@@ -16902,7 +16902,7 @@ mod tests {
         };
         assert!(matches!(scan_error, Error::TransactionAbortedByGc(_)));
 
-        let mut batch_transaction = make_transaction(300);
+        let batch_transaction = make_transaction(300);
         cache.update(310, Instant::now());
         let batch_error = match batch_transaction
             .batch_get((0..10).map(|index| format!("~safepoint/key{index:08}")))
@@ -17048,7 +17048,7 @@ mod tests {
                 }) as Box<dyn Any>)
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(1),
             rpc,
             TransactionOptions::new_optimistic()
@@ -20369,6 +20369,10 @@ mod tests {
         let buffer_reads_by_hook = buffer_reads.clone();
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let statuses_by_hook = statuses.clone();
+        // client-go `BufferBatchGetter.BatchGet`: a key the buffer tiers do
+        // not hold is read from the snapshot.
+        let snapshot_reads = Arc::new(Mutex::new(Vec::new()));
+        let snapshot_reads_by_hook = snapshot_reads.clone();
         let physical_a_by_hook = physical_a.clone();
         let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |request: &dyn Any| {
@@ -20405,6 +20409,13 @@ mod tests {
                             .collect(),
                         ..Default::default()
                     }) as Box<dyn Any>);
+                }
+                if let Some(request) = request.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    snapshot_reads_by_hook
+                        .lock()
+                        .unwrap()
+                        .push(request.keys.clone());
+                    return Ok(Box::<kvrpcpb::BatchGetResponse>::default() as Box<dyn Any>);
                 }
                 if let Some(request) = request.downcast_ref::<kvrpcpb::CommitRequest>() {
                     committed_by_hook.lock().unwrap().push(request.clone());
@@ -20533,6 +20544,16 @@ mod tests {
             vec![KvPair(Key::from("a".to_owned()), b"one".to_vec())]
         );
         assert_eq!(buffer_reads.load(Ordering::SeqCst), 3);
+        let physical_missing: Vec<u8> = crate::request::EncodeKeyspace::encode_keyspace(
+            Key::from("missing".to_owned()),
+            keyspace,
+            crate::request::KeyMode::Txn,
+        )
+        .into();
+        assert_eq!(
+            *snapshot_reads.lock().unwrap(),
+            vec![vec![physical_missing]]
+        );
         assert_eq!(
             transaction
                 .get_with_options("a".to_owned(), &[GetOption::ReturnCommitTs])
@@ -20557,6 +20578,9 @@ mod tests {
             0
         );
         assert_eq!(buffer_reads.load(Ordering::SeqCst), 4);
+        // client-go `KVSnapshot.getSnapCacheWithoutLock`: the absent key's
+        // cached empty entry answers even when the commit ts is required.
+        assert_eq!(snapshot_reads.lock().unwrap().len(), 1);
         assert_eq!(
             transaction.get("a".to_owned()).await.unwrap(),
             Some(b"one".to_vec())
@@ -23791,7 +23815,7 @@ mod tests {
                 panic!("large-lock point read must not dispatch cleanup");
             },
         )));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(u64::MAX),
             pd_client,
             TransactionOptions::new_optimistic().read_only(),
@@ -23865,7 +23889,7 @@ mod tests {
                     panic!("read-through lock must not synchronously clean the secondary");
                 },
             )));
-            let mut transaction = Transaction::new(
+            let transaction = Transaction::new(
                 Timestamp::from_version(u64::MAX),
                 pd_client,
                 TransactionOptions::new_optimistic().read_only(),

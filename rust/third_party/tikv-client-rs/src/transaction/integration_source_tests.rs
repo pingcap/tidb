@@ -43,7 +43,7 @@ impl crate::transaction::range_task::RangeTaskHandler for SourceDeleteRangeHandl
 async fn source_delete_range_data(
     pd: &Arc<crate::mock::mocktikv::MockPdClient>,
 ) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let mut reader = source_integration_transaction(pd, false).await;
+    let reader = source_integration_transaction(pd, false).await;
     reader
         .scan(b"~delete_range/a".to_vec().., u32::MAX)
         .await
@@ -588,7 +588,7 @@ fn source_go_integration_tests_async_commit_fail_test_TestPointGetWithAsyncCommi
         assert!(cluster.engine().mvcc_get_by_key(&key_a).lock.is_some());
         assert!(cluster.engine().mvcc_get_by_key(&key_b).lock.is_some());
 
-        let mut point_reader = source_integration_transaction(&pd, false).await;
+        let point_reader = source_integration_transaction(&pd, false).await;
         assert_eq!(
             point_reader.get(key_a.clone()).await.unwrap(),
             Some(b"v1".to_vec())
@@ -1032,7 +1032,7 @@ async fn source_go_integration_tests_1pc_test_Test1PCDisallowMultiRegion() {
         info.lock().unwrap().as_ref().unwrap()["one_pc_fallback"],
         true
     );
-    let mut reader = Transaction::new(
+    let reader = Transaction::new(
         crate::pd::PdClient::get_timestamp(Arc::clone(&pd))
             .await
             .unwrap(),
@@ -1769,7 +1769,7 @@ async fn source_go_integration_tests_isolation_test_TestReadWriteConflict() {
             barrier.wait().await;
             let mut reads = Vec::new();
             while !done.load(Ordering::Acquire) {
-                let mut transaction = source_integration_transaction(&pd, false).await;
+                let transaction = source_integration_transaction(&pd, false).await;
                 let start_ts = transaction.timestamp.version();
                 if let Ok(Some(entry)) = transaction
                     .get_with_options(key.clone(), &[GetOption::ReturnCommitTs])
@@ -2346,7 +2346,7 @@ async fn source_go_integration_tests_async_commit_test_TestCheckSecondaries() {
 
     let (cluster, pd) = source_integration_store();
     let (keys, _start_ts, min_commit_ts) = prepare(&cluster, &pd, "primary-only", 0).await;
-    let mut reader = source_integration_transaction(&pd, false).await;
+    let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(
         reader.get(keys[0].clone()).await.unwrap(),
         Some(b"new".to_vec())
@@ -2367,7 +2367,7 @@ async fn source_go_integration_tests_async_commit_test_TestCheckSecondaries() {
         .engine()
         .commit(std::slice::from_ref(&keys[1]), start_ts, commit_ts)
         .unwrap();
-    let mut reader = source_integration_transaction(&pd, false).await;
+    let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(
         reader.get(keys[0].clone()).await.unwrap(),
         Some(b"new".to_vec())
@@ -2385,7 +2385,7 @@ async fn source_go_integration_tests_async_commit_test_TestCheckSecondaries() {
         .engine()
         .rollback(std::slice::from_ref(&keys[1]), start_ts)
         .unwrap();
-    let mut reader = source_integration_transaction(&pd, false).await;
+    let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(reader.get(keys[0].clone()).await.unwrap(), None);
     wait_resolved(&cluster, &keys).await;
     for key in &keys {
@@ -2439,7 +2439,7 @@ fn source_go_integration_tests_async_commit_test_TestPessimisticTxnResolveAsyncC
                 .await
                 .unwrap();
             Box::pin(transaction.commit()).await.unwrap();
-            let mut reader = source_integration_transaction(&pd, false).await;
+            let reader = source_integration_transaction(&pd, false).await;
             assert_eq!(
                 reader.get(key).await.unwrap(),
                 Some(b"pessimistic-value".to_vec())
@@ -2548,7 +2548,7 @@ fn source_go_integration_tests_async_commit_test_TestResolveTxnFallbackFromAsync
                     [(&primary, b"p0".as_slice()), (&secondary, b"s0".as_slice())]
                 };
                 for (key, expected) in order {
-                    let mut reader = source_integration_transaction(&pd, false).await;
+                    let reader = source_integration_transaction(&pd, false).await;
                     assert_eq!(
                     reader.get(key.clone()).await.unwrap(),
                     Some(expected.to_vec()),

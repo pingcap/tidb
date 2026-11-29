@@ -299,7 +299,7 @@ fn source_go_integration_tests_lock_test_TestCleanLock() {
                 .unwrap();
         }
         Box::pin(writer.commit()).await.unwrap();
-        let mut reader = source_integration_transaction(&pd, false).await;
+        let reader = source_integration_transaction(&pd, false).await;
         for byte in b'a'..=b'z' {
             assert_eq!(
                 reader
@@ -735,7 +735,7 @@ async fn source_go_integration_tests_lock_test_TestBatchResolveLocks() {
         .cleanup_locks(store, locks, Arc::clone(&pd), Keyspace::Disable, None)
         .await
         .unwrap();
-    let mut reader = source_integration_transaction(&pd, false).await;
+    let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(reader.get(normal_secondary).await.unwrap(), None);
     assert_eq!(
         reader.get(async_secondary).await.unwrap(),
@@ -899,7 +899,7 @@ fn source_go_integration_tests_lock_test_TestResolveTxnFallenBackFromAsyncCommit
             .await
             .unwrap();
             assert!(cluster.engine().mvcc_get_by_key(&primary).lock.is_none());
-            let mut reader = source_integration_transaction(&pd, false).await;
+            let reader = source_integration_transaction(&pd, false).await;
             assert_eq!(reader.get(primary).await.unwrap(), None);
             assert_eq!(reader.get(secondary).await.unwrap(), None);
         },
@@ -930,7 +930,7 @@ async fn source_go_integration_tests_lock_test_TestBatchResolveTxnFallenBackFrom
         .unwrap();
     assert!(cluster.engine().mvcc_get_by_key(&primary).lock.is_none());
     assert!(cluster.engine().mvcc_get_by_key(&secondary).lock.is_none());
-    let mut reader = source_integration_transaction(&pd, false).await;
+    let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(reader.get(primary).await.unwrap(), None);
     assert_eq!(reader.get(secondary).await.unwrap(), None);
 }
@@ -1565,7 +1565,7 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestCheckTxnStatusSentT
     assert!(result.live_locks.is_empty());
     assert!(cluster.engine().mvcc_get_by_key(&key2).lock.is_none());
 
-    let mut reader = source_integration_transaction(&pd, false).await;
+    let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(reader.get(key3).await.unwrap(), Some(b"v3-1".to_vec()));
     assert_eq!(reader.get(key2).await.unwrap(), None);
     assert_eq!(reader.get(key1).await.unwrap(), Some(b"v1-1".to_vec()));
@@ -1654,7 +1654,7 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestBatchResolveLocks()
         .scan_locks(b"~lock/tikv-batch/", b"~lock/tikv-batch0", u64::MAX)
         .unwrap()
         .is_empty());
-    let mut reader = source_integration_transaction(&pd, false).await;
+    let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(reader.get(key1).await.unwrap(), None);
     assert_eq!(reader.get(key2).await.unwrap(), Some(b"v2".to_vec()));
     assert_eq!(reader.get(key3).await.unwrap(), Some(b"v3".to_vec()));

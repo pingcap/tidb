@@ -1346,7 +1346,7 @@ mod tests {
     async fn a_snapshot_get_runs_the_caller_contexts_interceptor() {
         let manager = crate::MockInterceptorManager::new();
         let (pd_client, _) = recording_store();
-        let (_, mut snapshot) = read_pair(&pd_client, u64::MAX);
+        let (_, snapshot) = read_pair(&pd_client, u64::MAX);
         snapshot.set_caller_context(crate::interceptor::with_rpc_interceptor(
             &crate::trace::TraceContext::default(),
             manager.create_mock_interceptor("CALLER"),

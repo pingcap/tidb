@@ -2540,7 +2540,7 @@ mod tests {
 
     #[test]
     fn memdb_set_delete_staging_and_snapshot_match_source_contract() {
-        let mut db = MemDb::new();
+        let db = MemDb::new();
         assert!(db.set(b"key", b"").is_err());
         db.set(b"key", b"value").unwrap();
         assert_eq!(db.get(b"key").unwrap(), b"value");
@@ -2558,7 +2558,7 @@ mod tests {
 
     #[test]
     fn snapshot_batches_survive_staged_writes_and_invalidate_on_stage_zero_release() {
-        let mut db = MemDb::new();
+        let db = MemDb::new();
         db.set(b"a", b"one").unwrap();
         let stage = db.staging();
         db.set(b"a", b"two").unwrap();
@@ -2592,7 +2592,7 @@ mod tests {
 
     #[test]
     fn batched_snapshot_iteration_honors_forward_reverse_and_exclusive_upper_bounds() {
-        let mut db = MemDb::new();
+        let db = MemDb::new();
         for key in 0u8..=4 {
             db.set(&[key], &[key]).unwrap();
         }
@@ -2742,7 +2742,7 @@ mod tests {
 
     #[test]
     fn memdb_facade_forwards_batch_snapshot_checkpoint_stage_and_metrics_contracts() {
-        let mut db = MemDb::new();
+        let db = MemDb::new();
         assert_eq!(db.entry_size_limit(), (u64::MAX, u64::MAX));
         assert!(db.stages().is_empty());
         assert!(!db.flush(false).unwrap());
@@ -2852,12 +2852,12 @@ mod tests {
 
     #[test]
     fn source_uncovered_art_update_flags_ignores_set_errors() {
-        let mut db = MemDb::new();
+        let db = MemDb::new();
         db.set_entry_size_limit(u64::MAX, 1);
         db.update_flags(b"ab", &[FlagsOp::SetKeyLocked]);
         assert!(db.get_flags(b"ab").unwrap().has_locked());
 
-        let mut oversized = MemDb::new();
+        let oversized = MemDb::new();
         oversized.update_flags(
             &vec![0; super::super::rbt::MAX_KEY_LEN + 1],
             &[FlagsOp::SetKeyLocked],
