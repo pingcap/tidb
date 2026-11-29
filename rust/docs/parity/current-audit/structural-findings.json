@@ -25,7 +25,7 @@
       "id": "T33",
       "status": "open",
       "area": "Executor, DML and expressions",
-      "gap": "The memory arbitrator's goroutine-owned state sits behind Rust locks: `RootPoolEntry.arbitrator_mu` (Go `arbitratorMu`, \"mutable for arbitrator\"), `EntryMap.quota_shards` (\"controlled by arbitrator\"), `MemArbitrator.privileged_entry` / `under_kill` / `under_cancel` (touched only by the arbitrator goroutine), `MemArbitrator.actions` / `await_free` (set under `controlMu` before the goroutine starts, then read without a lock) and `ArbitrationContext.arbitrate_helper` (immutable after `NewArbitrationContext`). Go's arbitrator goroutine owns these; Rust shares one `Arc<MemArbitrator>` and locks them.",
+      "gap": "Go runs each arbitration round under one `execMu` (`tick`), and the round state lives under it: `privilegedEntry`, `underKill`, `underCancel`, `entryMap.quotaShards` (\"controlled by arbitrator\") and each entry's `arbitratorMu` (\"mutable for arbitrator\"). Rust keeps `exec_mu` but gives each of these its own lock taken inside the round (`MemArbitrator.privileged_entry` / `under_kill` / `under_cancel`, `EntryMap.quota_shards`, `RootPoolEntry.arbitrator_mu`). `MemArbitrator.actions` / `await_free` are set under `controlMu` before the goroutine starts and read without a lock; `ArbitrationContext.arbitrate_helper` is immutable after `NewArbitrationContext` (the Rust setter serves tests).",
       "go_owner": "`util/memory.MemArbitrator`, `rootPoolEntry`, `entryMap`, `ArbitrationContext`"
     }
   ],

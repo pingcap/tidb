@@ -12,7 +12,7 @@ CompressionEstimator.records  Go compressionEstimator.mu
 CorrelatedColumn.data  register T28 (Go shares *types.Datum with one goroutine at a time)
 DomainMap.domains  Go domainMap.mu
 EntryMap.context_cache  Go sync.Map: a lock in Go too
-EntryMap.quota_shards  register T33 (Go "controlled by arbitrator")
+EntryMap.quota_shards  register T33 (Go: round state under execMu, no lock of its own)
 EntryMapShard.entries  Go entryMapShard embeds sync.RWMutex
 GcStatesManagerSimulator.keyspace_gc_states  Go gcStatesManagerSimulator.mu
 HashAggRuntimeStats.final_stats  register T28 (Go appends in Open; each worker then owns its *AggWorkerStat)
@@ -23,9 +23,9 @@ Manager.waiting_queues  Go lockwaiter Manager.mu
 MemArbitrator.actions  register T33 (set under controlMu before the goroutine starts, then read without a lock)
 MemArbitrator.await_free  register T33 (set under controlMu before the goroutine starts, then read without a lock)
 MemArbitrator.mu  Go mu struct{sync.Mutex; ...}
-MemArbitrator.privileged_entry  register T33 (arbitrator goroutine only)
-MemArbitrator.under_cancel  register T33 (arbitrator goroutine only)
-MemArbitrator.under_kill  register T33 (arbitrator goroutine only)
+MemArbitrator.privileged_entry  register T33 (Go: round state under execMu, no lock of its own)
+MemArbitrator.under_cancel  register T33 (Go: round state under execMu, no lock of its own)
+MemArbitrator.under_kill  register T33 (Go: round state under execMu, no lock of its own)
 MinMaxRecomputeSingleRowWorker.exec  register T28 (MV recompute worker slot)
 MockGlobalAccessor.vals  Go mock of the shared GlobalVarAccessor, safe only in single-goroutine tests; the Rust trait object is Sync
 MppExecBuilder.counts  register T28 (Go aliases one []int64 between the builder and the scan, one goroutine)
@@ -35,7 +35,7 @@ MppTaskHandlerMap.task_handlers  Go MPPTaskHandlerMap.mu
 ParallelNestedLoopApplyExec.worker_wg  Go sync.WaitGroup over the worker handles
 QueryCopStoreLimiter.stores  Go sync.Map: a lock in Go too
 Queue.waiters  Go: queue is touched only under lockwaiter Manager.mu
-RootPoolEntry.arbitrator_mu  register T33 (Go "mutable for arbitrator": the arbitrator goroutine owns it)
+RootPoolEntry.arbitrator_mu  register T33 (Go: round state under execMu, no lock of its own)
 RootPoolEntry.task_mu  Go: protected by the arbitrator's tasks mutex
 RuntimeStatsWithConcurrencyInfo.concurrency  Go embedded sync.Mutex ("protect concurrency")
 SchemaCoordinator.sessions  Go schemaCoordinator.mu (sync.RWMutex)
