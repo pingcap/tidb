@@ -21,7 +21,8 @@ After this plan, `rust/third_party/tikv-client-rs/src/txnkv/txnlock/lock_resolve
 - [x] (2026-11-29) R4.1 (in `transaction/lock.rs`; the move to `txnkv/txnlock/` is R4.3): `resolve_locks_with_context_body` is client-go `resolveLocks` (its `resolve` closure, `txnExpireTime`, `batchLiteResolveTxn`, the classification) over `ResolveLocksCall`; `resolveAsyncCommitLock`, `resolveLock` and `batchLiteResolveLocks` in Go's shape over the existing request helpers; client-go `TxnStatus` (independent `ttl` / `commitTS` / `action` / `primaryLock`) replaces the `TransactionStatusKind` enum; `getTxnStatusFromLock` reads the oracle's low-resolution timestamp per lock (MaxUint64 for TTL 0) and `getTxnStatus` takes no further TSO; expiry is `oracle.IsExpired` / `UntilExpired` (`StoreOracle`, which with no oracle keeps the last PD timestamp as `pdOracle`'s `lastTS`); `BatchResolveLocks` reads `status.primaryLock` / `status.ttl`; Go's `tryResolveLock`, `resolveLock`, `resolveAsyncCommitLockReturn` failpoints.
 - [x] (2026-11-29) R4.2: client-go's request helpers by name over one `send_req` (client-go `lr.store.SendReq`: leader-not-found, gRPC and region errors backed off, a region error the sender hands back costing BoRegionMiss and a relocation): `resolveLock`, `resolveRegionLocks` (a region error regroups only its own keys), `batchLiteResolveLocks` with `inplaceOrScheduleAsync`, `resolveAsyncResolveData`, `asyncResolveData.addKeys` / `checkSecondaries` / `checkAllSecondaries` (the running commit-ts checks, `nonAsyncCommitLock`), `resolvePessimisticLock` (locate, clean check and send in one loop). Gone: `resolve_lock_with_retry_inner`, `resolve_lite_locks_with_retry_for_read_cleanup`, `schedule_grouped_read_cleanup`, the read-cleanup schedulers, `SecondaryLocksStatus` and its merge.
 - [x] (2026-11-29) R4.3 (move): `transaction/lock.rs` is `txnkv/txnlock/lock_resolver.rs` (client-go `lock_resolver.go`), `ExtractLockFromKeyErr` / `ExtractLocksFromKeyErr` and their tests are `txnkv/txnlock/lock.rs` (`lock.go`); `transaction` keeps its re-exports through `transaction::lock`.
-- [ ] R4.4: `TxnStatus` (in `transaction/requests.rs`) and `Lock` to `lock_resolver.rs`; `GetTxnStatus` against client-go.
+- [x] (2026-11-29) R4.4: `TxnStatus` (client-go `lock_resolver.go`) and its tests live in `txnkv/txnlock/lock_resolver.rs`; `Lock` already did. client-go `GetTxnStatus` stays unported: Go TiDB never calls it.
+- [x] (2026-11-29) Real TiKV (fresh playgrounds): realtikv txntest + pipelineddmltest 72/72, pessimistictest 70/70.
 - [ ] Each step: client-rust suite in the upstream clone, TiDB scoped gate + replay, push to both remotes, upstream to ngaut/client-rust with the round-trip check.
 
 ## Surprises & Discoveries
@@ -37,7 +38,7 @@ After this plan, `rust/third_party/tikv-client-rs/src/txnkv/txnlock/lock_resolve
 
 ## Outcomes & Retrospective
 
-(R4.1, R4.2 and the R4.3 move landed; R4.4 open.)
+(2026-11-29) Every resolver function client-go's `lock_resolver.go` and `lock.go` define that Go TiDB reaches has one client-rust function under its name at its Go path. Two behaviour gaps closed on the way (present async-commit secondaries left behind when one was missing; region-not-found failing a resolve), and a live lock no longer costs PD TSO requests. Left: the `cargo test`-only timeouts in Surprises, unattributed.
 
 ## Context and Orientation
 

@@ -100,7 +100,7 @@ pub use lock::ResolvingLock;
 pub use lock::ResolvingLocksGuard;
 pub use lock::ASYNC_RESOLVE_LOCK_SEMAPHORE_LIMIT;
 pub use lock::RESOLVED_CACHE_SIZE;
-pub use requests::TxnStatus;
+pub use crate::txnkv::txnlock::lock_resolver::TxnStatus;
 #[doc(hidden)]
 pub mod arena;
 mod snapshot;

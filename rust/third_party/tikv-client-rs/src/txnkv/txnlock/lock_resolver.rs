@@ -47,7 +47,6 @@ use crate::timestamp::TimestampExt;
 use crate::transaction::requests;
 use crate::transaction::requests::new_check_secondary_locks_request;
 use crate::transaction::requests::new_check_txn_status_request;
-use crate::transaction::requests::TxnStatus;
 use crate::Error;
 use crate::Result;
 
@@ -2229,6 +2228,102 @@ impl Drop for ResolvingLocksGuard {
     }
 }
 
+/// client-go `txnlock.TxnStatus`: a transaction's status as `CheckTxnStatus`
+/// answered it. It should be Lock or Commit or Rollback.
+#[derive(Debug, Clone, Default)]
+pub struct TxnStatus {
+    /// Set from the `CheckTxnStatus` response; read only.
+    pub(crate) ttl: u64,
+    pub(crate) commit_ts: u64,
+    pub(crate) action: kvrpcpb::Action,
+    pub(crate) primary_lock: Option<kvrpcpb::LockInfo>,
+}
+
+/// client-go `getTxnStatus`'s reading of the response: the action and the
+/// primary lock, then the TTL of a live transaction or else its commit ts.
+impl From<kvrpcpb::CheckTxnStatusResponse> for TxnStatus {
+    fn from(resp: kvrpcpb::CheckTxnStatusResponse) -> TxnStatus {
+        let mut status = TxnStatus {
+            action: kvrpcpb::Action::try_from(resp.action).unwrap(),
+            primary_lock: resp.lock_info,
+            ..Default::default()
+        };
+        if resp.lock_ttl != 0 {
+            status.ttl = resp.lock_ttl;
+        } else {
+            status.commit_ts = resp.commit_version;
+        }
+        status
+    }
+}
+
+impl TxnStatus {
+    /// client-go `IsCommitted`: the final status is Commit.
+    pub fn is_committed(&self) -> bool {
+        self.commit_ts > 0
+    }
+
+    /// client-go `IsRolledBack`: the final status is rolled back.
+    pub fn is_rolled_back(&self) -> bool {
+        self.ttl == 0
+            && self.commit_ts == 0
+            && matches!(
+                self.action,
+                kvrpcpb::Action::NoAction
+                    | kvrpcpb::Action::LockNotExistRollback
+                    | kvrpcpb::Action::TtlExpireRollback
+            )
+    }
+
+    /// client-go `IsStatusDetermined`.
+    pub fn is_status_determined(&self) -> bool {
+        self.is_rolled_back() || self.is_committed()
+    }
+
+    /// client-go `CommitTS`: valid iff [`Self::is_committed`].
+    pub fn commit_ts(&self) -> u64 {
+        self.commit_ts
+    }
+
+    /// client-go `TTL`: the transaction's TTL while it is alive.
+    pub fn ttl(&self) -> u64 {
+        self.ttl
+    }
+
+    /// client-go `Action`: what `CheckTxnStatus` did to the transaction.
+    pub fn action(&self) -> kvrpcpb::Action {
+        self.action
+    }
+
+    /// client-go `primaryLock`: the primary lock `CheckTxnStatus` reported.
+    pub fn primary_lock(&self) -> Option<&kvrpcpb::LockInfo> {
+        self.primary_lock.as_ref()
+    }
+
+    /// client-go `StatusCacheable`.
+    pub fn status_cacheable(&self) -> bool {
+        self.is_status_determined()
+    }
+
+    /// client-go `HasSameDeterminedStatus`.
+    pub fn has_same_determined_status(&self, other: &Self) -> bool {
+        (self.is_committed() && other.is_committed() && self.commit_ts() == other.commit_ts())
+            || (self.is_rolled_back() && other.is_rolled_back())
+    }
+}
+
+impl std::fmt::Display for TxnStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "ttl:{} commit_ts:{} action: {}",
+            self.ttl(),
+            self.commit_ts(),
+            self.action.as_str_name(),
+        )
+    }
+}
+
 pub struct LockResolver {
     ctx: ResolveLocksContext,
 }
@@ -3013,6 +3108,54 @@ mod tests {
             min_commit_ts,
             use_async_commit: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn source_nonfinal_rollback_actions_are_not_cached_as_rolled_back() {
+        for action in [
+            kvrpcpb::Action::MinCommitTsPushed,
+            kvrpcpb::Action::TtlExpirePessimisticRollback,
+            kvrpcpb::Action::LockNotExistDoNothing,
+        ] {
+            let status = TxnStatus::from(kvrpcpb::CheckTxnStatusResponse {
+                action: action as i32,
+                ..Default::default()
+            });
+            assert!(!status.is_rolled_back(), "{action:?}");
+            assert!(!status.status_cacheable(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn source_status_response_prioritizes_live_ttl_over_commit_version() {
+        let status = TxnStatus::from(kvrpcpb::CheckTxnStatusResponse {
+            lock_ttl: 1,
+            commit_version: 42,
+            ..Default::default()
+        });
+        assert_eq!(status.ttl(), 1);
+        assert_eq!(status.commit_ts(), 0);
+        assert!(!status.status_cacheable());
+    }
+
+    #[test]
+    fn source_lock_resolver_caches_only_determined_statuses() {
+        let locked = TxnStatus {
+            ttl: 1,
+            action: kvrpcpb::Action::TtlExpireRollback,
+            ..Default::default()
+        };
+        assert!(!locked.status_cacheable());
+
+        for status in [
+            TxnStatus::default(),
+            TxnStatus {
+                commit_ts: 42,
+                ..Default::default()
+            },
+        ] {
+            assert!(status.status_cacheable());
         }
     }
 
