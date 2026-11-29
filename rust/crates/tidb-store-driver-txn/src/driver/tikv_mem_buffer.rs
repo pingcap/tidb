@@ -296,24 +296,19 @@ impl Getter for TikvMemBufferSnapshotGetter {
 /// (`Transaction::get_mem_buffer`, client-go's `KVTxn.GetMemBuffer`) rather
 /// than to a second buffer that would then need reconciling.
 pub struct TikvMemBufferBackend<'a> {
-    memdb: &'a mut MemDb,
+    memdb: &'a MemDb,
 }
 
 impl<'a> TikvMemBufferBackend<'a> {
     /// Attaches the TiDB buffer contract to one client-go buffer.
     #[must_use]
-    pub fn new(memdb: &'a mut MemDb) -> Self {
+    pub fn new(memdb: &'a MemDb) -> Self {
         Self { memdb }
     }
 
     /// Borrows the wrapped client-go buffer for client-specific operations.
     #[must_use]
     pub fn memdb(&self) -> &MemDb {
-        self.memdb
-    }
-
-    /// Mutably borrows the wrapped client-go buffer.
-    pub fn memdb_mut(&mut self) -> &mut MemDb {
         self.memdb
     }
 }

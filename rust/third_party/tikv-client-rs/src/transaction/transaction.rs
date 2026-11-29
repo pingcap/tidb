@@ -4964,9 +4964,15 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// Returns the exact staged MemDB used by transaction reads and commit.
     /// Keys on this surface are logical in both API V1 and API V2, matching
     /// client-go's `KVTxn.GetMemBuffer` contract.
-    pub fn get_mem_buffer(&mut self) -> &mut MemDb {
+    pub fn get_mem_buffer(&mut self) -> &Arc<MemDb> {
         self.configure_pipelined_memdb();
         self.buffer.mem_buffer()
+    }
+
+    /// Installs `memdb` as this transaction's MemDB; see
+    /// `Buffer::replace_mem_buffer` (no client-go counterpart).
+    pub fn replace_mem_buffer(&mut self, memdb: MemDb) {
+        self.buffer.replace_mem_buffer(memdb);
     }
 
     pub fn set_request_source_internal(&mut self, internal: bool) {

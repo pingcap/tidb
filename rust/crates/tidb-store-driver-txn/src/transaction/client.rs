@@ -855,9 +855,15 @@ impl<S: PdClient> TikvTxn<S> {
         crate::cluster_storage::select_staged_value(self.engine.transaction_mut().get_mem_buffer(), key)
     }
     /// TiDB's SQL staging handle borrows the exact buffer committed by the client.
-    pub fn mem_buffer(&mut self) -> &mut tikv_client::transaction::unionstore::MemDb {
+    pub fn mem_buffer(&mut self) -> &std::sync::Arc<tikv_client::transaction::unionstore::MemDb> {
         self.sql_staging = true;
         self.engine.transaction_mut().get_mem_buffer()
+    }
+    /// Installs the SQL writes staged before this transaction opened as its
+    /// MemDB (`SyncTransaction::replace_mem_buffer`; register T31).
+    pub fn replace_mem_buffer(&mut self, memdb: tikv_client::transaction::unionstore::MemDb) {
+        self.sql_staging = true;
+        self.engine.transaction_mut().replace_mem_buffer(memdb);
     }
     /// Copies staged values and tombstones for SQL planning and diagnostics.
     pub fn staged_entries(&self) -> Vec<(tidb_txnkv::Key, Vec<u8>)> {

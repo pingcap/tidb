@@ -91,17 +91,17 @@ impl Art {
     }
 
     /// Go `ART.Staging`.
-    pub(crate) fn staging(&mut self) -> usize {
+    pub(crate) fn staging(&self) -> usize {
         self.write().staging()
     }
 
     /// Go `ART.Release`.
-    pub(crate) fn release(&mut self, handle: usize) {
+    pub(crate) fn release(&self, handle: usize) {
         self.write().release(handle);
     }
 
     /// Go `ART.Cleanup`.
-    pub(crate) fn cleanup(&mut self, handle: usize) {
+    pub(crate) fn cleanup(&self, handle: usize) {
         self.write().cleanup(handle);
     }
 
@@ -116,23 +116,23 @@ impl Art {
     }
 
     /// Go `ART.RevertToCheckpoint`.
-    pub(crate) fn revert_to_checkpoint(&mut self, checkpoint: &MemdbCheckpoint) {
+    pub(crate) fn revert_to_checkpoint(&self, checkpoint: &MemdbCheckpoint) {
         self.write().revert_to_checkpoint(checkpoint);
     }
 
     /// Go `ART.Reset`.
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset(&self) {
         self.write().reset();
     }
 
     /// Go `ART.DiscardValues`: any operation that needs a value panics after
     /// it.
-    pub(crate) fn discard_values(&mut self) {
+    pub(crate) fn discard_values(&self) {
         self.write().discard_values();
     }
 
     /// Go `ART.SetEntrySizeLimit`.
-    pub(crate) fn set_entry_size_limit(&mut self, entry_limit: u64, buffer_limit: u64) {
+    pub(crate) fn set_entry_size_limit(&self, entry_limit: u64, buffer_limit: u64) {
         self.write().set_entry_size_limit(entry_limit, buffer_limit);
     }
 
@@ -143,21 +143,24 @@ impl Art {
 
     /// The next generation of a pipelined MemDB: a new tree with this one's
     /// limits and memory hook.
-    pub(crate) fn empty_generation(&self) -> Self {
-        let next = Self::new();
-        {
-            let current = self.read();
-            let mut tree = next.write();
-            let (entry_limit, buffer_limit) = current.get_entry_size_limit();
-            tree.set_entry_size_limit(entry_limit, buffer_limit);
-            tree.allocator.memory_change_hook = current.allocator.memory_change_hook.clone();
+    /// Go `PipelinedMemDB.Flush`'s `p.memDB = newMemDB()`: the current tree
+    /// becomes the returned flushing generation and this ART starts empty,
+    /// keeping its size limits and memory hook.
+    pub(crate) fn take_generation(&self) -> Self {
+        let mut tree = self.write();
+        let mut next = ArtTree::new();
+        let (entry_limit, buffer_limit) = tree.get_entry_size_limit();
+        next.set_entry_size_limit(entry_limit, buffer_limit);
+        next.allocator.memory_change_hook = tree.allocator.memory_change_hook.clone();
+        let old = std::mem::replace(&mut *tree, next);
+        Self {
+            tree: Arc::new(RwLock::new(old)),
         }
-        next
     }
 
     /// Go `ART.SetMemoryFootprintChangeHook`.
     pub(crate) fn set_memory_footprint_change_hook(
-        &mut self,
+        &self,
         hook: Arc<dyn Fn(u64) + Send + Sync>,
     ) {
         self.write().set_memory_footprint_change_hook(hook);
@@ -168,7 +171,7 @@ impl Art {
         self.read().mem_hook_set()
     }
 
-    pub(crate) fn take_memory_hook(&mut self) -> Option<Arc<dyn Fn(u64) + Send + Sync>> {
+    pub(crate) fn take_memory_hook(&self) -> Option<Arc<dyn Fn(u64) + Send + Sync>> {
         self.write().allocator.memory_change_hook.take()
     }
 
@@ -179,7 +182,7 @@ impl Art {
 
     /// Go `ART.Set`; a `None` value updates the flags alone.
     pub(crate) fn set(
-        &mut self,
+        &self,
         key: &[u8],
         value: Option<&[u8]>,
         operations: &[FlagsOp],
@@ -301,7 +304,7 @@ impl Art {
     }
 
     /// Go `ART.RemoveFromBuffer`, which client-go's ART does not support.
-    pub(crate) fn remove_from_buffer(&mut self, _key: &[u8]) {
+    pub(crate) fn remove_from_buffer(&self, _key: &[u8]) {
         panic!("unimplemented");
     }
 }

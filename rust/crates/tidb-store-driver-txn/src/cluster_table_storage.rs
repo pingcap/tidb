@@ -854,6 +854,24 @@ impl<S: StoreClient> SessionTransaction<S> {
                 }
                 true
             }),
+            |local| {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &mut *state {
+                    SessionTransactionState::Optimistic(transaction)
+                    | SessionTransactionState::Pessimistic { transaction, .. } => {
+                        if let Some(local) =
+                            crate::cluster_storage::adopt_pending_writes(transaction.mem_buffer(), local)
+                        {
+                            transaction.replace_mem_buffer(local);
+                        }
+                        true
+                    }
+                    SessionTransactionState::Finished => false,
+                }
+            },
         );
     }
 
@@ -2510,7 +2528,7 @@ pub fn commit_staged_buffer<S: StoreClient>(
     .map_err(coordinator_sql_error)?;
     on_activated(transaction.start_ts());
     let mut transaction = transaction;
-    *transaction.mem_buffer() = buffer.take_native_buffer();
+    transaction.replace_mem_buffer(buffer.take_native_buffer());
     // This fallback activates the transaction at publication, retaining the
     // statement's session options. Native eligibility checks still own commit.
     options.into().apply(&mut transaction);
