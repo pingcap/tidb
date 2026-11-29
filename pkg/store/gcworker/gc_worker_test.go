@@ -2602,7 +2602,7 @@ func TestGCPlacementRulesForCreateMaterializedViewRollback(t *testing.T) {
 	}()
 
 	var gcPlacementRuleCache sync.Map
-	bundleID := "TiDB_DDL_20"
+	bundleID := placement.GroupID(s.store.GetCodec(), 20)
 	bundle, err := placement.NewBundleFromOptions(&model.PlacementSettings{PrimaryRegion: "r1", Regions: "r1, r2"})
 	require.NoError(t, err)
 	bundle.ID = bundleID
@@ -2641,14 +2641,14 @@ func TestGCPlacementRulesForCreateMaterializedViewRollback(t *testing.T) {
 				require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC"))
 			}()
 
-			bundleID := fmt.Sprintf("TiDB_DDL_%d", test.tableID)
+			bundleID := placement.GroupID(s.store.GetCodec(), test.tableID)
 			bundle, err := placement.NewBundleFromOptions(&model.PlacementSettings{PrimaryRegion: "r1", Regions: "r1, r2"})
 			require.NoError(t, err)
 			bundle.ID = bundleID
 			bundles := []*placement.Bundle{bundle}
 			if test.shadowTableID != 0 {
 				shadowBundle := bundle.Clone()
-				shadowBundle.ID = placement.GroupID(nil, test.shadowTableID)
+				shadowBundle.ID = placement.GroupID(s.store.GetCodec(), test.shadowTableID)
 				bundles = append(bundles, shadowBundle)
 			}
 			require.NoError(t, infosync.PutRuleBundles(context.Background(), bundles))
@@ -2663,7 +2663,7 @@ func TestGCPlacementRulesForCreateMaterializedViewRollback(t *testing.T) {
 			require.NotNil(t, got)
 			require.True(t, got.IsEmpty())
 			if test.shadowTableID != 0 {
-				got, err = infosync.GetRuleBundle(context.Background(), placement.GroupID(nil, test.shadowTableID))
+				got, err = infosync.GetRuleBundle(context.Background(), placement.GroupID(s.store.GetCodec(), test.shadowTableID))
 				require.NoError(t, err)
 				require.NotNil(t, got)
 				require.False(t, got.IsEmpty())

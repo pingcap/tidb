@@ -31,10 +31,15 @@ func TestPlacementManagerFiltersBundlesByKeyspace(t *testing.T) {
 		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 2},
 	})
 	require.NoError(t, err)
+	otherCodec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 3},
+	})
+	require.NoError(t, err)
 
 	m := &mockPlacementManager{codec: codec}
 	m.bundles = map[string]*placement.Bundle{
 		placement.GroupID(codec, 100):                                          {ID: placement.GroupID(codec, 100)},
+		placement.GroupID(otherCodec, 100):                                     {ID: placement.GroupID(otherCodec, 100)},
 		placement.GroupID(nil, 100):                                            {ID: placement.GroupID(nil, 100)},
 		placement.GroupID(codec, 101):                                          {ID: placement.GroupID(codec, 101)},
 		placement.RangeBundleID(codec, placement.TiDBBundleRangePrefixForMeta): {ID: placement.RangeBundleID(codec, placement.TiDBBundleRangePrefixForMeta)},
