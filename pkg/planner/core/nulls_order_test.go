@@ -92,6 +92,7 @@ func TestNullsOrderResults(t *testing.T) {
 		{"(select id from t) union all (select id from t) order by " + key + " nulls last", 10},
 		{"update t set b = b order by " + key + " nulls last", 5},
 		{"delete from t order by " + key + " nulls last", 5},
+		{"select id from (select id, " + key + " as x from t) d order by x nulls last", 5},
 	} {
 		tk.MustExec("begin")
 		before, err := strconv.Atoi(tk.MustQuery("select nextval(s)").Rows()[0][0].(string))
@@ -113,6 +114,32 @@ func TestNullsOrderResults(t *testing.T) {
 		"[planner:1235]This version of TiDB doesn't yet support 'NULLS FIRST/LAST on a non-deterministic expression in the ORDER BY of GROUP_CONCAT'")
 	tk.MustGetErrMsg("select row_number() over (order by "+key+" nulls last) from t",
 		"[planner:1235]This version of TiDB doesn't yet support 'NULLS FIRST/LAST on a non-deterministic expression in the ORDER BY of a window'")
+	// A column computed by a non-deterministic expression below would be
+	// substituted into both by items.
+	derived := "(select id, " + key + " as x from t) d"
+	tk.MustGetErrMsg("select group_concat(id order by x nulls last) from "+derived,
+		"[planner:1235]This version of TiDB doesn't yet support 'NULLS FIRST/LAST on a non-deterministic expression in the ORDER BY of GROUP_CONCAT'")
+	tk.MustGetErrMsg("select row_number() over (order by x nulls last) from "+derived,
+		"[planner:1235]This version of TiDB doesn't yet support 'NULLS FIRST/LAST on a non-deterministic expression in the ORDER BY of a window'")
+	tk.MustGetErrMsg("select nextval(s) as x from t order by if(nextval(s) > 0, x, null) nulls last",
+		"[planner:1235]This version of TiDB doesn't yet support 'NULLS FIRST/LAST on a non-deterministic expression over a non-deterministic column'")
+	// The column added to evaluate the key once is not a position to order by.
+	tk.MustGetErrMsg("select a from t order by if(rand() < 0.5, null, a) nulls last, 2",
+		"[planner:1054]Unknown column '2' in 'order clause'")
+	tk.MustGetErrMsg("(select 1 as a) union all (select 2) order by if(rand() < 0.5, null, a) nulls last, 2",
+		"[planner:1054]Unknown column '2' in 'global ORDER clause'")
+	// A cached plan keeps RANDOM_BYTES() as a deferred constant, which is
+	// evaluated anew each time: it is evaluated once too, including when a
+	// TopN would be pushed below the projection that evaluates it.
+	for _, limit := range []string{"", " limit 2"} {
+		tk.MustExec("prepare st from 'select id from t order by if(ord(random_bytes(1)) < ?, null, a) nulls last" + limit + "'")
+		tk.MustExec("set @p = 128")
+		tk.MustQuery("execute st using @p")
+		plan := tk.MustQuery("explain for connection " + strconv.FormatUint(tk.Session().ShowProcess().ID, 10))
+		plan.CheckContain("isnull(Column#")
+		plan.CheckNotContain("isnull(if(")
+	}
+
 	// A deterministic window key is fine.
 	tk.MustQuery("select id, row_number() over (order by a nulls last, id) from t order by id").
 		Check(testkit.Rows("1 2", "2 4", "3 1", "4 5", "5 3"))
