@@ -319,10 +319,7 @@ fn build_and_run_mpp_executor<'a>(
         None => executor_lists_to_tree(&dag_req.executors)?,
     };
     let counts = dag_req.collect_range_counts().then(|| {
-        Rc::new(RefCell::new(mpp_exec::RangeCounts {
-            counts: vec![0; context.key_ranges.len()],
-            ndvs: vec![0; context.key_ranges.len()],
-        }))
+        Rc::new(mpp_exec::RangeCounts::new(context.key_ranges.len()))
     });
     let paging = (context.paging_size > 0)
         .then(|| Rc::new(RefCell::new(coprocessor::KeyRange::default())));
@@ -345,10 +342,7 @@ fn build_and_run_mpp_executor<'a>(
     let last_range = paging
         .map(|paging| paging.take())
         .filter(|range| !(range.start.is_empty() && range.end.is_empty()));
-    let (counts, ndvs) = counts.map_or_else(Default::default, |counts| {
-        let counts = counts.borrow();
-        (counts.counts.clone(), counts.ndvs.clone())
-    });
+    let (counts, ndvs) = counts.map_or_else(Default::default, |counts| counts.values());
     Ok(MppRun {
         exec,
         chunks,

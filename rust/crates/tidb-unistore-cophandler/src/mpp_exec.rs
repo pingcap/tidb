@@ -131,10 +131,34 @@ impl ExecDetail {
 /// Go `buildAndRunMPPExecutor`'s `counts` and `ndvs`: per request range, the
 /// rows and distinct index values the scan read
 /// (`DAGRequest.collect_range_counts`).
+/// Go aliases the two slices between the builder and the scans on one
+/// goroutine; `Cell` slots are that plain shared memory.
 #[derive(Debug, Default)]
 pub(crate) struct RangeCounts {
-    pub(crate) counts: Vec<i64>,
-    pub(crate) ndvs: Vec<i64>,
+    pub(crate) counts: Box<[std::cell::Cell<i64>]>,
+    pub(crate) ndvs: Box<[std::cell::Cell<i64>]>,
+}
+
+impl RangeCounts {
+    pub(crate) fn new(ranges: usize) -> Self {
+        Self {
+            counts: (0..ranges).map(|_| std::cell::Cell::new(0)).collect(),
+            ndvs: (0..ranges).map(|_| std::cell::Cell::new(0)).collect(),
+        }
+    }
+
+    /// Go `counts[i] += rows; ndvs[i] += ndv`.
+    pub(crate) fn add(&self, range: usize, rows: i64, ndv: i64) {
+        self.counts[range].set(self.counts[range].get() + rows);
+        self.ndvs[range].set(self.ndvs[range].get() + ndv);
+    }
+
+    pub(crate) fn values(&self) -> (Vec<i64>, Vec<i64>) {
+        (
+            self.counts.iter().map(std::cell::Cell::get).collect(),
+            self.ndvs.iter().map(std::cell::Cell::get).collect(),
+        )
+    }
 }
 
 /// Go's `*coprocessor.KeyRange` the scans update for the paging protocol.
@@ -452,7 +476,7 @@ pub(crate) struct TableScanExec<'a> {
     kv_ranges: Vec<coprocessor::KeyRange>,
     start_ts: u64,
     db_reader: Box<dyn DbReader + 'a>,
-    counts: Option<Rc<RefCell<RangeCounts>>>,
+    counts: Option<Rc<RangeCounts>>,
     row_cnt: i64,
     decoder: TableRowDecoder,
     desc: bool,
@@ -480,7 +504,7 @@ impl<'a> TableScanExec<'a> {
         kv_ranges: Vec<coprocessor::KeyRange>,
         start_ts: u64,
         db_reader: Box<dyn DbReader + 'a>,
-        counts: Option<Rc<RefCell<RangeCounts>>>,
+        counts: Option<Rc<RangeCounts>>,
         decoder: TableRowDecoder,
         desc: bool,
         paging: Option<SharedPaging>,
@@ -532,9 +556,7 @@ impl<'a> TableScanExec<'a> {
     /// The range loop's bookkeeping after one `Scan` returns.
     fn range_scanned(&mut self) {
         if let Some(counts) = &self.counts {
-            let mut counts = counts.borrow_mut();
-            counts.counts[self.range_idx] += self.row_cnt - self.old_cnt;
-            counts.ndvs[self.range_idx] += self.row_cnt - self.old_cnt;
+            counts.add(self.range_idx, self.row_cnt - self.old_cnt, self.row_cnt - self.old_cnt);
         }
     }
 
@@ -790,7 +812,7 @@ pub(crate) struct IndexScanExec<'a> {
     kv_ranges: Vec<coprocessor::KeyRange>,
     desc: bool,
     db_reader: &'a dyn DbReader,
-    counts: Option<Rc<RefCell<RangeCounts>>>,
+    counts: Option<Rc<RangeCounts>>,
     prev_vals: Vec<Vec<u8>>,
     row_cnt: i64,
     ndv_cnt: i64,
@@ -822,7 +844,7 @@ impl<'a> IndexScanExec<'a> {
         kv_ranges: Vec<coprocessor::KeyRange>,
         desc: bool,
         db_reader: &'a dyn DbReader,
-        counts: Option<Rc<RefCell<RangeCounts>>>,
+        counts: Option<Rc<RangeCounts>>,
         col_infos: Vec<tidb_rowcodec::ColumnInfo>,
         num_idx_cols: usize,
         hdl_status: tidb_tablecodec::HandleStatus,
@@ -993,9 +1015,7 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
                 }
             }
             if let Some(counts) = &self.counts {
-                let mut counts = counts.borrow_mut();
-                counts.counts[i] += self.row_cnt - old_cnt;
-                counts.ndvs[i] += self.ndv_cnt;
+                counts.add(i, self.row_cnt - old_cnt, self.ndv_cnt);
             }
             scanned?;
         }

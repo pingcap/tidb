@@ -325,7 +325,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.spill_helper = Some(Arc::clone(&spill_helper));
 
         // Go `initRuntimeStats`.
-        self.stats = self.runtime_stats.as_ref().map(|_| Arc::new(HashAggRuntimeStats::new(partial_concurrency, final_concurrency)));
+        // Go appends each worker's stats here, on Open's goroutine; they are
+        // shared once Open is done.
+        let mut stats = self.runtime_stats.as_ref().map(|_| HashAggRuntimeStats::new(partial_concurrency, final_concurrency));
 
         let max_chunk_size = self.meta.max_chunk_size();
         let mut mem_usage = 0;
@@ -340,7 +342,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 partial_results_map.push(r);
             }
             let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.partial_agg_funcs), max_chunk_size, Arc::clone(&self.mem_tracker));
-            base.stats = self.stats.as_ref().map(|stats| stats.partial_worker());
+            base.stats = stats.as_mut().map(HashAggRuntimeStats::partial_worker);
             // Go `e.NewChunkWithCapacity(e.Children(0).RetFieldTypes(), 0,
             // e.MaxChunkSize())`: the executor's `AllocPool`.
             let chk = self.meta.new_chunk_with_capacity(&self.child_field_types, 0, max_chunk_size);
@@ -378,7 +380,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let mut final_workers = Vec::with_capacity(final_concurrency);
         for (_, receiver) in &partial_output {
             let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.final_agg_funcs), max_chunk_size, Arc::clone(&self.mem_tracker));
-            base.stats = self.stats.as_ref().map(|stats| stats.final_worker());
+            base.stats = stats.as_mut().map(HashAggRuntimeStats::final_worker);
             let partial_result_map = new_agg_partial_result_mapper();
             // There is a bucket in the empty mapper.
             self.mem_tracker.consume(partial_result_map.bytes() as i64)?;
@@ -411,6 +413,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             }),
             child_back: None,
         });
+        self.stats = stats.map(Arc::new);
         self.parallel_exec_valid = true;
         self.executed = false;
         Ok(())

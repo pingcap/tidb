@@ -13,15 +13,11 @@ DomainMap.domains  Go domainMap.mu
 EntryMap.context_cache  Go sync.Map: a lock in Go too
 EntryMapShard.entries  Go entryMapShard embeds sync.RWMutex
 GcStatesManagerSimulator.keyspace_gc_states  Go gcStatesManagerSimulator.mu
-HashAggRuntimeStats.final_stats  register T28 (Go appends in Open; each worker then owns its *AggWorkerStat)
-HashAggRuntimeStats.partial_stats  register T28 (Go appends in Open; each worker then owns its *AggWorkerStat)
-IndexScanExec.counts  register T28 (Go aliases one []int64 between the builder and the scan, one goroutine)
 Latches.slots  Go latches.locks[256]
 Manager.waiting_queues  Go lockwaiter Manager.mu
 MemArbitrator.mu  Go mu struct{sync.Mutex; ...}
 MinMaxRecomputeSingleRowWorker.exec  register T28 (MV recompute worker slot)
 MockGlobalAccessor.vals  Go mock of the shared GlobalVarAccessor, safe only in single-goroutine tests; the Rust trait object is Sync
-MppExecBuilder.counts  register T28 (Go aliases one []int64 between the builder and the scan, one goroutine)
 MppTaskHandler.err  Go writes Err from the dispatch goroutine and reads it from others without a lock (a race in Go); Rust locks it
 MppTaskHandler.tunnel_set  Go MPPTaskHandler.tunnelSetLock
 MppTaskHandlerMap.task_handlers  Go MPPTaskHandlerMap.mu
@@ -36,6 +32,5 @@ Session.builtin_function_usage  Go functionUsageMu (syncutil.RWMutex)
 SqlKiller.finish  Go FinishFuncLock
 StmtCopRuntimeStats.tiflash_network_stats  Go: merged under RuntimeStatsColl.mu (RecordCopStats)
 TableDeltaMap.delta  Go TransactionContext.tdmLock
-TableScanExec.counts  register T28 (Go aliases one []int64 between the builder and the scan, one goroutine)
 TidbGlue.info  Go shares *brieTaskInfo between the BRIE goroutine and SHOW BACKUPS without a lock (a race in Go); Rust locks it
 UnionExec.max_opened_child_id  Go mu struct{*syncutil.Mutex; maxOpenedChildID}
