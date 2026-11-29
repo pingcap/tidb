@@ -427,9 +427,25 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     ) -> Result<Vec<crate::KvPair>> {
         let keyspace = self.keyspace;
         let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
+        Ok(self
+            .scan_physical(range, limit, false, reverse)
+            .await?
+            .into_iter()
+            .map(|pair| pair.truncate_keyspace(keyspace))
+            .collect())
+    }
+
+    /// [`Self::scan`] over a physical range, answering physical keys.
+    pub(crate) async fn scan_physical(
+        &self,
+        range: crate::BoundRange,
+        limit: u32,
+        key_only: bool,
+        reverse: bool,
+    ) -> Result<Vec<crate::KvPair>> {
         let (scan, trace) = {
             let mu = self.read_mu();
-            let scan = self.scan_request_in(&mu, false, reverse);
+            let scan = self.scan_request_in(&mu, key_only, reverse);
             let trace = snapshot_read_trace_context_of(
                 mu.exec_details.as_ref(),
                 mu.caller_context.as_ref(),
@@ -438,14 +454,10 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             (scan, trace)
         };
         let read = scan.run(range, limit);
-        let pairs = match trace {
-            Some(statement) => crate::trace::with_trace_context(statement, Box::pin(read)).await?,
-            None => read.await?,
-        };
-        Ok(pairs
-            .into_iter()
-            .map(|pair| pair.truncate_keyspace(keyspace))
-            .collect())
+        match trace {
+            Some(statement) => crate::trace::with_trace_context(statement, Box::pin(read)).await,
+            None => read.await,
+        }
     }
 
     /// The lock and region backoffs of the owning transaction's retry

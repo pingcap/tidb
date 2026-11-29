@@ -482,67 +482,7 @@ impl Buffer {
         F: FnOnce(BoundRange, u32) -> Fut,
         Fut: Future<Output = Result<Vec<KvPair>>>,
     {
-        if self.memdb.is_managed_pipelined() {
-            return Err(crate::Error::StringError(
-                "pipelined memdb does not support Iter".to_owned(),
-            ));
-        }
-        // Collect the authoritative MemDB view before awaiting the remote
-        // fetch. The owned ART iterator includes tombstones and direct writes
-        // made through Transaction::get_mem_buffer().
-        let mut local_mutations = Vec::new();
-        let mut iterator = self.memdb.iter_with_flags(None, None);
-        while iterator.valid() {
-            if iterator.has_value() {
-                let key = self.physical_key(iterator.key());
-                if key_in_range(&key, &range) {
-                    local_mutations.push((key, iterator.value().to_vec()));
-                }
-            }
-            iterator
-                .next()
-                .expect("owned MemDB iterator advances deterministically");
-        }
-
-        // fetch from TiKV
-        // fetch more entries because some of them may be deleted.
-        let deleted_count = u32::try_from(
-            local_mutations
-                .iter()
-                .filter(|(_, value)| value.is_empty())
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
-        let redundant_limit = limit.saturating_add(deleted_count);
-
-        let mut results = f(range, redundant_limit)
-            .await?
-            .into_iter()
-            .map(|pair| pair.into())
-            .collect::<HashMap<Key, Value>>();
-
-        // override using local data
-        for (key, value) in local_mutations {
-            if value.is_empty() {
-                results.remove(&key);
-            } else {
-                results.insert(key, value);
-            }
-        }
-
-        let mut res = results
-            .into_iter()
-            .map(|(k, v)| KvPair::new(k, v))
-            .collect::<Vec<_>>();
-
-        // TODO: use `BTreeMap` instead of `HashMap` to avoid sorting.
-        if reverse {
-            res.sort_unstable_by(|a, b| b.key().cmp(a.key()));
-        } else {
-            res.sort_unstable_by(|a, b| a.key().cmp(b.key()));
-        }
-
-        Ok(res.into_iter().take(limit as usize))
+        scan_memdb_and_fetch(&self.memdb, self.keyspace, range, limit, reverse, f).await
     }
 
     /// Lock the given key if necessary.
@@ -854,6 +794,86 @@ enum MutationValue {
     Determined(Option<Value>),
     // The buffer cannot determine the value.
     Undetermined,
+}
+
+
+/// client-go `KVUnionStore.Iter` drained to `limit` over the physical `range`:
+/// the MemDB's view (its tombstones hide the fetched pairs) over what `f`
+/// fetches, asked for as many more pairs as the MemDB deleted.
+pub(crate) async fn scan_memdb_and_fetch<F, Fut>(
+    memdb: &MemDb,
+    keyspace: Keyspace,
+    range: BoundRange,
+    limit: u32,
+    reverse: bool,
+    f: F,
+) -> Result<std::vec::IntoIter<KvPair>>
+where
+    F: FnOnce(BoundRange, u32) -> Fut,
+    Fut: Future<Output = Result<Vec<KvPair>>>,
+{
+    if memdb.is_managed_pipelined() {
+        return Err(crate::Error::StringError(
+            "pipelined memdb does not support Iter".to_owned(),
+        ));
+    }
+    // Collect the authoritative MemDB view before awaiting the remote
+    // fetch. The owned ART iterator includes tombstones and direct writes
+    // made through Transaction::get_mem_buffer().
+    let mut local_mutations = Vec::new();
+    let mut iterator = memdb.iter_with_flags(None, None);
+    while iterator.valid() {
+        if iterator.has_value() {
+            let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
+            if key_in_range(&key, &range) {
+                local_mutations.push((key, iterator.value().to_vec()));
+            }
+        }
+        iterator
+            .next()
+            .expect("owned MemDB iterator advances deterministically");
+    }
+
+    // fetch from TiKV
+    // fetch more entries because some of them may be deleted.
+    let deleted_count = u32::try_from(
+        local_mutations
+            .iter()
+            .filter(|(_, value)| value.is_empty())
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let redundant_limit = limit.saturating_add(deleted_count);
+
+    let mut results = f(range, redundant_limit)
+        .await?
+        .into_iter()
+        .map(|pair| pair.into())
+        .collect::<HashMap<Key, Value>>();
+
+    // override using local data
+    for (key, value) in local_mutations {
+        if value.is_empty() {
+            results.remove(&key);
+        } else {
+            results.insert(key, value);
+        }
+    }
+
+    let mut res = results
+        .into_iter()
+        .map(|(k, v)| KvPair::new(k, v))
+        .collect::<Vec<_>>();
+
+    // TODO: use `BTreeMap` instead of `HashMap` to avoid sorting.
+    if reverse {
+        res.sort_unstable_by(|a, b| b.key().cmp(a.key()));
+    } else {
+        res.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+    }
+
+    res.truncate(limit as usize);
+    Ok(res.into_iter())
 }
 
 #[cfg(test)]

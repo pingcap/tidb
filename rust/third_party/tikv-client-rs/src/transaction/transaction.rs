@@ -44,7 +44,7 @@ use crate::request::Process;
 use crate::request::RetryOptions;
 use crate::request::Shardable;
 use crate::request::TruncateKeyspace;
-use crate::transaction::KvSnapshot;
+use crate::transaction::{KvSnapshot, UnionStore};
 use crate::resource_control::{
     RequestInfo as ResourceControlRequestInfo, ResourceGroupControllerHandle,
     ResponseInfo as ResourceControlResponseInfo,
@@ -2716,35 +2716,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     async fn get_in_statement(&self, key: impl Into<Key>) -> Result<Option<Value>> {
         self.check_allow_operation().await?;
-        let key = key.into();
-        if self.is_pipelined() {
-            let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
-            if let Some(value) = self.buffer.pipelined_local_value(&physical_key) {
-                return Ok(value);
-            }
-            let remote = match self.buffer.pipelined_value(&physical_key) {
-                // The batch-get cache's answer for the remote buffer.
-                Some(cached) => cached,
-                None => self
-                    .batch_get_from_buffer(std::iter::once(key.clone()))
-                    .await?
-                    .next()
-                    .map(|pair| pair.1),
-            };
-            if let Some(value) = remote {
-                // An empty buffered value is the transaction's deletion.
-                return Ok((!value.is_empty()).then_some(value));
-            }
-            // client-go `KVUnionStore.Get`: a key absent from the buffer
-            // tiers is the snapshot's.
-        }
-        let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
-        if let Some(value) = self.buffer.local_value(&physical_key) {
-            return Ok(value);
-        }
-        // client-go `KVUnionStore.Get`: the snapshot answers a key the buffer
-        // does not determine.
-        self.snapshot.get(key).await
+        self.get_union_store().get(key).await
     }
 
     /// Read a snapshot entry with source `GetOption` behavior. In particular,
@@ -2774,21 +2746,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         key: impl Into<Key>,
         options: &[GetOption],
     ) -> Result<Option<ValueEntry>> {
-        let key = key.into();
-        if self.is_pipelined() {
-            // PipelinedMemDB intentionally ignores Get options: its remote
-            // buffer tier exposes values with commit timestamp zero.
-            return self
-                .get(key)
-                .await
-                .map(|value| value.map(|value| ValueEntry::new(value, 0)));
-        }
         self.check_allow_operation().await?;
-        let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
-        if let Some(value) = self.buffer.local_value(&physical_key) {
-            return Ok(value.map(|value| ValueEntry::new(value, 0)));
-        }
-        self.snapshot.get_with_options(key, options).await
+        self.get_union_store().get_with_options(key, options).await
     }
 
     /// Create a `get for update` request.
@@ -2949,51 +2908,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<impl Iterator<Item = KvPair>> {
         self.check_allow_operation().await?;
-        let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
-        if self.is_pipelined() {
-            let mut buffered = Vec::new();
-            let mut remote_keys = Vec::new();
-            let mut remote_physical_keys = Vec::new();
-            for key in keys {
-                let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
-                match self.buffer.pipelined_batch_value(&physical_key) {
-                    Some(Some(value)) => buffered.push(KvPair(key, value)),
-                    Some(None) => {}
-                    None => {
-                        remote_keys.push(key);
-                        remote_physical_keys.push(physical_key);
-                    }
-                }
-            }
-            if !remote_keys.is_empty() {
-                let fetched = self
-                    .batch_get_from_buffer(remote_keys.clone())
-                    .await?
-                    .collect::<Vec<_>>();
-                let fetched_by_physical = fetched
-                    .iter()
-                    .map(|pair| {
-                        (
-                            pair.0.clone().encode_keyspace(self.keyspace, KeyMode::Txn),
-                            pair.1.clone(),
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                self.buffer
-                    .cache_pipelined_batch_get(remote_physical_keys, &fetched_by_physical);
-                // client-go `BufferBatchGetter.BatchGet`: the keys absent from
-                // the buffer tiers are the snapshot's; an empty buffered value
-                // is the transaction's deletion.
-                let found = fetched.iter().map(|pair| pair.0.clone()).collect::<std::collections::BTreeSet<_>>();
-                let missing = remote_keys.into_iter().filter(|key| !found.contains(key)).collect::<Vec<_>>();
-                buffered.extend(fetched.into_iter().filter(|pair| !pair.1.is_empty()));
-                if !missing.is_empty() {
-                    buffered.extend(self.batch_get_snapshot_in_statement(missing).await?);
-                }
-            }
-            return Ok(buffered.into_iter());
-        }
-        Ok(self.batch_get_snapshot_in_statement(keys).await?.collect::<Vec<_>>().into_iter())
+        Ok(self.get_union_store().batch_get(keys).await?.into_iter())
     }
 
     /// The snapshot half of [`Self::batch_get`] (client-go `KVSnapshot.BatchGet`).
@@ -3052,33 +2967,10 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: impl IntoIterator<Item = impl Into<Key>>,
         options: &[GetOption],
     ) -> Result<BTreeMap<Key, ValueEntry>> {
-        let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
-        if self.is_pipelined() {
-            // PipelinedMemDB ignores BatchGet options and reports remote
-            // buffer values without snapshot commit timestamps.
-            return Ok(self
-                .batch_get(keys)
-                .await?
-                .map(|pair| (pair.0, ValueEntry::new(pair.1, 0)))
-                .collect());
-        }
         self.check_allow_operation().await?;
-        let mut entries = BTreeMap::new();
-        let mut undetermined = Vec::new();
-        for key in keys {
-            let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
-            match self.buffer.local_value(&physical_key) {
-                Some(Some(value)) => {
-                    entries.insert(key, ValueEntry::new(value, 0));
-                }
-                Some(None) => {}
-                None => undetermined.push(key),
-            }
-        }
-        if !undetermined.is_empty() {
-            entries.extend(self.snapshot.batch_get_with_options(undetermined, options).await?);
-        }
-        Ok(entries)
+        self.get_union_store()
+            .batch_get_with_options(keys, options)
+            .await
     }
 
     /// Read values from the pipelined transaction buffer tier.
@@ -5060,6 +4952,12 @@ impl<PdC: PdClient> Transaction<PdC> {
         &self.snapshot
     }
 
+    /// client-go `KVTxn.GetUnionStore`: the MemDB over the snapshot, which
+    /// the transaction's reads go through and readers share.
+    pub fn get_union_store(&self) -> UnionStore<PdC> {
+        UnionStore::new(Arc::clone(self.buffer.mem_buffer()), Arc::clone(&self.snapshot), self.keyspace)
+    }
+
     pub fn get_mem_buffer(&mut self) -> &Arc<MemDb> {
         self.configure_pipelined_memdb();
         self.buffer.mem_buffer()
@@ -5442,19 +5340,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         reverse: bool,
     ) -> Result<impl Iterator<Item = KvPair>> {
         self.check_allow_operation().await?;
-        let keyspace = self.keyspace;
-        let scan = self.snapshot.scan_request(key_only, reverse);
-        let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
-
-        self.buffer
-            .scan_and_fetch(
-                range,
-                limit,
-                reverse,
-                move |new_range, new_limit| scan.run(new_range, new_limit),
-            )
-            .await
-            .map(move |pairs| pairs.map(move |pair| pair.truncate_keyspace(keyspace)))
+        Ok(self
+            .get_union_store()
+            .scan_with(range, limit, key_only, reverse)
+            .await?
+            .into_iter())
     }
 
     /// Pessimistically lock the keys, and optionally retrieve corresponding values.
