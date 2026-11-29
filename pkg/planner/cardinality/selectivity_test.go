@@ -1117,6 +1117,36 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	stats10 := h.GetPhysicalTableStats(tbl10.Meta().ID, tbl10.Meta())
 	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, stats10, "select * from t10 where c between 100 and 199 and g > 0"), 0.02)
 
+	// With TopN estimation of string matches disabled, a LIKE on lc keeps the
+	// configured default, as on any other column, and the other conditions are
+	// still estimated from c: 0.5 * 0.3.
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0.5")
+	require.InDelta(t, 0.5, selectivityOfWhere(t, tk, statsT, "select * from t where lc like '%lph%'"), 0.01)
+	require.InDelta(t, 0.15, selectivityOfWhere(t, tk, statsT, "select * from t where lc like '%lph%' and lc = 'alpha'"), 0.01)
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0")
+
+	// Estimating g must not change its value: casting a DECIMAL expression to
+	// DOUBLE would change the type of the generation expression in place.
+	tk.MustExec(`create table t11(id int primary key, c decimal(10,3),
+		g double as (cast(c as decimal(10,2))) virtual)`)
+	tk.MustExec("insert into t11(id, c) values (1, 1.235), (2, 2.5)")
+	tk.MustExec("analyze table t11 all columns")
+	tk.MustQuery("select g from t11 where g > 1 and g < 2").Check(testkit.Rows("1.24"))
+
+	// The index (k, g) covers k = 1 and g = 0, so the node for g and h together
+	// partially overlaps it; h = 0 is still estimated from c on its own:
+	// 0.05 * 0.01 instead of 0.05 * 0.8.
+	tk.MustExec(`create table t12(id int primary key, k int, c int,
+		g bigint as (mod(c, 2)) virtual, h bigint as (mod(c, 100)) virtual, index ikg(k, g))`)
+	tk.MustExec(`insert into t12(id, k, c)
+		select x.a, mod(x.a, 10), x.a div 10 from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t12 all columns with 64 buckets, 200 topn")
+	getTableReaderEstRows(t, tk, "select * from t12 where k = 1 and g = 0 and h = 0")
+	tbl12, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t12"))
+	require.NoError(t, err)
+	stats12 := h.GetPhysicalTableStats(tbl12.Meta().ID, tbl12.Meta())
+	require.Less(t, selectivityOfWhere(t, tk, stats12, "select * from t12 where k = 1 and g = 0 and h = 0"), 0.005)
+
 	// Only index statistics on the base column: their histogram bounds are
 	// encoded index keys, not values of c's type, so they must not be evaluated
 	// (all of them would fail lower(c) = 'alpha'). lc keeps the default

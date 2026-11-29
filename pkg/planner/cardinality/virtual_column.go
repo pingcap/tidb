@@ -15,6 +15,8 @@
 package cardinality
 
 import (
+	"slices"
+
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -78,7 +80,11 @@ func castMatchesColumnValue(col *expression.Column) bool {
 		return exprTp.EvalType() == types.ETInt && !mysql.HasUnsignedFlag(exprTp.GetFlag()) &&
 			intTypeRank(exprTp.GetType()) > 0 && intTypeRank(exprTp.GetType()) <= intTypeRank(tp.GetType())
 	case mysql.TypeDouble:
-		return tp.GetDecimal() == types.UnspecifiedLength
+		// Not over DECIMAL: a CAST of a decimal expression to DOUBLE changes the
+		// type of the expression in place (see expression.PropagateType), and
+		// a clone of the generation expression shares it with the column's.
+		et := exprTp.EvalType()
+		return tp.GetDecimal() == types.UnspecifiedLength && (et == types.ETInt || et == types.ETReal)
 	}
 	return false
 }
@@ -124,7 +130,9 @@ func intTypeRank(tp byte) int {
 // it beyond the values analyzed. GetUsableSetsByGreedy prefers the larger
 // node, unless an index or the handle covers some of the conditions on c: it
 // always prefers those over column nodes, and then the node for the virtual
-// columns alone still covers their conditions.
+// columns alone still covers their conditions. With conditions on several
+// virtual columns, there is also a node for each column alone, used when an
+// index covers the conditions on some of them.
 func virtualColumnStatsNodes(
 	ctx planctx.PlanContext,
 	coll *statistics.HistColl,
@@ -145,9 +153,19 @@ func virtualColumnStatsNodes(
 	var vcols []*expression.Column
 	var virtualMask, baseMask int64
 	var virtualConds, baseConds []expression.Expression
+	// The conditions on exactly one of vcols, by the column's position in vcols.
+	type condGroup struct {
+		mask  int64
+		conds []expression.Expression
+	}
+	groups := make(map[int]*condGroup)
+	strMatchTopN := ctx.GetSessionVars().EnableEvalTopNEstimationForStrMatch()
 	for i, expr := range exprs {
 		cols := expression.ExtractColumnsMapFromExpressions(nil, expr)
-		usable, onVirtual := len(cols) > 0, false
+		// With TopN estimation of string matches disabled, they keep the
+		// configured default selectivity.
+		usable := len(cols) > 0 && (strMatchTopN || !containsStringMatch(expr))
+		onVirtual, vcolIdx := false, -1
 		for id, c := range cols {
 			if id == base.UniqueID {
 				continue
@@ -165,13 +183,26 @@ func virtualColumnStatsNodes(
 				usable = false
 				break
 			}
-			onVirtual = true
+			idx := slices.IndexFunc(vcols, func(v *expression.Column) bool { return v.UniqueID == id })
+			if onVirtual && idx != vcolIdx {
+				idx = -1
+			}
+			onVirtual, vcolIdx = true, idx
 		}
 		switch {
 		case !usable:
 		case onVirtual:
 			virtualMask |= 1 << uint64(i)
 			virtualConds = append(virtualConds, expr)
+			if vcolIdx >= 0 {
+				g := groups[vcolIdx]
+				if g == nil {
+					g = &condGroup{}
+					groups[vcolIdx] = g
+				}
+				g.mask |= 1 << uint64(i)
+				g.conds = append(g.conds, expr)
+			}
 		case isPointCondition(expr, base):
 			baseMask |= 1 << uint64(i)
 			baseConds = append(baseConds, expr)
@@ -191,6 +222,18 @@ func virtualColumnStatsNodes(
 		// this node.
 		if sel := selectivityOverBaseColumn(ctx, coll, vcols, append(virtualConds, baseConds...)); sel >= 0 {
 			nodes = append(nodes, &StatsNode{Tp: ColType, ID: col.UniqueID, mask: virtualMask | baseMask, numCols: 1, Selectivity: sel})
+		}
+	}
+	// A node for the conditions on each virtual column alone, for when an
+	// index covers the conditions on some of them: GetUsableSetsByGreedy then
+	// drops the nodes above, which overlap it only partially.
+	for idx, vcol := range vcols {
+		g := groups[idx]
+		if g == nil || g.mask == virtualMask {
+			continue
+		}
+		if sel := selectivityOverBaseColumn(ctx, coll, []*expression.Column{vcol}, g.conds); sel >= 0 {
+			nodes = append(nodes, &StatsNode{Tp: ColType, ID: vcol.UniqueID, mask: g.mask, numCols: 1, Selectivity: sel})
 		}
 	}
 	coveredBases[base.UniqueID] = true
@@ -230,6 +273,19 @@ func isPointCondition(expr expression.Expression, col *expression.Column) bool {
 		return len(args) == 1 && isCol(args[0])
 	}
 	return false
+}
+
+// containsStringMatch reports whether expr has a LIKE, ILIKE or REGEXP.
+func containsStringMatch(expr expression.Expression) bool {
+	f, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	switch f.FuncName.L {
+	case ast.Like, ast.Ilike, ast.Regexp, ast.RegexpLike:
+		return true
+	}
+	return slices.ContainsFunc(f.GetArgs(), containsStringMatch)
 }
 
 // selectivityOverBaseColumn evaluates conds, with each of vcols substituted,
