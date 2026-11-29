@@ -40,11 +40,6 @@ pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
     rpc: Arc<PdC>,
     keyspace: Keyspace,
     keyspace_name: Option<String>,
-    lock_backoff: Backoff,
-    region_backoff: Backoff,
-    read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
-    visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
-    lock_resolver_context: ResolveLocksContext,
     /// client-go `KVSnapshot.mu`: the settings its setters change and the
     /// read cache. A read copies what it needs under the read lock and runs
     /// its RPC without it.
@@ -55,6 +50,11 @@ pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
 /// it, which a statement sets before its readers start).
 struct KvSnapshotMu {
     timestamp: Timestamp,
+    lock_backoff: Backoff,
+    region_backoff: Backoff,
+    read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
+    visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
+    lock_resolver_context: ResolveLocksContext,
     priority: Priority,
     rpc_interceptor: Option<RpcInterceptorChain>,
     runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
@@ -184,14 +184,14 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             rpc,
             keyspace,
             keyspace_name,
-            // An optimistic transaction's (`TransactionOptions::new_optimistic`).
-            lock_backoff: crate::request::RetryOptions::default_optimistic().lock_backoff,
-            region_backoff: crate::request::RetryOptions::default_optimistic().region_backoff,
-            read_timestamp_validator,
-            visibility_validator,
-            lock_resolver_context,
             mu: RwLock::new(KvSnapshotMu {
                 timestamp,
+                // An optimistic transaction's (`TransactionOptions::new_optimistic`).
+                lock_backoff: crate::request::RetryOptions::default_optimistic().lock_backoff,
+                region_backoff: crate::request::RetryOptions::default_optimistic().region_backoff,
+                read_timestamp_validator,
+                visibility_validator,
+                lock_resolver_context,
                 priority: Priority::Normal,
                 rpc_interceptor: None,
                 runtime_stats: None,
@@ -322,7 +322,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let batch = crate::transaction::transaction::BatchGet {
                 settings: self.read_settings(&mu),
                 replica_read_adjuster: mu.replica_read_adjuster.clone(),
-                region_backoff: self.region_backoff.clone(),
+                region_backoff: mu.region_backoff.clone(),
                 internal: mu.request_source.is_internal(),
                 enable_async_batch_get: mu.enable_async_batch_get,
             };
@@ -384,7 +384,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                     busy_threshold_ms: mu.replica_read_config.busy_threshold_ms,
                     ..Default::default()
                 },
-                region_backoff: self.region_backoff.clone(),
+                region_backoff: mu.region_backoff.clone(),
                 sample_step: mu.sample_step,
                 key_only: mu.key_only,
                 // client-go `newScanner` normalizes a batch size of 0 or 1.
@@ -413,6 +413,29 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             .collect())
     }
 
+    /// The lock and region backoffs of the owning transaction's retry
+    /// options.
+    pub fn set_backoffs(&self, lock_backoff: Backoff, region_backoff: Backoff) {
+        let mut mu = self.write_mu();
+        mu.lock_backoff = lock_backoff;
+        mu.region_backoff = region_backoff;
+    }
+
+    /// See [`crate::Transaction::set_lock_resolver_context`].
+    pub fn set_lock_resolver_context(&self, context: ResolveLocksContext) {
+        self.write_mu().lock_resolver_context = context;
+    }
+
+    /// See [`crate::Transaction::set_read_timestamp_validator`].
+    pub fn set_read_timestamp_validator(&self, validator: Arc<dyn ReadTimestampValidator>) {
+        self.write_mu().read_timestamp_validator = Some(validator);
+    }
+
+    /// See [`crate::Transaction::set_snapshot_visibility_validator`].
+    pub fn set_visibility_validator(&self, validator: Arc<dyn SnapshotVisibilityValidator>) {
+        self.write_mu().visibility_validator = Some(validator);
+    }
+
     /// See [`crate::Transaction::set_snapshot_key_only`].
     pub fn set_key_only(&self, key_only: bool) {
         self.write_mu().key_only = key_only;
@@ -435,7 +458,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             rpc: self.rpc.clone(),
             keyspace: self.keyspace,
             keyspace_name: self.keyspace_name.clone(),
-            lock_backoff: self.lock_backoff.clone(),
+            lock_backoff: mu.lock_backoff.clone(),
             rpc_interceptor: snapshot_runtime_interceptor(
                 mu.rpc_interceptor.clone(),
                 mu.runtime_stats.clone(),
@@ -457,12 +480,12 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             resource_group_tagger: mu.resource_group_tagger.clone(),
             transaction_resource_group_tagger: mu.transaction_resource_group_tagger.clone(),
             read_timeout: mu.read_timeout,
-            read_timestamp_validator: self.read_timestamp_validator.clone(),
-            visibility_validator: self.visibility_validator.clone(),
+            read_timestamp_validator: mu.read_timestamp_validator.clone(),
+            visibility_validator: mu.visibility_validator.clone(),
             read_replica_scope: mu.read_replica_scope.clone(),
             replica_read_config: mu.replica_read_config.clone(),
             read_lock_context: mu.read_lock_context.clone(),
-            lock_resolver_context: self.lock_resolver_context.clone(),
+            lock_resolver_context: mu.lock_resolver_context.clone(),
             request_source: mu.request_source.context_value(),
         }
     }
