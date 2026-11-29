@@ -74,7 +74,7 @@ pub enum OptionKey {
     /// In-memory KV filter.
     KvFilter,
     /// Snapshot interceptor.
-    SnapshotInterceptor,
+    SnapInterceptor,
     /// Cached-table commit timestamp bound.
     CommitTsUpperBoundCheck,
     /// RPC interceptor.
