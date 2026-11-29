@@ -2,20 +2,12 @@
   "date": "2026-11-23",
   "scope": "Where the Rust rewrite's structure still differs from the Go owner it ports, from the 2026-11-23 symbol-level re-audit (method in structural-audit-2026-11-23.md).",
   "counts": {
-    "unresolved": 1,
-    "open": 1,
+    "unresolved": 0,
+    "open": 0,
     "partial": 0
   },
-  "findings": [
-    {
-      "id": "T28",
-      "status": "open",
-      "area": "Executor, DML and expressions",
-      "gap": "Go shares a pointer that one goroutine at a time uses; the Rust ports share the same object and need interior mutability for it: `CorrelatedColumn.data` (`Arc<RwLock<Datum>>`), an aliased chunk column (`ColumnSlot::Shared`, `RwLock<Column>`), `StmtContextData`'s per-statement fields (`last_insert_id`, `current_insert_values`, `row_id_shards`, `retry_auto_ids`, `reserved_row_id_alloc`, `rand_seeded`, `result_write_chunk`, ...), the shuffle receiver the planner stub and the worker tree both hold, the MV recompute worker slots. The structure is Go's; a scalar field can take an atomic, the rest a lock, unless the single-goroutine discipline is expressed with `unsafe`.",
-      "go_owner": "`expression.CorrelatedColumn`, `chunk.Chunk.MakeRef`, `stmtctx.StatementContext`, `executor.shuffleReceiver`, `mvdeltamergeagg.MinMaxRecomputeSingleRowWorker`"
-    }
-  ],
-  "unresolved": 1,
-  "open": 1,
+  "findings": [],
+  "unresolved": 0,
+  "open": 0,
   "partial": 0
 }
