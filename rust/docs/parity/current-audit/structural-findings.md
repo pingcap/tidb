@@ -5,7 +5,7 @@ Re-audited against the tree on 2026-11-23; the [JSON register](structural-findin
 rows. A repaired finding is removed, not kept. The method and the live probes behind the rows
 are in [structural-audit-2026-11-23.md](structural-audit-2026-11-23.md).
 
-**2 unresolved: 2 open, 0 partial.**
+**3 unresolved: 3 open, 0 partial.**
 
 A row states the remaining gap only.
 
@@ -39,12 +39,13 @@ A row states the remaining gap only.
 
 ### Executor, DML and expressions
 
-T28, T32 (2026-11-29): Rust takes a lock where Go hands a pointer to one goroutine at a time. Found by `rust/scripts/go-lock-audit.py` (each mutex field on the statement path against its Go field) and confirmed by reading both sides.
+T28, T32, T33 (2026-11-29/30): Rust takes a lock where Go hands a pointer to one goroutine at a time. Found by `rust/scripts/go-lock-audit.py` (each mutex field on the statement path against its Go field) and confirmed by reading both sides.
 
 | ID | Status | Remaining gap | Go owner |
 | --- | --- | --- | --- |
-| T28 | open | Go shares a pointer that one goroutine at a time uses; the Rust ports share the same object and need interior mutability for it: `CorrelatedColumn.data` (`Arc<RwLock<Datum>>`), an aliased chunk column (`ColumnSlot::Shared`, `RwLock<Column>`), `StmtContextData`'s per-statement fields (`last_insert_id`, `current_insert_values`, `row_id_shards`, `retry_auto_ids`, `reserved_row_id_alloc`, `rand_seeded`, `result_write_chunk`, ...), the shuffle receiver the planner stub and the worker tree both hold, the MV recompute worker slots. The structure is Go's; a scalar field can take an atomic, the rest a lock, unless the single-goroutine discipline is expressed with `unsafe`. | `expression.CorrelatedColumn`, `chunk.Chunk.MakeRef`, `stmtctx.StatementContext`, `executor.shuffleReceiver`, `mvdeltamergeagg.MinMaxRecomputeSingleRowWorker` |
+| T28 | open | Go shares a pointer that one goroutine at a time uses; the Rust ports share the same object and need interior mutability for it: `CorrelatedColumn.data` (`Arc<RwLock<Datum>>`), an aliased chunk column (`ColumnSlot::Shared`, `RwLock<Column>`), `StmtContextData`'s per-statement fields (`last_insert_id`, `current_insert_values`, `row_id_shards`, `retry_auto_ids`, `reserved_row_id_alloc`, `rand_seeded`, `result_write_chunk`, ...), the shuffle receiver the planner stub and the worker tree both hold, the MV recompute worker slots, `HashAggRuntimeStats.partial_stats` / `final_stats` (Go appends in `Open`; each worker then owns its `*AggWorkerStat`), the unistore cop handler's range `counts` (`Rc<RefCell<RangeCounts>>`; Go aliases one `[]int64` between the builder and the scan). The structure is Go's; a scalar field can take an atomic, the rest a lock, unless the single-goroutine discipline is expressed with `unsafe`. | `expression.CorrelatedColumn`, `chunk.Chunk.MakeRef`, `stmtctx.StatementContext`, `executor.shuffleReceiver`, `mvdeltamergeagg.MinMaxRecomputeSingleRowWorker`, `aggregate.HashAggRuntimeStats`, unistore `cophandler` scan executors |
 | T32 | open | Each snapshot read locks `ClusterTableStorage.snapshot: Arc<Mutex<dyn ClusterSnapshot>>` for the whole RPC, because `ClusterSnapshot` reads take `&mut self` and the real one reads through client-rust `Transaction` (`get`/`batch_get_with_options`/`scan`, all `&mut`), whose snapshot settings and cache live in the transaction. Go's `KVTxn` holds a `*txnsnapshot.KVSnapshot` that concurrent readers share: its reads are pointer-receiver methods taking only `KVSnapshot.mu` (options, cache) briefly. Client-rust's `KvSnapshot` ports it for point reads only. | client-go `txnsnapshot.KVSnapshot` (`snapshot.go`, `scan.go`), `KVTxn.GetSnapshot`, `driver/txn.tikvSnapshot` |
+| T33 | open | The memory arbitrator's goroutine-owned state sits behind Rust locks: `RootPoolEntry.arbitrator_mu` (Go `arbitratorMu`, "mutable for arbitrator"), `EntryMap.quota_shards` ("controlled by arbitrator"), `MemArbitrator.privileged_entry` / `under_kill` / `under_cancel` (touched only by the arbitrator goroutine), `MemArbitrator.actions` / `await_free` (set under `controlMu` before the goroutine starts, then read without a lock) and `ArbitrationContext.arbitrate_helper` (immutable after `NewArbitrationContext`). Go's arbitrator goroutine owns these; Rust shares one `Arc<MemArbitrator>` and locks them. | `util/memory.MemArbitrator`, `rootPoolEntry`, `entryMap`, `ArbitrationContext` |
 
 ### Domain and process services
 

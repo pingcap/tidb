@@ -2,47 +2,47 @@
 # One `Struct.field  why` per line. Remove a line when its lock goes; add one only with a reason
 # (a register row, or the Go lock the audit misses: sync.Map, a struct-level mutex).
 
-ArbitrationContext.arbitrate_helper  unreviewed: present 2026-11-29
-BrieQueue.last_clear_time  unreviewed: present 2026-11-29
+ArbitrationContext.arbitrate_helper  register T33 (immutable after NewArbitrationContext; the Rust setter serves tests)
+BrieQueue.last_clear_time  Go globalBRIEQueue.clearTask runs from any session without a lock (a race in Go); Rust locks it
 BrieQueue.tasks  Go sync.Map: a lock in Go too
-BrieQueueItem.info  unreviewed: present 2026-11-29
-Cluster.delay_events  unreviewed: present 2026-11-29
+BrieQueueItem.info  Go shares *brieTaskInfo between the BRIE goroutine and SHOW BACKUPS without a lock (a race in Go); Rust locks it
+Cluster.delay_events  Go Cluster.delayMu
 CompressionEstimator.ratio  Go sync.Map: a lock in Go too
-CompressionEstimator.records  unreviewed: present 2026-11-29
+CompressionEstimator.records  Go compressionEstimator.mu
 CorrelatedColumn.data  register T28 (Go shares *types.Datum with one goroutine at a time)
-DomainMap.domains  unreviewed: present 2026-11-29
-EntryMap.context_cache  unreviewed: present 2026-11-29
-EntryMap.quota_shards  unreviewed: present 2026-11-29
-EntryMapShard.entries  unreviewed: present 2026-11-29
-GcStatesManagerSimulator.keyspace_gc_states  unreviewed: present 2026-11-29
-HashAggRuntimeStats.final_stats  unreviewed: present 2026-11-29
-HashAggRuntimeStats.partial_stats  unreviewed: present 2026-11-29
-IndexScanExec.counts  unreviewed: present 2026-11-29
-Latches.slots  unreviewed: present 2026-11-29
-Manager.waiting_queues  unreviewed: present 2026-11-29
-MemArbitrator.actions  unreviewed: present 2026-11-29
-MemArbitrator.await_free  unreviewed: present 2026-11-29
-MemArbitrator.mu  unreviewed: present 2026-11-29
-MemArbitrator.privileged_entry  unreviewed: present 2026-11-29
-MemArbitrator.under_cancel  unreviewed: present 2026-11-29
-MemArbitrator.under_kill  unreviewed: present 2026-11-29
+DomainMap.domains  Go domainMap.mu
+EntryMap.context_cache  Go sync.Map: a lock in Go too
+EntryMap.quota_shards  register T33 (Go "controlled by arbitrator")
+EntryMapShard.entries  Go entryMapShard embeds sync.RWMutex
+GcStatesManagerSimulator.keyspace_gc_states  Go gcStatesManagerSimulator.mu
+HashAggRuntimeStats.final_stats  register T28 (Go appends in Open; each worker then owns its *AggWorkerStat)
+HashAggRuntimeStats.partial_stats  register T28 (Go appends in Open; each worker then owns its *AggWorkerStat)
+IndexScanExec.counts  register T28 (Go aliases one []int64 between the builder and the scan, one goroutine)
+Latches.slots  Go latches.locks[256]
+Manager.waiting_queues  Go lockwaiter Manager.mu
+MemArbitrator.actions  register T33 (set under controlMu before the goroutine starts, then read without a lock)
+MemArbitrator.await_free  register T33 (set under controlMu before the goroutine starts, then read without a lock)
+MemArbitrator.mu  Go mu struct{sync.Mutex; ...}
+MemArbitrator.privileged_entry  register T33 (arbitrator goroutine only)
+MemArbitrator.under_cancel  register T33 (arbitrator goroutine only)
+MemArbitrator.under_kill  register T33 (arbitrator goroutine only)
 MinMaxRecomputeSingleRowWorker.exec  register T28 (MV recompute worker slot)
-MockGlobalAccessor.vals  unreviewed: present 2026-11-29
-MppExecBuilder.counts  unreviewed: present 2026-11-29
-MppTaskHandler.err  unreviewed: present 2026-11-29
-MppTaskHandler.tunnel_set  unreviewed: present 2026-11-29
-MppTaskHandlerMap.task_handlers  unreviewed: present 2026-11-29
+MockGlobalAccessor.vals  Go mock of the shared GlobalVarAccessor, safe only in single-goroutine tests; the Rust trait object is Sync
+MppExecBuilder.counts  register T28 (Go aliases one []int64 between the builder and the scan, one goroutine)
+MppTaskHandler.err  Go writes Err from the dispatch goroutine and reads it from others without a lock (a race in Go); Rust locks it
+MppTaskHandler.tunnel_set  Go MPPTaskHandler.tunnelSetLock
+MppTaskHandlerMap.task_handlers  Go MPPTaskHandlerMap.mu
 ParallelNestedLoopApplyExec.worker_wg  Go sync.WaitGroup over the worker handles
 QueryCopStoreLimiter.stores  Go sync.Map: a lock in Go too
-Queue.waiters  unreviewed: present 2026-11-29
-RootPoolEntry.arbitrator_mu  unreviewed: present 2026-11-29
-RootPoolEntry.task_mu  unreviewed: present 2026-11-29
-RuntimeStatsWithConcurrencyInfo.concurrency  unreviewed: present 2026-11-29
-SchemaCoordinator.sessions  unreviewed: present 2026-11-29
-Session.builtin_function_usage  unreviewed: present 2026-11-29
-SqlKiller.finish  unreviewed: present 2026-11-29
-StmtCopRuntimeStats.tiflash_network_stats  unreviewed: present 2026-11-29
-TableDeltaMap.delta  unreviewed: present 2026-11-29
-TableScanExec.counts  unreviewed: present 2026-11-29
-TidbGlue.info  unreviewed: present 2026-11-29
-UnionExec.max_opened_child_id  unreviewed: present 2026-11-29
+Queue.waiters  Go: queue is touched only under lockwaiter Manager.mu
+RootPoolEntry.arbitrator_mu  register T33 (Go "mutable for arbitrator": the arbitrator goroutine owns it)
+RootPoolEntry.task_mu  Go: protected by the arbitrator's tasks mutex
+RuntimeStatsWithConcurrencyInfo.concurrency  Go embedded sync.Mutex ("protect concurrency")
+SchemaCoordinator.sessions  Go schemaCoordinator.mu (sync.RWMutex)
+Session.builtin_function_usage  Go functionUsageMu (syncutil.RWMutex)
+SqlKiller.finish  Go FinishFuncLock
+StmtCopRuntimeStats.tiflash_network_stats  Go: merged under RuntimeStatsColl.mu (RecordCopStats)
+TableDeltaMap.delta  Go TransactionContext.tdmLock
+TableScanExec.counts  register T28 (Go aliases one []int64 between the builder and the scan, one goroutine)
+TidbGlue.info  Go shares *brieTaskInfo between the BRIE goroutine and SHOW BACKUPS without a lock (a race in Go); Rust locks it
+UnionExec.max_opened_child_id  Go mu struct{*syncutil.Mutex; maxOpenedChildID}
