@@ -36,3 +36,4 @@ tidb-tracing = { path = "../tidb-tracing" }
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
+tidb-vardef = { path = "../tidb-vardef" }

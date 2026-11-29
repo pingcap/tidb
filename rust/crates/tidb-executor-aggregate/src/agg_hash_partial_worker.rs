@@ -248,7 +248,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
 
     /// Go `getPartialResultsOfEachRow`: each row's group, allocating a new
     /// group's results in its final worker's mapper.
-    fn get_partial_results_of_each_row(&mut self, state: &mut PartialWorkerSpillState, final_concurrency: usize) -> Vec<(usize, GoString)> {
+    fn get_partial_results_of_each_row(&mut self, state: &mut PartialWorkerSpillState, final_concurrency: usize) -> Result<Vec<(usize, GoString)>, ExecError> {
         let num_rows = self.group_key_buf.len();
         let mut all_mem_delta = 0;
         let mut located = Vec::with_capacity(num_rows);
@@ -274,13 +274,13 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             all_mem_delta += key_len;
             if delta > 0 {
                 state.partial_results_map_mem += delta;
-                let _ = self.base.mem_tracker.consume(delta);
+                self.base.mem_tracker.consume(delta)?;
             }
             located.push((final_worker_idx, key));
         }
         state.partial_results_map_mem += all_mem_delta;
-        let _ = self.base.mem_tracker.consume(all_mem_delta);
-        located
+        self.base.mem_tracker.consume(all_mem_delta)?;
+        Ok(located)
     }
 
     /// Go `updatePartialResult`.
@@ -293,7 +293,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         let state = Arc::clone(&self.state);
         let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let final_concurrency = state.partial_results_map.len();
-        let located = self.get_partial_results_of_each_row(&mut state, final_concurrency);
+        let located = self.get_partial_results_of_each_row(&mut state, final_concurrency)?;
         let mut all_mem_delta = 0;
         for (i, (final_worker_idx, key)) in located.iter().enumerate() {
             let rows = [chk.get_row(i)];

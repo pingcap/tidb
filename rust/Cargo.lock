@@ -7150,6 +7150,7 @@ dependencies = [
  "tidb-set",
  "tidb-spill-storage",
  "tidb-tracing",
+ "tidb-vardef",
  "tidb-variable",
  "tracing",
 ]

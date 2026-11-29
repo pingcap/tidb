@@ -101,7 +101,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
 
     /// Go `OpenSelf`: the executor opened over its already open child
     /// (Go's index join builds one over each task's reader).
-    pub fn open_self(&mut self) {
+    pub fn open_self(&mut self) -> Result<(), ExecError> {
         self.child_result = self.child.new_chunk();
         self.executed = false;
         self.is_child_return_empty = true;
@@ -115,7 +115,8 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         if let Some(stmt_mem_tracker) = &self.stmt_mem_tracker {
             self.mem_tracker.attach_to(stmt_mem_tracker);
         }
-        let _ = self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result);
+        self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
+        Ok(())
     }
 
     fn consume_one_group(&mut self, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -217,8 +218,7 @@ impl<C: Columns + Send + 'static> Executor for StreamAggExec<C> {
 
     fn open(&mut self) -> Result<(), ExecError> {
         self.child.open()?;
-        self.open_self();
-        Ok(())
+        self.open_self()
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {

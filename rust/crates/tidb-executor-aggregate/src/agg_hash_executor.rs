@@ -232,22 +232,22 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             self.mem_tracker.attach_to(self.memory.stmt_tracker());
         }
         if self.is_unparallel_exec {
-            self.init_for_unparallel_exec();
+            self.init_for_unparallel_exec()?;
             return Ok(());
         }
         self.init_for_parallel_exec()
     }
 
     /// Go `initForUnparallelExec`.
-    fn init_for_unparallel_exec(&mut self) {
+    fn init_for_unparallel_exec(&mut self) -> Result<(), ExecError> {
         let (group_set, set_size) = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
         self.group_set = group_set;
         self.partial_result_map = new_agg_partial_result_mapper();
-        let _ = self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size);
+        self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size)?;
         self.group_key_buffer = GroupKeys::new();
         let child_result = self.stmt_child().new_chunk();
         self.child_result = child_result;
-        let _ = self.mem_tracker.consume(self.child_result.memory_usage());
+        self.mem_tracker.consume(self.child_result.memory_usage())?;
 
         self.offset_of_spilled_chks = 0;
         self.num_of_spilled_chks = 0;
@@ -266,6 +266,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             self.spill_action = Some(action);
         }
         self.data_in_disk = Some(data_in_disk);
+        Ok(())
     }
 
     /// Go `initForParallelExec`, `initPartialWorkers` and `initFinalWorkers`.
@@ -504,7 +505,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         let _ = mem_tracker.consume(-m_size);
                         break;
                     }
-                    let _ = mem_tracker.consume(input.chk.memory_usage() - m_size);
+                    // Go `recoveryHashAgg`: a kill met here is the fetcher's
+                    // error on `finalOutputCh`.
+                    if let Err(stop) = mem_tracker.consume(input.chk.memory_usage() - m_size) {
+                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop.into()), give_back_ch: None });
+                        break;
+                    }
                     inflight_chunk_sync.add();
                     let _ = input.give_back_ch.send(Some(input.chk));
                     // Go `spillIfNeed`.
@@ -637,7 +643,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 // Return the groups in first-seen order, not the set's.
                 while self.cursor_4_group_key < self.group_keys.len() {
                     let group_key = self.group_keys[self.cursor_4_group_key].clone();
-                    self.get_partial_results(&group_key);
+                    self.get_partial_results(&group_key)?;
                     if self.partial_agg_funcs.is_empty() {
                         chk.set_num_virtual_rows(chk.num_rows() + 1);
                     }
@@ -721,7 +727,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     all_mem_delta += self.group_set.insert(group_key.clone());
                     self.group_keys.push(group_key.clone());
                 }
-                self.get_partial_results(&group_key);
+                self.get_partial_results(&group_key)?;
                 let rows = [self.child_result.get_row(j)];
                 let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
                 for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
@@ -776,9 +782,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
 
     /// Go `getPartialResults`: the group's partial results, allocated the
     /// first time the group appears.
-    fn get_partial_results(&mut self, group_key: &GoString) {
+    fn get_partial_results(&mut self, group_key: &GoString) -> Result<(), ExecError> {
         if self.partial_result_map.contains_key(group_key) {
-            return;
+            return Ok(());
         }
         let mut all_mem_delta = 0;
         let mut partial_results: Vec<PartialResult> = Vec::with_capacity(self.partial_agg_funcs.len());
@@ -790,9 +796,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let delta_bytes = self.partial_result_map.set(group_key.clone(), partial_results);
         all_mem_delta += group_key.len() as i64;
         if delta_bytes > 0 {
-            let _ = self.mem_tracker.consume(delta_bytes);
+            self.mem_tracker.consume(delta_bytes)?;
         }
-        let _ = self.mem_tracker.consume(all_mem_delta);
+        self.mem_tracker.consume(all_mem_delta)?;
+        Ok(())
     }
 }
 
@@ -973,6 +980,43 @@ mod finalization_error_tests {
                 .collect(),
         );
         ExecutorMeta::new(schema, 0, 32, 32)
+    }
+
+    /// Go `Tracker.Consume` panics with the kill a quota's cancel action
+    /// raised, and the unparallel HashAgg's `Next` unwinds with it: the
+    /// aggregation's own consumption reports 8175, over a child that never
+    /// checks the killer.
+    #[test]
+    fn an_unparallel_hash_agg_stops_at_the_consumption_that_meets_the_kill() {
+        let key_type = FieldType::new(FieldTypeCode::LongLong);
+        let key = Expression::Column(tidb_expr::column::Column::new(0, key_type.clone()));
+        let desc = tidb_expression_aggregation::AggFuncDesc::new(&NoColumns, "count", vec![key.clone()], false).unwrap();
+        let partial_agg_funcs = vec![tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &desc, 0).unwrap()];
+        let child = Rows { meta: meta(&[key_type.clone()]), rows: Some((0..1000).collect()) };
+        let memory = tidb_variable::mem_quota::StatementMemory::new(2048, tidb_vardef::OomAction::Cancel, 7);
+        let mut exec = HashAggExec::new(
+            meta(&[FieldType::new(FieldTypeCode::LongLong)]),
+            Box::new(child),
+            NoColumns,
+            memory,
+            HashAggExecBuild {
+                partial_agg_funcs,
+                final_agg_funcs: Vec::new(),
+                group_by_items: vec![key],
+                default_val: None,
+                is_unparallel_exec: true,
+                has_distinct: false,
+                partial_concurrency: 1,
+                final_concurrency: 1,
+                track_aggregate_memory_usage: true,
+                enable_parallel_hashagg_spill: false,
+            },
+        );
+        exec.open().unwrap();
+        let mut chunk = exec.new_chunk();
+        let error = exec.next(&mut chunk).expect_err("the kill reaches Next");
+        assert!(matches!(error, ExecError::MemoryExceedForQuery { conn_id: 7 }), "{error:?}");
+        exec.close().unwrap();
     }
 
     /// Go master `TestHashAggFinalizationErrorPropagation` (65cf2f0a62d,

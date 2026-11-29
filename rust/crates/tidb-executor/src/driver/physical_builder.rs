@@ -2536,7 +2536,7 @@ impl DataReaderBuilder {
                     .map_err(driver)?
                     .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
                 let mut e = build(child);
-                e.open_self();
+                e.open_self()?;
                 Ok(self.metered(plan, Box::new(e), 1))
             }
             // Go `buildHashJoinForIndexJoin`: the lookup child built for the
