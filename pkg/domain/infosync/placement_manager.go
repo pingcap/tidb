@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/pingcap/tidb/pkg/ddl/placement"
+	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client/http"
 )
 
@@ -37,6 +38,7 @@ type PlacementManager interface {
 // PDPlacementManager manages placement with pd
 type PDPlacementManager struct {
 	pdHTTPCli pd.Client
+	codec     tikv.Codec
 }
 
 // GetRuleBundle is used to get one specific rule bundle from PD.
@@ -57,6 +59,11 @@ func (m *PDPlacementManager) GetAllRuleBundles(ctx context.Context) ([]*placemen
 	}
 	rules := make([]*placement.Bundle, 0, len(bundles))
 	for _, bundle := range bundles {
+		// PD stores placement rules of all keyspaces. In NextGen keyspace mode a
+		// TiDB instance must only observe the rule bundles of its own keyspace.
+		if !placement.IsBundleForKeyspace(m.codec, bundle.ID) {
+			continue
+		}
 		rules = append(rules, (*placement.Bundle)(bundle))
 	}
 	return rules, nil
@@ -77,6 +84,7 @@ func (m *PDPlacementManager) PutRuleBundles(ctx context.Context, bundles []*plac
 type mockPlacementManager struct {
 	sync.Mutex
 	bundles map[string]*placement.Bundle
+	codec   tikv.Codec
 }
 
 func (m *mockPlacementManager) GetRuleBundle(_ context.Context, name string) (*placement.Bundle, error) {
@@ -96,6 +104,9 @@ func (m *mockPlacementManager) GetAllRuleBundles(_ context.Context) ([]*placemen
 
 	bundles := make([]*placement.Bundle, 0, len(m.bundles))
 	for _, bundle := range m.bundles {
+		if !placement.IsBundleForKeyspace(m.codec, bundle.ID) {
+			continue
+		}
 		bundles = append(bundles, bundle)
 	}
 	return bundles, nil

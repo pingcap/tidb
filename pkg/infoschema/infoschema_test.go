@@ -748,11 +748,11 @@ func TestBuildBundle(t *testing.T) {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) (err error) {
 		m := meta.NewMutator(txn)
-		tb1Bundle, err = placement.NewTableBundle(m, tbl1.Meta())
+		tb1Bundle, err = placement.NewTableBundle(store.GetCodec(), m, tbl1.Meta())
 		require.NoError(t, err)
 		require.NotNil(t, tb1Bundle)
 
-		p1Bundle, err = placement.NewPartitionBundle(m, p1)
+		p1Bundle, err = placement.NewPartitionBundle(store.GetCodec(), m, p1)
 		require.NoError(t, err)
 		require.NotNil(t, p1Bundle)
 		return
@@ -782,7 +782,7 @@ func TestBuildBundle(t *testing.T) {
 		require.NoError(t, err)
 	}
 	schemaCacheSize := vardef.SchemaCacheSize.Load()
-	builder := infoschema.NewBuilder(dom, schemaCacheSize, nil, infoschema.NewData(), schemaCacheSize > 0)
+	builder := infoschema.NewBuilder(dom, schemaCacheSize, nil, infoschema.NewData(), schemaCacheSize > 0).WithStore(store)
 	err = builder.InitWithDBInfos([]*model.DBInfo{db}, is.AllPlacementPolicies(), is.AllResourceGroups(), is.AllMaskingPolicies(), is.SchemaMetaVersion())
 	require.NoError(t, err)
 	is2 := builder.Build(math.MaxUint64)

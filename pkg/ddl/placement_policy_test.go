@@ -106,7 +106,7 @@ func checkWaitingGCPartitionBundlesInPD(t *testing.T, do *domain.Domain, partiti
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	require.NoError(t, kv.RunInNewTxn(ctx, do.Store(), false, func(ctx context.Context, txn kv.Transaction) error {
 		tt := meta.NewMutator(txn)
-		checkPartitionBundlesInPD(t, do.InfoSchema(), tt, partitions, true)
+		checkPartitionBundlesInPD(t, do, tt, partitions, true)
 		return nil
 	}))
 }
@@ -135,13 +135,14 @@ func checkAllBundlesNotChange(t *testing.T, bundles []*placement.Bundle) {
 	}
 }
 
-func checkPartitionBundlesInPD(t *testing.T, is infoschema.InfoSchema, tt *meta.Mutator, partitions []model.PartitionDefinition, waitingGC bool) {
+func checkPartitionBundlesInPD(t *testing.T, do *domain.Domain, tt *meta.Mutator, partitions []model.PartitionDefinition, waitingGC bool) {
+	codec := do.Store().GetCodec()
 	checks := make([]*bundleCheck, 0)
 	for _, def := range partitions {
-		bundle, err := placement.NewPartitionBundle(tt, def)
+		bundle, err := placement.NewPartitionBundle(codec, tt, def)
 		require.NoError(t, err)
 		checks = append(checks, &bundleCheck{
-			ID:        placement.GroupID(def.ID),
+			ID:        placement.GroupID(codec, def.ID),
 			tableID:   def.ID,
 			bundle:    bundle,
 			comment:   fmt.Sprintf("partitionName: %s, physicalID: %d", def.Name, def.ID),
@@ -149,16 +150,17 @@ func checkPartitionBundlesInPD(t *testing.T, is infoschema.InfoSchema, tt *meta.
 		})
 	}
 	for _, ck := range checks {
-		ck.check(t, is)
+		ck.check(t, do.InfoSchema())
 	}
 }
 
 func checkTableBundlesInPD(t *testing.T, do *domain.Domain, tt *meta.Mutator, tblInfo *model.TableInfo, waitingGC bool) {
+	codec := do.Store().GetCodec()
 	is := do.InfoSchema()
-	bundle, err := placement.NewTableBundle(tt, tblInfo)
+	bundle, err := placement.NewTableBundle(codec, tt, tblInfo)
 	require.NoError(t, err)
 	tblBundle := &bundleCheck{
-		ID:        placement.GroupID(tblInfo.ID),
+		ID:        placement.GroupID(codec, tblInfo.ID),
 		tableID:   tblInfo.ID,
 		bundle:    bundle,
 		comment:   fmt.Sprintf("tableName: %s, physicalID: %d", tblInfo.Name, tblInfo.ID),
@@ -167,7 +169,7 @@ func checkTableBundlesInPD(t *testing.T, do *domain.Domain, tt *meta.Mutator, tb
 	tblBundle.check(t, is)
 	if tblInfo.Partition != nil {
 		pars := tblInfo.Partition.Definitions
-		checkPartitionBundlesInPD(t, is, tt, pars, waitingGC)
+		checkPartitionBundlesInPD(t, do, tt, pars, waitingGC)
 	}
 }
 
@@ -855,18 +857,20 @@ func TestCreateSchemaWithInfoPlacement(t *testing.T) {
 func TestAlterRangePlacementPolicy(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+	globalBundleID := placement.RangeBundleID(store.GetCodec(), placement.TiDBBundleRangePrefixForGlobal)
+	metaBundleID := placement.RangeBundleID(store.GetCodec(), placement.TiDBBundleRangePrefixForMeta)
 	tk.MustExec("create placement policy fiveReplicas followers=4")
 	tk.MustExec("alter range global placement policy fiveReplicas")
-	bundle, err := infosync.GetRuleBundle(context.TODO(), placement.TiDBBundleRangePrefixForGlobal)
+	bundle, err := infosync.GetRuleBundle(context.TODO(), globalBundleID)
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundle.Rules))
 	require.Equal(t, 0, len(bundle.Rules[0].LocationLabels))
 	tk.MustExec("alter range meta placement policy fiveReplicas")
 	tk.MustQuery(`show placement;`).Sort().Check(testkit.Rows(
 		"POLICY fiveReplicas FOLLOWERS=4 NULL",
-		"RANGE TiDB_GLOBAL FOLLOWERS=4 PENDING",
-		"RANGE TiDB_META FOLLOWERS=4 PENDING"))
-	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.TiDBBundleRangePrefixForMeta)
+		"RANGE "+globalBundleID+" FOLLOWERS=4 PENDING",
+		"RANGE "+metaBundleID+" FOLLOWERS=4 PENDING"))
+	bundle, err = infosync.GetRuleBundle(context.TODO(), metaBundleID)
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundle.Rules))
 	require.Equal(t, 0, len(bundle.Rules[0].LocationLabels))
@@ -875,14 +879,14 @@ func TestAlterRangePlacementPolicy(t *testing.T) {
 	tk.MustExec("alter placement policy fiveReplicas followers=4 SURVIVAL_PREFERENCES=\"[region]\"")
 	tk.MustQuery(`show placement;`).Sort().Check(testkit.Rows(
 		"POLICY fiveReplicas FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" NULL",
-		"RANGE TiDB_GLOBAL FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING",
-		"RANGE TiDB_META FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING"))
-	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.TiDBBundleRangePrefixForGlobal)
+		"RANGE "+globalBundleID+" FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING",
+		"RANGE "+metaBundleID+" FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING"))
+	bundle, err = infosync.GetRuleBundle(context.TODO(), globalBundleID)
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundle.Rules))
 	require.Equal(t, 1, len(bundle.Rules[0].LocationLabels))
 	require.Equal(t, "region", bundle.Rules[0].LocationLabels[0])
-	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.TiDBBundleRangePrefixForMeta)
+	bundle, err = infosync.GetRuleBundle(context.TODO(), metaBundleID)
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundle.Rules))
 	require.Equal(t, 1, len(bundle.Rules[0].LocationLabels))
@@ -1357,7 +1361,7 @@ func TestDropDatabaseGCPlacement(t *testing.T) {
 	bundles, err = infosync.GetAllRuleBundles(context.TODO())
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundles))
-	require.Equal(t, placement.GroupID(tt.Meta().ID), bundles[0].ID)
+	require.Equal(t, placement.GroupID(store.GetCodec(), tt.Meta().ID), bundles[0].ID)
 }
 
 func TestDropTableGCPlacement(t *testing.T) {
@@ -1414,12 +1418,12 @@ func TestDropTableGCPlacement(t *testing.T) {
 	bundles, err = infosync.GetAllRuleBundles(context.TODO())
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundles))
-	require.Equal(t, placement.GroupID(t1.Meta().ID), bundles[0].ID)
+	require.Equal(t, placement.GroupID(store.GetCodec(), t1.Meta().ID), bundles[0].ID)
 
 	bundles = dom.InfoSchema().AllPlacementBundles()
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundles))
-	require.Equal(t, placement.GroupID(t1.Meta().ID), bundles[0].ID)
+	require.Equal(t, placement.GroupID(store.GetCodec(), t1.Meta().ID), bundles[0].ID)
 }
 
 func TestAlterTablePlacement(t *testing.T) {
@@ -1555,13 +1559,13 @@ func TestDropTablePartitionGCPlacement(t *testing.T) {
 	for _, bundle := range bundles {
 		bundlesMap[bundle.ID] = bundle
 	}
-	_, ok := bundlesMap[placement.GroupID(t1.Meta().ID)]
+	_, ok := bundlesMap[placement.GroupID(store.GetCodec(), t1.Meta().ID)]
 	require.True(t, ok)
 
-	_, ok = bundlesMap[placement.GroupID(t2.Meta().ID)]
+	_, ok = bundlesMap[placement.GroupID(store.GetCodec(), t2.Meta().ID)]
 	require.True(t, ok)
 
-	_, ok = bundlesMap[placement.GroupID(t2.Meta().Partition.Definitions[1].ID)]
+	_, ok = bundlesMap[placement.GroupID(store.GetCodec(), t2.Meta().Partition.Definitions[1].ID)]
 	require.True(t, ok)
 
 	bundles = dom.InfoSchema().AllPlacementBundles()
@@ -1571,13 +1575,13 @@ func TestDropTablePartitionGCPlacement(t *testing.T) {
 	for _, bundle := range bundles {
 		bundlesMap[bundle.ID] = bundle
 	}
-	_, ok = bundlesMap[placement.GroupID(t1.Meta().ID)]
+	_, ok = bundlesMap[placement.GroupID(store.GetCodec(), t1.Meta().ID)]
 	require.True(t, ok)
 
-	_, ok = bundlesMap[placement.GroupID(t2.Meta().ID)]
+	_, ok = bundlesMap[placement.GroupID(store.GetCodec(), t2.Meta().ID)]
 	require.True(t, ok)
 
-	_, ok = bundlesMap[placement.GroupID(t2.Meta().Partition.Definitions[1].ID)]
+	_, ok = bundlesMap[placement.GroupID(store.GetCodec(), t2.Meta().Partition.Definitions[1].ID)]
 	require.True(t, ok)
 }
 
@@ -1843,14 +1847,14 @@ func TestTruncateTableWithPlacement(t *testing.T) {
 	checkWaitingGCTableBundlesInPD(t, dom, tp.Meta())
 
 	// do GC
-	bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(t1.Meta().ID))
+	bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), t1.Meta().ID))
 	require.NoError(t, err)
 	require.False(t, bundle.IsEmpty())
-	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(tp.Meta().ID))
+	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), tp.Meta().ID))
 	require.NoError(t, err)
 	require.False(t, bundle.IsEmpty())
 	for _, def := range tp.Meta().Partition.Definitions {
-		bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(def.ID))
+		bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), def.ID))
 		require.NoError(t, err)
 		if def.PlacementPolicyRef != nil {
 			require.False(t, bundle.IsEmpty())
@@ -1865,14 +1869,14 @@ func TestTruncateTableWithPlacement(t *testing.T) {
 
 	checkExistTableBundlesInPD(t, dom, "test", "t1")
 	checkExistTableBundlesInPD(t, dom, "test", "tp")
-	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(t1.Meta().ID))
+	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), t1.Meta().ID))
 	require.NoError(t, err)
 	require.True(t, bundle.IsEmpty())
-	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(tp.Meta().ID))
+	bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), tp.Meta().ID))
 	require.NoError(t, err)
 	require.True(t, bundle.IsEmpty())
 	for _, def := range tp.Meta().Partition.Definitions {
-		bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(def.ID))
+		bundle, err = infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), def.ID))
 		require.NoError(t, err)
 		require.True(t, bundle.IsEmpty())
 	}
@@ -1977,7 +1981,7 @@ func TestTruncateTablePartitionWithPlacement(t *testing.T) {
 
 	// do GC
 	for _, par := range checkOldPartitions {
-		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(par.ID))
+		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), par.ID))
 		require.NoError(t, err)
 		require.False(t, bundle.IsEmpty())
 	}
@@ -1988,7 +1992,7 @@ func TestTruncateTablePartitionWithPlacement(t *testing.T) {
 
 	checkExistTableBundlesInPD(t, dom, "test", "tp")
 	for _, par := range checkOldPartitions {
-		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(par.ID))
+		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), par.ID))
 		require.NoError(t, err)
 		require.True(t, bundle.IsEmpty())
 	}
@@ -2129,7 +2133,7 @@ func TestDropPartitionWithPlacement(t *testing.T) {
 
 	// do GC
 	for _, par := range checkOldPartitions {
-		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(par.ID))
+		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), par.ID))
 		require.NoError(t, err)
 		require.False(t, bundle.IsEmpty())
 	}
@@ -2140,7 +2144,7 @@ func TestDropPartitionWithPlacement(t *testing.T) {
 
 	checkExistTableBundlesInPD(t, dom, "test", "tp")
 	for _, par := range checkOldPartitions {
-		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(par.ID))
+		bundle, err := infosync.GetRuleBundle(context.TODO(), placement.GroupID(store.GetCodec(), par.ID))
 		require.NoError(t, err)
 		require.True(t, bundle.IsEmpty())
 	}

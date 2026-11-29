@@ -230,10 +230,10 @@ func (is *InfoSyncer) initLabelRuleManager() {
 
 func (is *InfoSyncer) initPlacementManager() {
 	if is.pdHTTPCli == nil {
-		is.placementManager = &mockPlacementManager{}
+		is.placementManager = &mockPlacementManager{codec: is.tikvCodec}
 		return
 	}
-	is.placementManager = &PDPlacementManager{is.pdHTTPCli}
+	is.placementManager = &PDPlacementManager{pdHTTPCli: is.pdHTTPCli, codec: is.tikvCodec}
 }
 
 func (is *InfoSyncer) initResourceManagerClient(pdCli pd.Client) {

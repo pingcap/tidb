@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
-	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/stretchr/testify/mock"
@@ -512,8 +511,8 @@ func TestShowPlacementHandleRegionStatus(t *testing.T) {
 		if partition != "" {
 			tblID = tbl.GetPartitionInfo().GetPartitionIDByName(partition)
 		}
-		startKey := codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tblID))
-		endKey := codec.EncodeBytes(nil, tablecodec.GenTablePrefix(tblID+1))
+		startKey, endKey := store.GetCodec().EncodeRegionRange(
+			tablecodec.GenTablePrefix(tblID), tablecodec.GenTablePrefix(tblID+1))
 		keyRange := pdhttp.NewKeyRange(startKey, endKey)
 		return cli.On("GetRegionsReplicatedStateByKeyRange", mock.Anything, keyRange).
 			Return(state, nil).
