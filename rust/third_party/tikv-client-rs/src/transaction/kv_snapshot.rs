@@ -319,13 +319,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                     None => missing.push(key),
                 }
             }
-            let batch = crate::transaction::transaction::BatchGet {
-                settings: self.read_settings(&mu),
-                replica_read_adjuster: mu.replica_read_adjuster.clone(),
-                region_backoff: mu.region_backoff.clone(),
-                internal: mu.request_source.is_internal(),
-                enable_async_batch_get: mu.enable_async_batch_get,
-            };
+            let batch = self.batch_get_request_in(&mu);
             let trace = snapshot_read_trace_context_of(
                 mu.exec_details.as_ref(),
                 mu.caller_context.as_ref(),
@@ -370,31 +364,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
         let (scan, trace) = {
             let mu = self.read_mu();
-            let mut get = self.read_settings(&mu);
-            if get.replica_read_config.read_type.is_follower_read() {
-                if let Some(adjuster) = &mu.replica_read_adjuster {
-                    get.replica_read_config.apply_adjustment(adjuster(1));
-                }
-            }
-            let scan = crate::transaction::transaction::SnapshotScan {
-                get,
-                scan_rpc_interceptor: snapshot_runtime_interceptor(mu.rpc_interceptor.clone(), None),
-                replica_read_config: ReplicaReadConfig {
-                    read_type: mu.replica_read_config.read_type,
-                    busy_threshold_ms: mu.replica_read_config.busy_threshold_ms,
-                    ..Default::default()
-                },
-                region_backoff: mu.region_backoff.clone(),
-                sample_step: mu.sample_step,
-                key_only: mu.key_only,
-                // client-go `newScanner` normalizes a batch size of 0 or 1.
-                scan_batch_size: if mu.scan_batch_size <= 1 {
-                    crate::transaction::transaction::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE
-                } else {
-                    mu.scan_batch_size
-                },
-                reverse,
-            };
+            let scan = self.scan_request_in(&mu, false, reverse);
             let trace = snapshot_read_trace_context_of(
                 mu.exec_details.as_ref(),
                 mu.caller_context.as_ref(),
@@ -451,6 +421,62 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         self.write_mu().sample_step = sample_step;
     }
 
+    /// The request of a Get whose cache missed.
+    pub(crate) fn point_get_request(&self) -> PointGet<PdC> {
+        self.point_get(&self.read_mu())
+    }
+
+    /// The request of a BatchGet for the keys its cache missed.
+    pub(crate) fn batch_get_request(&self) -> crate::transaction::transaction::BatchGet<PdC> {
+        self.batch_get_request_in(&self.read_mu())
+    }
+
+    fn batch_get_request_in(&self, mu: &KvSnapshotMu) -> crate::transaction::transaction::BatchGet<PdC> {
+        crate::transaction::transaction::BatchGet {
+            settings: self.read_settings(mu),
+            replica_read_adjuster: mu.replica_read_adjuster.clone(),
+            region_backoff: mu.region_backoff.clone(),
+            internal: mu.request_source.is_internal(),
+            enable_async_batch_get: mu.enable_async_batch_get,
+        }
+    }
+
+    /// The request of a scan; `key_only` adds to the snapshot's own.
+    pub(crate) fn scan_request(
+        &self,
+        key_only: bool,
+        reverse: bool,
+    ) -> crate::transaction::transaction::SnapshotScan<PdC> {
+        self.scan_request_in(&self.read_mu(), key_only, reverse)
+    }
+
+    fn scan_request_in(
+        &self,
+        mu: &KvSnapshotMu,
+        key_only: bool,
+        reverse: bool,
+    ) -> crate::transaction::transaction::SnapshotScan<PdC> {
+        crate::transaction::transaction::SnapshotScan {
+            get: self.point_get(mu),
+            scan_rpc_interceptor: snapshot_runtime_interceptor(mu.rpc_interceptor.clone(), None),
+            replica_read_config: ReplicaReadConfig {
+                read_type: mu.replica_read_config.read_type,
+                busy_threshold_ms: mu.replica_read_config.busy_threshold_ms,
+                ..Default::default()
+            },
+            region_backoff: mu.region_backoff.clone(),
+            sample_step: mu.sample_step,
+            key_only: key_only || mu.key_only,
+            // client-go `newScanner` normalizes a batch size of 0 or 1.
+            scan_batch_size: if mu.scan_batch_size <= 1 {
+                crate::transaction::transaction::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE
+            } else {
+                mu.scan_batch_size
+            },
+            reverse,
+        }
+    }
+
     /// The snapshot's settings for one read request.
     fn read_settings(&self, mu: &KvSnapshotMu) -> PointGet<PdC> {
         PointGet {
@@ -493,9 +519,38 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     /// client-go `KVSnapshot.SetSnapshotTS`: later reads are at `timestamp`;
     /// the cached reads go (the hit count and the cached size stay, as Go's).
     pub fn set_snapshot_timestamp(&self, timestamp: Timestamp) {
+        let version = timestamp.version();
+        assert!(
+            version < i64::MAX as u64 || version == u64::MAX,
+            "try to get snapshot with a large ts {version}"
+        );
         let mut mu = self.write_mu();
         mu.timestamp = timestamp;
         mu.cache.cached.clear();
+        // `s.resolvedLocks = util.TSSet{}`; the committed hints stay.
+        mu.read_lock_context.clear_resolved();
+    }
+
+    /// See [`crate::Transaction::set_replica_read_config`].
+    pub fn set_replica_read_config(&self, config: ReplicaReadConfig) {
+        self.write_mu().replica_read_config = config;
+    }
+
+    /// The owning transaction's request source (client-go `KVTxn` sets its
+    /// snapshot's with its own).
+    pub fn set_request_source(&self, source: RequestSource) {
+        self.write_mu().request_source = source;
+    }
+
+    /// The owning transaction's RPC interceptor chain.
+    pub fn set_rpc_interceptor_chain(&self, chain: Option<RpcInterceptorChain>) {
+        self.write_mu().rpc_interceptor = chain;
+    }
+
+    /// The owning transaction's lock hints, shared with it: a lock the
+    /// transaction marks resolved is resolved for its snapshot's reads.
+    pub(crate) fn set_read_lock_context(&self, context: ReadLockContext) {
+        self.write_mu().read_lock_context = context;
     }
 
     /// client-go `KVSnapshot.SnapCacheHitCount`.
