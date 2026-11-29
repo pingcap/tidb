@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::cmp;
 use std::collections::BTreeMap;
 use std::iter;
 use std::sync::atomic::Ordering;
@@ -26,10 +25,7 @@ use crate::request::Collect;
 use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
 use crate::request::DefaultProcessor;
-use crate::request::EncodeKeyspace;
 use crate::request::HasNextBatch;
-use crate::request::KeyMode;
-use crate::request::Keyspace;
 use crate::request::KvRequest;
 use crate::request::Merge;
 use crate::request::NextBatch;
@@ -1780,144 +1776,6 @@ impl_txn_v2_response!(
 
 shardable_keys!(kvrpcpb::CheckSecondaryLocksRequest);
 
-// CheckSecondaryLocks only returns locks that are still present. Keep each
-// request shard so the resolver can distinguish an all-present response from
-// a missing lock, which means TiKV has already determined the transaction.
-impl Merge<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>>
-    for CollectWithShard
-{
-    type Out = SecondaryLocksStatus;
-
-    fn merge(
-        &self,
-        input: Vec<Result<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>>>,
-    ) -> Result<Self::Out> {
-        let mut out = SecondaryLocksStatus {
-            locks: Vec::new(),
-            missing_lock: false,
-            missing_commit_ts: 0,
-            fallback_2pc: false,
-        };
-        for response in input {
-            let ResponseWithShard(resp, keys) = response?;
-            if resp.locks.len() < keys.len() {
-                if out.missing_lock && out.missing_commit_ts != resp.commit_ts {
-                    return Err(Error::InternalError {
-                        message: format!(
-                            "commit TS mismatch in async commit recovery: {} and {}",
-                            out.missing_commit_ts, resp.commit_ts
-                        ),
-                    });
-                }
-                out.missing_lock = true;
-                out.missing_commit_ts = resp.commit_ts;
-                // client-go does not retain locks from a partial response:
-                // TiKV resolves the remaining locks once the outcome is known.
-                continue;
-            }
-            out.locks.extend(resp.locks);
-        }
-        Ok(out)
-    }
-}
-
-#[derive(Debug)]
-pub struct SecondaryLocksStatus {
-    locks: Vec<LockInfo>,
-    missing_lock: bool,
-    missing_commit_ts: u64,
-    pub fallback_2pc: bool,
-}
-
-impl SecondaryLocksStatus {
-    pub(crate) fn empty() -> Self {
-        Self {
-            locks: Vec::new(),
-            missing_lock: false,
-            missing_commit_ts: 0,
-            fallback_2pc: false,
-        }
-    }
-
-    pub(crate) fn merge_from(&mut self, mut other: Self) -> Result<()> {
-        if other.missing_lock {
-            if self.missing_lock && self.missing_commit_ts != other.missing_commit_ts {
-                return Err(Error::InternalError {
-                    message: format!(
-                        "commit TS mismatch in async commit recovery: {} and {}",
-                        self.missing_commit_ts, other.missing_commit_ts
-                    ),
-                });
-            }
-            self.missing_lock = true;
-            self.missing_commit_ts = other.missing_commit_ts;
-        }
-        self.fallback_2pc |= other.fallback_2pc;
-        self.locks.append(&mut other.locks);
-        Ok(())
-    }
-
-    /// Returns `None` when a returned secondary is not an async-commit lock,
-    /// in which case client-go retries CheckTxnStatus in forced 2PC mode.
-    pub fn determine_commit_ts(
-        &mut self,
-        txn_id: u64,
-        primary_min_commit_ts: u64,
-    ) -> Result<Option<u64>> {
-        let mut min_commit_ts = primary_min_commit_ts;
-        for lock in &self.locks {
-            if lock.lock_version != txn_id {
-                return Err(Error::InternalError {
-                    message: format!(
-                        "unexpected timestamp, expected: {txn_id}, found: {}",
-                        lock.lock_version
-                    ),
-                });
-            }
-            if !lock.use_async_commit {
-                self.fallback_2pc = true;
-                return Ok(None);
-            }
-            min_commit_ts = cmp::max(min_commit_ts, lock.min_commit_ts);
-        }
-
-        if self.missing_lock {
-            if self.missing_commit_ts != 0 && self.missing_commit_ts < min_commit_ts {
-                return Err(Error::InternalError {
-                    message: format!(
-                        "commit TS must be greater or equal to min commit TS: commit ts: {}, min commit ts: {}",
-                        self.missing_commit_ts, min_commit_ts
-                    ),
-                });
-            }
-            Ok(Some(self.missing_commit_ts))
-        } else {
-            Ok(Some(min_commit_ts))
-        }
-    }
-
-    /// The source resolver only sends ResolveLock for returned secondaries
-    /// when every requested lock is present. A missing lock has already been
-    /// resolved by TiKV according to its returned commit timestamp, so only
-    /// the primary needs an explicit resolve request.
-    pub fn keys_to_resolve(&self, primary: &[u8], keyspace: Keyspace) -> Vec<Vec<u8>> {
-        if self.missing_lock {
-            return vec![primary.to_vec()];
-        }
-
-        self.locks
-            .iter()
-            .map(|lock| {
-                let key: Vec<u8> = Key::from(lock.key.clone())
-                    .encode_keyspace(keyspace, KeyMode::Txn)
-                    .into();
-                key
-            })
-            .chain(std::iter::once(primary.to_vec()))
-            .collect()
-    }
-}
-
 pair_locks!(kvrpcpb::BatchGetResponse);
 pair_locks!(kvrpcpb::ScanResponse);
 error_locks!(kvrpcpb::GetResponse);
@@ -2659,7 +2517,7 @@ impl Merge<kvrpcpb::BroadcastTxnStatusResponse> for Collect {
 #[cfg(test)]
 mod tests {
     use super::{
-        new_prewrite_request, CollectPessimisticLock, SecondaryLocksStatus, TxnStatus,
+        new_prewrite_request, CollectPessimisticLock, TxnStatus,
     };
     use crate::common::Error::PessimisticLockError;
     use crate::common::Error::ResolveLockError;
@@ -2921,117 +2779,6 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    fn secondary_lock(txn_id: u64, min_commit_ts: u64) -> kvrpcpb::LockInfo {
-        kvrpcpb::LockInfo {
-            lock_version: txn_id,
-            min_commit_ts,
-            use_async_commit: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_uses_missing_lock_commit_ts() {
-        let merger = CollectWithShard {};
-        let mut status: SecondaryLocksStatus = merger
-            .merge(vec![
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        // A non-zero response commit ts is ignored while all
-                        // locks in this shard remain present, as in client-go.
-                        commit_ts: 5,
-                        locks: vec![secondary_lock(7, 100)],
-                        ..Default::default()
-                    },
-                    vec![b"a".to_vec()],
-                )),
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 120,
-                        locks: Vec::new(),
-                        ..Default::default()
-                    },
-                    vec![b"b".to_vec()],
-                )),
-            ])
-            .unwrap();
-
-        assert_eq!(status.determine_commit_ts(7, 80).unwrap(), Some(120));
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_uses_max_min_commit_ts_when_all_present() {
-        let merger = CollectWithShard {};
-        let mut status: SecondaryLocksStatus = merger
-            .merge(vec![
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 5,
-                        locks: vec![secondary_lock(7, 100)],
-                        ..Default::default()
-                    },
-                    vec![b"a".to_vec()],
-                )),
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 6,
-                        locks: vec![secondary_lock(7, 110)],
-                        ..Default::default()
-                    },
-                    vec![b"b".to_vec()],
-                )),
-            ])
-            .unwrap();
-
-        assert_eq!(status.determine_commit_ts(7, 80).unwrap(), Some(110));
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_rejects_inconsistent_missing_commit_ts() {
-        let merger = CollectWithShard {};
-        let error = merger
-            .merge(vec![
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 120,
-                        ..Default::default()
-                    },
-                    vec![b"a".to_vec()],
-                )),
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 121,
-                        ..Default::default()
-                    },
-                    vec![b"b".to_vec()],
-                )),
-            ])
-            .unwrap_err();
-
-        assert!(matches!(error, crate::Error::InternalError { .. }));
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_requests_forced_2pc_for_non_async_lock() {
-        let merger = CollectWithShard {};
-        let mut status: SecondaryLocksStatus = merger
-            .merge(vec![Ok(ResponseWithShard(
-                kvrpcpb::CheckSecondaryLocksResponse {
-                    locks: vec![kvrpcpb::LockInfo {
-                        lock_version: 7,
-                        use_async_commit: false,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                vec![b"a".to_vec()],
-            ))])
-            .unwrap();
-
-        assert_eq!(status.determine_commit_ts(7, 1).unwrap(), None);
-        assert!(status.fallback_2pc);
     }
 
     #[test]

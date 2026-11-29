@@ -19,13 +19,14 @@ After this plan, `rust/third_party/tikv-client-rs/src/txnkv/txnlock/lock_resolve
 
 - [x] (2026-11-29) Inventory. client-go's resolver tests: `txnkv/txnlock/*_test.go` and `integration_tests/lock_test.go` + `async_commit_test.go` (41 functions, 39 are ported in client-rust under their names; `TestLock`/`TestLockWithTiKV` are suite runners). Source read from a shallow clone of tikv/client-go@2e737721f509 (Go master's pin) in the session scratchpad.
 - [x] (2026-11-29) R4.1 (in `transaction/lock.rs`; the move to `txnkv/txnlock/` is R4.3): `resolve_locks_with_context_body` is client-go `resolveLocks` (its `resolve` closure, `txnExpireTime`, `batchLiteResolveTxn`, the classification) over `ResolveLocksCall`; `resolveAsyncCommitLock`, `resolveLock` and `batchLiteResolveLocks` in Go's shape over the existing request helpers; client-go `TxnStatus` (independent `ttl` / `commitTS` / `action` / `primaryLock`) replaces the `TransactionStatusKind` enum; `getTxnStatusFromLock` reads the oracle's low-resolution timestamp per lock (MaxUint64 for TTL 0) and `getTxnStatus` takes no further TSO; expiry is `oracle.IsExpired` / `UntilExpired` (`StoreOracle`, which with no oracle keeps the last PD timestamp as `pdOracle`'s `lastTS`); `BatchResolveLocks` reads `status.primaryLock` / `status.ttl`; Go's `tryResolveLock`, `resolveLock`, `resolveAsyncCommitLockReturn` failpoints.
-- [ ] R4.2: the helpers in client-go's shape: `resolveLock` / `resolveRegionLocks` / `batchLiteResolveLocks` (one `inplaceOrScheduleAsync`), `resolveAsyncCommitLock` / `checkAllSecondaries` / `resolveAsyncResolveData`, `resolvePessimisticLock`; delete `schedule_*_read_*cleanup*`.
+- [x] (2026-11-29) R4.2: client-go's request helpers by name over one `send_req` (client-go `lr.store.SendReq`: leader-not-found, gRPC and region errors backed off, a region error the sender hands back costing BoRegionMiss and a relocation): `resolveLock`, `resolveRegionLocks` (a region error regroups only its own keys), `batchLiteResolveLocks` with `inplaceOrScheduleAsync`, `resolveAsyncResolveData`, `asyncResolveData.addKeys` / `checkSecondaries` / `checkAllSecondaries` (the running commit-ts checks, `nonAsyncCommitLock`), `resolvePessimisticLock` (locate, clean check and send in one loop). Gone: `resolve_lock_with_retry_inner`, `resolve_lite_locks_with_retry_for_read_cleanup`, `schedule_grouped_read_cleanup`, the read-cleanup schedulers, `SecondaryLocksStatus` and its merge.
 - [ ] R4.3: `BatchResolveLocks` (GC) and `GetTxnStatus` against client-go; move the rest of `transaction/lock.rs` that is client-go `txnlock` (`Lock`, `TxnStatus`, the resolved cache, `Resolving`) under `txnkv/txnlock/`.
 - [ ] Each step: client-rust suite in the upstream clone, TiDB scoped gate + replay, push to both remotes, upstream to ngaut/client-rust with the round-trip check.
 
 ## Surprises & Discoveries
 
 - client-go's `resolveAsyncCommitLock` sets `commitTS` and keeps the status's nonzero `ttl`: on a write the resolved lock then lands in the wait branch with `UntilExpired <= 0`. client-rust's `live_locks` (no client-go counterpart; its request plans back off while it is non-empty) therefore holds only locks asking for a positive wait, which is client-go's callers' `msBeforeExpired > 0`.
+- Two behaviour gaps found while reshaping (R4.2): with one secondary missing, client-rust resolved only the primary, leaving the other regions' present async-commit locks for the next reader (client-go resolves `resolveData.keys` plus the primary); and a `region_not_found` / `key_not_in_region` answer to a resolver request failed the resolve instead of relocating (client-go's callers back off BoRegionMiss and regroup).
 - The port of `TestBatchLiteResolveLocksByRegion` had dropped Go's duplicated locks; restored, it catches a resolver that sends a key twice.
 - Under plain `cargo test` (one process) two client-rust tests not on the resolver path (`source_schema_filter_callback_and_memory_contracts`, `source_server_assertion_failure_rechecks_schema_before_returning`) failed once each with "tikv server timeout" in runs that took 176 s instead of 65 s; 64 stressed copies under 8 burners and the nextest suite pass. `TestPipelinedCommit` and both `source_direct_mem_buffer_flush_rotates_the_authoritative_generation` cases fail on pristine upstream under `cargo test`; under nextest only the latter two fail. Not attributed yet.
 
@@ -35,7 +36,7 @@ After this plan, `rust/third_party/tikv-client-rs/src/txnkv/txnlock/lock_resolve
 
 ## Outcomes & Retrospective
 
-(R4.1 landed; R4.2 and R4.3 open.)
+(R4.1 and R4.2 landed; R4.3 open.)
 
 ## Context and Orientation
 
