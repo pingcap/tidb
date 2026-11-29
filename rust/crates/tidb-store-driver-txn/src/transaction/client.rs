@@ -1142,21 +1142,19 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn acquire_locks(
         &mut self,
         keys: &[Vec<u8>],
-        presume_not_exists: &std::collections::BTreeSet<Vec<u8>>,
         wait: tidb_txnkv::transaction::LockWaitTime,
         call: &UnaryCallContext,
     ) -> Result<tidb_txnkv::transaction::AcquiredLocks, tidb_txnkv::transaction::PessimisticLockFailure> {
-        self.acquire(keys, presume_not_exists, wait, call, false, false, false)
+        self.acquire(keys, wait, call, false, false, false)
     }
     /// Locks keys and returns values from the statement lock context.
     pub fn acquire_locks_returning_values(
         &mut self,
         keys: &[Vec<u8>],
-        presume_not_exists: &std::collections::BTreeSet<Vec<u8>>,
         wait: tidb_txnkv::transaction::LockWaitTime,
         call: &UnaryCallContext,
     ) -> Result<tidb_txnkv::transaction::AcquiredLocks, tidb_txnkv::transaction::PessimisticLockFailure> {
-        self.acquire(keys, presume_not_exists, wait, call, true, false, false)
+        self.acquire(keys, wait, call, true, false, false)
     }
     /// Go `LockCtx.LockOnlyIfExists` with `InitReturnValues`: locks only the
     /// keys that exist, returning every key's value (read committed's
@@ -1169,7 +1167,6 @@ impl<S: PdClient> TikvTxn<S> {
     ) -> Result<tidb_txnkv::transaction::AcquiredLocks, tidb_txnkv::transaction::PessimisticLockFailure> {
         self.acquire(
             keys,
-            &std::collections::BTreeSet::new(),
             wait,
             call,
             true,
@@ -1185,12 +1182,11 @@ impl<S: PdClient> TikvTxn<S> {
         wait: tidb_txnkv::transaction::LockWaitTime,
         call: &UnaryCallContext,
     ) -> Result<tidb_txnkv::transaction::AcquiredLocks, tidb_txnkv::transaction::PessimisticLockFailure> {
-        self.acquire(keys, &std::collections::BTreeSet::new(), wait, call, false, false, true)
+        self.acquire(keys, wait, call, false, false, true)
     }
     fn acquire(
         &mut self,
         keys: &[Vec<u8>],
-        presume_not_exists: &std::collections::BTreeSet<Vec<u8>>,
         wait: tidb_txnkv::transaction::LockWaitTime,
         call: &UnaryCallContext,
         return_values: bool,
@@ -1201,12 +1197,6 @@ impl<S: PdClient> TikvTxn<S> {
         self.apply_statement_kv_context();
         self.start_statement();
         let before: std::collections::BTreeSet<_> = self.locked_keys().into_iter().collect();
-        for key in presume_not_exists {
-            self.engine.mem_buffer().backend_mut().update_flags(
-                &tidb_txnkv::Key::from(key.clone()),
-                &[tidb_txnkv::FlagsOp::SetPresumeKeyNotExists],
-            );
-        }
         let wait_ms = match wait {
             tidb_txnkv::transaction::LockWaitTime::NoWait => -1,
             tidb_txnkv::transaction::LockWaitTime::AlwaysWait => i64::MAX,

@@ -112,7 +112,7 @@ fn restricted_pessimistic_statement_retries_obey_live_config() {
                 read_timestamps.push(read_ts);
                 session.node().transactions.open_snapshot("")
             },
-            |keys, _, _| {
+            |keys, _| {
                 calls += 1;
                 if lower_during_retry && calls == 2 {
                     update_global(|config| config.pessimistic_txn.max_retry_count = 0);

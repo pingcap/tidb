@@ -687,7 +687,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         // This fixture serves rows from its in-memory snapshot, but must
         // still exercise the same lock/retry outcome as its ordinary lock
         // entry point when a point write asks for lock return values.
-        self.lock_staged_keys_with_assertions(keys, Default::default(), Default::default(), wait)
+        self.lock_staged_keys_with_assertions(keys, Default::default(), wait)
     }
 
     fn lock_staged_keys_with_values_if_exist(
@@ -737,7 +737,6 @@ impl OpenClusterTransaction for MockSessionTransaction {
     fn lock_staged_keys_with_assertions(
         &self,
         keys: Vec<Vec<u8>>,
-        _presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {

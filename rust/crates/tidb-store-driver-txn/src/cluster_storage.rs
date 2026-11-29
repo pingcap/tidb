@@ -594,22 +594,6 @@ impl MutationBuffer {
         }
         keys
     }
-    /// Go `kv.FindKeysInStage(buf, stagingHandle, HasPresumeKeyNotExists)`:
-    /// the keys the statement since `checkpoint` wrote presuming absence.
-    pub fn presume_not_exists_since(&self, checkpoint: BufferCheckpoint) -> BTreeSet<Vec<u8>> {
-        let mut keys = BTreeSet::new();
-        if checkpoint.native == 0 {
-            return keys;
-        }
-        self.state().memdb.read(|buffer| {
-            buffer.inspect_stage(checkpoint.native, |key, flags, _| {
-                if flags.has_presume_key_not_exists() {
-                    keys.insert(key.to_vec());
-                }
-            });
-        });
-        keys
-    }
     /// Consumes current absence checks while preserving staged values.
     pub fn take_presume_not_exists(&self) -> BTreeSet<Key> {
         let mut state = self.state();
@@ -2379,15 +2363,17 @@ mod tests {
         // A second statement inserts another presumed-absent row ...
         presume(&second);
         assert_eq!(
-            buffer.presume_not_exists_since(savepoint),
-            BTreeSet::from([second.as_bytes().to_vec()]),
-            "earlier INSERT commit flags are not new statement assertions"
+            buffer.presume_not_exists_keys(),
+            BTreeSet::from([first.as_bytes().to_vec(), second.as_bytes().to_vec()]),
         );
         // ... which then FAILS and rolls back to the savepoint: the withdrawn
         // write takes its presumption with it, while the earlier statement's
         // mark -- on a key the restored image still stages -- survives.
         buffer.restore(savepoint);
-        assert!(buffer.presume_not_exists_since(savepoint).is_empty());
+        assert_eq!(
+            buffer.presume_not_exists_keys(),
+            BTreeSet::from([first.as_bytes().to_vec()]),
+        );
         assert_eq!(buffer.take_presume_not_exists(), {
             let mut set = std::collections::BTreeSet::new();
             set.insert(first.clone());

@@ -360,7 +360,6 @@ pub trait PessimisticDmlSession {
     fn lock_txn_keys(
         &self,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
         shared: bool,
@@ -466,17 +465,9 @@ pub trait PessimisticDmlSession {
         if self.statement_txn_pessimistic().is_none() {
             return Ok(PessimisticStep::Done);
         }
-        // Table-selected native flags decide which keys need locking. A
-        // live session switch cannot override an earlier key's selected policy.
-        let key_set: std::collections::BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
-        let presume_not_exists = self
-            .statement_buffer()
-            .presume_not_exists_since(*savepoint)
-            .into_iter()
-            .filter(|key| key_set.contains(key))
-            .collect::<std::collections::BTreeSet<_>>();
-        // Ownership removes a repeated acquisition, not a NEW absence check.
-        // Go KVTxn.LockKeys verifies NeedCheckExists even on a held key.
+        // The absence checks the statement's writes deferred ride in the
+        // MemDB (`NeedCheckExists`, set with `SetPresumeKeyNotExists`), which
+        // client-go `KVTxn.LockKeys` reads per key, a held key included.
         if keys.is_empty() {
             return Ok(PessimisticStep::Done);
         }
@@ -486,7 +477,7 @@ pub trait PessimisticDmlSession {
         // Every error exit rolls the STATEMENT back -- Go's `StmtRollback`
         // runs on any statement error, transport failures included.
         self.publish_lock_waiting(true);
-        let lock_result = self.lock_txn_keys(keys, presume_not_exists, duplicate_hints, wait, shared);
+        let lock_result = self.lock_txn_keys(keys, duplicate_hints, wait, shared);
         self.publish_lock_waiting(false);
         let outcome = match lock_result {
             None => return Ok(PessimisticStep::Done),

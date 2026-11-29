@@ -964,7 +964,6 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
     fn lock_txn_keys(
         &self,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
         shared: bool,
@@ -973,7 +972,7 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         Some(if shared {
             transaction.lock_staged_keys_in_share_mode(keys, wait)
         } else {
-            transaction.lock_staged_keys_with_assertions(keys, presume_not_exists, duplicate_hints, wait)
+            transaction.lock_staged_keys_with_assertions(keys, duplicate_hints, wait)
         })
     }
 }

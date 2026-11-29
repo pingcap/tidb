@@ -226,7 +226,6 @@ fn acquire_statement_locks<S: StoreClient>(
     transaction: &mut TikvTxn<S>,
     lock_values: &mut PessimisticLockCache,
     keys: &[Vec<u8>],
-    presume_not_exists: &BTreeSet<Vec<u8>>,
     duplicate_hints: &TableInfoCache,
     return_values: bool,
     lock_only_if_exists: bool,
@@ -242,9 +241,9 @@ fn acquire_statement_locks<S: StoreClient>(
     } else if lock_only_if_exists {
         transaction.acquire_locks_returning_values_if_exist(keys, wait, call)
     } else if return_values {
-        transaction.acquire_locks_returning_values(keys, presume_not_exists, wait, call)
+        transaction.acquire_locks_returning_values(keys, wait, call)
     } else {
-        transaction.acquire_locks(keys, presume_not_exists, wait, call)
+        transaction.acquire_locks(keys, wait, call)
     };
     match result {
         Ok(acquired) => {
@@ -762,7 +761,6 @@ fn lock_pessimistic<S: StoreClient>(
     fair_locking: bool,
     timeout: Duration,
     keys: &[Vec<u8>],
-    presume_not_exists: &BTreeSet<Vec<u8>>,
     duplicate_hints: &TableInfoCache,
     return_values: bool,
     only_if_exists: bool,
@@ -784,7 +782,6 @@ fn lock_pessimistic<S: StoreClient>(
         transaction,
         lock_values,
         keys,
-        presume_not_exists,
         duplicate_hints,
         return_values,
         only_if_exists,
@@ -1194,7 +1191,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn lock_keys(&self, keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, StorageError> {
         self.lock_keys_with_assertions(
             keys,
-            BTreeSet::new(),
             TableInfoCache::default(),
             false,
             LockWaitTime::default(),
@@ -1217,7 +1213,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
             &keys,
-            &BTreeSet::new(),
             &TableInfoCache::default(),
             true,
             true,
@@ -1246,7 +1241,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         return_values: bool,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_with_assertions(keys, BTreeSet::new(), TableInfoCache::default(), return_values, wait)
+        self.lock_keys_with_assertions(keys, TableInfoCache::default(), return_values, wait)
     }
 
     /// Acquires statement locks with the lazy INSERT assertions selected by
@@ -1254,12 +1249,11 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn lock_keys_with_assertions(
         &self,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: BTreeSet<Vec<u8>>,
         duplicate_hints: TableInfoCache,
         return_values: bool,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_in_mode(keys, presume_not_exists, duplicate_hints, return_values, false, wait)
+        self.lock_keys_in_mode(keys, duplicate_hints, return_values, false, wait)
     }
 
     /// Go `tryLockKeys(e, keys, shared=true)`: shared pessimistic locks.
@@ -1268,13 +1262,12 @@ impl<S: StoreClient> SessionTransaction<S> {
         keys: Vec<Vec<u8>>,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_in_mode(keys, BTreeSet::new(), TableInfoCache::default(), false, true, wait)
+        self.lock_keys_in_mode(keys, TableInfoCache::default(), false, true, wait)
     }
 
     fn lock_keys_in_mode(
         &self,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: BTreeSet<Vec<u8>>,
         duplicate_hints: TableInfoCache,
         return_values: bool,
         in_share_mode: bool,
@@ -1289,7 +1282,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
             &keys,
-            &presume_not_exists,
             &duplicate_hints,
             return_values,
             false,
@@ -1726,11 +1718,10 @@ pub fn lock_pessimistic_statement<S: StoreClient, T>(
             .map(|snapshot| overlay_staged_mutations(snapshot, staged))
             .map_err(|error| error.to_string())
         },
-        |keys, presume_not_exists, duplicate_hints| {
+        |keys, duplicate_hints| {
             transaction
                 .lock_keys_with_assertions(
                     keys,
-                    presume_not_exists,
                     duplicate_hints,
                     false,
                     LockWaitTime::default(),
@@ -1747,10 +1738,7 @@ pub fn lock_pessimistic_statement<S: StoreClient, T>(
     transaction
         .finish_statement(result.is_ok())
         .map_err(|e| PessimisticStatementTransactionError::Build(e.to_string()))?;
-    let (value, mutations) = result?;
-    stage_mutations(staged, mutations)
-        .map_err(|error| PessimisticStatementTransactionError::Build(error.to_string()))?;
-    Ok(value)
+    result
 }
 
 /// Shared Go pessimistic statement rebuild loop used by both the concrete
@@ -1838,20 +1826,19 @@ fn record_lock_retries(retries: usize) {
     });
 }
 
-/// Rebuilds and locks one restricted statement against the transaction's
-/// existing MemDB, preserving a prior deletion's observed absence.
+/// Go `handlePessimisticDML` for one restricted statement: the statement
+/// stages its writes into the transaction's MemDB under a staging handle, the
+/// keys its stage needs locked (`LazyTxn.KeysNeedToLock`) and the plan's
+/// lock-only keys are locked, and a retry cleans the stage up
+/// (`cleanupStmtBuf`) and rebuilds at the advanced `for_update_ts`.
 pub fn lock_pessimistic_statement_with<T>(
     start_ts: u64,
     staged: &MutationBuffer,
     mut snapshot: impl FnMut(Option<u64>) -> Result<Box<dyn ClusterSnapshot>, String>,
-    mut lock: impl FnMut(
-        Vec<Vec<u8>>,
-        BTreeSet<Vec<u8>>,
-        TableInfoCache,
-    ) -> Result<LockKeysOutcome, String>,
+    mut lock: impl FnMut(Vec<Vec<u8>>, TableInfoCache) -> Result<LockKeysOutcome, String>,
     mut advance_for_update_ts: impl FnMut() -> Result<u64, String>,
     mut build: impl FnMut(Box<dyn ClusterSnapshot>, u64) -> Result<(T, Vec<BufferMutation>), String>,
-) -> Result<(T, Vec<BufferMutation>), PessimisticStatementTransactionError> {
+) -> Result<T, PessimisticStatementTransactionError> {
     let mut retry_read_ts = None;
     let mut retries = PessimisticStatementRetry::default();
     loop {
@@ -1859,62 +1846,39 @@ pub fn lock_pessimistic_statement_with<T>(
             snapshot(retry_read_ts).map_err(PessimisticStatementTransactionError::Build)?;
         let (value, mutations) =
             build(snapshot, start_ts).map_err(PessimisticStatementTransactionError::Build)?;
-        // Go index.Create disables lazyCheck after GetLocal returns a
-        // tombstone. Restricted SQL plans have not staged this statement yet,
-        // so use the shared transaction buffer before selecting lock flags.
-        let presumes_absence = |mutation: &BufferMutation| {
-            mutation.presume_not_exists()
-                && !matches!(
-                    staged.get(&Key::from_bytes(mutation.key().to_vec())),
-                    Some(None)
-                )
-        };
-        let mut keys = mutations
+        let lock_only = mutations
             .iter()
             .filter(|mutation| mutation.kind() == tidb_txnkv::transaction::BufferMutationOp::Lock)
             .map(|mutation| mutation.key().to_vec())
-            .chain(mutations.iter().filter_map(|mutation| {
-                let value = match mutation.kind() {
-                    tidb_txnkv::transaction::BufferMutationOp::Delete => None,
-                    tidb_txnkv::transaction::BufferMutationOp::Lock => return None,
-                    _ => Some(mutation.value()),
-                };
-                let flags = if presumes_absence(mutation) {
-                    tikv_client::kv::apply_flags_ops(
-                        Default::default(),
-                        &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists],
-                    )
-                } else {
-                    Default::default()
-                };
-                crate::cluster_storage::key_needs_pessimistic_lock(
-                    mutation.key(),
-                    value.unwrap_or_default(),
-                    flags,
-                )
-                .then(|| mutation.key().to_vec())
-            }))
             .collect::<Vec<_>>();
-        keys.sort();
-        keys.dedup();
-        if keys.is_empty() {
-            return Ok((value, mutations));
-        }
-        let presume_not_exists = mutations
-            .iter()
-            .filter(|mutation| presumes_absence(mutation))
-            .map(|mutation| mutation.key().to_vec())
-            .filter(|key| keys.binary_search(key).is_ok())
-            .collect::<BTreeSet<_>>();
-        let duplicate_hints = TableInfoCache::default();
-        match lock(keys, presume_not_exists, duplicate_hints)
-            .map_err(PessimisticStatementTransactionError::Build)?
-        {
-            LockKeysOutcome::Locked { .. } => {
-                record_lock_retries(retries.count());
-                return Ok((value, mutations));
+        let checkpoint = staged.checkpoint();
+        let outcome = stage_mutations(staged, mutations)
+            .map_err(|error| PessimisticStatementTransactionError::Build(error.to_string()))
+            .and_then(|()| {
+                let mut keys = lock_only;
+                keys.extend(staged.pessimistic_keys_since(checkpoint));
+                keys.sort();
+                keys.dedup();
+                if keys.is_empty() {
+                    return Ok(None);
+                }
+                lock(keys, TableInfoCache::default())
+                    .map(Some)
+                    .map_err(PessimisticStatementTransactionError::Build)
+            });
+        match outcome {
+            Ok(None) => {
+                staged.release(checkpoint);
+                return Ok(value);
             }
-            LockKeysOutcome::RetryStatement { .. } => {
+            Ok(Some(LockKeysOutcome::Locked { .. })) => {
+                staged.release(checkpoint);
+                record_lock_retries(retries.count());
+                return Ok(value);
+            }
+            Ok(Some(LockKeysOutcome::RetryStatement { .. })) => {
+                staged.restore(checkpoint);
+                staged.release(checkpoint);
                 retries
                     .retry()
                     .map_err(PessimisticStatementTransactionError::Transaction)?;
@@ -1923,8 +1887,17 @@ pub fn lock_pessimistic_statement_with<T>(
                     advance_for_update_ts().map_err(PessimisticStatementTransactionError::Build)?,
                 );
             }
-            LockKeysOutcome::StatementError(error) | LockKeysOutcome::TransactionError(error) => {
+            Ok(Some(
+                LockKeysOutcome::StatementError(error) | LockKeysOutcome::TransactionError(error),
+            )) => {
+                staged.restore(checkpoint);
+                staged.release(checkpoint);
                 return Err(PessimisticStatementTransactionError::Transaction(error));
+            }
+            Err(error) => {
+                staged.restore(checkpoint);
+                staged.release(checkpoint);
+                return Err(error);
             }
         }
     }
@@ -2360,7 +2333,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
             // values, so this statement keeps reading its snapshot.
             let call = UnaryCallContext::with_timeout(self.timeout);
             return transaction
-                .acquire_locks(&keys, &BTreeSet::new(), wait, &call)
+                .acquire_locks(&keys, wait, &call)
                 .map(|_| ())
                 .map_err(|failure| StorageError::Backend(format!("{failure:?}")));
         }
@@ -2384,7 +2357,6 @@ impl<S: StoreClient> SessionSnapshot<S> {
             self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
             &keys,
-            &BTreeSet::new(),
             &hints,
             return_values,
             only_if_exists,
@@ -2586,12 +2558,22 @@ mod tests {
             vec![BufferMutation::delete_existing(b"deleted".to_vec()).unwrap()],
         )
         .unwrap();
-        let (_, mutations) = lock_pessimistic_statement_with(
+        let mut locked = Vec::new();
+        lock_pessimistic_statement_with(
             1,
             &staged,
             |_| Ok(Box::new(MapSnapshot(BTreeMap::new()))),
-            |keys, presume, _| {
-                assert_eq!(presume, BTreeSet::from([b"fresh".to_vec()]));
+            |keys, _| {
+                // The statement is staged before its keys lock, as Go's
+                // `handlePessimisticDML`: the deferred absence check rides
+                // in the MemDB's flags, on the fresh key alone.
+                for key in [b"deleted".as_slice(), b"fresh".as_slice()] {
+                    assert_eq!(
+                        staged.get_flags(key).unwrap().has_need_check_exists(),
+                        key == b"fresh",
+                    );
+                }
+                locked = keys.clone();
                 Ok(LockKeysOutcome::Locked {
                     for_update_ts: 2,
                     newly_locked: keys,
@@ -2617,7 +2599,7 @@ mod tests {
             },
         )
         .unwrap();
-        stage_mutations(&staged, mutations).unwrap();
+        assert_eq!(locked, vec![b"deleted".to_vec(), b"fresh".to_vec()]);
         assert_eq!(
             staged.presume_not_exists_keys(),
             BTreeSet::from([b"fresh".to_vec()])

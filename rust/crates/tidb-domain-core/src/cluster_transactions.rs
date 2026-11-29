@@ -585,7 +585,6 @@ pub trait OpenClusterTransaction: Send {
     fn lock_staged_keys_with_assertions(
         &self,
         keys: Vec<Vec<u8>>,
-        _presume_not_exists: BTreeSet<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         _wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
@@ -772,10 +771,9 @@ pub fn stage_pessimistic_statement<T>(
             }?;
             Ok(overlay_staged_mutations(snapshot, staged))
         },
-        |keys, presume_not_exists, duplicate_hints| {
+        |keys, duplicate_hints| {
             transaction.lock_staged_keys_with_assertions(
                 keys,
-                presume_not_exists,
                 duplicate_hints,
                 tidb_txnkv::transaction::LockWaitTime::Timeout(lock_wait_timeout),
             )
@@ -785,9 +783,7 @@ pub fn stage_pessimistic_statement<T>(
     )
     .map_err(|error| error.to_string());
     transaction.finish_pessimistic_statement(result.is_ok())?;
-    let (value, mutations) = result?;
-    stage_mutations(staged, mutations).map_err(|error| error.to_string())?;
-    Ok(value)
+    result
 }
 
 /// The timestamp one autocommit statement is at: written when the first read
@@ -1449,14 +1445,12 @@ where
     fn lock_staged_keys_with_assertions(
         &self,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: BTreeSet<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         SessionTransaction::lock_keys_with_assertions(
             self,
             keys,
-            presume_not_exists,
             duplicate_hints,
             false,
             wait,

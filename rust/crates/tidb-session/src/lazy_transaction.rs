@@ -524,14 +524,12 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn lock_staged_keys_with_assertions(
         &self,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         self.shared.with_open(|transaction| {
             transaction.lock_staged_keys_with_assertions(
                 keys,
-                presume_not_exists,
                 duplicate_hints,
                 wait,
             )

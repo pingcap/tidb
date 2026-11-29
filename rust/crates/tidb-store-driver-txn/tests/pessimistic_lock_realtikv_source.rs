@@ -19,7 +19,6 @@
 //! contended key from a second transaction until the first releases it, and
 //! that the released key is then immediately lockable.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tidb_txnkv::rpc::UnaryCallContext;
@@ -46,9 +45,6 @@ fn pessimistic<S: tikv_client::PdClient>(
     transaction
 }
 
-fn no_presumption() -> BTreeSet<Vec<u8>> {
-    BTreeSet::new()
-}
 
 #[test]
 #[ignore = "requires run-realtikv-pessimistic-lock.sh"]
@@ -70,7 +66,6 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     let held = holder
         .acquire_locks(
             &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
             LockWaitTime::AlwaysWait,
             &call(),
         )
@@ -93,7 +88,6 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     let blocked = waiter
         .acquire_locks(
             &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
             LockWaitTime::NoWait,
             &call(),
         )
@@ -123,7 +117,6 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     waiter
         .acquire_locks(
             &[UNCONTENDED_KEY.to_vec()],
-            &no_presumption(),
             LockWaitTime::NoWait,
             &call(),
         )
@@ -135,7 +128,6 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     assert!(matches!(
         waiter.acquire_locks(
             &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
             LockWaitTime::NoWait,
             &call()
         ),
@@ -177,7 +169,6 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     let acquired = waiter
         .acquire_locks(
             &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
             LockWaitTime::AlwaysWait,
             &call(),
         )
@@ -255,7 +246,6 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
     let acquired = reader
         .acquire_locks(
             &[FAIR_LOCK_KEY.to_vec()],
-            &no_presumption(),
             LockWaitTime::NoWait,
             &call(),
         )
@@ -290,7 +280,6 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
     prober
         .acquire_locks(
             &[FAIR_LOCK_KEY.to_vec()],
-            &no_presumption(),
             LockWaitTime::NoWait,
             &call(),
         )
