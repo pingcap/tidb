@@ -2,6 +2,7 @@
 # One `Struct.field  why` per line. Remove a line when its lock goes; add one only with a reason
 # (a register row, or the Go lock the audit misses: sync.Map, a struct-level mutex).
 
+ApplyCache.cache  Go ApplyCache.lock (syncutil.Mutex) guards cache, as its comment says
 BrieQueue.last_clear_time  Go globalBRIEQueue.clearTask runs from any session without a lock (a race in Go); Rust locks it
 BrieQueue.tasks  Go sync.Map: a lock in Go too
 BrieQueueItem.info  Go shares *brieTaskInfo between the BRIE goroutine and SHOW BACKUPS without a lock (a race in Go); Rust locks it

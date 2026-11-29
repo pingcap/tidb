@@ -166,7 +166,7 @@ impl ApplyWorker {
         if let Some(cache) = &e.cache {
             e.cache_access_counter.fetch_add(1, Ordering::Relaxed);
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/parallelApplyGetCachePanic");
-            if let Some(rows) = lock(cache).get(&key) {
+            if let Some(rows) = cache.get(&key) {
                 self.inner_list = Some(rows);
                 e.cache_hit_counter.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
@@ -228,9 +228,7 @@ impl ApplyWorker {
         if let Some(cache) = &e.cache {
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/parallelApplySetCachePanic");
             let rows = self.inner_list.as_ref().unwrap();
-            let cache = lock(cache);
-            cache.set_shared(key, rows.clone(), rows.list.mem_tracker().bytes_consumed());
-            e.cache_tracker.replace_bytes_used(cache.memory_consumed())?;
+            cache.set_shared(key, rows.clone(), rows.list.mem_tracker().bytes_consumed())?;
         }
         e.memory.check().map_err(ExecError::from)
     }
@@ -368,8 +366,8 @@ struct Workers {
     outer_row_ch: Receiver<OuterRow>,
     outer_pace_ch: Option<(Sender<()>, Receiver<()>)>,
     exit: Receiver<()>,
-    cache: Option<Mutex<ApplyCache<InnerRows>>>,
-    cache_tracker: Arc<Tracker>,
+    /// Go `cache` (its own lock inside, as Go's).
+    cache: Option<ApplyCache<InnerRows>>,
     cache_access_counter: AtomicU64,
     cache_hit_counter: AtomicU64,
 }
@@ -782,10 +780,12 @@ impl Executor for ParallelNestedLoopApplyExec {
         let (exit_tx, exit_rx) = bounded(0);
         self.outer_row_tx = Some(outer_tx);
         self.exit = Some(exit_tx);
-        let cache_tracker = Tracker::new(tidb_memory::LABEL_FOR_APPLY_CACHE, -1);
-        if self.cache_enabled {
-            cache_tracker.attach_to(&self.tracker);
-        }
+        // Go `Open`: `NewApplyCache` and `cache.GetMemTracker().AttachTo(e.memTracker)`.
+        let cache = self.cache_enabled.then(|| {
+            let cache = ApplyCache::new(self.context.apply_cache_capacity());
+            cache.get_mem_tracker().attach_to(&self.tracker);
+            cache
+        });
         let e = Arc::new(Workers {
             meta: self.meta.clone(),
             context: self.context.clone(),
@@ -796,10 +796,7 @@ impl Executor for ParallelNestedLoopApplyExec {
             outer_row_ch: outer_rx,
             outer_pace_ch: self.keep_order.then(|| bounded(n * 4)),
             exit: exit_rx,
-            cache: self
-                .cache_enabled
-                .then(|| Mutex::new(ApplyCache::new(self.context.apply_cache_capacity()))),
-            cache_tracker,
+            cache,
             cache_access_counter: AtomicU64::new(0),
             cache_hit_counter: AtomicU64::new(0),
         });
@@ -865,7 +862,9 @@ impl Executor for ParallelNestedLoopApplyExec {
                 worker.inner_iter = None;
                 worker.outer_row = None;
             }
-            e.cache_tracker.detach();
+            if let Some(cache) = &e.cache {
+                cache.get_mem_tracker().detach();
+            }
         }
         if let Some(outer_list) = self.outer_list.as_mut() {
             outer_list.release();

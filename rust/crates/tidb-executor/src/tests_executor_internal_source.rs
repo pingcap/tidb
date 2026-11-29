@@ -57,11 +57,11 @@ fn apply_cache_admits_values_and_evicts_oldest_entries() {
         assert_eq!(apply_cache_kv_mem(key, 0), 100);
     }
 
-    assert!(cache.set(keys[0].clone(), values[0].clone(), 0));
+    assert!(cache.set(keys[0].clone(), values[0].clone(), 0).unwrap());
     assert_eq!(cache.get(&keys[0]).as_deref(), Some(&values[0]));
-    assert!(cache.set(keys[1].clone(), values[1].clone(), 0));
+    assert!(cache.set(keys[1].clone(), values[1].clone(), 0).unwrap());
     assert_eq!(cache.get(&keys[1]).as_deref(), Some(&values[1]));
-    assert!(cache.set(keys[2].clone(), values[2].clone(), 0));
+    assert!(cache.set(keys[2].clone(), values[2].clone(), 0).unwrap());
     assert_eq!(cache.get(&keys[2]).as_deref(), Some(&values[2]));
 
     assert!(cache.get(&keys[0]).is_none());
@@ -78,7 +78,7 @@ fn apply_cache_concurrent_get_and_set_is_safe() {
     let cache = Arc::new(ApplyCache::<Vec<i64>>::new(100));
     let key0 = vec![b'0'; 100];
     let key1 = vec![b'1'; 100];
-    assert!(cache.set(key0.clone(), vec![0], 0));
+    assert!(cache.set(key0.clone(), vec![0], 0).unwrap());
 
     let first_cache = Arc::clone(&cache);
     let first_key = key0.clone();
@@ -87,7 +87,7 @@ fn apply_cache_concurrent_get_and_set_is_safe() {
         for _ in 0..100 {
             loop {
                 if first_cache.get(&first_key).is_some() {
-                    assert!(first_cache.set(second_key.clone(), vec![1], 0));
+                    assert!(first_cache.set(second_key.clone(), vec![1], 0).unwrap());
                     break;
                 }
             }
@@ -101,7 +101,7 @@ fn apply_cache_concurrent_get_and_set_is_safe() {
         for _ in 0..100 {
             loop {
                 if second_cache.get(&second_key).is_some() {
-                    assert!(second_cache.set(first_key.clone(), vec![0], 0));
+                    assert!(second_cache.set(first_key.clone(), vec![0], 0).unwrap());
                     break;
                 }
             }
@@ -110,7 +110,7 @@ fn apply_cache_concurrent_get_and_set_is_safe() {
 
     first.join().expect("first cache worker");
     second.join().expect("second cache worker");
-    assert!(cache.set(key0.clone(), vec![0], 0));
+    assert!(cache.set(key0.clone(), vec![0], 0).unwrap());
     assert_eq!(cache.get(&key0).as_deref(), Some(&vec![0]));
 }
 
