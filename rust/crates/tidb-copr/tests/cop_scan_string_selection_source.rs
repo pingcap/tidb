@@ -66,12 +66,12 @@ fn region_rows() -> Vec<(i64, &'static str)> {
 struct EmptySnapshot;
 
 impl ClusterSnapshot for EmptySnapshot {
-    fn get(&mut self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(None)
     }
 
     fn scan(
-        &mut self,
+        &self,
         _start: &Key,
         _end: &Key,
         _limit: Option<usize>,
@@ -300,7 +300,7 @@ fn fixture(collation: &str) -> (SessionExtendedInfoSchema, Arc<FakeRegion>, Clus
         region: Arc::clone(&region),
     });
     let client = Arc::new(CopClient::new(factory));
-    let snapshot: Arc<Mutex<dyn ClusterSnapshot>> = Arc::new(Mutex::new(EmptySnapshot));
+    let snapshot: Arc<dyn ClusterSnapshot> = Arc::new((EmptySnapshot));
     let mut text = FieldType::new(FieldTypeCode::Varchar).with_collation_name(collation);
     text.set_flen(20);
     let columns = vec![

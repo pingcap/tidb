@@ -38,7 +38,37 @@ pub struct MockSnapshot {
     pub fail_index_get: Option<(usize, StorageError)>,
 }
 
-impl ClusterSnapshot for MockSnapshot {
+/// A [`MockSnapshot`] its storage and its test share: reads count through
+/// the lock, and the test inspects the counts through [`Self::lock`].
+#[derive(Debug, Default)]
+pub struct SharedMockSnapshot(Mutex<MockSnapshot>);
+
+impl SharedMockSnapshot {
+    pub fn new(snapshot: MockSnapshot) -> Self {
+        Self(Mutex::new(snapshot))
+    }
+
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, MockSnapshot>> {
+        self.0.lock()
+    }
+}
+
+impl ClusterSnapshot for SharedMockSnapshot {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+        self.0.lock().unwrap().get(key)
+    }
+
+    fn scan(
+        &self,
+        start: &Key,
+        end: &Key,
+        limit: Option<usize>,
+    ) -> Result<SnapshotPairs, StorageError> {
+        self.0.lock().unwrap().scan(start, end, limit)
+    }
+}
+
+impl MockSnapshot {
     fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         if tidb_tablecodec::table_key::is_index_key(key.as_bytes()) {
             self.index_gets += 1;
@@ -89,10 +119,10 @@ pub fn storage(
     pairs: &[(&[u8], &[u8])],
 ) -> (
     ClusterTableStorage,
-    Arc<Mutex<MockSnapshot>>,
+    Arc<SharedMockSnapshot>,
     MutationBuffer,
 ) {
-    let snapshot = Arc::new(Mutex::new(MockSnapshot {
+    let snapshot = Arc::new(SharedMockSnapshot::new(MockSnapshot {
         data: pairs
             .iter()
             .map(|(key, value)| (key.to_vec(), value.to_vec()))
@@ -100,7 +130,7 @@ pub fn storage(
         ..MockSnapshot::default()
     }));
     let buffer = MutationBuffer::new();
-    let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
+    let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
     (
         ClusterTableStorage::new(buffer.clone(), handle),
         snapshot,
@@ -202,7 +232,7 @@ impl tidb_txnkv::Client for UnistoreCoprocessor {
                     .collect()
             })
             .unwrap_or_default();
-        let mut store = tidb_unistore_tikv::mvcc_store::MvccStore::new();
+        let store = tidb_unistore_tikv::mvcc_store::MvccStore::new();
         let mutations: Vec<tidb_proto::KvrpcMutation> = (self.rows)(metadata.start_ts)
             .into_iter()
             .map(|(key, value)| tidb_proto::KvrpcMutation {

@@ -628,7 +628,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// client at `read_ts`, which has none of this transaction's staged
     /// writes (the native `Transaction::get`/`scan`/`batch_get` always merge
     /// their buffer). It shares the transaction's options and ctx.
-    fn committed_snapshot_driver(
+    pub(crate) fn committed_snapshot_driver(
         &mut self,
         read_ts: u64,
         call: &UnaryCallContext,

@@ -35,13 +35,13 @@ pub type SnapshotPairs = Vec<(Vec<u8>, Vec<u8>)>;
 /// Both methods speak raw TiKV-format keys, like [`TableStorage`] itself. An
 /// implementation maps region errors, stale epochs and unresolvable locks onto
 /// [`StorageError::Retryable`]; anything else is [`StorageError::Backend`].
-pub trait ClusterSnapshot: fmt::Debug + Send {
+pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// Installs immutable statement policy on the native snapshot, where available.
-    fn set_snapshot_read_options(&mut self, _options: tidb_txnkv::SnapshotReadOptions) {}
+    fn set_snapshot_read_options(&self, _options: tidb_txnkv::SnapshotReadOptions) {}
 
     /// Go `snapshot.SetOption(kv.RequestSourceInternal / RequestSourceType,
     /// ...)`, as `meta.NewReader` labels a metadata snapshot.
-    fn set_request_source(&mut self, _source: &tidb_txnkv::RequestSource) {}
+    fn set_request_source(&self, _source: &tidb_txnkv::RequestSource) {}
 
     /// Go `AdviseOptimizeWithPlan`'s answer for a pessimistic statement whose
     /// plan needs no fresh for-update timestamp: the statement keeps the
@@ -50,7 +50,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
     /// `ConstantFuture(latestOracleTS)`), and with `check_ts` reads it under
     /// `RCCheckTS` isolation (read committed's `checkTSInWriteStmt`). Every
     /// other snapshot ignores the advice.
-    fn advise_keep_for_update_ts(&mut self, _check_ts: bool) {}
+    fn advise_keep_for_update_ts(&self, _check_ts: bool) {}
 
     /// Go `TxnManager.GetStmtForUpdateTS`: the statement's for-update
     /// timestamp, fetched on the first call for a pessimistic statement
@@ -60,17 +60,17 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
     /// # Errors
     ///
     /// The fresh timestamp could not be fetched.
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         Ok(self.start_ts())
     }
 
     /// Binds the session's statement ctx values (Go `RUDetails` and
     /// resource-group taggers) to every read this snapshot serves.
-    fn set_statement_kv_context(&mut self, _context: &tidb_txnkv::StatementKvContextCell) {}
+    fn set_statement_kv_context(&self, _context: &tidb_txnkv::StatementKvContextCell) {}
 
     /// Go `SnapshotRuntimeStats.GetCmdRPCCount` for point and batch-point
     /// commands issued by this snapshot so far.
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         (0, 0)
     }
 
@@ -78,7 +78,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
     /// handle of a pessimistic transaction locks; every other snapshot
     /// answers `Ok(())`.
     fn lock_keys_for_read(
-        &mut self,
+        &self,
         _keys: &[Key],
         _wait: tidb_txnkv::transaction::LockWaitTime,
         _only_if_exists: bool,
@@ -89,7 +89,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
     /// See [`TableStorage::do_lock_keys`]. Only a locking statement handle of
     /// a pessimistic transaction locks; every other snapshot answers `Ok(())`.
     fn do_lock_keys(
-        &mut self,
+        &self,
         _keys: &[Key],
         _wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
@@ -98,18 +98,18 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
 
     /// Starts any asynchronous work needed by an ordinary statement snapshot.
     /// The first read still owns error delivery and timestamp publication.
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         Ok(())
     }
 
     /// Reads one key at the snapshot's timestamp. `None` is TiKV's
     /// `not_found`, which the caller turns into [`StorageError::NotFound`].
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError>;
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError>;
 
     /// Reads several keys at one snapshot timestamp. The default preserves
     /// correctness for lightweight test snapshots; the production transaction
     /// snapshot overrides it with one region-grouped BatchCommands request.
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         let mut pairs = Vec::new();
         for key in keys {
             if let Some(value) = self.get(key)? {
@@ -130,7 +130,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
     /// means the caller reads rows it asked not to be sent. `None` asks for
     /// the whole range.
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -141,7 +141,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
     /// overlays its transaction's staged writes (a read-your-own-writes view)
     /// overrides this to skip the overlay; `TABLESAMPLE` reads through it.
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -153,13 +153,13 @@ pub trait ClusterSnapshot: fmt::Debug + Send {
     /// `GetSnapshot(startTS).Get`, which has no membuffer. A snapshot that
     /// overlays its transaction's staged writes overrides this to skip the
     /// overlay.
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.get(key)
     }
 
     /// [`batch_get`](Self::batch_get) over the committed snapshot alone; see
     /// [`get_committed`](Self::get_committed).
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.batch_get(keys)
     }
 

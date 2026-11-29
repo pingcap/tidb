@@ -1627,9 +1627,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
         // Go's internal transactions run in the default resource group.
         let snapshot = self.0.open_snapshot("default").map_err(StorageError::Backend)?;
         let start_ts = snapshot.start_ts();
-        let mut slot = tidb_store_driver_txn::cluster_storage::SwappableSnapshot::new();
-        slot.bind(snapshot);
-        let snapshot: Arc<Mutex<dyn ClusterSnapshot>> = Arc::new(Mutex::new(slot));
+        let snapshot: Arc<dyn ClusterSnapshot> = Arc::from(snapshot);
         let mut storage =
             tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(MutationBuffer::new(), snapshot);
         f(start_ts, &mut storage)
@@ -1767,9 +1765,7 @@ impl tidb_txnkv::NewTxnStorage for ClusterWriteTxnStorage {
         let snapshot = transaction
             .snapshot()
             .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
-        let mut slot = tidb_store_driver_txn::cluster_storage::SwappableSnapshot::new();
-        slot.bind(snapshot);
-        let snapshot: Arc<Mutex<dyn ClusterSnapshot>> = Arc::new(Mutex::new(slot));
+        let snapshot: Arc<dyn ClusterSnapshot> = Arc::from(snapshot);
         Ok(ClusterWriteTxn {
             transaction: Some(transaction),
             start_ts,

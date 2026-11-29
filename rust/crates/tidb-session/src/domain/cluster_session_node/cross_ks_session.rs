@@ -56,8 +56,8 @@ pub(crate) fn create_cross_ks_session_over(
             "cannot create session for the same keyspace",
         ));
     }
-    let slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
-    let handle: Arc<Mutex<dyn ClusterSnapshot>> = slot.clone();
+    let slot = Arc::new(SwappableSnapshot::new());
+    let handle: Arc<dyn ClusterSnapshot> = slot.clone();
     let mut storage = ClusterTableStorage::new(buffer.clone(), handle);
     if let Some(client) = &target.kv_client {
         storage = storage.with_client(client.clone());
@@ -115,8 +115,7 @@ pub(crate) fn create_cross_ks_session_over(
     session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
     session.set_global_vars_accessor(Arc::new(target.global_vars.clone()));
     session.set_statement_txn_activator(Arc::new(move || {
-        slot.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        slot
             .start_ts();
     }));
     session.set_mdl_related_table_sink(Arc::new(schema_sync::ConnectionMdlSink::new(

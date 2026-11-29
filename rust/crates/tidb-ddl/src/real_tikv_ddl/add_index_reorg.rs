@@ -219,7 +219,7 @@ pub(super) fn reorg_transaction<S, T>(
     source: &tidb_txnkv::RequestSource,
     work: impl FnMut(
         &mut SnapshotMetaSnapshot,
-        Arc<Mutex<dyn ClusterSnapshot>>,
+        Arc<dyn ClusterSnapshot>,
         &MutationBuffer,
         u64,
     ) -> Result<(T, Vec<BufferMutation>), ClusterDdlError>,
@@ -240,7 +240,7 @@ pub(super) fn reorg_transaction_at<S, T>(
     start_ts: Option<u64>,
     work: impl FnMut(
         &mut SnapshotMetaSnapshot,
-        Arc<Mutex<dyn ClusterSnapshot>>,
+        Arc<dyn ClusterSnapshot>,
         &MutationBuffer,
         u64,
     ) -> Result<(T, Vec<BufferMutation>), ClusterDdlError>,
@@ -263,7 +263,7 @@ fn run_in_new_txn<S, T>(
     retryable: bool,
     mut work: impl FnMut(
         &mut SnapshotMetaSnapshot,
-        Arc<Mutex<dyn ClusterSnapshot>>,
+        Arc<dyn ClusterSnapshot>,
         &MutationBuffer,
         u64,
     ) -> Result<(T, Vec<BufferMutation>), ClusterDdlError>,
@@ -291,15 +291,14 @@ where
         let buffer = MutationBuffer::new();
         transaction.bind_mutation_buffer(&buffer);
         let staged = (|| {
-            let slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
-            slot.lock()
-                .map_err(|_| ClusterDdlError::backfill_message("snapshot slot poisoned".to_owned()))?
+            let slot = Arc::new(SwappableSnapshot::new());
+            slot
                 .bind(
                     transaction
                         .snapshot()
                         .map_err(|error| ClusterDdlError::backfill_storage(error))?,
                 );
-            let handle: Arc<Mutex<dyn ClusterSnapshot>> = slot;
+            let handle: Arc<dyn ClusterSnapshot> = slot;
             let mut meta = SnapshotMetaSnapshot::new(
                 transaction
                     .snapshot()
@@ -378,7 +377,7 @@ fn table_range(
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
     physical_id: i64,
-    snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+    snapshot: Arc<dyn ClusterSnapshot>,
     buffer: &MutationBuffer,
 ) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, LockSqlError>, ClusterDdlError> {
     Ok(

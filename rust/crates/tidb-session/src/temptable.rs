@@ -62,8 +62,7 @@ pub(crate) fn bind_temporary_read_snapshot(
     session: &Session,
 ) -> bool {
     let unbound = !slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+
         .is_bound();
     if unbound {
         drop(crate::statement_lifecycle::bind_snapshot(

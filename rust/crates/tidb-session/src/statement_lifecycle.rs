@@ -166,7 +166,7 @@ pub struct StatementLifecycle<'a> {
     /// The session's open transaction.
     pub txn: &'a mut TxnManager,
     /// The slot every table of `session` reads through; rebound per statement.
-    pub slot: &'a Arc<Mutex<SwappableSnapshot>>,
+    pub slot: &'a Arc<SwappableSnapshot>,
     /// The catalog the connection follows.
     pub follower: &'a mut dyn CatalogFollowing,
     /// What a commit reads off the server.
@@ -627,8 +627,7 @@ impl StatementLifecycle<'_> {
                 let mut read_cx = SessionTxnContext { session: cx.session, in_txn, locking_read: false };
                 let read_snapshot = provider.get_snapshot_with_stmt_read_ts(&mut read_cx)?;
                 self.slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+
                     .bind_read_view(read_snapshot);
             }
             // Go `TxnCtx.SetForUpdateTS`: the statement's for-update
@@ -848,7 +847,7 @@ impl StatementLifecycle<'_> {
     }
 
     /// See [`bind_snapshot`].
-    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn ClusterSnapshot>> {
+    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
         bind_snapshot(self.slot, self.session, snapshot)
     }
 
@@ -879,13 +878,12 @@ pub fn autocommit_dml_is_pessimistic(session: &Session, retrying: bool) -> bool 
 }
 
 /// The slot every table of a session reads through.
-pub type SnapshotSlot = Arc<Mutex<SwappableSnapshot>>;
+pub type SnapshotSlot = Arc<SwappableSnapshot>;
 
 /// Starts any asynchronous work the bound snapshot needs; the first read still
 /// owns error delivery and timestamp publication.
 pub fn prepare_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
-    slot.lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+    slot
         .prepare()
         .map_err(|error| SqlQueryError::unknown(error.to_string()))
 }
@@ -895,17 +893,15 @@ pub fn prepare_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
 pub fn bind_snapshot(
     slot: &SnapshotSlot,
     session: &Session,
-    mut snapshot: Box<dyn ClusterSnapshot>,
-) -> Option<Box<dyn ClusterSnapshot>> {
+    snapshot: Box<dyn ClusterSnapshot>,
+) -> Option<Arc<dyn ClusterSnapshot>> {
     // Go passes the statement ctx (its `RUDetails`) to every snapshot
     // call and sets the statement's resource-group tagger on it.
     snapshot.set_statement_kv_context(&session.statement_kv_context_cell());
     // Go `sessiontxn/isolation/base.go`: the transaction's snapshot reads a
     // temporary table's keys from the session, never the store.
     let snapshot = session.session_snapshot_interceptor(snapshot);
-    slot.lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .bind(snapshot)
+    slot.bind(snapshot)
 }
 
 /// Unbinds the statement's snapshot, ending the statement.
@@ -915,10 +911,7 @@ pub fn bind_snapshot(
 /// the statement, because the transaction outlives it. Either way the drop
 /// is what makes the ordering unconditional.
 pub fn finish_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
-    let bound = slot
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .unbind();
+    let bound = slot.unbind();
     drop(bound);
     Ok(())
 }

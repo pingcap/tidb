@@ -300,16 +300,16 @@ impl Drop for MockSnapshot {
 }
 
 impl ClusterSnapshot for MockSnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
         self.cluster.read_options.lock().unwrap().push(options);
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.data.get(key.as_bytes()).cloned())
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -330,7 +330,7 @@ impl ClusterSnapshot for MockSnapshot {
     /// transaction's lock entry point, kept for the statement owner as the
     /// real snapshot keeps them.
     fn do_lock_keys(
-        &mut self,
+        &self,
         _keys: &[Key],
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {

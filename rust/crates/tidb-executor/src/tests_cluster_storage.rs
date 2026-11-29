@@ -242,7 +242,7 @@ use tidb_txnkv::Key;
         fn flags(buffer: &MutationBuffer, key: &Key) -> tikv_client::kv::KeyFlags {
             buffer.get_flags(key.as_bytes()).unwrap()
         }
-        fn publish(buffer: &MutationBuffer, snapshot: &Mutex<MockSnapshot>) {
+        fn publish(buffer: &MutationBuffer, snapshot: &SharedMockSnapshot) {
             let mut snapshot = snapshot.lock().unwrap();
             for key in buffer.staged_keys() {
                 match buffer.get(&key).unwrap() {
@@ -448,9 +448,9 @@ use tidb_txnkv::Key;
         snapshot
             .data
             .insert(record_key.as_bytes().to_vec(), b"committed row".to_vec());
-        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(snapshot));
+        let snapshot = std::sync::Arc::new(SharedMockSnapshot::new(snapshot));
         let buffer = MutationBuffer::new();
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
         let mut store = ClusterTableStorage::new(buffer.clone(), handle);
         let mut table = TableCommon::new(
             42,

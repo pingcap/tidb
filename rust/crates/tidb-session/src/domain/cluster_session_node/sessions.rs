@@ -249,9 +249,9 @@ impl DomainSessions for Domain {
         // one transaction, exactly as Go's session owns one `kv.Transaction`.
         // Go's `GetSnapshotWithStmtReadTS` beside the for-update snapshot:
         // a statement's non-locking readers read at its read timestamp.
-        let read_slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
-        let slot = Arc::new(Mutex::new(SwappableSnapshot::with_read_view(Arc::clone(&read_slot))));
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&slot) as _;
+        let read_slot = Arc::new(SwappableSnapshot::new());
+        let slot = Arc::new(SwappableSnapshot::with_read_view(Arc::clone(&read_slot)));
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
         let mut storage = ClusterTableStorage::new(buffer.clone(), handle).with_read_view_slot(read_slot);
         if let Some(mpp) = self.mpp_client.as_ref() {
             storage = storage.with_mpp_client(Arc::clone(mpp));
@@ -337,8 +337,7 @@ impl DomainSessions for Domain {
             let activation_slot = Arc::clone(&slot);
             session.set_statement_txn_activator(Arc::new(move || {
                 activation_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+
                     .start_ts();
             }));
         }
@@ -382,8 +381,7 @@ impl DomainSessions for Domain {
                 // SET retains schema only; each read binds its own native snapshot.
                 drop(
                     historical_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+
                         .bind(snapshot),
                 );
                 Ok(crate::HistoricalRead {

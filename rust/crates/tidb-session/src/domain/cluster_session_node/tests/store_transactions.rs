@@ -35,12 +35,12 @@ struct BatchCountingSnapshot {
 }
 
 impl ClusterSnapshot for BatchCountingSnapshot {
-    fn get(&mut self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.get_calls.fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.batch_get_calls.fetch_add(1, Ordering::Relaxed);
         Ok(keys
             .iter()
@@ -49,7 +49,7 @@ impl ClusterSnapshot for BatchCountingSnapshot {
     }
 
     fn scan(
-        &mut self,
+        &self,
         _start: &Key,
         _end: &Key,
         _limit: Option<usize>,

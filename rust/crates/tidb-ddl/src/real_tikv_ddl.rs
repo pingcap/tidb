@@ -443,7 +443,7 @@ pub trait IndexBackfiller: Sync {
     fn stage_foreign_key_check(
         &self,
         _plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
-        _snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
         Err(foreign_key_check_unavailable())
@@ -455,7 +455,7 @@ pub trait IndexBackfiller: Sync {
     fn stage_exchange_partition_check(
         &self,
         _plan: &ExchangePartitionValidation,
-        _snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
         Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
@@ -468,7 +468,7 @@ pub trait IndexBackfiller: Sync {
     fn stage_cache_table_check(
         &self,
         _table: &tidb_model::TableInfo,
-        _snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
         Err(cache_table_check_unavailable())
@@ -494,7 +494,7 @@ pub trait IndexBackfiller: Sync {
         &self,
         _reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
         _work: AddIndexReorgWork<'_>,
-        _snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<AddIndexReorgAnswer, LockSqlError> {
         Err(LockSqlError::from(tidb_terror::MysqlError::unknown(
@@ -665,7 +665,7 @@ pub trait CheckConstraintValidator {
     fn validate(
         &self,
         plan: &CheckConstraintValidation,
-        snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
     ) -> Result<(), DdlPlanError>;
 }
@@ -1694,13 +1694,10 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 .snapshot()
                 .map_err(|error| ClusterDdlError::backfill_storage(error))
                 .and_then(|snapshot| {
-                    let slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
-                    slot.lock()
-                        .map_err(|_| {
-                            ClusterDdlError::backfill_message("snapshot slot poisoned".to_owned())
-                        })?
-                        .bind(snapshot);
-                    let handle: Arc<Mutex<dyn ClusterSnapshot>> = slot;
+                    let slot = Arc::new(SwappableSnapshot::new());
+                    slot
+                .bind(snapshot);
+                    let handle: Arc<dyn ClusterSnapshot> = slot;
                     if let Some(validation) = &write.check_constraint_validation {
                         check_constraint_validator
                             .validate(validation, Arc::clone(&handle), &buffer)

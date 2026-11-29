@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
-use crate::cluster_storage::{ClusterTableStorage, MutationBuffer, TableInfoCache};
+use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_hack::GoToLower;
 use tidb_txnkv::rpc::{UnaryCallContext, UnaryCancellation};
@@ -323,9 +323,13 @@ pub struct StatementSnapshot<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    /// `None` once the statement has finished; every read after that is
-    /// refused because its transaction has already ended.
-    transaction: Option<TikvTxn<S>>,
+    /// The statement's read transaction; a statement setting takes the lock
+    /// (Go `SetOption` under `KVSnapshot.mu`). `None` once it has finished.
+    transaction: std::sync::Mutex<Option<TikvTxn<S>>>,
+    /// The transaction's reads, which the statement's readers share; `None`
+    /// once the statement has finished, and every read after that is
+    /// refused.
+    snapshot: Option<crate::transaction::snapshot::TikvSnapshot<S>>,
     start_ts: u64,
     timeout: Duration,
     /// Reused by all reads in this statement; see `SessionSnapshot`.
@@ -358,7 +362,8 @@ impl<S: StoreClient> PreparedStatementSnapshot<S> {
             .map_err(|error| OptimisticCoordinatorError::Timestamp(error.to_string()))?;
         let transaction = self.opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
-            transaction: Some(transaction),
+            snapshot: Some(transaction.snapshot()),
+            transaction: std::sync::Mutex::new(Some(transaction)),
             start_ts,
             timeout: self.timeout,
             cancellation: UnaryCancellation::new(),
@@ -371,7 +376,7 @@ impl<S: StoreClient> fmt::Debug for StatementSnapshot<S> {
         formatter
             .debug_struct("StatementSnapshot")
             .field("start_ts", &self.start_ts)
-            .field("open", &self.transaction.is_some())
+            .field("open", &self.snapshot.is_some())
             .finish()
     }
 }
@@ -385,7 +390,8 @@ impl StatementSnapshot {
     ) -> Result<StatementSnapshot<S>, OptimisticCoordinatorError> {
         let transaction = opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
-            transaction: Some(transaction),
+            snapshot: Some(transaction.snapshot()),
+            transaction: std::sync::Mutex::new(Some(transaction)),
             start_ts,
             timeout,
             cancellation: UnaryCancellation::new(),
@@ -430,7 +436,8 @@ impl<S: StoreClient> StatementSnapshot<S> {
     ///
     /// Calling it twice is a no-op: the statement is already finished.
     pub fn finish(&mut self) -> Result<(), StorageError> {
-        let Some(transaction) = self.transaction.take() else {
+        self.snapshot = None;
+        let Some(transaction) = self.transaction.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
             return Ok(());
         };
         transaction
@@ -447,10 +454,22 @@ impl<S: StoreClient> StatementSnapshot<S> {
         UnaryCallContext::with_deadline(Instant::now() + self.timeout, self.cancellation.clone())
     }
 
-    fn reader(&mut self) -> Result<&mut TikvTxn<S>, StorageError> {
-        self.transaction
-            .as_mut()
+    fn reader(&self) -> Result<&crate::transaction::snapshot::TikvSnapshot<S>, StorageError> {
+        self.snapshot
+            .as_ref()
             .ok_or_else(|| StorageError::Backend("the transaction is already finished".to_owned()))
+    }
+
+    /// A statement setting on the open transaction.
+    fn with_transaction(&self, set: impl FnOnce(&mut TikvTxn<S>)) {
+        if let Some(transaction) = self
+            .transaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            set(transaction);
+        }
     }
 }
 
@@ -462,38 +481,36 @@ impl<S: StoreClient> Drop for StatementSnapshot<S> {
         // on a read-only transaction is a local state transition and sends no
         // request -- which is why this no longer has to be detached to keep
         // the next statement off its critical path.
-        if let Some(transaction) = self.transaction.take() {
+        if let Some(transaction) = self
+            .transaction
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             let _ = transaction.finish_without_writes();
         }
     }
 }
 
 impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
-        if let Some(transaction) = self.transaction.as_mut() {
-            transaction.set_snapshot_read_options(&options);
-        }
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+        self.with_transaction(|transaction| transaction.set_snapshot_read_options(&options));
     }
 
-    fn set_request_source(&mut self, source: &tidb_txnkv::RequestSource) {
-        if let Some(transaction) = self.transaction.as_mut() {
-            transaction.set_request_source(source);
-        }
+    fn set_request_source(&self, source: &tidb_txnkv::RequestSource) {
+        self.with_transaction(|transaction| transaction.set_request_source(source));
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
-        if let Some(transaction) = self.transaction.as_mut() {
-            transaction.set_statement_kv_context(context.clone());
-        }
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+        self.with_transaction(|transaction| transaction.set_statement_kv_context(context.clone()));
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
-        self.transaction
-            .as_ref()
-            .map_or((0, 0), TikvTxn::snapshot_point_rpc_counts)
+    fn point_rpc_counts(&self) -> (u64, u64) {
+        self.reader()
+            .map_or((0, 0), |snapshot| snapshot.snapshot_point_rpc_counts())
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         let call = self.call();
         let read_ts = self.start_ts;
         let bytes = key.as_bytes();
@@ -503,7 +520,7 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
             .map_err(classify)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         let call = self.call();
         let read_ts = self.start_ts;
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
@@ -513,7 +530,7 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -549,8 +566,15 @@ where
     /// Reused for the one direct read (and retained for the defensive scan
     /// path) so MaxTS does not allocate a cancellation channel per operation.
     cancellation: UnaryCancellation,
-    consumed: bool,
-    get_rpc_count: u64,
+    consumed: std::sync::atomic::AtomicBool,
+    get_rpc_count: std::sync::atomic::AtomicU64,
+    /// The statement's settings and ctx values for the direct read (Go
+    /// `SetOption` under `KVSnapshot.mu`).
+    settings: std::sync::Mutex<MaxTsSettings>,
+}
+
+#[derive(Default)]
+struct MaxTsSettings {
     read_options: tidb_txnkv::SnapshotReadOptions,
     /// The session's statement ctx values for the direct read.
     kv_context: Option<tidb_txnkv::StatementKvContextCell>,
@@ -564,25 +588,29 @@ impl<S: StoreClient> MaxTsSnapshot<S> {
             opener,
             timeout,
             cancellation: UnaryCancellation::new(),
-            consumed: false,
-            get_rpc_count: 0,
-            read_options: Default::default(),
-            kv_context: None,
+            consumed: Default::default(),
+            get_rpc_count: Default::default(),
+            settings: Default::default(),
         }
     }
 
     /// The read options of the direct read, with the statement ctx values
     /// bound to this snapshot unless the point reader supplied them.
     fn read_options(&self) -> tidb_txnkv::SnapshotReadOptions {
-        let mut options = self.read_options.clone();
+        let settings = self.settings();
+        let mut options = settings.read_options.clone();
         if options.kv_context.is_none() {
-            options.kv_context.clone_from(&self.kv_context);
+            options.kv_context.clone_from(&settings.kv_context);
         }
         options
     }
 
-    fn consume(&mut self) -> Result<(), StorageError> {
-        if std::mem::replace(&mut self.consumed, true) {
+    fn settings(&self) -> std::sync::MutexGuard<'_, MaxTsSettings> {
+        self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn consume(&self) -> Result<(), StorageError> {
+        if self.consumed.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return Err(StorageError::Backend(
                 "a MaxTS point snapshot cannot serve a second read".to_owned(),
             ));
@@ -595,25 +623,25 @@ impl<S: StoreClient> fmt::Debug for MaxTsSnapshot<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MaxTsSnapshot")
-            .field("consumed", &self.consumed)
+            .field("consumed", &self.consumed.load(std::sync::atomic::Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
 
 impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
-        self.read_options = options;
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+        self.settings().read_options = options;
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
-        self.kv_context = Some(context.clone());
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+        self.settings().kv_context = Some(context.clone());
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
-        (self.get_rpc_count, 0)
+    fn point_rpc_counts(&self) -> (u64, u64) {
+        (self.get_rpc_count.load(std::sync::atomic::Ordering::Acquire), 0)
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.consume()?;
         let call = UnaryCallContext::with_deadline(
             Instant::now() + self.timeout,
@@ -623,12 +651,13 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
             .opener
             .snapshot_get_at_max_ts(key.as_bytes(), &call, &self.read_options())
             .map_err(classify)?;
-        self.get_rpc_count = self.get_rpc_count.wrapping_add(rpc_count);
+        self.get_rpc_count
+            .fetch_add(rpc_count, std::sync::atomic::Ordering::AcqRel);
         Ok(value)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1390,9 +1419,8 @@ impl<S: StoreClient> SessionTransaction<S> {
             read_ts,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             advance_on_first_read: std::sync::atomic::AtomicBool::new(advance_on_first_read),
-            check_ts_in_write_stmt: false,
-            read_options: Default::default(),
-            locking,
+            settings: Default::default(),
+            locking: std::sync::atomic::AtomicBool::new(locking),
             fair_locking: Arc::clone(&self.fair_locking),
             statement_lock_failure: Arc::clone(&self.statement_lock_failure),
             bound_buffer: Arc::clone(&self.bound_buffer),
@@ -1637,31 +1665,31 @@ impl fmt::Debug for MutationOverlaySnapshot {
 }
 
 impl ClusterSnapshot for MutationOverlaySnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
         self.snapshot.set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
+    fn advise_keep_for_update_ts(&self, check_ts: bool) {
         self.snapshot.advise_keep_for_update_ts(check_ts);
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
         self.snapshot.set_statement_kv_context(context);
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.snapshot.point_rpc_counts()
     }
 
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.snapshot.prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         match self.staged.get(key) {
             Some(value) => Ok(value),
             None => self.snapshot.get(key),
@@ -1669,7 +1697,7 @@ impl ClusterSnapshot for MutationOverlaySnapshot {
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1693,7 +1721,7 @@ impl ClusterSnapshot for MutationOverlaySnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1964,11 +1992,10 @@ struct SessionSnapshot<S: StoreClient> {
     /// Whether the first read still decides the read timestamp.
     advance_on_first_read: std::sync::atomic::AtomicBool,
     /// Whether this statement may use rows returned with pessimistic locks.
-    locking: bool,
-    read_options: tidb_txnkv::SnapshotReadOptions,
-    /// Go `checkTSInWriteStmt`: the statement keeps the latest timestamp
-    /// and reads it under `RCCheckTS` isolation.
-    check_ts_in_write_stmt: bool,
+    locking: std::sync::atomic::AtomicBool,
+    /// The statement's snapshot settings (Go `SetOption` on the snapshot,
+    /// under `KVSnapshot.mu`).
+    settings: Mutex<StatementReadSettings>,
     /// `@@tidb_pessimistic_txn_fair_locking` as the transaction captured it.
     fair_locking: Arc<std::sync::atomic::AtomicBool>,
     /// See [`SessionTransaction::take_statement_lock_failure`].
@@ -1977,7 +2004,111 @@ struct SessionSnapshot<S: StoreClient> {
     bound_buffer: Arc<Mutex<Option<MutationBuffer>>>,
 }
 
+/// Go `KVTxn.GetSnapshot().Iter` over a committed reader.
+fn scan_committed<S: StoreClient>(
+    mut committed: crate::TikvTransactionDriver<S>,
+    start: &[u8],
+    end: &[u8],
+    limit: Option<usize>,
+) -> Result<SnapshotPairs, StorageError> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let range = (
+        Included(start.to_vec()),
+        if end.is_empty() { Unbounded } else { Excluded(end.to_vec()) },
+    );
+    Ok(committed
+        .run(|transaction| {
+            transaction.scan(range, limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32)
+        })
+        .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
+        .map(|pair| (Vec::from(pair.0), pair.1))
+        .collect())
+}
+
+/// A statement's settings on its transaction's snapshot.
+#[derive(Default)]
+struct StatementReadSettings {
+    read_options: tidb_txnkv::SnapshotReadOptions,
+    /// Go `checkTSInWriteStmt`: the statement keeps the latest timestamp
+    /// and reads it under `RCCheckTS` isolation.
+    check_ts_in_write_stmt: bool,
+}
+
+/// What a statement read finds under the transaction lock: the
+/// transaction's reads, and the rows its locks returned (Go's lock cache)
+/// when the statement may use them.
+struct StatementReader<S: StoreClient> {
+    snapshot: crate::transaction::snapshot::TikvSnapshot<S>,
+    lock_values: Option<std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>>,
+}
+
 impl<S: StoreClient> SessionSnapshot<S> {
+    fn settings(&self) -> std::sync::MutexGuard<'_, StatementReadSettings> {
+        self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Installs the statement's options on the transaction's snapshot (Go
+    /// `SetOption`) and takes its reads, and the lock cache's rows for
+    /// `cached` keys, under the transaction lock; the read itself runs
+    /// without it, so the statement's readers read at once.
+    fn statement_reader(&self, cached: &[&[u8]]) -> Result<StatementReader<S>, StorageError> {
+        let options = self.settings().read_options.clone();
+        let locking = self.locking.load(std::sync::atomic::Ordering::Acquire);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.set_snapshot_read_options(&options);
+        match &*state {
+            SessionTransactionState::Optimistic(transaction) => Ok(StatementReader {
+                snapshot: transaction.snapshot(),
+                lock_values: None,
+            }),
+            SessionTransactionState::Pessimistic {
+                transaction,
+                lock_values,
+                ..
+            } => Ok(StatementReader {
+                snapshot: transaction.snapshot(),
+                lock_values: locking.then(|| {
+                    cached
+                        .iter()
+                        .filter_map(|key| {
+                            lock_values.get(*key).map(|value| (key.to_vec(), value.clone()))
+                        })
+                        .collect()
+                }),
+            }),
+            SessionTransactionState::Finished => Err(StorageError::Backend(
+                "the transaction is already finished".to_owned(),
+            )),
+        }
+    }
+
+    /// Go `KVTxn.GetSnapshot()` at `read_ts` for a committed read, built
+    /// under the transaction lock and read without it.
+    fn committed_reader(
+        &self,
+        read_ts: u64,
+        call: &UnaryCallContext,
+    ) -> Result<crate::TikvTransactionDriver<S>, StorageError> {
+        let options = self.settings().read_options.clone();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.set_snapshot_read_options(&options);
+        match &mut *state {
+            SessionTransactionState::Optimistic(transaction)
+            | SessionTransactionState::Pessimistic { transaction, .. } => {
+                transaction.committed_snapshot_driver(read_ts, call).map_err(classify)
+            }
+            SessionTransactionState::Finished => Err(StorageError::Backend(
+                "the transaction is already finished".to_owned(),
+            )),
+        }
+    }
+
     /// The timestamp this statement reads at. A deferred handle's first read
     /// advances the for-update timestamp (Go `GetStmtForUpdateTS`) unless a
     /// locking point read came first.
@@ -2021,16 +2152,17 @@ impl<S: StoreClient> fmt::Debug for SessionSnapshot<S> {
 }
 
 impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.statement_read_ts()
     }
 
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
-        self.read_options = options;
-        self.read_options.rc_check_ts |= self.check_ts_in_write_stmt;
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+        let mut settings = self.settings();
+        settings.read_options = options;
+        settings.read_options.rc_check_ts |= settings.check_ts_in_write_stmt;
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
+    fn advise_keep_for_update_ts(&self, check_ts: bool) {
         use std::sync::atomic::Ordering;
         // Go `getForUpdateTs` under `optimizeForNotFetchingLatestTS`: the
         // statement keeps the transaction's current for-update timestamp
@@ -2052,11 +2184,12 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             };
             self.deferred_read_ts.store(kept, Ordering::Release);
         }
-        self.check_ts_in_write_stmt = check_ts;
-        self.read_options.rc_check_ts |= check_ts;
+        let mut settings = self.settings();
+        settings.check_ts_in_write_stmt = check_ts;
+        settings.read_options.rc_check_ts |= check_ts;
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
         let mut state = self
             .state
             .lock()
@@ -2070,7 +2203,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         }
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         let mut state = self
             .state
             .lock()
@@ -2084,96 +2217,63 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         }
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        // `snapshot_get_at` owns the request bytes before it crosses the
-        // BatchCommands boundary. Keep the borrowed key through dispatch so
-        // a point read does not allocate a copy merely for lock-cache lookup.
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         let bytes = key.as_bytes();
         let read_ts = self.statement_read_ts()?;
         let call = UnaryCallContext::with_deadline(
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&self.read_options);
-        match &mut *state {
-            SessionTransactionState::Optimistic(transaction) => transaction
-                .snapshot_get_at(&bytes, read_ts, &call)
-                .map(|result| result.value)
-                .map_err(classify),
-            SessionTransactionState::Pessimistic {
-                transaction,
-                lock_values,
-                ..
-            } => {
-                if self.locking {
-                    if let Some(cached) = lock_values.get(bytes) {
-                        return Ok(cached.clone());
-                    }
-                }
-                transaction
-                    .snapshot_get_at(&bytes, read_ts, &call)
-                    .map(|result| result.value)
-                    .map_err(classify)
-            }
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
+        let reader = self.statement_reader(&[bytes])?;
+        if let Some(cached) = reader.lock_values.and_then(|mut values| values.remove(bytes)) {
+            return Ok(cached);
         }
+        reader
+            .snapshot
+            .snapshot_get_at(bytes, read_ts, &call)
+            .map(|result| result.value)
+            .map_err(classify)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let read_ts = self.statement_read_ts()?;
         let call = UnaryCallContext::with_deadline(
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&self.read_options);
-        match &mut *state {
-            SessionTransactionState::Optimistic(transaction) => transaction
+        let lookups = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let reader = self.statement_reader(&lookups)?;
+        let Some(lock_values) = reader.lock_values else {
+            return reader
+                .snapshot
                 .snapshot_batch_get_at(&keys, read_ts, &call)
-                .map_err(classify),
-            SessionTransactionState::Pessimistic {
-                transaction,
-                lock_values,
-                ..
-            } => {
-                let mut answered = Vec::new();
-                let mut uncached = Vec::with_capacity(keys.len());
-                for key in keys {
-                    match lock_values.get(&key).filter(|_| self.locking) {
-                        Some(Some(value)) => answered.push((key, value.clone())),
-                        Some(None) => {}
-                        None => uncached.push(key),
-                    }
-                }
-                if uncached.is_empty() {
-                    return Ok(answered);
-                }
-                transaction
-                    .snapshot_batch_get_at(&uncached, read_ts, &call)
-                    .map(|mut pairs| {
-                        pairs.extend(answered);
-                        pairs
-                    })
-                    .map_err(classify)
+                .map_err(classify);
+        };
+        let mut answered = Vec::new();
+        let mut uncached = Vec::with_capacity(keys.len());
+        for key in keys {
+            match lock_values.get(&key) {
+                Some(Some(value)) => answered.push((key, value.clone())),
+                Some(None) => {}
+                None => uncached.push(key),
             }
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
         }
+        if uncached.is_empty() {
+            return Ok(answered);
+        }
+        reader
+            .snapshot
+            .snapshot_batch_get_at(&uncached, read_ts, &call)
+            .map(|mut pairs| {
+                pairs.extend(answered);
+                pairs
+            })
+            .map_err(classify)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -2183,24 +2283,14 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&self.read_options);
-        match &mut *state {
-            SessionTransactionState::Optimistic(transaction)
-            | SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                .snapshot_scan_at(start.as_bytes(), end.as_bytes(), limit, read_ts, &call)
-                .map_err(classify),
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
-        }
+        self.statement_reader(&[])?
+            .snapshot
+            .snapshot_scan_at(start.as_bytes(), end.as_bytes(), limit, read_ts, &call)
+            .map_err(classify)
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -2210,65 +2300,40 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&self.read_options);
-        match &mut *state {
-            SessionTransactionState::Optimistic(transaction)
-            | SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                .snapshot_scan_committed_at(start.as_bytes(), end.as_bytes(), limit, read_ts, &call)
-                .map_err(classify),
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
-        }
+        scan_committed(
+            self.committed_reader(read_ts, &call)?,
+            start.as_bytes(),
+            end.as_bytes(),
+            limit,
+        )
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         let read_ts = self.statement_read_ts()?;
         let call = UnaryCallContext::with_deadline(
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&self.read_options);
-        match &mut *state {
-            SessionTransactionState::Optimistic(transaction)
-            | SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                .snapshot_get_committed_at(key.as_bytes(), read_ts, &call)
-                .map_err(classify),
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
-        }
+        let mut committed = self.committed_reader(read_ts, &call)?;
+        committed
+            .run(|transaction| transaction.get(key.as_bytes().to_vec()))
+            .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let read_ts = self.statement_read_ts()?;
         let call = UnaryCallContext::with_deadline(
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&self.read_options);
-        match &mut *state {
-            SessionTransactionState::Optimistic(transaction)
-            | SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                .snapshot_batch_get_committed_at(&keys, read_ts, &call)
-                .map_err(classify),
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
-        }
+        let mut committed = self.committed_reader(read_ts, &call)?;
+        Ok(committed
+            .run(|transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
+            .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
+            .into_iter()
+            .map(|(key, entry)| (Vec::from(key), entry.value))
+            .collect())
     }
 
     fn start_ts(&self) -> u64 {
@@ -2292,7 +2357,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     /// The outcome Go's `handlePessimisticLockError` acts on is kept for the
     /// statement owner (see [`StatementLockFailure`]).
     fn lock_keys_for_read(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: LockWaitTime,
         only_if_exists: bool,
@@ -2310,7 +2375,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     /// plan returned lock at the transaction's for-update timestamp, without
     /// returned values. The statement has read already, so its for-update
     /// timestamp stands.
-    fn do_lock_keys(&mut self, keys: &[Key], wait: LockWaitTime) -> Result<(), StorageError> {
+    fn do_lock_keys(&self, keys: &[Key], wait: LockWaitTime) -> Result<(), StorageError> {
         self.statement_read_ts()?;
         self.lock_in_statement(keys, wait, false, false)
     }
@@ -2321,7 +2386,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
     /// `handlePessimisticLockError` acts on is kept for the statement owner
     /// (see [`StatementLockFailure`]).
     fn lock_in_statement(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: LockWaitTime,
         return_values: bool,
@@ -2350,7 +2415,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
         if return_values {
             // Go `PointGetExecutor.get`: a locking read answers from the lock
             // cache (`e.lock`), whichever statement shape opened this handle.
-            self.locking = true;
+            self.locking.store(true, std::sync::atomic::Ordering::Release);
         }
         let hints = self
             .bound_buffer
@@ -2409,22 +2474,6 @@ fn classify(error: OptimisticCoordinatorError) -> StorageError {
     } else {
         StorageError::Backend(message)
     }
-}
-
-/// Builds one statement's cluster storage: a fresh snapshot in front of the
-/// session's staged writes.
-///
-/// The returned handle is the statement's; finishing it ends the read
-/// transaction. The buffer outlives it, because the session -- not the
-/// statement -- owns the staged writes until COMMIT.
-pub fn statement_storage<S: StoreClient>(
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
-    buffer: MutationBuffer,
-    timeout: Duration,
-) -> Result<(ClusterTableStorage, Arc<Mutex<StatementSnapshot<S>>>), OptimisticCoordinatorError> {
-    let snapshot = Arc::new(Mutex::new(StatementSnapshot::open(opener, timeout)?));
-    let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
-    Ok((ClusterTableStorage::new(buffer, handle), snapshot))
 }
 
 /// Finds the table/index text retained for client-go ErrKeyExist. Assertion
@@ -2563,9 +2612,8 @@ mod tests {
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             advance_on_first_read: std::sync::atomic::AtomicBool::new(false),
-            check_ts_in_write_stmt: false,
-            read_options: Default::default(),
-            locking: false,
+            settings: Default::default(),
+            locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             statement_lock_failure: Arc::default(),
             bound_buffer: Arc::default(),
@@ -2583,12 +2631,12 @@ mod tests {
     struct MapSnapshot(BTreeMap<Vec<u8>, Vec<u8>>);
 
     impl ClusterSnapshot for MapSnapshot {
-        fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
             Ok(self.0.get(key.as_bytes()).cloned())
         }
 
         fn scan(
-            &mut self,
+            &self,
             start: &Key,
             end: &Key,
             limit: Option<usize>,
@@ -2609,7 +2657,7 @@ mod tests {
             .set(Key::from_bytes(b"b".to_vec()), b"new".to_vec())
             .unwrap();
         staged.delete(Key::from_bytes(b"c".to_vec())).unwrap();
-        let mut snapshot = MutationOverlaySnapshot::new(
+        let snapshot = MutationOverlaySnapshot::new(
             Box::new(MapSnapshot(BTreeMap::from([
                 (b"a".to_vec(), b"one".to_vec()),
                 (b"b".to_vec(), b"old".to_vec()),
@@ -2647,7 +2695,8 @@ mod tests {
     /// snapshot itself.
     fn a_finished_statement_snapshot_refuses_reads_and_finishes_once() {
         let mut snapshot: StatementSnapshot = StatementSnapshot {
-            transaction: None,
+            transaction: std::sync::Mutex::new(None),
+            snapshot: None,
             start_ts: 42,
             timeout: Duration::from_secs(1),
             cancellation: UnaryCancellation::new(),
@@ -2746,9 +2795,8 @@ mod tests {
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             advance_on_first_read: std::sync::atomic::AtomicBool::new(false),
-            check_ts_in_write_stmt: false,
-            read_options: Default::default(),
-            locking: false,
+            settings: Default::default(),
+            locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             statement_lock_failure: Arc::default(),
             bound_buffer: Arc::default(),
@@ -2767,9 +2815,8 @@ mod tests {
             read_ts: Some(200),
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             advance_on_first_read: std::sync::atomic::AtomicBool::new(false),
-            check_ts_in_write_stmt: false,
-            read_options: Default::default(),
-            locking: false,
+            settings: Default::default(),
+            locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             statement_lock_failure: Arc::default(),
             bound_buffer: Arc::default(),

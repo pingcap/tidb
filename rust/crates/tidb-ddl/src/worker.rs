@@ -3066,7 +3066,7 @@ mod schema_sync_tests {
             fn validate(
                 &self,
                 _: &CheckConstraintValidation,
-                _: Arc<Mutex<dyn ClusterSnapshot>>,
+                _: Arc<dyn ClusterSnapshot>,
                 buffer: &MutationBuffer,
             ) -> Result<(), DdlPlanError> {
                 (self.0)(buffer);
@@ -4527,7 +4527,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         &self,
         reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
         work: crate::real_tikv_ddl::AddIndexReorgWork<'_>,
-        snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
     ) -> Result<crate::real_tikv_ddl::AddIndexReorgAnswer, LockSqlError> {
         use crate::real_tikv_ddl::{AddIndexReorgAnswer, AddIndexReorgWork};
@@ -4730,7 +4730,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
     fn stage_exchange_partition_check(
         &self,
         plan: &ExchangePartitionValidation,
-        snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
         self.validate_exchange_partition(plan, snapshot, buffer)
@@ -4741,7 +4741,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
     fn stage_foreign_key_check(
         &self,
         plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
-        _snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
         crate::cluster_ddl::foreign_key::check_foreign_key_constrain(self.session_pool.as_ref(), plan)
@@ -4750,7 +4750,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
     fn stage_cache_table_check(
         &self,
         table: &tidb_model::TableInfo,
-        snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        snapshot: Arc<dyn ClusterSnapshot>,
         buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
         let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
@@ -4774,7 +4774,7 @@ impl KvTableIndexBackfiller {
     fn validate_exchange_partition(
         &self,
         plan: &ExchangePartitionValidation,
-        _snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
         crate::cluster_ddl::exchange_partition::check_exchange_partition_record_validation(
@@ -4791,7 +4791,7 @@ impl CheckConstraintValidator for KvTableIndexBackfiller {
     fn validate(
         &self,
         plan: &CheckConstraintValidation,
-        _snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), DdlPlanError> {
         use tidb_hack::GoToLower;

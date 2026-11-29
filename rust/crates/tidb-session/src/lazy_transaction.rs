@@ -632,7 +632,7 @@ impl fmt::Debug for LazySnapshot {
 }
 
 impl ClusterSnapshot for LazySnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
         let mut state = self.state();
         if let Some(opened) = state.opened.as_mut() {
             opened.set_snapshot_read_options(options.clone());
@@ -640,7 +640,7 @@ impl ClusterSnapshot for LazySnapshot {
         state.read_options = Some(options);
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
         let mut state = self.state();
         if let Some(opened) = state.opened.as_mut() {
             opened.set_statement_kv_context(context);
@@ -648,11 +648,11 @@ impl ClusterSnapshot for LazySnapshot {
         state.kv_context = Some(context.clone());
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.state().open()?.stmt_for_update_ts()
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.state()
             .opened
             .as_mut()
@@ -660,7 +660,7 @@ impl ClusterSnapshot for LazySnapshot {
     }
 
     fn lock_keys_for_read(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: LockWaitTime,
         only_if_exists: bool,
@@ -670,16 +670,16 @@ impl ClusterSnapshot for LazySnapshot {
             .lock_keys_for_read(keys, wait, only_if_exists)
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.state().open()?.get(key)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.state().open()?.batch_get(keys)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -688,7 +688,7 @@ impl ClusterSnapshot for LazySnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -696,11 +696,11 @@ impl ClusterSnapshot for LazySnapshot {
         self.state().open()?.scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.state().open()?.get_committed(key)
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.state().open()?.batch_get_committed(keys)
     }
 

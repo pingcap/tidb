@@ -17,14 +17,18 @@ After this plan: a statement's readers share one snapshot and read through `&sel
 - [x] (2026-11-30) S1.1: `KvSnapshot`'s settable options and read cache under one `RwLock` (Go `mu`), `&self` setters (501e51ab2cc).
 - [x] (2026-11-30) S1.2: `KvSnapshot::batch_get` (cache hits counted, `UpdateSnapshotCache` eviction), `get` counts hits, `set_snapshot_timestamp`, `snap_cache_hit_count` / `snap_cache_size` (6fc4f28bef9); `BatchGet` request value shared with `Transaction::batch_get`, as `PointGet` is for get.
 - [x] (2026-11-30) S1.2b: `KvSnapshot::scan` over a `SnapshotScan` request value shared with `Transaction::scan_inner`; client-rust suite 1825 passed (2 known upstream failures).
-- [ ] S1.3: `Transaction` holds `Arc<KvSnapshot>` (client-go `KVTxn.snapshot`): its snapshot fields (snapshot_timestamp, replica read config/adjuster, sample_step, key_only, scan_batch_size, runtime stats, variables, not_fill_cache, isolation_level, task_id, resource group tag/tagger, read timeout, validators, read_replica_scope, read_lock_context, enable_async_batch_get) move into it and the snapshot setters delegate; Buffer's snapshot cache goes (the snapshot's cache holds `ValueEntry`, commit ts included, as Go's `cached map[string]kv.ValueEntry`); the snapshot half of `get` / `batch_get` / `get_with_options` / `scan` reads through it, the union (MemDB first, pipelined tiers) stays in `Transaction`. `Transaction::get_snapshot()` returns the `Arc`. TiDB needs only `get`, `batch_get` and `scan` from it.
-- [ ] S2 (TiDB driver): `TikvTxn`'s snapshot reads (`snapshot_get_at`, `snapshot_batch_get_at`, `snapshot_scan_at`, `prepare_read`) go through the `Arc<KvSnapshot>` with `&self`, as `tikvSnapshot` does.
-- [ ] S3 (TiDB seam): `ClusterSnapshot` reads and setters take `&self`; `ClusterTableStorage.snapshot` is `Arc<dyn ClusterSnapshot>`; the 19 implementors keep any state they mutate under their own lock or atomics, as Go's do. `SwappableSnapshot`'s bind/unbind is the session's statement-scope boundary.
+- [x] (2026-11-30) S1.3: `Transaction` holds `Arc<KvSnapshot>` (client-go `KVTxn.snapshot`); its snapshot fields moved into it and the setters delegate; Buffer's snapshot cache is gone, the snapshot's cache holds `ValueEntry` (commit ts included) (a8edb7a9bb3, 435bacf9dc5, 8ae314e53d4).
+- [x] (2026-11-30) S1.4: one snapshot cache, the `KvSnapshot`'s; transaction reads are its union with the MemDB (31ad2481d4f).
+- [x] (2026-11-30) S1.5/S1.6: `Transaction` reads take `&self`; `UnionStore` (client-go `KVUnionStore`) is the shared read view, `get_union_store()` / `SyncUnionStore` (8e0ab14e9c3, d1c73143308).
+- [x] (2026-11-30) S2 (TiDB driver): `TikvTxn` reads through the union store with `&self` (c34d6732cc9); `TikvSnapshot` (Go `tikvSnapshot`) is the clonable read half every reader shares (044e79027f3).
+- [x] (2026-11-30) S3 (TiDB seam): `ClusterSnapshot: Send + Sync` with `&self` reads and setters; `ClusterTableStorage.snapshot` is `Arc<dyn ClusterSnapshot>`; `SwappableSnapshot` binds under a `RwLock` held only to clone the bound `Arc`; `StatementSnapshot` / `SessionSnapshot` / `MaxTsSnapshot` keep their settings under their own short locks or atomics. `readers_of_one_statement_snapshot_overlap` is the acceptance test.
 - [ ] Each step: client-rust suite in the upstream clone, TiDB scoped gate + replay, push to both remotes, upstream to ngaut/client-rust with the round-trip check.
 
 ## Surprises & Discoveries
 
 - `source_direct_mem_buffer_flush_rotates_the_authoritative_generation` (both cases) fails on pristine client-rust upstream: the test checkpoints a pipelined MemDB.
+- Committed-only reads (`SessionSnapshot::committed_reader`) still open a read-only transaction per read, as before; they now do it outside any shared lock.
+- Moving traced reads onto the union store dropped the client spans until `SyncUnionStore::block_on` ran the read under the caller's span (`with_span_ctx`).
 
 ## Decision Log
 

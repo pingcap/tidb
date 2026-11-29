@@ -358,12 +358,12 @@ use tidb_table::table_from_meta::kv_index;
     }
 
     impl ClusterSnapshot for FixedSnapshot {
-        fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
             Ok(self.data.get(key.as_bytes()).cloned())
         }
 
         fn scan(
-            &mut self,
+            &self,
             start: &Key,
             end: &Key,
             limit: Option<usize>,
@@ -390,11 +390,11 @@ use tidb_table::table_from_meta::kv_index;
     fn cluster_storage() -> (
         ClusterTableStorage,
         MutationBuffer,
-        Arc<Mutex<FixedSnapshot>>,
+        Arc<FixedSnapshot>,
     ) {
-        let snapshot = Arc::new(Mutex::new(FixedSnapshot::default()));
+        let snapshot = Arc::new(FixedSnapshot::default());
         let buffer = MutationBuffer::new();
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
         (
             tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(buffer.clone(), handle),
             buffer,

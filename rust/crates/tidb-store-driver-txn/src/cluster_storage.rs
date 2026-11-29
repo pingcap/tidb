@@ -1034,13 +1034,17 @@ impl TableStorage for MemBufferStorage {
 /// An unbound slot is not an empty table: every read reports a backend error
 /// naming the missing snapshot, so a statement that somehow escapes the
 /// session's bind/unbind pairing fails loudly instead of reading nothing.
+///
+/// A statement boundary (bind, unbind) takes the slot's write lock; a read
+/// takes its read lock only to clone the bound snapshot, then reads without
+/// it, so a statement's readers read at once.
 #[derive(Debug, Default)]
 pub struct SwappableSnapshot {
-    bound: Option<Box<dyn ClusterSnapshot>>,
+    bound: std::sync::RwLock<Option<Arc<dyn ClusterSnapshot>>>,
     /// The session's read-timestamp slot, bound beside this one for a
     /// statement that reads at two timestamps (Go
     /// `GetSnapshotWithStmtReadTS` for its non-locking readers).
-    read_view: Option<Arc<Mutex<SwappableSnapshot>>>,
+    read_view: Option<Arc<SwappableSnapshot>>,
 }
 
 impl SwappableSnapshot {
@@ -1053,16 +1057,16 @@ impl SwappableSnapshot {
     /// An unbound slot whose statements can also bind a read-timestamp view
     /// into `read_view` ([`Self::bind_read_view`]).
     #[must_use]
-    pub fn with_read_view(read_view: Arc<Mutex<SwappableSnapshot>>) -> Self {
-        SwappableSnapshot { bound: None, read_view: Some(read_view) }
+    pub fn with_read_view(read_view: Arc<SwappableSnapshot>) -> Self {
+        SwappableSnapshot { bound: Default::default(), read_view: Some(read_view) }
     }
 
     /// Binds the statement's read-timestamp snapshot into the read view (a
     /// slot without one drops it). [`Self::unbind`] releases it with the
     /// statement's snapshot.
-    pub fn bind_read_view(&mut self, snapshot: Box<dyn ClusterSnapshot>) {
+    pub fn bind_read_view(&self, snapshot: Box<dyn ClusterSnapshot>) {
         if let Some(read_view) = &self.read_view {
-            drop(read_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bind(snapshot));
+            drop(read_view.bind(snapshot));
         }
     }
 
@@ -1070,27 +1074,52 @@ impl SwappableSnapshot {
     ///
     /// A returned `Some` means the previous statement never unbound; the
     /// caller owns finishing it.
-    pub fn bind(&mut self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn ClusterSnapshot>> {
-        self.bound.replace(snapshot)
+    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(Arc::from(snapshot))
+    }
+
+    /// Binds a snapshot an earlier statement unbound back as it was.
+    pub fn bind_shared(&self, snapshot: Arc<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(snapshot)
     }
 
     /// Takes the bound snapshot back, leaving the slot unbound; the read view
     /// is released with it.
-    pub fn unbind(&mut self) -> Option<Box<dyn ClusterSnapshot>> {
+    pub fn unbind(&self) -> Option<Arc<dyn ClusterSnapshot>> {
         if let Some(read_view) = &self.read_view {
-            drop(read_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unbind());
+            drop(read_view.unbind());
         }
-        self.bound.take()
+        self.bound
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Whether a statement's snapshot is currently bound.
     #[must_use]
-    pub const fn is_bound(&self) -> bool {
-        self.bound.is_some()
+    pub fn is_bound(&self) -> bool {
+        self.bound
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
-    fn snapshot(&mut self) -> Result<&mut Box<dyn ClusterSnapshot>, StorageError> {
-        self.bound.as_mut().ok_or_else(|| {
+    /// The bound snapshot, if any.
+    fn bound(&self) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn snapshot(&self) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        self.bound().ok_or_else(|| {
             StorageError::Backend(
                 "no statement snapshot is bound to this session's cluster storage".to_owned(),
             )
@@ -1099,35 +1128,35 @@ impl SwappableSnapshot {
 }
 
 impl ClusterSnapshot for SwappableSnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
-        if let Some(snapshot) = self.bound.as_mut() {
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+        if let Some(snapshot) = self.bound() {
             snapshot.set_snapshot_read_options(options);
         }
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
-        if let Some(snapshot) = self.bound.as_mut() {
+    fn advise_keep_for_update_ts(&self, check_ts: bool) {
+        if let Some(snapshot) = self.bound() {
             snapshot.advise_keep_for_update_ts(check_ts);
         }
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot()?.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
-        if let Some(snapshot) = self.bound.as_mut() {
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+        if let Some(snapshot) = self.bound() {
             snapshot.set_statement_kv_context(context);
         }
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.snapshot()
             .map_or((0, 0), |snapshot| snapshot.point_rpc_counts())
     }
 
     fn lock_keys_for_read(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: tidb_txnkv::transaction::LockWaitTime,
         only_if_exists: bool,
@@ -1137,27 +1166,27 @@ impl ClusterSnapshot for SwappableSnapshot {
     }
 
     fn do_lock_keys(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.snapshot()?.do_lock_keys(keys, wait)
     }
 
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.snapshot()?.prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.snapshot()?.get(key)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.snapshot()?.batch_get(keys)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1166,7 +1195,7 @@ impl ClusterSnapshot for SwappableSnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1174,18 +1203,16 @@ impl ClusterSnapshot for SwappableSnapshot {
         self.snapshot()?.scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.snapshot()?.get_committed(key)
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.snapshot()?.batch_get_committed(keys)
     }
 
     fn start_ts(&self) -> u64 {
-        self.bound
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.start_ts())
+        self.bound().map_or(0, |snapshot| snapshot.start_ts())
     }
 }
 
@@ -1194,39 +1221,37 @@ impl ClusterSnapshot for SwappableSnapshot {
 /// writes. A coprocessor reads exactly this; the transaction's own buffered
 /// rows reach a query only through the `UnionScanExec` above its reader.
 #[derive(Debug)]
-struct CommittedOnlySnapshot(Arc<Mutex<dyn ClusterSnapshot>>);
+struct CommittedOnlySnapshot(Arc<dyn ClusterSnapshot>);
 
 impl CommittedOnlySnapshot {
-    fn inner(&self) -> std::sync::MutexGuard<'_, dyn ClusterSnapshot + 'static> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn inner(&self) -> &dyn ClusterSnapshot {
+        &*self.0
     }
 }
 
 impl ClusterSnapshot for CommittedOnlySnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
         self.inner().set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
+    fn advise_keep_for_update_ts(&self, check_ts: bool) {
         self.inner().advise_keep_for_update_ts(check_ts);
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.inner().stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
         self.inner().set_statement_kv_context(context);
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.inner().point_rpc_counts()
     }
 
     fn lock_keys_for_read(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: tidb_txnkv::transaction::LockWaitTime,
         only_if_exists: bool,
@@ -1235,27 +1260,27 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
     }
 
     fn do_lock_keys(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.inner().do_lock_keys(keys, wait)
     }
 
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.inner().prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner().get_committed(key)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.inner().batch_get_committed(keys)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1264,7 +1289,7 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1272,11 +1297,11 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
         self.inner().scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner().get_committed(key)
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.inner().batch_get_committed(keys)
     }
 
@@ -1307,28 +1332,28 @@ impl CacheTableSnapshot {
 }
 
 impl ClusterSnapshot for CacheTableSnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
         self.snapshot.set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
+    fn advise_keep_for_update_ts(&self, check_ts: bool) {
         self.snapshot.advise_keep_for_update_ts(check_ts);
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
         self.snapshot.set_statement_kv_context(context);
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.snapshot.point_rpc_counts()
     }
 
     fn lock_keys_for_read(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: tidb_txnkv::transaction::LockWaitTime,
         only_if_exists: bool,
@@ -1337,27 +1362,27 @@ impl ClusterSnapshot for CacheTableSnapshot {
     }
 
     fn do_lock_keys(
-        &mut self,
+        &self,
         keys: &[Key],
         wait: tidb_txnkv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.snapshot.do_lock_keys(keys, wait)
     }
 
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.snapshot.prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.get_cached(key))
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         Ok(self.batch_get_cached(keys))
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1366,7 +1391,7 @@ impl ClusterSnapshot for CacheTableSnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1374,11 +1399,11 @@ impl ClusterSnapshot for CacheTableSnapshot {
         self.snapshot.scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.get_cached(key))
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         Ok(self.batch_get_cached(keys))
     }
 
@@ -1394,7 +1419,7 @@ impl ClusterSnapshot for CacheTableSnapshot {
 #[derive(Clone, Debug)]
 pub struct ClusterTableStorage {
     buffer: MutationBuffer,
-    snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+    snapshot: Arc<dyn ClusterSnapshot>,
     /// Whether THIS table handle was truncated (see [`Self::check_usable`]).
     ///
     /// Deliberately a plain `bool` and not shared: the buffer and the snapshot
@@ -1416,13 +1441,13 @@ pub struct ClusterTableStorage {
     /// The session's read-timestamp slot (Go `GetSnapshotWithStmtReadTS`),
     /// bound for a statement whose locking readers read at the for-update
     /// timestamp while its other readers read at the statement's read one.
-    read_view_slot: Option<Arc<Mutex<SwappableSnapshot>>>,
+    read_view_slot: Option<Arc<SwappableSnapshot>>,
 }
 
 impl ClusterTableStorage {
     /// Binds one session buffer to one statement snapshot.
     #[must_use]
-    pub fn new(buffer: MutationBuffer, snapshot: Arc<Mutex<dyn ClusterSnapshot>>) -> Self {
+    pub fn new(buffer: MutationBuffer, snapshot: Arc<dyn ClusterSnapshot>) -> Self {
         ClusterTableStorage {
             buffer,
             snapshot,
@@ -1437,7 +1462,7 @@ impl ClusterTableStorage {
     /// The session's read-timestamp slot, which [`TableStorage::statement_read_view`]
     /// reads through while a statement has it bound.
     #[must_use]
-    pub fn with_read_view_slot(mut self, slot: Arc<Mutex<SwappableSnapshot>>) -> Self {
+    pub fn with_read_view_slot(mut self, slot: Arc<SwappableSnapshot>) -> Self {
         self.read_view_slot = Some(slot);
         self
     }
@@ -1448,9 +1473,7 @@ impl ClusterTableStorage {
     pub fn snapshot_only(&self) -> Self {
         Self {
             buffer: MutationBuffer::new(),
-            snapshot: Arc::new(Mutex::new(CommittedOnlySnapshot(Arc::clone(
-                &self.snapshot,
-            )))),
+            snapshot: Arc::new(CommittedOnlySnapshot(Arc::clone(&self.snapshot))),
             ..self.clone()
         }
     }
@@ -1460,10 +1483,10 @@ impl ClusterTableStorage {
     #[must_use]
     pub fn with_cache_table_snapshot(&self, cache: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>) -> Self {
         Self {
-            snapshot: Arc::new(Mutex::new(CacheTableSnapshot {
+            snapshot: Arc::new(CacheTableSnapshot {
                 snapshot: CommittedOnlySnapshot(Arc::clone(&self.snapshot)),
                 cache,
-            })),
+            }),
             ..self.clone()
         }
     }
@@ -1514,10 +1537,7 @@ impl ClusterTableStorage {
     }
 
     fn snapshot_get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(key)
+        self.snapshot.get(key)
     }
 }
 
@@ -1544,22 +1564,19 @@ impl TableStorage for ClusterTableStorage {
 
     fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
         self.snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+
             .set_snapshot_read_options(options);
     }
 
     fn advise_keep_for_update_ts(&self, check_ts: bool) {
         self.snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+
             .advise_keep_for_update_ts(check_ts);
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+
             .stmt_for_update_ts()
     }
 
@@ -1595,8 +1612,6 @@ impl TableStorage for ClusterTableStorage {
 
     fn point_rpc_counts(&mut self) -> (u64, u64) {
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .point_rpc_counts()
     }
 
@@ -1613,8 +1628,6 @@ impl TableStorage for ClusterTableStorage {
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .lock_keys_for_read(keys, wait, only_if_exists)
     }
 
@@ -1625,8 +1638,6 @@ impl TableStorage for ClusterTableStorage {
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .do_lock_keys(keys, wait)
     }
 
@@ -1704,8 +1715,6 @@ impl TableStorage for ClusterTableStorage {
         if !missing.is_empty() {
             let snapshot_values = self
                 .snapshot
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
                 .batch_get(&missing)?;
             for (key, value) in snapshot_values {
                 values.insert(Key::from_bytes(key), value);
@@ -1805,8 +1814,6 @@ impl TableStorage for ClusterTableStorage {
         }
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .scan(start, end, Some(1))
             .map(|pairs| {
                 pairs
@@ -1824,8 +1831,6 @@ impl TableStorage for ClusterTableStorage {
         self.check_usable()?;
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .scan_committed(start, upper_bound, Some(1))
             .map(|pairs| {
                 pairs
@@ -1845,8 +1850,6 @@ impl TableStorage for ClusterTableStorage {
 
     fn start_ts(&self) -> u64 {
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .start_ts()
     }
 
@@ -1884,11 +1887,11 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn snapshot_reader_at(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
-        let mut slot = SwappableSnapshot::new();
+        let slot = SwappableSnapshot::new();
         drop(slot.bind(snapshot));
         Some(Box::new(Self {
             buffer: MutationBuffer::new(),
-            snapshot: Arc::new(Mutex::new(slot)) as Arc<Mutex<dyn ClusterSnapshot>>,
+            snapshot: Arc::new(slot) as Arc<dyn ClusterSnapshot>,
             read_view_slot: None,
             ..self.clone()
         }))
@@ -1896,11 +1899,11 @@ impl TableStorage for ClusterTableStorage {
 
     fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
         let slot = self.read_view_slot.as_ref()?;
-        if !slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_bound() {
+        if !slot.is_bound() {
             return None;
         }
         Some(Box::new(Self {
-            snapshot: Arc::clone(slot) as Arc<Mutex<dyn ClusterSnapshot>>,
+            snapshot: Arc::clone(slot) as Arc<dyn ClusterSnapshot>,
             read_view_slot: None,
             ..self.clone()
         }))
@@ -1937,7 +1940,7 @@ const SNAPSHOT_BATCH: usize = 256;
 /// in key order.
 #[derive(Debug)]
 struct MergedIterator {
-    snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+    snapshot: Arc<dyn ClusterSnapshot>,
     /// Where the next refill starts, or `None` once the snapshot half of the
     /// range is drained.
     cursor: Option<Key>,
@@ -1958,7 +1961,7 @@ impl MergedIterator {
     /// Opens the cursor on the first merged pair of `[start, end)`, reading
     /// one snapshot batch to find it.
     fn open(
-        snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        snapshot: Arc<dyn ClusterSnapshot>,
         start: Key,
         end: Key,
         staged: Vec<(Key, Option<Vec<u8>>)>,
@@ -1993,8 +1996,6 @@ impl MergedIterator {
         }
         let pairs = self
             .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .scan(&start, &self.end, Some(SNAPSHOT_BATCH))?;
         // A short batch is the end of the range; a full one may not be, so the
         // next refill resumes at the smallest key this batch cannot have
@@ -2092,6 +2093,62 @@ impl StorageIterator for MergedIterator {
 mod tests {
     use super::*;
     use crate::cluster_storage_test_util::*;
+
+    /// A snapshot whose point reads each wait, up to a deadline, until
+    /// `readers` reads are inside it at once.
+    #[derive(Debug)]
+    struct RendezvousSnapshot {
+        inside: Mutex<usize>,
+        arrived: std::sync::Condvar,
+        readers: usize,
+    }
+
+    impl ClusterSnapshot for RendezvousSnapshot {
+        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+            let mut inside = self.inside.lock().unwrap();
+            *inside += 1;
+            self.arrived.notify_all();
+            let (inside, timeout) = self
+                .arrived
+                .wait_timeout_while(inside, std::time::Duration::from_secs(10), |inside| {
+                    *inside < self.readers
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "{} of {} readers met", *inside, self.readers);
+            Ok(Some(key.as_bytes().to_vec()))
+        }
+
+        fn scan(
+            &self,
+            _start: &Key,
+            _end: &Key,
+            _limit: Option<usize>,
+        ) -> Result<SnapshotPairs, StorageError> {
+            Ok(SnapshotPairs::new())
+        }
+    }
+
+    /// Go executor workers read one statement's `KVSnapshot` concurrently
+    /// (`KVSnapshot.Get` holds `mu` only to copy its options): two readers
+    /// of one statement's storage are inside the snapshot read at once.
+    #[test]
+    fn readers_of_one_statement_snapshot_overlap() {
+        let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(RendezvousSnapshot {
+            inside: Mutex::new(0),
+            arrived: std::sync::Condvar::new(),
+            readers: 2,
+        });
+        let storage = ClusterTableStorage::new(MutationBuffer::new(), snapshot);
+        let readers = (0..2u8)
+            .map(|reader| {
+                let mut storage = storage.clone();
+                std::thread::spawn(move || storage.get(&key(&[reader])))
+            })
+            .collect::<Vec<_>>();
+        for (reader, handle) in readers.into_iter().enumerate() {
+            assert_eq!(handle.join().unwrap().unwrap(), vec![reader as u8]);
+        }
+    }
 
     #[test]
     fn statement_locks_inspect_native_writes_even_when_values_are_equal() {
@@ -2556,8 +2613,8 @@ mod tests {
 
     #[test]
     fn a_rebound_slot_serves_the_new_statements_snapshot() {
-        let slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&slot) as _;
+        let slot = Arc::new(SwappableSnapshot::new());
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
         let mut store = ClusterTableStorage::new(MutationBuffer::new(), handle);
         // An unbound slot is a loud error, never an empty table.
         assert!(matches!(
@@ -2569,24 +2626,22 @@ mod tests {
             data: [(b"a".to_vec(), b"first".to_vec())].into_iter().collect(),
             ..MockSnapshot::default()
         };
-        assert!(slot.lock().unwrap().bind(Box::new(first)).is_none());
+        assert!(slot.bind(Box::new(SharedMockSnapshot::new(first))).is_none());
         assert_eq!(store.get(&key(b"a")).unwrap(), b"first".to_vec());
 
         // The next statement's snapshot replaces it without touching the
         // table, which is the whole point of the slot.
         let previous = slot
-            .lock()
-            .unwrap()
-            .bind(Box::new(MockSnapshot {
+            .bind(Box::new(SharedMockSnapshot::new(MockSnapshot {
                 data: [(b"a".to_vec(), b"second".to_vec())].into_iter().collect(),
                 ..MockSnapshot::default()
-            }))
+            })))
             .expect("the first snapshot is still bound");
         drop(previous);
         assert_eq!(store.get(&key(b"a")).unwrap(), b"second".to_vec());
 
-        assert!(slot.lock().unwrap().unbind().is_some());
-        assert!(!slot.lock().unwrap().is_bound());
+        assert!(slot.unbind().is_some());
+        assert!(!slot.is_bound());
         assert!(matches!(
             store.get(&key(b"a")),
             Err(StorageError::Backend(_))
@@ -2651,10 +2706,10 @@ mod tests {
         rows: usize,
     ) -> (
         ClusterTableStorage,
-        Arc<Mutex<MockSnapshot>>,
+        Arc<SharedMockSnapshot>,
         MutationBuffer,
     ) {
-        let snapshot = Arc::new(Mutex::new(MockSnapshot {
+        let snapshot = Arc::new(SharedMockSnapshot::new(MockSnapshot {
             data: (0..rows)
                 .map(|index| (row_key(index), format!("snap{index}").into_bytes()))
                 .collect(),
@@ -2673,7 +2728,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
         (
             ClusterTableStorage::new(buffer.clone(), handle),
             snapshot,
