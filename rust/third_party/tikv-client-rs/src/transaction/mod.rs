@@ -29,7 +29,7 @@ pub use snapshot_stats::{PointReadScanDetail, PointResponseStats};
 pub use sync_client::SyncTransactionClient;
 pub use sync_snapshot::SyncSnapshot;
 pub use sync_snapshot::SyncSnapshotIterator;
-pub use sync_transaction::SyncTransaction;
+pub use sync_transaction::{SyncKvSnapshot, SyncTransaction};
 pub use transaction::BinlogExecutor;
 pub use transaction::BinlogWriteResult;
 pub use transaction::CheckLevel;

@@ -568,6 +568,34 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         self.write_mu().enable_async_batch_get = enabled;
     }
 
+    /// The replica read a request for `item_count` items uses, after the
+    /// adjuster's say.
+    pub(crate) fn replica_read_config_for_items(&self, item_count: usize) -> ReplicaReadConfig {
+        let mu = self.read_mu();
+        let mut config = mu.replica_read_config.clone();
+        if config.read_type.is_follower_read() {
+            if let Some(adjuster) = &mu.replica_read_adjuster {
+                config.apply_adjustment(adjuster(item_count));
+            }
+        }
+        config
+    }
+
+    /// The replica read the snapshot's requests use.
+    pub fn replica_read_config(&self) -> ReplicaReadConfig {
+        self.read_mu().replica_read_config.clone()
+    }
+
+    /// See [`crate::Transaction::snapshot_read_timeout`].
+    pub fn read_timeout(&self) -> Option<Duration> {
+        self.read_mu().read_timeout
+    }
+
+    /// The scanner batch size (client-go `KVSnapshot.scanBatchSize`).
+    pub fn scan_batch_size(&self) -> u32 {
+        self.read_mu().scan_batch_size
+    }
+
     /// The snapshot's version.
     pub fn timestamp(&self) -> Timestamp {
         self.read_mu().timestamp.clone()

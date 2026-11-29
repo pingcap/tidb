@@ -26,6 +26,14 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
         Self { inner, runtime }
     }
 
+    /// client-go `KVTxn.GetSnapshot`, blocking on this wrapper's runtime.
+    pub fn get_snapshot(&self) -> SyncKvSnapshot<PdC> {
+        SyncKvSnapshot {
+            snapshot: Arc::clone(self.inner.get_snapshot()),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
     /// Borrows the underlying transaction for immutable buffer inspection.
     pub fn inner(&self) -> &Transaction<PdC> {
         &self.inner
@@ -201,5 +209,43 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
     /// Send a heart beat message to keep the transaction alive.
     pub fn send_heart_beat(&mut self) -> Result<u64> {
         safe_block_on(&self.runtime, self.inner.send_heart_beat())
+    }
+}
+
+/// A transaction's [`crate::KvSnapshot`] with blocking reads: client-go's
+/// `KVSnapshot` is natively synchronous, and its readers share it.
+pub struct SyncKvSnapshot<PdC: PdClient = PdRpcClient> {
+    snapshot: Arc<crate::KvSnapshot<PdC>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl<PdC: PdClient> Clone for SyncKvSnapshot<PdC> {
+    fn clone(&self) -> Self {
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+}
+
+impl<PdC: PdClient> SyncKvSnapshot<PdC> {
+    /// The snapshot, for its settings.
+    pub fn inner(&self) -> &Arc<crate::KvSnapshot<PdC>> {
+        &self.snapshot
+    }
+
+    /// client-go `KVSnapshot.Get`.
+    pub fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
+        safe_block_on(&self.runtime, self.snapshot.get(key))
+    }
+
+    /// client-go `KVSnapshot.BatchGet`.
+    pub fn batch_get(&self, keys: impl IntoIterator<Item = impl Into<Key>>) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.snapshot.batch_get(keys))
+    }
+
+    /// client-go `KVSnapshot.Iter` / `IterReverse` drained to `limit`.
+    pub fn scan(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.snapshot.scan(range, limit, reverse))
     }
 }

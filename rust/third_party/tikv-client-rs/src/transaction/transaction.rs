@@ -1151,7 +1151,47 @@ impl<PdC: PdClient> PointGet<PdC> {
     pub(crate) fn run(self, key: Key) -> impl Future<Output = Result<Option<Value>>> + Send {
         async move {
             let snapshot_version = self.timestamp.version();
+            let visibility_validator = self.visibility_validator.clone();
+            let responses = Box::pin(self.send(key, false)).await;
+            let value = DefaultProcessor
+                .process(responses.and_then(|responses| CollectSingle.merge(responses)))?;
+            if let Some(validator) = visibility_validator {
+                validator.check_visibility(snapshot_version).await?;
+            }
+            Ok(value)
+        }
+    }
+
+    /// client-go `KVSnapshot.get` with `GetOption`s: the entry, with TiKV's
+    /// commit timestamp when `need_commit_ts`.
+    pub(crate) fn run_entry(
+        self,
+        key: Key,
+        need_commit_ts: bool,
+    ) -> impl Future<Output = Result<Option<ValueEntry>>> + Send {
+        async move {
+            let snapshot_version = self.timestamp.version();
+            let visibility_validator = self.visibility_validator.clone();
+            let response = CollectSingle.merge(Box::pin(self.send(key, need_commit_ts)).await?)?;
+            if let Some(validator) = visibility_validator {
+                validator.check_visibility(snapshot_version).await?;
+            }
+            Ok((!response.not_found && !response.value.is_empty())
+                .then(|| ValueEntry::new(response.value, response.commit_ts)))
+        }
+    }
+
+    /// Builds the Get and sends it once: client-go `KVSnapshot.get` sends the
+    /// one request it built, on itself.
+    async fn send(
+        self,
+        key: Key,
+        need_commit_ts: bool,
+    ) -> Result<Vec<Result<kvrpcpb::GetResponse>>> {
+        {
+            let snapshot_version = self.timestamp.version();
             let mut request = new_get_request(key, self.timestamp.clone());
+            request.need_commit_ts = need_commit_ts;
             let resource_group_tag = apply_snapshot_resource_group_tag(
                 &mut request,
                 self.resource_group_tag.as_ref(),
@@ -1201,17 +1241,9 @@ impl<PdC: PdClient> PointGet<PdC> {
                 self.variables,
             )
             .plan();
-            // client-go `KVSnapshot.get` sends the one request it built: the
-            // plan runs once, on itself, and its one response is the value.
             // Boxed: inline, the request's state would be moved with every
             // future around the Get.
-            let responses = Box::pin(plan.execute_once()).await;
-            let value = DefaultProcessor
-                .process(responses.and_then(|responses| CollectSingle.merge(responses)))?;
-            if let Some(validator) = self.visibility_validator {
-                validator.check_visibility(snapshot_version).await?;
-            }
-            Ok(value)
+            Box::pin(plan.execute_once()).await
         }
     }
 }
@@ -1507,6 +1539,92 @@ pub(crate) struct BatchGet<PdC: PdClient> {
 }
 
 impl<PdC: PdClient> BatchGet<PdC> {
+    /// client-go `KVSnapshot.BatchGet` with `GetOption`s: the entries that
+    /// exist, physical keys, with TiKV's commit timestamps when
+    /// `need_commit_ts` (each one checked present).
+    pub(crate) async fn run_entries(
+        self,
+        keys: Vec<Key>,
+        need_commit_ts: bool,
+    ) -> Result<BTreeMap<Key, ValueEntry>> {
+        let _timer = crate::stats::snapshot_command_timer("batch_get", self.internal);
+        let settings = self.settings;
+        let snapshot_version = settings.timestamp.version();
+        let keyspace = settings.keyspace;
+        let stale_read = settings.replica_read_config.stale_read;
+        let mut request = new_batch_get_request(keys.into_iter(), settings.timestamp.clone());
+        request.need_commit_ts = need_commit_ts;
+        let resource_group_tag = apply_snapshot_resource_group_tag(
+            &mut request,
+            settings.resource_group_tag.as_ref(),
+            settings.transaction_resource_group_tagger.as_ref(),
+            settings.resource_group_tagger.as_ref(),
+            SnapshotRequestType::BatchGet,
+        );
+        let plan = plan_with_keyspace_name(
+            settings.rpc,
+            keyspace,
+            settings.keyspace_name.as_deref(),
+            settings.rpc_interceptor,
+            settings.resource_group_name.as_deref(),
+            settings.resource_control,
+            settings.ru_details,
+            settings.replica_read_config,
+            request,
+        )
+        .snapshot_replica_read_adjuster(self.replica_read_adjuster)
+        .request_source(settings.request_source)
+        .priority(settings.priority)
+        .not_fill_cache(settings.not_fill_cache)
+        .isolation_level(settings.isolation_level)
+        .task_id(settings.task_id)
+        .resource_group_tag(resource_group_tag)
+        .snapshot_read_timeout(settings.read_timeout, SNAPSHOT_READ_TIMEOUT_MEDIUM)
+        .validate_read_timestamp(
+            settings.read_timestamp_validator,
+            snapshot_version,
+            stale_read,
+            settings.read_replica_scope,
+        )
+        .resolve_lock_for_read(
+            settings.timestamp,
+            settings.lock_backoff,
+            keyspace,
+            settings.read_lock_context,
+            settings.lock_resolver_context,
+            settings.runtime_stats.clone(),
+            settings.variables.clone(),
+        )
+        .retry_multi_region_with_snapshot_stats(
+            self.region_backoff,
+            settings.runtime_stats.clone(),
+            settings.variables,
+        )
+        .observe_snapshot_regions(self.internal)
+        .async_batch_get_metrics(self.enable_async_batch_get)
+        .plan();
+        let responses = plan.execute().await?;
+        if let Some(validator) = settings.visibility_validator {
+            validator.check_visibility(snapshot_version).await?;
+        }
+        let responses = responses.into_iter().collect::<Result<Vec<_>>>()?;
+        let entries: BTreeMap<_, _> = responses
+            .into_iter()
+            .flat_map(|response| response.pairs)
+            .filter(|pair| !pair.value.is_empty())
+            .map(|pair| {
+                (
+                    Key::from(pair.key).encode_keyspace(keyspace, KeyMode::Txn),
+                    ValueEntry::new(pair.value, pair.commit_ts),
+                )
+            })
+            .collect();
+        for entry in entries.values() {
+            ensure_snapshot_commit_ts(need_commit_ts, Some(entry))?;
+        }
+        Ok(entries)
+    }
+
     /// Sends the BatchGet for the physical `keys` and returns the pairs that
     /// exist, with physical keys.
     pub(crate) async fn run(self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
@@ -1714,7 +1832,6 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// Read version owned by the transaction's snapshot. client-go keeps this
     /// independently as `KVSnapshot.version`, and `SetSnapshotTS` must not
     /// change the transaction start timestamp.
-    snapshot_timestamp: Timestamp,
     buffer: Buffer,
     rpc: Arc<PdC>,
     options: TransactionOptions,
@@ -1727,7 +1844,6 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     rpc_interceptor: Option<RpcInterceptorChain>,
     resource_group_name: Option<String>,
     /// Snapshot-only override; transaction writes retain their own group.
-    snapshot_resource_group_name: Option<String>,
     resource_control: Option<ResourceGroupControllerHandle>,
     ru_details: Option<Arc<crate::RuDetails>>,
     /// client-go `ctx.Value(util.ExecDetailsKey)` for this transaction's
@@ -1738,48 +1854,30 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     caller_context: Option<crate::trace::TraceContext>,
     /// Snapshot-only callers may replace this with source replica-read
     /// settings; ordinary transactions retain direct leader reads.
-    replica_read_config: ReplicaReadConfig,
     /// Source `KVSnapshot.replicaReadAdjuster`, retained independently from
     /// the stable selection settings because it runs per get/batch-get.
-    replica_read_adjuster: Option<ReplicaReadAdjuster>,
     /// Number of keys TiKV skips after each scan result. Zero disables
     /// sampling, matching client-go `KVSnapshot.sampleStep`.
-    sample_step: u32,
     /// Forces TiKV scan requests to return keys without values, matching
     /// client-go `KVSnapshot.keyOnly`.
-    snapshot_key_only: bool,
     /// Maximum number of pairs requested by one snapshot scan RPC. The
     /// caller's scan limit remains the overall result limit.
-    snapshot_scan_batch_size: u32,
     /// Optional source-compatible collector for physical snapshot read RPCs.
-    snapshot_runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
     /// Source `KVSnapshot.vars`, retained by snapshot retry owners.
-    snapshot_variables: Arc<Variables>,
     /// Enables client-go's pipelined BufferBatchGet tier for this snapshot.
     snapshot_pipelined: bool,
     /// Selects client-go's async callback BatchGet accounting path. Both
     /// source paths dispatch all initial region batches concurrently.
-    enable_async_batch_get: bool,
     /// Snapshot-only request-context settings retained through physical read
     /// retries, matching client-go `KVSnapshot`.
-    not_fill_cache: bool,
-    isolation_level: kvrpcpb::IsolationLevel,
-    task_id: u64,
-    resource_group_tag: Option<Vec<u8>>,
-    resource_group_tagger: Option<SnapshotResourceGroupTagger>,
-    transaction_resource_group_tagger: Option<TransactionResourceGroupTagger>,
-    snapshot_read_timeout: Option<Duration>,
     /// Client-go validates each physical snapshot read timestamp before it is
     /// sent. Directly constructed transactions intentionally retain no
     /// validator; transaction clients provide the PD-backed implementation.
-    read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
     /// Source `kvstore.CheckVisibility` dependency. The snapshot owns the
     /// post-response call sites; the root store owns the GC safe-point state.
-    snapshot_visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
     /// Source `KVSnapshot.readReplicaScope`, used by Get and BatchGet
     /// timestamp validation. Scanner requests retain client-go's global
     /// default because the source scanner does not copy this field.
-    read_replica_scope: String,
     /// client-go keeps resolved/committed transaction IDs on each snapshot;
     /// they must not leak across transactions with different read timestamps.
     read_lock_context: ReadLockContext,
@@ -1902,7 +2000,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         let mut transaction = Transaction {
             status: Arc::new(AtomicU8::new(status as u8)),
             timestamp: timestamp.clone(),
-            snapshot_timestamp: timestamp,
             buffer: Buffer::new_with_keyspace(options.is_pessimistic(), keyspace),
             rpc,
             options,
@@ -1912,30 +2009,11 @@ impl<PdC: PdClient> Transaction<PdC> {
             keyspace_name,
             rpc_interceptor: None,
             resource_group_name: None,
-            snapshot_resource_group_name: None,
             resource_control: None,
             ru_details: None,
             exec_details: None,
             caller_context: None,
-            replica_read_config: ReplicaReadConfig::default(),
-            replica_read_adjuster: None,
-            sample_step: 0,
-            snapshot_key_only: false,
-            snapshot_scan_batch_size: DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE,
-            snapshot_runtime_stats: None,
-            snapshot_variables: DEFAULT_VARIABLES.clone(),
             snapshot_pipelined: false,
-            enable_async_batch_get: false,
-            not_fill_cache: false,
-            isolation_level: kvrpcpb::IsolationLevel::Si,
-            task_id: 0,
-            resource_group_tag: None,
-            resource_group_tagger: None,
-            transaction_resource_group_tagger: None,
-            snapshot_read_timeout: None,
-            read_timestamp_validator: None,
-            snapshot_visibility_validator: None,
-            read_replica_scope: String::new(),
             read_lock_context,
             lock_resolver_context: ResolveLocksContext::default(),
             is_heartbeat_started: Arc::new(atomic::AtomicBool::new(false)),
@@ -1971,22 +2049,20 @@ impl<PdC: PdClient> Transaction<PdC> {
             .resource_group_option(self.resource_group_name.as_deref())
             .resource_control_option(self.resource_control.clone())
             .ru_details_option(self.ru_details.clone())
-            .replica_read(self.replica_read_config.clone())
+            .replica_read(self.snapshot.replica_read_config())
     }
 
     /// Configure replica selection for reads through this transaction's
     /// snapshot. This is the direct Rust counterpart of configuring the value
     /// returned by client-go `KVTxn.GetSnapshot`.
     pub fn set_replica_read_config(&mut self, config: ReplicaReadConfig) {
-        self.replica_read_config = config;
-        self.snapshot.set_replica_read_config(self.replica_read_config.clone());
+        self.snapshot.set_replica_read_config(config);
     }
 
     /// Select client-go's asynchronous BatchGet response handling for future reads.
     /// Embedded store owners may refresh this from their published configuration.
     pub fn set_enable_async_batch_get(&mut self, enabled: bool) {
-        self.enable_async_batch_get = enabled;
-        self.snapshot.set_enable_async_batch_get(self.enable_async_batch_get);
+        self.snapshot.set_enable_async_batch_get(enabled);
     }
 
     /// Set the replica-read type for this transaction's snapshot.
@@ -2017,15 +2093,8 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// the transaction start timestamp, and discard retry hints that were
     /// valid only for the previous read version.
     pub fn set_snapshot_timestamp(&mut self, timestamp: Timestamp) {
-        let version = timestamp.version();
-        assert!(
-            version < i64::MAX as u64 || version == u64::MAX,
-            "try to get snapshot with a large ts {version}"
-        );
-        self.snapshot_timestamp = timestamp;
+        self.snapshot.set_snapshot_timestamp(timestamp);
         self.buffer.clear_cached_reads();
-        self.read_lock_context.clear_resolved();
-        self.snapshot.set_snapshot_timestamp(self.snapshot_timestamp.clone());
     }
 
     /// Return the number of reads served from the transaction snapshot cache.
@@ -2053,7 +2122,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: impl IntoIterator<Item = Key>,
         values: BTreeMap<Key, ValueEntry>,
     ) {
-        if self.snapshot_timestamp.version() == u64::MAX {
+        if self.snapshot.timestamp().version() == u64::MAX {
             return;
         }
         let keys: Vec<_> = keys
@@ -2077,69 +2146,56 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     /// Mark reads through this transaction's snapshot as stale reads.
     pub fn set_stale_read(&mut self, stale_read: bool) {
-        self.replica_read_config.stale_read = stale_read;
-        self.snapshot.set_replica_read_config(self.replica_read_config.clone());
+        self.snapshot.set_stale_read(stale_read);
     }
 
     /// Replace store-label constraints for this transaction's snapshot.
     pub fn set_match_store_labels(&mut self, labels: Vec<crate::proto::metapb::StoreLabel>) {
-        self.replica_read_config.labels = labels;
-        self.snapshot.set_replica_read_config(self.replica_read_config.clone());
+        self.snapshot.set_match_store_labels(labels);
     }
 
     /// Set the busy-store threshold used by load-based replica reads.
     pub fn set_load_based_replica_read_threshold(&mut self, busy_threshold: Duration) {
-        self.replica_read_config.busy_threshold_ms = u32::try_from(busy_threshold.as_millis())
-            .ok()
-            .filter(|threshold| *threshold != 0)
-            .unwrap_or_default();
-        self.snapshot.set_replica_read_config(self.replica_read_config.clone());
+        self.snapshot.set_load_based_replica_read_threshold(busy_threshold);
     }
 
     /// Set the per-request replica-read adjustment callback.
     pub fn set_replica_read_adjuster(&mut self, adjuster: ReplicaReadAdjuster) {
-        self.replica_read_adjuster = Some(adjuster);
-        if let Some(adjuster) = &self.replica_read_adjuster {
-            self.snapshot.set_replica_read_adjuster(Arc::clone(adjuster));
-        }
+        self.snapshot.set_replica_read_adjuster(adjuster);
     }
 
     /// Set TiKV's scan sampling step for this transaction's snapshot.
     pub fn set_sample_step(&mut self, sample_step: u32) {
-        self.sample_step = sample_step;
-        self.snapshot.set_sample_step(self.sample_step);
+        self.snapshot.set_sample_step(sample_step);
     }
 
     /// Return keys without values from subsequent transaction snapshot scans.
     pub fn set_snapshot_key_only(&mut self, key_only: bool) {
-        self.snapshot_key_only = key_only;
-        self.snapshot.set_key_only(self.snapshot_key_only);
+        self.snapshot.set_key_only(key_only);
     }
 
     /// Set the physical scanner batch size for this transaction's snapshot.
     pub fn set_snapshot_scan_batch_size(&mut self, batch_size: u32) {
-        self.snapshot_scan_batch_size = batch_size;
-        self.snapshot.set_scan_batch_size(self.snapshot_scan_batch_size);
+        self.snapshot.set_scan_batch_size(batch_size);
     }
 
     pub(crate) fn snapshot_scan_batch_size(&self) -> u32 {
-        if self.snapshot_scan_batch_size <= 1 {
+        let batch_size = self.snapshot.scan_batch_size();
+        if batch_size <= 1 {
             DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE
         } else {
-            self.snapshot_scan_batch_size
+            batch_size
         }
     }
 
     /// Attach runtime statistics to this transaction's snapshot requests.
     pub fn set_snapshot_runtime_stats(&mut self, stats: Option<Arc<SnapshotRuntimeStats>>) {
-        self.snapshot_runtime_stats = stats;
-        self.snapshot.set_snapshot_runtime_stats(self.snapshot_runtime_stats.clone());
+        self.snapshot.set_snapshot_runtime_stats(stats);
     }
 
     /// Set retry variables only for this transaction's snapshot reads.
     pub fn set_snapshot_variables(&mut self, variables: Arc<Variables>) {
-        self.snapshot_variables = variables;
-        self.snapshot.set_snapshot_variables(self.snapshot_variables.clone());
+        self.snapshot.set_snapshot_variables(variables);
     }
 
     /// Source pipelined snapshots must read through locks flushed by their
@@ -2151,26 +2207,22 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     /// Control TiKV cache population for this transaction's snapshot reads.
     pub fn set_not_fill_cache(&mut self, not_fill_cache: bool) {
-        self.not_fill_cache = not_fill_cache;
-        self.snapshot.set_not_fill_cache(self.not_fill_cache);
+        self.snapshot.set_not_fill_cache(not_fill_cache);
     }
 
     /// Set the isolation level for this transaction's snapshot reads.
     pub fn set_isolation_level(&mut self, isolation_level: kvrpcpb::IsolationLevel) {
-        self.isolation_level = isolation_level;
-        self.snapshot.set_isolation_level(self.isolation_level);
+        self.snapshot.set_isolation_level(isolation_level);
     }
 
     /// Set TiKV's scheduling task ID for this transaction's snapshot reads.
     pub fn set_task_id(&mut self, task_id: u64) {
-        self.task_id = task_id;
-        self.snapshot.set_task_id(self.task_id);
+        self.snapshot.set_task_id(task_id);
     }
 
     pub fn set_resource_group_tag(&mut self, resource_group_tag: Option<Vec<u8>>) {
         self.commit_settings.resource_group_tag = resource_group_tag.clone();
-        self.resource_group_tag = resource_group_tag;
-        self.snapshot.set_resource_group_tag(self.resource_group_tag.clone());
+        self.snapshot.set_resource_group_tag(resource_group_tag);
     }
 
     /// Set the snapshot-only resource-group tagger.
@@ -2178,8 +2230,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         &mut self,
         resource_group_tagger: Option<SnapshotResourceGroupTagger>,
     ) {
-        self.resource_group_tagger = resource_group_tagger;
-        self.snapshot.set_snapshot_resource_group_tagger(self.resource_group_tagger.clone());
+        self.snapshot.set_snapshot_resource_group_tagger(resource_group_tagger);
     }
 
     /// Set client-go's request-aware resource-group tagger for both reads and
@@ -2189,10 +2240,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         &mut self,
         resource_group_tagger: Option<TransactionResourceGroupTagger>,
     ) {
-        self.transaction_resource_group_tagger = resource_group_tagger.clone();
+        self.snapshot.set_resource_group_tagger(resource_group_tagger.clone());
         self.commit_settings.resource_group_tagger = resource_group_tagger;
         self.configure_pipelined_memdb();
-        self.snapshot.set_resource_group_tagger(self.transaction_resource_group_tagger.clone());
     }
 
     pub fn set_transaction_resource_group_tagger(
@@ -2206,37 +2256,29 @@ impl<PdC: PdClient> Transaction<PdC> {
         &mut self,
         validator: Arc<dyn ReadTimestampValidator>,
     ) {
-        self.read_timestamp_validator = Some(validator);
-        if let Some(validator) = &self.read_timestamp_validator {
-            self.snapshot.set_read_timestamp_validator(Arc::clone(validator));
-        }
+        self.snapshot.set_read_timestamp_validator(validator);
     }
 
     pub(crate) fn set_snapshot_visibility_validator(
         &mut self,
         validator: Arc<dyn SnapshotVisibilityValidator>,
     ) {
-        self.snapshot_visibility_validator = Some(validator);
-        if let Some(validator) = &self.snapshot_visibility_validator {
-            self.snapshot.set_visibility_validator(Arc::clone(validator));
-        }
+        self.snapshot.set_visibility_validator(validator);
     }
 
     /// Set read-timestamp validation scope for transaction snapshot reads.
     pub fn set_read_replica_scope(&mut self, scope: impl Into<String>) {
-        self.read_replica_scope = scope.into();
-        self.snapshot.set_read_replica_scope(self.read_replica_scope.clone());
+        self.snapshot.set_read_replica_scope(scope);
     }
 
     /// Set the timeout for each physical transaction snapshot read.
     pub fn set_snapshot_read_timeout(&mut self, timeout: Duration) {
-        self.snapshot_read_timeout = (!timeout.is_zero()).then_some(timeout);
         self.snapshot.set_snapshot_read_timeout(timeout);
     }
 
     /// Return the transaction snapshot read-timeout override.
     pub fn snapshot_read_timeout(&self) -> Option<Duration> {
-        self.snapshot_read_timeout
+        self.snapshot.read_timeout()
     }
 
     fn configure_pipelined_memdb(&mut self) {
@@ -2377,38 +2419,36 @@ impl<PdC: PdClient> Transaction<PdC> {
             },
         );
         let remote_rpc = self.rpc.clone();
-        let remote_timestamp = self.snapshot_timestamp.clone();
+        let remote = self.snapshot.batch_get_request();
+        let remote_timestamp = remote.settings.timestamp.clone();
         let remote_keyspace = self.keyspace;
         let remote_keyspace_name = self.keyspace_name.clone();
-        let remote_rpc_interceptor = snapshot_runtime_interceptor(
-            self.rpc_interceptor.clone(),
-            self.snapshot_runtime_stats.clone(),
-        );
-        let remote_snapshot_runtime_stats = self.snapshot_runtime_stats.clone();
-        let remote_snapshot_variables = self.snapshot_variables.clone();
-        let remote_resource_group_name = self.snapshot_resource_group_name().map(str::to_owned);
+        let remote_rpc_interceptor = remote.settings.rpc_interceptor.clone();
+        let remote_snapshot_runtime_stats = remote.settings.runtime_stats.clone();
+        let remote_snapshot_variables = remote.settings.variables.clone();
+        let remote_resource_group_name = remote.settings.resource_group_name.clone();
         let remote_resource_control = self.resource_control.clone();
         let remote_ru_details = self.ru_details.clone();
         let remote_retry_options = self.options.retry_options.clone();
         let remote_priority = self.options.priority;
-        let remote_not_fill_cache = self.not_fill_cache;
-        let remote_isolation_level = self.isolation_level;
-        let remote_task_id = self.task_id;
-        let remote_resource_group_tag = self.resource_group_tag.clone();
-        let remote_resource_group_tagger = self.resource_group_tagger.clone();
+        let remote_not_fill_cache = remote.settings.not_fill_cache;
+        let remote_isolation_level = remote.settings.isolation_level;
+        let remote_task_id = remote.settings.task_id;
+        let remote_resource_group_tag = remote.settings.resource_group_tag.clone();
+        let remote_resource_group_tagger = remote.settings.resource_group_tagger.clone();
         let remote_transaction_resource_group_tagger =
-            self.transaction_resource_group_tagger.clone();
-        let remote_snapshot_read_timeout = self.snapshot_read_timeout;
-        let remote_read_timestamp_validator = self.read_timestamp_validator.clone();
-        let remote_snapshot_visibility_validator = self.snapshot_visibility_validator.clone();
-        let remote_read_replica_scope = self.read_replica_scope.clone();
-        let remote_replica_read_config = self.replica_read_config.clone();
-        let remote_replica_read_adjuster = self.replica_read_adjuster.clone();
+            remote.settings.transaction_resource_group_tagger.clone();
+        let remote_snapshot_read_timeout = remote.settings.read_timeout;
+        let remote_read_timestamp_validator = remote.settings.read_timestamp_validator.clone();
+        let remote_snapshot_visibility_validator = remote.settings.visibility_validator.clone();
+        let remote_read_replica_scope = remote.settings.read_replica_scope.clone();
+        let remote_replica_read_config = remote.settings.replica_read_config.clone();
+        let remote_replica_read_adjuster = remote.replica_read_adjuster.clone();
         let remote_read_lock_context = self.read_lock_context.clone();
         let remote_lock_resolver_context = self.lock_resolver_context.clone();
         let remote_request_source = self.commit_settings.request_source.context_value();
         let remote_internal = self.commit_settings.request_source.is_internal();
-        let remote_enable_async_batch_get = self.enable_async_batch_get;
+        let remote_enable_async_batch_get = remote.enable_async_batch_get;
         self.buffer
             .mem_buffer()
             .configure_managed_remote_batch_get(move |logical_keys| {
@@ -2554,22 +2594,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(flushed)
     }
 
+    #[cfg(test)]
     fn replica_read_config_for_items(&self, item_count: usize) -> ReplicaReadConfig {
-        let mut config = self.replica_read_config.clone();
-        if config.read_type.is_follower_read() {
-            if let Some(adjuster) = &self.replica_read_adjuster {
-                config.apply_adjustment(adjuster(item_count));
-            }
-        }
-        config
+        self.snapshot.replica_read_config_for_items(item_count)
     }
 
+    #[cfg(test)]
     fn snapshot_scanner_replica_read_config(&self) -> ReplicaReadConfig {
-        ReplicaReadConfig {
-            read_type: self.replica_read_config.read_type,
-            busy_threshold_ms: self.replica_read_config.busy_threshold_ms,
-            ..Default::default()
-        }
+        self.snapshot.scan_request(false, false).replica_read_config
     }
 
     /// Replace the RPC interceptor used by this transaction's reads, writes,
@@ -2596,21 +2628,14 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// The group is sent on every physical TiKV request, including retries.
     pub fn set_resource_group_name(&mut self, resource_group_name: impl Into<String>) {
         self.resource_group_name = Some(resource_group_name.into());
-        self.snapshot_resource_group_name = None;
         self.snapshot.set_resource_group_name(self.resource_group_name.clone().unwrap_or_default());
     }
 
     /// Override the snapshot read group; `None` restores the transaction group.
     pub fn set_snapshot_resource_group_name(&mut self, name: Option<String>) {
-        self.snapshot_resource_group_name = name;
-        self.snapshot.set_snapshot_resource_group_name(self.snapshot_resource_group_name.clone());
+        self.snapshot.set_snapshot_resource_group_name(name);
     }
 
-    fn snapshot_resource_group_name(&self) -> Option<&str> {
-        self.snapshot_resource_group_name
-            .as_deref()
-            .or(self.resource_group_name.as_deref())
-    }
 
     /// Native shorthand for [`Self::set_resource_group_name`].
     pub fn set_resource_group(&mut self, resource_group_name: impl Into<String>) {
@@ -2671,7 +2696,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         snapshot_read_trace_context_of(
             self.exec_details.as_ref(),
             self.caller_context.as_ref(),
-            self.snapshot_timestamp.version(),
+            self.snapshot.timestamp().version(),
         )
     }
 
@@ -2793,103 +2818,16 @@ impl<PdC: PdClient> Transaction<PdC> {
         let mut get_options = GetOptions::default();
         get_options.apply(options);
         let return_commit_ts = get_options.return_commit_ts();
-        let timestamp = self.snapshot_timestamp.clone();
-        let snapshot_version = timestamp.version();
-        let cache_snapshot_read = timestamp.version() != u64::MAX;
-        let rpc = self.rpc.clone();
+        let point_get = self.snapshot.point_get_request();
+        let cache_snapshot_read = point_get.timestamp.version() != u64::MAX;
         let key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
-        let retry_options = self.options.retry_options.clone();
-        let keyspace = self.keyspace;
-        let keyspace_name = self.keyspace_name.clone();
-        let rpc_interceptor = snapshot_runtime_interceptor(
-            self.rpc_interceptor.clone(),
-            self.snapshot_runtime_stats.clone(),
-        );
-        let snapshot_runtime_stats = self.snapshot_runtime_stats.clone();
-        let snapshot_variables = self.snapshot_variables.clone();
-        let resource_group_name = self.snapshot_resource_group_name().map(str::to_owned);
-        let resource_control = self.resource_control.clone();
-        let ru_details = self.ru_details.clone();
-        let priority = self.options.priority;
-        let not_fill_cache = self.not_fill_cache;
-        let isolation_level = self.isolation_level;
-        let task_id = self.task_id;
-        let resource_group_tag = self.resource_group_tag.clone();
-        let resource_group_tagger = self.resource_group_tagger.clone();
-        let transaction_resource_group_tagger = self.transaction_resource_group_tagger.clone();
-        let snapshot_read_timeout = self.snapshot_read_timeout;
-        let read_timestamp_validator = self.read_timestamp_validator.clone();
-        let snapshot_visibility_validator = self.snapshot_visibility_validator.clone();
-        let read_replica_scope = self.read_replica_scope.clone();
-        let replica_read_config = self.replica_read_config_for_items(1);
-        let read_lock_context = self.read_lock_context.clone();
-        let lock_resolver_context = self.lock_resolver_context.clone();
-        let request_source = self.commit_settings.request_source.context_value();
-        let max_timestamp_point_get = timestamp.version() == u64::MAX;
-
         let entry = self
             .buffer
             .get_snapshot_entry_or_else(key, return_commit_ts, cache_snapshot_read, |key| {
-                crate::trace::detached_client_span("tikvSnapshot.get", async move {
-                    let mut request = new_get_request(key, timestamp.clone());
-                    request.need_commit_ts = return_commit_ts;
-                    let resource_group_tag = apply_snapshot_resource_group_tag(
-                        &mut request,
-                        resource_group_tag.as_ref(),
-                        transaction_resource_group_tagger.as_ref(),
-                        resource_group_tagger.as_ref(),
-                        SnapshotRequestType::Get,
-                    );
-                    let plan = plan_with_keyspace_name(
-                        rpc,
-                        keyspace,
-                        keyspace_name.as_deref(),
-                        rpc_interceptor,
-                        resource_group_name.as_deref(),
-                        resource_control,
-                        ru_details,
-                        replica_read_config.clone(),
-                        request,
-                    )
-                    .request_source(request_source)
-                    .priority(priority)
-                    .not_fill_cache(not_fill_cache)
-                    .isolation_level(isolation_level)
-                    .task_id(task_id)
-                    .resource_group_tag(resource_group_tag)
-                    .snapshot_read_timeout(snapshot_read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT)
-                    .validate_read_timestamp(
-                        read_timestamp_validator,
-                        timestamp.version(),
-                        replica_read_config.stale_read,
-                        read_replica_scope,
-                    )
-                    .resolve_lock_for_read(
-                        timestamp,
-                        retry_options.lock_backoff,
-                        keyspace,
-                        read_lock_context,
-                        lock_resolver_context,
-                        snapshot_runtime_stats.clone(),
-                        snapshot_variables.clone(),
-                    )
-                    .force_lite_lock_resolution()
-                    .max_timestamp_point_get(max_timestamp_point_get)
-                    .retry_multi_region_with_snapshot_stats(
-                        DEFAULT_REGION_BACKOFF,
-                        snapshot_runtime_stats.clone(),
-                        snapshot_variables,
-                    )
-                    .plan();
-                    // As `get_in_statement`: the plan runs once, on itself.
-                    let response = CollectSingle.merge(Box::pin(plan.execute_once()).await?)?;
-                    if let Some(validator) = snapshot_visibility_validator {
-                        validator.check_visibility(snapshot_version).await?;
-                    }
-                    let entry = (!response.not_found && !response.value.is_empty())
-                        .then(|| ValueEntry::new(response.value, response.commit_ts));
-                    Ok(entry)
-                })
+                crate::trace::detached_client_span(
+                    "tikvSnapshot.get",
+                    point_get.run_entry(key, return_commit_ts),
+                )
             })
             .await?;
         // client-go inserts a successful point-read result into the snapshot
@@ -3175,125 +3113,18 @@ impl<PdC: PdClient> Transaction<PdC> {
         let mut get_options = GetOptions::default();
         get_options.apply(options);
         let return_commit_ts = get_options.return_commit_ts();
-        let timestamp = self.snapshot_timestamp.clone();
-        let snapshot_version = timestamp.version();
-        let cache_snapshot_read = timestamp.version() != u64::MAX;
-        let rpc = self.rpc.clone();
+        let batch = self.snapshot.batch_get_request();
+        let cache_snapshot_read = batch.settings.timestamp.version() != u64::MAX;
         let keyspace = self.keyspace;
-        let keyspace_name = self.keyspace_name.clone();
-        let rpc_interceptor = snapshot_runtime_interceptor(
-            self.rpc_interceptor.clone(),
-            self.snapshot_runtime_stats.clone(),
-        );
-        let snapshot_runtime_stats = self.snapshot_runtime_stats.clone();
-        let snapshot_variables = self.snapshot_variables.clone();
-        let resource_group_name = self.snapshot_resource_group_name().map(str::to_owned);
-        let resource_control = self.resource_control.clone();
-        let ru_details = self.ru_details.clone();
         let keys = keys
             .into_iter()
             .map(move |key| key.encode_keyspace(keyspace, KeyMode::Txn));
-        let retry_options = self.options.retry_options.clone();
-        let priority = self.options.priority;
-        let not_fill_cache = self.not_fill_cache;
-        let isolation_level = self.isolation_level;
-        let task_id = self.task_id;
-        let resource_group_tag = self.resource_group_tag.clone();
-        let resource_group_tagger = self.resource_group_tagger.clone();
-        let transaction_resource_group_tagger = self.transaction_resource_group_tagger.clone();
-        let snapshot_read_timeout = self.snapshot_read_timeout;
-        let read_timestamp_validator = self.read_timestamp_validator.clone();
-        let snapshot_visibility_validator = self.snapshot_visibility_validator.clone();
-        let read_replica_scope = self.read_replica_scope.clone();
-        let replica_read_config = self.replica_read_config.clone();
-        let replica_read_adjuster = self.replica_read_adjuster.clone();
-        let read_lock_context = self.read_lock_context.clone();
-        let lock_resolver_context = self.lock_resolver_context.clone();
-        let request_source = self.commit_settings.request_source.context_value();
-        let internal = self.commit_settings.request_source.is_internal();
-        let enable_async_batch_get = self.enable_async_batch_get;
-
         self.buffer
             .batch_get_snapshot_entries_or_else(
                 keys,
                 return_commit_ts,
                 cache_snapshot_read,
-                move |keys| async move {
-                    let _timer = crate::stats::snapshot_command_timer("batch_get", internal);
-                    let keys = keys.collect::<Vec<_>>();
-                    let stale_read = replica_read_config.stale_read;
-                    let mut request = new_batch_get_request(keys.into_iter(), timestamp.clone());
-                    request.need_commit_ts = return_commit_ts;
-                    let resource_group_tag = apply_snapshot_resource_group_tag(
-                        &mut request,
-                        resource_group_tag.as_ref(),
-                        transaction_resource_group_tagger.as_ref(),
-                        resource_group_tagger.as_ref(),
-                        SnapshotRequestType::BatchGet,
-                    );
-                    let plan = plan_with_keyspace_name(
-                        rpc,
-                        keyspace,
-                        keyspace_name.as_deref(),
-                        rpc_interceptor,
-                        resource_group_name.as_deref(),
-                        resource_control,
-                        ru_details,
-                        replica_read_config,
-                        request,
-                    )
-                    .snapshot_replica_read_adjuster(replica_read_adjuster)
-                    .request_source(request_source)
-                    .priority(priority)
-                    .not_fill_cache(not_fill_cache)
-                    .isolation_level(isolation_level)
-                    .task_id(task_id)
-                    .resource_group_tag(resource_group_tag)
-                    .snapshot_read_timeout(snapshot_read_timeout, SNAPSHOT_READ_TIMEOUT_MEDIUM)
-                    .validate_read_timestamp(
-                        read_timestamp_validator,
-                        timestamp.version(),
-                        stale_read,
-                        read_replica_scope,
-                    )
-                    .resolve_lock_for_read(
-                        timestamp,
-                        retry_options.lock_backoff,
-                        keyspace,
-                        read_lock_context,
-                        lock_resolver_context,
-                        snapshot_runtime_stats.clone(),
-                        snapshot_variables.clone(),
-                    )
-                    .retry_multi_region_with_snapshot_stats(
-                        retry_options.region_backoff,
-                        snapshot_runtime_stats.clone(),
-                        snapshot_variables,
-                    )
-                    .observe_snapshot_regions(internal)
-                    .async_batch_get_metrics(enable_async_batch_get)
-                    .plan();
-                    let responses = plan.execute().await?;
-                    if let Some(validator) = snapshot_visibility_validator {
-                        validator.check_visibility(snapshot_version).await?;
-                    }
-                    let responses = responses.into_iter().collect::<Result<Vec<_>>>()?;
-                    let entries: BTreeMap<_, _> = responses
-                        .into_iter()
-                        .flat_map(|response| response.pairs)
-                        .filter(|pair| !pair.value.is_empty())
-                        .map(|pair| {
-                            (
-                                Key::from(pair.key).encode_keyspace(keyspace, KeyMode::Txn),
-                                ValueEntry::new(pair.value, pair.commit_ts),
-                            )
-                        })
-                        .collect();
-                    for entry in entries.values() {
-                        ensure_snapshot_commit_ts(return_commit_ts, Some(entry))?;
-                    }
-                    Ok(entries)
-                },
+                move |keys| batch.run_entries(keys.collect(), return_commit_ts),
             )
             .await
             .map(move |entries| {
@@ -3366,18 +3197,16 @@ impl<PdC: PdClient> Transaction<PdC> {
             ));
         }
         self.check_allow_operation().await?;
-        let timestamp = self.snapshot_timestamp.clone();
+        let batch = self.snapshot.batch_get_request();
+        let timestamp = batch.settings.timestamp.clone();
         let snapshot_version = timestamp.version();
         let rpc = self.rpc.clone();
         let keyspace = self.keyspace;
         let keyspace_name = self.keyspace_name.clone();
-        let rpc_interceptor = snapshot_runtime_interceptor(
-            self.rpc_interceptor.clone(),
-            self.snapshot_runtime_stats.clone(),
-        );
-        let snapshot_runtime_stats = self.snapshot_runtime_stats.clone();
-        let snapshot_variables = self.snapshot_variables.clone();
-        let resource_group_name = self.snapshot_resource_group_name().map(str::to_owned);
+        let rpc_interceptor = batch.settings.rpc_interceptor.clone();
+        let snapshot_runtime_stats = batch.settings.runtime_stats.clone();
+        let snapshot_variables = batch.settings.variables.clone();
+        let resource_group_name = batch.settings.resource_group_name.clone();
         let resource_control = self.resource_control.clone();
         let ru_details = self.ru_details.clone();
         let keys = keys
@@ -3386,24 +3215,24 @@ impl<PdC: PdClient> Transaction<PdC> {
             .collect::<Vec<_>>();
         let retry_options = self.options.retry_options.clone();
         let priority = self.options.priority;
-        let not_fill_cache = self.not_fill_cache;
-        let isolation_level = self.isolation_level;
-        let task_id = self.task_id;
-        let resource_group_tag = self.resource_group_tag.clone();
-        let resource_group_tagger = self.resource_group_tagger.clone();
-        let transaction_resource_group_tagger = self.transaction_resource_group_tagger.clone();
-        let snapshot_read_timeout = self.snapshot_read_timeout;
-        let read_timestamp_validator = self.read_timestamp_validator.clone();
-        let snapshot_visibility_validator = self.snapshot_visibility_validator.clone();
-        let read_replica_scope = self.read_replica_scope.clone();
-        let replica_read_config = self.replica_read_config.clone();
-        let replica_read_adjuster = self.replica_read_adjuster.clone();
+        let not_fill_cache = batch.settings.not_fill_cache;
+        let isolation_level = batch.settings.isolation_level;
+        let task_id = batch.settings.task_id;
+        let resource_group_tag = batch.settings.resource_group_tag.clone();
+        let resource_group_tagger = batch.settings.resource_group_tagger.clone();
+        let transaction_resource_group_tagger = batch.settings.transaction_resource_group_tagger.clone();
+        let snapshot_read_timeout = batch.settings.read_timeout;
+        let read_timestamp_validator = batch.settings.read_timestamp_validator.clone();
+        let snapshot_visibility_validator = batch.settings.visibility_validator.clone();
+        let read_replica_scope = batch.settings.read_replica_scope.clone();
+        let replica_read_config = batch.settings.replica_read_config.clone();
+        let replica_read_adjuster = batch.replica_read_adjuster.clone();
         let stale_read = replica_read_config.stale_read;
         let read_lock_context = self.read_lock_context.clone();
         let lock_resolver_context = self.lock_resolver_context.clone();
         let request_source = self.commit_settings.request_source.context_value();
         let internal = self.commit_settings.request_source.is_internal();
-        let enable_async_batch_get = self.enable_async_batch_get;
+        let enable_async_batch_get = batch.enable_async_batch_get;
         let mut request = new_buffer_batch_get_request(keys.into_iter(), timestamp.clone());
         let resource_group_tag = apply_snapshot_resource_group_tag(
             &mut request,
@@ -5111,8 +4940,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     pub fn set_variables(&mut self, variables: Arc<Variables>) {
         self.commit_settings.variables = variables.clone();
-        self.snapshot_variables = variables;
-        self.snapshot.set_snapshot_variables(self.snapshot_variables.clone());
+        self.snapshot.set_snapshot_variables(variables);
     }
 
     pub fn variables(&self) -> &Arc<Variables> {
@@ -5274,6 +5102,12 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// Returns the exact staged MemDB used by transaction reads and commit.
     /// Keys on this surface are logical in both API V1 and API V2, matching
     /// client-go's `KVTxn.GetMemBuffer` contract.
+    /// client-go `KVTxn.GetSnapshot`: the snapshot the transaction reads
+    /// through, which readers share and read with `&self`.
+    pub fn get_snapshot(&self) -> &Arc<KvSnapshot<PdC>> {
+        &self.snapshot
+    }
+
     pub fn get_mem_buffer(&mut self) -> &Arc<MemDb> {
         self.configure_pipelined_memdb();
         self.buffer.mem_buffer()
@@ -5395,39 +5229,37 @@ impl<PdC: PdClient> Transaction<PdC> {
         reverse: bool,
     ) -> Result<SnapshotScannerBatch> {
         self.check_allow_operation().await?;
-        let timestamp = self.snapshot_timestamp.clone();
+        let scan = self.snapshot.scan_request(false, reverse);
+        let timestamp = scan.get.timestamp.clone();
         let snapshot_version = timestamp.version();
         let rpc = self.rpc.clone();
         let retry_options = self.options.retry_options.clone();
         let keyspace = self.keyspace;
         let keyspace_name = self.keyspace_name.clone();
-        let scan_rpc_interceptor = snapshot_runtime_interceptor(self.rpc_interceptor.clone(), None);
-        let get_rpc_interceptor = snapshot_runtime_interceptor(
-            self.rpc_interceptor.clone(),
-            self.snapshot_runtime_stats.clone(),
-        );
-        let snapshot_runtime_stats = self.snapshot_runtime_stats.clone();
-        let snapshot_variables = self.snapshot_variables.clone();
+        let scan_rpc_interceptor = scan.scan_rpc_interceptor.clone();
+        let get_rpc_interceptor = scan.get.rpc_interceptor.clone();
+        let snapshot_runtime_stats = scan.get.runtime_stats.clone();
+        let snapshot_variables = scan.get.variables.clone();
         let scanner_retry_owner =
             crate::request::plan::new_snapshot_retry_owner(Arc::clone(&snapshot_variables));
-        let resource_group_name = self.snapshot_resource_group_name().map(str::to_owned);
+        let resource_group_name = scan.get.resource_group_name.clone();
         let resource_control = self.resource_control.clone();
         let ru_details = self.ru_details.clone();
         let priority = self.options.priority;
-        let sample_step = self.sample_step;
-        let key_only = self.snapshot_key_only;
-        let not_fill_cache = self.not_fill_cache;
-        let isolation_level = self.isolation_level;
-        let task_id = self.task_id;
-        let resource_group_tag = self.resource_group_tag.clone();
-        let resource_group_tagger = self.resource_group_tagger.clone();
-        let transaction_resource_group_tagger = self.transaction_resource_group_tagger.clone();
-        let read_timestamp_validator = self.read_timestamp_validator.clone();
-        let snapshot_visibility_validator = self.snapshot_visibility_validator.clone();
-        let replica_read_config = self.snapshot_scanner_replica_read_config();
-        let get_replica_read_config = self.replica_read_config_for_items(1);
-        let snapshot_read_timeout = self.snapshot_read_timeout;
-        let read_replica_scope = self.read_replica_scope.clone();
+        let sample_step = scan.sample_step;
+        let key_only = scan.key_only;
+        let not_fill_cache = scan.get.not_fill_cache;
+        let isolation_level = scan.get.isolation_level;
+        let task_id = scan.get.task_id;
+        let resource_group_tag = scan.get.resource_group_tag.clone();
+        let resource_group_tagger = scan.get.resource_group_tagger.clone();
+        let transaction_resource_group_tagger = scan.get.transaction_resource_group_tagger.clone();
+        let read_timestamp_validator = scan.get.read_timestamp_validator.clone();
+        let snapshot_visibility_validator = scan.get.visibility_validator.clone();
+        let replica_read_config = scan.replica_read_config.clone();
+        let get_replica_read_config = scan.get.replica_read_config.clone();
+        let snapshot_read_timeout = scan.get.read_timeout;
+        let read_replica_scope = scan.get.read_replica_scope.clone();
         let read_lock_context = self.read_lock_context.clone();
         let lock_resolver_context = self.lock_resolver_context.clone();
         let request_source = self.commit_settings.request_source.context_value();
@@ -13994,7 +13826,7 @@ mod tests {
         transaction.set_snapshot_timestamp(Timestamp::from_version(2));
 
         assert_eq!(transaction.start_timestamp().version(), 1);
-        assert_eq!(transaction.snapshot_timestamp.version(), 2);
+        assert_eq!(transaction.snapshot.timestamp().version(), 2);
         assert_eq!(
             transaction.read_lock_context.snapshot(),
             (Vec::new(), vec![12])
@@ -17402,7 +17234,7 @@ mod tests {
             Keyspace::Disable,
         );
         assert_eq!(
-            transaction.replica_read_config,
+            transaction.snapshot.replica_read_config(),
             ReplicaReadConfig::default()
         );
 
@@ -17411,7 +17243,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            transaction.replica_read_config.read_type,
+            transaction.snapshot.replica_read_config().read_type,
             ReplicaReadType::Follower
         );
 
@@ -17420,9 +17252,9 @@ mod tests {
             key: "zone".to_owned(),
             value: "east".to_owned(),
         }]);
-        assert!(transaction.replica_read_config.stale_read);
+        assert!(transaction.snapshot.replica_read_config().stale_read);
         assert_eq!(
-            transaction.replica_read_config.labels,
+            transaction.snapshot.replica_read_config().labels,
             vec![crate::proto::metapb::StoreLabel {
                 key: "zone".to_owned(),
                 value: "east".to_owned(),
@@ -17430,12 +17262,12 @@ mod tests {
         );
 
         transaction.set_load_based_replica_read_threshold(Duration::from_millis(50));
-        assert_eq!(transaction.replica_read_config.busy_threshold_ms, 50);
+        assert_eq!(transaction.snapshot.replica_read_config().busy_threshold_ms, 50);
         transaction.set_load_based_replica_read_threshold(Duration::ZERO);
-        assert_eq!(transaction.replica_read_config.busy_threshold_ms, 0);
+        assert_eq!(transaction.snapshot.replica_read_config().busy_threshold_ms, 0);
         transaction
             .set_load_based_replica_read_threshold(Duration::from_millis(u64::from(u32::MAX) + 1));
-        assert_eq!(transaction.replica_read_config.busy_threshold_ms, 0);
+        assert_eq!(transaction.snapshot.replica_read_config().busy_threshold_ms, 0);
 
         transaction.set_replica_read_adjuster(Arc::new(|item_count| {
             assert_eq!(item_count, 3);
@@ -17448,10 +17280,10 @@ mod tests {
         assert_eq!(adjusted.read_type, ReplicaReadType::Mixed);
         assert_eq!(adjusted.stores, vec![7, 8]);
         assert_eq!(
-            transaction.replica_read_config.read_type,
+            transaction.snapshot.replica_read_config().read_type,
             ReplicaReadType::Follower
         );
-        assert!(transaction.replica_read_config.stores.is_empty());
+        assert!(transaction.snapshot.replica_read_config().stores.is_empty());
 
         transaction.set_replica_read_config(ReplicaReadConfig::default());
         assert_eq!(
