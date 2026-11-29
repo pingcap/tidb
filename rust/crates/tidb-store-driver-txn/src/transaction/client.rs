@@ -47,7 +47,6 @@ pub struct TikvTxn<S: PdClient> {
     snapshot_read_options: Option<tidb_txnkv::SnapshotReadOptions>,
     /// The commit hook's protocol, `pipelined` and `flush_wait_ms`.
     commit_mode: Arc<std::sync::Mutex<Option<(CommittedProtocol, bool, i64)>>>,
-    schema_error: Arc<std::sync::Mutex<Option<tidb_txnkv::transaction::SchemaLeaseError>>>,
     /// Go `KVTxn.isPessimistic`.
     pessimistic: bool,
     /// The statement timestamp locking reads and locks use (Go
@@ -154,7 +153,6 @@ impl<S: PdClient> TikvTxn<S> {
             authority_id,
             snapshot_read_options: None,
             commit_mode,
-            schema_error: Default::default(),
             pessimistic: false,
             for_update_ts: start_ts,
             fair_locking: false,
@@ -754,10 +752,7 @@ impl<S: PdClient> TikvTxn<S> {
         self.engine
             .transaction_mut()
             .inner_mut()
-            .set_schema_lease_checker(Arc::new(DriverSchemaChecker {
-                lease,
-                error: self.schema_error.clone(),
-            }));
+            .set_schema_lease_checker(Arc::new(DriverSchemaChecker { lease }));
     }
     /// Go `GetMemDB().SelectValueHistory(key, len(value) != 0)` on this
     /// transaction's buffer, empty without a non-delete value.
@@ -808,17 +803,7 @@ impl<S: PdClient> TikvTxn<S> {
             .map_err(Self::transaction_error)?;
         let receipt = match &mut outcome {
             OptimisticCommitOutcome::Committed(value) => &mut value.receipt,
-            OptimisticCommitOutcome::RolledBack(value) => {
-                if let Some(error) = self
-                    .schema_error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
-                    value.cause = TransactionCause::SchemaLease { error: error.error };
-                }
-                &mut value.receipt
-            }
+            OptimisticCommitOutcome::RolledBack(value) => &mut value.receipt,
             OptimisticCommitOutcome::Undetermined(value) => &mut value.receipt,
             OptimisticCommitOutcome::CleanupFailed(value) => &mut value.receipt,
         };
@@ -911,7 +896,6 @@ impl tikv_client::transaction::SchemaVersion for DriverSchemaVersion {
 }
 struct DriverSchemaChecker {
     lease: SchemaLease,
-    error: Arc<std::sync::Mutex<Option<tidb_txnkv::transaction::SchemaLeaseError>>>,
 }
 impl tikv_client::transaction::SchemaLeaseChecker for DriverSchemaChecker {
     fn check_by_schema_version(
@@ -919,11 +903,10 @@ impl tikv_client::transaction::SchemaLeaseChecker for DriverSchemaChecker {
         timestamp: u64,
         _version: &dyn tikv_client::transaction::SchemaVersion,
     ) -> tikv_client::Result<tikv_client::transaction::RelatedSchemaChange> {
-        self.lease.check(timestamp).map_err(|error| {
-            let message = error.error.message().to_owned();
-            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-            tikv_client::Error::StringError(message)
-        })?;
+        // Go returns the checker's error itself; the commit's error carries it.
+        self.lease
+            .check(timestamp)
+            .map_err(|error| tikv_client::Error::External(Box::new(error)))?;
         Ok(tikv_client::transaction::RelatedSchemaChange {
             physical_table_ids: Vec::new(),
             action_types: Vec::new(),

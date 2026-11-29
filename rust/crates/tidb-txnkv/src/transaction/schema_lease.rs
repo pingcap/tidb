@@ -36,6 +36,14 @@ pub struct SchemaLeaseError {
     pub error: tidb_terror::TerrorError,
 }
 
+impl std::fmt::Display for SchemaLeaseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
+impl std::error::Error for SchemaLeaseError {}
+
 /// Go `kv.SchemaChecker` / client-go `SchemaLeaseChecker`.
 pub trait SchemaLeaseChecker: Send + Sync {
     /// Go `CheckBySchemaVer(txnTS, startInfoSchema)`: whether a transaction

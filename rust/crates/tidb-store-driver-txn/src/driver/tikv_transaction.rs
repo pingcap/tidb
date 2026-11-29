@@ -662,6 +662,15 @@ pub(crate) fn classify_client_cause(
         ClientError::StringError(detail) => TransactionCause::InvalidResponse {
             detail: detail.clone(),
         },
+        // Go `checkSchemaValid` returns the checker's own error.
+        ClientError::External(error)
+            if let Some(schema) =
+                error.downcast_ref::<tidb_txnkv::transaction::SchemaLeaseError>() =>
+        {
+            TransactionCause::SchemaLease {
+                error: schema.error.clone(),
+            }
+        }
         _ => TransactionCause::Transport {
             detail: client_error.to_string(),
         },
