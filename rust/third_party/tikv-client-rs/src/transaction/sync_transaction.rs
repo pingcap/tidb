@@ -183,11 +183,6 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
         self.inner.get_mem_buffer()
     }
 
-    /// See `Transaction::replace_mem_buffer` (no client-go counterpart).
-    pub fn replace_mem_buffer(&mut self, memdb: crate::transaction::unionstore::MemDb) {
-        self.inner.replace_mem_buffer(memdb);
-    }
-
     /// Lock the given keys without associating any values.
     pub fn lock_keys(&mut self, keys: impl IntoIterator<Item = impl Into<Key>>) -> Result<()> {
         safe_block_on(&self.runtime, self.inner.lock_keys(keys))

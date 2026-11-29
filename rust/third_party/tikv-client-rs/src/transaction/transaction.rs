@@ -4969,12 +4969,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.buffer.mem_buffer()
     }
 
-    /// Installs `memdb` as this transaction's MemDB; see
-    /// `Buffer::replace_mem_buffer` (no client-go counterpart).
-    pub fn replace_mem_buffer(&mut self, memdb: MemDb) {
-        self.buffer.replace_mem_buffer(memdb);
-    }
-
     pub fn set_request_source_internal(&mut self, internal: bool) {
         self.commit_settings.request_source.internal = internal;
     }

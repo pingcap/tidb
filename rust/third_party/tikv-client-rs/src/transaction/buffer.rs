@@ -331,12 +331,6 @@ impl Buffer {
         &self.memdb
     }
 
-    /// Installs `memdb` as the transaction's MemDB. client-go has no
-    /// counterpart: TiDB's SQL buffer stages writes before the transaction
-    /// opens and hands them over here (register T31 removes that).
-    pub(crate) fn replace_mem_buffer(&mut self, memdb: MemDb) {
-        self.memdb = Arc::new(memdb);
-    }
 
     pub(crate) fn mem_buffer_readonly(&self) -> &MemDb {
         &self.memdb

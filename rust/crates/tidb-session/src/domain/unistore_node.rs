@@ -119,7 +119,7 @@ mod transaction_buffer_tests {
     }
 
     #[test]
-    fn unbound_session_commit_preserves_deleted_insert_constraint() {
+    fn session_commit_preserves_deleted_insert_constraint() {
         let (_pd, opener) = in_process_write_stack().unwrap();
         let call = UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT);
         let key = Key::from_bytes(b"existing".to_vec());
@@ -137,6 +137,7 @@ mod transaction_buffer_tests {
         )
         .unwrap();
         let buffer = MutationBuffer::new();
+        transaction.bind_mutation_buffer(&buffer);
         buffer
             .stage_owned_batch([
                 (

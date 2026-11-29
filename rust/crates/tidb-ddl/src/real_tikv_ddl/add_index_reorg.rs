@@ -286,12 +286,10 @@ where
             None => SessionTransaction::begin(Arc::clone(opener), timeout, options)?,
         };
         let start_ts = transaction.start_ts();
+        // The batch writes into the transaction's MemDB, which took Go
+        // `updateTxnEntrySizeLimitIfNeeded`'s limit from the options above.
         let buffer = MutationBuffer::new();
-        // Go `updateTxnEntrySizeLimitIfNeeded`'s `kv.SizeLimits{Entry,
-        // Total: kv.TxnTotalSizeLimit}` over the batch's writes.
-        if options_entry_limit > 0 {
-            buffer.set_pending_size_limits(options_entry_limit, tidb_txnkv::txn_total_size_limit());
-        }
+        transaction.bind_mutation_buffer(&buffer);
         let staged = (|| {
             let slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
             slot.lock()

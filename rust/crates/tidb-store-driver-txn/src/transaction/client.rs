@@ -20,7 +20,6 @@ use tidb_txnkv::driver::tikv_store::TikvStore;
 use tidb_txnkv::gc_state::VisibilityError;
 use tidb_txnkv::rpc::UnaryCallContext;
 use crate::TikvTransactionDriver;
-use crate::driver::mem_buffer::MemBufferBackend;
 use std::sync::Arc;
 use std::time::Duration;
 use tikv_client::{PdClient, Timestamp, TimestampExt, TransactionOptions};
@@ -858,12 +857,6 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn mem_buffer(&mut self) -> &std::sync::Arc<tikv_client::transaction::unionstore::MemDb> {
         self.sql_staging = true;
         self.engine.transaction_mut().get_mem_buffer()
-    }
-    /// Installs the SQL writes staged before this transaction opened as its
-    /// MemDB (`SyncTransaction::replace_mem_buffer`; register T31).
-    pub fn replace_mem_buffer(&mut self, memdb: tikv_client::transaction::unionstore::MemDb) {
-        self.sql_staging = true;
-        self.engine.transaction_mut().replace_mem_buffer(memdb);
     }
     /// Copies staged values and tombstones for SQL planning and diagnostics.
     pub fn staged_entries(&self) -> Vec<(tidb_txnkv::Key, Vec<u8>)> {

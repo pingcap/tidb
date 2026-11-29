@@ -3292,7 +3292,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         && schema_state.worker.step_ctx.must_rollback_txn_on_error.load(std::sync::atomic::Ordering::Acquire)
     {
         step.write = job_only_write(ddl_job_id, Vec::new());
-        schema_state.worker.step_buffer.reset();
+        schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
         if active.job.state == JobState::CANCELLED
             || active.job.is_rollingback()
             || active.job.is_rollback_done()
@@ -3336,7 +3336,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     if step.run_error.is_some() && !active.job.is_rollingback() && !active.job.is_rollback_done() {
         step.write = job_only_write(ddl_job_id, Vec::new());
         // The statements the failed handler ran on `w.sess` go too.
-        schema_state.worker.step_buffer.reset();
+        schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
         // The job's in-memory progress must match the discarded step.
         step_state.restore_all(&mut active.job, step.run_error.as_ref());
         step.update_raw_args = false;

@@ -20,17 +20,14 @@
 //!
 //! There are two lifecycles here, and which one applies is exactly Go's rule.
 //!
-//! **Autocommit.** One statement opens one read-only transaction
-//! ([`StatementSnapshot`]), reads every key it needs at that transaction's
-//! single `start_ts`, and finishes without writes; the statement's writes stay
-//! in the session's [`MutationBuffer`] and are published by
-//! [`commit_staged_buffer`] as one transaction at the end of the statement.
-//! Each autocommit statement that reads a cluster row therefore gets its own
-//! fresh timestamp, which is what Go's autocommit does too: `BEGIN` is
-//! implicit and ends with the statement. Two statements spend none. A
-//! statement that reads no cluster row never activates this transaction at all:
-//! the cluster session driver starts the open asynchronously after planning,
-//! but only the first read waits for and exposes it. And a statement that
+//! **Autocommit.** One statement's implicit transaction (Go `LazyTxn`)
+//! activates on its first read or write (`Txn(true)`); the statement reads at
+//! that transaction's single `start_ts`, writes into its MemDB through the
+//! session's [`MutationBuffer`], and commits at the end of the statement:
+//! `BEGIN` is implicit and ends with the statement. A statement that touches
+//! no cluster row never activates it at all: the cluster session driver
+//! starts the open asynchronously after planning, but only the first read
+//! waits for and exposes it. And a statement that
 //! DECLARED its whole read is one point get on the clustered handle uses
 //! [`MaxTsSnapshot`] instead, at `u64::MAX`, which is Go's
 //! `AdviseOptimizeWithPlan` shortcut. That reader runs directly on the
@@ -59,7 +56,7 @@
 //! [`MutationBuffer`]: crate::cluster_storage::MutationBuffer
 
 use tidb_store_driver_error::coordinator::{coordinator_sql_error, engine_sql_error};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -843,11 +840,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             match &mut *state {
                 SessionTransactionState::Optimistic(transaction)
                 | SessionTransactionState::Pessimistic { transaction, .. } => {
-                    if let Some(local) =
-                        crate::cluster_storage::adopt_pending_writes(transaction.mem_buffer(), local)
-                    {
-                        transaction.replace_mem_buffer(local);
-                    }
+                    crate::cluster_storage::init_stmt_buf(transaction.mem_buffer(), local);
                     Some(Arc::downgrade(transaction.mem_buffer()))
                 }
                 SessionTransactionState::Finished => None,
@@ -909,6 +902,20 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// commit, cleanup, and lock-resolution requests of this transaction.
     /// Go refreshes the transaction option from each statement context; the
     /// transaction remains open while this per-statement property changes.
+    /// Go `KVTxn.SetOption(kv.RequestSource...)`: every later request of the
+    /// transaction carries `source`.
+    pub fn set_request_source(&self, source: &tidb_txnkv::RequestSource) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let SessionTransactionState::Optimistic(transaction)
+        | SessionTransactionState::Pessimistic { transaction, .. } = &mut *state
+        {
+            transaction.set_request_source(source);
+        }
+    }
+
     pub fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self
             .state
@@ -2439,67 +2446,6 @@ fn deferred_duplicate_hint(
     }
 }
 
-/// Publishes every staged write of one autocommit statement as its own
-/// optimistic transaction, **at the timestamp the statement read at**.
-///
-/// `read_ts` is the whole correctness content of this function. Go's implicit
-/// per-statement transaction spends ONE timestamp and both reads and prewrites
-/// at it (`pkg/sessiontxn/isolation/optimistic.go:45-46` ->
-/// `base.go:268` -> client-go `2pc.go:474` -> `prewrite.go:174`), which is what
-/// makes TiKV's conflict check — a key's latest `commit_ts` against the
-/// prewriting transaction's `start_ts` — sufficient. Publishing at a fresh,
-/// later timestamp instead makes a commit that landed between the read and the
-/// write invisible to that check, and the value computed from the stale read
-/// overwrites it with no error and no warning. That was a real, measured
-/// lost-update on this path.
-///
-/// `None` means the statement never read a cluster row, so there is no
-/// timestamp to publish at and nothing a racing commit could have invalidated;
-/// a fresh one is then both necessary and correct. It is NOT a fallback for a
-/// statement that did read.
-///
-/// Inside `BEGIN` ... `COMMIT` the publication goes through
-/// [`SessionTransaction::commit`] instead, at the timestamp `BEGIN` took. An
-/// empty buffer commits nothing and consumes no timestamp.
-pub fn commit_staged_buffer<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
-    buffer: &MutationBuffer,
-    read_ts: Option<u64>,
-    options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    schema_lease_checker: Option<Arc<dyn SchemaLeaseChecker>>,
-    on_activated: impl FnOnce(u64),
-) -> Result<Option<OptimisticCommitOutcome>, LockSqlError> {
-    if buffer.is_empty() {
-        return Ok(None);
-    }
-    let lease = schema_lease_for_keys(
-        schema_lease_checker,
-        buffer.staged_keys().iter().map(Key::as_bytes),
-    );
-    let transaction = match read_ts {
-        Some(start_ts) => opener.begin_at(start_ts),
-        None => opener.begin(),
-    }
-    .map_err(coordinator_sql_error)?;
-    on_activated(transaction.start_ts());
-    let mut transaction = transaction;
-    transaction.replace_mem_buffer(buffer.take_native_buffer());
-    // This fallback activates the transaction at publication, retaining the
-    // statement's session options. Native eligibility checks still own commit.
-    options.into().apply(&mut transaction);
-    if let Some(lease) = lease {
-        transaction.set_schema_lease(lease);
-    }
-    let call = transaction_end_call();
-    let outcome = transaction
-        .commit(Vec::new(), &call)
-        .map_err(coordinator_sql_error)?;
-    let duplicate_hint = deferred_duplicate_hint(&outcome, buffer);
-    commit_outcome_to_sql_error_with_hint(&outcome, duplicate_hint.as_ref())?;
-    buffer.reset();
-    Ok(Some(outcome))
-}
-
 /// Go `SetOptionsBeforeCommit` (`base.go:585-596`): the physical table (or
 /// partition) IDs a commit writes, which is what the schema lease check is
 /// asked about. Go reads them off `TxnCtx.TableDeltaMap`, filled per DML
@@ -2602,13 +2548,9 @@ mod tests {
         assert_eq!(locked, vec![b"deleted".to_vec(), b"fresh".to_vec()]);
         assert_eq!(
             staged.presume_not_exists_keys(),
-            BTreeSet::from([b"fresh".to_vec()])
+            std::collections::BTreeSet::from([b"fresh".to_vec()])
         );
-        let native = staged.take_native_buffer();
-        assert!(native
-            .get_flags_readonly(b"deleted")
-            .unwrap()
-            .has_assert_exist());
+        assert!(staged.get_flags(b"deleted").unwrap().has_assert_exist());
     }
 
     #[test]

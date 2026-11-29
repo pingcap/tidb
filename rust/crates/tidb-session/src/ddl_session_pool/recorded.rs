@@ -102,6 +102,7 @@ impl RecordedDdlSession {
             DdlStepWorker {
                 sess_pool: self.pool.clone(),
                 step_buffer: self.buffer.clone(),
+                step_start: Default::default(),
                 step_sql: Default::default(),
                 store: None,
                 region_store: None,

@@ -440,6 +440,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
         let transactions: Arc<dyn ClusterTransactions> = Arc::new(StepTransactions {
             inner: Arc::clone(&domain.transactions),
             start_ts,
+            binding: buffer.native_binding(),
         });
         let mut session = domain
             .open_system_session_over(transactions, buffer.clone())
@@ -622,6 +623,7 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
         let transactions: Arc<dyn ClusterTransactions> = Arc::new(StepTransactions {
             inner: Arc::clone(&self.resources.target.transactions),
             start_ts,
+            binding: buffer.native_binding(),
         });
         let mut session = self.resources.open(transactions, buffer.clone())?;
         // Go `sess.Begin`: `sessiontxn.NewTxn` enters an optimistic transaction.
@@ -666,6 +668,8 @@ fn step_session(
 struct StepTransactions {
     inner: Arc<dyn ClusterTransactions>,
     start_ts: u64,
+    /// The step transaction's MemDB the step session's buffer writes into.
+    binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
 }
 
 fn outside_the_step() -> String {
@@ -727,16 +731,13 @@ impl ClusterTransactions for StepTransactions {
         Err(outside_the_step())
     }
 
-    fn commit(
+    fn commit_optimistic_mutations(
         &self,
-        _buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-        _read_ts: Option<u64>,
+        _mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
+        _read_ts: u64,
         _resource_group: &str,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<
-        Option<tidb_domain_core::cluster_transactions::CommittedTxnInfo>,
-        tidb_store_driver_error::sql_query_error::SqlQueryError,
-    > {
+    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
         Err(tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(outside_the_step()))
     }
 
@@ -750,6 +751,7 @@ impl ClusterTransactions for StepTransactions {
         Ok(Box::new(StepTransaction {
             inner: Arc::clone(&self.inner),
             start_ts: self.start_ts,
+            binding: self.binding.clone(),
             opened_at: std::time::Instant::now(),
             statements: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -761,11 +763,25 @@ impl ClusterTransactions for StepTransactions {
 struct StepTransaction {
     inner: Arc<dyn ClusterTransactions>,
     start_ts: u64,
+    binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
     opened_at: std::time::Instant,
     statements: std::sync::atomic::AtomicU64,
 }
 
 impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTransaction {
+    /// Go `sess.Begin` on `w.sess`: the session's `Txn()` is the step's
+    /// transaction, so its statements write into the step's MemDB.
+    fn bind_mutation_buffer(&self, buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer) {
+        let Some((owner, memdb)) = &self.binding else {
+            return;
+        };
+        buffer.bind_native(*owner, |local| {
+            let native = memdb.upgrade()?;
+            tidb_store_driver_txn::cluster_storage::init_stmt_buf(&native, local);
+            Some(memdb.clone())
+        });
+    }
+
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
@@ -876,7 +892,7 @@ mod keyspace_tests {
         if !tidb_config_kerneltype::is_next_gen() { return; }
         let domain = crate::domain::mock_store::MockStoreDomain::create().unwrap();
         let inner = domain.domain().transactions.clone();
-        let step = StepTransactions { inner: inner.clone(), start_ts: 1 };
+        let step = StepTransactions { inner: inner.clone(), start_ts: 1, binding: None };
         assert_eq!(step.keyspace_id(), 16777214);
         assert!(Arc::ptr_eq(&step.kv_storage(), &inner.kv_storage()));
     }

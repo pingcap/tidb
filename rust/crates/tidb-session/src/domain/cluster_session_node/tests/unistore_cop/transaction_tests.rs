@@ -4879,12 +4879,18 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     pool.bind(&stack.factory);
     let domain = &stack.factory;
     let options = || tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars);
+    // Go's step transaction: begun first, its MemDB the step session's.
+    let step_txn = || {
+        let txn = domain.transactions.begin(false, false, "", options()).unwrap();
+        let buffer = MutationBuffer::new();
+        txn.bind_mutation_buffer(&buffer);
+        (txn.start_ts(), txn, buffer)
+    };
     let insert = "INSERT INTO test.st VALUES (%?, %?)";
     let select = "select a, b from test.st order by a";
 
     // Staged, then dropped: nothing is published.
-    let start_ts = domain.transactions.fresh_timestamp().unwrap();
-    let buffer = MutationBuffer::new();
+    let (start_ts, txn, buffer) = step_txn();
     exec_in_step_txn(&pool, 
         start_ts,
         &buffer,
@@ -4895,11 +4901,11 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     assert!(!buffer.is_empty());
     assert_eq!(displayed(rows(&mut session, select)), [["1", "one"]]);
     drop(buffer);
+    txn.rollback().unwrap();
     assert_eq!(displayed(rows(&mut session, select)), [["1", "one"]]);
 
     // Staged, then committed with the step.
-    let start_ts = domain.transactions.fresh_timestamp().unwrap();
-    let buffer = MutationBuffer::new();
+    let (start_ts, txn, buffer) = step_txn();
     exec_in_step_txn(&pool, 
         start_ts,
         &buffer,
@@ -4907,25 +4913,18 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
     )
     .unwrap();
-    domain
-        .transactions
-        .commit(&buffer, Some(start_ts), "", options())
-        .unwrap();
+    txn.commit(&buffer).unwrap();
     assert_eq!(
         displayed(rows(&mut session, select)),
         [["1", "one"], ["2", "two"]]
     );
 
     // A delete staged by the step session commits with the step.
-    let start_ts = domain.transactions.fresh_timestamp().unwrap();
-    let buffer = MutationBuffer::new();
+    let (start_ts, txn, buffer) = step_txn();
     exec_in_step_txn(&pool, start_ts, &buffer, "DELETE FROM test.st WHERE a = 2", &[])
         .unwrap();
     assert!(!buffer.is_empty());
-    domain
-        .transactions
-        .commit(&buffer, Some(start_ts), "", options())
-        .unwrap();
+    txn.commit(&buffer).unwrap();
     assert_eq!(displayed(rows(&mut session, select)), [["1", "one"]]);
     exec_in_step_txn(&pool, 
         domain.transactions.fresh_timestamp().unwrap(),
@@ -4934,8 +4933,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         &[],
     )
     .unwrap();
-    let start_ts = domain.transactions.fresh_timestamp().unwrap();
-    let buffer = MutationBuffer::new();
+    let (start_ts, txn, buffer) = step_txn();
     exec_in_step_txn(&pool, 
         start_ts,
         &buffer,
@@ -4943,26 +4941,18 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
     )
     .unwrap();
-    domain
-        .transactions
-        .commit(&buffer, Some(start_ts), "", options())
-        .unwrap();
+    txn.commit(&buffer).unwrap();
 
     // A duplicate staged by the optimistic statement is refused when the
     // step commits it.
-    let start_ts = domain.transactions.fresh_timestamp().unwrap();
-    let buffer = MutationBuffer::new();
+    let (start_ts, txn, buffer) = step_txn();
     let staged = exec_in_step_txn(&pool, 
         start_ts,
         &buffer,
         insert,
         &[tidb_sqlescape::SqlArg::Signed(1), tidb_sqlescape::SqlArg::String(b"dup")],
     );
-    let committed = staged.map(|_| {
-        domain
-            .transactions
-            .commit(&buffer, Some(start_ts), "", options())
-    });
+    let committed = staged.map(|_| txn.commit(&buffer));
     let refused = match committed {
         Err(error) => error.code,
         Ok(Err(error)) => error.code,
@@ -4991,8 +4981,18 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
     let pool = Arc::new(crate::ddl_session_pool::NodeDdlSessionPool::default());
     pool.bind(&stack.factory);
     let domain = &stack.factory;
-    let start_ts = domain.transactions.fresh_timestamp().unwrap();
+    let txn = domain
+        .transactions
+        .begin(
+            false,
+            false,
+            "",
+            tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars),
+        )
+        .unwrap();
+    let start_ts = txn.start_ts();
     let buffer = MutationBuffer::new();
+    txn.bind_mutation_buffer(&buffer);
     {
         let step = tidb_ddl::job_txn::StepSession {
             pool: pool.clone(),
@@ -5011,15 +5011,7 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
             .unwrap();
         }
     }
-    domain
-        .transactions
-        .commit(
-            &buffer,
-            Some(start_ts),
-            "",
-            tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars),
-        )
-        .unwrap();
+    txn.commit(&buffer).unwrap();
     assert_eq!(
         displayed(rows(&mut session, "select a from test.st2 order by a")),
         [["1"], ["2"], ["3"]]

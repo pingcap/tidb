@@ -56,15 +56,14 @@
 //!
 //! `LOCK IN SHARE MODE` is Go's own documented no-op and stays one.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_store_driver_txn::cluster_table_storage::{
-    commit_staged_buffer, lock_pessimistic_statement_with, mutation_buffer_from_mutations,
-    overlay_staged_mutations, stage_mutations, LockKeysOutcome, MaxTsSnapshot,
+    lock_pessimistic_statement_with,
+    overlay_staged_mutations, LockKeysOutcome, MaxTsSnapshot,
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
@@ -334,27 +333,6 @@ pub trait ClusterTransactions: Send + Sync {
         Err("stale reads need a cluster store".to_owned())
     }
 
-    /// Publishes one autocommit statement's staged writes as its own
-    /// transaction **at `read_ts`**, then empties the buffer. An empty buffer
-    /// publishes nothing.
-    ///
-    /// `read_ts` is the timestamp the statement's own reads were served at, or
-    /// `None` if the statement read no cluster row and therefore has none. It
-    /// is not an optimisation: publishing a value computed from a read at `T`
-    /// under any timestamp later than `T` puts every commit in between outside
-    /// TiKV's conflict check, which is silent lost-update. See
-    /// [`StatementReadTs`].
-    ///
-    /// The error is the client-visible one, because a publication TiKV refused
-    /// has a code of its own: a lost race is 9007, not a generic failure.
-    fn commit(
-        &self,
-        buffer: &MutationBuffer,
-        read_ts: Option<u64>,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError>;
-
     /// Publishes one restricted-session write plan at the snapshot timestamp
     /// that produced it.
     fn commit_optimistic_mutations(
@@ -363,14 +341,7 @@ pub trait ClusterTransactions: Send + Sync {
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<(), SqlQueryError> {
-        let buffer = mutation_buffer_from_mutations(mutations).map_err(|error| match error {
-            StorageError::Sql(error) => SqlQueryError::from(error),
-            error => SqlQueryError::unknown(error.to_string()),
-        })?;
-        self.commit(&buffer, Some(read_ts), resource_group, options)
-            .map(|_| ())
-    }
+    ) -> Result<(), SqlQueryError>;
 
     /// Opens the one transaction an explicit `BEGIN` holds until `COMMIT` or
     /// `ROLLBACK`. `pessimistic` is the session's `tidb_txn_mode` verdict at
@@ -455,6 +426,9 @@ pub trait OpenClusterTransaction: Send {
     /// Rebinds all subsequent requests to the statement's resolved resource
     /// group while retaining the transaction and its timestamp.
     fn set_resource_group_name(&self, name: &str) -> Result<(), String>;
+
+    /// Go `KVTxn.SetOption(kv.RequestSource...)` after `Begin`.
+    fn set_request_source(&self, _source: &tidb_txnkv::RequestSource) {}
 
     /// Refreshes the current statement's pessimistic existence-check setting.
     fn set_statement_assertion_level(
@@ -1008,7 +982,7 @@ where
                 );
                 return if self.pessimistic {
                     SessionTransaction::begin_pessimistic(self.opener, self.timeout, options)
-                        .map(|mut transaction| {
+                        .map(|transaction| {
                             transaction.set_fair_locking(self.fair_locking);
                             Box::new(transaction) as Box<dyn OpenClusterTransaction>
                         })
@@ -1024,7 +998,7 @@ where
             // Go `decideTxnMode`: the retry of a conflicted autocommit DML is
             // pessimistic, so it waits on the row instead of failing again.
             SessionTransaction::begin_pessimistic_at(self.opener, start_ts, self.timeout, options)
-                .map(|mut transaction| {
+                .map(|transaction| {
                     // Go `OnPessimisticStmtStart` -> `StartFairLocking`, gated on
                     // the session's `@@tidb_pessimistic_txn_fair_locking`.
                     transaction.set_fair_locking(self.fair_locking);
@@ -1244,31 +1218,6 @@ where
         }))
     }
 
-    fn commit(
-        &self,
-        buffer: &MutationBuffer,
-        read_ts: Option<u64>,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
-        // Go's autocommit `finishStmt` on a statement that staged nothing
-        // publishes nothing; skip the opener and protocol lookups too.
-        if buffer.is_empty() {
-            return Ok(None);
-        }
-        let opener = self.opener_for_resource_group(resource_group);
-        commit_staged_buffer(
-            &opener,
-            buffer,
-            read_ts,
-            options,
-            None,
-            |_| {},
-        )
-        .map(|outcome| outcome.as_ref().and_then(CommittedTxnInfo::from_outcome))
-        .map_err(sql_error)
-    }
-
     fn commit_optimistic_mutations(
         &self,
         mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
@@ -1305,7 +1254,7 @@ where
         let opener = self.opener_for_resource_group(resource_group);
         let transaction = if pessimistic {
             SessionTransaction::begin_pessimistic(opener, self.timeout, options).map(
-                |mut transaction| {
+                |transaction| {
                     // Go `OnPessimisticStmtStart` -> `KVTxn.StartFairLocking`,
                     // gated on the session's `@@tidb_pessimistic_txn_fair_locking`.
                     transaction.set_fair_locking(fair_locking);
@@ -1331,6 +1280,10 @@ where
 
     fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
         SessionTransaction::bind_mutation_buffer(self, buffer);
+    }
+
+    fn set_request_source(&self, source: &tidb_txnkv::RequestSource) {
+        SessionTransaction::set_request_source(self, source);
     }
 
     fn start_ts(&self) -> u64 {
@@ -1701,11 +1654,11 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     }
 }
 
-/// One [`tidb_kv::storage::KvStorage::run_in_new_write_txn`] attempt: the
-/// snapshot read through a [`ClusterTableStorage`] whose buffer commits at
-/// the snapshot's start ts.
+/// One [`tidb_kv::storage::KvStorage::run_in_new_write_txn`] attempt, Go
+/// `RunInNewTxn`'s `store.Begin()`: an open transaction whose MemDB the
+/// [`ClusterTableStorage`] writes into and whose snapshot it reads.
 struct ClusterWriteTxn {
-    transactions: Arc<dyn ClusterTransactions>,
+    transaction: Option<Box<dyn OpenClusterTransaction>>,
     start_ts: u64,
     storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage,
     request_source: tidb_txnkv::RequestSource,
@@ -1762,19 +1715,26 @@ impl tidb_txnkv::NewTxnTransaction for ClusterWriteTxn {
             }
             (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
         }
+        if let Some(transaction) = &self.transaction {
+            transaction.set_request_source(&self.request_source);
+        }
     }
 
     fn rollback(&mut self) -> Result<(), ClusterWriteTxnError> {
-        Ok(())
+        match self.transaction.take() {
+            Some(transaction) => transaction
+                .rollback()
+                .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error))),
+            None => Ok(()),
+        }
     }
 
     fn commit(&mut self) -> Result<(), ClusterWriteTxnError> {
-        let options = SessionTransactionOptions::from(
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .with_request_source(self.request_source.clone());
-        self.transactions
-            .commit(&self.storage.buffer(), Some(self.start_ts), "default", options)
+        let transaction = self.transaction.take().ok_or_else(|| {
+            ClusterWriteTxnError(StorageError::Backend("the transaction already ended".to_owned()))
+        })?;
+        transaction
+            .commit(&self.storage.buffer())
             .map(|_| ())
             .map_err(|error| ClusterWriteTxnError(StorageError::Sql(error.into())))
     }
@@ -1788,19 +1748,32 @@ impl tidb_txnkv::NewTxnStorage for ClusterWriteTxnStorage {
     type Error = ClusterWriteTxnError;
 
     fn begin(&mut self) -> Result<ClusterWriteTxn, ClusterWriteTxnError> {
-        // Go's internal transactions run in the default resource group.
-        let snapshot = self
+        // Go's internal transactions run in the default resource group, with
+        // `Storage.Begin`'s plain options.
+        let transaction = self
             .0
-            .open_snapshot("default")
+            .begin(
+                false,
+                false,
+                "default",
+                SessionTransactionOptions::from(
+                    tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+                ),
+            )
             .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
-        let start_ts = snapshot.start_ts();
+        let start_ts = transaction.start_ts();
+        let buffer = MutationBuffer::new();
+        transaction.bind_mutation_buffer(&buffer);
+        let snapshot = transaction
+            .snapshot()
+            .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
         let mut slot = tidb_store_driver_txn::cluster_storage::SwappableSnapshot::new();
         slot.bind(snapshot);
         let snapshot: Arc<Mutex<dyn ClusterSnapshot>> = Arc::new(Mutex::new(slot));
         Ok(ClusterWriteTxn {
-            transactions: Arc::clone(&self.0),
+            transaction: Some(transaction),
             start_ts,
-            storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(MutationBuffer::new(), snapshot),
+            storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(buffer, snapshot),
             request_source: tidb_txnkv::RequestSource::default(),
         })
     }

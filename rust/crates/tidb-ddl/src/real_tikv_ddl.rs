@@ -1005,6 +1005,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     let worker = crate::cluster_ddl::DdlStepWorker {
         sess_pool,
         step_buffer: MutationBuffer::new(),
+        step_start: Default::default(),
         step_sql: Default::default(),
         store: Some(Arc::new(StoreSnapshotMeta { opener: Arc::clone(&opener), timeout })),
         region_store: backfiller.region_store(),
@@ -1309,12 +1310,11 @@ where
                     .snapshot_at_for(for_update_ts, true)
                     .map_err(|error| ClusterDdlError::backfill_storage(error))?,
             );
+            // The statement stages into the transaction that holds the lock:
+            // the session's BEGIN binds its buffer to it.
+            transaction.bind_mutation_buffer(&buffer);
             let ddl_se = sess_pool.open_step_session(for_update_ts, &buffer)
                 .map_err(DdlPlanError::from_mysql_error)?;
-            // The session's BEGIN found an empty buffer; bound now, the
-            // statement stages into the transaction that holds the lock (an
-            // empty handle attaches without replacing its locks).
-            transaction.bind_mutation_buffer(&buffer);
             let mut execute = |sql: &str| {
                 tidb_ddl_build::session_pool::execute(&ddl_se, sql, "insert_job", &[]).map(drop)
             };
@@ -1610,15 +1610,19 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
         }),
     )?;
     let start_ts = transaction.start_ts();
-    // Go `w.sess`'s membuffer for this step: the step's session statements
-    // stage into it, and it commits with the step's meta writes.
-    let mut buffer = MutationBuffer::new();
+    // Go `w.sess`'s membuffer for this step, the step transaction's own: the
+    // step's session statements stage into it, and it commits with the
+    // step's meta writes.
+    let buffer = MutationBuffer::new();
+    transaction.bind_mutation_buffer(&buffer);
+    let step_start = buffer.checkpoint();
     let mut schema_state = phase.schema_state.clone();
     schema_state.step_kv_context = Some(step_kv_context);
     // Go `w.sess` for this step, kept until the step commits: the MDL row
     // below runs on it too.
-    let mut step_sql: crate::job_txn::StepSqlSlot = Default::default();
+    let step_sql: crate::job_txn::StepSqlSlot = Default::default();
     schema_state.worker.step_buffer = buffer.clone();
+    schema_state.worker.step_start = step_start;
     schema_state.worker.step_sql = Arc::clone(&step_sql);
     // Go `transitOneJobStep`: `jobCtx.mustRollbackTxnOnError = false`.
     schema_state.worker.step_ctx = Default::default();
@@ -1638,6 +1642,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             &|| refresh_ddl_error_count_limit(&*sess_pool, phase.ddl_job_id),
         ) {
             Ok(PersistedDdlJobPlan::Paused) => {
+                end_step_session(&step_sql);
                 transaction
                     .rollback()
                     .map_err(ClusterDdlError::NotCommitted)?;
@@ -1649,6 +1654,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 publish_version,
                 job,
             }) => {
+                end_step_session(&step_sql);
                 transaction
                     .rollback()
                     .map_err(ClusterDdlError::NotCommitted)?;
@@ -1660,6 +1666,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 });
             }
             Ok(PersistedDdlJobPlan::Reorg(reorg)) => {
+                end_step_session(&step_sql);
                 transaction
                     .rollback()
                     .map_err(ClusterDdlError::NotCommitted)?;
@@ -1672,6 +1679,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let step = match plan {
         Ok(step) => step,
         Err(error) => {
+            end_step_session(&step_sql);
             let _ = transaction.rollback();
             return Err(error.into());
         }
@@ -1714,10 +1722,11 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             let ddl_job_id = phase.ddl_job_id;
             // Rust's planned metadata and staged rows are not applied until
             // commit. Discard both, as Go resets failed action mutations, but
-            // keep this transaction's snapshot and conflict protection; the
-            // checkpoint's own statements stage into the fresh buffer.
-            buffer = MutationBuffer::new();
-            step_sql = Default::default();
+            // keep this transaction's snapshot and conflict protection: the
+            // step's staged rows go with its staging scope, and the
+            // checkpoint's own statements stage after it.
+            end_step_session(&step_sql);
+            buffer.restore(step_start);
             let session = crate::job_txn::StepSession {
                 pool: Arc::clone(&sess_pool),
                 buffer: buffer.clone(),
@@ -1732,6 +1741,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             let checkpoint = match checkpoint {
                 Ok(checkpoint) => checkpoint,
                 Err(error) => {
+                    end_step_session(&step_sql);
                     let _ = transaction.rollback();
                     return Err(error.into());
                 }
@@ -1748,6 +1758,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
         match deliver_placement_bundles(&pd_http_client, &write.placement_bundles, timeout) {
             Ok(receipt) => receipt,
             Err(error) => {
+                end_step_session(&step_sql);
                 let _ = transaction.rollback();
                 return Err(error);
             }
@@ -1759,6 +1770,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             if let Err(error) = tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(
                 &write.placement_bundles,
             ) {
+                end_step_session(&step_sql);
                 let _ = transaction.rollback();
                 return Err(ClusterDdlError::NotCommitted(format!(
                     "failed to notify PD the placement rules: {error}"
@@ -1770,6 +1782,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let label_receipt = match deliver_label_rules(&write) {
         Ok(receipt) => receipt,
         Err(error) => {
+            end_step_session(&step_sql);
             let _ = transaction.rollback();
             return Err(compensate_external_delivery(
                 error,
@@ -1781,6 +1794,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     };
     if let Some(update) = &write.resource_group_update {
         if let Err(error) = update.apply() {
+            end_step_session(&step_sql);
             let _ = transaction.rollback();
             return Err(compensate_external_delivery(
                 ClusterDdlError::NotCommitted(error),
@@ -1799,17 +1813,13 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             }, start_ts, write.ddl_job_id, write.schema_version, owner_id,
         );
         if let Err(error) = registered {
+            end_step_session(&step_sql);
             let _ = transaction.rollback();
             return Err(error.into());
         }
     }
     // The step's session ends; its writes stay in the step's buffer.
-    drop(
-        step_sql
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take(),
-    );
+    end_step_session(&step_sql);
     if let Err(error) = (phase.check_owner)() {
         let _ = transaction.rollback();
         return Err(compensate_external_delivery(
@@ -1820,6 +1830,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
         ));
     }
     let planned_version = write.schema_version;
+    buffer.release(step_start);
     match transaction.commit_with(&buffer, write.mutations) {
         Ok(_) => {
             if planned_version != 0 {
@@ -1860,6 +1871,13 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             }
         }
     }
+}
+
+/// Ends the step's `w.sess`, leaving its statements' writes in the step's
+/// buffer. Go's `w.sess` ends with its transaction, which is the step's, so
+/// the session ends before the step transaction commits or rolls back.
+fn end_step_session(slot: &crate::job_txn::StepSqlSlot) {
+    drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
 }
 
 /// Go `errno.ErrWriteConflict`, which a lost optimistic prewrite reports.

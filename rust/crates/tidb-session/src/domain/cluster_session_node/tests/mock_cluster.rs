@@ -411,6 +411,42 @@ impl PendingClusterSnapshot for MockPendingSnapshot {
     }
 }
 
+impl MockTransactions {
+    /// The mock's publication of a restricted write plan at `read_ts`.
+    fn publish(
+        &self,
+        buffer: &MutationBuffer,
+        read_ts: Option<u64>,
+        resource_group: &str,
+    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
+        self.0.record_resource_group(resource_group);
+        let staged = buffer.snapshot();
+        if staged.is_empty() {
+            return Ok(None);
+        }
+        if let Some(error) = self.0.injected_commit_failure() {
+            return Err(error);
+        }
+        // Autocommit publishes at the timestamp the statement READ at, which is
+        // what puts a commit that landed in between inside TiKV's conflict
+        // check. A statement that read nothing has none and takes a fresh one.
+        let start_ts = match read_ts {
+            Some(u64::MAX) => {
+                buffer.reset();
+                return Err(SqlQueryError::unknown(
+                    "refusing to publish at the max-ts read marker".to_owned(),
+                ));
+            }
+            Some(read_ts) => read_ts,
+            None => self.0.timestamp(),
+        };
+        let outcome = self.0.publish(staged, start_ts);
+        commit_outcome_to_sql_error(&outcome).map_err(sql_error)?;
+        buffer.reset();
+        Ok(CommittedTxnInfo::from_outcome(&outcome))
+    }
+}
+
 impl ClusterTransactions for MockTransactions {
     fn kv_storage(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage> {panic!("unexpected mock Store call")}
     fn prepare_snapshot(
@@ -518,38 +554,16 @@ impl ClusterTransactions for MockTransactions {
         }))
     }
 
-    fn commit(
+    fn commit_optimistic_mutations(
         &self,
-        buffer: &MutationBuffer,
-        read_ts: Option<u64>,
+        mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
+        read_ts: u64,
         resource_group: &str,
         _options: SessionTransactionOptions,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
-        self.0.record_resource_group(resource_group);
-        let staged = buffer.snapshot();
-        if staged.is_empty() {
-            return Ok(None);
-        }
-        if let Some(error) = self.0.injected_commit_failure() {
-            return Err(error);
-        }
-        // Autocommit publishes at the timestamp the statement READ at, which is
-        // what puts a commit that landed in between inside TiKV's conflict
-        // check. A statement that read nothing has none and takes a fresh one.
-        let start_ts = match read_ts {
-            Some(u64::MAX) => {
-                buffer.reset();
-                return Err(SqlQueryError::unknown(
-                    "refusing to publish at the max-ts read marker".to_owned(),
-                ));
-            }
-            Some(read_ts) => read_ts,
-            None => self.0.timestamp(),
-        };
-        let outcome = self.0.publish(staged, start_ts);
-        commit_outcome_to_sql_error(&outcome).map_err(sql_error)?;
-        buffer.reset();
-        Ok(CommittedTxnInfo::from_outcome(&outcome))
+    ) -> Result<(), SqlQueryError> {
+        let buffer = tidb_store_driver_txn::cluster_table_storage::mutation_buffer_from_mutations(mutations)
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+        self.publish(&buffer, Some(read_ts), resource_group).map(|_| ())
     }
 
     fn begin(

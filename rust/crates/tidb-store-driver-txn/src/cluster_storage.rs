@@ -91,15 +91,19 @@ pub type NativeMemDb = std::sync::Weak<tikv_client::transaction::unionstore::Mem
 struct NativeMemBuffer {
     local: tikv_client::transaction::unionstore::MemDb,
     bound: Option<(u64, NativeMemDb)>,
+    /// The footprint hook a statement installed while its transaction was
+    /// still pending: Go installs it right after `ActivateTxn`
+    /// (`session.Txn(true)`), on the transaction's MemDB.
+    pending_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 impl Default for NativeMemBuffer {
     fn default() -> Self {
-        let mut local = tikv_client::transaction::unionstore::MemDb::new();
+        let local = tikv_client::transaction::unionstore::MemDb::new();
         local.set_entry_size_limit(
             tidb_txnkv::txn_entry_size_limit(),
             tidb_txnkv::txn_total_size_limit(),
         );
-        Self { local, bound: None }
+        Self { local, bound: None, pending_hook: None }
     }
 }
 
@@ -225,31 +229,31 @@ impl TableInfoCache {
     }
 }
 
-/// What [`MutationBuffer::bind_native`] does with the SQL writes staged
-/// before the transaction `native` belongs to opened: `Some` when they are
-/// to become its MemDB (it is empty), keeping the transaction's own size
-/// limits (its activation's `kv.SizeLimits`); `None` when there were none.
-///
-/// Go `LazyTxn.initStmtBuf` takes no statement staging on a pipelined
-/// transaction, whose MemDB is its own: what the statement staged before the
-/// activation is only its checkpoints, which a pipelined flush cannot carry.
-pub fn adopt_pending_writes(
+/// Go `LazyTxn.initStmtBuf` at the transaction's activation: a statement
+/// that took its staging handle while the transaction was still pending
+/// (`local` holds its stages and no write: Go activates before the first
+/// write, `Txn(true)`) gets the same handles on the transaction's MemDB
+/// `native`. A pipelined transaction takes no statement staging.
+pub fn init_stmt_buf(
     native: &tikv_client::transaction::unionstore::MemDb,
     local: tikv_client::transaction::unionstore::MemDb,
-) -> Option<tikv_client::transaction::unionstore::MemDb> {
+) {
+    assert!(
+        local.is_empty(),
+        "SQL writes staged before their transaction activated"
+    );
     if native.is_managed_pipelined() {
-        assert!(local.is_empty(), "bind pending SQL writes before a pipelined transaction activates");
-        None
-    } else if native.is_empty() {
-        let (entry_limit, total_limit) = native.entry_size_limit();
-        local.set_entry_size_limit(entry_limit, total_limit);
-        Some(local)
-    } else {
+        return;
+    }
+    let stages = local.stages().len();
+    if stages > 0 {
         assert!(
-            local.is_empty() && local.stages().is_empty(),
-            "bind pending SQL writes before acquiring locks"
+            native.stages().is_empty(),
+            "a statement staged before activation meets the transaction's own stages"
         );
-        None
+        for _ in 0..stages {
+            native.staging();
+        }
     }
 }
 
@@ -464,22 +468,9 @@ impl MutationBuffer {
         });
     }
 
-    /// Attach SQL staging to the native transaction. Pending statement writes
-    /// must be attached before acquiring locks; an empty handle can also attach
-    /// to a transaction that already owns locks without replacing its MemDB.
-    /// Go `kv.SizeLimits` for a transaction that is not open yet: the limits
-    /// its SQL writes are checked against until it opens (an open one keeps
-    /// the limits it activated with).
-    pub fn set_pending_size_limits(&self, entry_limit: u64, total_limit: u64) {
-        let mut state = self.state();
-        if state.memdb.bound.is_none() {
-            state.memdb.local.set_entry_size_limit(entry_limit, total_limit);
-        }
-    }
-
     /// Binds this buffer to the native transaction `owner`. `adopt` runs
-    /// once against that transaction with the writes staged before it opened
-    /// (see [`adopt_pending_writes`]) and answers its MemDB, or `None` when
+    /// once against that transaction with the buffer's pending MemDB (see
+    /// [`init_stmt_buf`]) and answers the transaction's MemDB, or `None` when
     /// the transaction has already finished.
     pub fn bind_native(
         &self,
@@ -501,16 +492,18 @@ impl MutationBuffer {
         );
         let local = std::mem::replace(&mut state.memdb.local, NativeMemBuffer::default().local);
         let native = adopt(local).expect("cannot bind a finished transaction");
+        if let Some(hook) = state.memdb.pending_hook.take() {
+            if let Some(memdb) = native.upgrade() {
+                memdb.set_memory_footprint_change_hook(hook);
+            }
+        }
         state.memdb.bound = Some((owner, native));
     }
-    /// Transfer an unbound statement buffer to its newly opened transaction.
-    pub fn take_native_buffer(&self) -> tikv_client::transaction::unionstore::MemDb {
-        let mut state = self.state();
-        assert!(
-            state.memdb.bound.is_none(),
-            "a bound SQL buffer must commit through its native transaction"
-        );
-        std::mem::replace(&mut state.memdb.local, NativeMemBuffer::default().local)
+    /// The bound native transaction's start timestamp and MemDB, if any: a
+    /// session that serves another owner's transaction (Go's DDL step
+    /// session, whose `Txn()` is the step's) binds its own buffer to it.
+    pub fn native_binding(&self) -> Option<(u64, NativeMemDb)> {
+        self.state().memdb.bound.clone()
     }
     /// The start timestamp of the bound native transaction, if any.
     pub fn native_owner(&self) -> Option<u64> {
@@ -838,7 +831,11 @@ impl MutationBuffer {
     /// Go `txn.SetMemoryFootprintChangeHook`: `hook` hears the
     /// authoritative MemDB's footprint each time it changes.
     pub fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
-        self.state()
+        let mut state = self.state();
+        if state.memdb.bound.is_none() {
+            state.memdb.pending_hook = Some(Arc::clone(&hook));
+        }
+        state
             .memdb
             .write(|buffer| buffer.set_memory_footprint_change_hook(hook));
     }
@@ -2169,11 +2166,9 @@ mod tests {
             &self,
         ) -> impl FnOnce(tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb> + '_ {
             move |local| {
-                let mut slot = self.0.lock().unwrap();
-                let native = slot.as_mut()?;
-                if let Some(local) = adopt_pending_writes(native, local) {
-                    *native = Arc::new(local);
-                }
+                let slot = self.0.lock().unwrap();
+                let native = slot.as_ref()?;
+                init_stmt_buf(native, local);
                 Some(Arc::downgrade(native))
             }
         }
@@ -2228,14 +2223,28 @@ mod tests {
     }
 
     #[test]
-    fn binding_adopts_the_writes_staged_before_the_transaction_opened() {
+    fn binding_carries_a_pending_statement_staging_to_the_transaction() {
+        // Go `initStmtBuf` at activation: a statement's staging handle taken
+        // while the transaction was pending names the same stage after it.
         let buffer = MutationBuffer::new();
-        buffer.set(key(b"early"), b"value".to_vec()).unwrap();
+        let checkpoint = buffer.checkpoint();
         let native = NativeTxn::new();
         buffer.bind_native(42, native.adopt());
-        assert_eq!(native.memdb().get_readonly(b"early").unwrap(), b"value");
-        buffer.set(key(b"late"), b"value".to_vec()).unwrap();
-        assert_eq!(native.memdb().get_readonly(b"late").unwrap(), b"value");
+        buffer.set(key(b"k"), b"v".to_vec()).unwrap();
+        assert_eq!(native.memdb().stages().len(), 1);
+        buffer.restore(checkpoint);
+        assert!(buffer.get(&key(b"k")).is_none());
+        buffer.release(checkpoint);
+        assert!(native.memdb().stages().is_empty());
+
+        // A write before activation is refused: Go activates first.
+        let early = MutationBuffer::new();
+        early.set(key(b"early"), b"value".to_vec()).unwrap();
+        let native = NativeTxn::new();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            early.bind_native(43, native.adopt());
+        }))
+        .is_err());
     }
 
     #[test]
@@ -2266,10 +2275,6 @@ mod tests {
         buffer.bind_native(42, native.adopt());
         buffer.set(key(b"a"), b"value".to_vec()).unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            buffer.take_native_buffer();
-        }))
-        .is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             buffer.bind_native(43, native.adopt());
         }))
         .is_err());
@@ -2295,10 +2300,7 @@ mod tests {
         assert_eq!(buffer.native_owner(), None);
         assert!(buffer.is_empty());
         buffer.set(key(b"next"), b"value".to_vec()).unwrap();
-        assert_eq!(
-            buffer.take_native_buffer().get_readonly(b"next").unwrap(),
-            b"value"
-        );
+        assert_eq!(buffer.get(&key(b"next")), Some(Some(b"value".to_vec())));
     }
 
     #[test]
@@ -2493,7 +2495,7 @@ mod tests {
     }
 
     #[test]
-    fn transferring_the_native_buffer_keeps_tombstones_and_assertions() {
+    fn a_staged_delete_keeps_the_inserts_presumption_and_assertion() {
         let buffer = MutationBuffer::new();
         buffer.set(key(b"b"), b"value".to_vec()).unwrap();
         buffer
@@ -2507,13 +2509,11 @@ mod tests {
                 (key(b"a"), None, false, tidb_txnkv::AssertionOp::AssertNone),
             ])
             .unwrap();
-        let native = buffer.take_native_buffer();
-        assert_eq!(native.get_readonly(b"b").unwrap(), b"value");
-        assert!(native.get_readonly(b"a").unwrap().is_empty());
-        let flags = native.get_flags_readonly(b"a").unwrap();
+        assert_eq!(buffer.get(&key(b"b")), Some(Some(b"value".to_vec())));
+        assert_eq!(buffer.get(&key(b"a")), Some(None));
+        let flags = buffer.get_flags(b"a").unwrap();
         assert!(flags.has_presume_key_not_exists());
         assert!(flags.has_assert_unknown());
-        assert!(buffer.is_empty());
     }
 
     #[test]

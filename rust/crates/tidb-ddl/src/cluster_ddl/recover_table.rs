@@ -35,6 +35,10 @@ pub struct DdlStepWorker {
     /// The step's staged writes (Go `w.sess`'s membuffer): the step's
     /// session statements stage into it, and the step commits it.
     pub step_buffer: tidb_store_driver_txn::cluster_storage::MutationBuffer,
+    /// Where the step's writes start in `step_buffer`: a step that discards
+    /// its mutations (Go `w.sess.Rollback` / `w.sess.Reset`) rolls back to
+    /// it, still inside the step's transaction.
+    pub step_start: tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
     /// The step's one session over `step_buffer` (Go `w.sess`).
     pub step_sql: crate::job_txn::StepSqlSlot,
     /// Go `meta.NewReader(w.store.GetSnapshot(kv.NewVersion(ts)))`.
