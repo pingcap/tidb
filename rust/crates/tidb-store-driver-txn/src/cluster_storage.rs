@@ -88,8 +88,9 @@ pub struct BufferCheckpoint {
 /// its transaction finished.
 pub type NativeMemDb = std::sync::Weak<tikv_client::transaction::unionstore::MemDb>;
 
+#[derive(Clone)]
 struct NativeMemBuffer {
-    local: tikv_client::transaction::unionstore::MemDb,
+    local: Arc<tikv_client::transaction::unionstore::MemDb>,
     bound: Option<(u64, NativeMemDb)>,
     /// The footprint hook a statement installed while its transaction was
     /// still pending: Go installs it right after `ActivateTxn`
@@ -98,7 +99,7 @@ struct NativeMemBuffer {
 }
 impl Default for NativeMemBuffer {
     fn default() -> Self {
-        let local = tikv_client::transaction::unionstore::MemDb::new();
+        let local = Arc::new(tikv_client::transaction::unionstore::MemDb::new());
         local.set_entry_size_limit(
             tidb_txnkv::txn_entry_size_limit(),
             tidb_txnkv::txn_total_size_limit(),
@@ -130,7 +131,7 @@ impl NativeMemBuffer {
         }
     }
     fn write<T>(
-        &mut self,
+        &self,
         f: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> T,
     ) -> T {
         self.read(f)
@@ -152,20 +153,12 @@ impl NativeMemBuffer {
     fn stages(&self) -> Vec<tikv_client::transaction::arena::MemdbCheckpoint> {
         self.read(|b| b.stages())
     }
-    /// Drops the binding to a native transaction that has already finished
-    /// and reports whether it did. A statement whose lock or write request
-    /// fails terminally can end its transaction before the statement's own
-    /// rollback runs; the transaction's MemDB, and every write staged in it,
-    /// went away with it, so there is nothing left to roll back.
-    fn detach_finished(&mut self) -> bool {
-        let finished = self
-            .bound
+    /// Whether the bound native transaction already finished: its MemDB,
+    /// and every write staged in it, went away with it.
+    fn finished(&self) -> bool {
+        self.bound
             .as_ref()
-            .is_some_and(|(_, native)| native.strong_count() == 0);
-        if finished {
-            self.bound = None;
-        }
-        finished
+            .is_some_and(|(_, native)| native.strong_count() == 0)
     }
     fn len(&self) -> usize {
         self.read(|b| b.len())
@@ -179,19 +172,19 @@ impl NativeMemBuffer {
     fn memory_footprint(&self) -> u64 {
         self.read(|b| b.memory_footprint())
     }
-    fn update_flags(&mut self, key: &[u8], flags: &[tikv_client::kv::FlagsOp]) {
+    fn update_flags(&self, key: &[u8], flags: &[tikv_client::kv::FlagsOp]) {
         self.write(|b| b.update_flags(key, flags))
     }
-    fn staging(&mut self) -> usize {
+    fn staging(&self) -> usize {
         self.write(|b| b.staging())
     }
-    fn cleanup(&mut self, handle: usize) {
+    fn cleanup(&self, handle: usize) {
         self.write(|b| b.cleanup(handle))
     }
-    fn release(&mut self, handle: usize) {
+    fn release(&self, handle: usize) {
         self.write(|b| b.release(handle))
     }
-    fn reset(&mut self) {
+    fn reset(&self) {
         self.write(|b| b.reset())
     }
 }
@@ -236,7 +229,7 @@ impl TableInfoCache {
 /// `native`. A pipelined transaction takes no statement staging.
 pub fn init_stmt_buf(
     native: &tikv_client::transaction::unionstore::MemDb,
-    local: tikv_client::transaction::unionstore::MemDb,
+    local: &tikv_client::transaction::unionstore::MemDb,
 ) {
     assert!(
         local.is_empty(),
@@ -271,7 +264,10 @@ pub fn select_staged_value(buffer: &tikv_client::transaction::unionstore::MemDb,
 /// statement deltas; values, flags, checkpoints and rollback belong to MemDB.
 #[derive(Clone, Default)]
 pub struct MutationBuffer {
-    state: Arc<Mutex<BufferState>>,
+    /// The binding (Go `LazyTxn`'s transaction, whose MemDB the writes go
+    /// to): swapped whole when the buffer binds or its transaction ends, so
+    /// a staged write takes the MemDB's own lock alone.
+    state: Arc<arc_swap::ArcSwap<BufferState>>,
     /// Go `tikvTxn.idxNameCache`.
     idx_name_cache: TableInfoCache,
     /// Go `LazyTxn.inStmtBufCleanup`: the statement-buffer owner sets this
@@ -281,7 +277,7 @@ pub struct MutationBuffer {
     in_stmt_buf_cleanup: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BufferState {
     memdb: NativeMemBuffer,
 }
@@ -306,7 +302,7 @@ impl BufferState {
             })
             .ok()
     }
-    fn stage(&mut self, key: Key, value: Option<Vec<u8>>) -> Result<(), StorageError> {
+    fn stage(&self, key: Key, value: Option<Vec<u8>>) -> Result<(), StorageError> {
         self.stage_batch(std::iter::once((
             key,
             value,
@@ -315,7 +311,7 @@ impl BufferState {
         )))
     }
     fn stage_batch(
-        &mut self,
+        &self,
         writes: impl IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_txnkv::AssertionOp)>,
     ) -> Result<(), StorageError> {
         // One native transaction borrow covers the entire statement batch.
@@ -372,7 +368,7 @@ impl BufferState {
         Ok(())
     }
     fn set_with_flags(
-        &mut self,
+        &self,
         key: &Key,
         value: Option<&[u8]>,
         flags: &[tikv_client::kv::FlagsOp],
@@ -475,9 +471,9 @@ impl MutationBuffer {
     pub fn bind_native(
         &self,
         owner: u64,
-        adopt: impl FnOnce(tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb>,
+        adopt: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb>,
     ) {
-        let mut state = self.state();
+        let state = self.state();
         if state
             .memdb
             .bound
@@ -490,14 +486,15 @@ impl MutationBuffer {
             state.memdb.bound.is_none(),
             "SQL buffer is still owned by another native transaction"
         );
-        let local = std::mem::replace(&mut state.memdb.local, NativeMemBuffer::default().local);
-        let native = adopt(local).expect("cannot bind a finished transaction");
-        if let Some(hook) = state.memdb.pending_hook.take() {
+        let native = adopt(&state.memdb.local).expect("cannot bind a finished transaction");
+        if let Some(hook) = &state.memdb.pending_hook {
             if let Some(memdb) = native.upgrade() {
-                memdb.set_memory_footprint_change_hook(hook);
+                memdb.set_memory_footprint_change_hook(Arc::clone(hook));
             }
         }
-        state.memdb.bound = Some((owner, native));
+        let mut bound = BufferState::default();
+        bound.memdb.bound = Some((owner, native));
+        self.state.store(Arc::new(bound));
     }
     /// The bound native transaction's start timestamp and MemDB, if any: a
     /// session that serves another owner's transaction (Go's DDL step
@@ -589,7 +586,7 @@ impl MutationBuffer {
     }
     /// Consumes current absence checks while preserving staged values.
     pub fn take_presume_not_exists(&self) -> BTreeSet<Key> {
-        let mut state = self.state();
+        let state = self.state();
         let keys: BTreeSet<Key> = {
             let mut iter = state.memdb.iter_with_flags(None, None);
             let mut keys = BTreeSet::new();
@@ -655,7 +652,7 @@ impl MutationBuffer {
 
     /// Starts a native staging scope and records the SQL delta position.
     pub fn checkpoint(&self) -> BufferCheckpoint {
-        let mut state = self.state();
+        let state = self.state();
         // Go `LazyTxn.initStmtBuf`: no statement staging on a pipelined
         // transaction.
         let native = if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
@@ -679,7 +676,7 @@ impl MutationBuffer {
     ///
     /// The flush's failure (a key error the flush met is the statement's).
     pub fn may_flush(&self) -> Result<(), StorageError> {
-        let mut state = self.state();
+        let state = self.state();
         if !state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
             return Ok(());
         }
@@ -744,8 +741,8 @@ impl MutationBuffer {
     /// Ends a statement scope after its delta has been consumed. Outer SQL
     /// savepoints remain active; completed transaction scopes are already gone.
     pub fn release(&self, checkpoint: BufferCheckpoint) {
-        let mut state = self.state();
-        if state.memdb.detach_finished() {
+        let state = self.state();
+        if self.detach_finished(&state) {
             return;
         }
         while checkpoint.native != 0 && state.memdb.stages().len() >= checkpoint.native {
@@ -831,13 +828,15 @@ impl MutationBuffer {
     /// Go `txn.SetMemoryFootprintChangeHook`: `hook` hears the
     /// authoritative MemDB's footprint each time it changes.
     pub fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
-        let mut state = self.state();
-        if state.memdb.bound.is_none() {
-            state.memdb.pending_hook = Some(Arc::clone(&hook));
-        }
+        let state = self.state();
         state
             .memdb
-            .write(|buffer| buffer.set_memory_footprint_change_hook(hook));
+            .write(|buffer| buffer.set_memory_footprint_change_hook(Arc::clone(&hook)));
+        if state.memdb.bound.is_none() {
+            let mut pending = BufferState::clone(&state);
+            pending.memdb.pending_hook = Some(hook);
+            self.state.store(Arc::new(pending));
+        }
     }
     /// Go `LazyTxn.inStmtBufCleanup`, shared with the footprint hook.
     pub fn in_stmt_buf_cleanup(&self) -> Arc<std::sync::atomic::AtomicBool> {
@@ -855,14 +854,13 @@ impl MutationBuffer {
     /// native owner (only this boundary may detach it, as the cleanup also
     /// runs after that owner is consumed), and the local one is replaced.
     pub fn reset(&self) {
-        let mut state = self.state();
-        state.memdb = NativeMemBuffer::default();
+        self.state.store(Arc::default());
         self.idx_name_cache.clear();
     }
     /// Rolls back through native staging while retaining the checkpoint for another retry.
     pub fn restore(&self, checkpoint: BufferCheckpoint) {
-        let mut state = self.state();
-        if state.memdb.detach_finished() {
+        let state = self.state();
+        if self.detach_finished(&state) {
             return;
         }
         // Go `LazyTxn.cleanupStmtBuf` skips a pipelined transaction: what it
@@ -897,10 +895,20 @@ impl MutationBuffer {
         self.state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, BufferState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+    fn state(&self) -> arc_swap::Guard<Arc<BufferState>> {
+        self.state.load()
+    }
+    /// Drops the binding to a native transaction that has already finished
+    /// and reports whether it did. A statement whose lock or write request
+    /// fails terminally can end its transaction before the statement's own
+    /// rollback runs; the transaction's MemDB, and every write staged in it,
+    /// went away with it, so there is nothing left to roll back.
+    fn detach_finished(&self, state: &BufferState) -> bool {
+        let finished = state.memdb.finished();
+        if finished {
+            self.state.store(Arc::default());
+        }
+        finished
     }
 }
 
@@ -2164,7 +2172,7 @@ mod tests {
 
         fn adopt(
             &self,
-        ) -> impl FnOnce(tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb> + '_ {
+        ) -> impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb> + '_ {
             move |local| {
                 let slot = self.0.lock().unwrap();
                 let native = slot.as_ref()?;

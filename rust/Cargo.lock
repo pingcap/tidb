@@ -11399,6 +11399,7 @@ dependencies = [
 name = "tidb-store-driver-txn"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "futures",
  "prost 0.14.4",
  "reqwest 0.13.4",
