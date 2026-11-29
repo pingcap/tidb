@@ -13,7 +13,7 @@ use crate::oracle::ReadTimestampValidator;
 use crate::pd::{PdClient, PdRpcClient};
 use crate::proto::kvrpcpb;
 use crate::proto::pdpb::Timestamp;
-use crate::request::{EncodeKeyspace, KeyMode, Keyspace};
+use crate::request::{EncodeKeyspace, KeyMode, Keyspace, TruncateKeyspace};
 use crate::resource_control::ResourceGroupControllerHandle;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::{snapshot_cache_entry_size, SNAPSHOT_CACHE_SIZE_LIMIT};
@@ -41,6 +41,7 @@ pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
     keyspace: Keyspace,
     keyspace_name: Option<String>,
     lock_backoff: Backoff,
+    region_backoff: Backoff,
     read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
     visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
     lock_resolver_context: ResolveLocksContext,
@@ -76,6 +77,7 @@ struct KvSnapshotMu {
     read_replica_scope: String,
     read_lock_context: ReadLockContext,
     request_source: RequestSource,
+    enable_async_batch_get: bool,
     cache: SnapshotCache,
 }
 
@@ -85,9 +87,43 @@ struct KvSnapshotMu {
 struct SnapshotCache {
     cached: HashMap<Key, Option<Value>>,
     cached_size: i64,
+    /// client-go `KVSnapshot.mu.hitCnt`, counted under the read lock.
+    hit_cnt: std::sync::atomic::AtomicI64,
 }
 
 impl SnapshotCache {
+    /// client-go `KVSnapshot.UpdateSnapshotCache(keys, m)`: every key read,
+    /// a missing one cached as absent; past the size limit, entries the
+    /// read did not need are evicted.
+    fn update_batch(&mut self, keys: &[Key], values: &HashMap<Key, Value>) {
+        for key in keys {
+            let value = values.get(key).cloned();
+            let entry = value.clone().map(|value| ValueEntry::new(value, 0));
+            self.cached_size += snapshot_cache_entry_size(key, &entry);
+            if let Some(old) = self.cached.insert(key.clone(), value) {
+                let old = old.map(|value| ValueEntry::new(value, 0));
+                self.cached_size -= snapshot_cache_entry_size(key, &old) - key.len() as i64;
+            }
+        }
+        if self.cached_size < SNAPSHOT_CACHE_SIZE_LIMIT {
+            return;
+        }
+        let evictable = self
+            .cached
+            .keys()
+            .filter(|cached| !values.contains_key(*cached))
+            .cloned()
+            .collect::<Vec<_>>();
+        for evicted in evictable {
+            let value = self.cached.remove(&evicted).flatten();
+            let entry = value.map(|value| ValueEntry::new(value, 0));
+            self.cached_size -= snapshot_cache_entry_size(&evicted, &entry);
+            if self.cached_size < SNAPSHOT_CACHE_SIZE_LIMIT {
+                break;
+            }
+        }
+    }
+
     /// client-go `KVSnapshot.UpdateSnapshotCache` for one key.
     fn update(&mut self, key: Key, value: Option<Value>) {
         let entry = value.clone().map(|value| ValueEntry::new(value, 0));
@@ -147,6 +183,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             keyspace_name,
             // An optimistic transaction's (`TransactionOptions::new_optimistic`).
             lock_backoff: crate::request::RetryOptions::default_optimistic().lock_backoff,
+            region_backoff: crate::request::RetryOptions::default_optimistic().region_backoff,
             read_timestamp_validator,
             visibility_validator,
             lock_resolver_context,
@@ -174,6 +211,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 read_replica_scope: String::new(),
                 read_lock_context: ReadLockContext::default(),
                 request_source: RequestSource::default(),
+                enable_async_batch_get: false,
                 cache: SnapshotCache::default(),
             }),
         }
@@ -199,7 +237,12 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let _timer = crate::stats::snapshot_command_timer("get", internal);
             let (cached, point_get) = {
                 let mu = self.read_mu();
-                (mu.cache.cached.get(&key).cloned(), self.point_get(&mu))
+                let cached = mu.cache.cached.get(&key).cloned();
+                if cached.is_some() {
+                    // client-go `atomic.AddInt64(&s.mu.hitCnt, 1)`.
+                    mu.cache.hit_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (cached, self.point_get(&mu))
             };
             if let Some(value) = cached {
                 return Ok(value);
@@ -234,12 +277,82 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     }
 
     fn point_get(&self, mu: &KvSnapshotMu) -> PointGet<PdC> {
-        let mut replica_read_config = mu.replica_read_config.clone();
-        if replica_read_config.read_type.is_follower_read() {
+        let mut point_get = self.read_settings(mu);
+        if point_get.replica_read_config.read_type.is_follower_read() {
             if let Some(adjuster) = &mu.replica_read_adjuster {
-                replica_read_config.apply_adjustment(adjuster(1));
+                point_get.replica_read_config.apply_adjustment(adjuster(1));
             }
         }
+        point_get
+    }
+
+    /// client-go `KVSnapshot.BatchGet`: the values of `keys` at the
+    /// snapshot's version, the cached ones from the cache (a cached miss is
+    /// a hit with no pair) and the rest read from TiKV. Missing keys have no
+    /// pair.
+    pub async fn batch_get(
+        &self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+    ) -> Result<Vec<crate::KvPair>> {
+        let keyspace = self.keyspace;
+        let keys = keys
+            .into_iter()
+            .map(|key| key.into().encode_keyspace(keyspace, KeyMode::Txn));
+        let (mut pairs, missing, batch, trace) = {
+            let mu = self.read_mu();
+            let mut pairs = Vec::new();
+            let mut missing = Vec::new();
+            for key in keys {
+                match mu.cache.cached.get(&key) {
+                    Some(value) => {
+                        mu.cache.hit_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(value) = value {
+                            pairs.push(crate::KvPair(key, value.clone()));
+                        }
+                    }
+                    None => missing.push(key),
+                }
+            }
+            let batch = crate::transaction::transaction::BatchGet {
+                settings: self.read_settings(&mu),
+                replica_read_adjuster: mu.replica_read_adjuster.clone(),
+                region_backoff: self.region_backoff.clone(),
+                internal: mu.request_source.is_internal(),
+                enable_async_batch_get: mu.enable_async_batch_get,
+            };
+            let trace = snapshot_read_trace_context_of(
+                mu.exec_details.as_ref(),
+                mu.caller_context.as_ref(),
+                mu.timestamp.version(),
+            );
+            (pairs, missing, batch, trace)
+        };
+        if !missing.is_empty() {
+            let cache_read = batch.settings.timestamp.version() != u64::MAX;
+            let read = batch.run(missing.clone());
+            let fetched = match trace {
+                Some(statement) => {
+                    crate::trace::with_trace_context(statement, Box::pin(read)).await?
+                }
+                None => read.await?,
+            };
+            if cache_read {
+                let values = fetched
+                    .iter()
+                    .map(|pair| (pair.0.clone(), pair.1.clone()))
+                    .collect::<HashMap<_, _>>();
+                self.write_mu().cache.update_batch(&missing, &values);
+            }
+            pairs.extend(fetched);
+        }
+        Ok(pairs
+            .into_iter()
+            .map(|pair| pair.truncate_keyspace(keyspace))
+            .collect())
+    }
+
+    /// The snapshot's settings for one read request.
+    fn read_settings(&self, mu: &KvSnapshotMu) -> PointGet<PdC> {
         PointGet {
             timestamp: mu.timestamp.clone(),
             rpc: self.rpc.clone(),
@@ -270,11 +383,34 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             read_timestamp_validator: self.read_timestamp_validator.clone(),
             visibility_validator: self.visibility_validator.clone(),
             read_replica_scope: mu.read_replica_scope.clone(),
-            replica_read_config,
+            replica_read_config: mu.replica_read_config.clone(),
             read_lock_context: mu.read_lock_context.clone(),
             lock_resolver_context: self.lock_resolver_context.clone(),
             request_source: mu.request_source.context_value(),
         }
+    }
+
+    /// client-go `KVSnapshot.SetSnapshotTS`: later reads are at `timestamp`;
+    /// the cached reads go (the hit count and the cached size stay, as Go's).
+    pub fn set_snapshot_timestamp(&self, timestamp: Timestamp) {
+        let mut mu = self.write_mu();
+        mu.timestamp = timestamp;
+        mu.cache.cached.clear();
+    }
+
+    /// client-go `KVSnapshot.SnapCacheHitCount`.
+    pub fn snap_cache_hit_count(&self) -> i64 {
+        self.read_mu().cache.hit_cnt.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// client-go `KVSnapshot.SnapCacheSize`.
+    pub fn snap_cache_size(&self) -> usize {
+        self.read_mu().cache.cached.len()
+    }
+
+    /// See [`crate::Transaction::set_enable_async_batch_get`].
+    pub fn set_enable_async_batch_get(&self, enabled: bool) {
+        self.write_mu().enable_async_batch_get = enabled;
     }
 
     /// The snapshot's version.
@@ -599,6 +735,96 @@ mod tests {
             reader.set_stale_read(true);
         });
         assert_same_get(&mut transaction, &snapshot, &requests).await;
+    }
+
+    type BatchRequests = Arc<Mutex<Vec<kvrpcpb::BatchGetRequest>>>;
+
+    /// A store that records every BatchGet and answers `value` for each key
+    /// but `missing`.
+    fn recording_batch_store() -> (Arc<MockPdClient>, BatchRequests) {
+        let requests = BatchRequests::default();
+        let captured = Arc::clone(&requests);
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                let request = request.downcast_ref::<kvrpcpb::BatchGetRequest>().unwrap();
+                captured.lock().unwrap().push(request.clone());
+                let pairs = request
+                    .keys
+                    .iter()
+                    .filter(|key| key.as_slice() != b"missing")
+                    .map(|key| kvrpcpb::KvPair {
+                        key: key.clone(),
+                        value: b"value".to_vec(),
+                        ..Default::default()
+                    })
+                    .collect();
+                Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        (pd_client, requests)
+    }
+
+    /// client-go's `KVTxn.BatchGet` reads through its `KVSnapshot`: a snapshot
+    /// batch read sends the request a transaction's batch read at the same
+    /// version and settings sends, and answers the same pairs.
+    #[tokio::test]
+    async fn a_snapshot_batch_get_sends_the_request_a_transaction_batch_get_sends() {
+        let (pd_client, requests) = recording_batch_store();
+        let (mut transaction, mut snapshot) = read_pair(&pd_client, 10);
+        on_both!(transaction, snapshot, |reader| {
+            reader.set_priority(Priority::High);
+            reader.set_not_fill_cache(true);
+            reader.set_task_id(7);
+            reader.set_isolation_level(kvrpcpb::IsolationLevel::Rc);
+            reader.set_resource_group_name("rg");
+            reader.set_resource_group_tag(Some(b"tag".to_vec()));
+            reader.set_request_source_internal(true);
+            reader.set_request_source_type("lightning");
+            reader.set_snapshot_read_timeout(Duration::from_millis(250));
+        });
+        let keys = || vec![b"a".to_vec(), b"missing".to_vec(), b"b".to_vec()];
+        let mut from_transaction = transaction.batch_get(keys()).await.unwrap().collect::<Vec<_>>();
+        let mut from_snapshot = snapshot.batch_get(keys()).await.unwrap();
+        from_transaction.sort_by(|a, b| a.0.cmp(&b.0));
+        from_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(from_transaction, from_snapshot);
+        assert_eq!(from_snapshot.len(), 2);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+    }
+
+    /// client-go `KVSnapshot.BatchGet` answers keys it read before from its
+    /// cache, a missing one included, and counts each as a hit; `SetSnapshotTS`
+    /// drops the cache and keeps the count.
+    #[tokio::test]
+    async fn a_snapshot_batch_get_caches_misses_and_counts_hits() {
+        let (pd_client, requests) = recording_batch_store();
+        let (_, snapshot) = read_pair(&pd_client, 10);
+        let snapshot = Arc::new(snapshot);
+        for _ in 0..2 {
+            let pairs = snapshot
+                .batch_get([b"a".to_vec(), b"missing".to_vec()])
+                .await
+                .unwrap();
+            assert_eq!(pairs, [crate::KvPair(b"a".to_vec().into(), b"value".to_vec())]);
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(snapshot.snap_cache_hit_count(), 2);
+        assert_eq!(snapshot.snap_cache_size(), 2);
+
+        // Two readers of one snapshot read it at once, through `&self`.
+        let (first, second) = (Arc::clone(&snapshot), Arc::clone(&snapshot));
+        let (left, right) = futures::join!(first.batch_get([b"c".to_vec()]), second.get(b"a".to_vec()));
+        assert_eq!(left.unwrap().len(), 1);
+        assert_eq!(right.unwrap(), Some(b"value".to_vec()));
+
+        snapshot.set_snapshot_timestamp(Timestamp::from_version(11));
+        assert_eq!(snapshot.snap_cache_size(), 0);
+        assert_eq!(snapshot.snap_cache_hit_count(), 3);
     }
 
     /// client-go `KVSnapshot.Get` answers a key it read before from its cache,
