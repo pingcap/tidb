@@ -14,6 +14,7 @@
 
 //! TiDB store facade. The transaction protocol and lock lifecycle belong to client-rust.
 use super::call_interceptor::CallSlot;
+use super::snapshot::TikvSnapshot;
 use super::CommitProtocol;
 use tidb_txnkv::transaction::*;
 use tidb_txnkv::driver::tikv_store::TikvStore;
@@ -40,18 +41,10 @@ pub struct TikvTxn<S: PdClient> {
     start_ts: u64,
     _start_ts_guard: tidb_txnkv::inner_txn::StartTsGuard,
     authority_id: u64,
-    snapshot_stats: Arc<tikv_client::SnapshotRuntimeStats>,
-    /// Go `kv.CollectRuntimeStats`: a point reader's own stats, collecting
-    /// the snapshot's RPCs instead of [`Self::snapshot_stats`] while set.
-    reader_snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
-    /// The timestamp the shared snapshot reads at (Go `KVSnapshot.version`,
-    /// set by `SetSnapshotTS`).
-    read_ts: std::sync::atomic::AtomicU64,
-    /// Go `KVTxn.GetUnionStore`: the MemDB over the shared snapshot, which
-    /// this transaction's reads go through with `&self`.
-    union: tikv_client::SyncUnionStore<S>,
+    /// Go `tikvSnapshot` over this transaction's union store: its reads,
+    /// shared with every reader of the transaction.
+    snapshot: TikvSnapshot<S>,
     snapshot_read_options: Option<tidb_txnkv::SnapshotReadOptions>,
-    collect_snapshot_stats: bool,
     /// The commit hook's protocol, `pipelined` and `flush_wait_ms`.
     commit_mode: Arc<std::sync::Mutex<Option<(CommittedProtocol, bool, i64)>>>,
     schema_error: Arc<std::sync::Mutex<Option<tidb_txnkv::transaction::SchemaLeaseError>>>,
@@ -65,10 +58,6 @@ pub struct TikvTxn<S: PdClient> {
     max_conflict_ts: u64,
     lock_expired: Arc<std::sync::atomic::AtomicU32>,
     statement_stage: Option<tidb_txnkv::StagingHandle>,
-    /// Go's statement ctx on this transaction's calls: the session's current
-    /// statement `RUDetails` and resource-group taggers, read when a call is
-    /// made. `None` for a transaction no SQL statement owns.
-    kv_context: Option<tidb_txnkv::StatementKvContextCell>,
     /// The statement values last installed on the client transaction.
     applied_kv_context: tidb_txnkv::StatementKvContext,
 }
@@ -89,6 +78,7 @@ impl<S: PdClient> tidb_txnkv::new_txn::TxnResourceGroup for TikvTxn<S> {
     fn set_resource_group_name(&mut self, name: &str) {
         self.engine.transaction_mut().set_resource_group_name(name);
         self.snapshot_read_options = None;
+        self.snapshot.state().rpc_interceptor = None;
     }
 }
 impl<S: PdClient> TikvTxn<S> {
@@ -146,9 +136,14 @@ impl<S: PdClient> TikvTxn<S> {
         } else {
             TikvTransactionDriver::new(transaction, Arc::clone(store.runtime()))
         };
-        let union = engine.transaction().get_union_store();
+        let snapshot = TikvSnapshot::new(
+            engine.transaction().get_union_store(),
+            calls.clone(),
+            start_ts,
+            snapshot_stats,
+        );
         Ok(Self {
-            union,
+            snapshot,
             engine,
             store: store.clone(),
             calls,
@@ -157,11 +152,7 @@ impl<S: PdClient> TikvTxn<S> {
             start_ts,
             _start_ts_guard: tidb_txnkv::inner_txn::ACTIVE_START_TS.hold(start_ts),
             authority_id,
-            snapshot_stats,
-            reader_snapshot_stats: None,
-            read_ts: std::sync::atomic::AtomicU64::new(start_ts),
             snapshot_read_options: None,
-            collect_snapshot_stats: false,
             commit_mode,
             schema_error: Default::default(),
             pessimistic: false,
@@ -170,7 +161,6 @@ impl<S: PdClient> TikvTxn<S> {
             max_conflict_ts: 0,
             lock_expired: Default::default(),
             statement_stage: None,
-            kv_context: None,
             applied_kv_context: Default::default(),
         })
     }
@@ -252,7 +242,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// (`SetOptionsOnTxnActive`, `SetOptionsBeforeCommit`, the executors'
     /// `setOptionForTopSQL`).
     pub fn set_statement_kv_context(&mut self, context: tidb_txnkv::StatementKvContextCell) {
-        self.kv_context = Some(context);
+        self.snapshot.state().kv_context = Some(context);
     }
     /// Installs the statement values in force on the client transaction
     /// before a call: client-rust charges its `RuDetails` on every RPC (Go's
@@ -262,10 +252,9 @@ impl<S: PdClient> TikvTxn<S> {
     /// `BatchGet`, `LockKeys`, `Commit`), and tags every request with the
     /// statement's tagger (Go `KVTxn.SetResourceGroupTagger`).
     fn apply_statement_kv_context(&mut self) {
-        let Some(cell) = &self.kv_context else {
+        let Some(context) = self.snapshot.read_state().kv_context.as_ref().map(|cell| cell.get()) else {
             return;
         };
-        let context = cell.get();
         // Go `util.SetSessionID(ctx, ConnectionID)`.
         if let Some(session_id) = context.session_id {
             self.engine.transaction_mut().inner_mut().set_context_session_id(session_id);
@@ -442,45 +431,27 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
     ) {
-        let unchanged = match (&self.reader_snapshot_stats, &stats) {
-            (Some(installed), Some(stats)) => Arc::ptr_eq(installed, stats),
-            (None, None) => true,
-            _ => false,
-        };
-        if unchanged {
-            return;
+        if let Some(active) = self.snapshot.set_reader_stats(stats) {
+            self.engine
+                .transaction_mut()
+                .inner_mut()
+                .set_snapshot_runtime_stats(Some(active));
         }
-        self.collect_snapshot_stats = stats.is_some();
-        self.reader_snapshot_stats = stats;
-        let active = Arc::clone(self.active_snapshot_stats());
-        self.engine
-            .transaction_mut()
-            .inner_mut()
-            .set_snapshot_runtime_stats(Some(active));
-    }
-    /// The statistics the native snapshot collects into now.
-    fn active_snapshot_stats(&self) -> &Arc<tikv_client::SnapshotRuntimeStats> {
-        self.reader_snapshot_stats
-            .as_ref()
-            .unwrap_or(&self.snapshot_stats)
     }
     /// Physical Get and BatchGet counts reported by the native snapshot.
     pub fn snapshot_point_rpc_counts(&self) -> (u64, u64) {
-        let stats = self.active_snapshot_stats();
-        (
-            stats.rpc_count(tikv_client::SnapshotRpcCommand::Get),
-            stats.rpc_count(tikv_client::SnapshotRpcCommand::BatchGet),
-        )
+        self.snapshot.snapshot_point_rpc_counts()
     }
     /// Point-read response details when collection is enabled.
     pub fn snapshot_point_response_stats(&self) -> tikv_client::PointResponseStats {
-        let mut stats = self.active_snapshot_stats().point_response_stats();
-        if !self.collect_snapshot_stats {
-            stats.invalidate();
-        }
-        stats
+        self.snapshot.snapshot_point_response_stats()
     }
-    fn read_error(error: impl std::fmt::Display) -> OptimisticCoordinatorError {
+    /// Go `KVTxn.GetSnapshot`: this transaction's reads, which readers share.
+    #[must_use]
+    pub fn snapshot(&self) -> TikvSnapshot<S> {
+        self.snapshot.clone()
+    }
+    pub(crate) fn read_error(error: impl std::fmt::Display) -> OptimisticCoordinatorError {
         OptimisticCoordinatorError::SnapshotGet(error.to_string())
     }
     fn transaction_error(error: crate::TikvTransactionError) -> OptimisticCoordinatorError {
@@ -494,7 +465,7 @@ impl<S: PdClient> TikvTxn<S> {
             error => Self::read_error(error),
         }
     }
-    fn client_read_error(error: tikv_client::Error) -> OptimisticCoordinatorError {
+    pub(crate) fn client_read_error(error: tikv_client::Error) -> OptimisticCoordinatorError {
         // client-go `KVSnapshot`'s `CheckVisibility` failure keeps its own
         // identity, so Go's `ToTiDBErr` gives it `ErrTxnAbortedByGC`.
         if let tikv_client::Error::TransactionAbortedByGc(_) = &error {
@@ -524,6 +495,7 @@ impl<S: PdClient> TikvTxn<S> {
                 .as_ref()
                 .map(|stats| Arc::clone(&stats.0)),
         );
+        self.snapshot.state().rpc_interceptor = Some(options.rpc_interceptor.clone());
         self.snapshot_read_options = Some(options.clone());
     }
 
@@ -596,69 +568,7 @@ impl<S: PdClient> TikvTxn<S> {
         }));
     }
 
-    /// Runs one read of the union store with Go's `ctx`: the calling
-    /// thread's span, under which a traced statement's client spans
-    /// (`tikvSnapshot.get`, `regionRequest.SendReqCtx`) report.
-    fn read<'a, F, T>(
-        &'a self,
-        operation: impl FnOnce(&'a tikv_client::UnionStore<S>) -> F,
-    ) -> tikv_client::Result<T>
-    where
-        F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
-    {
-        let span = tidb_tracing::current_span();
-        self.union
-            .block_on(move |store| tidb_txnkv::rpc::trace::with_span_ctx(span, operation(store)))
-    }
 
-    /// Prepares one read of the shared snapshot: Go passes the read the
-    /// statement ctx (its deadline and interceptor, its `RUDetails`,
-    /// `ExecDetails` and tagger, which `SetOption` installs on the
-    /// `KVSnapshot`), and `SetSnapshotTS` moves the snapshot to `read_ts`.
-    fn prepare_read(&self, read_ts: u64, call: &UnaryCallContext) {
-        let call = call.clone().with_rpc_interceptor(
-            self.snapshot_read_options
-                .as_ref()
-                .map(|o| o.rpc_interceptor.clone())
-                .unwrap_or_default(),
-        );
-        self.calls.set(&call);
-        let snapshot = self.union.inner().get_snapshot();
-        if let Some(cell) = &self.kv_context {
-            let context = cell.get();
-            if let Some(caller) = &context.caller_context {
-                snapshot.set_caller_context(caller.clone());
-            }
-            if let Some(ru_details) = &context.ru_details {
-                snapshot.set_ru_details(Arc::clone(ru_details));
-            }
-            if let Some(exec_details) = &context.exec_details {
-                snapshot.set_exec_details(Arc::clone(exec_details));
-            }
-            if let Some(tagger) = &context.resource_group_tagger {
-                let tagger = Arc::clone(tagger);
-                snapshot.set_resource_group_tagger(Some(Arc::new(
-                    move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger().build(Some(&mut tidb_txnkv::ClientRequest(request)));
-                    },
-                )));
-            }
-            if let Some(source_type) = &context.request_source_type {
-                snapshot.set_request_source_type(source_type.clone());
-            }
-            if let Some(name) = &context.resource_group_name {
-                snapshot.set_resource_group_name(name.clone());
-            }
-        }
-        snapshot.set_enable_async_batch_get(
-            tidb_config::config_tree::config::get_global_config()
-                .performance
-                .enable_async_batch_get,
-        );
-        if self.read_ts.swap(read_ts, std::sync::atomic::Ordering::SeqCst) != read_ts {
-            snapshot.set_snapshot_timestamp(Timestamp::from_version(read_ts));
-        }
-    }
     /// Reads through the native union store at the transaction start timestamp.
     pub fn snapshot_get(
         &self,
@@ -674,18 +584,7 @@ impl<S: PdClient> TikvTxn<S> {
         read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<SnapshotGetResult, OptimisticCoordinatorError> {
-        self.prepare_read(read_ts, call);
-        let before = self.snapshot_point_rpc_counts().0;
-        let value = self
-            .read(|store| store.get(key.to_vec()))
-            .map_err(Self::client_read_error)?;
-        // The store checks the read against its txn safe point after it
-        // returns (client-go `KVSnapshot.Get`'s `CheckVisibility`).
-        Ok(SnapshotGetResult {
-            start_ts: self.start_ts,
-            value,
-            rpc_count: self.snapshot_point_rpc_counts().0.saturating_sub(before),
-        })
+        self.snapshot.snapshot_get_at(key, read_ts, call)
     }
     /// Reads keys through the native union store at the start timestamp.
     pub fn snapshot_batch_get(
@@ -702,14 +601,7 @@ impl<S: PdClient> TikvTxn<S> {
         read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        self.prepare_read(read_ts, call);
-        let values = self
-            .read(|store| store.batch_get(keys.iter().cloned()))
-            .map_err(Self::client_read_error)?
-            .into_iter()
-            .map(|pair| (Vec::from(pair.0), pair.1))
-            .collect();
-        Ok(values)
+        self.snapshot.snapshot_batch_get_at(keys, read_ts, call)
     }
     /// Scans the transaction view in key order.
     pub fn snapshot_scan(
@@ -730,27 +622,7 @@ impl<S: PdClient> TikvTxn<S> {
         read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        // Go Scanner bounds each page RPC independently while retaining the
-        // caller's cancellation across the scan.
-        let scan_call = UnaryCallContext::with_optional_deadline(None, call.cancellation().clone());
-        self.prepare_read(read_ts, &scan_call);
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let range = (
-            Included(start.to_vec()),
-            if end.is_empty() {
-                Unbounded
-            } else {
-                Excluded(end.to_vec())
-            },
-        );
-        let limit = limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32;
-        let values = self
-            .read(|store| store.scan(range, limit, false))
-            .map_err(Self::client_read_error)?
-            .into_iter()
-            .map(|pair| (Vec::from(pair.0), pair.1))
-            .collect();
-        Ok(values)
+        self.snapshot.snapshot_scan_at(start, end, limit, read_ts, call)
     }
     /// Go `KVTxn.GetSnapshot()`: a read-only native transaction over the same
     /// client at `read_ts`, which has none of this transaction's staged
@@ -1238,7 +1110,7 @@ impl<S: PdClient> TikvTxn<S> {
         };
         // Go `StmtCtx.GetLockWaitStartTime`: one origin for every retry of this statement.
         let wait_start = self.applied_kv_context.lock_wait_start.unwrap_or_else(std::time::SystemTime::now);
-        if let Some(cell) = &self.kv_context {
+        if let Some(cell) = self.snapshot.read_state().kv_context.clone() {
             let mut current = cell.get();
             current.lock_wait_start = Some(wait_start);
             cell.publish(current);

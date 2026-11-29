@@ -126,7 +126,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
 
     // Locate before the external split. The later commit therefore proves a
     // stale epoch response invalidates and regroups the original two-key batch.
-    let mut transaction = opener
+    let transaction = opener
         .begin()
         .expect("allocate real start timestamp before split");
     assert_eq!(transaction.authority_id(), opener.authority_id());
@@ -183,7 +183,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     assert!(committed.secondary_failures.is_empty());
     assert!(committed.receipt.commit_ts > committed.receipt.start_ts);
 
-    let mut readback = opener.begin().expect("allocate readback snapshot");
+    let readback = opener.begin().expect("allocate readback snapshot");
     let low = readback
         .snapshot_get(LOW_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
         .expect("read committed low key");
@@ -253,7 +253,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         | TransactionCause::AssertionFailed { key, .. } => assert_eq!(key, duplicate_key),
         cause => panic!("expected typed existing-key cause, got {cause:?}"),
     }
-    let mut after_rollback = opener.begin().expect("allocate cleanup snapshot");
+    let after_rollback = opener.begin().expect("allocate cleanup snapshot");
     assert!(after_rollback
         .snapshot_get(rollback_key, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
         .expect("read exact rolled-back key")
@@ -304,7 +304,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     }
 
     // A strict PutExisting uses one snapshot and one normal transaction.
-    let mut update = opener.begin().expect("allocate update snapshot");
+    let update = opener.begin().expect("allocate update snapshot");
     assert_eq!(
         update
             .snapshot_get(LOW_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
@@ -321,7 +321,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         .expect("commit strict existing-key update");
     assert!(matches!(update, OptimisticCommitOutcome::Committed(_)));
 
-    let mut final_read = opener.begin().expect("allocate final snapshot");
+    let final_read = opener.begin().expect("allocate final snapshot");
     assert_eq!(
         final_read
             .snapshot_get(LOW_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
@@ -410,7 +410,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         newer_lock_start_ts,
         newer_lock_commit_ts,
     );
-    let mut lock_readback = opener.begin().expect("allocate lock readback");
+    let lock_readback = opener.begin().expect("allocate lock readback");
     assert_eq!(
         lock_readback
             .snapshot_get(NEWER_LOCK_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))

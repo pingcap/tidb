@@ -177,7 +177,7 @@ fn commit_real_pessimistic_txn(
 /// Reads a key back through a transaction newer than every commit so far, so
 /// the value observed is what TiKV durably holds.
 fn read_back(opener: &RealOptimisticTransactionOpener, key: &[u8]) -> Option<Vec<u8>> {
-    let mut transaction = opener.begin().expect("allocate a readback snapshot");
+    let transaction = opener.begin().expect("allocate a readback snapshot");
     let observed = transaction
         .snapshot_get(key, &call())
         .expect("read the key back through real BatchCommands")

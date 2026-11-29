@@ -276,7 +276,7 @@ where
         call: &tidb_txnkv::rpc::UnaryCallContext,
         options: &tidb_txnkv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), OptimisticCoordinatorError> {
-        let mut snapshot = self.max_ts_snapshot(options)?;
+        let snapshot = self.max_ts_snapshot(options)?;
         let result = snapshot
             .snapshot_get(key, call)
             .map(|result| (result.value, result.rpc_count));
@@ -296,7 +296,7 @@ where
         call: &tidb_txnkv::rpc::UnaryCallContext,
         options: &tidb_txnkv::SnapshotReadOptions,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        let mut snapshot = self.max_ts_snapshot(options)?;
+        let snapshot = self.max_ts_snapshot(options)?;
         let result = snapshot.snapshot_scan(start_key, end_key, limit, call);
         snapshot.finish_without_writes()?;
         result

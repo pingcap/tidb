@@ -333,7 +333,7 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
     use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
-    let mut old = store.facade();
+    let old = store.facade();
     assert_eq!(old.snapshot_get(b"a", &call).unwrap().value, None);
     let writer = store.facade();
     let start_ts = writer.start_ts();
@@ -673,7 +673,7 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
     use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
-    let mut loser = store.facade();
+    let loser = store.facade();
     assert_eq!(loser.snapshot_get(b"a", &call).unwrap().value, None);
     let winner = store.facade();
     let won = winner
@@ -712,7 +712,7 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
     use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
-    let mut first = store.facade();
+    let first = store.facade();
     assert_eq!(first.snapshot_get(b"a", &call).unwrap().value, None);
     let other = store.facade();
     let other = other

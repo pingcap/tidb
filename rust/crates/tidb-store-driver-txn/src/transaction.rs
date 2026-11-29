@@ -28,3 +28,6 @@ pub use coordinator::{
 
 /// TiDB facade over the native optimistic and pessimistic transaction owner.
 pub mod client;
+
+/// Go `tikvSnapshot`: a transaction's reads, which its readers share.
+pub mod snapshot;

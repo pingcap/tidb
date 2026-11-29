@@ -131,7 +131,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
 
     // The transaction is readable at the timestamp the prewrites derived, which
     // is the observable proof that the derivation was the real commit point.
-    let mut reader = opener
+    let reader = opener
         .begin_read_only()
         .expect("open a reader after commit");
     let call = UnaryCallContext::with_timeout(RPC_TIMEOUT);
@@ -211,7 +211,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     );
     println!("one_pc_realtikv phase=no_commit_rpc rpcs={labels:?}");
 
-    let mut reader = opener
+    let reader = opener
         .begin_read_only()
         .expect("open a reader after commit");
     let read = reader
