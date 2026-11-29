@@ -962,6 +962,7 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	tk.MustExec("set @@tidb_stats_load_sync_wait = 3000")
 	tk.MustExec(`create table t(id int primary key, c varchar(32) collate utf8mb4_bin, k int,
 		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual,
+		uc varchar(32) collate utf8mb4_bin as (upper(c)) virtual,
 		ck varchar(64) collate utf8mb4_bin as (concat(c, k)) virtual)`)
 	// 1000 rows: 'Alpha' in three letter cases, 100 rows each; 'Beta' in three
 	// letter cases, 30 rows each; 10 NULLs; 600 distinct 'Item-<n>' values.
@@ -990,7 +991,9 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 		{"lc in ('alpha', 'beta')", 350, 430},
 		{"lc like '%lph%'", 270, 330},
 		{"lc = 'alpha' and lc like 'al%'", 270, 330},
-		{"lc = 'item-500'", 0.5, 5},
+		// 'item-500' is a bucket bound: evaluating the bounds samples the
+		// histogram, so a matching bound counts as a whole bucket (about 9 rows).
+		{"lc = 'item-500'", 0.5, 15},
 		{"lc is null", 5, 15},
 		// lc is estimated from c and combined with k by independence: 300 * 10%.
 		{"lc = 'alpha' and k = 1", 15, 60},
@@ -1000,17 +1003,32 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 		require.LessOrEqual(t, estRows, tc.max, tc.cond)
 	}
 
+	// Conditions on c and on the virtual columns over c are estimated together,
+	// not multiplied as independent: 0.03 and 0.09 instead of 0.1 and 0.3.
+	tblT, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	statsT := h.GetPhysicalTableStats(tblT.Meta().ID, tblT.Meta())
+	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, statsT, "select * from t where c = 'Alpha' and lc = 'alpha'"), 0.01)
+	require.InDelta(t, 0.3, selectivityOfWhere(t, tk, statsT, "select * from t where lc = 'alpha' and uc = 'ALPHA'"), 0.01)
+	// A condition on c other than a point condition keeps its own estimate:
+	// 0.3 * 0.8 (the default for the other condition).
+	require.InDelta(t, 0.24, selectivityOfWhere(t, tk, statsT, "select * from t where lc = 'alpha' and length(c) < rand() * 100"), 0.01)
+	// Evaluating lc = 5 casts the statistics values to numbers; the truncation
+	// warnings of that evaluation are not the statement's.
+	tk.MustQuery("explain format = 'brief' select * from t where lc = 5")
+	require.Empty(t, tk.MustQuery("show warnings").Rows())
+
 	// A virtual column over more than one column keeps the default selectivity
 	// (0.8 of 1000 rows), as do all the conditions above without this estimation.
 	estRows := getTableReaderEstRows(t, tk, "select * from t where ck = 'Alpha1'")
 	require.InDelta(t, 800.0, estRows, 0.01)
 
-	// Many base values per virtual column value: the point-count cap applies to
-	// case mappings only, so g IN (0, 1) still selects every row. (c is hashed:
-	// evaluating the bucket bounds samples the histogram, and an arithmetic
-	// sequence would put every lower bound on the same parity.) A temporal base
-	// column's statistics values can't be evaluated, so y keeps the default.
-	tk.MustExec(`create table t2(id int primary key, c int, g int as (mod(c, 2)) virtual,
+	// Many base values per virtual column value: g IN (0, 1) selects every row.
+	// (c is hashed: evaluating the bucket bounds samples the histogram, and an
+	// arithmetic sequence would put every lower bound on the same parity.) A
+	// temporal base column's statistics values can't be evaluated, so y keeps
+	// the default.
+	tk.MustExec(`create table t2(id int primary key, c int, g bigint as (mod(c, 2)) virtual,
 		d date, y int as (year(d)) virtual)`)
 	tk.MustExec(`insert into t2(id, c, d)
 		select x.a, mod(crc32(concat('c', x.a)), 1000000), date_add('2020-01-01', interval mod(x.a, 3) year)
@@ -1030,10 +1048,30 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 		require.LessOrEqual(t, estRows, tc.max, tc.cond)
 	}
 
+	// A read converts a virtual column's value in ways a CAST doesn't: ti clamps
+	// 200 to 127, and nn turns NULL into 0, so no row matches ti = 200 or
+	// nn IS NULL. Evaluating CAST(c AS SIGNED) over c's statistics would
+	// estimate about 500 rows for both; these columns keep the default estimate.
+	// CHAR columns, which trim trailing spaces on read, are excluded as well.
+	tk.MustExec(`create table t8(id int primary key, c int, s varchar(8) collate utf8mb4_bin,
+		ti tinyint as (c) virtual, nn int not null as (c) virtual, bv bigint as (s) virtual,
+		av varchar(8) charset ascii collate ascii_bin as (s) virtual)`)
+	tk.MustExec(`insert ignore into t8(id, c, s)
+		select x.a, if(x.a <= 500, 200, null), if(x.a <= 500, '1e3', 'café')
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t8 all columns with 64 buckets, 10 topn")
+	// Likewise, a read parses '1e3' as 1000 (CAST gives 1), and stores 'café' as
+	// 'caf?' in ascii (4 bytes, CAST keeps 5 bytes).
+	for _, cond := range []string{"ti = 200", "nn is null", "bv = 1"} {
+		require.LessOrEqual(t, getTableReaderEstRows(t, tk, "select * from t8 where "+cond), 10.0, cond)
+	}
+	require.GreaterOrEqual(t, getTableReaderEstRows(t, tk, "select * from t8 where length(av) = 4"), 100.0)
+
 	// Many case variants of one value: all 1024 letter-case variants of
-	// 'abcdefghij' (one row each) and 1024 distinct other values. Every bucket
-	// bound among the variants matches, so the point-count cap must not apply:
-	// it would estimate about 1 row instead of 1024.
+	// 'abcdefghij' (one row each) and 1024 distinct other values. A point
+	// condition on a case mapping can select many base values, so the estimate
+	// must not be limited by the number of points (about 1 row instead of 1024),
+	// also when the variants are all inside one bucket.
 	tk.MustExec("set @@cte_max_recursion_depth = 2048")
 	tk.MustExec(`create table t3(id int primary key, c varchar(16) collate utf8mb4_bin,
 		lc varchar(16) collate utf8mb4_bin as (lower(c)) virtual)`)
@@ -1047,44 +1085,37 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	estRows = getTableReaderEstRows(t, tk, "select * from t3 where lc = 'abcdefghij'")
 	require.GreaterOrEqual(t, estRows, 700.0)
 	require.LessOrEqual(t, estRows, 1400.0)
+	// With one bucket, its matching lower bound stands for the whole bucket.
+	tk.MustExec("analyze table t3 all columns with 1 buckets, 0 topn")
+	estRows = getTableReaderEstRows(t, tk, "select * from t3 where lc = 'abcdefghij'")
+	require.GreaterOrEqual(t, estRows, 700.0)
+	require.LessOrEqual(t, estRows, 2048.0)
 
-	// A frequent value forms a single-value bucket, whose matching lower and upper
-	// bounds are one value: the cap applies, and keeps the bucket's exact count.
-	tk.MustExec(`create table t5(id int primary key, c varchar(32) collate utf8mb4_bin,
-		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual)`)
-	tk.MustExec(`insert into t5(id, c)
-		select x.a, if(x.a <= 500, 'alpha', concat('item-', x.a))
-		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
-	tk.MustExec("analyze table t5 all columns with 4 buckets, 0 topn")
-	estRows = getTableReaderEstRows(t, tk, "select * from t5 where lc = 'alpha'")
-	require.GreaterOrEqual(t, estRows, 450.0)
-	require.LessOrEqual(t, estRows, 550.0)
+	// An index on c covers c >= 'A' and is preferred over any column node, so
+	// lc = 'alpha' is still estimated from c on its own: 0.99 * 0.3, not
+	// 0.99 * 0.8.
+	tk.MustExec(`create table t9(id int primary key, c varchar(32) collate utf8mb4_bin,
+		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual, index ic(c))`)
+	tk.MustExec("insert into t9(id, c) select id, c from t")
+	tk.MustExec("analyze table t9 all columns with 64 buckets, 100 topn")
+	getTableReaderEstRows(t, tk, "select * from t9 where lc = 'alpha'")
+	tbl9, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t9"))
+	require.NoError(t, err)
+	stats9 := h.GetPhysicalTableStats(tbl9.Meta().ID, tbl9.Meta())
+	require.InDelta(t, 0.297, selectivityOfWhere(t, tk, stats9, "select * from t9 where c >= 'A' and lc = 'alpha'"), 0.02)
 
-	// A non-string cast is many-to-one ('7', '07', ... all cast to 7), so no cap:
-	// with one bucket only its lower bound matches, and the cap would estimate
-	// about 1 row instead of 300.
-	tk.MustExec(`create table t6(id int primary key, c varchar(16) collate utf8mb4_bin,
-		g varchar(32) collate utf8mb4_bin as (cast(cast(lower(c) as signed) as char(32))) virtual)`)
-	tk.MustExec(`insert into t6(id, c)
-		select x.a, if(x.a <= 300, concat(repeat('0', mod(x.a, 15)), '7'), cast(x.a - 201 as char))
-		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
-	tk.MustExec("analyze table t6 all columns with 1 buckets, 0 topn")
-	estRows = getTableReaderEstRows(t, tk, "select * from t6 where g = '7'")
-	require.GreaterOrEqual(t, estRows, 100.0)
-
-	// The average frequency used by the cap excludes the TopN values: 100 TopN
-	// values of 200 rows each, and a one-bucket histogram [alpha, zulu] of 100
-	// rows each. Counting the TopN values in the NDV would estimate 2 rows.
-	tk.MustExec(`create table t7(id int primary key, c varchar(32) collate utf8mb4_bin,
-		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual)`)
-	tk.MustExec(`insert into t7(id, c)
-		select (x.a - 1) * 100 + y.b, case when x.a <= 200 then concat('top-', mod(x.a, 100)) when x.a = 201 then 'alpha' else 'zulu' end
-		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 202) select a from x) as x,
-			(with recursive y as (select 1 as b union all select b + 1 from y where b < 100) select b from y) as y`)
-	tk.MustExec("analyze table t7 all columns with 1 buckets, 100 topn")
-	estRows = getTableReaderEstRows(t, tk, "select * from t7 where lc = 'alpha'")
-	require.GreaterOrEqual(t, estRows, 50.0)
-	require.LessOrEqual(t, estRows, 150.0)
+	// A range on c keeps the histogram estimate, which interpolates within a
+	// bucket: about 0.1 for c between 100 and 199 in the one bucket [1, 1000].
+	// Evaluating the range over the bucket bounds would estimate about 0.
+	tk.MustExec("create table t10(id int primary key, c int, g bigint as (c * 2) virtual)")
+	tk.MustExec(`insert into t10(id, c)
+		select x.a, x.a from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t10 all columns with 1 buckets, 0 topn")
+	getTableReaderEstRows(t, tk, "select * from t10 where g > 0")
+	tbl10, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t10"))
+	require.NoError(t, err)
+	stats10 := h.GetPhysicalTableStats(tbl10.Meta().ID, tbl10.Meta())
+	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, stats10, "select * from t10 where c between 100 and 199 and g > 0"), 0.02)
 
 	// Only index statistics on the base column: their histogram bounds are
 	// encoded index keys, not values of c's type, so they must not be evaluated
@@ -1112,8 +1143,16 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	require.Nil(t, statsTbl.GetCol(cid))
 	require.True(t, statsTbl.GetIdx(tbl4.Meta().FindIndexByName("ic").ID).IsFullLoad())
 
+	require.InDelta(t, 0.8, selectivityOfWhere(t, tk, statsTbl, "select * from t4 where lc = 'alpha'"), 1e-9)
+}
+
+// selectivityOfWhere returns cardinality.Selectivity of the WHERE conditions of
+// query, a single-table SELECT, all estimated together. A plan can estimate
+// conditions separately instead: a condition on a virtual column stays in a
+// root Selection above the conditions pushed to the coprocessor.
+func selectivityOfWhere(t *testing.T, tk *testkit.TestKit, statsTbl *statistics.Table, query string) float64 {
 	sctx := tk.Session().(sessionctx.Context)
-	stmts, err := session.Parse(sctx, "select * from t4 where lc = 'alpha'")
+	stmts, err := session.Parse(sctx, query)
 	require.NoError(t, err)
 	ret := &plannercore.PreprocessorReturn{}
 	nodeW := resolve.NewNodeW(stmts[0])
@@ -1125,7 +1164,7 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	histColl := statsTbl.GenerateHistCollFromColumnInfo(ds.TableInfo, ds.Schema().Columns)
 	ratio, err := cardinality.Selectivity(sctx.GetPlanCtx(), histColl, sel.Conditions, nil)
 	require.NoError(t, err)
-	require.InDelta(t, 0.8, ratio, 1e-9)
+	return ratio
 }
 
 func TestNewIndexWithColumnStats(t *testing.T) {

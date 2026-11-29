@@ -15,9 +15,9 @@
 package cardinality
 
 import (
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/statistics"
@@ -28,10 +28,11 @@ import (
 // expression of the virtual generated column col reads, when conditions on col
 // can be estimated from that column's statistics. It returns nil otherwise:
 // hidden columns of expression indexes are estimated with the index statistics,
-// and a base column whose statistics values can't be restored for evaluation
-// (see hasRestorableStatsValues) is of no use.
+// a base column whose statistics values can't be restored for evaluation (see
+// hasRestorableStatsValues) is of no use, and so is a column whose value a CAST
+// can't reproduce (see castMatchesColumnValue).
 func VirtualColumnBaseColumn(col *expression.Column) *expression.Column {
-	if col == nil || col.VirtualExpr == nil || col.IsHidden {
+	if col == nil || col.VirtualExpr == nil || col.IsHidden || !castMatchesColumnValue(col) {
 		return nil
 	}
 	cols := expression.ExtractColumnsMapFromExpressions(nil, col.VirtualExpr)
@@ -47,145 +48,215 @@ func VirtualColumnBaseColumn(col *expression.Column) *expression.Column {
 	return nil
 }
 
-// virtualColumnStatsNode builds the StatsNode of the conditions in exprs that
-// reference only col, a virtual generated column without statistics of its own,
-// from the statistics of the one stored column its generation expression reads.
-// It returns nil when col isn't such a column or the conditions can't be
-// estimated that way.
+// castMatchesColumnValue reports whether CAST(generation expression AS col's
+// type) is the value a read of col returns. A read converts the expression's
+// value with table.CastColumnValue (see table.FillVirtualColumnValue), which
+// differs from a plain CAST in several ways: it clamps integers to the
+// column's range, parses strings as integers with float syntax and rounding,
+// rounds to declared decimals, replaces characters the column's charset can't
+// hold, trims the trailing spaces of CHAR, clips negative values of unsigned
+// columns to zero and turns NULL into the zero value of a NOT NULL column. So
+// only the cases where both agree are accepted.
+func castMatchesColumnValue(col *expression.Column) bool {
+	tp, exprTp := col.RetType, col.VirtualExpr.GetType(nil)
+	if mysql.HasUnsignedFlag(tp.GetFlag()) {
+		return false
+	}
+	if (mysql.HasNotNullFlag(tp.GetFlag()) || mysql.HasPreventNullInsertFlag(tp.GetFlag())) &&
+		!mysql.HasNotNullFlag(exprTp.GetFlag()) {
+		return false
+	}
+	switch tp.GetType() {
+	case mysql.TypeVarchar, mysql.TypeVarString,
+		mysql.TypeTinyBlob, mysql.TypeBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
+		// A string expression in the column's charset, or any string as bytes.
+		return exprTp.EvalType() == types.ETString &&
+			(tp.GetCharset() == charset.CharsetBin || tp.GetCharset() == exprTp.GetCharset())
+	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
+		// A signed integer expression no wider than the column: nothing to
+		// clamp or parse.
+		return exprTp.EvalType() == types.ETInt && !mysql.HasUnsignedFlag(exprTp.GetFlag()) &&
+			intTypeRank(exprTp.GetType()) > 0 && intTypeRank(exprTp.GetType()) <= intTypeRank(tp.GetType())
+	case mysql.TypeDouble:
+		return tp.GetDecimal() == types.UnspecifiedLength
+	}
+	return false
+}
+
+// intTypeRank orders the integer types by range, and is 0 for other types.
+func intTypeRank(tp byte) int {
+	switch tp {
+	case mysql.TypeTiny:
+		return 1
+	case mysql.TypeShort:
+		return 2
+	case mysql.TypeInt24:
+		return 3
+	case mysql.TypeLong:
+		return 4
+	case mysql.TypeLonglong:
+		return 5
+	}
+	return 0
+}
+
+// virtualColumnStatsNodes builds StatsNodes, from the statistics of a stored
+// column c, for the conditions in exprs on col and the other virtual generated
+// columns over c that have no statistics of their own. It returns no nodes when
+// col isn't such a column or its conditions can't be estimated that way, and
+// handled is true when the returned nodes, or those of an earlier call for c
+// (recorded in coveredBases), cover the conditions on col.
 //
 // ANALYZE never collects statistics for virtual generated columns, so without
 // this a condition like `lower_c = 'x'` (lower_c AS (lower(c))) gets the pseudo
-// estimate, however skewed the data is. Instead, col is replaced by its
-// generation expression cast to col's type - the value the column holds - and
-// the conditions are evaluated together over c's TopN, histogram bounds and NULL
-// count, the way GetSelectivityByFilter handles LIKE and REGEXP.
+// estimate, however skewed the data is. Instead, each virtual column is
+// replaced by its generation expression cast to its type - the value the
+// column holds - and the conditions are evaluated together over c's TopN,
+// histogram bounds and NULL count, the way GetSelectivityByFilter handles LIKE
+// and REGEXP.
 //
-// The node competes with the index nodes in GetUsableSetsByGreedy, so an index
-// with statistics whose ranges cover the conditions together with other columns
-// is still preferred: its statistics hold the stored values of col.
-func virtualColumnStatsNode(
+// Two nodes are built when there are also point conditions on c (see
+// isPointCondition): one for the conditions on the virtual columns, and one
+// that adds the point conditions, so that correlated conditions such as
+// `c = 'Alpha' AND lower_c = 'alpha'` are not multiplied as independent. Other
+// conditions on c, such as ranges, keep their own estimate: the histogram
+// estimates a range better than its bucket bounds do, including the part of
+// it beyond the values analyzed. GetUsableSetsByGreedy prefers the larger
+// node, unless an index or the handle covers some of the conditions on c: it
+// always prefers those over column nodes, and then the node for the virtual
+// columns alone still covers their conditions.
+func virtualColumnStatsNodes(
 	ctx planctx.PlanContext,
 	coll *statistics.HistColl,
 	col *expression.Column,
 	exprs []expression.Expression,
-) *StatsNode {
+	coveredBases map[int64]bool,
+) (nodes []*StatsNode, handled bool) {
 	if !canEstimateFromBaseColumn(ctx, coll, col) {
-		return nil
+		return nil, false
 	}
-	var mask int64
-	conds := make([]expression.Expression, 0, len(exprs))
+	base := VirtualColumnBaseColumn(col)
+	if covered, seen := coveredBases[base.UniqueID]; seen {
+		return nil, covered
+	}
+	// eligible caches, for each column referenced by the conditions, whether it
+	// is a virtual column over base estimated from base.
+	eligible := map[int64]bool{base.UniqueID: false}
+	var vcols []*expression.Column
+	var virtualMask, baseMask int64
+	var virtualConds, baseConds []expression.Expression
 	for i, expr := range exprs {
 		cols := expression.ExtractColumnsMapFromExpressions(nil, expr)
-		if _, ok := cols[col.UniqueID]; !ok || len(cols) != 1 {
-			continue
-		}
-		mask |= 1 << uint64(i)
-		conds = append(conds, expr)
-	}
-	if len(conds) == 0 {
-		return nil
-	}
-	filter := substituteVirtualColumn(ctx, col, expression.ComposeCNFCondition(ctx.GetExprCtx(), conds...))
-	if filter == nil {
-		return nil
-	}
-	histPoints := 0
-	if isCaseMapping(col.VirtualExpr) && col.RetType.EvalType() == types.ETString && !shortens(col.RetType, col.VirtualExpr) {
-		histPoints = pointCount(col, conds)
-	}
-	ok, sel, err := getSelectivityByFilter(ctx, coll, filter, histPoints)
-	if err != nil {
-		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError(
-			"Error when estimating a virtual generated column from its base column: " + err.Error()))
-		return nil
-	}
-	if !ok {
-		return nil
-	}
-	return &StatsNode{Tp: ColType, ID: col.UniqueID, mask: mask, numCols: 1, Selectivity: sel}
-}
-
-// isCaseMapping reports whether expr is LOWER or UPPER of a column, possibly
-// under string casts that don't shorten the value. One value of such an expression
-// usually comes from only the few case variants of a base value, so a point
-// condition on it selects about as many base values as it has points. That
-// doesn't hold in general: mod(c, 2) = 0 selects half of all values, and so
-// does CAST(LOWER(c) AS CHAR(1)) = 'a' when half of the values start with 'a'.
-// getSelectivityByFilter still checks the histogram bounds against this.
-func isCaseMapping(expr expression.Expression) bool {
-	for {
-		f, ok := expr.(*expression.ScalarFunction)
-		if !ok {
-			return false
-		}
-		switch f.FuncName.L {
-		case ast.Cast:
-			// Only string casts that keep the whole value: CAST(LOWER(c) AS
-			// SIGNED) maps '1' and '01' to the same value.
-			arg := f.GetArgs()[0]
-			if f.RetType.EvalType() != types.ETString || shortens(f.RetType, arg) {
-				return false
-			}
-			expr = arg
-			continue
-		case ast.Lower, ast.Lcase, ast.Upper, ast.Ucase:
-			_, isCol := f.GetArgs()[0].(*expression.Column)
-			return isCol
-		}
-		return false
-	}
-}
-
-// shortens reports whether a value of expr can be cut short when held as type tp.
-func shortens(tp *types.FieldType, expr expression.Expression) bool {
-	flen := tp.GetFlen()
-	return flen != types.UnspecifiedLength && flen < expr.GetType(nil).GetFlen()
-}
-
-// pointCount returns how many distinct values of col the conditions can select
-// at most when one of them is `col = constant` or `col IN (constants)`, and 0
-// otherwise. One value of col can come from several values of the base column
-// (lower('a') = lower('A')), so this caps base-column values only approximately.
-func pointCount(col *expression.Column, conds []expression.Expression) int {
-	points := 0
-	for _, cond := range conds {
-		f, ok := cond.(*expression.ScalarFunction)
-		if !ok {
-			continue
-		}
-		args := f.GetArgs()
-		n := 0
-		switch f.FuncName.L {
-		case ast.EQ:
-			if len(args) == 2 && (isColumnAndConstant(col, args[0], args[1]) || isColumnAndConstant(col, args[1], args[0])) {
-				n = 1
-			}
-		case ast.In:
-			if len(args) < 2 {
+		usable, onVirtual := len(cols) > 0, false
+		for id, c := range cols {
+			if id == base.UniqueID {
 				continue
 			}
-			n = len(args) - 1
-			for _, arg := range args[1:] {
-				if _, isConst := arg.(*expression.Constant); !isConst {
-					n = 0
-					break
+			isVirtual, seen := eligible[id]
+			if !seen {
+				b := VirtualColumnBaseColumn(c)
+				isVirtual = b != nil && b.UniqueID == base.UniqueID && canEstimateFromBaseColumn(ctx, coll, c)
+				eligible[id] = isVirtual
+				if isVirtual {
+					vcols = append(vcols, c)
 				}
 			}
-			if c, isCol := args[0].(*expression.Column); !isCol || !c.EqualColumn(col) {
-				n = 0
+			if !isVirtual {
+				usable = false
+				break
 			}
+			onVirtual = true
 		}
-		if n > 0 && (points == 0 || n < points) {
-			points = n
+		switch {
+		case !usable:
+		case onVirtual:
+			virtualMask |= 1 << uint64(i)
+			virtualConds = append(virtualConds, expr)
+		case isPointCondition(expr, base):
+			baseMask |= 1 << uint64(i)
+			baseConds = append(baseConds, expr)
 		}
 	}
-	return points
+	if len(virtualConds) == 0 {
+		return nil, false
+	}
+	sel := selectivityOverBaseColumn(ctx, coll, vcols, virtualConds)
+	if sel < 0 {
+		coveredBases[base.UniqueID] = false
+		return nil, false
+	}
+	nodes = append(nodes, &StatsNode{Tp: ColType, ID: col.UniqueID, mask: virtualMask, numCols: 1, Selectivity: sel})
+	if len(baseConds) > 0 {
+		// Point conditions that can't be evaluated this way just leave out
+		// this node.
+		if sel := selectivityOverBaseColumn(ctx, coll, vcols, append(virtualConds, baseConds...)); sel >= 0 {
+			nodes = append(nodes, &StatsNode{Tp: ColType, ID: col.UniqueID, mask: virtualMask | baseMask, numCols: 1, Selectivity: sel})
+		}
+	}
+	coveredBases[base.UniqueID] = true
+	return nodes, true
 }
 
-func isColumnAndConstant(col *expression.Column, a, b expression.Expression) bool {
-	c, isCol := a.(*expression.Column)
-	_, isConst := b.(*expression.Constant)
-	return isCol && isConst && c.EqualColumn(col)
+// isPointCondition reports whether expr is `col = constant`, `col IN
+// (constants)` or `col IS NULL`.
+func isPointCondition(expr expression.Expression, col *expression.Column) bool {
+	f, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	isCol := func(e expression.Expression) bool {
+		c, ok := e.(*expression.Column)
+		return ok && c.EqualColumn(col)
+	}
+	isConst := func(e expression.Expression) bool {
+		_, ok := e.(*expression.Constant)
+		return ok
+	}
+	args := f.GetArgs()
+	switch f.FuncName.L {
+	case ast.EQ:
+		return len(args) == 2 && (isCol(args[0]) && isConst(args[1]) || isConst(args[0]) && isCol(args[1]))
+	case ast.In:
+		if len(args) < 2 || !isCol(args[0]) {
+			return false
+		}
+		for _, arg := range args[1:] {
+			if !isConst(arg) {
+				return false
+			}
+		}
+		return true
+	case ast.IsNull:
+		return len(args) == 1 && isCol(args[0])
+	}
+	return false
+}
+
+// selectivityOverBaseColumn evaluates conds, with each of vcols substituted,
+// over the statistics of the base column. It returns -1 when conds can't be
+// estimated that way, including when the evaluation fails, for example on a
+// truncation that strict mode turns into an error; the estimate then falls
+// back to the default. Warnings raised by the evaluation, such as truncation
+// while casting the statistics values, are dropped: they are not about the
+// statement.
+func selectivityOverBaseColumn(
+	ctx planctx.PlanContext,
+	coll *statistics.HistColl,
+	vcols []*expression.Column,
+	conds []expression.Expression,
+) float64 {
+	filter := substituteVirtualColumns(ctx, vcols, expression.ComposeCNFCondition(ctx.GetExprCtx(), conds...))
+	if filter == nil {
+		return -1
+	}
+	warnHandler := ctx.GetSessionVars().StmtCtx.WarnHandler
+	warnCount := warnHandler.WarningCount()
+	ok, sel, err := GetSelectivityByFilter(ctx, coll, filter)
+	warnHandler.TruncateWarnings(warnCount)
+	if err != nil || !ok {
+		return -1
+	}
+	return sel
 }
 
 // canEstimateFromBaseColumn reports whether conditions on col should be
@@ -244,16 +315,22 @@ func virtualColumnLeadsIndexWithStats(ctx planctx.PlanContext, coll *statistics.
 	return false
 }
 
-// substituteVirtualColumn replaces col in expr with its generation expression
-// cast to col's type, which is the value the column holds. It returns nil when
-// col can't be replaced everywhere.
-func substituteVirtualColumn(ctx planctx.PlanContext, col *expression.Column, expr expression.Expression) expression.Expression {
+// substituteVirtualColumns replaces each of cols in expr with its generation
+// expression cast to the column's type, which is the value the column holds.
+// It returns nil when a column can't be replaced everywhere.
+func substituteVirtualColumns(ctx planctx.PlanContext, cols []*expression.Column, expr expression.Expression) expression.Expression {
 	exprCtx := ctx.GetExprCtx()
-	value := expression.BuildCastFunction(exprCtx, col.VirtualExpr.Clone(), col.RetType)
-	if value == nil {
-		return nil
+	values := make([]expression.Expression, 0, len(cols))
+	for _, col := range cols {
+		// BuildCastFunction can change the flags of its target type, which
+		// col.RetType shares with every other copy of the column.
+		value := expression.BuildCastFunction(exprCtx, col.VirtualExpr.Clone(), col.RetType.Clone())
+		if value == nil {
+			return nil
+		}
+		values = append(values, value)
 	}
-	hasFail, res := expression.ColumnSubstituteAll(exprCtx, expr.Clone(), expression.NewSchema(col), []expression.Expression{value})
+	hasFail, res := expression.ColumnSubstituteAll(exprCtx, expr.Clone(), expression.NewSchema(cols...), values)
 	if hasFail {
 		return nil
 	}
