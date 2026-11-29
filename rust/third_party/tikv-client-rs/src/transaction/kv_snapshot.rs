@@ -2,7 +2,7 @@
 
 //! client-go `txnkv/txnsnapshot.KVSnapshot` as a point read uses it.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -84,73 +84,104 @@ struct KvSnapshotMu {
     cache: SnapshotCache,
 }
 
-/// client-go `KVSnapshot.mu.cached` and `cachedSize`: the values the
-/// snapshot read, keyed by physical key; `None` is a key that does not exist.
+/// client-go `KVSnapshot.mu.cached`, `cachedSize` and `hitCnt`: the entries
+/// the snapshot read, keyed by physical key; `None` is a key that does not
+/// exist.
 #[derive(Default)]
 struct SnapshotCache {
-    cached: HashMap<Key, Option<Value>>,
+    cached: BTreeMap<Key, Option<ValueEntry>>,
     cached_size: i64,
-    /// client-go `KVSnapshot.mu.hitCnt`, counted under the read lock.
+    /// Counted under the read lock.
     hit_cnt: std::sync::atomic::AtomicI64,
 }
 
 impl SnapshotCache {
-    /// client-go `KVSnapshot.UpdateSnapshotCache(keys, m)`: every key read,
-    /// a missing one cached as absent; past the size limit, entries the
-    /// read did not need are evicted.
-    fn update_batch(&mut self, keys: &[Key], values: &HashMap<Key, Value>) {
-        for key in keys {
-            let value = values.get(key).cloned();
-            let entry = value.clone().map(|value| ValueEntry::new(value, 0));
-            self.cached_size += snapshot_cache_entry_size(key, &entry);
-            if let Some(old) = self.cached.insert(key.clone(), value) {
-                let old = old.map(|value| ValueEntry::new(value, 0));
-                self.cached_size -= snapshot_cache_entry_size(key, &old) - key.len() as i64;
-            }
+    /// client-go `getSnapCacheWithoutLock`, counting the hit
+    /// (`atomic.AddInt64(&s.mu.hitCnt, 1)`): a cached entry without a commit
+    /// timestamp cannot answer a read that needs one.
+    fn get(&self, key: &Key, return_commit_ts: bool) -> Option<Option<ValueEntry>> {
+        let value = self.cached.get(key)?;
+        if value
+            .as_ref()
+            .is_some_and(|value| return_commit_ts && value.commit_ts == 0)
+        {
+            return None;
         }
-        if self.cached_size < SNAPSHOT_CACHE_SIZE_LIMIT {
+        self.hit_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(value.as_ref().map(|value| {
+            let mut value = value.clone();
+            if !return_commit_ts {
+                value.commit_ts = 0;
+            }
+            value
+        }))
+    }
+
+    /// client-go `UpdateSnapshotCache(keys, m)` after a BatchGet: every key
+    /// read, a missing one cached as absent; past the size limit, entries
+    /// the read did not find are evicted. The key bytes are charged on every
+    /// update and the old entry's value only on replacement, as Go's.
+    fn update(&mut self, keys: &[Key], values: &BTreeMap<Key, ValueEntry>) {
+        self.update_with_limit(keys, values, SNAPSHOT_CACHE_SIZE_LIMIT);
+    }
+
+    fn update_with_limit(&mut self, keys: &[Key], values: &BTreeMap<Key, ValueEntry>, limit: i64) {
+        for key in keys {
+            self.insert(key.clone(), values.get(key).cloned());
+        }
+        self.evict_unneeded(|key| values.contains_key(key), limit);
+    }
+
+    /// client-go `UpdateSnapshotCache([k], {k: entry})` after a Get: the key
+    /// is needed whether or not it exists.
+    fn update_point(&mut self, key: Key, value: Option<ValueEntry>) {
+        self.update_point_with_limit(key, value, SNAPSHOT_CACHE_SIZE_LIMIT);
+    }
+
+    fn update_point_with_limit(&mut self, key: Key, value: Option<ValueEntry>, limit: i64) {
+        self.insert(key.clone(), value);
+        self.evict_unneeded(|cached| *cached == key, limit);
+    }
+
+    fn insert(&mut self, key: Key, value: Option<ValueEntry>) {
+        self.cached_size += snapshot_cache_entry_size(&key, &value);
+        if let Some(old) = self.cached.get(&key) {
+            self.cached_size -= old
+                .as_ref()
+                .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| value.size() as i64);
+        }
+        self.cached.insert(key, value);
+    }
+
+    fn evict_unneeded(&mut self, needed: impl Fn(&Key) -> bool, limit: i64) {
+        if self.cached_size < limit {
             return;
         }
         let evictable = self
             .cached
             .keys()
-            .filter(|cached| !values.contains_key(*cached))
+            .filter(|cached| !needed(cached))
             .cloned()
             .collect::<Vec<_>>();
         for evicted in evictable {
-            let value = self.cached.remove(&evicted).flatten();
-            let entry = value.map(|value| ValueEntry::new(value, 0));
-            self.cached_size -= snapshot_cache_entry_size(&evicted, &entry);
-            if self.cached_size < SNAPSHOT_CACHE_SIZE_LIMIT {
+            if let Some(value) = self.cached.remove(&evicted) {
+                self.cached_size -= snapshot_cache_entry_size(&evicted, &value);
+            }
+            if self.cached_size < limit {
                 break;
             }
         }
     }
 
-    /// client-go `KVSnapshot.UpdateSnapshotCache` for one key.
-    fn update(&mut self, key: Key, value: Option<Value>) {
-        let entry = value.clone().map(|value| ValueEntry::new(value, 0));
-        self.cached_size += snapshot_cache_entry_size(&key, &entry);
-        if let Some(old) = self.cached.insert(key.clone(), value) {
-            // client-go subtracts only the old entry, not its key.
-            let old = old.map(|value| ValueEntry::new(value, 0));
-            self.cached_size -= snapshot_cache_entry_size(&key, &old) - key.len() as i64;
-        }
-        if self.cached_size < SNAPSHOT_CACHE_SIZE_LIMIT {
-            return;
-        }
-        let evictable = self
-            .cached
-            .keys()
-            .filter(|cached| **cached != key)
-            .cloned()
-            .collect::<Vec<_>>();
-        for evicted in evictable {
-            let value = self.cached.remove(&evicted).flatten();
-            let entry = value.map(|value| ValueEntry::new(value, 0));
-            self.cached_size -= snapshot_cache_entry_size(&evicted, &entry);
-            if self.cached_size < SNAPSHOT_CACHE_SIZE_LIMIT {
-                break;
+    /// client-go `CleanCache`: the key bytes are charged even for an absent
+    /// key.
+    fn clean(&mut self, keys: impl IntoIterator<Item = Key>) {
+        for key in keys {
+            self.cached_size -= key.len() as i64;
+            if let Some(value) = self.cached.remove(&key) {
+                self.cached_size -= value
+                    .as_ref()
+                    .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| value.size() as i64);
             }
         }
     }
@@ -227,6 +258,20 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     /// version, from the snapshot's cache or else read from TiKV, resolving
     /// the locks the read meets. A read at `u64::MAX` is never cached.
     pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
+        Ok(self.get_with_options(key, &[]).await?.map(|entry| entry.value))
+    }
+
+    /// client-go `KVSnapshot.Get` with `GetOption`s: with
+    /// [`crate::GetOption::ReturnCommitTs`] the entry carries TiKV's commit
+    /// timestamp, and a cached entry without one is read again.
+    pub async fn get_with_options(
+        &self,
+        key: impl Into<Key>,
+        options: &[crate::GetOption],
+    ) -> Result<Option<ValueEntry>> {
+        let mut get_options = crate::kv::GetOptions::default();
+        get_options.apply(options);
+        let return_commit_ts = get_options.return_commit_ts();
         let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
         let (internal, trace) = {
             let mu = self.read_mu();
@@ -243,30 +288,34 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let _timer = crate::stats::snapshot_command_timer("get", internal);
             let (cached, point_get) = {
                 let mu = self.read_mu();
-                let cached = mu.cache.cached.get(&key).cloned();
-                if cached.is_some() {
-                    // client-go `atomic.AddInt64(&s.mu.hitCnt, 1)`.
-                    mu.cache.hit_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                (cached, self.point_get(&mu))
+                (mu.cache.get(&key, return_commit_ts), self.point_get(&mu))
             };
-            if let Some(value) = cached {
-                return Ok(value);
+            if let Some(entry) = cached {
+                return Ok(entry);
             }
             let cache_read = point_get.timestamp.version() != u64::MAX;
             // client-go `KVSnapshot.get` opens its span and discards the
             // derived ctx.
-            let value = crate::trace::detached_client_span(
+            let entry = crate::trace::detached_client_span(
                 "tikvSnapshot.get",
-                point_get.run(key.clone()),
+                point_get.run_entry(key.clone(), return_commit_ts),
             )
             .await?;
-            // `UpdateSnapshotCache`: a read at `MaxUint64` always reads the
-            // latest data, so it is not cached.
+            // `UpdateSnapshotCache` before the ReturnCommitTS check: a read at
+            // `MaxUint64` reads the latest data and is not cached.
             if cache_read {
-                self.write_mu().cache.update(key, value.clone());
+                self.write_mu().cache.update_point(key.clone(), entry.clone());
             }
-            Ok(value)
+            crate::transaction::transaction::ensure_snapshot_commit_ts(
+                return_commit_ts,
+                entry.as_ref(),
+            )?;
+            Ok(entry.map(|mut entry| {
+                if !return_commit_ts {
+                    entry.commit_ts = 0;
+                }
+                entry
+            }))
         };
         match trace {
             Some(statement) => crate::trace::with_trace_context(statement, Box::pin(read)).await,
@@ -300,36 +349,51 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<Vec<crate::KvPair>> {
+        Ok(self
+            .batch_get_with_options(keys, &[])
+            .await?
+            .into_iter()
+            .map(|(key, entry)| crate::KvPair(key, entry.value))
+            .collect())
+    }
+
+    /// client-go `KVSnapshot.BatchGet` with `GetOption`s: the entries of the
+    /// keys that exist, logical keys.
+    pub async fn batch_get_with_options(
+        &self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        options: &[crate::GetOption],
+    ) -> Result<BTreeMap<Key, ValueEntry>> {
+        let mut get_options = crate::kv::GetOptions::default();
+        get_options.apply(options);
+        let return_commit_ts = get_options.return_commit_ts();
         let keyspace = self.keyspace;
         let keys = keys
             .into_iter()
             .map(|key| key.into().encode_keyspace(keyspace, KeyMode::Txn));
-        let (mut pairs, missing, batch, trace) = {
+        let (mut entries, missing, batch, trace) = {
             let mu = self.read_mu();
-            let mut pairs = Vec::new();
+            let mut entries = BTreeMap::new();
             let mut missing = Vec::new();
             for key in keys {
-                match mu.cache.cached.get(&key) {
-                    Some(value) => {
-                        mu.cache.hit_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if let Some(value) = value {
-                            pairs.push(crate::KvPair(key, value.clone()));
-                        }
+                match mu.cache.get(&key, return_commit_ts) {
+                    Some(Some(entry)) => {
+                        entries.insert(key, entry);
                     }
+                    Some(None) => {}
                     None => missing.push(key),
                 }
             }
-            let batch = self.batch_get_request_in(&mu);
             let trace = snapshot_read_trace_context_of(
                 mu.exec_details.as_ref(),
                 mu.caller_context.as_ref(),
                 mu.timestamp.version(),
             );
-            (pairs, missing, batch, trace)
+            (entries, missing, self.batch_get_request_in(&mu), trace)
         };
         if !missing.is_empty() {
             let cache_read = batch.settings.timestamp.version() != u64::MAX;
-            let read = batch.run(missing.clone());
+            let read = batch.run_entries(missing.clone(), return_commit_ts);
             let fetched = match trace {
                 Some(statement) => {
                     crate::trace::with_trace_context(statement, Box::pin(read)).await?
@@ -337,17 +401,18 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 None => read.await?,
             };
             if cache_read {
-                let values = fetched
-                    .iter()
-                    .map(|pair| (pair.0.clone(), pair.1.clone()))
-                    .collect::<HashMap<_, _>>();
-                self.write_mu().cache.update_batch(&missing, &values);
+                self.write_mu().cache.update(&missing, &fetched);
             }
-            pairs.extend(fetched);
+            entries.extend(fetched.into_iter().map(|(key, mut entry)| {
+                if !return_commit_ts {
+                    entry.commit_ts = 0;
+                }
+                (key, entry)
+            }));
         }
-        Ok(pairs
+        Ok(entries
             .into_iter()
-            .map(|pair| pair.truncate_keyspace(keyspace))
+            .map(|(key, entry)| (key.truncate_keyspace(keyspace), entry))
             .collect())
     }
 
@@ -526,6 +591,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         );
         let mut mu = self.write_mu();
         mu.timestamp = timestamp;
+        // `s.mu.cached = nil`; the cached size and the hit count stay.
         mu.cache.cached.clear();
         // `s.resolvedLocks = util.TSSet{}`; the committed hints stay.
         mu.read_lock_context.clear_resolved();
@@ -556,6 +622,60 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     /// client-go `KVSnapshot.SnapCacheHitCount`.
     pub fn snap_cache_hit_count(&self) -> i64 {
         self.read_mu().cache.hit_cnt.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The existing value the snapshot already read for the physical `key`,
+    /// without counting a hit.
+    pub(crate) fn cached_value(&self, key: &Key) -> Option<Value> {
+        self.read_mu()
+            .cache
+            .cached
+            .get(key)
+            .and_then(|value| value.as_ref().map(|value| value.value.clone()))
+    }
+
+    /// client-go `KVSnapshot.UpdateSnapshotCache`, logical keys.
+    pub fn update_snapshot_cache(
+        &self,
+        keys: impl IntoIterator<Item = Key>,
+        values: BTreeMap<Key, ValueEntry>,
+    ) {
+        let mut mu = self.write_mu();
+        if mu.timestamp.version() == u64::MAX {
+            return;
+        }
+        let keyspace = self.keyspace;
+        let keys = keys
+            .into_iter()
+            .map(|key| key.encode_keyspace(keyspace, KeyMode::Txn))
+            .collect::<Vec<_>>();
+        let values = values
+            .into_iter()
+            .map(|(key, value)| (key.encode_keyspace(keyspace, KeyMode::Txn), value))
+            .collect();
+        mu.cache.update(&keys, &values);
+    }
+
+    /// client-go `KVSnapshot.CleanCache`, logical keys.
+    pub fn clean_cache(&self, keys: impl IntoIterator<Item = Key>) {
+        let keyspace = self.keyspace;
+        self.write_mu()
+            .cache
+            .clean(keys.into_iter().map(|key| key.encode_keyspace(keyspace, KeyMode::Txn)));
+    }
+
+    /// client-go `KVSnapshot.SnapCache`: a copy, logical keys, a cached miss
+    /// as an empty entry.
+    pub fn snap_cache(&self) -> BTreeMap<Key, ValueEntry> {
+        let keyspace = self.keyspace;
+        self.read_mu()
+            .cache
+            .cached
+            .iter()
+            .map(|(key, value)| {
+                (key.clone().truncate_keyspace(keyspace), value.clone().unwrap_or_default())
+            })
+            .collect()
     }
 
     /// client-go `KVSnapshot.SnapCacheSize`.
@@ -918,6 +1038,119 @@ mod tests {
             reader.set_stale_read(true);
         });
         assert_same_get(&mut transaction, &snapshot, &requests).await;
+    }
+
+    fn entry_key(key: &[u8]) -> Key {
+        key.to_vec().into()
+    }
+
+    /// client-go `TestSnapshotCache`: a cached miss is a hit with no value,
+    /// `SetSnapshotTS` drops the entries but keeps the counters, replacement
+    /// and `CleanCache` keep Go's accounting, and past the limit only entries
+    /// the current read did not need are evicted.
+    #[test]
+    #[allow(non_snake_case)]
+    fn source_go_txnkv_txnsnapshot_snapshot_test_TestSnapshotCache() {
+        // Observability: values and misses count.
+        let mut cache = SnapshotCache::default();
+        let missing = entry_key(b"missing");
+        cache.update(std::slice::from_ref(&missing), &BTreeMap::new());
+        assert_eq!(cache.get(&missing, false), Some(None));
+        assert_eq!(cache.hit_cnt.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(cache.cached.len(), 1);
+        let accounted = cache.cached_size;
+        cache.cached.clear();
+        assert_eq!(cache.hit_cnt.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(cache.cached.is_empty());
+        assert_eq!(cache.cached_size, accounted);
+
+        // Replacement keeps entries and cached misses.
+        let mut cache = SnapshotCache::default();
+        let present = entry_key(b"present");
+        cache.update(
+            &[present.clone(), missing.clone()],
+            &BTreeMap::from([(present.clone(), ValueEntry::new(b"first".to_vec(), 41))]),
+        );
+        assert_eq!(cache.cached[&present], Some(ValueEntry::new(b"first".to_vec(), 41)));
+        assert_eq!(cache.cached[&missing], None);
+        cache.update(
+            std::slice::from_ref(&present),
+            &BTreeMap::from([(present.clone(), ValueEntry::new(b"second".to_vec(), 42))]),
+        );
+        assert_eq!(cache.cached[&present], Some(ValueEntry::new(b"second".to_vec(), 42)));
+        cache.clean([present.clone()]);
+        assert_eq!(cache.cached, BTreeMap::from([(missing.clone(), None)]));
+
+        // The limit evicts only entries the current fill did not need.
+        let mut cache = SnapshotCache::default();
+        let old = entry_key(b"old");
+        let current = entry_key(b"current");
+        let current_value = ValueEntry::new(b"current-value".to_vec(), 2);
+        cache.update_with_limit(
+            std::slice::from_ref(&old),
+            &BTreeMap::from([(old.clone(), ValueEntry::new(b"old-value".to_vec(), 1))]),
+            i64::MAX,
+        );
+        let current_size = snapshot_cache_entry_size(&current, &Some(current_value.clone()));
+        cache.update_with_limit(
+            std::slice::from_ref(&current),
+            &BTreeMap::from([(current.clone(), current_value.clone())]),
+            current_size + 1,
+        );
+        assert_eq!(cache.cached, BTreeMap::from([(current, Some(current_value))]));
+        assert_eq!(cache.cached_size, current_size);
+
+        // Replacement charges the key bytes cumulatively; CleanCache charges
+        // the key even when absent.
+        let mut cache = SnapshotCache::default();
+        let absent = entry_key(b"absent");
+        let second = Some(ValueEntry::new(b"second".to_vec(), 2));
+        cache.update_point_with_limit(present.clone(), Some(ValueEntry::new(b"first".to_vec(), 1)), i64::MAX);
+        cache.update_point_with_limit(present.clone(), second.clone(), i64::MAX);
+        assert_eq!(
+            cache.cached_size,
+            snapshot_cache_entry_size(&present, &second) + present.len() as i64
+        );
+        cache.clean([present.clone(), absent.clone()]);
+        assert_eq!(cache.cached_size, present.len() as i64 - absent.len() as i64);
+        assert!(cache.cached.is_empty());
+    }
+
+    /// A point read's key is needed whether or not it exists: past the
+    /// limit, its cached miss stays.
+    #[test]
+    fn a_point_read_keeps_its_missing_key_past_the_cache_limit() {
+        let mut cache = SnapshotCache::default();
+        let old = entry_key(b"old");
+        let current = entry_key(b"current-missing");
+        cache.update_point_with_limit(old, Some(ValueEntry::new(b"old-value".to_vec(), 1)), i64::MAX);
+        let current_size = snapshot_cache_entry_size(&current, &None);
+        cache.update_point_with_limit(current.clone(), None, current_size + 1);
+        assert_eq!(cache.cached, BTreeMap::from([(current, None)]));
+        assert_eq!(cache.cached_size, current_size);
+    }
+
+    /// client-go `getSnapCacheWithoutLock`: an entry cached without a commit
+    /// timestamp answers a read that does not need one, and a read that does
+    /// reads again; an absent key answers both.
+    #[test]
+    fn a_cached_entry_without_a_commit_ts_is_read_again_for_one() {
+        let mut cache = SnapshotCache::default();
+        let key = entry_key(b"cached");
+        let missing = entry_key(b"missing");
+        cache.update(
+            &[key.clone(), missing.clone()],
+            &BTreeMap::from([(key.clone(), ValueEntry::new(vec![42], 0))]),
+        );
+        assert_eq!(cache.get(&key, true), None);
+        assert_eq!(cache.get(&key, false), Some(Some(ValueEntry::new(vec![42], 0))));
+        assert_eq!(cache.get(&missing, true), Some(None));
+        cache.update(
+            std::slice::from_ref(&key),
+            &BTreeMap::from([(key.clone(), ValueEntry::new(vec![42], 7))]),
+        );
+        assert_eq!(cache.get(&key, true), Some(Some(ValueEntry::new(vec![42], 7))));
+        assert_eq!(cache.get(&key, false), Some(Some(ValueEntry::new(vec![42], 0))));
     }
 
     type BatchRequests = Arc<Mutex<Vec<kvrpcpb::BatchGetRequest>>>;

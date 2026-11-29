@@ -19,7 +19,7 @@ use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::interceptor::RpcInterceptorChain;
 use crate::interceptor::RpcInterceptorHandle;
 use crate::kv::{
-    FlagsOp, GetOption, GetOptions, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
+    FlagsOp, GetOption, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
     ReturnedValue, ValueEntry, Variables, DEFAULT_VARIABLES, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
 };
 use crate::oracle::ReadTimestampValidator;
@@ -2094,26 +2094,21 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// valid only for the previous read version.
     pub fn set_snapshot_timestamp(&mut self, timestamp: Timestamp) {
         self.snapshot.set_snapshot_timestamp(timestamp);
-        self.buffer.clear_cached_reads();
     }
 
     /// Return the number of reads served from the transaction snapshot cache.
     pub fn snapshot_cache_hit_count(&self) -> usize {
-        self.buffer.snapshot_cache_hit_count()
+        self.snapshot.snap_cache_hit_count() as usize
     }
 
     /// Return the number of entries in the transaction snapshot cache.
     pub fn snapshot_cache_size(&self) -> usize {
-        self.buffer.snapshot_cache_size()
+        self.snapshot.snap_cache_size()
     }
 
     /// Return a logical-key copy of the transaction snapshot cache.
     pub fn snapshot_cache(&self) -> BTreeMap<Key, ValueEntry> {
-        self.buffer
-            .snapshot_cache()
-            .into_iter()
-            .map(|(key, value)| (key.truncate_keyspace(self.keyspace), value))
-            .collect()
+        self.snapshot.snap_cache()
     }
 
     /// Seed entries in the transaction snapshot cache.
@@ -2122,26 +2117,12 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: impl IntoIterator<Item = Key>,
         values: BTreeMap<Key, ValueEntry>,
     ) {
-        if self.snapshot.timestamp().version() == u64::MAX {
-            return;
-        }
-        let keys: Vec<_> = keys
-            .into_iter()
-            .map(|key| key.encode_keyspace(self.keyspace, KeyMode::Txn))
-            .collect();
-        let values = values
-            .into_iter()
-            .map(|(key, value)| (key.encode_keyspace(self.keyspace, KeyMode::Txn), value))
-            .collect();
-        self.buffer.update_snapshot_cache(keys, &values);
+        self.snapshot.update_snapshot_cache(keys, values);
     }
 
     /// Remove the supplied logical keys from the transaction snapshot cache.
     pub fn clean_snapshot_cache(&mut self, keys: impl IntoIterator<Item = Key>) {
-        self.buffer.clean_snapshot_cache(
-            keys.into_iter()
-                .map(|key| key.encode_keyspace(self.keyspace, KeyMode::Txn)),
-        );
+        self.snapshot.clean_cache(keys);
     }
 
     /// Mark reads through this transaction's snapshot as stale reads.
@@ -2734,10 +2715,6 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn get_in_statement(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
-        let _timer = crate::stats::snapshot_command_timer(
-            "get",
-            self.commit_settings.request_source.is_internal(),
-        );
         self.check_allow_operation().await?;
         let key = key.into();
         if self.is_pipelined() {
@@ -2761,17 +2738,13 @@ impl<PdC: PdClient> Transaction<PdC> {
             // client-go `KVUnionStore.Get`: a key absent from the buffer
             // tiers is the snapshot's.
         }
-        let point_get = self.snapshot.point_get_request();
-        let cache_snapshot_read = point_get.timestamp.version() != u64::MAX;
-        let key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
-
-        self.buffer
-            .get_or_else_with_cache(key, cache_snapshot_read, |key| {
-                // client-go `KVSnapshot.get` opens its span after the
-                // snapshot cache misses and discards the derived ctx.
-                crate::trace::detached_client_span("tikvSnapshot.get", point_get.run(key))
-            })
-            .await
+        let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
+        if let Some(value) = self.buffer.local_value(&physical_key) {
+            return Ok(value);
+        }
+        // client-go `KVUnionStore.Get`: the snapshot answers a key the buffer
+        // does not determine.
+        self.snapshot.get(key).await
     }
 
     /// Read a snapshot entry with source `GetOption` behavior. In particular,
@@ -2810,31 +2783,12 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .await
                 .map(|value| value.map(|value| ValueEntry::new(value, 0)));
         }
-        let _timer = crate::stats::snapshot_command_timer(
-            "get",
-            self.commit_settings.request_source.is_internal(),
-        );
         self.check_allow_operation().await?;
-        let mut get_options = GetOptions::default();
-        get_options.apply(options);
-        let return_commit_ts = get_options.return_commit_ts();
-        let point_get = self.snapshot.point_get_request();
-        let cache_snapshot_read = point_get.timestamp.version() != u64::MAX;
-        let key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
-        let entry = self
-            .buffer
-            .get_snapshot_entry_or_else(key, return_commit_ts, cache_snapshot_read, |key| {
-                crate::trace::detached_client_span(
-                    "tikvSnapshot.get",
-                    point_get.run_entry(key, return_commit_ts),
-                )
-            })
-            .await?;
-        // client-go inserts a successful point-read result into the snapshot
-        // cache before enforcing the ReturnCommitTS assertion. BatchGet keeps
-        // its distinct check-before-cache ordering.
-        ensure_snapshot_commit_ts(return_commit_ts, entry.as_ref())?;
-        Ok(entry)
+        let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
+        if let Some(value) = self.buffer.local_value(&physical_key) {
+            return Ok(value.map(|value| ValueEntry::new(value, 0)));
+        }
+        self.snapshot.get_with_options(key, options).await
     }
 
     /// Create a `get for update` request.
@@ -3047,23 +3001,22 @@ impl<PdC: PdClient> Transaction<PdC> {
         &mut self,
         keys: Vec<Key>,
     ) -> Result<impl Iterator<Item = KvPair>> {
-        let batch = self.snapshot.batch_get_request();
-        let cache_snapshot_read = batch.settings.timestamp.version() != u64::MAX;
-        let keyspace = self.keyspace;
-        let keys = keys
-            .into_iter()
-            .map(move |key| key.encode_keyspace(keyspace, KeyMode::Txn));
-        self.buffer
-            .batch_get_or_else_with_cache(keys, cache_snapshot_read, move |keys| {
-                batch.run(keys.collect())
-            })
-            .await
-            .map(move |pairs| {
-                pairs
-                    .map(move |pair| pair.truncate_keyspace(keyspace))
-                    .collect::<Vec<_>>()
-                    .into_iter()
-            })
+        // client-go `KVUnionStore`: the buffer answers the keys it
+        // determines, the snapshot the rest.
+        let mut pairs = Vec::new();
+        let mut undetermined = Vec::new();
+        for key in keys {
+            let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
+            match self.buffer.local_value(&physical_key) {
+                Some(Some(value)) => pairs.push(KvPair(key, value)),
+                Some(None) => {}
+                None => undetermined.push(key),
+            }
+        }
+        if !undetermined.is_empty() {
+            pairs.extend(self.snapshot.batch_get(undetermined).await?);
+        }
+        Ok(pairs.into_iter())
     }
 
     /// Batch-read snapshot entries with source `GetOption` behavior. Missing
@@ -3110,29 +3063,22 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .collect());
         }
         self.check_allow_operation().await?;
-        let mut get_options = GetOptions::default();
-        get_options.apply(options);
-        let return_commit_ts = get_options.return_commit_ts();
-        let batch = self.snapshot.batch_get_request();
-        let cache_snapshot_read = batch.settings.timestamp.version() != u64::MAX;
-        let keyspace = self.keyspace;
-        let keys = keys
-            .into_iter()
-            .map(move |key| key.encode_keyspace(keyspace, KeyMode::Txn));
-        self.buffer
-            .batch_get_snapshot_entries_or_else(
-                keys,
-                return_commit_ts,
-                cache_snapshot_read,
-                move |keys| batch.run_entries(keys.collect(), return_commit_ts),
-            )
-            .await
-            .map(move |entries| {
-                entries
-                    .into_iter()
-                    .map(|(key, entry)| (key.truncate_keyspace(keyspace), entry))
-                    .collect()
-            })
+        let mut entries = BTreeMap::new();
+        let mut undetermined = Vec::new();
+        for key in keys {
+            let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
+            match self.buffer.local_value(&physical_key) {
+                Some(Some(value)) => {
+                    entries.insert(key, ValueEntry::new(value, 0));
+                }
+                Some(None) => {}
+                None => undetermined.push(key),
+            }
+        }
+        if !undetermined.is_empty() {
+            entries.extend(self.snapshot.batch_get_with_options(undetermined, options).await?);
+        }
+        Ok(entries)
     }
 
     /// Read values from the pipelined transaction buffer tier.
@@ -3635,7 +3581,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         if value.is_empty() {
             return Err(crate::error::StaticError::CannotSetNilValue.into());
         }
-        if self.buffer.get(&key).is_some() {
+        // A key the transaction wrote is there, a deletion is not; for a key
+        // it did not write, one its snapshot already read is.
+        let exists = match self.buffer.local_value(&key) {
+            Some(value) => value.is_some(),
+            None => self.snapshot.cached_value(&key).is_some(),
+        };
+        if exists {
             return Err(Error::DuplicateKeyInsertion);
         }
         self.buffer.insert(key.clone(), value)?;
@@ -5498,8 +5450,6 @@ impl<PdC: PdClient> Transaction<PdC> {
             .scan_and_fetch(
                 range,
                 limit,
-                // Go Scanner never populates the snapshot's point-read cache.
-                false,
                 reverse,
                 move |new_range, new_limit| scan.run(new_range, new_limit),
             )
@@ -6874,7 +6824,7 @@ pub enum TransactionKind {
     Pessimistic(Timestamp),
 }
 
-fn ensure_snapshot_commit_ts(return_commit_ts: bool, entry: Option<&ValueEntry>) -> Result<()> {
+pub(crate) fn ensure_snapshot_commit_ts(return_commit_ts: bool, entry: Option<&ValueEntry>) -> Result<()> {
     if return_commit_ts
         && entry.is_some_and(|entry| !entry.is_value_empty() && entry.commit_ts == 0)
     {
@@ -11603,6 +11553,9 @@ mod tests {
     }
 
     #[tokio::test]
+    // It feeds the process-wide commit-ts-lag counters that
+    // `TestSetCommitWaitUntilTSO` (serial) measures.
+    #[serial_test::serial]
     async fn source_commit_wait_error_class_and_first_attempt_closes_transaction() {
         let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             |request: &dyn Any| {
@@ -23354,6 +23307,9 @@ mod tests {
 
     #[tokio::test]
     #[allow(non_snake_case)]
+    // It feeds the process-wide commit-ts-lag counters that
+    // `TestSetCommitWaitUntilTSO` (serial) measures.
+    #[serial_test::serial]
     async fn source_go_txnkv_transaction_TestPrepareTxnFileCommitTS() {
         struct Version;
         impl super::SchemaVersion for Version {
