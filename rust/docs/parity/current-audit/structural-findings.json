@@ -15,14 +15,14 @@
       "go_owner": "`expression.CorrelatedColumn`, `chunk.Chunk.MakeRef`, `stmtctx.StatementContext`, `executor.shuffleReceiver`, `mvdeltamergeagg.MinMaxRecomputeSingleRowWorker`"
     },
     {
-      "id": "T31",
+      "id": "T32",
       "status": "open",
       "area": "Executor, DML and expressions",
-      "gap": "Each staged write takes two locks, `MutationBuffer.state` and then the bound native access, which locks `SessionTransactionState`. Each snapshot read locks `ClusterTableStorage.snapshot: Arc<Mutex<dyn ClusterSnapshot>>`. Go writes to the transaction's MemDB (one RWMutex, skipped while one goroutine owns it) and reads through the transaction's snapshot pointer.",
-      "go_owner": "`driver/txn.tikvTxn`, client-go `unionstore.MemDB`, `txnsnapshot.KVSnapshot`"
+      "gap": "Each snapshot read locks `ClusterTableStorage.snapshot: Arc<Mutex<dyn ClusterSnapshot>>` for the whole RPC, because `ClusterSnapshot` reads take `&mut self` and the real one reads through client-rust `Transaction` (`get`/`batch_get_with_options`/`scan`, all `&mut`), whose snapshot settings and cache live in the transaction. Go's `KVTxn` holds a `*txnsnapshot.KVSnapshot` that concurrent readers share: its reads are pointer-receiver methods taking only `KVSnapshot.mu` (options, cache) briefly. Client-rust's `KvSnapshot` ports it for point reads only.",
+      "go_owner": "client-go `txnsnapshot.KVSnapshot` (`snapshot.go`, `scan.go`), `KVTxn.GetSnapshot`, `driver/txn.tikvSnapshot`"
     }
   ],
-  "unresolved": 3,
-  "open": 3,
+  "unresolved": 2,
+  "open": 2,
   "partial": 0
 }
