@@ -2,18 +2,11 @@
   "date": "2026-11-23",
   "scope": "Where the Rust rewrite's structure still differs from the Go owner it ports, from the 2026-11-23 symbol-level re-audit (method in structural-audit-2026-11-23.md).",
   "counts": {
-    "unresolved": 3,
-    "open": 3,
+    "unresolved": 2,
+    "open": 2,
     "partial": 0
   },
   "findings": [
-    {
-      "id": "T26",
-      "status": "open",
-      "area": "Executor, DML and expressions",
-      "gap": "A parallel apply's inner workers read each outer row through `outer_list` under a lock (`RowPtr` into the shared list). Go's outer worker alone owns `outerList` and sends the row itself (`outerRow{row: chunk.Row}`).",
-      "go_owner": "`executor.ParallelNestedLoopApplyExec.outerWorker`"
-    },
     {
       "id": "T28",
       "status": "open",

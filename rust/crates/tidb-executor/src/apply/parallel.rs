@@ -29,7 +29,7 @@ use tidb_goruntime::goroutine::GoHandle;
 use tidb_chunk::{
     chunk::Chunk,
     iterator::{ChunkIterator, Iterator4List, LendingIterator, ListIteratorPosition},
-    list::{List, RowPtr},
+    list::List,
 };
 use tidb_datatype::FieldType;
 use tidb_executor_internal_applycache::ApplyCache;
@@ -37,12 +37,58 @@ use tidb_executor_join::joiner::{Joiner, NAAJType};
 use tidb_expr::{column::CorrelatedColumn, expression::Expression, schema::Schema};
 use tidb_memory::Tracker;
 
-/// Go `outerRow`: the row remains owned by outerList until Close.
-#[derive(Clone, Copy)]
+/// Go `outerRow`: the row (`chunk.Row`, its chunk kept by outerList until
+/// Close), sent to the inner workers by the outer worker that owns the list.
+#[derive(Clone)]
 struct OuterRow {
-    row: RowPtr,
+    chk: Arc<Chunk>,
+    idx: usize,
     selected: bool,
     seq: u64,
+}
+
+impl OuterRow {
+    fn row(&self) -> tidb_chunk::row::Row<'_> {
+        self.chk.get_row(self.idx)
+    }
+}
+
+/// Go `ParallelNestedLoopApplyExec.outerList`: the outer chunks fetched so
+/// far, charged to the outer list's tracker until Close. The outer worker
+/// alone holds it while it runs, as Go's does.
+struct OuterList {
+    tracker: Arc<Tracker>,
+    chunks: Vec<Arc<Chunk>>,
+    bytes: i64,
+}
+
+impl OuterList {
+    fn new(parent: &Arc<Tracker>) -> Self {
+        let tracker = Tracker::new(tidb_memory::LABEL_FOR_OUTER_LIST, -1);
+        tracker.attach_to(parent);
+        Self {
+            tracker,
+            chunks: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Go `List.Add`: keeps `chk`, charging its memory.
+    fn add(&mut self, chk: Chunk) -> Result<Arc<Chunk>, ExecError> {
+        let bytes = chk.memory_usage();
+        let chk = Arc::new(chk);
+        self.chunks.push(Arc::clone(&chk));
+        self.bytes += bytes;
+        self.tracker.consume(bytes)?;
+        Ok(chk)
+    }
+
+    /// Go `List.Clear` and the tracker's `Detach`.
+    fn release(&mut self) {
+        self.chunks.clear();
+        self.tracker.release(std::mem::take(&mut self.bytes));
+        self.tracker.detach();
+    }
 }
 /// Go `result`: None is EOF; errors retain their executor identity.
 type ApplyResult = Result<Option<Chunk>, ExecError>;
@@ -94,8 +140,8 @@ impl ApplyWorker {
     fn fetch_all_inners(&mut self, e: &Workers) -> Result<(), ExecError> {
         let mut key = Vec::new();
         {
-            let list = lock(&e.outer_list);
-            let row = list.get_row(self.outer_row.expect("selected outer row").row);
+            let outer_row = self.outer_row.as_ref().expect("selected outer row");
+            let row = outer_row.row();
             for col in &self.cor_cols {
                 let ty = col
                     .column
@@ -197,8 +243,7 @@ impl ApplyWorker {
                 return Some(row);
             }
             if e.outer {
-                self.joiner
-                    .on_miss_match(false, lock(&e.outer_list).get_row(row.row), req);
+                self.joiner.on_miss_match(false, row.row(), req);
                 if req.is_full() {
                     return None;
                 }
@@ -207,7 +252,7 @@ impl ApplyWorker {
     }
 
     /// Go `Joiner.TryToMatchInners`, retaining innerIter across result chunks.
-    fn try_to_match_inners(&mut self, e: &Workers, req: &mut Chunk) -> Result<bool, ExecError> {
+    fn try_to_match_inners(&mut self, req: &mut Chunk) -> Result<bool, ExecError> {
         let rows = self.inner_list.as_ref().expect("fetched inner list");
         let mut iter = match self.inner_iter {
             Some(position) => LendingIterator::List(Iterator4List::resume(&rows.list, position)),
@@ -218,9 +263,8 @@ impl ApplyWorker {
             }
         };
         if iter.current().is_some() {
-            let list = lock(&e.outer_list);
             let (matched, null) = self.joiner.try_to_match_inners(
-                list.get_row(self.outer_row.unwrap().row),
+                self.outer_row.as_ref().unwrap().row(),
                 &mut iter,
                 req,
                 NAAJType::Unknown,
@@ -247,13 +291,9 @@ impl ApplyWorker {
                 _ => true,
             };
             if exhausted {
-                if let Some(row) = self.outer_row {
+                if let Some(row) = &self.outer_row {
                     if !self.has_match {
-                        self.joiner.on_miss_match(
-                            self.has_null,
-                            lock(&e.outer_list).get_row(row.row),
-                            req,
-                        );
+                        self.joiner.on_miss_match(self.has_null, row.row(), req);
                     }
                 }
                 self.outer_row = self.fetch_next_outer_row(e, req);
@@ -265,7 +305,7 @@ impl ApplyWorker {
                 self.fetch_all_inners(e)?;
                 self.inner_iter = None;
             }
-            self.try_to_match_inners(e, req)?;
+            self.try_to_match_inners(req)?;
             if req.is_full() || e.exiting() {
                 return Ok(());
             }
@@ -283,19 +323,18 @@ impl ApplyWorker {
                 return Ok(Vec::new());
             }
             let mut chk = Chunk::new(e.meta.ret_field_types(), 1, 1);
-            self.joiner
-                .on_miss_match(false, lock(&e.outer_list).get_row(row.row), &mut chk);
+            self.joiner.on_miss_match(false, row.row(), &mut chk);
             return Ok(vec![chk]);
         }
         let mut chk = e.meta.new_first_chunk();
-        self.outer_row = Some(row);
+        self.outer_row = Some(row.clone());
         self.has_match = false;
         self.has_null = false;
         self.fetch_all_inners(e)?;
         self.inner_iter = None;
         let mut chks = Vec::new();
         loop {
-            let exhausted = self.try_to_match_inners(e, &mut chk)?;
+            let exhausted = self.try_to_match_inners(&mut chk)?;
             if chk.is_full() {
                 chks.push(chk);
                 chk = e.meta.new_first_chunk();
@@ -307,7 +346,7 @@ impl ApplyWorker {
         if !self.has_match {
             self.joiner.on_miss_match(
                 self.has_null,
-                lock(&e.outer_list).get_row(row.row),
+                row.row(),
                 &mut chk,
             );
         }
@@ -324,7 +363,6 @@ struct Workers {
     context: StmtContext,
     memory: StatementMemory,
     outer: bool,
-    outer_list: Mutex<List>,
     free_chk_ch: (Sender<Chunk>, Receiver<Chunk>),
     result_chk_ch: (Sender<ApplyResult>, Receiver<ApplyResult>),
     outer_row_ch: Receiver<OuterRow>,
@@ -382,6 +420,7 @@ impl Workers {
     fn outer_worker(
         &self,
         outer: &mut dyn Executor,
+        outer_list: &mut OuterList,
         filter: &[Expression],
         rows: Sender<OuterRow>,
     ) -> Result<(), ExecError> {
@@ -399,26 +438,23 @@ impl Workers {
             if chk.num_rows() == 0 {
                 return Ok(());
             }
-            let mut list = lock(&self.outer_list);
-            let chk_idx = list.num_chunks();
-            list.add(chk);
-            let chk = list.get_chunk(chk_idx);
+            let chk = outer_list.add(chk)?;
             selected = tidb_expr::evaluator::vectorized_filter(
                 &self.context,
                 self.context.enable_vectorized_expression(),
                 filter,
-                chk,
+                &chk,
                 selected,
             )?;
             let outgoing: Vec<_> = (0..chk.num_rows())
                 .map(|i| OuterRow {
-                    row: RowPtr::new(chk_idx as u32, i as u32),
+                    chk: Arc::clone(&chk),
+                    idx: i,
                     selected: selected[chk.get_row(i).idx()],
                     seq: seq + i as u64,
                 })
                 .collect();
             seq += outgoing.len() as u64;
-            drop(list);
             self.memory.check().map_err(ExecError::from)?;
             for row in outgoing {
                 if let Some(pace) = &self.outer_pace_ch {
@@ -458,9 +494,10 @@ impl Workers {
             if !self.delay("github.com/pingcap/tidb/pkg/executor/parallelApplyOrderedSleep")? {
                 return Ok(());
             }
+            let seq = row.seq;
             let chks = worker.process_one_outer_row(self, row);
             let failed = chks.is_err();
-            if !self.send(&ordered, OrderedResult { seq: row.seq, chks }) || failed {
+            if !self.send(&ordered, OrderedResult { seq, chks }) || failed {
                 return Ok(());
             }
         }
@@ -553,7 +590,9 @@ pub(crate) struct ParallelNestedLoopApplyExec {
     /// `None` while the outer worker owns it: Go's `outerWorker` is the only
     /// caller of `outerExec` until `Close` has waited for the workers.
     outer_exec: Option<Box<dyn Executor>>,
-    outer_back: Option<Receiver<Box<dyn Executor>>>,
+    /// Go `outerList`: `None` while the outer worker holds it.
+    outer_list: Option<OuterList>,
+    outer_back: Option<Receiver<(Box<dyn Executor>, OuterList)>>,
     outer_filter: Vec<Expression>,
     /// Each `None` while its inner worker goroutine owns it.
     workers: Vec<Option<ApplyWorker>>,
@@ -592,6 +631,7 @@ impl ParallelNestedLoopApplyExec {
         Self {
             meta,
             outer_exec: Some(outer_exec),
+            outer_list: None,
             outer_back: None,
             outer_filter,
             workers: workers.into_iter().map(Some).collect(),
@@ -620,7 +660,10 @@ impl ParallelNestedLoopApplyExec {
         let (outer_back_tx, outer_back_rx) = bounded(1);
         self.outer_back = Some(outer_back_rx);
         let mut outer = GiveBack::new(
-            self.outer_exec.take().expect("the apply owns its outer executor before the workers start"),
+            (
+                self.outer_exec.take().expect("the apply owns its outer executor before the workers start"),
+                self.outer_list.take().expect("Open made the outer list"),
+            ),
             move |outer| {
                 let _ = outer_back_tx.send(outer);
             },
@@ -628,7 +671,8 @@ impl ParallelNestedLoopApplyExec {
         let filter = self.outer_filter.clone();
         let rows = self.outer_row_tx.take().unwrap();
         lock(&self.worker_wg).push(spawn_worker(move || {
-            e.handle_worker_panic(|| e.outer_worker(outer.get_mut().as_mut(), &filter, rows))
+            let (outer_exec, outer_list) = outer.get_mut();
+            e.handle_worker_panic(|| e.outer_worker(outer_exec.as_mut(), outer_list, &filter, rows))
         })?);
         let (ordered_tx, ordered_rx) = bounded(self.workers.len() * 2);
         let (worker_back_tx, worker_back_rx) = bounded(self.workers.len());
@@ -684,8 +728,9 @@ impl ParallelNestedLoopApplyExec {
         // Every worker has ended (or never started): each gave its
         // executor back.
         if let Some(back) = self.outer_back.take() {
-            if let Ok(outer) = back.try_recv() {
+            if let Ok((outer, outer_list)) = back.try_recv() {
                 self.outer_exec = Some(outer);
+                self.outer_list = Some(outer_list);
             }
         }
         if let Some(back) = self.worker_back.take() {
@@ -714,14 +759,7 @@ impl Executor for ParallelNestedLoopApplyExec {
         self.opened = true;
         self.drained = false;
         let n = self.workers.len();
-        let list = List::new(
-            self.outer_exec.as_ref().expect("the apply owns its outer executor while closed").ret_field_types(),
-            self.meta.init_cap(),
-            self.meta.max_chunk_size(),
-        );
-        list.mem_tracker()
-            .set_label(tidb_memory::LABEL_FOR_OUTER_LIST);
-        list.mem_tracker().attach_to(&self.tracker);
+        self.outer_list = Some(OuterList::new(&self.tracker));
         for worker in &mut self.workers {
             let worker = worker.as_mut().expect("the apply owns its inner workers while closed");
             worker.inner_chunk = worker.inner_exec.new_chunk();
@@ -753,7 +791,6 @@ impl Executor for ParallelNestedLoopApplyExec {
             context: self.context.clone(),
             memory: self.memory.clone(),
             outer: self.outer,
-            outer_list: Mutex::new(list),
             free_chk_ch: bounded(n),
             result_chk_ch: bounded(n + 1),
             outer_row_ch: outer_rx,
@@ -828,10 +865,10 @@ impl Executor for ParallelNestedLoopApplyExec {
                 worker.inner_iter = None;
                 worker.outer_row = None;
             }
-            let mut list = lock(&e.outer_list);
-            list.clear();
-            list.mem_tracker().detach();
             e.cache_tracker.detach();
+        }
+        if let Some(outer_list) = self.outer_list.as_mut() {
+            outer_list.release();
         }
         if self.opened {
             self.opened = false;

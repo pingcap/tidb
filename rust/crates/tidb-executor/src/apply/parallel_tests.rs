@@ -448,3 +448,19 @@ fn serial_apply_fallback_keeps_the_live_parent_context() {
         assert!(parent.check().is_ok());
     }
 }
+#[test]
+fn native_parallel_apply_charges_the_outer_list_until_close() {
+    // Go Open attaches outerList's tracker under the executor's, and every
+    // outer chunk the outer worker keeps is charged there (List.Add).
+    let (mut executor, _, _) = fixture(true, false, 2, 0, None);
+    executor.open().unwrap();
+    drain(&mut executor).unwrap();
+    let outer_list = executor
+        .tracker
+        .search_tracker_without_lock(tidb_memory::LABEL_FOR_OUTER_LIST)
+        .expect("outer list tracker attached under the executor's");
+    assert!(outer_list.bytes_consumed() > 0);
+    executor.close().unwrap();
+    assert_eq!(outer_list.bytes_consumed(), 0);
+    assert_eq!(executor.memory.bytes_consumed(), 0);
+}
