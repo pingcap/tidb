@@ -380,6 +380,16 @@ impl NodeConn {
         self.mock_store().stack.rpc.set_send_hook(hook);
     }
 
+    /// Go `mockstore.WithClientHijacker` on the node's embedded store
+    /// (`None` removes it).
+    #[cfg(test)]
+    pub(crate) fn set_store_client_hijacker(
+        &self,
+        hijacker: Option<tidb_unistore::rpc::UnistoreClientHijacker>,
+    ) {
+        self.mock_store().stack.rpc.set_client_hijacker(hijacker);
+    }
+
     /// The committed value of one raw key, read at a fresh timestamp.
     #[cfg(test)]
     pub(crate) fn get_key_for_test(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {

@@ -264,6 +264,19 @@ impl TestKit {
         }
     }
 
+    /// Go `tk.MustQueryWithContext(ctx, sql)` with a ctx carrying
+    /// `util.ExecDetailsKey`: the statement's client work is charged to
+    /// `exec_details`.
+    pub fn must_query_with_exec_details(
+        &mut self,
+        exec_details: &std::sync::Arc<tikv_client::util::ExecDetails>,
+        sql: &str,
+    ) -> TkResult {
+        self.session
+            .set_ctx_exec_details_for_test(std::sync::Arc::clone(exec_details));
+        self.must_query(sql)
+    }
+
     /// Go `tk.QueryToErr(sql)` / `tk.ExecToErr(sql)`: the error, or `None`.
     pub fn exec_to_err(&mut self, sql: &str) -> Option<MysqlError> {
         self.exec(sql).err()

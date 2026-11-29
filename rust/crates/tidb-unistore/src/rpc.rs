@@ -97,6 +97,12 @@ fn gen_region_error_resp(
 /// store serves it.
 pub type UnistoreRPCClientSendHook = Arc<dyn Fn(&dyn Request) + Send + Sync>;
 
+/// Go `mockstore.WithClientHijacker`'s wrapping `tikv.Client.SendRequest(ctx,
+/// addr, req, timeout)`: `Some(response)` answers the request in the store's
+/// place; `None` sends it on to the wrapped client (`c.Client.SendRequest`).
+pub type UnistoreClientHijacker =
+    Arc<dyn Fn(&str, &dyn Request) -> Option<Result<Box<dyn Any>>> + Send + Sync>;
+
 /// Go `RPCClient`, addressed to one store (client-rust hands out a client
 /// per store address; Go checks the address per request).
 #[derive(Clone)]
@@ -106,6 +112,7 @@ pub struct RpcClient {
     addr: String,
     closed: Arc<AtomicBool>,
     send_hook: Arc<Mutex<Option<UnistoreRPCClientSendHook>>>,
+    client_hijacker: Arc<Mutex<Option<UnistoreClientHijacker>>>,
 }
 
 /// Go `RPCClient` as the connector client-rust's PD client opens store
@@ -158,6 +165,7 @@ impl RpcClient {
             addr: String::new(),
             closed: Arc::new(AtomicBool::new(false)),
             send_hook: Arc::new(Mutex::new(None)),
+            client_hijacker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -169,6 +177,16 @@ impl RpcClient {
             .send_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Go `mockstore.WithClientHijacker`: every client sharing this store
+    /// offers each request to `hijacker` before serving it; `None` removes
+    /// it.
+    pub fn set_client_hijacker(&self, hijacker: Option<UnistoreClientHijacker>) {
+        *self
+            .client_hijacker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hijacker;
     }
 
     /// The same client addressed to the store at `addr`.
@@ -376,6 +394,16 @@ impl MppRpcClient for RpcClient {
 impl tikv_client::tikv::Client for RpcClient {
     /// Go `RPCClient.SendRequest`.
     async fn dispatch(&self, req: &dyn Request) -> Result<Box<dyn Any>> {
+        // Go's hijacked client wraps the `RPCClient`: it sees the request
+        // before the store's own failpoints and hook.
+        let hijacker = self
+            .client_hijacker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(response) = hijacker.and_then(|hijacker| hijacker(&self.addr, req)) {
+            return response;
+        }
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy").is_some_and(|val| val.bool()) {
             use tikv_client::proto::errorpb;
             return gen_region_error_resp(

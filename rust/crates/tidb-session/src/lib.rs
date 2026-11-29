@@ -495,6 +495,9 @@ pub struct Session {
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
     pending_observation_parse: Option<(String, Duration)>,
     pending_statement_exec_details: Option<observation::PendingStatementExecDetails>,
+    /// The `util.ExecDetailsKey` value of the ctx a Go testkit
+    /// `MustQueryWithContext` hands `ExecuteStmt`, for the next statement.
+    ctx_exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
     routed_statement_observation_depth: u32,
     /// The outer routed statement's kind, for Go `ResetContextOfStmt`'s
     /// `ROW_COUNT()` promotion that a routed statement does not reach
@@ -1076,6 +1079,7 @@ impl Session {
             assert_lock_errors: None,
             pending_observation_parse: None,
             pending_statement_exec_details: None,
+            ctx_exec_details: None,
             routed_statement_observation_depth: 0,
             routed_statement_kind: None,
             previous_summary_statement: None,
@@ -3015,6 +3019,16 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
         self.node().set_store_send_hook(hook);
+    }
+
+    /// Go `mockstore.WithClientHijacker` on this session's store (`None`
+    /// removes it).
+    #[cfg(test)]
+    pub(crate) fn set_store_client_hijacker(
+        &self,
+        hijacker: Option<tidb_unistore::rpc::UnistoreClientHijacker>,
+    ) {
+        self.node().set_store_client_hijacker(hijacker);
     }
 
     /// The committed value of one raw key in this session's store.

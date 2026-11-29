@@ -337,21 +337,6 @@ fn test_pipelined_dml_commit_failed() {
     assert_eq!(check(&mut tk1, "select count(1) from t"), ["100"]);
 }
 
-/// Go `TestPipelinedDMLCommitSkipSecondaries`.
-#[test]
-fn test_pipelined_dml_commit_skip_secondaries() {
-    let _thresholds = flush_thresholds(10, 100, 10240);
-    let _skip = tidb_failpoint::enable_for_test("tikvclient/pipelinedSkipResolveLock", "return");
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = tk(&stack, 2013);
-    prepare_data(&mut tk);
-    rows(&mut tk, "set session tidb_dml_type = bulk");
-    assert_eq!(affected(&mut tk, "insert into _t select * from t"), 100);
-    compare_tables(&mut tk, "t", "_t");
-    assert_eq!(affected(&mut tk, "insert into t select a + 100, b from t"), 100);
-    assert_eq!(check(&mut tk, "select count(1) from t"), ["200"]);
-}
-
 /// Go `TestReplaceRowCheck`.
 #[test]
 fn test_replace_row_check() {

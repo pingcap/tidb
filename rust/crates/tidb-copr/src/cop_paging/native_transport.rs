@@ -408,6 +408,15 @@ fn request_ranges(metadata: &tidb_txnkv::KvRequestMetadata) -> Result<&[tidb_txn
     Ok(ranges.first_partition_ranges())
 }
 
+/// Go `requestLockHints`: the lock hints carried by the RPC that produced a
+/// response. The main response and its batched children share the
+/// ignored-hint backoff state.
+struct RequestLockHints {
+    resolved: Vec<u64>,
+    committed: Vec<u64>,
+    backed_off_for_ignored_lock_hint: bool,
+}
+
 /// One coprocessor read's response owner (Go `copIterator`).
 pub struct NativeCopResponse<S: ?Sized> {
     store: Arc<S>,
@@ -570,6 +579,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             (sent, _) => sent?,
         };
         let cost_time = send_started.elapsed();
+        let mut lock_hints = RequestLockHints {
+            resolved: context.resolved_locks.clone(),
+            committed: context.committed_locks.clone(),
+            backed_off_for_ignored_lock_hint: false,
+        };
         let (response, address) = match sent {
             NativeCopSend::Response(response, address) => (response, address.unwrap_or_default()),
             NativeCopSend::RegionError(error) => {
@@ -584,6 +598,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 return self.schedule_batched_remains(
                     logical_task_id,
                     &backoffer,
+                    &mut lock_hints,
                     &context,
                     remains,
                 );
@@ -606,6 +621,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             logical_task_id,
             attempt_id,
             &backoffer,
+            &mut lock_hints,
             &context,
             region,
             address,
@@ -621,7 +637,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 return Err(NativeCopError::Terror(runaway));
             }
         }
-        self.schedule_batched_remains(logical_task_id, &backoffer, &context, remains)
+        self.schedule_batched_remains(logical_task_id, &backoffer, &mut lock_hints, &context, remains)
     }
 
     /// Go `handleCopResponse` for the task's own response.
@@ -631,6 +647,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         logical_task_id: u64,
         attempt_id: u64,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         address: String,
@@ -642,7 +659,14 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             return self.rebuild_after_region_error(logical_task_id, attempt_id, backoffer, error);
         }
         if let Some(lock) = response.locked_ref().cloned() {
-            return self.retry_after_lock(logical_task_id, attempt_id, backoffer, context, &lock);
+            return self.retry_after_lock(
+                logical_task_id,
+                attempt_id,
+                backoffer,
+                lock_hints,
+                context,
+                &lock,
+            );
         }
         // Go `handleCopResponse`: stale bucket metadata can send ranges past
         // the region's bounds; TiKV answers this other error, and the task
@@ -823,10 +847,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         logical_task_id: u64,
         attempt_id: u64,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         lock: &tidb_proto::KvrpcLockInfo,
     ) -> Result<(), NativeCopError> {
-        self.handle_lock_err(backoffer, context, lock)?;
+        self.handle_lock_err(backoffer, lock_hints, context, lock)?;
         let failed = self.runtime.consume_failed_attempt(attempt_id)?;
         let replacement = self.runtime.retry_transport_attempt(failed)?;
         match (
@@ -849,6 +874,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     fn handle_lock_err(
         &mut self,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         lock: &tidb_proto::KvrpcLockInfo,
     ) -> Result<(), NativeCopError> {
@@ -859,13 +885,40 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 },
             ))));
         }
+        let locks = if lock.shared_lock_infos.is_empty() {
+            vec![lock.clone()]
+        } else {
+            lock.shared_lock_infos.clone()
+        };
+        // Cop workers share lock sets that may have changed after this RPC
+        // was sent. Pass this request's hints only until the first
+        // ignored-hint backoff, so children from one response cannot exhaust
+        // the budget before a retry.
+        let lock_hints_in_request = if lock_hints.backed_off_for_ignored_lock_hint {
+            tikv_client::txnkv::txnlock::LockHintsInRequest::default()
+        } else {
+            tikv_client::txnkv::txnlock::LockHintsInRequest::new(
+                &lock_hints.resolved,
+                &lock_hints.committed,
+            )
+        };
         let recovered = self.store.resolve_lock(
             backoffer,
             context,
-            lock,
+            locks.clone(),
+            lock_hints_in_request.clone(),
             self.metadata.start_ts,
             &self.kv_context,
         )?;
+        // A successful resolver call has backed off if any lock matched its
+        // hints. Unhinted locks must leave that backoff available for later
+        // children.
+        if locks.iter().any(|lock| {
+            lock_hints_in_request.resolved.contains(&lock.lock_version)
+                || lock_hints_in_request.committed.contains(&lock.lock_version)
+        }) {
+            lock_hints.backed_off_for_ignored_lock_hint = true;
+        }
         self.snapshot_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -886,6 +939,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         &mut self,
         parent_logical_task_id: u64,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         remains: Vec<BatchedRemain>,
     ) -> Result<(), NativeCopError> {
@@ -901,7 +955,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                     tasks.extend(self.runtime.child_retry_tasks(&remain.task, &topology)?);
                 }
                 BatchedRemainCause::Locked(lock) => {
-                    self.handle_lock_err(backoffer, context, &lock)?;
+                    self.handle_lock_err(backoffer, lock_hints, context, &lock)?;
                     tasks.push(remain.task);
                 }
                 BatchedRemainCause::Unanswered => tasks.push(remain.task),
@@ -1244,4 +1298,303 @@ fn opt_row_hint(request_source_internal: bool) -> bool {
         return false;
     }
     tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disableFixedRowCountHint").is_none()
+}
+
+/// Go `pkg/store/copr/coprocessor_test.go`'s ignored-lock-hint cases (Go
+/// master ead9d38239a), over a store that answers like Go's
+/// `ignoredLockHintCopClient` and resolves like client-go's
+/// `ResolveLocksWithOpts` for a read: a lock named in the request's hints
+/// costs one `txnLockFast` backoff (`backoffOnLockHintsInRequest`).
+#[cfg(test)]
+mod lock_hint_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tidb_proto::{CoprocessorRequest, CoprocessorResponse, KvrpcLockInfo, StoreBatchTaskResponse};
+    use tidb_txnkv::lock::LockRecoveryResult;
+    use tidb_txnkv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
+
+    /// Go `ignoredLockHintCopClient` plus client-go's lock resolver.
+    struct IgnoredLockHintCopStore {
+        committed_hint: bool,
+        parent_lock: Option<KvrpcLockInfo>,
+        child_locks: Vec<KvrpcLockInfo>,
+        /// Go `bo.GetBackoffTimes()["txnLockFast"]`.
+        lock_fast_backoffs: AtomicUsize,
+        /// Go `cleanedKeys`: the keys every resolve cleaned.
+        cleaned_keys: AtomicUsize,
+        sent: Mutex<Vec<CoprocessorRequest>>,
+    }
+
+    impl NativeCopStore for IgnoredLockHintCopStore {
+        fn cluster_id(&self) -> u64 {
+            0
+        }
+
+        fn locate<'a>(
+            &self,
+            _ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
+            _kv_context: &tidb_txnkv::StatementKvContext,
+        ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
+            unreachable!("the worker's tasks are built from a fixed topology")
+        }
+
+        fn send(
+            &self,
+            _backoffer: &CopBackoffer,
+            request: CoprocessorRequest,
+            _region: (u64, u64, u64),
+            _timeout: Duration,
+            _kv_context: &tidb_txnkv::StatementKvContext,
+            _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+        ) -> Result<NativeCopSend, tikv_client::Error> {
+            let response = CoprocessorResponse {
+                locked: self.parent_lock.clone(),
+                batch_responses: request
+                    .tasks
+                    .iter()
+                    .zip(&self.child_locks)
+                    .map(|(task, lock)| StoreBatchTaskResponse {
+                        task_id: task.task_id,
+                        locked: Some(lock.clone()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            self.sent.lock().unwrap().push(request);
+            Ok(NativeCopSend::Response(response, None))
+        }
+
+        fn resolve_lock(
+            &self,
+            _backoffer: &CopBackoffer,
+            _context: &tidb_proto::KvrpcContext,
+            locks: Vec<KvrpcLockInfo>,
+            lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
+            _caller_start_ts: u64,
+            _kv_context: &tidb_txnkv::StatementKvContext,
+        ) -> Result<LockRecoveryResult, tikv_client::Error> {
+            // client-go `backoffOnLockHintsInRequest` (`ForRead`).
+            if locks.iter().any(|lock| {
+                lock_hints_in_request.resolved.contains(&lock.lock_version)
+                    || lock_hints_in_request.committed.contains(&lock.lock_version)
+            }) {
+                self.lock_fast_backoffs.fetch_add(1, Ordering::SeqCst);
+            }
+            self.cleaned_keys.fetch_add(locks.len(), Ordering::SeqCst);
+            let txn_ids = locks.iter().map(|lock| lock.lock_version).collect();
+            // CheckTxnStatus answers committed (`LockTs + 1`) or rolled back.
+            Ok(if self.committed_hint {
+                LockRecoveryResult {
+                    access_locks: txn_ids,
+                    ..Default::default()
+                }
+            } else {
+                LockRecoveryResult {
+                    ignore_locks: txn_ids,
+                    ..Default::default()
+                }
+            })
+        }
+
+        fn backoff_region_miss(
+            &self,
+            _backoffer: &CopBackoffer,
+            reason: String,
+        ) -> Result<(), tikv_client::Error> {
+            panic!("unexpected region miss: {reason}")
+        }
+
+        fn backoff_lock_fast(
+            &self,
+            _backoffer: &CopBackoffer,
+            _max_sleep_ms: u64,
+            _reason: String,
+        ) -> Result<(), tikv_client::Error> {
+            self.lock_fast_backoffs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn update_buckets_if_needed(&self, _region: (u64, u64, u64), _request: u64, _latest: u64) {}
+
+        fn invalidate_region(&self, _region: (u64, u64, u64)) {}
+
+        fn check_visibility(&self, _start_ts: u64) -> Result<(), tikv_client::Error> {
+            Ok(())
+        }
+    }
+
+    /// Go `newIgnoredLockHintCopWorker`: one parent task on store 1 carrying
+    /// `children` batched tasks, its snapshot's lock set already holding the
+    /// hinted transactions (`it.resolvedLocks.Put` / `it.committedLocks.Put`).
+    fn new_ignored_lock_hint_cop_worker(
+        store: Arc<IgnoredLockHintCopStore>,
+        children: usize,
+        hints: &[u64],
+    ) -> NativeCopResponse<IgnoredLockHintCopStore> {
+        let key = |i: usize| format!("{i:08}").into_bytes();
+        let topology: Vec<_> = (0..=children)
+            .map(|i| RegionTaskTopology {
+                region_id: u64::try_from(i + 1).unwrap(),
+                region_epoch: Some(RegionTaskEpoch::default()),
+                peer: Some(RegionTaskPeer {
+                    id: u64::try_from(i + 1).unwrap(),
+                    store_id: 1,
+                    ..Default::default()
+                }),
+                start_key: key(i),
+                end_key: key(i + 1),
+                store_batch_eligible: true,
+                ..Default::default()
+            })
+            .collect();
+        let mut metadata = KvRequestMetadata::default();
+        metadata.request_type = RequestType::Dag;
+        metadata.store_type = StoreType::TiKv;
+        metadata.data = Some(vec![42; 16].into());
+        metadata.start_ts = 100;
+        metadata.store_batch_size = isize::try_from(children).unwrap();
+        metadata.allow_batch_task_data_merge = true;
+        // `NativeCopTransport::send`'s coordinator metadata.
+        metadata.keep_order = true;
+        metadata.key_ranges = Some(
+            PartitionedKeyRanges::new_non_partitioned(vec![KeyRange {
+                start_key: key(0).into(),
+                end_key: key(children + 1).into(),
+            }])
+            .into(),
+        );
+        let runtime = CopReadTaskRuntime::prepare_for_transport(
+            &metadata,
+            &topology,
+            None,
+            super::super::ReadEngineGeneration::Classic,
+            0,
+        )
+        .unwrap();
+        let mut logical_order = Vec::new();
+        let mut active_attempts = BTreeMap::new();
+        for (attempt_id, task) in runtime.initial_tasks() {
+            logical_order.push(task.task_id);
+            active_attempts.insert(task.task_id, attempt_id);
+        }
+        assert_eq!(logical_order.len(), 1, "every child rides the parent's RPC");
+        let mut locks = SnapshotLockSet::default();
+        let classified = LockRecoveryResult {
+            ignore_locks: if store.committed_hint { Vec::new() } else { hints.to_vec() },
+            access_locks: if store.committed_hint { hints.to_vec() } else { Vec::new() },
+            ..Default::default()
+        };
+        locks.absorb(&classified);
+        let cancellation = Arc::new(CancelHandle::default());
+        let call = UnaryCallContext::with_optional_deadline(None, cancellation.unary_cancellation());
+        NativeCopResponse {
+            store,
+            cluster_id: 0,
+            trace: None,
+            trace_parent: None,
+            event_callback: None,
+            cancellation,
+            call,
+            rpc_interceptor: Default::default(),
+            kv_context: tidb_txnkv::StatementKvContext::default(),
+            variables: None,
+            timeout: Duration::from_secs(60),
+            metadata: Arc::new(runtime.request_metadata().clone()),
+            runtime,
+            logical_order,
+            active_attempts,
+            logical_index: 0,
+            closed: false,
+            backoffers: BTreeMap::new(),
+            exceeds_bound: BTreeMap::new(),
+            snapshot_locks: Arc::new(std::sync::Mutex::new(locks)),
+            build_task_elapsed: Duration::ZERO,
+        }
+    }
+
+    /// Go `testCoprocessorBacksOffOncePerResponseForIgnoredLockHints`.
+    #[test]
+    fn test_coprocessor_backs_off_once_per_response_for_ignored_lock_hints() {
+        for (hint_name, committed) in [("resolved", false), ("committed", true)] {
+            for (name, children, parent_txn_id, first_child_txn_id, shared_lock) in [
+                ("four children", 4, 0, 42, false),
+                ("many children", 64, 0, 42, false),
+                ("parent and children", 4, 42, 42, false),
+                ("unhinted parent", 4, 41, 42, false),
+                ("unhinted first child", 4, 0, 41, false),
+                ("different hinted transactions", 4, 0, 43, false),
+                ("shared child lock", 4, 0, 42, true),
+            ] {
+                let new_lock = |txn_id: u64, key: u8| KvrpcLockInfo {
+                    key: vec![b'k', key],
+                    primary_lock: vec![b'p', u8::try_from(txn_id).unwrap()],
+                    lock_version: txn_id,
+                    lock_ttl: 1,
+                    txn_size: u64::try_from(children + 1).unwrap(),
+                    lock_type: tidb_proto::KvrpcOp::Put as i32,
+                    ..Default::default()
+                };
+                let (mut expected_retries, mut expected_cleaned_keys) = (children, children);
+                let parent_lock = (parent_txn_id != 0).then(|| {
+                    expected_retries += 1;
+                    expected_cleaned_keys += 1;
+                    new_lock(parent_txn_id, 0)
+                });
+                let child_locks = (0..children)
+                    .map(|i| {
+                        let id = u8::try_from(i + 1).unwrap();
+                        if i != 0 {
+                            return new_lock(42, id);
+                        }
+                        let lock = new_lock(first_child_txn_id, id);
+                        if shared_lock {
+                            expected_cleaned_keys += 1;
+                            return KvrpcLockInfo {
+                                shared_lock_infos: vec![new_lock(41, id), lock],
+                                ..Default::default()
+                            };
+                        }
+                        lock
+                    })
+                    .collect();
+                let store = Arc::new(IgnoredLockHintCopStore {
+                    committed_hint: committed,
+                    parent_lock,
+                    child_locks,
+                    lock_fast_backoffs: AtomicUsize::new(0),
+                    cleaned_keys: AtomicUsize::new(0),
+                    sent: Mutex::new(Vec::new()),
+                });
+                let mut worker =
+                    new_ignored_lock_hint_cop_worker(Arc::clone(&store), children, &[42, 43]);
+                let logical_task_id = worker.logical_order[0];
+                let attempt_id = worker.active_attempts[&logical_task_id];
+                worker.dispatch(logical_task_id, attempt_id).unwrap();
+
+                let case = format!("{hint_name}/{name}");
+                let sent = store.sent.lock().unwrap();
+                assert_eq!(sent.len(), 1, "{case}");
+                assert_eq!(sent[0].tasks.len(), children, "{case}");
+                let context = sent[0].context.as_ref().unwrap();
+                let hinted = if committed { &context.committed_locks } else { &context.resolved_locks };
+                assert_eq!(hinted, &[42, 43], "{case}");
+                // Go `result.remains`: each locked child runs again as a task
+                // of its own, and a locked parent sends its task again.
+                let parent_retried = worker
+                    .active_attempts
+                    .get(&logical_task_id)
+                    .is_some_and(|attempt| *attempt != attempt_id);
+                assert_eq!(
+                    worker.logical_order.len() - 1 + usize::from(parent_retried),
+                    expected_retries,
+                    "{case}"
+                );
+                assert_eq!(store.lock_fast_backoffs.load(Ordering::SeqCst), 1, "{case}");
+                // Suppressing duplicate hint backoffs must still resolve every lock.
+                assert_eq!(store.cleaned_keys.load(Ordering::SeqCst), expected_cleaned_keys, "{case}");
+            }
+        }
+    }
 }

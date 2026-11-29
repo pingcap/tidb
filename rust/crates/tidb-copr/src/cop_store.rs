@@ -93,7 +93,8 @@ pub trait NativeCopStore: Send + Sync + 'static {
         &self,
         backoffer: &CopBackoffer,
         context: &tidb_proto::KvrpcContext,
-        lock: &tidb_proto::KvrpcLockInfo,
+        locks: Vec<tidb_proto::KvrpcLockInfo>,
+        lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
         caller_start_ts: u64,
         kv_context: &tidb_txnkv::StatementKvContext,
     ) -> Result<LockRecoveryResult, tikv_client::Error>;
@@ -327,19 +328,20 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         &self,
         backoffer: &CopBackoffer,
         context: &tidb_proto::KvrpcContext,
-        lock: &tidb_proto::KvrpcLockInfo,
+        locks: Vec<tidb_proto::KvrpcLockInfo>,
+        lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
         caller_start_ts: u64,
         kv_context: &tidb_txnkv::StatementKvContext,
     ) -> Result<LockRecoveryResult, tikv_client::Error> {
-        use tikv_client::txnkv::txnlock::{LockHintsInRequest, ResolveLocksOptions};
-        let opts = ResolveLocksOptions {
+        // Go `ClientHelper.ResolveLocksWithOpts` (the cop worker's
+        // `kvclient`): `opts.ForRead = true`, `opts.Lite = ch.resolveLite`
+        // (false for a cop iterator).
+        let opts = tikv_client::txnkv::txnlock::ResolveLocksOptions {
             caller_start_ts,
-            locks: vec![lock.clone()],
+            locks,
             for_read: true,
-            lock_hints_in_request: LockHintsInRequest::new(
-                &context.resolved_locks,
-                &context.committed_locks,
-            ),
+            lite: false,
+            lock_hints_in_request,
             ..Default::default()
         };
         let result = self.block_on(with_statement_kv_context(

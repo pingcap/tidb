@@ -64,6 +64,7 @@ mod tests_error_class;
 mod tests_error_codes;
 mod tests_eval_bool;
 mod tests_executor_insert_large_row;
+mod tests_executor_lock_hint;
 mod tests_expensivequery;
 mod tests_explain;
 mod tests_explain_derived;

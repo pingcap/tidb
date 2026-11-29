@@ -212,6 +212,20 @@ impl RequestCtx {
             committed_locks: self.rpc_ctx.committed_locks.clone(),
         }
     }
+
+    /// The coprocessor's and MPP's slice of the request. Go's cophandler
+    /// checks locks itself (`closureExecutor.checkRangeLock`,
+    /// `checkRangeLockForRange`) with the request's resolved locks only: a
+    /// committed transaction's lock is still a lock error, so the client
+    /// commits that key before the scan reads it. Only the KV reads
+    /// (`Get`, `Scan`, `BatchGet`) read through `CommittedLocks`, whose
+    /// values carry no commit ts.
+    fn cop_read_context(&self) -> ReadContext {
+        ReadContext {
+            committed_locks: Vec::new(),
+            ..self.read_context()
+        }
+    }
 }
 
 /// Go `dbreader.DBReader` as `requestCtx.getDBReader` builds it: the store,
@@ -1177,7 +1191,7 @@ impl KvHandler {
         // isolation (`RcCheckTS`), lock sets and region bounds.
         let reader = RequestDbReader {
             store: &self.store,
-            ctx: req_ctx.read_context(),
+            ctx: req_ctx.cop_read_context(),
             regions: &self.regions,
             store_id: req_ctx.store_id,
         };
@@ -1248,7 +1262,7 @@ impl KvHandler {
             };
             let reader = RequestDbReader {
                 store: &self.store,
-                ctx: req_ctx.read_context(),
+                ctx: req_ctx.cop_read_context(),
                 regions: &self.regions,
                 store_id: req_ctx.store_id,
             };
@@ -1298,7 +1312,7 @@ impl KvHandler {
                     }),
                     ..kvrpcpb::Context::default()
                 };
-                self.new_request_ctx(Some(&kv_context)).0.read_context()
+                self.new_request_ctx(Some(&kv_context)).0.cop_read_context()
             }
             None => ReadContext::default(),
         };
@@ -1766,6 +1780,49 @@ mod tests {
         let elsewhere = reader(req_ctx.store_id + 1);
         let provider = elsewhere.extra_db_reader_provider().unwrap();
         assert_eq!(provider.locate_extra_region(&key).unwrap(), Default::default());
+    }
+
+    /// Go's cophandler checks locks with the request's resolved locks only
+    /// (`checkRangeLock`): a committed transaction's secondary that is still
+    /// locked is a lock error the client commits before rescanning, never a
+    /// value. Only the KV reads read through `CommittedLocks` (a value with
+    /// no commit ts). An `_tidb_commit_ts` scan right after a 2PC commit
+    /// otherwise saw the rows with no commit ts.
+    #[test]
+    fn a_coprocessor_scan_does_not_read_through_committed_locks() {
+        use tidb_unistore_dbreader::{DbReader, ScanReq};
+        let mut handler = KvHandler::default();
+        let (start, commit_ts) = (10, 11);
+        prewrite(&mut handler, vec![put(b"a", b"primary"), put(b"b", b"secondary")], start);
+        // The primary commits; the secondary is still locked.
+        commit(&mut handler, &[b"a"], start, commit_ts);
+        let mut context = ctx_for(&handler, b"a").expect("a region context");
+        context.committed_locks = vec![start];
+        let (req_ctx, region_error) = handler.new_request_ctx(Some(&context));
+        assert_eq!(region_error, None);
+        let scan = |ctx: ReadContext| {
+            RequestDbReader {
+                store: &handler.store,
+                ctx,
+                regions: &handler.regions,
+                store_id: req_ctx.store_id,
+            }
+            .scan(&ScanReq {
+                start_key: b"a".to_vec(),
+                version: 20,
+                limit: 10,
+                ..ScanReq::default()
+            })
+        };
+        let cop = scan(req_ctx.cop_read_context());
+        let secondary = cop.iter().find(|pair| pair.key == b"b").expect("the secondary is reported");
+        assert!(
+            matches!(secondary.error.as_deref(), Some(tidb_unistore_kverrors::KvError::Locked(_))),
+            "{secondary:?}"
+        );
+        let kv = scan(req_ctx.read_context());
+        let secondary = kv.iter().find(|pair| pair.key == b"b").expect("the secondary is read");
+        assert_eq!((secondary.value.as_slice(), secondary.commit_ts, secondary.error.is_none()), (&b"secondary"[..], 0, true));
     }
 
     fn put_committed(

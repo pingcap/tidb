@@ -643,7 +643,10 @@ impl Session {
             return;
         }
         let ru_details = Arc::new(tikv_client::RuDetails::new());
-        let exec_details = Arc::default();
+        // Go testkit's `MustQueryWithContext(ctx, ...)` runs `ExecuteStmt`
+        // on the test's ctx, past no server door: that ctx's
+        // `util.ExecDetailsKey` value is the statement's.
+        let exec_details = self.ctx_exec_details.take().unwrap_or_default();
         let (normalized, digest) = normalize_statement_digest(&self.statement_text(sql));
         self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);
         self.pending_statement_exec_details = Some(PendingStatementExecDetails {
@@ -653,6 +656,13 @@ impl Session {
             normalized,
             digest,
         });
+    }
+
+    /// Go testkit `context.WithValue(ctx, util.ExecDetailsKey, details)` for
+    /// the next statement this session runs.
+    #[doc(hidden)]
+    pub fn set_ctx_exec_details_for_test(&mut self, details: Arc<tikv_client::util::ExecDetails>) {
+        self.ctx_exec_details = Some(details);
     }
 
     /// The digest [`Self::context_with_initialized_exec_details`] computed for
