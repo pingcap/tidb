@@ -49,8 +49,7 @@ use crate::transaction::requests;
 use crate::transaction::requests::new_check_secondary_locks_request;
 use crate::transaction::requests::new_check_txn_status_request;
 use crate::transaction::requests::SecondaryLocksStatus;
-use crate::transaction::requests::TransactionStatus;
-use crate::transaction::requests::TransactionStatusKind;
+use crate::transaction::requests::TxnStatus;
 use crate::Error;
 use crate::Result;
 
@@ -298,7 +297,7 @@ impl Drop for AsyncResolveTaskCompletion {
 
 #[derive(Default)]
 struct ResolvedStatusCache {
-    statuses: HashMap<u64, Arc<TransactionStatus>>,
+    statuses: HashMap<u64, Arc<TxnStatus>>,
     insertion_order: VecDeque<u64>,
 }
 
@@ -608,7 +607,78 @@ async fn resolve_locks_with_context_inner(
     result
 }
 
-/// Go `LockResolver.ResolveLocksWithOpts`, including `resolveAsyncCommitLock`.
+/// client-go `txnExpireTime`: the shortest wait any live lock asked for.
+#[derive(Default)]
+struct TxnExpireTime {
+    initialized: bool,
+    txn_expire: i64,
+}
+
+impl TxnExpireTime {
+    fn update(&mut self, lock_expire: i64) {
+        let lock_expire = lock_expire.max(0);
+        if !self.initialized {
+            self.txn_expire = lock_expire;
+            self.initialized = true;
+            return;
+        }
+        if lock_expire < self.txn_expire {
+            self.txn_expire = lock_expire;
+        }
+    }
+
+    fn value(&self) -> i64 {
+        if self.initialized {
+            self.txn_expire
+        } else {
+            0
+        }
+    }
+}
+
+/// client-go `msBeforeTxnExpired.update(UntilExpired(...))`. A lock asking
+/// for a positive wait is live: the caller backs off for it, as client-go's
+/// callers back off only while the returned TTL is positive.
+fn wait_for(
+    ms_before_txn_expired: &mut TxnExpireTime,
+    live_locks: &mut Vec<kvrpcpb::LockInfo>,
+    ms_before_lock_expired: i64,
+    l: kvrpcpb::LockInfo,
+) {
+    ms_before_txn_expired.update(ms_before_lock_expired);
+    if ms_before_lock_expired > 0 {
+        live_locks.push(l);
+    }
+}
+
+/// client-go `batchLiteResolveTxn`: one transaction's lite locks, collected
+/// during the status pass so it sends at most one ResolveLock request per
+/// region instead of one per key.
+struct BatchLiteResolveTxn {
+    txn_status: Arc<TxnStatus>,
+    first_lock: kvrpcpb::LockInfo,
+    keys: Vec<Vec<u8>>,
+    seen_keys: HashSet<Vec<u8>>,
+}
+
+/// client-go `LockResolver.resolveLocks`' call: its options and the regions
+/// its `resolve` closure has cleaned.
+struct ResolveLocksCall<'a, PdC> {
+    lr: LockResolver,
+    pd_client: Arc<PdC>,
+    keyspace: Keyspace,
+    keyspace_name: Option<&'a str>,
+    caller_start_ts: u64,
+    for_read: bool,
+    lite: bool,
+    pessimistic_region_resolve: bool,
+    /// TxnID -> resolved regions (`cleanTxns`).
+    clean_txns: HashMap<u64, HashSet<RegionVerId>>,
+    /// TxnID -> regions whose pessimistic locks were rolled back.
+    pessimistic_clean_txns: HashMap<u64, HashSet<RegionVerId>>,
+}
+
+/// client-go `LockResolver.resolveLocks`.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_locks_with_context_body(
     locks: Vec<kvrpcpb::LockInfo>,
@@ -619,636 +689,477 @@ async fn resolve_locks_with_context_body(
     context: ResolveLocksContext,
     read_lock_context: Option<&ReadLockContext>,
 ) -> Result<ResolveLocksResult> {
-    reject_shared_locks(&locks)?;
-    // client-go ResolveLocksWithOpts returns before consulting the oracle when
-    // no locks were supplied. This also keeps an empty retry path independent
-    // of PD availability.
+    let _ = crate::util::eval_failpoint_async("tryResolveLock", crate::util::FailpointValue).await;
+    let mut ms_before_txn_expired = TxnExpireTime::default();
     if locks.is_empty() {
         return Ok(ResolveLocksResult::default());
     }
     stats::increment_lock_resolver_action("resolve");
-    // TTL zero is TiKV's unconditional-resolution protocol. It must also
-    // remain usable when the timestamp oracle is unavailable.
-    let ts = if locks.iter().any(|lock| lock.lock_ttl != 0) {
-        context.store_oracle.get_timestamp(&pd_client).await?
-    } else {
-        Timestamp::from_version(0)
+
+    let mut call = ResolveLocksCall {
+        caller_start_ts: timestamp.version(),
+        for_read: read_lock_context.is_some(),
+        lite: context.force_lite,
+        pessimistic_region_resolve: context.pessimistic_region_resolve,
+        lr: LockResolver::new(context),
+        pd_client,
+        keyspace,
+        keyspace_name,
+        clean_txns: HashMap::new(),
+        pessimistic_clean_txns: HashMap::new(),
     };
-    let caller_start_ts = timestamp.version();
-    let current_ts = ts.version();
-
-    let for_read = read_lock_context.is_some();
-    let mut hints = Vec::with_capacity(locks.len());
+    let mut can_ignore = Vec::new();
+    let mut can_access = Vec::new();
+    // The locks still alive: the ones the caller waits for.
     let mut live_locks = Vec::new();
-    let mut ms_before_expired = None;
-    let pessimistic_region_resolve = context.pessimistic_region_resolve;
-    let force_lite = context.force_lite;
-    let mut lock_resolver = LockResolver::new(context);
-    let mut read_lite_cleanups = HashMap::new();
-    let mut synchronous_lite_cleanups = HashMap::new();
-
-    // records the commit version of each primary lock (representing the status of the transaction)
-    let mut commit_versions: HashMap<u64, u64> = HashMap::new();
-    let mut clean_regions: HashMap<u64, HashSet<RegionVerId>> = HashMap::new();
-    let mut pessimistic_clean_regions: HashMap<u64, HashSet<RegionVerId>> = HashMap::new();
-    let mut fully_resolved_async_txns = HashSet::new();
-    // We must check txn status for *all* locks, not only TTL-expired ones.
-    //
-    // TTL only indicates whether a lock is *possibly* orphaned; it does not mean the transaction
-    // is still running. A transaction may already be committed/rolled back while its locks are
-    // still visible (e.g. cleanup/resolve hasn't finished, retries after region errors, etc.).
-    // If we only resolve TTL-expired locks, we can unnecessarily sleep/backoff until TTL even
-    // though `CheckTxnStatus` would already report `Committed`/`RolledBack`.
-    //
-    // This matches the client-go `LockResolver.ResolveLocksWithOpts` flow: query txn status for
-    // each encountered lock, then resolve immediately when the status is final.
-    for lock in locks {
-        hints.push((lock.lock_version, None));
-        let hint = &mut hints.last_mut().unwrap().1;
-        if fully_resolved_async_txns.contains(&lock.lock_version) {
-            if let Some(status) = lock_resolver.ctx.get_resolved(lock.lock_version).await {
-                *hint = lock_status_hint(&status, caller_start_ts, for_read);
+    // TxnID -> locks that should use the lite ResolveLock path, in the order
+    // first met.
+    let mut batch_lite_resolve_txn_list: Vec<BatchLiteResolveTxn> = Vec::new();
+    for l in locks {
+        reject_shared_locks(std::slice::from_ref(&l))?;
+        let (status, batch_lite_resolve) = call.resolve(&l).await?;
+        if batch_lite_resolve {
+            match batch_lite_resolve_txn_list
+                .iter_mut()
+                .find(|txn| txn.first_lock.lock_version == l.lock_version)
+            {
+                // Repeated lock errors must not produce duplicate keys in one
+                // ResolveLock request, which can generate duplicate MVCC writes.
+                Some(txn) => {
+                    if txn.seen_keys.insert(l.key.clone()) {
+                        txn.keys.push(l.key.clone());
+                    }
+                }
+                None => batch_lite_resolve_txn_list.push(BatchLiteResolveTxn {
+                    txn_status: Arc::clone(&status),
+                    first_lock: l.clone(),
+                    keys: vec![l.key.clone()],
+                    seen_keys: HashSet::from([l.key.clone()]),
+                }),
             }
+        }
+        if !call.for_read && status.ttl != 0 {
+            stats::increment_lock_resolver_action("not_expired");
+            wait_for(&mut ms_before_txn_expired, &mut live_locks, call.until_expired(&l, status.ttl), l);
             continue;
         }
-        if let Some(commit) = commit_versions.get(&lock.lock_version) {
-            *hint = Some(commit_lock_hint(*commit, caller_start_ts));
-        }
-        let region_ver_id = pd_client
-            .region_for_key(&lock.key.clone().into())
-            .await?
-            .ver_id();
-        // skip if the region is cleaned
-        if hint.is_some()
-            && clean_regions
-                .get(&lock.lock_version)
-                .map(|regions| regions.contains(&region_ver_id))
-                .unwrap_or(false)
+        if status.action == kvrpcpb::Action::MinCommitTsPushed
+            || status.is_rolled_back()
+            || (status.is_committed() && status.commit_ts > call.caller_start_ts)
         {
-            continue;
+            can_ignore.push(l.lock_version);
+        } else if status.is_committed() && status.commit_ts <= call.caller_start_ts {
+            can_access.push(l.lock_version);
+        } else {
+            stats::increment_lock_resolver_action("not_expired");
+            wait_for(&mut ms_before_txn_expired, &mut live_locks, call.until_expired(&l, status.ttl), l);
         }
+    }
 
-        let commit_version = match commit_versions.get(&lock.lock_version) {
-            Some(&commit_version) => Some(commit_version),
-            None => {
-                // TODO: handle primary mismatch error.
-                let mut status = lock_resolver
-                    .get_txn_status_from_lock(
-                        OPTIMISTIC_BACKOFF,
-                        &lock,
-                        caller_start_ts,
-                        current_ts,
-                        false,
-                        pd_client.clone(),
-                        keyspace,
-                        keyspace_name,
-                    )
-                    .await?;
-                *hint = lock_status_hint(&status, caller_start_ts, for_read);
-                let cached_async_primary = if status.is_status_determined() {
-                    lock_resolver
-                        .ctx
-                        .get_resolved_async_commit_primary(lock.lock_version)
-                        .await
-                } else {
-                    None
-                };
-                if let Some(primary_lock) = cached_async_primary {
-                    stats::increment_lock_resolver_action("expired");
-                    stats::increment_lock_resolver_action("resolve_async_commit");
-                    let commit_version = status.commit_ts();
-                    *hint = Some(commit_lock_hint(commit_version, caller_start_ts));
-                    // Go `LockResolver.resolveAsyncCommitLock`: cached primary
-                    // metadata came from a decoded response. Native routing and
-                    // request plans require physical secondary keys as well.
-                    let mut keys = primary_lock
-                        .secondaries
-                        .into_iter()
-                        .map(|key| {
-                            crate::Key::from(key)
-                                .encode_keyspace(keyspace, KeyMode::Txn)
-                                .into()
-                        })
-                        .collect::<Vec<Vec<u8>>>();
-                    keys.push(lock.primary_lock.clone());
-                    if let Some(read_lock_context) = read_lock_context {
-                        schedule_read_async_commit_cleanup(
-                            &lock,
-                            commit_version,
-                            keys,
-                            pd_client.clone(),
-                            keyspace,
-                            keyspace_name,
-                            &lock_resolver.ctx,
-                        )
-                        .await?;
-                        record_read_lock_status(
-                            read_lock_context,
-                            lock.lock_version,
-                            commit_version,
-                            caller_start_ts,
-                            status.action,
-                        );
-                    } else {
-                        commit_versions.insert(lock.lock_version, commit_version);
-                        schedule_grouped_read_cleanup(
-                            keys,
-                            lock.primary_lock.clone(),
-                            false,
-                            lock.lock_version,
-                            commit_version,
-                            lock.is_txn_file,
-                            pd_client.clone(),
-                            keyspace,
-                            keyspace_name.map(ToOwned::to_owned),
-                            lock_resolver.ctx.request_source.clone(),
-                            lock_resolver.ctx.rpc_interceptor.clone(),
-                            lock_resolver.ctx.resource_group_name.clone(),
-                            lock_resolver.ctx.resource_control.clone(),
-                            lock_resolver.ctx.ru_details.clone(),
-                            lock_resolver.ctx.async_resolve_pool.clone(),
-                            OPTIMISTIC_BACKOFF,
-                            lock_resolver.ctx.retry_owner.clone(),
-                            true,
-                            false,
-                            "resolve_async_commit_region",
-                            "async_resolve_async_commit_region_fallback",
-                        )
-                        .await?;
-                    }
-                    fully_resolved_async_txns.insert(lock.lock_version);
-                    continue;
-                }
-
-                let async_primary = status
-                    .primary_lock
-                    .as_ref()
-                    .filter(|primary| {
-                        primary.use_async_commit && (status.ttl() == 0 || status.is_expired)
-                    })
-                    .map(|primary| {
-                        (
-                            primary.secondaries.clone(),
-                            primary.min_commit_ts,
-                            primary.clone(),
-                        )
-                    });
-
-                if let Some((secondary_keys, primary_min_commit_ts, primary_lock)) = async_primary {
-                    stats::increment_lock_resolver_action("expired");
-                    stats::increment_lock_resolver_action("resolve_async_commit");
-                    let mut secondary_status = lock_resolver
-                        .check_all_secondaries(
-                            pd_client.clone(),
-                            keyspace,
-                            keyspace_name,
-                            secondary_keys,
-                            lock.lock_version,
-                        )
-                        .await?;
-
-                    if let Some(commit_version) = secondary_status
-                        .determine_commit_ts(lock.lock_version, primary_min_commit_ts)?
-                    {
-                        *hint = Some(commit_lock_hint(commit_version, caller_start_ts));
-                        let mut determined_status = (*status).clone();
-                        determined_status.kind = if commit_version == 0 {
-                            TransactionStatusKind::RolledBack
-                        } else {
-                            TransactionStatusKind::Committed(Timestamp::from_version(
-                                commit_version,
-                            ))
-                        };
-                        determined_status.is_expired = false;
-                        let determined_status = Arc::new(determined_status);
-                        lock_resolver
-                            .ctx
-                            .save_resolved_with_async_commit_primary(
-                                lock.lock_version,
-                                determined_status,
-                                Some(primary_lock),
-                            )
-                            .await;
-
-                        if let Some(read_lock_context) = read_lock_context {
-                            let keys =
-                                secondary_status.keys_to_resolve(&lock.primary_lock, keyspace);
-                            schedule_read_async_commit_cleanup(
-                                &lock,
-                                commit_version,
-                                keys,
-                                pd_client.clone(),
-                                keyspace,
-                                keyspace_name,
-                                &lock_resolver.ctx,
-                            )
-                            .await?;
-                            record_read_lock_status(
-                                read_lock_context,
-                                lock.lock_version,
-                                commit_version,
-                                caller_start_ts,
-                                status.action,
-                            );
-                            fully_resolved_async_txns.insert(lock.lock_version);
-                            continue;
-                        }
-
-                        commit_versions.insert(lock.lock_version, commit_version);
-                        schedule_grouped_read_cleanup(
-                            secondary_status.keys_to_resolve(&lock.primary_lock, keyspace),
-                            lock.primary_lock.clone(),
-                            false,
-                            lock.lock_version,
-                            commit_version,
-                            lock.is_txn_file,
-                            pd_client.clone(),
-                            keyspace,
-                            keyspace_name.map(ToOwned::to_owned),
-                            lock_resolver.ctx.request_source.clone(),
-                            lock_resolver.ctx.rpc_interceptor.clone(),
-                            lock_resolver.ctx.resource_group_name.clone(),
-                            lock_resolver.ctx.resource_control.clone(),
-                            lock_resolver.ctx.ru_details.clone(),
-                            lock_resolver.ctx.async_resolve_pool.clone(),
-                            OPTIMISTIC_BACKOFF,
-                            lock_resolver.ctx.retry_owner.clone(),
-                            true,
-                            false,
-                            "resolve_async_commit_region",
-                            "async_resolve_async_commit_region_fallback",
-                        )
-                        .await?;
-                        fully_resolved_async_txns.insert(lock.lock_version);
-                        continue;
-                    }
-
-                    // A complete secondary response containing a non-async
-                    // lock is client-go's nonAsyncCommitLock fallback.
-                    status = lock_resolver
-                        .get_txn_status_from_lock(
-                            OPTIMISTIC_BACKOFF,
-                            &lock,
-                            caller_start_ts,
-                            current_ts,
-                            true,
-                            pd_client.clone(),
-                            keyspace,
-                            keyspace_name,
-                        )
-                        .await?;
-                }
-
-                *hint = lock_status_hint(&status, caller_start_ts, for_read);
-                if let (Some(read_context), Some(hint)) = (read_lock_context, hint.as_ref()) {
-                    match hint {
-                        LockResultHint::Ignore => read_context.add_resolved(lock.lock_version),
-                        LockResultHint::Access => read_context.add_committed(lock.lock_version),
-                    }
-                }
-                if for_read && status.ttl() != 0 && hint.is_some() {
-                    continue;
-                }
-                if is_pessimistic_lock(&lock) {
-                    if let TransactionStatusKind::Locked(ttl, lock_info) = &status.kind {
-                        // client-go treats a nonzero CheckTxnStatus TTL as
-                        // live here. TiKV owns expiry/rollback for ordinary
-                        // pessimistic locks; only async-commit locks use the
-                        // separate client-side expiry path above.
-                        stats::increment_lock_resolver_action("not_expired");
-                        update_ms_before_expired(
-                            &mut ms_before_expired,
-                            lock_until_expired_ms(
-                                lock.lock_version,
-                                *ttl,
-                                lock_resolver
-                                    .last_status_timestamp
-                                    .clone()
-                                    .unwrap_or_else(|| Timestamp::from_version(current_ts)),
-                            ),
-                        );
-                        live_locks.push(lock_info.clone());
-                        continue;
-                    }
-                    stats::increment_lock_resolver_action("expired");
-                    let cleaned_regions = pessimistic_clean_regions
-                        .entry(lock.lock_version)
-                        .or_default();
-                    lock_resolver
-                        .resolve_pessimistic_lock(
-                            pd_client.clone(),
-                            keyspace,
-                            keyspace_name,
-                            &lock,
-                            pessimistic_region_resolve,
-                            cleaned_regions,
-                        )
-                        .await?;
-                    continue;
-                }
-                match &status.kind {
-                    TransactionStatusKind::Committed(ts) => {
-                        stats::increment_lock_resolver_action("expired");
-                        let commit_version = ts.version();
-                        if let Some(read_lock_context) = read_lock_context {
-                            schedule_or_collect_read_lite_cleanup(
-                                &mut read_lite_cleanups,
-                                &lock,
-                                commit_version,
-                                pd_client.clone(),
-                                keyspace,
-                                keyspace_name,
-                                &lock_resolver.ctx,
-                                force_lite,
-                            )
-                            .await?;
-                            record_read_lock_status(
-                                read_lock_context,
-                                lock.lock_version,
-                                commit_version,
-                                caller_start_ts,
-                                status.action,
-                            );
-                            continue;
-                        }
-                        commit_versions.insert(lock.lock_version, commit_version);
-                        Some(commit_version)
-                    }
-                    TransactionStatusKind::RolledBack => {
-                        stats::increment_lock_resolver_action("expired");
-                        if let Some(read_lock_context) = read_lock_context {
-                            schedule_or_collect_read_lite_cleanup(
-                                &mut read_lite_cleanups,
-                                &lock,
-                                0,
-                                pd_client.clone(),
-                                keyspace,
-                                keyspace_name,
-                                &lock_resolver.ctx,
-                                force_lite,
-                            )
-                            .await?;
-                            if status.is_rolled_back()
-                                || status.action == kvrpcpb::Action::MinCommitTsPushed
-                            {
-                                read_lock_context.add_resolved(lock.lock_version);
-                            }
-                            continue;
-                        }
-                        if status.is_status_determined() {
-                            commit_versions.insert(lock.lock_version, 0);
-                        }
-                        Some(0)
-                    }
-                    TransactionStatusKind::Locked(ttl, lock_info) => {
-                        if let Some(read_lock_context) = read_lock_context {
-                            if status.action == kvrpcpb::Action::MinCommitTsPushed {
-                                read_lock_context.add_resolved(lock.lock_version);
-                                continue;
-                            }
-                        }
-                        if status.is_expired {
-                            stats::increment_lock_resolver_action("expired");
-                        } else {
-                            stats::increment_lock_resolver_action("not_expired");
-                        }
-                        update_ms_before_expired(
-                            &mut ms_before_expired,
-                            lock_until_expired_ms(
-                                lock.lock_version,
-                                *ttl,
-                                lock_resolver
-                                    .last_status_timestamp
-                                    .clone()
-                                    .unwrap_or_else(|| Timestamp::from_version(current_ts)),
-                            ),
-                        );
-                        live_locks.push(lock_info.clone());
-                        None
-                    }
-                }
-            }
-        };
-
-        if let Some(commit_version) = commit_version {
-            if let Some(read_lock_context) = read_lock_context {
-                schedule_or_collect_read_lite_cleanup(
-                    &mut read_lite_cleanups,
-                    &lock,
-                    commit_version,
-                    pd_client.clone(),
-                    keyspace,
-                    keyspace_name,
-                    &lock_resolver.ctx,
-                    force_lite,
-                )
-                .await?;
-                record_read_lock_status(
-                    read_lock_context,
-                    lock.lock_version,
-                    commit_version,
-                    caller_start_ts,
-                    kvrpcpb::Action::NoAction,
-                );
-                continue;
-            }
-            let resolve_lite = force_lite
-                || lock.txn_size < get_global_config().tikv_client.resolve_lock_lite_threshold;
-            if resolve_lite {
-                if lock.key != lock.primary_lock {
-                    let cleanup = synchronous_lite_cleanups
-                        .entry(lock.lock_version)
-                        .or_insert_with(|| ReadLiteCleanup {
-                            lock: lock.clone(),
-                            commit_version,
-                            keys: Vec::new(),
-                        });
-                    debug_assert_eq!(cleanup.commit_version, commit_version);
-                    cleanup.keys.push(lock.key.clone());
-                }
-                continue;
-            }
-            let cleaned_region = resolve_lock_with_retry_inner(
-                &Lock::from(&lock),
-                commit_version,
-                force_lite,
-                pd_client.clone(),
-                keyspace,
-                keyspace_name,
-                &lock_resolver.ctx.request_source,
-                lock_resolver.ctx.rpc_interceptor.clone(),
-                lock_resolver.ctx.resource_group_name.as_deref(),
-                lock_resolver.ctx.resource_control.clone(),
-                lock_resolver.ctx.ru_details.clone(),
-                OPTIMISTIC_BACKOFF,
-                lock_resolver.ctx.retry_owner.clone(),
-                false,
-            )
+    // Resolve all collected lite locks after the status pass. For reads this
+    // cleanup may be scheduled in the async resolve pool; otherwise it is
+    // resolved synchronously.
+    for txn in batch_lite_resolve_txn_list {
+        call.batch_lite_resolve_locks(txn.first_lock, txn.keys, &txn.txn_status)
             .await?;
-            if !resolve_lite {
-                clean_regions
-                    .entry(lock.lock_version)
-                    .or_default()
-                    .insert(cleaned_region);
-            }
-        }
     }
-    for cleanup in synchronous_lite_cleanups.into_values() {
-        resolve_lite_locks_with_retry_for_read_cleanup(
-            &cleanup.keys,
-            &cleanup.lock.primary_lock,
-            false,
-            cleanup.lock.lock_version,
-            cleanup.commit_version,
-            cleanup.lock.is_txn_file,
-            pd_client.clone(),
-            keyspace,
-            keyspace_name,
-            &lock_resolver.ctx.request_source,
-            lock_resolver.ctx.rpc_interceptor.clone(),
-            lock_resolver.ctx.resource_group_name.as_deref(),
-            lock_resolver.ctx.resource_control.clone(),
-            lock_resolver.ctx.ru_details.clone(),
-            OPTIMISTIC_BACKOFF,
-            lock_resolver.ctx.retry_owner.clone(),
-            true,
-            true,
-        )
-        .await?;
-    }
-    for cleanup in read_lite_cleanups.into_values() {
-        schedule_read_lite_cleanup(
-            cleanup,
-            pd_client.clone(),
-            keyspace,
-            keyspace_name,
-            &lock_resolver.ctx,
-        )
-        .await;
-    }
-    let ignore_locks = hints
-        .iter()
-        .filter_map(|(id, hint)| matches!(hint, Some(LockResultHint::Ignore)).then_some(*id))
-        .collect();
-    let access_locks = hints
-        .iter()
-        .filter_map(|(id, hint)| matches!(hint, Some(LockResultHint::Access)).then_some(*id))
-        .collect();
-    if ms_before_expired.is_some_and(|ttl| ttl > 0) {
+
+    if ms_before_txn_expired.value() > 0 {
         stats::increment_lock_resolver_action("wait_expired");
+    }
+    // client-go `ClientHelper.ResolveLocksWithOpts`: the snapshot's
+    // resolved and committed lock sets.
+    if let Some(read_lock_context) = read_lock_context {
+        for txn_id in &can_ignore {
+            read_lock_context.add_resolved(*txn_id);
+        }
+        for txn_id in &can_access {
+            read_lock_context.add_committed(*txn_id);
+        }
     }
     Ok(ResolveLocksResult {
         live_locks,
-        ms_before_expired: ms_before_expired.unwrap_or(0),
-        ignore_locks,
-        access_locks,
+        ms_before_expired: ms_before_txn_expired.value(),
+        ignore_locks: can_ignore,
+        access_locks: can_access,
     })
 }
 
-fn update_ms_before_expired(current: &mut Option<i64>, remaining_ms: i64) {
-    let remaining_ms = remaining_ms.max(0);
-    *current = Some(current.map_or(remaining_ms, |existing| existing.min(remaining_ms)));
+impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
+    /// client-go `oracle.UntilExpired(l.TxnID, ttl, global)`.
+    fn until_expired(&self, l: &kvrpcpb::LockInfo, ttl: u64) -> i64 {
+        self.lr.ctx.store_oracle.until_expired(l.lock_version, ttl)
+    }
+
+    /// client-go `resolveLocks`' `resolve` closure: the lock's transaction
+    /// status, and whether the lock waits for the batched lite resolve.
+    async fn resolve(&mut self, l: &kvrpcpb::LockInfo) -> Result<(Arc<TxnStatus>, bool)> {
+        let mut force_sync_commit = false;
+        loop {
+            let status = self
+                .lr
+                .get_txn_status_from_lock(
+                    OPTIMISTIC_BACKOFF,
+                    l,
+                    self.caller_start_ts,
+                    force_sync_commit,
+                    self.pd_client.clone(),
+                    self.keyspace,
+                    self.keyspace_name,
+                )
+                .await?;
+            let ttl_expired = self.lr.ctx.store_oracle.is_expired(l.lock_version, status.ttl);
+            let expired_async_commit_locks = status
+                .primary_lock
+                .as_ref()
+                .is_some_and(|primary| primary.use_async_commit)
+                && !force_sync_commit
+                && ttl_expired;
+            if status.ttl != 0 && !expired_async_commit_locks {
+                return Ok((status, false));
+            }
+
+            // If the lock is non-async-commit type:
+            // - It is committed or rolled back, resolve lock accordingly.
+            // - It does not expire, return TTL and backoff wait.
+            // - It is regarded as an expired pessimistic lock, pessimistic rollback it.
+            //
+            // Else if the lock is an async-commit lock:
+            // - It does not expire, return TTL and backoff wait.
+            // - Otherwise, try to trigger the `resolveAsyncCommitLock` process to determine the status of
+            //   corresponding async commit transaction.
+            stats::increment_lock_resolver_action("expired");
+            let exists = self.clean_txns.contains_key(&l.lock_version);
+            self.clean_txns.entry(l.lock_version).or_default();
+            if expired_async_commit_locks {
+                // resolveAsyncCommitLock will resolve all locks of the transaction, so we needn't resolve
+                // it again if it has been resolved once.
+                if exists {
+                    return Ok((status, false));
+                }
+                // status of async-commit transaction is determined by resolveAsyncCommitLock.
+                match self
+                    .resolve_async_commit_lock(l, &status, self.for_read)
+                    .await?
+                {
+                    Some(status) => return Ok((status, false)),
+                    // client-go `nonAsyncCommitLock`: resolve again, forcing sync commit.
+                    None => {
+                        force_sync_commit = true;
+                        continue;
+                    }
+                }
+            }
+            if is_pessimistic_lock(l) {
+                // pessimistic locks don't block read so it needn't be async.
+                let mut no_regions = HashSet::new();
+                let regions = if self.pessimistic_region_resolve {
+                    self.pessimistic_clean_txns
+                        .entry(l.lock_version)
+                        .or_default()
+                } else {
+                    &mut no_regions
+                };
+                self.lr
+                    .resolve_pessimistic_lock(
+                        self.pd_client.clone(),
+                        self.keyspace,
+                        self.keyspace_name,
+                        l,
+                        self.pessimistic_region_resolve,
+                        regions,
+                    )
+                    .await?;
+            } else {
+                if self.lite
+                    || l.txn_size < get_global_config().tikv_client.resolve_lock_lite_threshold
+                {
+                    // Avoid sending one lite ResolveLock request per lock.
+                    // Defer it so locks from the same transaction can be batched later.
+                    return Ok((status, true));
+                }
+                let mut async_resolve = false;
+                let mut result_required = true;
+                if self.for_read {
+                    result_required = false;
+                    async_resolve = self.try_async_resolve_lock(l, &status);
+                    if !async_resolve {
+                        stats::increment_lock_resolver_action("read_async_resolve_fallback");
+                    }
+                }
+                if !async_resolve {
+                    let clean_regions = self.clean_txns.entry(l.lock_version).or_default();
+                    resolve_lock(
+                        &self.lr.ctx,
+                        self.pd_client.clone(),
+                        self.keyspace,
+                        self.keyspace_name,
+                        l,
+                        &status,
+                        self.lite,
+                        result_required,
+                        Some(clean_regions),
+                    )
+                    .await?;
+                }
+            }
+            return Ok((status, false));
+        }
+    }
+
+    /// client-go `asyncResolvePool.tryAsyncResolve` of
+    /// `resolveLock(asyncBo, l, status, lite, false, {})` with
+    /// `newAsyncResolveBackoffer`: whether the pool admitted it.
+    fn try_async_resolve_lock(&self, l: &kvrpcpb::LockInfo, status: &Arc<TxnStatus>) -> bool {
+        let context = self.lr.ctx.for_async_cleanup(true);
+        let pd_client = self.pd_client.clone();
+        let keyspace = self.keyspace;
+        let keyspace_name = self.keyspace_name.map(ToOwned::to_owned);
+        let (lock, status, lite) = (l.clone(), Arc::clone(status), self.lite);
+        let pool = self.lr.ctx.async_resolve_pool.clone();
+        pool.try_spawn(
+            async move {
+                if let Err(error) = resolve_lock(
+                    &context,
+                    pd_client,
+                    keyspace,
+                    keyspace_name.as_deref(),
+                    &lock,
+                    &status,
+                    lite,
+                    false,
+                    Some(&mut HashSet::new()),
+                )
+                .await
+                {
+                    log::info!(
+                        lock:% = Lock::from(&lock),
+                        commitTS = status.commit_ts,
+                        error:% = error;
+                        "failed to resolve lock asynchronously"
+                    );
+                }
+            },
+            "read_resolve",
+        )
+        .is_ok()
+    }
+
+    /// client-go `LockResolver.resolveAsyncCommitLock`: `None` is its
+    /// `nonAsyncCommitLock` error.
+    async fn resolve_async_commit_lock(
+        &mut self,
+        l: &kvrpcpb::LockInfo,
+        status: &Arc<TxnStatus>,
+        async_resolve_all: bool,
+    ) -> Result<Option<Arc<TxnStatus>>> {
+        stats::increment_lock_resolver_action("resolve_async_commit");
+        let mut status = TxnStatus::clone(status);
+        let primary_lock = status
+            .primary_lock
+            .clone()
+            .expect("an async-commit status carries its primary lock");
+        let to_resolve_keys = if status.is_status_determined() {
+            // The determined status came from a decoded response: native
+            // routing and request plans need the physical secondary keys.
+            let mut keys = primary_lock
+                .secondaries
+                .into_iter()
+                .map(|key| crate::Key::from(key).encode_keyspace(self.keyspace, KeyMode::Txn).into())
+                .collect::<Vec<Vec<u8>>>();
+            keys.push(l.primary_lock.clone());
+            keys
+        } else {
+            // Only do checkAllSecondaries if the transaction status is undetermined.
+            // The async commit transaction is regarded as committed if `resolveData.commitTS` is not 0,
+            // otherwise it is regarded as rolled back. The transaction status should be determined if the
+            // `checkAllSecondaries` finishes with no errors.
+            let mut resolve_data = self
+                .lr
+                .check_all_secondaries(
+                    self.pd_client.clone(),
+                    self.keyspace,
+                    self.keyspace_name,
+                    primary_lock.secondaries,
+                    l.lock_version,
+                )
+                .await?;
+            let Some(commit_ts) =
+                resolve_data.determine_commit_ts(l.lock_version, primary_lock.min_commit_ts)?
+            else {
+                return Ok(None);
+            };
+            status.commit_ts = commit_ts;
+            let status = Arc::new(status.clone());
+            if status.status_cacheable() {
+                self.lr.ctx.save_resolved(l.lock_version, Arc::clone(&status)).await;
+            }
+            resolve_data.keys_to_resolve(&l.primary_lock, self.keyspace)
+        };
+        let status = Arc::new(status);
+
+        if crate::util::eval_failpoint_async("resolveAsyncCommitLockReturn", crate::util::FailpointValue)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(Some(status));
+        }
+        log::info!(
+            startTS = l.lock_version,
+            commitTS = status.commit_ts,
+            TxnStatus:% = status;
+            "resolve async commit locks"
+        );
+        if async_resolve_all {
+            schedule_read_async_commit_cleanup(
+                l,
+                status.commit_ts,
+                to_resolve_keys,
+                self.pd_client.clone(),
+                self.keyspace,
+                self.keyspace_name,
+                &self.lr.ctx,
+            )
+            .await?;
+        } else {
+            let ctx = &self.lr.ctx;
+            schedule_grouped_read_cleanup(
+                to_resolve_keys,
+                l.primary_lock.clone(),
+                false,
+                l.lock_version,
+                status.commit_ts,
+                l.is_txn_file,
+                self.pd_client.clone(),
+                self.keyspace,
+                self.keyspace_name.map(ToOwned::to_owned),
+                ctx.request_source.clone(),
+                ctx.rpc_interceptor.clone(),
+                ctx.resource_group_name.clone(),
+                ctx.resource_control.clone(),
+                ctx.ru_details.clone(),
+                ctx.async_resolve_pool.clone(),
+                OPTIMISTIC_BACKOFF,
+                ctx.retry_owner.clone(),
+                true,
+                false,
+                "resolve_async_commit_region",
+                "async_resolve_async_commit_region_fallback",
+            )
+            .await?;
+        }
+        Ok(Some(status))
+    }
+
+    /// client-go `LockResolver.batchLiteResolveLocks`: small-transaction locks
+    /// whose primary status is checked; `keys` all belong to `l`'s
+    /// transaction.
+    async fn batch_lite_resolve_locks(
+        &self,
+        l: kvrpcpb::LockInfo,
+        keys: Vec<Vec<u8>>,
+        status: &Arc<TxnStatus>,
+    ) -> Result<()> {
+        let ctx = &self.lr.ctx;
+        if self.for_read {
+            // `inplaceOrScheduleAsync` for a read: the pool, else in place;
+            // a read never returns the cleanup's error.
+            schedule_read_lite_cleanup(
+                ReadLiteCleanup {
+                    commit_version: status.commit_ts,
+                    lock: l,
+                    keys,
+                },
+                self.pd_client.clone(),
+                self.keyspace,
+                self.keyspace_name,
+                ctx,
+            )
+            .await;
+            return Ok(());
+        }
+        resolve_lite_locks_with_retry_for_read_cleanup(
+            &keys,
+            &l.primary_lock,
+            true,
+            l.lock_version,
+            status.commit_ts,
+            l.is_txn_file,
+            self.pd_client.clone(),
+            self.keyspace,
+            self.keyspace_name,
+            &ctx.request_source,
+            ctx.rpc_interceptor.clone(),
+            ctx.resource_group_name.as_deref(),
+            ctx.resource_control.clone(),
+            ctx.ru_details.clone(),
+            OPTIMISTIC_BACKOFF,
+            ctx.retry_owner.clone(),
+            true,
+            true,
+        )
+        .await
+    }
+}
+
+/// client-go `LockResolver.resolveLock`: one lock, by key when lite, else
+/// its whole region once per transaction (`cleanRegions`).
+#[allow(clippy::too_many_arguments)]
+async fn resolve_lock(
+    ctx: &ResolveLocksContext,
+    pd_client: Arc<impl PdClient>,
+    keyspace: Keyspace,
+    keyspace_name: Option<&str>,
+    l: &kvrpcpb::LockInfo,
+    status: &TxnStatus,
+    lite: bool,
+    result_required: bool,
+    clean_regions: Option<&mut HashSet<RegionVerId>>,
+) -> Result<()> {
+    let _ = crate::util::eval_failpoint_async("resolveLock", crate::util::FailpointValue).await;
+    let resolve_lite =
+        lite || l.txn_size < get_global_config().tikv_client.resolve_lock_lite_threshold;
+    // The lock has been resolved by getTxnStatusFromLock.
+    if resolve_lite && l.key == l.primary_lock {
+        return Ok(());
+    }
+    if let Some(clean_regions) = &clean_regions {
+        let region = pd_client.region_for_key(&l.key.clone().into()).await?.ver_id();
+        if clean_regions.contains(&region) {
+            return Ok(());
+        }
+    }
+    let cleaned_region = resolve_lock_with_retry_inner(
+        &Lock::from(l),
+        status.commit_ts,
+        lite,
+        pd_client,
+        keyspace,
+        keyspace_name,
+        &ctx.request_source,
+        ctx.rpc_interceptor.clone(),
+        ctx.resource_group_name.as_deref(),
+        ctx.resource_control.clone(),
+        ctx.ru_details.clone(),
+        OPTIMISTIC_BACKOFF,
+        ctx.retry_owner.clone(),
+        !result_required,
+    )
+    .await?;
+    if !resolve_lite {
+        if let Some(clean_regions) = clean_regions {
+            clean_regions.insert(cleaned_region);
+        }
+    }
+    Ok(())
 }
 
 struct ReadLiteCleanup {
     lock: kvrpcpb::LockInfo,
     commit_version: u64,
     keys: Vec<Vec<u8>>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn schedule_or_collect_read_lite_cleanup(
-    cleanups: &mut HashMap<u64, ReadLiteCleanup>,
-    lock: &kvrpcpb::LockInfo,
-    commit_version: u64,
-    pd_client: Arc<impl PdClient>,
-    keyspace: Keyspace,
-    keyspace_name: Option<&str>,
-    context: &ResolveLocksContext,
-    force_lite: bool,
-) -> Result<()> {
-    if force_lite || lock.txn_size < get_global_config().tikv_client.resolve_lock_lite_threshold {
-        let cleanup = cleanups
-            .entry(lock.lock_version)
-            .or_insert_with(|| ReadLiteCleanup {
-                lock: lock.clone(),
-                commit_version,
-                keys: Vec::new(),
-            });
-        debug_assert_eq!(cleanup.commit_version, commit_version);
-        cleanup.keys.push(lock.key.clone());
-    } else {
-        schedule_read_lock_cleanup(
-            lock,
-            commit_version,
-            pd_client,
-            keyspace,
-            keyspace_name,
-            context,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-fn record_read_lock_status(
-    read_lock_context: &ReadLockContext,
-    txn_id: u64,
-    commit_version: u64,
-    caller_start_ts: u64,
-    action: kvrpcpb::Action,
-) {
-    if action == kvrpcpb::Action::MinCommitTsPushed
-        || commit_version == 0
-        || commit_version > caller_start_ts
-    {
-        read_lock_context.add_resolved(txn_id);
-    } else {
-        read_lock_context.add_committed(txn_id);
-    }
-}
-
-/// Client-go schedules read cleanup outside the caller's context when the
-/// pool admits it; saturation falls back to inline cleanup and
-/// propagates its error, as in client-go's ordinary resolveLock path.
-#[allow(clippy::too_many_arguments)]
-async fn schedule_read_lock_cleanup(
-    lock: &kvrpcpb::LockInfo,
-    commit_version: u64,
-    pd_client: Arc<impl PdClient>,
-    keyspace: Keyspace,
-    keyspace_name: Option<&str>,
-    context: &ResolveLocksContext,
-) -> Result<()> {
-    let lock = lock.clone();
-    let keyspace_name = keyspace_name.map(ToOwned::to_owned);
-    schedule_read_cleanup_with_policy(
-        context.clone(),
-        true,
-        move |context| async move {
-            resolve_lock_with_retry_inner(
-                &Lock::from(&lock),
-                commit_version,
-                false,
-                pd_client,
-                keyspace,
-                keyspace_name.as_deref(),
-                &context.request_source,
-                context.rpc_interceptor,
-                context.resource_group_name.as_deref(),
-                context.resource_control,
-                context.ru_details,
-                OPTIMISTIC_BACKOFF,
-                context.retry_owner,
-                true,
-            )
-            .await
-            .map(|_| ())
-        },
-        "read_resolve",
-        "read_async_resolve_fallback",
-    )
-    .await
 }
 
 /// Resolve the collected lite keys once per current region. The source defers
@@ -2097,15 +2008,8 @@ impl ResolveLocksContext {
         self.async_resolve_pool.close().await;
     }
 
-    pub async fn get_resolved(&self, txn_id: u64) -> Option<Arc<TransactionStatus>> {
+    pub async fn get_resolved(&self, txn_id: u64) -> Option<Arc<TxnStatus>> {
         self.resolved.lock().await.statuses.get(&txn_id).cloned()
-    }
-
-    async fn get_resolved_async_commit_primary(&self, txn_id: u64) -> Option<kvrpcpb::LockInfo> {
-        self.get_resolved(txn_id)
-            .await
-            .and_then(|status| status.primary_lock.clone())
-            .filter(|primary| primary.use_async_commit)
     }
 
     /// Record a source transaction beginning a lock-resolution attempt and
@@ -2203,32 +2107,16 @@ impl ResolveLocksContext {
             .collect()
     }
 
-    pub async fn save_resolved(&mut self, txn_id: u64, txn_status: Arc<TransactionStatus>) {
-        self.save_resolved_with_async_commit_primary(txn_id, txn_status, None)
-            .await;
-    }
-
-    async fn save_resolved_with_async_commit_primary(
-        &self,
-        txn_id: u64,
-        txn_status: Arc<TransactionStatus>,
-        async_commit_primary: Option<kvrpcpb::LockInfo>,
-    ) {
+    /// client-go `LockResolver.saveResolved`.
+    pub async fn save_resolved(&self, txn_id: u64, txn_status: Arc<TxnStatus>) {
         assert!(
-            txn_status.is_cacheable(),
+            txn_status.status_cacheable(),
             "only determined transaction statuses may enter the resolved cache"
         );
-        let txn_status = if let Some(primary) = async_commit_primary {
-            let mut status = (*txn_status).clone();
-            status.primary_lock = Some(primary);
-            Arc::new(status)
-        } else {
-            txn_status
-        };
         let mut cache = self.resolved.lock().await;
         if let Some(existing) = cache.statuses.get(&txn_id) {
             assert!(
-                same_determined_status(existing, &txn_status),
+                existing.has_same_determined_status(&txn_status),
                 "conflicting determined status for transaction {txn_id}"
             );
             return;
@@ -2302,52 +2190,8 @@ impl Drop for ResolvingLocksGuard {
     }
 }
 
-fn same_determined_status(left: &TransactionStatus, right: &TransactionStatus) -> bool {
-    match (&left.kind, &right.kind) {
-        (TransactionStatusKind::RolledBack, TransactionStatusKind::RolledBack) => true,
-        (TransactionStatusKind::Committed(left), TransactionStatusKind::Committed(right)) => {
-            left.version() == right.version()
-        }
-        _ => false,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum LockResultHint {
-    Ignore,
-    Access,
-}
-
-fn commit_lock_hint(commit_ts: u64, caller_start_ts: u64) -> LockResultHint {
-    if commit_ts != 0 && commit_ts <= caller_start_ts {
-        LockResultHint::Access
-    } else {
-        LockResultHint::Ignore
-    }
-}
-
-fn lock_status_hint(
-    status: &TransactionStatus,
-    caller_start_ts: u64,
-    for_read: bool,
-) -> Option<LockResultHint> {
-    if !for_read && status.ttl() != 0 {
-        return None;
-    }
-    if status.action == kvrpcpb::Action::MinCommitTsPushed || status.is_rolled_back() {
-        Some(LockResultHint::Ignore)
-    } else if status.is_committed() {
-        Some(commit_lock_hint(status.commit_ts(), caller_start_ts))
-    } else {
-        None
-    }
-}
-
 pub struct LockResolver {
     ctx: ResolveLocksContext,
-    // One operation's last oracle observation, used for the TTL returned after
-    // a potentially slow status RPC. It is never shared or cached as txn state.
-    last_status_timestamp: Option<Timestamp>,
 }
 
 fn txn_not_found_error(error: &Error) -> Option<&kvrpcpb::TxnNotFound> {
@@ -2451,7 +2295,6 @@ impl LockResolver {
     pub fn new(ctx: ResolveLocksContext) -> Self {
         Self {
             ctx,
-            last_status_timestamp: None,
         }
     }
 
@@ -2638,24 +2481,15 @@ impl LockResolver {
                 continue;
             }
 
-            // If the transaction uses async commit, check_txn_status will reject rolling back the primary lock.
+            // If the transaction uses async commit, CheckTxnStatus will reject rolling back the primary lock.
             // Then we need to check the secondary locks to determine the final status of the transaction.
-            let async_primary = match &status.kind {
-                TransactionStatusKind::Locked(_, lock_info) if lock_info.use_async_commit => {
-                    Some((lock_info.secondaries.clone(), lock_info.min_commit_ts))
-                }
-                _ => None,
-            };
-            let async_primary = match async_primary {
-                Some(primary) => Some(primary),
-                None => self
-                    .ctx
-                    .get_resolved_async_commit_primary(txn_id)
-                    .await
-                    .filter(|primary| primary.use_async_commit)
-                    .map(|primary| (primary.secondaries, primary.min_commit_ts)),
-            };
-            if let Some((secondary_keys, primary_min_commit_ts)) = async_primary {
+            if let Some(primary) = status
+                .primary_lock
+                .as_ref()
+                .filter(|primary| primary.use_async_commit)
+            {
+                let (secondary_keys, primary_min_commit_ts) =
+                    (primary.secondaries.clone(), primary.min_commit_ts);
                 let mut secondary_status = self
                     .check_all_secondaries(
                         pd_client.clone(),
@@ -2665,44 +2499,41 @@ impl LockResolver {
                         txn_id,
                     )
                     .await?;
-                let commit_ts =
-                    secondary_status.determine_commit_ts(txn_id, primary_min_commit_ts)?;
-
-                if commit_ts.is_none() {
-                    let resolving_pessimistic_lock = is_pessimistic_lock(&l);
-                    status = self
-                        .check_txn_status(
-                            pd_client.clone(),
-                            keyspace,
-                            keyspace_name,
-                            txn_id,
-                            l.primary_lock,
-                            0,
-                            u64::MAX,
-                            true,
-                            true,
-                            resolving_pessimistic_lock,
-                            l.is_txn_file,
-                        )
-                        .await?;
-                } else {
-                    txn_infos.insert(txn_id, (commit_ts.unwrap(), l.is_txn_file));
-                    continue;
+                match secondary_status.determine_commit_ts(txn_id, primary_min_commit_ts)? {
+                    Some(commit_ts) => {
+                        txn_infos.insert(txn_id, (commit_ts, l.is_txn_file));
+                        continue;
+                    }
+                    // client-go `nonAsyncCommitLock`: check again, forcing sync commit.
+                    None => {
+                        let resolving_pessimistic_lock = is_pessimistic_lock(&l);
+                        status = self
+                            .check_txn_status(
+                                pd_client.clone(),
+                                keyspace,
+                                keyspace_name,
+                                txn_id,
+                                l.primary_lock,
+                                0,
+                                u64::MAX,
+                                true,
+                                true,
+                                resolving_pessimistic_lock,
+                                l.is_txn_file,
+                            )
+                            .await?;
+                    }
                 }
             }
 
-            match &status.kind {
-                TransactionStatusKind::Locked(_, lock_info) => {
-                    log::error!(
-                        "BatchResolveLocks fail to clean locks, this result is not expected!"
-                    );
-                    return Err(Error::ResolveLockError(vec![lock_info.clone()]));
-                }
-                TransactionStatusKind::Committed(ts) => {
-                    txn_infos.insert(txn_id, (ts.version(), l.is_txn_file))
-                }
-                TransactionStatusKind::RolledBack => txn_infos.insert(txn_id, (0, l.is_txn_file)),
-            };
+            if status.ttl > 0 {
+                log::error!("BatchResolveLocks fail to clean locks, this result is not expected!");
+                return Err(Error::StringError(
+                    "TiDB ask TiKV to rollback locks but it doesn't, the protocol maybe wrong"
+                        .to_owned(),
+                ));
+            }
+            txn_infos.insert(txn_id, (status.commit_ts, l.is_txn_file));
         }
 
         // Source `BatchResolveLocks` returns immediately when every lock was
@@ -2754,12 +2585,10 @@ impl LockResolver {
         force_sync_commit: bool,
         resolving_pessimistic_lock: bool,
         is_txn_file: bool,
-    ) -> Result<Arc<TransactionStatus>> {
+    ) -> Result<Arc<TxnStatus>> {
         if let Some(txn_status) = self.ctx.get_resolved(txn_id).await {
             return Ok(txn_status);
         }
-
-        let response_primary = primary.clone();
 
         // CheckTxnStatus may meet the following cases:
         // 1. LOCK
@@ -2810,7 +2639,7 @@ impl LockResolver {
                 .execute()
                 .await
         };
-        let mut status: TransactionStatus = match result {
+        let status: TxnStatus = match result {
             Ok(status) => status,
             Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
                 Some(Error::KeyError(key_err)) => {
@@ -2826,40 +2655,15 @@ impl LockResolver {
             Err(err) => return Err(err),
         };
 
-        if let TransactionStatusKind::Locked(ttl, lock_info) = &mut status.kind {
-            // A valid CheckTxnStatus response may omit LockInfo and carry only
-            // LockTtl. Rust's resolver keeps a concrete LockInfo in its typed
-            // status, so recover the fields already known from the request.
-            if lock_info.lock_version == 0
-                && lock_info.key.is_empty()
-                && lock_info.primary_lock.is_empty()
-            {
-                lock_info.key = response_primary.clone();
-                lock_info.primary_lock = response_primary;
-                lock_info.lock_version = txn_id;
-                lock_info.lock_ttl = *ttl;
-                if resolving_pessimistic_lock {
-                    lock_info.lock_type = kvrpcpb::Op::PessimisticLock as i32;
-                }
-            }
-        }
-
-        if matches!(status.kind, TransactionStatusKind::Locked(..)) {
-            let current = self.ctx.store_oracle.get_timestamp(&pd_client).await?;
-            self.last_status_timestamp = Some(current.clone());
-            status.check_ttl(current);
-        }
-        match &status.kind {
-            TransactionStatusKind::Committed(_) => {
+        if status.ttl == 0 {
+            if status.commit_ts == 0 {
+                stats::increment_lock_resolver_action("query_txn_status_rolled_back");
+            } else {
                 stats::increment_lock_resolver_action("query_txn_status_committed");
             }
-            TransactionStatusKind::RolledBack => {
-                stats::increment_lock_resolver_action("query_txn_status_rolled_back");
-            }
-            TransactionStatusKind::Locked(_, _) => {}
         }
         let res = Arc::new(status);
-        if res.is_cacheable() {
+        if res.status_cacheable() {
             self.ctx.save_resolved(txn_id, res.clone()).await;
         }
         Ok(res)
@@ -2995,17 +2799,17 @@ impl LockResolver {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// client-go `LockResolver.getTxnStatusFromLock`.
     async fn get_txn_status_from_lock(
         &mut self,
         mut backoff: Backoff,
         lock: &kvrpcpb::LockInfo,
         caller_start_ts: u64,
-        current_ts: u64,
         force_sync_commit: bool,
         pd_client: Arc<impl PdClient>,
         keyspace: Keyspace,
         keyspace_name: Option<&str>,
-    ) -> Result<Arc<TransactionStatus>> {
+    ) -> Result<Arc<TxnStatus>> {
         let current_ts = if lock.lock_ttl == 0 {
             // NOTE: lock_ttl = 0 is a special protocol!!!
             // When the pessimistic txn prewrite meets locks of a txn, it should resolve the lock **unconditionally**.
@@ -3013,7 +2817,10 @@ impl LockResolver {
             // Set current_ts to max uint64 to make the lock expired.
             u64::MAX
         } else {
-            current_ts
+            self.ctx
+                .store_oracle
+                .get_low_resolution_timestamp(&pd_client)
+                .await?
         };
 
         // Go `LockResolver.getTxnStatusFromLock`.
@@ -3044,16 +2851,18 @@ impl LockResolver {
                         .expect("TxnNotFound guard checked above")
                         .clone();
                     if crate::util::eval_failpoint_async("txnNotFoundRetTTL", crate::util::FailpointValue).await.ok().flatten().is_some() {
-                        return Ok(Arc::new(TransactionStatus {
-                            kind: TransactionStatusKind::Locked(lock.lock_ttl, lock.clone()),
+                        return Ok(Arc::new(TxnStatus {
+                            ttl: lock.lock_ttl,
                             action: kvrpcpb::Action::NoAction,
-                            primary_lock: None,
-                            is_expired: false,
+                            ..Default::default()
                         }));
                     }
-                    let current = self.ctx.store_oracle.get_timestamp(&pd_client).await?;
-                    self.last_status_timestamp = Some(current.clone());
-                    if lock_until_expired_ms(lock.lock_version, lock.lock_ttl, current) <= 0 {
+                    if self
+                        .ctx
+                        .store_oracle
+                        .until_expired(lock.lock_version, lock.lock_ttl)
+                        <= 0
+                    {
                         log::warn!(
                             CallerStartTs = caller_start_ts,
                             "lock str":% = Lock::from(lock),
@@ -3066,13 +2875,10 @@ impl LockResolver {
                         rollback_if_not_exist = true;
                         continue;
                     } else if is_pessimistic_lock(lock) {
-                        let status = TransactionStatus {
-                            kind: TransactionStatusKind::Locked(lock.lock_ttl, lock.clone()),
-                            action: kvrpcpb::Action::NoAction,
-                            primary_lock: None,
-                            is_expired: false,
-                        };
-                        return Ok(Arc::new(status));
+                        return Ok(Arc::new(TxnStatus {
+                            ttl: lock.lock_ttl,
+                            ..Default::default()
+                        }));
                     }
 
                     if let Some(owner) = &self.ctx.retry_owner {
@@ -3100,12 +2906,7 @@ impl LockResolver {
                     // pessimistic secondary. Treat it as an already-determined
                     // rollback so the caller executes PessimisticRollback on the
                     // actual lock rather than surfacing a protocol error.
-                    return Ok(Arc::new(TransactionStatus {
-                        kind: TransactionStatusKind::RolledBack,
-                        action: kvrpcpb::Action::NoAction,
-                        primary_lock: None,
-                        is_expired: false,
-                    }));
+                    return Ok(Arc::new(TxnStatus::default()));
                 }
                 Err(Error::MultipleKeyErrors(errors))
                     if is_pessimistic_lock(lock)
@@ -3114,12 +2915,7 @@ impl LockResolver {
                             Some(Error::KeyError(key_error)) if key_error.primary_mismatch.is_some()
                         ) =>
                 {
-                    return Ok(Arc::new(TransactionStatus {
-                        kind: TransactionStatusKind::RolledBack,
-                        action: kvrpcpb::Action::NoAction,
-                        primary_lock: None,
-                        is_expired: false,
-                    }));
+                    return Ok(Arc::new(TxnStatus::default()));
                 }
                 Err(err) => return Err(err),
             }
@@ -3288,8 +3084,121 @@ mod tests {
         assert_eq!(result.ignore_locks, vec![42]);
     }
 
+    /// client-go `getTxnStatusFromLock` reads the oracle's cached
+    /// low-resolution timestamp for a lock with a TTL, and `resolveLocks`
+    /// decides expiry with `oracle.IsExpired` / `UntilExpired`: meeting a live
+    /// lock costs the store no TSO request.
     #[tokio::test]
-    async fn live_lock_ttl_uses_the_timestamp_observed_after_status_rpc() {
+    async fn resolving_a_live_lock_reads_only_the_low_resolution_timestamp() {
+        use crate::oracle::{Oracle, OracleOption, OracleResult, ReadTimestampValidator, TimestampFuture};
+        #[derive(Default)]
+        struct CountingOracle {
+            local: crate::oracle::oracles::LocalOracle,
+            tso: AtomicUsize,
+            low_resolution: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ReadTimestampValidator for CountingOracle {
+            async fn validate_read_timestamp(&self, ts: u64, stale: bool, option: &OracleOption) -> OracleResult<()> {
+                self.local.validate_read_timestamp(ts, stale, option).await
+            }
+        }
+        #[async_trait::async_trait]
+        impl Oracle for CountingOracle {
+            async fn get_timestamp(&self, option: &OracleOption) -> OracleResult<u64> {
+                self.tso.fetch_add(1, Ordering::SeqCst);
+                self.local.get_timestamp(option).await
+            }
+            fn get_timestamp_async(&self, option: &OracleOption) -> Box<dyn TimestampFuture> {
+                self.tso.fetch_add(1, Ordering::SeqCst);
+                self.local.get_timestamp_async(option)
+            }
+            async fn get_low_resolution_timestamp(&self, option: &OracleOption) -> OracleResult<u64> {
+                self.low_resolution.fetch_add(1, Ordering::SeqCst);
+                self.local.get_low_resolution_timestamp(option).await
+            }
+            fn get_low_resolution_timestamp_async(&self, option: &OracleOption) -> Box<dyn TimestampFuture> {
+                self.low_resolution.fetch_add(1, Ordering::SeqCst);
+                self.local.get_low_resolution_timestamp_async(option)
+            }
+            fn set_low_resolution_timestamp_update_interval(&self, interval: Duration) -> OracleResult<()> {
+                self.local.set_low_resolution_timestamp_update_interval(interval)
+            }
+            async fn get_stale_timestamp(&self, scope: &str, previous_seconds: u64) -> OracleResult<u64> {
+                self.local.get_stale_timestamp(scope, previous_seconds).await
+            }
+            fn is_expired(&self, lock_timestamp: u64, ttl: u64, option: &OracleOption) -> bool {
+                self.local.is_expired(lock_timestamp, ttl, option)
+            }
+            fn until_expired(&self, lock_timestamp: u64, ttl: u64, option: &OracleOption) -> i64 {
+                self.local.until_expired(lock_timestamp, ttl, option)
+            }
+            fn close(&self) {}
+            async fn get_external_timestamp(&self) -> OracleResult<u64> {
+                self.local.get_external_timestamp().await
+            }
+            async fn set_external_timestamp(&self, timestamp: u64) -> OracleResult<()> {
+                self.local.set_external_timestamp(timestamp).await
+            }
+            async fn get_all_tso_keyspace_group_min_timestamp(&self) -> OracleResult<u64> {
+                self.local.get_all_tso_keyspace_group_min_timestamp().await
+            }
+        }
+
+        let oracle = Arc::new(CountingOracle::default());
+        let now = oracle
+            .local
+            .get_timestamp(&OracleOption::default())
+            .await
+            .unwrap();
+        // Any PD TSO request fails the test: the timestamp sequence is empty.
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |request| {
+                assert!(request.is::<kvrpcpb::CheckTxnStatusRequest>());
+                Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    lock_ttl: 60_000,
+                    ..Default::default()
+                }))
+            },
+        )));
+        pd.set_timestamp_sequence([]);
+        let context = ResolveLocksContext::default();
+        context.store_oracle.set(oracle.clone());
+        let owner = Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
+            Cancellation::default(),
+            10,
+        )));
+        let result = LockResolver::new(context)
+            .resolve_locks_with_opts(
+                pd,
+                Keyspace::Disable,
+                None,
+                owner,
+                crate::txnkv::txnlock::ResolveLocksOptions {
+                    caller_start_ts: now,
+                    locks: vec![kvrpcpb::LockInfo {
+                        key: b"b".to_vec(),
+                        primary_lock: b"a".to_vec(),
+                        lock_version: now,
+                        lock_ttl: 60_000,
+                        lock_type: kvrpcpb::Op::Put as i32,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result.ttl > 0);
+        assert_eq!(oracle.tso.load(Ordering::SeqCst), 0);
+        assert_eq!(oracle.low_resolution.load(Ordering::SeqCst), 1);
+    }
+
+    /// client-go `resolveLocks`: a live lock's wait is
+    /// `oracle.UntilExpired(lockTS, ttl)`, measured against the oracle's last
+    /// timestamp (the one `getTxnStatusFromLock` read), with no further TSO.
+    #[tokio::test]
+    async fn live_lock_ttl_is_measured_against_the_oracle_last_timestamp() {
         let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             |request| {
                 assert!(request.is::<kvrpcpb::CheckTxnStatusRequest>());
@@ -3299,10 +3208,7 @@ mod tests {
                 }))
             },
         )));
-        pd.set_timestamp_sequence([
-            Timestamp::from_version(1_100 << 18),
-            Timestamp::from_version(1_300 << 18),
-        ]);
+        pd.set_timestamp_sequence([Timestamp::from_version(1_100 << 18)]);
         let owner = Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
             Cancellation::default(),
             10,
@@ -3328,7 +3234,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(result.ttl, 200);
+        assert_eq!(result.ttl, 400);
     }
 
     #[tokio::test]
@@ -3658,16 +3564,14 @@ mod tests {
 
     #[tokio::test]
     async fn source_resolved_status_cache_is_fifo_and_bounded() {
-        let mut context = ResolveLocksContext::default();
+        let context = ResolveLocksContext::default();
         for txn_id in 0..=RESOLVED_CACHE_SIZE as u64 {
             context
                 .save_resolved(
                     txn_id,
-                    Arc::new(TransactionStatus {
-                        kind: TransactionStatusKind::Committed(Timestamp::from_version(txn_id + 1)),
-                        action: kvrpcpb::Action::NoAction,
-                        primary_lock: None,
-                        is_expired: false,
+                    Arc::new(TxnStatus {
+                        commit_ts: txn_id + 1,
+                        ..Default::default()
                     }),
                 )
                 .await;
@@ -3759,7 +3663,6 @@ mod tests {
                 OPTIMISTIC_BACKOFF,
                 &lock,
                 20,
-                0,
                 false,
                 pd,
                 Keyspace::Disable,
@@ -4716,18 +4619,6 @@ mod tests {
         assert!(pool.try_spawn(async {}, TEST_TASK_KIND).is_err());
     }
 
-    #[test]
-    fn source_read_resolution_classifies_ignore_and_read_through_transaction_ids() {
-        let read_locks = ReadLockContext::default();
-        record_read_lock_status(&read_locks, 1, 7, 8, kvrpcpb::Action::NoAction);
-        record_read_lock_status(&read_locks, 2, 9, 8, kvrpcpb::Action::NoAction);
-        record_read_lock_status(&read_locks, 3, 1, 8, kvrpcpb::Action::MinCommitTsPushed);
-        let (mut resolved, committed) = read_locks.snapshot();
-        resolved.sort_unstable();
-        assert_eq!(resolved, [2, 3]);
-        assert_eq!(committed, [1]);
-    }
-
     #[tokio::test]
     async fn source_live_lock_result_uses_the_minimum_remaining_ttl() {
         let lock = kvrpcpb::LockInfo {
@@ -5567,15 +5458,38 @@ mod ownership_regressions {
                     .await
                 }
                 "region" => {
-                    let _ = schedule_read_lock_cleanup(
-                        &lock,
-                        12,
-                        pd,
-                        Keyspace::Disable,
-                        None,
-                        &context,
-                    )
-                    .await;
+                    // client-go `resolve`'s for-read branch: the pool, else
+                    // `resolveLock` in place on the caller's backoffer.
+                    let call = ResolveLocksCall {
+                        lr: LockResolver::new(context.clone()),
+                        pd_client: pd,
+                        keyspace: Keyspace::Disable,
+                        keyspace_name: None,
+                        caller_start_ts: 0,
+                        for_read: true,
+                        lite: false,
+                        pessimistic_region_resolve: false,
+                        clean_txns: HashMap::new(),
+                        pessimistic_clean_txns: HashMap::new(),
+                    };
+                    let status = Arc::new(TxnStatus {
+                        commit_ts: 12,
+                        ..Default::default()
+                    });
+                    if !call.try_async_resolve_lock(&lock, &status) {
+                        let _ = resolve_lock(
+                            &context,
+                            call.pd_client.clone(),
+                            Keyspace::Disable,
+                            None,
+                            &lock,
+                            &status,
+                            false,
+                            false,
+                            Some(&mut HashSet::new()),
+                        )
+                        .await;
+                    }
                 }
                 "async_commit" => {
                     let _ = schedule_read_async_commit_cleanup(

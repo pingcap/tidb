@@ -99,7 +99,7 @@ pub use lock::ResolvingLock;
 pub use lock::ResolvingLocksGuard;
 pub use lock::ASYNC_RESOLVE_LOCK_SEMAPHORE_LIMIT;
 pub use lock::RESOLVED_CACHE_SIZE;
-pub use requests::{TransactionStatus, TransactionStatusKind};
+pub use requests::TxnStatus;
 #[doc(hidden)]
 pub mod arena;
 mod snapshot;

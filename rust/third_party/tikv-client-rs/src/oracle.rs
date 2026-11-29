@@ -324,6 +324,9 @@ mod tests {
 pub struct StoreOracle {
     installed: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn Oracle>>>>,
     pd_oracle: Option<std::sync::Arc<dyn Oracle>>,
+    /// With no oracle: the last timestamp read from the PD client, which
+    /// stands for client-go `pdOracle`'s `lastTS`.
+    last_ts: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
 }
 
 impl std::fmt::Debug for StoreOracle {
@@ -340,6 +343,7 @@ impl StoreOracle {
         Self {
             installed: Default::default(),
             pd_oracle: Some(pd_oracle),
+            last_ts: Default::default(),
         }
     }
 
@@ -357,6 +361,87 @@ impl StoreOracle {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// client-go `lr.store.GetOracle().GetLowResolutionTimestamp(ctx,
+    /// &oracle.Option{TxnScope: oracle.GlobalTxnScope})`: the oracle's cached
+    /// timestamp. A store with no oracle (a mock PD client) answers the PD
+    /// client's timestamp.
+    pub async fn get_low_resolution_timestamp<PdC: crate::PdClient + ?Sized>(
+        &self,
+        pd: &std::sync::Arc<PdC>,
+    ) -> crate::Result<u64> {
+        use crate::TimestampExt;
+        match self.installed().or_else(|| self.pd_oracle.clone()) {
+            Some(oracle) => oracle
+                .get_low_resolution_timestamp(&OracleOption {
+                    txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+                })
+                .await
+                .map_err(|error| match error.downcast::<crate::Error>() {
+                    Ok(error) => *error,
+                    Err(error) => crate::Error::StringError(error.to_string()),
+                }),
+            None => {
+                let timestamp = pd.clone().get_timestamp().await?.version();
+                self.observe_last_ts(timestamp);
+                Ok(timestamp)
+            }
+        }
+    }
+
+    fn last_ts(&self) -> Option<u64> {
+        *self
+            .last_ts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// client-go `pdOracle.setLastTS`: keeps the newest.
+    fn observe_last_ts(&self, timestamp: u64) {
+        let mut last = self
+            .last_ts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = Some(last.map_or(timestamp, |last| last.max(timestamp)));
+    }
+
+    /// client-go `oracle.IsExpired(lockTS, TTL, global)`: against the
+    /// oracle's last timestamp, or with no oracle the last PD timestamp read
+    /// here; with none yet, expired (client-go `pdOracle.IsExpired`).
+    pub fn is_expired(&self, lock_timestamp: u64, ttl: u64) -> bool {
+        match self.installed().or_else(|| self.pd_oracle.clone()) {
+            Some(oracle) => oracle.is_expired(
+                lock_timestamp,
+                ttl,
+                &OracleOption {
+                    txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+                },
+            ),
+            None => self.last_ts().is_none_or(|last| {
+                extract_physical(last) >= extract_physical(lock_timestamp).wrapping_add(ttl as i64)
+            }),
+        }
+    }
+
+    /// client-go `oracle.UntilExpired(lockTS, TTL, global)`: milliseconds
+    /// until the lock expires against the same last timestamp; with none
+    /// yet, 0 (client-go `pdOracle.UntilExpired`).
+    pub fn until_expired(&self, lock_timestamp: u64, ttl: u64) -> i64 {
+        match self.installed().or_else(|| self.pd_oracle.clone()) {
+            Some(oracle) => oracle.until_expired(
+                lock_timestamp,
+                ttl,
+                &OracleOption {
+                    txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+                },
+            ),
+            None => self.last_ts().map_or(0, |last| {
+                extract_physical(lock_timestamp)
+                    .wrapping_add(ttl as i64)
+                    .wrapping_sub(extract_physical(last))
+            }),
+        }
     }
 
     /// client-go `getTimestampWithRetry`'s oracle call, global scope.
@@ -377,7 +462,11 @@ impl StoreOracle {
                     Ok(error) => *error,
                     Err(error) => crate::Error::StringError(error.to_string()),
                 }),
-            None => pd.clone().get_timestamp().await,
+            None => {
+                let timestamp = pd.clone().get_timestamp().await?;
+                self.observe_last_ts(timestamp.version());
+                Ok(timestamp)
+            }
         }
     }
 }

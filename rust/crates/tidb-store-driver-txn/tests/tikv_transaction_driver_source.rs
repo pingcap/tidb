@@ -563,7 +563,7 @@ fn test_lock_resolver_cache() {
             context
                 .save_resolved(
                     1,
-                    Arc::new(tikv_client::transaction::TransactionStatus::from(
+                    Arc::new(tikv_client::transaction::TxnStatus::from(
                         kvrpcpb::CheckTxnStatusResponse {
                             commit_version,
                             lock_info: Some(kvrpcpb::LockInfo {

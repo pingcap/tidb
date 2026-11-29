@@ -1203,13 +1203,17 @@ async fn source_go_integration_tests_lock_test_TestBatchLiteResolveLocksByRegion
             lock_type: kvrpcpb::Op::Put as i32,
             ..Default::default()
         };
-        let locks = vec![
+        let mut locks = vec![
             lock(101, vec![1], threshold - 1),
             lock(101, vec![2], threshold - 1),
             lock(101, vec![11], threshold - 1),
             lock(102, vec![12], threshold - 1),
-            lock(103, vec![13], threshold + 1),
         ];
+        // BatchGet can return the same lock more than once. Use separate key
+        // allocations to verify deduplication by value, including the first key.
+        let duplicates = locks.clone();
+        locks.extend(duplicates);
+        locks.push(lock(103, vec![13], threshold + 1));
         let context = ResolveLocksContext::default();
         let context_owner = context.clone();
         if for_read {
