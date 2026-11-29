@@ -214,9 +214,9 @@ impl ZlibInflater {
         // before its output is built.
         let charged = match self.tracker.as_ref().and_then(Option::as_ref) {
             Some(stmt) if length > 0 => {
-                stmt.tracker.consume(length as i64);
+                let _ = stmt.tracker.consume(length as i64);
                 if let Some(error) = stmt.killer.as_ref().and_then(|killer| killer.handle_signal()) {
-                    stmt.tracker.consume(-(length as i64));
+                    let _ = stmt.tracker.consume(-(length as i64));
                     return Err(EvalError::Conversion(error));
                 }
                 Some(std::sync::Arc::clone(&stmt.tracker))
@@ -225,7 +225,7 @@ impl ZlibInflater {
         };
         let inflated = self.inflate(&payload[4..], length);
         if let Some(tracker) = charged {
-            tracker.consume(-(length as i64));
+            let _ = tracker.consume(-(length as i64));
         }
         Ok(match inflated {
             Ok(()) => Some(&self.output),

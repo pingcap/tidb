@@ -434,7 +434,7 @@ impl HashJoinSpill {
                 return Err(error);
             }
             self.valid_rows += valid_rows;
-            self.tracker.consume(-released);
+            self.tracker.consume(-released)?;
             self.memory.check().map_err(ExecError::from)
         });
         self.action.finish_spill();

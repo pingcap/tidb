@@ -2807,8 +2807,8 @@ mod mpp_read_batch_tests {
         let context = tidb_sessionctx::StmtContext::for_query_with_memory(memory.clone());
         let remote = tidb_executor::remote_scan::pushdown_statement_context(&context);
         assert!(Arc::ptr_eq(remote.memory.sql_killer(), memory.sql_killer()));
-        remote.memory.stmt_tracker().consume(17);
+        let _ = remote.memory.stmt_tracker().consume(17);
         assert_eq!(memory.bytes_consumed(), 17);
-        remote.memory.stmt_tracker().consume(-17);
+        let _ = remote.memory.stmt_tracker().consume(-17);
     }
 }

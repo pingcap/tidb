@@ -346,7 +346,7 @@ impl SortPartition {
         self.chunks.push(chunk);
         self.sorted = false;
         // Commit the complete chunk before its quota action can observe it.
-        self.mem_tracker.consume(consumed);
+        let _ = self.mem_tracker.consume(consumed);
     }
 
     /// Go `sortPartition.sortNoLock`: order the rows this partition holds.
@@ -552,7 +552,7 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.cursor = 0;
-        self.mem_tracker.replace_bytes_used(0);
+        self.mem_tracker.replace_bytes_used(0)?;
         Ok(())
     }
 
@@ -665,7 +665,7 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.disk_chunk = None;
-        self.mem_tracker.replace_bytes_used(0);
+        let _ = self.mem_tracker.replace_bytes_used(0);
     }
 }
 

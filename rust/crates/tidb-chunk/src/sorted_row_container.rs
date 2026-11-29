@@ -155,7 +155,7 @@ impl SortedInner {
         state.comparisons = 0;
         drop(state);
         if bytes != 0 {
-            self.mem_tracker.consume(-bytes);
+            let _ = self.mem_tracker.consume(-bytes);
         }
     }
 }
@@ -241,7 +241,7 @@ impl SortedRowContainer {
             self.inner
                 .pointer_bytes
                 .fetch_add(pointer_bytes, std::sync::atomic::Ordering::SeqCst);
-            self.inner.mem_tracker.consume(pointer_bytes);
+            let _ = self.inner.mem_tracker.consume(pointer_bytes);
             Ok(state)
         });
         match result {
@@ -678,7 +678,7 @@ mod tests {
         rows.mem_tracker().attach_to(&statement);
         let unrelated = Tracker::new(-995, -1);
         unrelated.attach_to(&statement);
-        unrelated.consume(2);
+        let _ = unrelated.consume(2);
 
         let action = rows.action_spill();
         let fallback = Arc::new(CountingFallback::default());
@@ -711,7 +711,7 @@ mod tests {
             .expect("later action completes after spill");
         assert!(rows.already_spilled());
         assert_eq!(fallback.calls.load(SeqCst), 1);
-        unrelated.consume(-2);
+        let _ = unrelated.consume(-2);
         rows.close();
     }
 
@@ -771,7 +771,7 @@ mod tests {
             2 * ROW_PTR_SIZE as i64
         );
         let trigger = Tracker::new(-996, 1);
-        trigger.consume(2);
+        let _ = trigger.consume(2);
         action.action(&trigger);
         assert!(!rows.already_spilled());
 

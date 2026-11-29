@@ -88,10 +88,10 @@ pub(crate) fn build_kv_ranges_for_index_join(
     if let (Some(first), Some(tracker)) = (kv_ranges.first(), mem_tracker) {
         // Go `2 * cap(kvRanges[0].StartKey) * len(kvRanges)`: a key is made
         // at exactly its length.
-        tracker.consume((2 * first.start_key.len() * kv_ranges.len()) as i64);
+        tracker.consume((2 * first.start_key.len() * kv_ranges.len()) as i64)?;
     }
     if let (Some(first), Some(tracker)) = (tmp_datum_ranges.first(), mem_tracker) {
-        tracker.consume(2 * tidb_datatype::estimated_mem_usage(&first.low_val, tmp_datum_ranges.len()));
+        tracker.consume(2 * tidb_datatype::estimated_mem_usage(&first.low_val, tmp_datum_ranges.len()))?;
     }
     if cwc.is_none() {
         kv_ranges.sort_by(|a, b| a.start_key.cmp(&b.start_key));

@@ -201,7 +201,7 @@ fn spill_parallel_worker_heap(
     }
     heap.clear();
     if *accounted != 0 {
-        tracker.consume(-*accounted);
+        tracker.consume(-*accounted)?;
         *accounted = 0;
     }
     Ok(())
@@ -266,7 +266,7 @@ impl ParallelTopNWorker {
         let bytes = self.heap.memory_usage();
         let delta = bytes - self.accounted;
         self.accounted = bytes;
-        self.tracker.consume(delta);
+        self.tracker.consume(delta)?;
         self.memory.check().map_err(ExecError::from)
     }
 
@@ -287,7 +287,7 @@ impl ParallelTopNWorker {
 impl Drop for ParallelTopNWorker {
     fn drop(&mut self) {
         self.heap.clear();
-        self.tracker.consume(-self.accounted);
+        let _ = self.tracker.consume(-self.accounted);
     }
 }
 
@@ -559,7 +559,7 @@ where
     /// drift.
     fn account(&mut self) -> Result<(), ExecError> {
         let bytes = self.heap.memory_usage();
-        self.tracker.replace_bytes_used(bytes);
+        self.tracker.replace_bytes_used(bytes)?;
         self.memory.check().map_err(ExecError::from)
     }
 
@@ -861,7 +861,7 @@ where
             self.spilled_runs += 1;
         }
         self.heap.clear();
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.need_spill.store(false, SeqCst);
         Ok(())
     }
@@ -889,7 +889,7 @@ where
             self.spilled_runs += 1;
         }
         self.heap.clear();
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.need_spill.store(false, SeqCst);
         Ok(())
     }
@@ -1032,7 +1032,7 @@ where
         self.need_spill.store(false, SeqCst);
         // Go `TopNExec.Open`: an operator re-opened by an Apply's inner side
         // must not keep charging for the rows it just dropped.
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         // Go `OpenSelf`: the spill action is registered on the session
         // tracker's HARD-limit slot, and only with
         // `tidb_enable_tmp_storage_on_oom` on.
@@ -1098,7 +1098,7 @@ where
                 .session_tracker()
                 .unbind_action_from_hard_limit(&action);
         }
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.child.close()
     }
 

@@ -1960,7 +1960,7 @@ impl BuildTable {
 
     /// Go `hashRowContainer.Close`.
     pub fn close(&mut self) {
-        self.rows.mem_tracker().consume(-self.bucket_bytes);
+        let _ = self.rows.mem_tracker().consume(-self.bucket_bytes);
         self.bucket_bytes = 0;
         self.buckets = HashBuckets::default();
         self.exact_int_buckets = None;

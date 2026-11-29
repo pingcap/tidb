@@ -526,7 +526,7 @@ fn fetch_chunks_from_child<C: Columns + Sync>(
         }
         let memory_usage =
             chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * i64::try_from(row_count).unwrap_or(i64::MAX);
-        sort.tracker.consume(memory_usage);
+        sort.tracker.consume(memory_usage)?;
         syncer.add();
         if sender.send((chunk, memory_usage)).is_err() {
             syncer.done();
@@ -604,7 +604,7 @@ fn release_memory(tracker: &Arc<Tracker>, workers: &[Mutex<ParallelSortWorker>])
         total_released_memory += worker.total_memory_usage;
         worker.total_memory_usage = 0;
     }
-    tracker.consume(-total_released_memory);
+    let _ = tracker.consume(-total_released_memory);
 }
 
 /// Go `spillImpl`: writes the merged rows not yet returned to one spill file
@@ -807,8 +807,8 @@ mod tests {
             if i == 10 && hard_limit > 0 {
                 // Trigger the spill.
                 let tracker = tracker.expect("a tracker with the hard limit");
-                tracker.consume(hard_limit);
-                tracker.consume(-hard_limit);
+                let _ = tracker.consume(hard_limit);
+                let _ = tracker.consume(-hard_limit);
             }
         }
         exec.close().unwrap();
@@ -874,8 +874,8 @@ mod tests {
     fn in_memory_then_spill(exec: &mut SortExec<NoColumns>, case: &SortCase, memory: &StatementMemory) {
         let stmt_tracker = Arc::clone(memory.stmt_tracker());
         let trigger = move || {
-            stmt_tracker.consume(HARD_LIMIT_2);
-            stmt_tracker.consume(-HARD_LIMIT_2);
+            let _ = stmt_tracker.consume(HARD_LIMIT_2);
+            let _ = stmt_tracker.consume(-HARD_LIMIT_2);
         };
         let result = execute_sort_executor(exec, Some(&trigger));
         assert!(exec.is_spill_triggered_in_parallel_sort_for_test());

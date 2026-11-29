@@ -115,7 +115,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         if let Some(stmt_mem_tracker) = &self.stmt_mem_tracker {
             self.mem_tracker.attach_to(stmt_mem_tracker);
         }
-        self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result);
+        let _ = self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result);
     }
 
     fn consume_one_group(&mut self, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -161,7 +161,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         if all_mem_delta != 0 {
             self.pending_mem_delta += all_mem_delta;
             if self.pending_mem_delta >= STREAM_AGG_MEM_DELTA_FLUSH_THRESHOLD {
-                self.mem_tracker.consume(self.pending_mem_delta);
+                self.mem_tracker.consume(self.pending_mem_delta)?;
                 self.pending_mem_delta = 0;
             }
         }
@@ -176,7 +176,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
 
         let m_size = self.child_result.memory_usage();
         let result = self.child.next(&mut self.child_result);
-        self.mem_tracker.consume(self.child_result.memory_usage() - m_size);
+        self.mem_tracker.consume(self.child_result.memory_usage() - m_size)?;
         result?;
 
         // No more data.
@@ -202,7 +202,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
             agg_func.reset_partial_result(partial_result);
         }
         self.pending_mem_delta = 0;
-        self.mem_tracker.replace_bytes_used(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result);
+        self.mem_tracker.replace_bytes_used(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
         if self.agg_funcs.is_empty() {
             chk.set_num_virtual_rows(chk.num_rows() + 1);
         }
@@ -233,7 +233,7 @@ impl<C: Columns + Send + 'static> Executor for StreamAggExec<C> {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        self.mem_tracker.consume(-self.child_result.memory_usage() - self.mem_usage_of_initial_partial_result);
+        self.mem_tracker.consume(-self.child_result.memory_usage() - self.mem_usage_of_initial_partial_result)?;
         self.mem_usage_of_initial_partial_result = 0;
         self.partial_results.clear();
         self.group_rows.clear();

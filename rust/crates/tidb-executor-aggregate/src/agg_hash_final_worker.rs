@@ -72,7 +72,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 None => {
                     let delta_bytes = self.partial_result_map.set(key, value);
                     if delta_bytes > 0 {
-                        self.base.mem_tracker.consume(delta_bytes);
+                        self.base.mem_tracker.consume(delta_bytes)?;
                     }
                 }
                 Some(dst_val) => {
@@ -82,7 +82,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 }
             }
         }
-        self.base.mem_tracker.consume(all_mem_delta);
+        self.base.mem_tracker.consume(all_mem_delta)?;
         self.base.update_exec_time(exec_start);
         Ok(())
     }
@@ -166,7 +166,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
     /// Go `restoreDataFromDisk`: one partition at a time, releasing the
     /// previous one's memory first.
     fn restore_data_from_disk(&mut self) -> (bool, bool) {
-        self.spill_helper.mem_tracker.consume(-self.restored_agg_result_mapper_mem);
+        let _ = self.spill_helper.mem_tracker.consume(-self.restored_agg_result_mapper_mem);
         match self.spill_helper.restore_one_partition(&*self.ctx) {
             Err(error) => {
                 let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });

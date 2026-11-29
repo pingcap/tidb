@@ -255,7 +255,7 @@ impl<C: Columns> ProjectionExec<C> {
 /// `memTracker.Consume`, when the projection has a tracker.
 fn consume(tracker: Option<&Arc<tidb_memory::Tracker>>, bytes: i64) {
     if let Some(tracker) = tracker {
-        tracker.consume(bytes);
+        let _ = tracker.consume(bytes);
     }
 }
 
@@ -265,7 +265,7 @@ impl<C: Columns> Drop for ProjectionExec<C> {
         // before field destruction can release the child or statement state.
         self.close_parallel();
         if let Some(tracker) = &self.mem_tracker {
-            tracker.replace_bytes_used(0);
+            let _ = tracker.replace_bytes_used(0);
         }
     }
 }
@@ -671,7 +671,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
         // leaves the tracker at zero.
         self.close_parallel();
         if let Some(tracker) = &self.mem_tracker {
-            tracker.replace_bytes_used(0);
+            tracker.replace_bytes_used(0)?;
         }
         self.child().close()
     }

@@ -189,7 +189,7 @@ impl List {
                 // empty `chunks`, which only `new`/`reset`/`clear` produce and
                 // all of them leave `consumed_idx == -1`.
                 let tail = usize::try_from(chk_idx).expect("a -1 tail always equals consumed_idx");
-                self.mem_tracker.consume(self.chunks[tail].memory_usage());
+                let _ = self.mem_tracker.consume(self.chunks[tail].memory_usage());
                 self.consumed_idx = chk_idx;
             }
             chk_idx += 1;
@@ -216,10 +216,10 @@ impl List {
         let tail = self.chunks.len() as isize - 1;
         if self.consumed_idx != tail {
             let tail = usize::try_from(tail).expect("an unaccounted tail exists");
-            self.mem_tracker.consume(self.chunks[tail].memory_usage());
+            let _ = self.mem_tracker.consume(self.chunks[tail].memory_usage());
             self.consumed_idx = tail as isize;
         }
-        self.mem_tracker.consume(chk.memory_usage());
+        let _ = self.mem_tracker.consume(chk.memory_usage());
         self.consumed_idx += 1;
         self.length += chk.num_rows();
         self.chunks.push(chk);
@@ -229,7 +229,7 @@ impl List {
     /// shape, else build the first chunk from the field types.
     pub fn alloc_chunk(&mut self) -> Chunk {
         if let Some(mut chk) = self.freelist.pop() {
-            self.mem_tracker.consume(-chk.memory_usage());
+            let _ = self.mem_tracker.consume(-chk.memory_usage());
             chk.reset();
             return chk;
         }
@@ -268,7 +268,7 @@ impl List {
 
     /// Go `Clear`: drop every chunk (freelist included) and zero the tracker.
     pub fn clear(&mut self) {
-        self.mem_tracker.consume(-self.mem_tracker.bytes_consumed());
+        let _ = self.mem_tracker.consume(-self.mem_tracker.bytes_consumed());
         self.freelist = Vec::new();
         self.chunks = Vec::new();
         self.length = 0;

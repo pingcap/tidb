@@ -280,7 +280,7 @@ impl LateralApplyExec {
 
     fn release_cache(&mut self) {
         if let Some(cache) = self.cache.take() {
-            self.tracker.consume(-cache.memory_consumed());
+            let _ = self.tracker.consume(-cache.memory_consumed());
         }
     }
 
@@ -333,7 +333,7 @@ impl Executor for LateralApplyExec {
                             Arc::clone(&inner),
                             inner_relation_bytes(inner.as_ref()),
                         );
-                        self.tracker.consume(delta);
+                        self.tracker.consume(delta)?;
                         self.memory.check().map_err(ExecError::from)?;
                     }
                     inner
@@ -342,9 +342,9 @@ impl Executor for LateralApplyExec {
                 // (`hash_join_v1.go:1225`), so one outer row's whole inner
                 // relation is what the statement quota sees.
                 let inner_memory = inner_relation_bytes(inner.as_ref());
-                self.tracker.consume(inner_memory);
+                self.tracker.consume(inner_memory)?;
                 if let Err(error) = self.memory.check().map_err(ExecError::from) {
-                    self.tracker.consume(-inner_memory);
+                    self.tracker.consume(-inner_memory)?;
                     return Err(error);
                 }
                 self.pending = Some(LateralPending {
@@ -486,7 +486,7 @@ impl ApplyExec {
 
     fn release_cache(&mut self) {
         if let Some(cache) = self.cache.take() {
-            self.tracker.consume(-cache.memory_consumed());
+            let _ = self.tracker.consume(-cache.memory_consumed());
         }
     }
 }
@@ -540,7 +540,7 @@ impl Executor for ApplyExec {
                 let inner = Arc::new((self.run_inner)(&values)?);
                 if let (Some(key), Some(cache)) = (cache_key, self.cache.as_ref()) {
                     let delta = cache.set(key, Arc::clone(&inner), datum_bytes(inner.as_ref()));
-                    self.tracker.consume(delta);
+                    self.tracker.consume(delta)?;
                     self.memory.check().map_err(ExecError::from)?;
                 }
                 inner
@@ -549,16 +549,16 @@ impl Executor for ApplyExec {
             // holding; a scalar apply holds one value at a time, so this is
             // the whole of what it can accumulate.
             let inner_memory = datum_bytes(inner.as_ref());
-            self.tracker.consume(inner_memory);
+            self.tracker.consume(inner_memory)?;
             if let Err(error) = self.memory.check().map_err(ExecError::from) {
-                self.tracker.consume(-inner_memory);
+                self.tracker.consume(-inner_memory)?;
                 return Err(error);
             }
             for (c, value) in values.iter().enumerate() {
                 req.append_datum(c, value);
             }
             req.append_datum(values.len(), inner.as_ref());
-            self.tracker.consume(-inner_memory);
+            self.tracker.consume(-inner_memory)?;
         }
         Ok(())
     }

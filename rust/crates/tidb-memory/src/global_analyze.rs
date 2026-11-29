@@ -111,7 +111,7 @@ mod tests {
         global.set_action_on_exceed(Some(Arc::new(GlobalPanicOnExceed::default())));
         let job = Tracker::new(LABEL_FOR_ANALYZE_MEMORY, -1);
         job.attach_to(&global);
-        job.consume(99);
+        job.consume(99).unwrap();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.consume(1))).unwrap_err();
         assert_eq!(panic.downcast_ref::<String>().map(String::as_str), Some(GLOBAL_PANIC_ANALYZE_MEMORY_EXCEED));
         assert_eq!(global.bytes_consumed(), 100);

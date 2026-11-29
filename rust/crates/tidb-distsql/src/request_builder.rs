@@ -656,7 +656,7 @@ pub fn index_ranges_to_kv_ranges_with_mem_tracker(
 ) -> Result<Vec<KeyRange>, KvRequestBuildError> {
     // Go `unsafe.Sizeof(kv.KeyRange{})`: two byte slices.
     const KEY_RANGE_SIZE: i64 = 48;
-    mem_tracker.consume(KEY_RANGE_SIZE * ranges.len() as i64);
+    let _ = mem_tracker.consume(KEY_RANGE_SIZE * ranges.len() as i64);
     let mut key_ranges = Vec::with_capacity(ranges.len());
     for (i, range) in ranges.iter().enumerate() {
         let (low, high) = encode_index_key(location, range)?;
@@ -666,7 +666,7 @@ pub fn index_ranges_to_kv_ranges_with_mem_tracker(
             // `EncodeIndexSeekKey` makes its key at exactly its length.
             let (low_cap, high_cap) = encoded_index_key_capacities(location, range)?;
             let estimated = (low_cap + high_cap + start_key.len() + end_key.len()) as i64;
-            mem_tracker.consume(estimated * ranges.len() as i64);
+            let _ = mem_tracker.consume(estimated * ranges.len() as i64);
         }
         key_ranges.push(KeyRange {
             start_key: start_key.into(),

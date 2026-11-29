@@ -290,7 +290,7 @@ fn a_concurrent_second_action_waits_for_the_reentrant_add_spill() {
     rc.mem_tracker().attach_to(&statement_tracker);
     let unrelated_tracker = Tracker::new(-2, -1);
     unrelated_tracker.attach_to(&statement_tracker);
-    unrelated_tracker.consume(2);
+    let _ = unrelated_tracker.consume(2);
 
     let action = rc.action_spill();
     let fallback = Arc::new(CountingFallback::default());
@@ -324,7 +324,7 @@ fn a_concurrent_second_action_waits_for_the_reentrant_add_spill() {
 
     assert!(rc.already_spilled());
     assert_eq!(fallback.calls.load(SeqCst), 1);
-    unrelated_tracker.consume(-2);
+    let _ = unrelated_tracker.consume(-2);
     rc.close();
 }
 
@@ -374,7 +374,7 @@ fn an_unrelated_parent_allocation_spills_without_another_add() {
     assert_eq!(rc.mem_tracker().bytes_consumed(), container_bytes);
     assert_eq!(iterate(&rc), vec![0, 1, 2, 3]);
 
-    unrelated_tracker.consume(2);
+    let _ = unrelated_tracker.consume(2);
 
     assert!(
         rc.already_spilled(),
@@ -385,7 +385,7 @@ fn an_unrelated_parent_allocation_spills_without_another_add() {
     assert_eq!(iterate(&rc), vec![0, 1, 2, 3]);
 
     rc.close();
-    unrelated_tracker.consume(-2);
+    let _ = unrelated_tracker.consume(-2);
 }
 
 /// The first trigger is reserved for spill even when unrelated memory
@@ -406,15 +406,15 @@ fn fallback_runs_only_after_the_first_trigger_finishes_spilling() {
     let bytes = chk.memory_usage();
     statement_tracker.set_bytes_limit(bytes + 1);
     rc.add(chk).expect("add below quota");
-    unrelated_tracker.consume(bytes + 2);
+    let _ = unrelated_tracker.consume(bytes + 2);
 
     assert!(rc.already_spilled());
     assert_eq!(fallback.calls.load(SeqCst), 0, "first trigger spills only");
-    unrelated_tracker.consume(1);
+    let _ = unrelated_tracker.consume(1);
     assert_eq!(fallback.calls.load(SeqCst), 1, "later trigger falls back");
 
     rc.close();
-    unrelated_tracker.consume(-(bytes + 3));
+    let _ = unrelated_tracker.consume(-(bytes + 3));
 }
 
 /// If reset publishes a new generation before a waiting action claims the
@@ -427,7 +427,7 @@ fn reset_wins_the_race_with_a_waiting_fallback() {
     rc.mem_tracker().attach_to(&statement_tracker);
     let unrelated_tracker = Tracker::new(-2, -1);
     unrelated_tracker.attach_to(&statement_tracker);
-    unrelated_tracker.consume(2);
+    let _ = unrelated_tracker.consume(2);
     let action = rc.action_spill();
     let fallback = Arc::new(CountingFallback::default());
     action.set_fallback(Some(Arc::clone(&fallback) as ArcAction));
@@ -452,7 +452,7 @@ fn reset_wins_the_race_with_a_waiting_fallback() {
         0,
         "the old-generation fallback must not run"
     );
-    unrelated_tracker.consume(-2);
+    let _ = unrelated_tracker.consume(-2);
     rc.close();
 }
 
@@ -465,7 +465,7 @@ fn fallback_wins_the_race_with_reset() {
     rc.mem_tracker().attach_to(&statement_tracker);
     let unrelated_tracker = Tracker::new(-2, -1);
     unrelated_tracker.attach_to(&statement_tracker);
-    unrelated_tracker.consume(2);
+    let _ = unrelated_tracker.consume(2);
     let action = rc.action_spill();
     let fallback_started = Arc::new(Barrier::new(2));
     let fallback_release = Arc::new(Barrier::new(2));
@@ -501,7 +501,7 @@ fn fallback_wins_the_race_with_reset() {
     assert_eq!(fallback.calls.load(SeqCst), 1);
     assert_eq!(rc.phase(), CoordinatorPhase::MemoryIdle);
     assert!(!rc.already_spilled());
-    unrelated_tracker.consume(-2);
+    let _ = unrelated_tracker.consume(-2);
     rc.close();
 }
 

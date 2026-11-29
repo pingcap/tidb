@@ -1504,14 +1504,14 @@ impl Session {
         if quota > 0 && tracker.bytes_consumed().saturating_add(bytes) >= quota {
             return false;
         }
-        tracker.consume(bytes);
+        let _ = tracker.consume(bytes);
         true
     }
 
     /// Releases bytes previously retained by `COM_STMT_SEND_LONG_DATA`.
     pub fn release_long_data(&self, bytes: i64) {
         if bytes > 0 {
-            self.session_memory.session_tracker().consume(-bytes);
+            let _ = self.session_memory.session_tracker().consume(-bytes);
         }
     }
 

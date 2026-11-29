@@ -3376,7 +3376,7 @@ impl Session {
             if in_stmt_buf_cleanup.load(std::sync::atomic::Ordering::SeqCst) {
                 tracker.replace_bytes_used_for_cleanup(memory);
             } else {
-                tracker.replace_bytes_used(memory);
+                let _ = tracker.replace_bytes_used(memory);
             }
         }))
     }

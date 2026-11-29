@@ -846,7 +846,7 @@ impl Parser<'_> {
     ) -> Result<Vec<Vec<Datum>>, String> {
         let mem_consume = |bytes: i64| {
             if let Some(tracker) = mem_tracker {
-                tracker.consume(bytes);
+                let _ = tracker.consume(bytes);
             }
         };
         let mut data = Vec::new();
@@ -1428,15 +1428,15 @@ mod tests {
         };
         let tracker = tidb_memory::Tracker::new(0, -1);
         let mut rows = vec![vec![Datum::new_string_datum("")]];
-        tracker.consume(tidb_datatype::estimated_mem_usage(&rows[0], 1));
+        let _ = tracker.consume(tidb_datatype::estimated_mem_usage(&rows[0], 1));
         let last_fetch_size =
-            parser.fill_in_memory_original_query(&mut rows, vec![key], &|bytes| tracker.consume(bytes));
+            parser.fill_in_memory_original_query(&mut rows, vec![key], &|bytes| { let _ = tracker.consume(bytes); });
         assert_eq!(rows[0][0], Datum::new_string_datum(sql_text));
         assert_eq!(tracker.bytes_consumed(), tidb_datatype::estimated_mem_usage(&rows[0], 1));
         assert_eq!(last_fetch_size, tracker.bytes_consumed());
 
         // Go's next fetch, with no task left, releases the last one.
-        tracker.consume(-last_fetch_size);
+        let _ = tracker.consume(-last_fetch_size);
         assert_eq!(tracker.bytes_consumed(), 0);
     }
 

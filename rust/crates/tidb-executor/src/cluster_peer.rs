@@ -711,7 +711,7 @@ impl tidb_txnkv::Response for TiDbMemCopResponse {
                 // Go `checkRespOOM`, as each worker's response arrives.
                 for answer in answers.iter().flatten() {
                     if let Some(tracker) = &self.mem_tracker {
-                        tracker.consume(answer.1);
+                        let _ = tracker.consume(answer.1);
                     }
                 }
                 results.extend(answers);
@@ -726,7 +726,7 @@ impl tidb_txnkv::Response for TiDbMemCopResponse {
             // Go `copIterator.Next`'s `memTrackerConsumeResp`.
             Some(Ok((subset, mem_size))) => {
                 if let Some(tracker) = &self.mem_tracker {
-                    tracker.consume(-mem_size);
+                    let _ = tracker.consume(-mem_size);
                 }
                 Ok(Some(subset))
             }
@@ -741,7 +741,7 @@ impl tidb_txnkv::Response for TiDbMemCopResponse {
         // The responses never taken leave the tracker with the iterator.
         for (_, mem_size) in self.results.take().into_iter().flatten().flatten() {
             if let Some(tracker) = &self.mem_tracker {
-                tracker.consume(-mem_size);
+                let _ = tracker.consume(-mem_size);
             }
         }
         self.results = Some(std::collections::VecDeque::new());

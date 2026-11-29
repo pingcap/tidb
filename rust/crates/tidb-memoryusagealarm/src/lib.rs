@@ -1073,7 +1073,7 @@ mod tests {
         let mut process_info_list = Vec::with_capacity(size);
         for i in 0..size {
             let tracker = Tracker::new(0, 0);
-            tracker.consume(mem_consume_list[i]);
+            let _ = tracker.consume(mem_consume_list[i]);
             let process_info = ProcessInfo {
                 time: start_time_list[i],
                 mem_tracker: Some(tracker),

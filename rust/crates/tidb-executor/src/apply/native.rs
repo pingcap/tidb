@@ -399,7 +399,7 @@ impl Executor for NestedLoopApplyExec {
         self.inner_selected.clear();
         self.inner_list_tracker.detach();
         self.cache_tracker.detach();
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.outer.close()
     }
     fn schema(&self) -> &Schema {

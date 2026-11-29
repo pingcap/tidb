@@ -8554,6 +8554,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-exeerrors",
  "tidb-fastrand",
  "tidb-intest",
  "tidb-jemalloc",

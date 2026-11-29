@@ -460,7 +460,7 @@ where
         let (delta, inserted) = self.map.set_ext(key, value);
         if delta != 0 {
             if let Some(tracker) = &self.tracker {
-                tracker.consume(delta);
+                let _ = tracker.consume(delta);
                 return (0, inserted);
             }
         }

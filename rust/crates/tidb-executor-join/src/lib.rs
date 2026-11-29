@@ -343,7 +343,7 @@ impl HashTableContext {
                 ))
             })
             .collect();
-        self.memory_tracker.consume(hash_bytes.iter().sum());
+        self.memory_tracker.consume(hash_bytes.iter().sum())?;
         if spill.action.is_spill_needed() {
             let mut tables: Vec<_> = self.row_tables.iter_mut().map(Vec::as_mut_slice).collect();
             spill.spill_rows(&mut tables, Some(&hash_bytes), false)?;
@@ -356,7 +356,7 @@ impl HashTableContext {
                         .iter()
                         .filter(|&&spilled| spilled)
                         .count() as i64,
-            );
+            )?;
         }
         spill.action.set_can_spill(false);
         Ok(self.merge_row_tables_alloc(partition_number, false))
@@ -380,7 +380,7 @@ impl HashTableContext {
         if charge_buckets {
             let (total_memory_usage, _per_partition) =
                 Self::calculate_hash_table_memory_usage(&row_tables);
-            self.memory_tracker.consume(total_memory_usage);
+            let _ = self.memory_tracker.consume(total_memory_usage);
         }
 
         for (part_idx, table) in row_tables.into_iter().enumerate() {
@@ -486,7 +486,7 @@ impl HashJoinCtxV2 {
         );
         let memory_usage = context.get_all_memory_usage_in_hash_table();
         context.clear_hash_table();
-        context.memory_tracker.consume(-memory_usage);
+        let _ = context.memory_tracker.consume(-memory_usage);
     }
 
     /// Go `initMaxSpillRound`: how many re-partition rounds it takes for the

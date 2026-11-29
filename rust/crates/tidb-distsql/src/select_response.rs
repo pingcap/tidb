@@ -934,7 +934,7 @@ impl SelectResponseIter {
     /// ended.
     fn release_response_memory(&mut self) {
         if let Some((tracker, charged)) = self.memory_tracker.as_mut() {
-            tracker.consume(-*charged);
+            let _ = tracker.consume(-*charged);
             *charged = 0;
         }
     }
@@ -1079,7 +1079,7 @@ impl SelectResponseIter {
         // Go `fetchResp`: release the previous response, charge this one.
         if let Some((tracker, charged)) = self.memory_tracker.as_mut() {
             let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-            tracker.consume(size - *charged);
+            let _ = tracker.consume(size - *charged);
             *charged = size;
         }
         let response = decode_select_response(bytes)

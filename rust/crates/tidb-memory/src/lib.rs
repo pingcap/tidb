@@ -26,6 +26,8 @@ mod mem_state_recorder;
 mod pool;
 mod process;
 mod tracker;
+mod kill_stop;
+pub use kill_stop::KillStop;
 
 mod global_analyze;
 pub mod gctuner;

@@ -534,12 +534,12 @@ impl MergeInnerGroup {
             .rows
             .add(chunk)
             .map_err(|error| ExecError::SpillFailed(error.to_string()));
-        tracker.consume(-chunk_bytes);
+        tracker.consume(-chunk_bytes)?;
         self.flushed = true;
         result?;
         side.chunk = self.rows.alloc_chunk();
         side.chunk_bytes = side.chunk.memory_usage();
-        tracker.consume(side.chunk_bytes);
+        tracker.consume(side.chunk_bytes)?;
         Ok(())
     }
 
@@ -1154,7 +1154,7 @@ fn index_task_probes<C: Columns>(
             let mut probe: Vec<Datum> = plan.probe_keys.iter().map(|at| hash_key[*at].clone()).collect();
             if row_idx == 0 {
                 if let Some(inner_worker) = &inner_worker {
-                    inner_worker.0.consume(tidb_datatype::estimated_mem_usage(&probe, num_rows));
+                    inner_worker.0.consume(tidb_datatype::estimated_mem_usage(&probe, num_rows))?;
                 }
             }
             let key = tidb_codec::encode_key(&hash_key).map_err(|_| {
@@ -1270,7 +1270,7 @@ struct TrackerCharge {
 
 impl TrackerCharge {
     fn new(tracker: &Arc<Tracker>, bytes: i64) -> Self {
-        tracker.consume(bytes);
+        let _ = tracker.consume(bytes);
         Self {
             tracker: Arc::clone(tracker),
             bytes,
@@ -1280,7 +1280,7 @@ impl TrackerCharge {
 
 impl Drop for TrackerCharge {
     fn drop(&mut self) {
-        self.tracker.consume(-self.bytes);
+        let _ = self.tracker.consume(-self.bytes);
     }
 }
 
@@ -1300,7 +1300,7 @@ impl InnerWorkerTracker {
 
 impl Drop for InnerWorkerTracker {
     fn drop(&mut self) {
-        self.0.consume(-self.0.bytes_consumed());
+        let _ = self.0.consume(-self.0.bytes_consumed());
         self.0.detach();
     }
 }
@@ -1317,7 +1317,7 @@ struct PreparedIndexInner {
 impl PreparedIndexInner {
     fn account(&mut self, memory: &StatementMemory) -> Result<(), ExecError> {
         let bytes = self.rows.mem_tracker().bytes_consumed();
-        self.tracker.consume(bytes - self.bytes);
+        self.tracker.consume(bytes - self.bytes)?;
         self.bytes = bytes;
         memory.check().map_err(ExecError::from)
     }
@@ -1338,7 +1338,7 @@ impl PreparedIndexInner {
 
 impl Drop for PreparedIndexInner {
     fn drop(&mut self) {
-        self.tracker.consume(-self.bytes);
+        let _ = self.tracker.consume(-self.bytes);
     }
 }
 
@@ -1958,7 +1958,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 bytes += row_bytes(&row);
                 rows.push(row);
             }
-            tracker.consume(bytes);
+            tracker.consume(bytes)?;
             memory.check().map_err(ExecError::from)?;
         }
         Ok(rows)
@@ -2195,7 +2195,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             }
             let result = child.next(&mut side.chunk);
             let current_bytes = side.chunk.memory_usage();
-            tracker.consume(current_bytes - side.chunk_bytes);
+            tracker.consume(current_bytes - side.chunk_bytes)?;
             side.chunk_bytes = current_bytes;
             result?;
             memory.check().map_err(ExecError::from)?;
@@ -2242,7 +2242,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 }
                 let result = child.next(&mut side.chunk);
                 let current_bytes = side.chunk.memory_usage();
-                tracker.consume(current_bytes - side.chunk_bytes);
+                tracker.consume(current_bytes - side.chunk_bytes)?;
                 side.chunk_bytes = current_bytes;
                 result?;
                 memory.check().map_err(ExecError::from)?;
@@ -2458,7 +2458,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             } => *outer_index == outer.end,
         };
         if done {
-            self.tracker.consume(-pending.retained_bytes());
+            self.tracker.consume(-pending.retained_bytes())?;
         }
         let state = self.merge_state.as_mut().expect("merge state exists");
         state.inner_group = Some(inner);
@@ -2514,7 +2514,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 inner_group: Some(inner_group),
                 pending: None,
             });
-            self.tracker.consume(input_bytes);
+            self.tracker.consume(input_bytes)?;
             self.memory.check().map_err(ExecError::from)?;
         }
         let tracker = Arc::clone(&self.tracker);
@@ -4041,7 +4041,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             // `BytesConsumed` charged to the join's tracker before the put.
             if track_matches {
                 let bytes = go_concurrent_bitmap_bytes(chunk.num_rows());
-                self.tracker.consume(bytes);
+                self.tracker.consume(bytes)?;
                 self.matched_status_bytes += bytes;
             }
             // The container's own tracker accounts the chunk as it lands,
@@ -5345,7 +5345,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.parallel_probe = None;
         self.build_spilled = false;
         self.spilled_bytes = 0;
-        self.tracker.consume(-std::mem::take(&mut self.matched_status_bytes));
+        let _ = self.tracker.consume(-std::mem::take(&mut self.matched_status_bytes));
         self.merge_state = None;
         self.condition_evals.set(0);
     }
@@ -5385,10 +5385,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for JoinExec<C> {
             }
         }
         if let Some(mut state) = self.merge_state.take() {
-            self.tracker.consume(-state.left.chunk_bytes);
-            self.tracker.consume(-state.right.chunk_bytes);
+            self.tracker.consume(-state.left.chunk_bytes)?;
+            self.tracker.consume(-state.right.chunk_bytes)?;
             if let Some(pending) = state.pending.take() {
-                self.tracker.consume(-pending.retained_bytes());
+                self.tracker.consume(-pending.retained_bytes())?;
             }
             if let Some(inner) = state.inner_group.as_mut() {
                 self.build_spilled |= inner.rows.already_spilled();

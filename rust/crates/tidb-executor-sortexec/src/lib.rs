@@ -517,7 +517,7 @@ where
         let mut released = false;
         let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
             parallel_sort::spill_impl(&sort, merged, &mut sorted_rows_in_disk, || {
-                tracker.consume(-memory_usage);
+                let _ = tracker.consume(-memory_usage);
                 released = true;
             })
         });
@@ -648,7 +648,7 @@ where
         // Go `SortExec.Open`: `e.memTracker.ReplaceBytesUsed(0)` -- a re-opened
         // sort (an Apply's inner side re-runs per outer row) must not keep
         // charging for rows it has just dropped.
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.need_spill.store(false, SeqCst);
         // Go `Open`: `e.IsUnparallel = false`.
         self.is_unparallel = false;
@@ -700,7 +700,7 @@ where
         }
         self.parallel_helper = None;
         self.parallel_in_memory = false;
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.child.close()
     }
 

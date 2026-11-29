@@ -243,11 +243,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let (group_set, set_size) = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
         self.group_set = group_set;
         self.partial_result_map = new_agg_partial_result_mapper();
-        self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size);
+        let _ = self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size);
         self.group_key_buffer = GroupKeys::new();
         let child_result = self.stmt_child().new_chunk();
         self.child_result = child_result;
-        self.mem_tracker.consume(self.child_result.memory_usage());
+        let _ = self.mem_tracker.consume(self.child_result.memory_usage());
 
         self.offset_of_spilled_chks = 0;
         self.num_of_spilled_chks = 0;
@@ -366,13 +366,13 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             };
             worker.partial_result_num_in_row = worker.base.get_partial_result_slice_len_consider_byte_align();
             // There is a bucket in each empty mapper.
-            self.mem_tracker.consume(sz);
+            self.mem_tracker.consume(sz)?;
             let input = HashAggInput { chk: Chunk::new(&self.child_field_types, 0, max_chunk_size), give_back_ch: sender.clone() };
             mem_usage += input.chk.memory_usage();
             input_sender.send(input).expect("inputCh holds one input per partial worker");
             partial_workers.push(worker);
         }
-        self.mem_tracker.consume(mem_usage);
+        self.mem_tracker.consume(mem_usage)?;
 
         let mut final_workers = Vec::with_capacity(final_concurrency);
         for (_, receiver) in &partial_output {
@@ -380,7 +380,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             base.stats = self.stats.as_ref().map(|stats| stats.final_worker());
             let partial_result_map = new_agg_partial_result_mapper();
             // There is a bucket in the empty mapper.
-            self.mem_tracker.consume(partial_result_map.bytes() as i64);
+            self.mem_tracker.consume(partial_result_map.bytes() as i64)?;
             let (holder_sender, holder_receiver) = bounded(1);
             holder_sender.send(Chunk::new(self.meta.ret_field_types(), 0, max_chunk_size)).expect("an empty holder channel");
             final_workers.push(HashAggFinalWorker {
@@ -497,19 +497,19 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     let result = fetcher_child.get_mut().next(&mut input.chk);
                     if let Err(error) = result {
                         let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
-                        mem_tracker.consume(-m_size);
+                        let _ = mem_tracker.consume(-m_size);
                         break;
                     }
                     if input.chk.num_rows() == 0 {
-                        mem_tracker.consume(-m_size);
+                        let _ = mem_tracker.consume(-m_size);
                         break;
                     }
-                    mem_tracker.consume(input.chk.memory_usage() - m_size);
+                    let _ = mem_tracker.consume(input.chk.memory_usage() - m_size);
                     inflight_chunk_sync.add();
                     let _ = input.give_back_ch.send(Some(input.chk));
                     // Go `spillIfNeed`.
                     if spill_helper.check_error() {
-                        mem_tracker.consume(-m_size);
+                        let _ = mem_tracker.consume(-m_size);
                         break;
                     }
                     if spill_helper.check_need_spill() {
@@ -560,7 +560,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             tidb_goruntime::goroutine::spawn(move || {
                 wait_group.wait();
                 while let Ok(input) = input_ch.try_recv() {
-                    mem_tracker.consume(-input.chk.memory_usage());
+                    let _ = mem_tracker.consume(-input.chk.memory_usage());
                 }
                 if let Some(stats) = stats {
                     stats.add_partial_wall_time(partial_start);
@@ -659,7 +659,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             if self.group_set.is_empty() && self.group_by_items.is_empty() {
                 // No group by and no data: one empty group (`select
                 // count(c) from t` answers [0]).
-                self.mem_tracker.consume(self.group_set.insert(GoString::default()));
+                self.mem_tracker.consume(self.group_set.insert(GoString::default()))?;
                 self.group_keys.push(GoString::default());
             }
             self.prepared = true;
@@ -678,7 +678,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         // No data spills again: every row is processed.
         self.executed = self.num_of_spilled_chks == num_chunks;
         self.num_of_spilled_chks = num_chunks;
-        self.mem_tracker.replace_bytes_used(set_size);
+        let _ = self.mem_tracker.replace_bytes_used(set_size);
         self.in_spill_mode.store(false, SeqCst);
     }
 
@@ -699,7 +699,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         loop {
             let m_size = self.child_result.memory_usage();
             self.get_next_chunk()?;
-            self.mem_tracker.consume(self.child_result.memory_usage() - m_size);
+            self.mem_tracker.consume(self.child_result.memory_usage() - m_size)?;
 
             // No more data.
             if self.child_result.num_rows() == 0 {
@@ -735,7 +735,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 self.child_result.set_sel(Some(sel));
                 self.spill_unprocessed_data(is_full_chk)?;
             }
-            self.mem_tracker.consume(all_mem_delta);
+            self.mem_tracker.consume(all_mem_delta)?;
         }
     }
 
@@ -790,9 +790,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let delta_bytes = self.partial_result_map.set(group_key.clone(), partial_results);
         all_mem_delta += group_key.len() as i64;
         if delta_bytes > 0 {
-            self.mem_tracker.consume(delta_bytes);
+            let _ = self.mem_tracker.consume(delta_bytes);
         }
-        self.mem_tracker.consume(all_mem_delta);
+        let _ = self.mem_tracker.consume(all_mem_delta);
     }
 }
 
@@ -822,7 +822,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
             self.group_set = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0;
             self.partial_result_map = new_agg_partial_result_mapper();
             self.group_keys.clear();
-            self.mem_tracker.replace_bytes_used(0);
+            self.mem_tracker.replace_bytes_used(0)?;
             if let Some(data_in_disk) = self.data_in_disk.as_mut() {
                 data_in_disk.close();
             }
@@ -845,7 +845,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
                 }
             }
             self.executed = false;
-            self.mem_tracker.replace_bytes_used(0);
+            self.mem_tracker.replace_bytes_used(0)?;
             self.parallel_exec_valid = false;
             if let Some(action) = self.parallel_agg_spill_action.take() {
                 action.set_finished();

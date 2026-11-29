@@ -654,7 +654,7 @@ impl MergeProcessMemory {
     }
 
     fn consume(&self, bytes: i64) -> Result<(), ExecError> {
-        self.tracker.consume(bytes);
+        self.tracker.consume(bytes)?;
         self.memory.check().map_err(ExecError::from)
     }
 }
@@ -687,7 +687,7 @@ impl MergeReaderMemory {
     /// `defer w.memTracker.Consume(-memUsage)` evaluates `memUsage` when the
     /// defer is registered, still zero, so the charge is never released.
     pub(crate) fn consume_chunk(&self, bytes: i64) -> Result<(), ExecError> {
-        self.tracker.consume(bytes);
+        self.tracker.consume(bytes)?;
         self.memory.check().map_err(ExecError::from)
     }
 }

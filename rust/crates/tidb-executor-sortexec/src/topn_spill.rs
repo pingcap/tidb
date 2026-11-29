@@ -320,9 +320,9 @@ mod tests {
     fn topn_requests_spill_at_exact_tenth_of_quota() {
         let quota = 100_i64;
         let topn_tracker = Tracker::new(1, -1);
-        topn_tracker.replace_bytes_used(quota / 10);
+        let _ = topn_tracker.replace_bytes_used(quota / 10);
         let triggered_tracker = Tracker::new(2, quota);
-        triggered_tracker.replace_bytes_used(quota);
+        let _ = triggered_tracker.replace_bytes_used(quota);
         let (action, need_spill) = TopNSpillAction::new(&topn_tracker);
 
         action.action(&triggered_tracker);

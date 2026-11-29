@@ -97,7 +97,7 @@ impl PartialWorkerSpillState {
         let result = self.spill_data_to_disk_impl(agg_funcs, spill_helper);
         // Clear the mappers: as many fresh ones as there were.
         self.partial_results_map = (0..n).map(|_| new_agg_partial_result_mapper()).collect();
-        mem_tracker.consume(-self.partial_results_map_mem);
+        mem_tracker.consume(-self.partial_results_map_mem)?;
         self.partial_results_map_mem = 0;
         result
     }
@@ -242,7 +242,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             self.inflight_chunk_sync.done();
         }
         recover_hash_agg(&global_output_ch, || self.finalize_worker_process(need_shuffle, has_error));
-        self.base.mem_tracker.consume(-self.chk.memory_usage());
+        let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
         self.base.update_worker_time(start);
     }
 
@@ -274,12 +274,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             all_mem_delta += key_len;
             if delta > 0 {
                 state.partial_results_map_mem += delta;
-                self.base.mem_tracker.consume(delta);
+                let _ = self.base.mem_tracker.consume(delta);
             }
             located.push((final_worker_idx, key));
         }
         state.partial_results_map_mem += all_mem_delta;
-        self.base.mem_tracker.consume(all_mem_delta);
+        let _ = self.base.mem_tracker.consume(all_mem_delta);
         located
     }
 
@@ -287,7 +287,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     fn update_partial_result(&mut self, chk: &Chunk) -> Result<(), ExecError> {
         let mem_size = get_group_key_mem_usage(&self.group_key_buf);
         let result = get_group_key(&*self.ctx, chk, &mut self.group_key_buf, &self.group_by_items);
-        self.base.mem_tracker.consume(get_group_key_mem_usage(&self.group_key_buf) - mem_size);
+        self.base.mem_tracker.consume(get_group_key_mem_usage(&self.group_key_buf) - mem_size)?;
         result?;
 
         let state = Arc::clone(&self.state);
@@ -302,7 +302,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
                 all_mem_delta += af.update_partial_result(&*self.ctx, &rows, partial_result)?;
             }
         }
-        self.base.mem_tracker.consume(all_mem_delta);
+        self.base.mem_tracker.consume(all_mem_delta)?;
         state.partial_results_map_mem += all_mem_delta;
         Ok(())
     }

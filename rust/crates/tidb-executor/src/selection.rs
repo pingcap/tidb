@@ -152,7 +152,7 @@ impl<C: Columns> SelectionExec<C> {
     fn release_child_chunk(&mut self) {
         self.child_chunk = None;
         self.selected.clear();
-        self.tracker.replace_bytes_used(0);
+        let _ = self.tracker.replace_bytes_used(0);
     }
 }
 
@@ -263,7 +263,7 @@ impl<C: Columns + Send> SelectionExec<C> {
     pub(crate) fn open_self(&mut self) -> Result<(), ExecError> {
         self.release_child_chunk();
         let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage());
+        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
         self.child_chunk = Some(child_chunk);
         self.input_row = 0;
         self.selected.clear();
@@ -285,7 +285,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
         self.release_child_chunk();
         self.child.open()?;
         let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage());
+        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
         self.child_chunk = Some(child_chunk);
         self.input_row = 0;
         self.selected.clear();
@@ -321,7 +321,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
                     .expect("selection child chunk exists while open");
                 let before = child_chunk.memory_usage();
                 let result = self.child.next(child_chunk);
-                self.tracker.consume(child_chunk.memory_usage() - before);
+                self.tracker.consume(child_chunk.memory_usage() - before)?;
                 result?;
                 self.memory.check()?;
                 if child_chunk.num_rows() == 0 {
@@ -360,7 +360,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
                 .expect("selection child chunk exists while open");
             let before = child_chunk.memory_usage();
             let result = self.child.next(child_chunk);
-            self.tracker.consume(child_chunk.memory_usage() - before);
+            self.tracker.consume(child_chunk.memory_usage() - before)?;
             result?;
             self.memory.check()?;
             self.input_row = 0;

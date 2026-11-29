@@ -201,7 +201,7 @@ impl HashJoinV2Exec {
             *table = None;
         }
         let tracker = &self.hash_table_context.memory_tracker;
-        tracker.consume(-tracker.bytes_consumed());
+        let _ = tracker.consume(-tracker.bytes_consumed());
     }
 
     fn split_build_chunks(

@@ -916,7 +916,7 @@ impl IndexLookUpExecutor {
         // Go: release the memory usage of the last task before handling a
         // new one.
         if let Some(curr) = &self.result_curr {
-            curr.rows.mem_tracker.consume(-curr.rows.mem_usage);
+            curr.rows.mem_tracker.consume(-curr.rows.mem_usage)?;
         }
         // Go `getResultTask`'s `NextWaitIndexScan` / `NextWaitTableLookUpResp`.
         if let Some(stats) = self.shared.stats.as_ref() {
@@ -1518,7 +1518,7 @@ impl IndexWorker {
             return;
         }
         self.pending_handles_mem_usage += usage;
-        self.mem_tracker.consume(usage);
+        let _ = self.mem_tracker.consume(usage);
     }
 
     /// Go `releasePendingHandlesMemory`.
@@ -1529,13 +1529,13 @@ impl IndexWorker {
         let usage: i64 = handles.iter().map(|handle| SIZEOF_INTERFACE as i64 + handle.mem_usage() as i64).sum();
         let usage = usage.min(self.pending_handles_mem_usage);
         self.pending_handles_mem_usage -= usage;
-        self.mem_tracker.consume(-usage);
+        let _ = self.mem_tracker.consume(-usage);
     }
 
     /// Go `releasePendingHandles`.
     fn release_pending_handles(&mut self) {
         if self.pending_handles_mem_usage > 0 {
-            self.mem_tracker.consume(-self.pending_handles_mem_usage);
+            let _ = self.mem_tracker.consume(-self.pending_handles_mem_usage);
         }
         self.pending_handles = Vec::new();
         self.pending_handles_mem_usage = 0;
@@ -1754,7 +1754,7 @@ fn execute_table_task(
         + reader.mem_usage()
         + handles.iter().map(Handle::mem_usage).sum::<u64>() as i64
         + index_order.as_ref().map_or(0, tidb_txnkv::HandleMap::mem_usage);
-    mem_tracker.consume(mem_usage);
+    mem_tracker.consume(mem_usage)?;
     let mut chunks = Vec::new();
     let mut order = Vec::new();
     // Go `task.rows = make([]chunk.Row, 0, handleCnt)`.
@@ -1778,7 +1778,7 @@ fn execute_table_task(
         // Go: each filled chunk's `MemoryUsage`.
         let chunk_usage = chk.memory_usage();
         mem_usage += chunk_usage;
-        mem_tracker.consume(chunk_usage);
+        mem_tracker.consume(chunk_usage)?;
         let index = chunks.len();
         order.extend((0..chk.num_rows()).map(|row| (index, row)));
         rows_cap = go_append_cap(order.len(), rows_cap, SIZEOF_CHUNK_ROW);
@@ -1787,7 +1787,7 @@ fn execute_table_task(
     let _ = reader.close();
     let rows_usage = (rows_cap * SIZEOF_CHUNK_ROW) as i64;
     mem_usage += rows_usage;
-    mem_tracker.consume(rows_usage);
+    mem_tracker.consume(rows_usage)?;
     // Go `executeTask`: a handle the table did not answer is a lookup
     // inconsistency (`consistency.Reporter.ReportLookupInconsistent`).
     let handle_cnt = handles.len();
@@ -1809,7 +1809,7 @@ fn execute_table_task(
         // Go `task.rowIdx = make([]int, 0, len(task.rows))`.
         let row_idx_usage = (order.len() * SIZEOF_INT) as i64;
         mem_usage += row_idx_usage;
-        mem_tracker.consume(row_idx_usage);
+        mem_tracker.consume(row_idx_usage)?;
         // Go `sort.Sort(task)` by each row's index position.
         let mut keyed = Vec::with_capacity(order.len());
         for (chunk, row) in order {

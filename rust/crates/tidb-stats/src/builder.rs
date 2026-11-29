@@ -182,7 +182,7 @@ impl BuilderMemoryBuffer {
     /// Accounts one temporary allocation in both buffers.
     pub fn account_temporary(&mut self, bytes: i64) {
         if let Some(tracker) = &self.tracker {
-            tracker.buffered_consume(&mut self.buffered_mem_size, bytes);
+            let _ = tracker.buffered_consume(&mut self.buffered_mem_size, bytes);
             tracker.buffered_release(&mut self.buffered_release_size, bytes);
         }
     }
@@ -202,7 +202,7 @@ impl BuilderMemoryBuffer {
     /// Runs the deferred final flush now.
     pub fn flush(&mut self) {
         if let Some(tracker) = &self.tracker {
-            tracker.consume(self.buffered_mem_size);
+            let _ = tracker.consume(self.buffered_mem_size);
             self.buffered_mem_size = 0;
             tracker.release(self.buffered_release_size);
             self.buffered_release_size = 0;

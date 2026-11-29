@@ -68,7 +68,7 @@ impl IndexJoinRangeEnv<'_> {
     /// len(ranges)))`.
     fn consume_ranges(&self, low_val: &[tidb_datatype::Datum], ranges: usize) {
         if let Some(tracker) = self.mem_tracker {
-            tracker.consume(2 * tidb_datatype::estimated_mem_usage(low_val, ranges));
+            let _ = tracker.consume(2 * tidb_datatype::estimated_mem_usage(low_val, ranges));
         }
     }
 

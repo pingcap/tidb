@@ -71,36 +71,7 @@ use tidb_vardef::OomAction;
 
 
 
-/// Why [`StatementMemory::check`] stops a statement: the two outcomes of
-/// Go `SQLKiller.HandleSignal` this layer tells apart.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KillStop {
-    /// `QueryMemoryExceeded`: `exeerrors.ErrMemoryExceedForQuery` (8175)
-    /// for the connection Go's message names (`...try again.[conn=%d]`).
-    MemoryExceedForQuery {
-        /// The killer's connection id.
-        conn_id: u64,
-    },
-    /// Any other pending kill signal, as the error the killer yields.
-    Killed(tidb_mysql::errors::SqlError),
-}
-
-impl KillStop {
-    /// The statement error this stop reports: Go `SQLKiller.HandleSignal`'s
-    /// error, `exeerrors.ErrMemoryExceedForQuery` rendered from the ported
-    /// catalog for a memory kill.
-    #[must_use]
-    pub fn to_mysql_error(self) -> tidb_terror::MysqlError {
-        match self {
-            // Go `sqlkiller`: `exeerrors.ErrMemoryExceedForQuery.GenWithStackByArgs(connID)`.
-            KillStop::MemoryExceedForQuery { conn_id } => tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_MEMORY_EXCEED_FOR_QUERY
-                    .gen_with_stack_by_args(&[conn_id.into()]),
-            ),
-            KillStop::Killed(error) => tidb_terror::MysqlError::from_sql_error(error),
-        }
-    }
-}
+pub use tidb_memory::KillStop;
 
 /// Go `PanicOnExceed` in everything but its panic: it sends
 /// `QueryMemoryExceeded` to a killer, once, and logs the overrun.
@@ -562,7 +533,7 @@ impl tidb_txnkv::MppContext for StatementMemory {
     }
 
     fn consume(&self, bytes: i64) {
-        self.stmt_tracker().consume(bytes);
+        let _ = self.stmt_tracker().consume(bytes);
     }
 }
 
@@ -779,16 +750,7 @@ impl StatementMemory {
     /// An accounting operator calls this immediately after each `Consume`.
     /// Under `LOG` it can never fail, which is exactly the captured behavior.
     pub fn check(&self) -> Result<(), KillStop> {
-        match self.killer.get_kill_signal() {
-            KillSignal::QueryMemoryExceeded => Err(KillStop::MemoryExceedForQuery {
-                conn_id: self.killer.conn_id.load(SeqCst),
-            }),
-            KillSignal::UnspecifiedKillSignal => Ok(()),
-            _ => self
-                .killer
-                .handle_signal()
-                .map_or(Ok(()), |error| Err(KillStop::Killed(error.to_sql_error()))),
-        }
+        KillStop::from_killer(&self.killer).map_or(Ok(()), Err)
     }
 
 
@@ -894,11 +856,11 @@ impl WriteMemory {
     /// `Close` defers with `0`: what it still holds is released, and its
     /// `MaxConsumed` is kept for EXPLAIN ANALYZE.
     pub fn replace_bytes_used(&self, bytes: i64) {
-        self.tracker.replace_bytes_used(bytes);
+        let _ = self.tracker.replace_bytes_used(bytes);
     }
 
     fn consume(&self, bytes: i64) {
-        self.tracker.consume(bytes);
+        let _ = self.tracker.consume(bytes);
     }
 }
 

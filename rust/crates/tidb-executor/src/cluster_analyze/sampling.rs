@@ -1189,7 +1189,7 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
                         let old_root_size = root.go_mem_size();
                         let collector_size = collector.go_mem_size();
                         root.merge(collector);
-                        mem_tracker.consume(root.go_mem_size() - old_root_size - collector_size);
+                        let _ = mem_tracker.consume(root.go_mem_size() - old_root_size - collector_size);
                     }
                     Err(error) => err = Some(error),
                 }
@@ -1236,7 +1236,7 @@ fn read_data_and_send_task<R: tidb_distsql::query_runtime::QueryResponse>(
             return Ok(());
         };
         let data_size = data.capacity() as i64;
-        mem_tracker.consume(data_size);
+        let _ = mem_tracker.consume(data_size);
         if merge_task_tx.send(data).is_err() {
             mem_tracker.release(data_size);
             return Ok(());
@@ -1279,7 +1279,7 @@ fn sub_merge_worker(
             }
         };
         let inflight_resp_size = response.encoded_len() as i64;
-        mem_tracker.consume(inflight_resp_size);
+        let _ = mem_tracker.consume(inflight_resp_size);
         let release_inflight = || mem_tracker.release(inflight_data_size + inflight_resp_size);
         let Some(raw) = response.row_collector else {
             release_inflight();

@@ -1396,7 +1396,7 @@ fn build_mem_table(
     });
     let record_memory_consume = move |rows: &[Vec<tidb_datatype::Datum>]| {
         if let Some(tracker) = &memory {
-            tracker.consume(rows.iter().map(|row| tidb_datatype::estimated_mem_usage(row, 1)).sum());
+            let _ = tracker.consume(rows.iter().map(|row| tidb_datatype::estimated_mem_usage(row, 1)).sum());
         }
     };
     Ok(match table.rows() {

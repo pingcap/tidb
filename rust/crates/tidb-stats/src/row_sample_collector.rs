@@ -640,7 +640,7 @@ impl RowSampleCollector {
                 go_mem_size: source_size,
             });
         }
-        mem_tracker.consume(self.go_mem_size - original_size - source_size);
+        let _ = mem_tracker.consume(self.go_mem_size - original_size - source_size);
     }
 
     fn restore_proto(
@@ -873,14 +873,14 @@ fn restore_proto_facts<B: AsRef<[u8]>>(
     let mut size = proto_mandatory_memory(proto);
     let mut buffered = 0;
     if !proto.samples.is_empty() {
-        mem_tracker.consume(size);
+        let _ = mem_tracker.consume(size);
     }
     for sample in &proto.samples {
         let payload = proto_row_payload(&sample.row);
-        mem_tracker.buffered_consume(&mut buffered, payload);
+        let _ = mem_tracker.buffered_consume(&mut buffered, payload);
         size = size.wrapping_add(payload);
     }
-    mem_tracker.consume(buffered);
+    let _ = mem_tracker.consume(buffered);
     (sketches, size)
 }
 

@@ -184,7 +184,7 @@ impl ApplyWorker {
             let rows = self.inner_list.as_ref().unwrap();
             let cache = lock(cache);
             cache.set_shared(key, rows.clone(), rows.list.mem_tracker().bytes_consumed());
-            e.cache_tracker.replace_bytes_used(cache.memory_consumed());
+            e.cache_tracker.replace_bytes_used(cache.memory_consumed())?;
         }
         e.memory.check().map_err(ExecError::from)
     }
