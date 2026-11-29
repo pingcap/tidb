@@ -8546,6 +8546,7 @@ dependencies = [
 name = "tidb-memory"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "crossbeam-channel",
  "libproc",
  "parking_lot",

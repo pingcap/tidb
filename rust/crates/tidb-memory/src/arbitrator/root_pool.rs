@@ -239,7 +239,7 @@ impl MemArbitrator {
     }
 
     fn warn_kill_cancel(&self, entry: &Arc<RootPoolEntry>, ctx_reclaim: i64, reason: &str) {
-        let actions = self.actions.lock().unwrap().clone();
+        let actions = self.actions.load_full();
         (actions.warn)(&format!(
             "{reason}: uid={} name={} reclaimed={}",
             entry.pool.uid(),
@@ -252,13 +252,14 @@ impl MemArbitrator {
 
     pub(crate) fn add_under_kill(
         &self,
+        round: &mut ExecMuState,
         entry: &Arc<RootPoolEntry>,
         memory_used: i64,
         start_time: SystemTime,
     ) {
         let mut st = entry.arbitrator_mu.lock().unwrap();
         if !st.under_kill.start {
-            self.under_kill.lock().unwrap().add(entry);
+            round.under_kill.add(entry);
             st.under_kill = EntryKillCancelCtx {
                 start: true,
                 start_time,
@@ -270,13 +271,14 @@ impl MemArbitrator {
 
     pub(crate) fn add_under_cancel(
         &self,
+        round: &mut ExecMuState,
         entry: &Arc<RootPoolEntry>,
         memory_used: i64,
         start_time: SystemTime,
     ) {
         let mut st = entry.arbitrator_mu.lock().unwrap();
         if !st.under_cancel.start {
-            self.under_cancel.lock().unwrap().add(entry);
+            round.under_cancel.add(entry);
             st.under_cancel = EntryKillCancelCtx {
                 start: true,
                 start_time,
@@ -286,7 +288,7 @@ impl MemArbitrator {
         }
     }
 
-    pub(crate) fn delete_under_kill(&self, entry: &Arc<RootPoolEntry>) {
+    pub(crate) fn delete_under_kill(&self, round: &mut ExecMuState, entry: &Arc<RootPoolEntry>) {
         let reclaim = {
             let mut st = entry.arbitrator_mu.lock().unwrap();
             if !st.under_kill.start {
@@ -295,16 +297,16 @@ impl MemArbitrator {
             st.under_kill.start = false;
             st.under_kill.reclaim
         };
-        self.under_kill.lock().unwrap().delete(entry);
+        round.under_kill.delete(entry);
         self.warn_kill_cancel(entry, reclaim, "Finish to `KILL` root pool");
     }
 
-    pub(crate) fn delete_under_cancel(&self, entry: &Arc<RootPoolEntry>) {
+    pub(crate) fn delete_under_cancel(&self, round: &mut ExecMuState, entry: &Arc<RootPoolEntry>) {
         let mut st = entry.arbitrator_mu.lock().unwrap();
         if st.under_cancel.start {
             st.under_cancel.start = false;
             drop(st);
-            self.under_cancel.lock().unwrap().delete(entry);
+            round.under_cancel.delete(entry);
         }
     }
 }

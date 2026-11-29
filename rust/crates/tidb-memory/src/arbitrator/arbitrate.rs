@@ -45,30 +45,23 @@ impl MemArbitrator {
     /// Go `doReclaimMemByPriority`.
     pub(crate) fn do_reclaim_mem_by_priority(
         &self,
+        round: &mut ExecMuState,
         target: &Arc<RootPoolEntry>,
         remain_bytes: i64,
     ) {
         let mut under_reclaim = 0i64;
 
         // Check pool entries already under cancel.
-        if self.under_cancel.lock().unwrap().num > 0 {
+        if round.under_cancel.num > 0 {
             let now = self.inner_time();
-            let entries: Vec<Arc<RootPoolEntry>> = self
-                .under_cancel
-                .lock()
-                .unwrap()
-                .entries
-                .values()
-                .cloned()
-                .collect();
-            for entry in entries {
+            for entry in round.under_cancel.entries.values() {
                 let mut st = entry.arbitrator_mu.lock().unwrap();
                 if st.under_cancel.fail {
                     continue;
                 }
                 let deadline = st.under_cancel.start_time + DEF_KILL_CANCEL_CHECK_TIMEOUT;
                 if now >= deadline {
-                    let actions = self.actions.lock().unwrap().clone();
+                    let actions = self.actions.load_full();
                     (actions.warn)(&format!(
                         "Failed to `CANCEL` root pool due to timeout: uid={} name={}",
                         entry.pool.uid(),
@@ -93,15 +86,9 @@ impl MemArbitrator {
             let mut pos = self.entry_map.max_quota_shard_index;
             while pos > self.entry_map.min_quota_shard_index_to_check {
                 pos -= 1;
-                let entries: Vec<(u64, Arc<RootPoolEntry>)> = self.entry_map.quota_shards
-                    [prio as usize][pos]
-                    .lock()
-                    .unwrap()
-                    .entries
-                    .iter()
-                    .map(|(k, v)| (*k, Arc::clone(v)))
-                    .collect();
-                for (_uid, entry) in entries {
+                let entries: Vec<Arc<RootPoolEntry>> =
+                    round.quota_shards[prio as usize][pos].entries.values().cloned().collect();
+                for entry in entries {
                     if entry.arbitrator_mu.lock().unwrap().under_cancel.start || entry.not_running()
                     {
                         continue;
@@ -115,7 +102,7 @@ impl MemArbitrator {
                             entry.wind_up(0, ArbitrateResult::Fail);
                         }
                         let quota = entry.arbitrator_mu.lock().unwrap().quota;
-                        self.add_under_cancel(&entry, quota, self.inner_time());
+                        self.add_under_cancel(round, &entry, quota, self.inner_time());
                         under_reclaim += quota;
                         if under_reclaim >= remain_bytes {
                             return;
@@ -129,12 +116,13 @@ impl MemArbitrator {
     /// Go `allocateFromPrivilegedBudget`.
     pub(crate) fn allocate_from_privileged_budget(
         &self,
+        round: &mut ExecMuState,
         target: &Arc<RootPoolEntry>,
         remain_bytes: i64,
     ) -> (bool, i64) {
         let mut ok = false;
         {
-            let mut pe = self.privileged_entry.lock().unwrap();
+            let pe = &mut round.privileged_entry;
             match pe.as_ref() {
                 Some(e) if Arc::ptr_eq(e, target) => ok = true,
                 None if target.ctx.prefer_privilege.load(SeqCst)
@@ -164,7 +152,7 @@ impl MemArbitrator {
 
     pub(crate) fn gc(&self) {
         self.mu_last_gc.store(self.mu_released.load(SeqCst), SeqCst);
-        let actions = self.actions.lock().unwrap().clone();
+        let actions = self.actions.load_full();
         if let Some(gc) = &actions.gc {
             gc();
         }
@@ -187,7 +175,7 @@ impl MemArbitrator {
     }
 
     /// Go `arbitrate`.
-    pub(crate) fn arbitrate(&self, target: &Arc<RootPoolEntry>) -> (bool, i64) {
+    pub(crate) fn arbitrate(&self, round: &mut ExecMuState, target: &Arc<RootPoolEntry>) -> (bool, i64) {
         let mut reclaimed_bytes = 0i64;
         let mut remain_bytes = target.request.quota.load(SeqCst);
 
@@ -201,8 +189,8 @@ impl MemArbitrator {
 
         {
             let mut ok = false;
-            if self.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Priority {
-                let (o, reclaimed) = self.allocate_from_privileged_budget(target, remain_bytes);
+            if self.exec_mode() == ArbitratorWorkMode::Priority {
+                let (o, reclaimed) = self.allocate_from_privileged_budget(round, target, remain_bytes);
                 ok = o;
                 reclaimed_bytes += reclaimed;
                 remain_bytes -= reclaimed;
@@ -281,11 +269,11 @@ impl MemArbitrator {
     }
 
     /// Go `doExecuteFirstTask`.
-    pub(crate) fn do_execute_first_task(&self) -> bool {
+    pub(crate) fn do_execute_first_task(&self, round: &mut ExecMuState) -> bool {
         if self.tasks.lock().unwrap().fifo_tasks.approx_empty() {
             return false;
         }
-        let Some(entry) = self.extract_first_task_entry() else {
+        let Some(entry) = self.extract_first_task_entry(round) else {
             return false;
         };
 
@@ -299,11 +287,11 @@ impl MemArbitrator {
         let mut exec = false;
         {
             let _g = entry.request.task_mu.lock().unwrap();
-            let (ok, reclaimed_bytes) = self.arbitrate(&entry);
+            let (ok, reclaimed_bytes) = self.arbitrate(round, &entry);
             if ok {
                 exec = true;
                 if self.remove_task(&entry) {
-                    if self.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Priority {
+                    if self.exec_mode() == ArbitratorWorkMode::Priority {
                         // Go reads `taskMu.fifoByPriority.priority`, which
                         // survives task removal.
                         let prio = entry
@@ -314,7 +302,7 @@ impl MemArbitrator {
                             .unwrap_or(ArbitrationPriority::Medium);
                         self.exec_metrics.task_succ_by_priority[prio as usize].fetch_add(1, SeqCst);
                     }
-                    self.entry_map.add_quota(&entry, reclaimed_bytes);
+                    self.entry_map.add_quota(round, &entry, reclaimed_bytes);
                     entry.wind_up(reclaimed_bytes, ArbitrateResult::Ok);
                 } else {
                     self.release(reclaimed_bytes);
@@ -322,7 +310,7 @@ impl MemArbitrator {
             } else {
                 self.release(reclaimed_bytes);
                 self.update_blocked_at();
-                self.do_reclaim_by_work_mode(&entry, reclaimed_bytes);
+                self.do_reclaim_by_work_mode(round, &entry, reclaimed_bytes);
             }
         }
         exec
@@ -330,7 +318,7 @@ impl MemArbitrator {
 
     /// Go `doReclaimNonBlockingTasks`.
     pub(crate) fn do_reclaim_non_blocking_tasks(&self) {
-        if self.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Standard {
+        if self.exec_mode() == ArbitratorWorkMode::Standard {
             for prio in PRIORITIES {
                 if self.task_num_by_priority(prio) != 0 {
                     let n = self.do_cancel_pending_tasks(prio, false);
@@ -344,38 +332,40 @@ impl MemArbitrator {
     }
 
     /// Go `doReclaimByWorkMode`.
-    pub(crate) fn do_reclaim_by_work_mode(&self, entry: &Arc<RootPoolEntry>, reclaimed: i64) {
+    pub(crate) fn do_reclaim_by_work_mode(
+        &self,
+        round: &mut ExecMuState,
+        entry: &Arc<RootPoolEntry>,
+        reclaimed: i64,
+    ) {
         let wait_averse = entry.ctx.wait_averse.load(SeqCst);
         self.do_reclaim_non_blocking_tasks();
         if wait_averse {
             return;
         }
-        if self.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Priority {
-            self.do_reclaim_mem_by_priority(entry, entry.request.quota.load(SeqCst) - reclaimed);
+        if self.exec_mode() == ArbitratorWorkMode::Priority {
+            self.do_reclaim_mem_by_priority(round, entry, entry.request.quota.load(SeqCst) - reclaimed);
         }
     }
 
     /// Go `doExecuteCleanupTasks`.
-    pub(crate) fn do_execute_cleanup_tasks(&self) {
+    pub(crate) fn do_execute_cleanup_tasks(&self, round: &mut ExecMuState) {
         loop {
             let entry = self.cleanup_fifo.lock().unwrap().pop_front();
             let Some(entry) = entry else { break };
 
-            {
-                let mut pe = self.privileged_entry.lock().unwrap();
-                if pe.as_ref().is_some_and(|e| Arc::ptr_eq(e, &entry)) {
-                    *pe = None;
-                }
+            if round.privileged_entry.as_ref().is_some_and(|e| Arc::ptr_eq(e, &entry)) {
+                round.privileged_entry = None;
             }
-            self.delete_under_cancel(&entry);
-            self.delete_under_kill(&entry);
+            self.delete_under_cancel(round, &entry);
+            self.delete_under_kill(round, &entry);
 
             if !entry.state_mu.stop.load(SeqCst) {
                 let to_release = entry.state_mu.quota_to_reclaim.swap(0, SeqCst);
                 if to_release > 0 {
                     self.release(to_release);
                     self.mu_released.fetch_add(to_release as u64, SeqCst);
-                    self.entry_map.add_quota(&entry, -to_release);
+                    self.entry_map.add_quota(round, &entry, -to_release);
                 }
             } else {
                 let destroyed = entry.arbitrator_mu.lock().unwrap().destroyed;
@@ -385,7 +375,7 @@ impl MemArbitrator {
                         self.release(quota);
                         self.mu_released.fetch_add(quota as u64, SeqCst);
                     }
-                    self.entry_map.delete(&entry);
+                    self.entry_map.delete(round, &entry);
                     self.root_pool_num.fetch_add(-1, SeqCst);
                     entry.arbitrator_mu.lock().unwrap().destroyed = true;
                 }
@@ -397,7 +387,7 @@ impl MemArbitrator {
     }
 
     /// Go `implicitRun` (disable mode: satisfy every subscription).
-    pub(crate) fn implicit_run(&self) {
+    pub(crate) fn implicit_run(&self, round: &mut ExecMuState) {
         if self.tasks.lock().unwrap().fifo_tasks.approx_empty() {
             return;
         }
@@ -416,52 +406,55 @@ impl MemArbitrator {
                 let quota = entry.request.quota.load(SeqCst);
                 if self.remove_task(&entry) {
                     self.alloc(quota);
-                    self.entry_map.add_quota(&entry, quota);
+                    self.entry_map.add_quota(round, &entry, quota);
                     entry.wind_up(quota, ArbitrateResult::Ok);
                 }
             }
         }
     }
 
+    /// Go `tick`: one round under `execMu`.
+    pub fn tick(&self) -> i32 {
+        let mut round = self.exec_mu.lock().unwrap();
+        self.run_one_round(&mut round)
+    }
+
     /// Go `runOneRound`: -1 disabled, -2 mem unsafe, >= 0 executed tasks.
-    pub fn run_one_round(&self) -> i32 {
-        {
-            let mut exec = self.exec_mu.lock().unwrap();
-            exec.start_time = self.now();
-            let t = exec
-                .start_time
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if t != self.approx_unix_time_sec() {
-                self.set_unix_time_sec(t);
-            }
-            let mode = self.work_mode();
-            if exec.mode != mode {
-                exec.mode = mode;
-                if mode == ArbitratorWorkMode::Disable {
-                    drop(exec);
-                    self.set_mem_safe();
-                    self.exec_mu.lock().unwrap().blocked_state = BlockedState::default();
-                }
+    /// The caller holds `execMu` ([`Self::tick`]).
+    pub(crate) fn run_one_round(&self, round: &mut ExecMuState) -> i32 {
+        round.start_time = self.now();
+        let t = round
+            .start_time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if t != self.approx_unix_time_sec() {
+            self.set_unix_time_sec(t);
+        }
+        let mode = self.work_mode();
+        if self.exec_mode() != mode {
+            self.exec_mode.store(mode as i32, SeqCst);
+            if mode == ArbitratorWorkMode::Disable {
+                self.set_mem_safe();
+                self.reset_blocked_at();
             }
         }
 
         if !self.cleanup_fifo.lock().unwrap().approx_empty() {
-            self.do_execute_cleanup_tasks();
+            self.do_execute_cleanup_tasks(round);
         }
 
-        if self.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Disable {
-            self.implicit_run();
+        if self.exec_mode() == ArbitratorWorkMode::Disable {
+            self.implicit_run(round);
             return -1;
         }
 
-        if !self.handle_mem_issues() {
+        if !self.handle_mem_issues(round) {
             return -2;
         }
 
         let mut task_exec_num = 0;
-        while self.do_execute_first_task() {
+        while self.do_execute_first_task(round) {
             task_exec_num += 1;
         }
         task_exec_num
@@ -490,7 +483,7 @@ impl MemArbitrator {
                 } else {
                     let _ = op.recv(&m.notifer.rx);
                     m.notifer.clear();
-                    m.run_one_round();
+                    m.tick();
                 }
             }
             drop(finish_tx); // close(finishCh)
@@ -509,7 +502,7 @@ impl MemArbitrator {
         if self.control_running.load(SeqCst) {
             return false;
         }
-        *self.actions.lock().unwrap() = Arc::new(actions);
+        self.actions.store(Arc::new(actions));
         self.refresh_runtime_mem_stats();
         self.init_await_free_pool(await_free_pool_alloc_align_size, await_free_pool_shard_num);
         self.async_run(task_tick_dur)
@@ -527,7 +520,7 @@ impl MemArbitrator {
         if let Some(rx) = finish {
             let _ = rx.recv(); // wait for close
         }
-        self.run_one_round();
+        self.tick();
         true
     }
 }

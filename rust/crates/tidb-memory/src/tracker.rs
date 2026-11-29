@@ -475,7 +475,6 @@ impl TrackerArbitration {
                     .reset_root_pool_by_id(self.uid, max_consumed, !exception);
             }
         }
-        self.context.set_helper(None);
         self.helper.heap_inuse.store(0, SeqCst);
     }
 }

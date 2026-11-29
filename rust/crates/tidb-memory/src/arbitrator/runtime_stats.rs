@@ -22,7 +22,7 @@ impl MemArbitrator {
     // ----- runtime mem stats & avoidance -----
 
     pub(crate) fn refresh_runtime_mem_stats(&self) {
-        let actions = self.actions.lock().unwrap().clone();
+        let actions = self.actions.load_full();
         if let Some(f) = &actions.update_runtime_mem_stats {
             f();
         }
@@ -78,12 +78,12 @@ impl MemArbitrator {
             .max(self.limit() - capacity);
         self.avoid_size.store(avoid_size, SeqCst);
 
-        let af = self.await_free.lock().unwrap().clone();
+        let af = self.await_free.load_full();
         let Some(af) = af else { return };
         let delta = self.allocated() - self.limit() + avoid_size;
         if delta > 0 && af.pool.allocated() > 0 {
             let mut reclaimed = 0i64;
-            let kick_idx = self.exec_mu.lock().unwrap().await_free_kick_idx;
+            let kick_idx = self.await_free_kick_idx.load(SeqCst);
             let mut final_idx = kick_idx;
             for i in 0..af.shards.len() {
                 let idx = (kick_idx + i as u64 + 1) & af.size_mask;
@@ -101,7 +101,7 @@ impl MemArbitrator {
                 }
             }
             if reclaimed >= delta {
-                self.exec_mu.lock().unwrap().await_free_kick_idx = final_idx;
+                self.await_free_kick_idx.store(final_idx, SeqCst);
             }
             let mut pool_released = 0i64;
             if reclaimed > 0 {
@@ -210,15 +210,15 @@ impl MemArbitrator {
                 heap_inuse: AtomicI64::new(0),
             });
         }
-        *self.await_free.lock().unwrap() = Some(Arc::new(AwaitFreeState {
+        self.await_free.store(Some(Arc::new(AwaitFreeState {
             pool: p,
             shards,
             size_mask: cnt - 1,
-        }));
+        })));
     }
 
     pub(crate) fn await_free_state(&self) -> Option<Arc<AwaitFreeState>> {
-        self.await_free.lock().unwrap().clone()
+        self.await_free.load_full()
     }
 
     /// Go `GetAwaitFreeBudgets`: runs `f` with the budget shard for `uid`.

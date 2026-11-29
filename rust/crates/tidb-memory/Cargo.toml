@@ -17,6 +17,7 @@ intest = ["tidb-sqlkiller/intest"]
 jemalloc = ["tidb-allocator-stats/jemalloc"]
 
 [dependencies]
+arc-swap = "1.9.2"
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }

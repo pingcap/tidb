@@ -43,11 +43,11 @@ fn mem_arbitrator() {
         assert_eq!(m.entry_map.shards_mask, (expect_shard_count - 1) as u64);
         for p in PRIORITIES {
             assert_eq!(
-                m.entry_map.quota_shards[p as usize].len(),
+                m.exec_mu.lock().unwrap().quota_shards[p as usize].len(),
                 m.entry_map.max_quota_shard_index
             );
         }
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         check_entries(&m, &[]);
 
         let pool1_align = 4i64;
@@ -87,7 +87,7 @@ fn mem_arbitrator() {
                     ArbitrationPriority::Medium,
                     NO_WAIT_AVERSE
                 ));
-                assert_eq!(m2.run_one_round(), 1);
+                assert_eq!(m2.tick(), 1);
             });
 
             let grow_size = 1i64;
@@ -114,7 +114,7 @@ fn mem_arbitrator() {
                 assert_eq!(tasks_count(&m2), 1);
                 let e = front_task_entry_for_test(&m2).unwrap();
                 assert!(Arc::ptr_eq(&e, &e1));
-                assert_eq!(m2.run_one_round(), 1);
+                assert_eq!(m2.tick(), 1);
             });
             let grow_size = pool1_align - grow_size + 1;
             pb1.grow(grow_size).unwrap();
@@ -149,7 +149,7 @@ fn mem_arbitrator() {
                 assert_eq!(tasks_count(&m2), 1);
                 let e = front_task_entry_for_test(&m2).unwrap();
                 assert!(Arc::ptr_eq(&e, &e1));
-                assert_eq!(m2.run_one_round(), 1);
+                assert_eq!(m2.tick(), 1);
             });
             pb1.grow(BASE_QUOTA_UNIT).unwrap();
             h.join().unwrap();
@@ -172,7 +172,7 @@ fn mem_arbitrator() {
             let e0 = add_entry_for_test(&m, None);
             m.prepare_alloc(&e0, 1);
             assert_eq!(m.root_pool_num(), 2);
-            assert_eq!(m.run_one_round(), 1);
+            assert_eq!(m.tick(), 1);
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Ok);
             assert_eq!(e0.arbitrator_mu.lock().unwrap().quota, 1);
 
@@ -194,7 +194,7 @@ fn mem_arbitrator() {
                 e0.task_mu.lock().unwrap().fifo_priority,
                 Some(ArbitrationPriority::Medium)
             );
-            m.do_execute_first_task();
+            m.do_execute_first_task(&mut m.exec_mu.lock().unwrap());
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Ok);
             assert_eq!(e0.arbitrator_mu.lock().unwrap().quota, 2);
             assert_eq!(
@@ -207,12 +207,12 @@ fn mem_arbitrator() {
             assert!(m.remove_root_pool_entry(&e0));
             assert_eq!(m.cleanup_fifo.lock().unwrap().size(), 3);
             m.prepare_alloc(&e0, 1);
-            assert_eq!(m.run_one_round(), 0);
+            assert_eq!(m.tick(), 0);
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Fail);
             assert!(m.get_root_pool_entry(e0.pool.uid()).is_none());
             assert_eq!(m.root_pool_num(), 1);
             m.prepare_alloc(&e0, 1);
-            assert_eq!(m.run_one_round(), 1);
+            assert_eq!(m.tick(), 1);
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Fail);
 
             let e1 = add_entry_for_test(&m, None);
@@ -220,9 +220,9 @@ fn mem_arbitrator() {
             assert!(!m.reset_root_pool_entry(&e1));
             assert_eq!(m.cleanup_fifo.lock().unwrap().size(), 1);
             m.prepare_alloc(&e1, 1);
-            m.do_execute_first_task();
+            m.do_execute_first_task(&mut m.exec_mu.lock().unwrap());
             assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
-            m.do_execute_cleanup_tasks();
+            m.do_execute_cleanup_tasks(&mut m.exec_mu.lock().unwrap());
         }
 
         {
@@ -297,7 +297,7 @@ fn mem_arbitrator() {
                 m2.notifer.wait();
                 assert_eq!(tasks_count(&m2), 1);
                 assert!(Arc::ptr_eq(&front_task_entry_for_test(&m2).unwrap(), &e1));
-                assert_eq!(m2.run_one_round(), 0);
+                assert_eq!(m2.tick(), 0);
             });
             let err = b.grow(new_limit + 1).unwrap_err();
             assert_eq!(err.to_string(), ERR_ARBITRATE_FAIL);
@@ -367,7 +367,7 @@ fn mem_arbitrator() {
         let (e1, _h1) =
             new_pool_with_helper(&m, "e1", ArbitrationPriority::Low, NO_WAIT_AVERSE, true);
         e1.load_ctx().unwrap().set_helper(None);
-        assert!(m.privileged_entry.lock().unwrap().is_none());
+        assert!(m.exec_mu.lock().unwrap().privileged_entry.is_none());
         assert!(e1.ctx.prefer_privilege.load(SeqCst));
 
         let req_quota = new_limit + 1;
@@ -379,12 +379,12 @@ fn mem_arbitrator() {
             ArbitrationPriority::Low,
             NO_WAIT_AVERSE
         ));
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
         check_task_exec(&m, PairSuccessFail { succ: 1, fail: 0 }, 0, [0; 4]);
         check_entry_quota_by_priority(&m, &e1, ArbitrationPriority::Low, req_quota);
         assert!(Arc::ptr_eq(
-            m.privileged_entry.lock().unwrap().as_ref().unwrap(),
+            m.exec_mu.lock().unwrap().privileged_entry.as_ref().unwrap(),
             &e1
         ));
 
@@ -394,12 +394,12 @@ fn mem_arbitrator() {
         assert!(!e2.ctx.prefer_privilege.load(SeqCst));
         m.prepare_alloc(&e2, req_quota);
         assert!(find_task_by_mode(&m, &e2, ArbitrationPriority::High, true));
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(m.wait_alloc(&e2), ArbitrateResult::Fail);
         check_task_exec(&m, PairSuccessFail { succ: 1, fail: 1 }, 0, [0, 0, 0, 1]);
         check_entries(&m, &[&e1, &e2]);
         assert!(Arc::ptr_eq(
-            m.privileged_entry.lock().unwrap().as_ref().unwrap(),
+            m.exec_mu.lock().unwrap().privileged_entry.as_ref().unwrap(),
             &e1
         ));
 
@@ -408,12 +408,12 @@ fn mem_arbitrator() {
         e3.load_ctx().unwrap().set_helper(None);
         assert!(e3.ctx.prefer_privilege.load(SeqCst));
         m.prepare_alloc(&e3, req_quota);
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(tasks_count(&m), 1);
 
         m.prepare_alloc(&e1, req_quota);
         assert_eq!(tasks_count(&m), 2);
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(tasks_count(&m), 1);
         assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
         check_task_exec(&m, PairSuccessFail { succ: 2, fail: 1 }, 0, [0, 0, 0, 1]);
@@ -429,22 +429,22 @@ fn mem_arbitrator() {
 
         assert_eq!(tasks_count(&m), 2);
         assert!(Arc::ptr_eq(
-            m.privileged_entry.lock().unwrap().as_ref().unwrap(),
+            m.exec_mu.lock().unwrap().privileged_entry.as_ref().unwrap(),
             &e1
         ));
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&e3), ArbitrateResult::Ok);
         check_task_exec(&m, PairSuccessFail { succ: 3, fail: 1 }, 0, [0, 0, 0, 1]);
         assert!(Arc::ptr_eq(
-            m.privileged_entry.lock().unwrap().as_ref().unwrap(),
+            m.exec_mu.lock().unwrap().privileged_entry.as_ref().unwrap(),
             &e3
         ));
         set_limit_for_test(&m, m.waiting_alloc_size() + m.allocated());
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
         check_task_exec(&m, PairSuccessFail { succ: 4, fail: 1 }, 0, [0, 0, 0, 1]);
         assert!(Arc::ptr_eq(
-            m.privileged_entry.lock().unwrap().as_ref().unwrap(),
+            m.exec_mu.lock().unwrap().privileged_entry.as_ref().unwrap(),
             &e3
         ));
         check_entries(&m, &[&e1, &e2, &e3]);
@@ -863,7 +863,7 @@ fn mem_arbitrator() {
         h1.set_heap_used_cb(move || e1m.load(SeqCst));
         m.prepare_alloc(&e1, alloc);
         expect_buffer_size.store(100, SeqCst);
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(m.exec_metrics().action.gc, 1);
         assert_eq!(gc_cnt.load(SeqCst), 1);
         assert_eq!(m.hc_heap_alloc.load(SeqCst), heap.load(SeqCst));
@@ -872,14 +872,14 @@ fn mem_arbitrator() {
         assert_eq!(m.hc_last_gc_utime.load(SeqCst), gc_ut.load(SeqCst));
 
         // unable to trigger runtime GC
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(m.exec_metrics().action.gc, 1);
         assert_eq!(gc_cnt.load(SeqCst), 1);
 
         heap.store(450, SeqCst); // -50
         let last_alloc = m.hc_last_gc_heap_alloc.load(SeqCst);
         make_gc_able(&m);
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(m.exec_metrics().action.gc, 2);
         assert_eq!(gc_cnt.load(SeqCst), 2);
         assert_eq!(m.hc_heap_alloc.load(SeqCst), 450);
@@ -897,7 +897,7 @@ fn mem_arbitrator() {
             SeqCst,
         );
         make_gc_able(&m);
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
         assert_eq!(m.exec_metrics().action.gc, 3);
         assert_eq!(gc_cnt.load(SeqCst), 3);
@@ -908,7 +908,7 @@ fn mem_arbitrator() {
         assert_eq!(m.avoid_size.load(SeqCst), 390 + 3);
 
         m.prepare_alloc(&e1, 50);
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(m.exec_metrics().action.gc, 3);
         assert_eq!(gc_cnt.load(SeqCst), 3);
         assert_eq!(m.avoid_size.load(SeqCst), 390 + 3);
@@ -925,7 +925,7 @@ fn mem_arbitrator() {
         make_gc_able(&m);
         assert!(e1_mem_used.load(SeqCst) > m.buffer_size.load(SeqCst));
         expect_buffer_size.store(150, SeqCst);
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
 
         assert_eq!(m.exec_metrics().action.gc, 4);
@@ -1032,7 +1032,7 @@ fn mem_arbitrator() {
                 m.prepare_alloc(&e1, 1000);
                 m.prepare_alloc(&e2, 5000);
                 m.prepare_alloc(&e3, 9000);
-                assert_eq!(m.run_one_round(), 3);
+                assert_eq!(m.tick(), 3);
                 assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
                 assert_eq!(m.wait_alloc(&e2), ArbitrateResult::Ok);
                 assert_eq!(m.wait_alloc(&e3), ArbitrateResult::Ok);
@@ -1108,7 +1108,7 @@ fn mem_arbitrator() {
         clock.set(start_time);
         assert_eq!(m.min_heap_free_bps(), 2);
         {
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             assert!(m.at_mem_risk());
             {
                 let risk = m.hc_mem_risk.lock().unwrap();
@@ -1177,7 +1177,7 @@ fn mem_arbitrator() {
             }
             let base = m.hc_mem_risk.lock().unwrap().last_stats_start_time;
             clock.set(base + DEF_HEAP_RECLAIM_CHECK_DURATION - Duration::from_nanos(1));
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             assert!(m.at_mem_risk());
             {
                 let risk = m.hc_mem_risk.lock().unwrap();
@@ -1204,7 +1204,7 @@ fn mem_arbitrator() {
                     .wrapping_sub(m.pool_alloc_stats.read().unwrap().small_pool_limit as u64),
                 SeqCst,
             );
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             assert_eq!(m.exec_metrics().action, expect_action);
             check_logs(0, 1, 1);
             assert_eq!(m.heap_tracked.load(SeqCst), 1009);
@@ -1222,7 +1222,7 @@ fn mem_arbitrator() {
                 multi_ratio(new_limit, 900) + 500 + 2,
                 multi_ratio(new_limit, 50),
             ];
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             assert!(m.at_mem_risk());
             {
                 let risk = m.hc_mem_risk.lock().unwrap();
@@ -1276,7 +1276,7 @@ fn mem_arbitrator() {
                     .wrapping_sub(m.pool_alloc_stats.read().unwrap().small_pool_limit as u64),
                 SeqCst,
             );
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             {
                 let risk = m.hc_mem_risk.lock().unwrap();
                 assert_eq!(risk.last_stats_start_time, now_t);
@@ -1343,7 +1343,7 @@ fn mem_arbitrator() {
                 multi_ratio(new_limit, 900) + 500 + 4 + 1,
                 233,
             ];
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             assert!(!mem_hang_risk(
                 m.min_heap_free_bps(),
                 m.min_heap_free_bps(),
@@ -1389,11 +1389,11 @@ fn mem_arbitrator() {
             );
             assert_eq!(kill_event.lock().unwrap().len(), 1);
             assert_eq!(kill_event.lock().unwrap()[&e2.pool.uid()], 1);
-            assert_eq!(m.under_kill.lock().unwrap().num, 1);
+            assert_eq!(m.exec_mu.lock().unwrap().under_kill.num, 1);
 
             let base = m.hc_mem_risk.lock().unwrap().last_stats_start_time;
             clock.set(base + DEF_HEAP_RECLAIM_CHECK_DURATION);
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             check_logs(0, 8, 1); // OOM RISK
             assert_eq!(
                 m.exec_metrics().action,
@@ -1422,7 +1422,7 @@ fn mem_arbitrator() {
             );
 
             m.mu_allocated.fetch_add(100_000, SeqCst);
-            m.entry_map.add_quota(&e5, 100_000);
+            m.entry_map.add_quota(&mut m.exec_mu.lock().unwrap(), &e5, 100_000);
             h5.set_heap_used_cb(|| 100_000);
             {
                 let ke = Arc::clone(&kill_event);
@@ -1434,7 +1434,7 @@ fn mem_arbitrator() {
 
             let base = m.hc_mem_risk.lock().unwrap().last_stats_start_time;
             clock.set(base + DEF_KILL_CANCEL_CHECK_TIMEOUT);
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             check_logs(0, 11, 2); // Failed to KILL; Start to KILL
             assert_eq!(
                 m.exec_metrics().action,
@@ -1444,7 +1444,7 @@ fn mem_arbitrator() {
                     record_mem_state: PairSuccessFail { succ: 0, fail: 1 }
                 }
             );
-            assert_eq!(m.under_kill.lock().unwrap().num, 2);
+            assert_eq!(m.exec_mu.lock().unwrap().under_kill.num, 2);
             assert!(e2.arbitrator_mu.lock().unwrap().under_kill.fail);
             assert!(e5.arbitrator_mu.lock().unwrap().under_kill.start);
             assert!(!e5.arbitrator_mu.lock().unwrap().under_kill.fail);
@@ -1462,10 +1462,10 @@ fn mem_arbitrator() {
             assert!(m.remove_root_pool_entry(&e5));
             let base = m.hc_mem_risk.lock().unwrap().last_stats_start_time;
             clock.set(base + DEF_HEAP_RECLAIM_CHECK_DURATION);
-            assert_eq!(m.run_one_round(), -2);
+            assert_eq!(m.tick(), -2);
             assert!(!e5.arbitrator_mu.lock().unwrap().under_kill.start);
             assert!(!e2.arbitrator_mu.lock().unwrap().under_kill.start);
-            assert_eq!(m.under_kill.lock().unwrap().num, 2);
+            assert_eq!(m.exec_mu.lock().unwrap().under_kill.num, 2);
             check_logs(0, 17, 2); // Finish KILL x2; OOM RISK; Start KILL x2; Restart check
             assert_eq!(
                 m.exec_metrics().action,
@@ -1506,10 +1506,10 @@ fn mem_arbitrator() {
                 0,
             ];
             h4.set_heap_used_cb(|| 1013);
-            assert_eq!(m.run_one_round(), 0);
+            assert_eq!(m.tick(), 0);
             assert!(!e1.arbitrator_mu.lock().unwrap().under_kill.start);
             assert!(!e3.arbitrator_mu.lock().unwrap().under_kill.start);
-            assert_eq!(m.under_kill.lock().unwrap().num, 0);
+            assert_eq!(m.exec_mu.lock().unwrap().under_kill.num, 0);
             assert_eq!(m.heap_tracked.load(SeqCst), 1013);
             check_logs(1, 19, 2); // Finish KILL x2; mem is safe
             assert_eq!(
@@ -1674,16 +1674,16 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.prepare_alloc(&e1, DEF_MAX);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state,
+            m.blocked_state(),
             BlockedState::default()
         );
         m.set_unix_time_sec(tl_now / KILO + DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN - 1);
         m.hc_last_gc_heap_alloc.store(m.limit(), SeqCst);
         m.hc_last_gc_utime
             .store(m.approx_unix_time_sec() * 1_000_000_000, SeqCst);
-        assert!(!m.do_execute_first_task());
+        assert!(!m.do_execute_first_task(&mut m.exec_mu.lock().unwrap()));
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state,
+            m.blocked_state(),
             BlockedState {
                 allocated: 20000,
                 utime_sec: m.approx_unix_time_sec()
@@ -1704,9 +1704,9 @@ fn mem_arbitrator() {
         m.hc_last_gc_heap_alloc.store(35000, SeqCst);
         m.hc_last_gc_utime
             .store(m.approx_unix_time_sec() * 1_000_000_000, SeqCst);
-        assert!(!m.do_execute_first_task());
+        assert!(!m.do_execute_first_task(&mut m.exec_mu.lock().unwrap()));
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state,
+            m.blocked_state(),
             BlockedState {
                 allocated: 40000,
                 utime_sec: m.approx_unix_time_sec()
@@ -1725,9 +1725,9 @@ fn mem_arbitrator() {
         m.hc_last_gc_heap_alloc.store(40000, SeqCst);
         m.hc_last_gc_utime
             .store(m.approx_unix_time_sec() * 1_000_000_000, SeqCst);
-        assert!(!m.do_execute_first_task());
+        assert!(!m.do_execute_first_task(&mut m.exec_mu.lock().unwrap()));
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state,
+            m.blocked_state(),
             BlockedState {
                 allocated: 50000,
                 utime_sec: m.approx_unix_time_sec()
@@ -1747,11 +1747,8 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.set_unix_time_sec(tl_now / KILO + 1);
         {
-            let mut exec = m.exec_mu.lock().unwrap();
-            exec.blocked_state = BlockedState {
-                allocated: 50000,
-                utime_sec: m.unix_time_sec.load(SeqCst),
-            };
+            m.blocked_allocated.store(50000, SeqCst);
+            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(40000, SeqCst);
         m.hc_last_gc_utime
@@ -1770,9 +1767,9 @@ fn mem_arbitrator() {
         m.hc_last_gc_heap_alloc.store(41000, SeqCst);
         m.hc_last_gc_utime
             .store(m.approx_unix_time_sec() * 1_000_000_000, SeqCst);
-        assert!(!m.do_execute_first_task());
+        assert!(!m.do_execute_first_task(&mut m.exec_mu.lock().unwrap()));
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state,
+            m.blocked_state(),
             BlockedState {
                 allocated: 40000,
                 utime_sec: m.approx_unix_time_sec()
@@ -1815,11 +1812,8 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.set_unix_time_sec(tl_now / KILO);
         {
-            let mut exec = m.exec_mu.lock().unwrap();
-            exec.blocked_state = BlockedState {
-                allocated: 10000,
-                utime_sec: m.unix_time_sec.load(SeqCst),
-            };
+            m.blocked_allocated.store(10000, SeqCst);
+            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(10000, SeqCst);
         m.hc_last_gc_utime
@@ -1833,11 +1827,8 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.set_unix_time_sec(tl_now / KILO);
         {
-            let mut exec = m.exec_mu.lock().unwrap();
-            exec.blocked_state = BlockedState {
-                allocated: 11111,
-                utime_sec: m.unix_time_sec.load(SeqCst),
-            };
+            m.blocked_allocated.store(11111, SeqCst);
+            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(2222, SeqCst);
         m.hc_last_gc_utime
@@ -1853,11 +1844,8 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.set_unix_time_sec(tl_now / KILO);
         {
-            let mut exec = m.exec_mu.lock().unwrap();
-            exec.blocked_state = BlockedState {
-                allocated: 10000,
-                utime_sec: m.unix_time_sec.load(SeqCst),
-            };
+            m.blocked_allocated.store(10000, SeqCst);
+            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(10000, SeqCst);
         m.hc_last_gc_utime
@@ -1873,11 +1861,8 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.set_unix_time_sec(tl_now / KILO);
         {
-            let mut exec = m.exec_mu.lock().unwrap();
-            exec.blocked_state = BlockedState {
-                allocated: 10000,
-                utime_sec: m.unix_time_sec.load(SeqCst),
-            };
+            m.blocked_allocated.store(10000, SeqCst);
+            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(5000, SeqCst);
         m.hc_last_gc_utime
@@ -1894,11 +1879,8 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.set_unix_time_sec(tl_now / KILO);
         {
-            let mut exec = m.exec_mu.lock().unwrap();
-            exec.blocked_state = BlockedState {
-                allocated: 10000,
-                utime_sec: m.unix_time_sec.load(SeqCst),
-            };
+            m.blocked_allocated.store(10000, SeqCst);
+            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(5000, SeqCst);
         m.hc_last_gc_utime
@@ -1912,11 +1894,8 @@ fn mem_arbitrator() {
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.set_unix_time_sec(tl_now / KILO);
         {
-            let mut exec = m.exec_mu.lock().unwrap();
-            exec.blocked_state = BlockedState {
-                allocated: 10000,
-                utime_sec: m.unix_time_sec.load(SeqCst),
-            };
+            m.blocked_allocated.store(10000, SeqCst);
+            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(20000, SeqCst);
         m.hc_last_gc_utime
@@ -1969,7 +1948,7 @@ fn mem_arbitrator() {
             });
         }
         m.prepare_alloc(&e1, 10000);
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
         *mock_heap.lock().unwrap() = [0, multi_ratio(100_000, HEAP_INUSE_RATE_MILLI + 1), 0, 0];
         let (c2, h2) = new_ctx_with_helper(
@@ -1988,15 +1967,15 @@ fn mem_arbitrator() {
         m.refresh_runtime_mem_stats();
         let debug_now = SystemTime::now();
         clock.set(debug_now);
-        assert_eq!(m.run_one_round(), -2);
+        assert_eq!(m.tick(), -2);
         clock.set(debug_now + Duration::from_secs(1));
-        assert_eq!(m.run_one_round(), -2);
-        assert_eq!(m.under_kill.lock().unwrap().num, 1);
+        assert_eq!(m.tick(), -2);
+        assert_eq!(m.exec_mu.lock().unwrap().under_kill.num, 1);
         assert!(e1.arbitrator_mu.lock().unwrap().under_kill.start);
         assert!(!e1.arbitrator_mu.lock().unwrap().under_kill.fail);
         clock.set(debug_now + Duration::from_secs(1) + DEF_KILL_CANCEL_CHECK_TIMEOUT);
         m.prepare_alloc(&e2, 10000);
-        assert_eq!(m.run_one_round(), -2);
+        assert_eq!(m.tick(), -2);
         assert!(e1.arbitrator_mu.lock().unwrap().under_kill.fail);
         assert!(e1.arbitrator_mu.lock().unwrap().under_kill.start);
         assert!(!e2.load_ctx().unwrap().available());
