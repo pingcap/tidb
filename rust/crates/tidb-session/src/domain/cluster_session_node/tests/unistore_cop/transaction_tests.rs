@@ -5513,7 +5513,10 @@ fn test_panic_on_stmt_rollback_killed_txn() {
         // delta even when a kill signal is pending.
         for i in 0..1024 {
             let key = format!("stmt-rollback-flags-{i:04}-{}", "x".repeat(128));
-            buf.mark_presume_key_not_exists(&Key::from(key.into_bytes()));
+            buf.update_flags(
+                &Key::from(key.into_bytes()),
+                &[tikv_client::kv::FlagsOp::SetNeedLocked],
+            );
         }
         assert!(mem() > footprint.bytes_consumed(), "{} {}", mem(), footprint.bytes_consumed());
         if signal != KillSignal::UnspecifiedKillSignal {

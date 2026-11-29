@@ -250,14 +250,6 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         self.get(key)
     }
 
-    /// Marks one key an INSERT whose existence was presumed absent -- Go
-    /// `kv.SetPresumeKeyNotExists`, which turns the commit's mutation into
-    /// `Op_Insert` so prewrite rejects a key that turns out to exist. A
-    /// backend without per-key flags ignores the mark.
-    fn mark_presume_key_not_exists(&mut self, key: &Key) {
-        let _ = key;
-    }
-
     /// Go `kv.Transaction.CacheTableInfo`: the table whose keys this write
     /// presumes absent, so a duplicate found later (at prewrite or a lock)
     /// is named from the key and the schema. A backend without a deferred
@@ -311,15 +303,20 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         self.set(key, value)
     }
 
-    /// Writes table-selected assertion and deferred uniqueness policy together.
-    /// Stores without a commit boundary already checked absence eagerly.
-    fn set_with_constraint_check(
+    /// Go `MemBuffer.SetWithFlags(key, value, flags...)` followed by the
+    /// owner's `setAssertion`. `SetPresumeKeyNotExists` makes the commit's
+    /// mutation `Op_Insert`, so prewrite rejects a key that turns out to
+    /// exist; it goes with the write, so the statement's `Cleanup` takes it
+    /// back with the write. Stores without per-key flags already checked
+    /// absence eagerly and write the value with its assertion alone.
+    fn set_with_flags(
         &mut self,
         key: Key,
         value: Vec<u8>,
+        flags: &[tidb_txnkv::FlagsOp],
         assertion: tidb_txnkv::AssertionOp,
-        _check_in_prewrite: bool,
     ) -> Result<(), StorageError> {
+        let _ = flags;
         self.set_with_assertion(key, value, assertion)
     }
 

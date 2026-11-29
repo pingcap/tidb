@@ -76,19 +76,11 @@ use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorag
 /// the membuffer rather than a copy of it -- which a statement rollback or a
 /// savepoint returns to.
 ///
-/// MemDB owns rollback. The SQL change position records only statement
-/// deltas; it does not replay values or lock state.
+/// MemDB owns rollback: the checkpoint is the statement's staging handle
+/// (Go `LazyTxn.stagingHandle`), zero on a pipelined transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferCheckpoint {
-    change_len: usize,
     native: usize,
-}
-
-/// SQL statement-delta metadata, separate from MemDB rollback.
-#[derive(Clone, Debug)]
-enum StatementChange {
-    /// A presumption mark newly added for this key.
-    Presume { key: Key },
 }
 
 /// The store transaction's MemDB (client-go `KVTxn.GetMemBuffer`), held
@@ -288,7 +280,6 @@ pub struct MutationBuffer {
 #[derive(Default)]
 struct BufferState {
     memdb: NativeMemBuffer,
-    changes: Vec<StatementChange>,
 }
 impl std::fmt::Debug for MutationBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -323,60 +314,68 @@ impl BufferState {
         &mut self,
         writes: impl IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_txnkv::AssertionOp)>,
     ) -> Result<(), StorageError> {
-        let Self { memdb, changes, .. } = self;
         // One native transaction borrow covers the entire statement batch.
-        memdb.write(|buffer| {
+        self.memdb.write(|buffer| {
             for (key, value, presume_not_exists, assertion) in writes {
-                let prior = buffer
-                    .get_readonly(key.as_bytes())
-                    .ok()
-                    .map(|value| (!value.is_empty()).then_some(value));
-                match value {
-                    Some(value) => buffer.set(key.as_bytes(), &value),
-                    None => buffer.delete(key.as_bytes()),
-                }
-                .map_err(buffer_error)?;
-                let was_absent = prior.is_none();
-                let native_flags = buffer
-                    .get_flags_readonly(key.as_bytes())
-                    .unwrap_or_default();
-                if !native_flags.has_assertion_flags() {
-                    use tidb_txnkv::AssertionOp;
-                    use tikv_client::kv::FlagsOp;
-                    let flag = match assertion {
-                        AssertionOp::AssertExist => Some(FlagsOp::SetAssertExist),
-                        AssertionOp::AssertNotExist => Some(FlagsOp::SetAssertNotExist),
-                        AssertionOp::AssertUnknown => Some(FlagsOp::SetAssertUnknown),
-                        AssertionOp::AssertNone => None,
-                    };
-                    if let Some(flag) = flag {
-                        buffer.update_flags(key.as_bytes(), &[flag]);
-                    }
-                }
-                if presume_not_exists && was_absent {
-                    Self::mark_presume_in(buffer, changes, &key);
-                }
+                // A mutation plan is built without the staged writes, so its
+                // presumption is decided here, as Go `index.create` decides
+                // it: only a key `GetLocal` misses defers the check (a staged
+                // value or tombstone does not).
+                let absent = buffer.get_readonly(key.as_bytes()).is_err();
+                let flags: &[tikv_client::kv::FlagsOp] = if presume_not_exists && absent {
+                    &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists]
+                } else {
+                    &[]
+                };
+                Self::set_with_flags_in(buffer, &key, value.as_deref(), flags, assertion)?;
             }
             Ok(())
         })
     }
-    fn mark_presume_in(
+    /// Go `MemBuffer.SetWithFlags` / `DeleteWithFlags` (`None` is the
+    /// tombstone) followed by the table owner's `setAssertion`, which only
+    /// the key's first assertion sets. The flags go with the write, so a
+    /// statement's `Cleanup` reverting the write takes back the
+    /// non-persistent ones (client-go `art.RevertVAddr`).
+    fn set_with_flags_in(
         buffer: &tikv_client::transaction::unionstore::MemDb,
-        changes: &mut Vec<StatementChange>,
         key: &Key,
-    ) {
-        use tikv_client::kv::FlagsOp;
-        if !buffer
-            .get_flags_readonly(key.as_bytes())
-            .is_ok_and(|flags| flags.has_presume_key_not_exists())
-        {
-            buffer.update_flags(key.as_bytes(), &[FlagsOp::SetPresumeKeyNotExists]);
-            changes.push(StatementChange::Presume { key: key.clone() });
+        value: Option<&[u8]>,
+        flags: &[tikv_client::kv::FlagsOp],
+        assertion: tidb_txnkv::AssertionOp,
+    ) -> Result<(), StorageError> {
+        match value {
+            Some(value) => buffer.set_with_flags(key.as_bytes(), value, flags),
+            None => buffer.delete_with_flags(key.as_bytes(), flags),
         }
+        .map_err(buffer_error)?;
+        let native_flags = buffer
+            .get_flags_readonly(key.as_bytes())
+            .unwrap_or_default();
+        if !native_flags.has_assertion_flags() {
+            use tidb_txnkv::AssertionOp;
+            use tikv_client::kv::FlagsOp;
+            let flag = match assertion {
+                AssertionOp::AssertExist => Some(FlagsOp::SetAssertExist),
+                AssertionOp::AssertNotExist => Some(FlagsOp::SetAssertNotExist),
+                AssertionOp::AssertUnknown => Some(FlagsOp::SetAssertUnknown),
+                AssertionOp::AssertNone => None,
+            };
+            if let Some(flag) = flag {
+                buffer.update_flags(key.as_bytes(), &[flag]);
+            }
+        }
+        Ok(())
     }
-    fn mark_presume(&mut self, key: &Key) {
-        let Self { memdb, changes, .. } = self;
-        memdb.write(|buffer| Self::mark_presume_in(buffer, changes, key));
+    fn set_with_flags(
+        &mut self,
+        key: &Key,
+        value: Option<&[u8]>,
+        flags: &[tikv_client::kv::FlagsOp],
+        assertion: tidb_txnkv::AssertionOp,
+    ) -> Result<(), StorageError> {
+        self.memdb
+            .write(|buffer| Self::set_with_flags_in(buffer, key, value, flags, assertion))
     }
     fn entries(
         &self,
@@ -511,7 +510,6 @@ impl MutationBuffer {
             state.memdb.bound.is_none(),
             "a bound SQL buffer must commit through its native transaction"
         );
-        state.changes.clear();
         std::mem::replace(&mut state.memdb.local, NativeMemBuffer::default().local)
     }
     /// The start timestamp of the bound native transaction, if any.
@@ -547,9 +545,20 @@ impl MutationBuffer {
     pub fn get(&self, key: &Key) -> Option<Option<Vec<u8>>> {
         self.state().get(key)
     }
-    /// Marks a lazy absence check in the authoritative buffer.
-    pub fn mark_presume_key_not_exists(&self, key: &Key) {
-        self.state().mark_presume(key);
+    /// Go `MemBuffer.UpdateFlags`: flags for `key` with no write.
+    pub fn update_flags(&self, key: &Key, flags: &[tikv_client::kv::FlagsOp]) {
+        self.state().memdb.update_flags(key.as_bytes(), flags);
+    }
+    /// Go `MemBuffer.SetWithFlags` / `DeleteWithFlags` (a `None` value is
+    /// the tombstone) followed by the owner's `setAssertion`.
+    pub fn set_with_flags(
+        &self,
+        key: &Key,
+        value: Option<&[u8]>,
+        flags: &[tikv_client::kv::FlagsOp],
+        assertion: tidb_txnkv::AssertionOp,
+    ) -> Result<(), StorageError> {
+        self.state().set_with_flags(key, value, flags, assertion)
     }
     /// Go `tikvTxn.CacheTableInfo`: a table whose keys this transaction
     /// writes, to name a duplicate a deferred absence check finds.
@@ -585,14 +594,21 @@ impl MutationBuffer {
         }
         keys
     }
-    /// Lists absence checks introduced after the SQL checkpoint.
+    /// Go `kv.FindKeysInStage(buf, stagingHandle, HasPresumeKeyNotExists)`:
+    /// the keys the statement since `checkpoint` wrote presuming absence.
     pub fn presume_not_exists_since(&self, checkpoint: BufferCheckpoint) -> BTreeSet<Vec<u8>> {
-        self.state()
-            .changes
-            .iter()
-            .skip(checkpoint.change_len)
-            .map(|StatementChange::Presume { key }| key.as_bytes().to_vec())
-            .collect()
+        let mut keys = BTreeSet::new();
+        if checkpoint.native == 0 {
+            return keys;
+        }
+        self.state().memdb.read(|buffer| {
+            buffer.inspect_stage(checkpoint.native, |key, flags, _| {
+                if flags.has_presume_key_not_exists() {
+                    keys.insert(key.to_vec());
+                }
+            });
+        });
+        keys
     }
     /// Consumes current absence checks while preserving staged values.
     pub fn take_presume_not_exists(&self) -> BTreeSet<Key> {
@@ -670,10 +686,7 @@ impl MutationBuffer {
         } else {
             state.memdb.staging()
         };
-        BufferCheckpoint {
-            change_len: state.changes.len(),
-            native,
-        }
+        BufferCheckpoint { native }
     }
 
     /// Go `LazyTxn.IsPipelined`: the buffer is bound to a pipelined
@@ -756,15 +769,11 @@ impl MutationBuffer {
     pub fn release(&self, checkpoint: BufferCheckpoint) {
         let mut state = self.state();
         if state.memdb.detach_finished() {
-            state.changes.clear();
             return;
         }
         while checkpoint.native != 0 && state.memdb.stages().len() >= checkpoint.native {
             let handle = state.memdb.stages().len();
             state.memdb.release(handle);
-        }
-        if state.memdb.stages().is_empty() {
-            state.changes.clear();
         }
     }
     /// The buffered entries of the `[start, end)` ranges as they stand now,
@@ -867,26 +876,22 @@ impl MutationBuffer {
     pub fn reset(&self) {
         let mut state = self.state();
         state.memdb = NativeMemBuffer::default();
-        state.changes.clear();
         self.idx_name_cache.clear();
     }
     /// Rolls back through native staging while retaining the checkpoint for another retry.
     pub fn restore(&self, checkpoint: BufferCheckpoint) {
         let mut state = self.state();
         if state.memdb.detach_finished() {
-            state.changes.clear();
             return;
         }
         // Go `LazyTxn.cleanupStmtBuf` skips a pipelined transaction: what it
         // flushed is the transaction's, which the statement's failure rolls
         // back as a whole.
         if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
-            state.changes.clear();
             return;
         }
-        // Go `cleanupStmtBuf`: the flag holds while the cleanup (here also
-        // the presumption marks it takes back) reports its footprint, and
-        // goes back to what it was, as Go's defer.
+        // Go `cleanupStmtBuf`: the flag holds while the cleanup reports its
+        // footprint, and goes back to what it was, as Go's defer.
         struct Restore<'a>(&'a std::sync::atomic::AtomicBool, bool);
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -904,19 +909,6 @@ impl MutationBuffer {
             }
             state.memdb.staging();
         }
-        let changed_marks: Vec<_> = state
-            .changes
-            .iter()
-            .skip(checkpoint.change_len)
-            .map(|StatementChange::Presume { key }| key.clone())
-            .collect();
-        for key in changed_marks {
-            state.memdb.update_flags(
-                key.as_bytes(),
-                &[tikv_client::kv::FlagsOp::DelPresumeKeyNotExists],
-            );
-        }
-        state.changes.truncate(checkpoint.change_len);
     }
     /// Go `MemBuffer.GetFlags`: the flags staged with `key`, if any.
     #[must_use]
@@ -1699,10 +1691,6 @@ impl TableStorage for ClusterTableStorage {
         }
     }
 
-    fn mark_presume_key_not_exists(&mut self, key: &Key) {
-        self.buffer.mark_presume_key_not_exists(key);
-    }
-
     fn cache_table_info(&mut self, id: i64, info: &GoShared<TableInfo>) {
         self.buffer.cache_table_info(id, info);
     }
@@ -1758,25 +1746,16 @@ impl TableStorage for ClusterTableStorage {
             .stage_owned_batch([(key, Some(value), false, assertion)])
     }
 
-    fn set_with_constraint_check(
+    fn set_with_flags(
         &mut self,
         key: Key,
         value: Vec<u8>,
+        flags: &[tidb_txnkv::FlagsOp],
         assertion: tidb_txnkv::AssertionOp,
-        check_in_prewrite: bool,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        let mut state = self.buffer.state();
-        state.stage_batch([(key.clone(), Some(value), false, assertion)])?;
-        // Native MemDB clears this flag on value writes. Set it in the same
-        // SQL buffer critical section after the value, matching SetWithFlags.
-        if check_in_prewrite {
-            state.memdb.update_flags(
-                key.as_bytes(),
-                &[tikv_client::kv::FlagsOp::SetNeedConstraintCheckInPrewrite],
-            );
-        }
-        Ok(())
+        let flags = crate::driver::tikv_mem_buffer::to_tikv_flags_ops(flags);
+        self.buffer.set_with_flags(&key, Some(&value), &flags, assertion)
     }
 
     fn delete_with_assertion(
@@ -2354,7 +2333,6 @@ mod tests {
         assert_eq!(buffer.get(&key), Some(Some(b"old".to_vec())));
         buffer.release(savepoint);
         assert!(buffer.state().memdb.stages().is_empty());
-        assert!(buffer.state().changes.is_empty());
     }
 
     #[test]
@@ -2379,8 +2357,12 @@ mod tests {
         let buffer = MutationBuffer::new();
         let first = key(b"k1");
         let second = key(b"k2");
-        buffer.mark_presume_key_not_exists(&first);
-        buffer.set(first.clone(), b"v1".to_vec()).unwrap();
+        let presume = |key: &Key| {
+            buffer
+                .set_with_flags(key, Some(b"v"), &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists], tidb_txnkv::AssertionOp::AssertNone)
+                .unwrap();
+        };
+        presume(&first);
         // The statement's savepoint: the mark and its write are both in.
         let savepoint = buffer.checkpoint();
         assert!(buffer
@@ -2395,8 +2377,7 @@ mod tests {
             }
         );
         // A second statement inserts another presumed-absent row ...
-        buffer.mark_presume_key_not_exists(&second);
-        buffer.set(second.clone(), b"v2".to_vec()).unwrap();
+        presume(&second);
         assert_eq!(
             buffer.presume_not_exists_since(savepoint),
             BTreeSet::from([second.as_bytes().to_vec()]),
@@ -2417,7 +2398,7 @@ mod tests {
         assert!(buffer.take_presume_not_exists().is_empty());
         // And ending the transaction empties the buffer and every remaining
         // presumption with it.
-        buffer.mark_presume_key_not_exists(&second);
+        presume(&second);
         buffer.reset();
         assert!(buffer.take_presume_not_exists().is_empty());
     }

@@ -107,6 +107,25 @@ impl UniquePointRead {
     }
 }
 
+/// Go `addRecord` / `index.create`'s flags for a write whose duplicate check
+/// was deferred (`presume`): `SetPresumeKeyNotExists`, and in a pessimistic
+/// transaction checking in prewrite (`DupKeyCheckInPrewrite`) also
+/// `SetNeedConstraintCheckInPrewrite`.
+pub(crate) fn deferred_check_flags(
+    presume: bool,
+    check_in_prewrite: bool,
+) -> &'static [tidb_txnkv::FlagsOp] {
+    use tidb_txnkv::FlagsOp;
+    match (presume, check_in_prewrite) {
+        (false, _) => &[],
+        (true, false) => &[FlagsOp::SetPresumeKeyNotExists],
+        (true, true) => &[
+            FlagsOp::SetPresumeKeyNotExists,
+            FlagsOp::SetNeedConstraintCheckInPrewrite,
+        ],
+    }
+}
+
 impl TableCommon {
     /// Record and unique-index writes share Go's Get/GetLocal duplicate check.
     /// Returns whether a local miss deferred the absence check (Go setPresume /
@@ -136,7 +155,6 @@ impl TableCommon {
         let presume = self.probe_insert_key(store, key, lazy, &hint)?;
         if presume {
             self.cache_table_info_for(store, key);
-            store.mark_presume_key_not_exists(key);
         }
         Ok(presume)
     }
@@ -1148,7 +1166,7 @@ impl TableCommon {
                     }
                     // "Simply overwrite it": the first assertion set wins.
                     store
-                        .set_with_constraint_check(key, value, AssertionOp::AssertUnknown, false)
+                        .set_with_flags(key, value, &[], AssertionOp::AssertUnknown)
                         .map_err(KvTableError::from)?;
                     continue;
                 }
@@ -1165,11 +1183,11 @@ impl TableCommon {
                 AssertionOp::AssertNotExist
             };
             store
-                .set_with_constraint_check(
+                .set_with_flags(
                     key,
                     value,
+                    deferred_check_flags(entry.distinct && lazy_check, pessimistic && check_in_prewrite),
                     assertion,
-                    entry.distinct && lazy_check && pessimistic && check_in_prewrite,
                 )
                 .map_err(KvTableError::from)?;
         }
@@ -1472,11 +1490,11 @@ impl TableCommon {
                 .delete_with_assertion(Key::from_bytes(old_key), AssertionOp::AssertExist)
                 .map_err(KvTableError::from)?;
             store
-                .set_with_constraint_check(
+                .set_with_flags(
                     key,
                     value,
+                    deferred_check_flags(lazy_check, pessimistic && check_in_prewrite),
                     AssertionOp::AssertNotExist,
-                    lazy_check && pessimistic && check_in_prewrite,
                 )
                 .map_err(KvTableError::from)?;
         }

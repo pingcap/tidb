@@ -2723,9 +2723,6 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             self.check(Some(key))?;
             self.inner.get_local(key)
         }
-        fn mark_presume_key_not_exists(&mut self, key: &Key) {
-            self.inner.mark_presume_key_not_exists(key);
-        }
         fn cache_table_info(&mut self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
             self.inner.cache_table_info(id, info);
         }
@@ -2749,14 +2746,14 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         ) -> Result<(), StorageError> {
             self.inner.set_with_assertion(key, value, assertion)
         }
-        fn set_with_constraint_check(
+        fn set_with_flags(
             &mut self,
             key: Key,
             value: Vec<u8>,
+            flags: &[tidb_txnkv::FlagsOp],
             assertion: tidb_txnkv::AssertionOp,
-            check_in_prewrite: bool,
         ) -> Result<(), StorageError> {
-            self.inner.set_with_constraint_check(key, value, assertion, check_in_prewrite)
+            self.inner.set_with_flags(key, value, flags, assertion)
         }
         fn delete(&mut self, key: Key) -> Result<(), StorageError> {
             self.inner.delete(key)

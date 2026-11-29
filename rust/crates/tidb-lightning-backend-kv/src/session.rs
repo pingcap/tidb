@@ -62,12 +62,12 @@ impl TableStorage for MemBuf {
         Ok(())
     }
 
-    fn set_with_constraint_check(
+    fn set_with_flags(
         &mut self,
         key: Key,
         value: Vec<u8>,
+        _flags: &[tidb_txnkv::FlagsOp],
         _assertion: AssertionOp,
-        _check_in_prewrite: bool,
     ) -> Result<(), StorageError> {
         self.push(key, value);
         Ok(())

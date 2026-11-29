@@ -337,11 +337,14 @@ impl TableCommon {
                 },
             )?;
             store
-                .set_with_constraint_check(
+                .set_with_flags(
                     key,
                     value,
+                    super::index_entries::deferred_check_flags(
+                        lazy_check,
+                        pessimistic && check_in_prewrite,
+                    ),
                     AssertionOp::AssertUnknown,
-                    lazy_check && pessimistic && check_in_prewrite,
                 )
                 .map_err(KvTableError::from)?;
         }

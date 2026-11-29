@@ -172,7 +172,7 @@ const fn to_tikv_assertion_op(operation: AssertionOp) -> TikvFlagsOp {
     }
 }
 
-fn to_tikv_flags_ops(operations: &[FlagsOp]) -> Vec<TikvFlagsOp> {
+pub(crate) fn to_tikv_flags_ops(operations: &[FlagsOp]) -> Vec<TikvFlagsOp> {
     operations.iter().copied().map(to_tikv_flags_op).collect()
 }
 

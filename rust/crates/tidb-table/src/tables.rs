@@ -4331,7 +4331,6 @@ impl TableCommon {
         // encode must leave no deferred presumption behind.
         if set_presume {
             self.cache_table_info_for(store, &key);
-            store.mark_presume_key_not_exists(&key);
         }
         let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
         let check_in_prewrite =
@@ -4344,15 +4343,18 @@ impl TableCommon {
                 .note(self.table_id, key.as_bytes());
         }
         store
-            .set_with_constraint_check(
+            .set_with_flags(
                 key,
                 value,
+                index_entries::deferred_check_flags(
+                    set_presume,
+                    pessimistic && check_in_prewrite,
+                ),
                 if set_presume && !pessimistic {
                     tidb_txnkv::AssertionOp::AssertUnknown
                 } else {
                     tidb_txnkv::AssertionOp::AssertNotExist
                 },
-                set_presume && pessimistic && check_in_prewrite,
             )
             .map_err(KvTableError::from)?;
         self.write_index_entries(store, 
@@ -4795,11 +4797,14 @@ impl TableCommon {
         }
         ctx.staged_writes().note(self.table_id, key.as_bytes());
         store
-            .set_with_constraint_check(
+            .set_with_flags(
                 key,
                 value,
+                index_entries::deferred_check_flags(
+                    set_presume,
+                    pessimistic && check_in_prewrite,
+                ),
                 record_assertion,
-                set_presume && pessimistic && check_in_prewrite,
             )
             .map_err(KvTableError::from)?;
         if let Some((plan, old)) = reorg_plan {

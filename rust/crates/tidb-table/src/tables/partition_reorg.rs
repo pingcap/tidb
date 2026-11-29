@@ -224,7 +224,7 @@ impl TableCommon {
                 TableHandle::Common(_) => unreachable!("a heap table has an integer handle"),
             }
         };
-        self.check_insert_key(store, 
+        let presume = self.check_insert_key(store, 
             &key,
             &duplicate_value,
             &self.qualified_key("PRIMARY"),
@@ -239,7 +239,14 @@ impl TableCommon {
             pessimistic,
             check_in_prewrite,
         )?;
-        store.set(key, value).map_err(KvTableError::from)
+        store
+            .set_with_flags(
+                key,
+                value,
+                super::index_entries::deferred_check_flags(presume, pessimistic && check_in_prewrite),
+                tidb_txnkv::AssertionOp::AssertNone,
+            )
+            .map_err(KvTableError::from)
     }
 
     /// Go `removeRecord` on the other side of a reorganization.
