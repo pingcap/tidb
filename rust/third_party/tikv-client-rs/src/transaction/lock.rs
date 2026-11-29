@@ -3391,6 +3391,69 @@ mod tests {
         assert_eq!(result.access_locks, vec![1_000 << 18]);
     }
 
+    /// client-go `TestResolveLocksWithOptsBacksOffOnlyForRead`
+    /// (`backoffOnLockHintsInRequest`): a read whose lock was in the
+    /// request's resolved or committed hints backs off once before resolving
+    /// it; a write never does.
+    #[tokio::test]
+    async fn test_resolve_locks_with_opts_backs_off_only_for_read() {
+        use crate::txnkv::txnlock::LockHintsInRequest;
+        let lock = kvrpcpb::LockInfo {
+            key: b"lock-key".to_vec(),
+            primary_lock: b"lock-key".to_vec(),
+            lock_version: 42,
+            lock_ttl: 1,
+            txn_size: 1,
+            lock_type: kvrpcpb::Op::Put as i32,
+            ..Default::default()
+        };
+        let tests = [
+            ("write-resolved-hint", false, LockHintsInRequest::new(&[42], &[]), 0),
+            ("write-committed-hint", false, LockHintsInRequest::new(&[], &[42]), 0),
+            ("read-no-hints", true, LockHintsInRequest::default(), 0),
+            ("read-unrelated-hints", true, LockHintsInRequest::new(&[43], &[44]), 0),
+            ("read-resolved-hint", true, LockHintsInRequest::new(&[42], &[]), 1),
+            ("read-committed-hint", true, LockHintsInRequest::new(&[], &[42]), 1),
+        ];
+        for (name, for_read, lock_hints_in_request, backoffs) in tests {
+            // client-go's mocktikv answers the lock's owner as rolled back.
+            let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |request| {
+                    if request.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                        return Ok(Box::<kvrpcpb::CheckTxnStatusResponse>::default() as Box<dyn Any>);
+                    }
+                    assert!(request.is::<kvrpcpb::ResolveLockRequest>(), "{name}");
+                    Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>)
+                },
+            )));
+            let mut context = ResolveLocksContext::default();
+            context.set_async_resolve_pool_size(0);
+            let bo = Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
+                Cancellation::default(),
+                1000,
+            )));
+            LockResolver::new(context.clone())
+                .resolve_locks_with_opts(
+                    pd,
+                    Keyspace::Disable,
+                    None,
+                    Arc::clone(&bo),
+                    crate::txnkv::txnlock::ResolveLocksOptions {
+                        caller_start_ts: u64::MAX,
+                        locks: vec![lock.clone()],
+                        for_read,
+                        lock_hints_in_request,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            context.close().await;
+            let times = bo.lock().await.times_by_type().get("txnLockFast").copied();
+            assert_eq!(times.unwrap_or(0), backoffs, "{name}");
+        }
+    }
+
     #[test]
     fn read_lock_request_hints_are_immutable_snapshots() {
         let context = ReadLockContext::default();
