@@ -75,15 +75,16 @@ mod client;
 pub mod gc;
 mod kv_snapshot;
 pub(crate) mod latch;
-mod lock;
+// client-go `txnkv/txnlock/lock_resolver.go` lives at its Go path.
+pub(crate) use crate::txnkv::txnlock::lock_resolver as lock;
 pub mod lowering;
 mod priority;
 pub mod range_task;
 #[allow(dead_code)]
 mod rbt;
-mod requests;
-pub use lock::extract_lock_from_key_error;
-pub use lock::extract_locks_from_key_error;
+pub(crate) mod requests;
+pub use crate::txnkv::txnlock::lock::extract_lock_from_key_error;
+pub use crate::txnkv::txnlock::lock::extract_locks_from_key_error;
 pub(crate) use lock::reject_shared_locks;
 pub(crate) use lock::resolve_locks_for_read_with_context_result;
 pub(crate) use lock::resolve_locks_with_context;
