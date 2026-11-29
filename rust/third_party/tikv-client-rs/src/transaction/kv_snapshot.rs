@@ -78,6 +78,9 @@ struct KvSnapshotMu {
     read_lock_context: ReadLockContext,
     request_source: RequestSource,
     enable_async_batch_get: bool,
+    sample_step: u32,
+    key_only: bool,
+    scan_batch_size: u32,
     cache: SnapshotCache,
 }
 
@@ -212,6 +215,9 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 read_lock_context: ReadLockContext::default(),
                 request_source: RequestSource::default(),
                 enable_async_batch_get: false,
+                sample_step: 0,
+                key_only: false,
+                scan_batch_size: crate::transaction::transaction::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE,
                 cache: SnapshotCache::default(),
             }),
         }
@@ -349,6 +355,77 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             .into_iter()
             .map(|pair| pair.truncate_keyspace(keyspace))
             .collect())
+    }
+
+    /// client-go `KVSnapshot.Iter` / `IterReverse` drained to `limit`: the
+    /// pairs of `range` at the snapshot's version, in key order (descending
+    /// when `reverse`). A scan never fills the read cache.
+    pub async fn scan(
+        &self,
+        range: impl Into<crate::BoundRange>,
+        limit: u32,
+        reverse: bool,
+    ) -> Result<Vec<crate::KvPair>> {
+        let keyspace = self.keyspace;
+        let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
+        let (scan, trace) = {
+            let mu = self.read_mu();
+            let mut get = self.read_settings(&mu);
+            if get.replica_read_config.read_type.is_follower_read() {
+                if let Some(adjuster) = &mu.replica_read_adjuster {
+                    get.replica_read_config.apply_adjustment(adjuster(1));
+                }
+            }
+            let scan = crate::transaction::transaction::SnapshotScan {
+                get,
+                scan_rpc_interceptor: snapshot_runtime_interceptor(mu.rpc_interceptor.clone(), None),
+                replica_read_config: ReplicaReadConfig {
+                    read_type: mu.replica_read_config.read_type,
+                    busy_threshold_ms: mu.replica_read_config.busy_threshold_ms,
+                    ..Default::default()
+                },
+                region_backoff: self.region_backoff.clone(),
+                sample_step: mu.sample_step,
+                key_only: mu.key_only,
+                // client-go `newScanner` normalizes a batch size of 0 or 1.
+                scan_batch_size: if mu.scan_batch_size <= 1 {
+                    crate::transaction::transaction::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE
+                } else {
+                    mu.scan_batch_size
+                },
+                reverse,
+            };
+            let trace = snapshot_read_trace_context_of(
+                mu.exec_details.as_ref(),
+                mu.caller_context.as_ref(),
+                mu.timestamp.version(),
+            );
+            (scan, trace)
+        };
+        let read = scan.run(range, limit);
+        let pairs = match trace {
+            Some(statement) => crate::trace::with_trace_context(statement, Box::pin(read)).await?,
+            None => read.await?,
+        };
+        Ok(pairs
+            .into_iter()
+            .map(|pair| pair.truncate_keyspace(keyspace))
+            .collect())
+    }
+
+    /// See [`crate::Transaction::set_snapshot_key_only`].
+    pub fn set_key_only(&self, key_only: bool) {
+        self.write_mu().key_only = key_only;
+    }
+
+    /// See [`crate::Transaction::set_snapshot_scan_batch_size`].
+    pub fn set_scan_batch_size(&self, batch_size: u32) {
+        self.write_mu().scan_batch_size = batch_size;
+    }
+
+    /// See [`crate::Transaction::set_sample_step`].
+    pub fn set_sample_step(&self, sample_step: u32) {
+        self.write_mu().sample_step = sample_step;
     }
 
     /// The snapshot's settings for one read request.
@@ -795,6 +872,63 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0], requests[1]);
+    }
+
+    type ScanRequests = Arc<Mutex<Vec<kvrpcpb::ScanRequest>>>;
+
+    /// A store that records every Scan and answers two pairs.
+    fn recording_scan_store() -> (Arc<MockPdClient>, ScanRequests) {
+        let requests = ScanRequests::default();
+        let captured = Arc::clone(&requests);
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                let request = request.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+                captured.lock().unwrap().push(request.clone());
+                let pairs = [b"k1".to_vec(), b"k2".to_vec()]
+                    .into_iter()
+                    .map(|key| kvrpcpb::KvPair {
+                        key,
+                        value: b"value".to_vec(),
+                        ..Default::default()
+                    })
+                    .collect();
+                Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        (pd_client, requests)
+    }
+
+    /// client-go's `KVTxn.Iter` scans through its `KVSnapshot`: a snapshot
+    /// scan sends the request a transaction's scan at the same version and
+    /// settings sends, and answers the same pairs.
+    #[tokio::test]
+    async fn a_snapshot_scan_sends_the_request_a_transaction_scan_sends() {
+        let (pd_client, requests) = recording_scan_store();
+        let (mut transaction, mut snapshot) = read_pair(&pd_client, 10);
+        on_both!(transaction, snapshot, |reader| {
+            reader.set_priority(Priority::High);
+            reader.set_not_fill_cache(true);
+            reader.set_task_id(7);
+            reader.set_resource_group_tag(Some(b"tag".to_vec()));
+            reader.set_request_source_type("lightning");
+        });
+        transaction.set_sample_step(3);
+        snapshot.set_sample_step(3);
+        let from_transaction = transaction
+            .scan(b"a".to_vec()..b"z".to_vec(), 10)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>();
+        let from_snapshot = snapshot.scan(b"a".to_vec()..b"z".to_vec(), 10, false).await.unwrap();
+        assert_eq!(from_transaction, from_snapshot);
+        assert_eq!(from_snapshot.len(), 2);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[0].sample_step, 3);
     }
 
     /// client-go `KVSnapshot.BatchGet` answers keys it read before from its

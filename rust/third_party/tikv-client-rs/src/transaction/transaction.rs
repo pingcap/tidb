@@ -1215,6 +1215,284 @@ impl<PdC: PdClient> PointGet<PdC> {
     }
 }
 
+/// client-go `Scanner` over a `KVSnapshot`: the snapshot's settings for one
+/// scan. Its lock-resolving Get uses `get`, a [`PointGet`]'s settings (the
+/// one-item replica read and the snapshot's stats interceptor).
+/// [`Transaction::scan`] and [`KvSnapshot::scan`] fill one from their
+/// settings.
+pub(crate) struct SnapshotScan<PdC: PdClient> {
+    pub(crate) get: PointGet<PdC>,
+    pub(crate) scan_rpc_interceptor: Option<RpcInterceptorChain>,
+    pub(crate) replica_read_config: ReplicaReadConfig,
+    pub(crate) region_backoff: Backoff,
+    pub(crate) sample_step: u32,
+    pub(crate) key_only: bool,
+    pub(crate) scan_batch_size: u32,
+    pub(crate) reverse: bool,
+}
+
+impl<PdC: PdClient> SnapshotScan<PdC> {
+    /// Scans the physical `new_range` for at most `new_limit` pairs, with
+    /// physical keys.
+    pub(crate) async fn run(self, new_range: BoundRange, new_limit: u32) -> Result<Vec<KvPair>> {
+        let get = self.get;
+        let timestamp = get.timestamp;
+        let snapshot_version = timestamp.version();
+        let rpc = get.rpc;
+        let keyspace = get.keyspace;
+        let keyspace_name = get.keyspace_name;
+        let lock_backoff = get.lock_backoff;
+        let region_backoff = self.region_backoff;
+        let scan_rpc_interceptor = self.scan_rpc_interceptor;
+        let get_rpc_interceptor = get.rpc_interceptor;
+        let snapshot_runtime_stats = get.runtime_stats;
+        let snapshot_variables = get.variables;
+        let scanner_retry_owner =
+            crate::request::plan::new_snapshot_retry_owner(Arc::clone(&snapshot_variables));
+        let resource_group_name = get.resource_group_name;
+        let resource_control = get.resource_control;
+        let ru_details = get.ru_details;
+        let priority = get.priority;
+        let sample_step = self.sample_step;
+        let key_only = self.key_only;
+        let scan_batch_size = self.scan_batch_size;
+        let not_fill_cache = get.not_fill_cache;
+        let isolation_level = get.isolation_level;
+        let task_id = get.task_id;
+        let resource_group_tag = get.resource_group_tag;
+        let resource_group_tagger = get.resource_group_tagger;
+        let transaction_resource_group_tagger = get.transaction_resource_group_tagger;
+        let read_timestamp_validator = get.read_timestamp_validator;
+        let snapshot_visibility_validator = get.visibility_validator;
+        let replica_read_config = self.replica_read_config;
+        let get_replica_read_config = get.replica_read_config;
+        let snapshot_read_timeout = get.read_timeout;
+        let read_replica_scope = get.read_replica_scope;
+        let read_lock_context = get.read_lock_context;
+        let lock_resolver_context = get.lock_resolver_context;
+        let request_source = get.request_source;
+        let max_timestamp_point_get = snapshot_version == u64::MAX;
+        let reverse = self.reverse;
+        let mut range = new_range;
+        let (scan_start, scan_end) = range.clone().into_keys();
+        let mut pairs = Vec::new();
+
+        while pairs.len() < new_limit as usize {
+            let remaining = new_limit.saturating_sub(pairs.len() as u32);
+            let request_limit = remaining.min(scan_batch_size);
+            let mut request = new_scan_request(
+                range.clone(),
+                timestamp.clone(),
+                request_limit,
+                key_only,
+                reverse,
+                sample_step,
+            );
+            let scan_resource_group_tag = apply_snapshot_resource_group_tag(
+                &mut request,
+                resource_group_tag.as_ref(),
+                transaction_resource_group_tagger.as_ref(),
+                resource_group_tagger.as_ref(),
+                SnapshotRequestType::Scan,
+            );
+            let plan = plan_with_keyspace_name(
+                rpc.clone(),
+                keyspace,
+                keyspace_name.as_deref(),
+                scan_rpc_interceptor.clone(),
+                resource_group_name.as_deref(),
+                resource_control.clone(),
+                ru_details.clone(),
+                replica_read_config.clone(),
+                request,
+            )
+            .request_source(request_source.clone())
+            .priority(priority)
+            .not_fill_cache(not_fill_cache)
+            .isolation_level(isolation_level)
+            .task_id(task_id)
+            .resource_group_tag(scan_resource_group_tag)
+            .snapshot_read_timeout(None, SNAPSHOT_READ_TIMEOUT_MEDIUM)
+            .validate_read_timestamp(
+                read_timestamp_validator.clone(),
+                timestamp.version(),
+                replica_read_config.stale_read,
+                String::new(),
+            )
+            .validate_snapshot_visibility(
+                snapshot_visibility_validator.clone(),
+                snapshot_version,
+            )
+            .resolve_response_lock_for_scan(
+                timestamp.clone(),
+                lock_backoff.clone(),
+                keyspace,
+                lock_resolver_context.clone(),
+                snapshot_variables.clone(),
+            )
+            .without_snapshot_lock_backoff_stats()
+            .process(PreserveScannerPairErrors)
+            .preserve_shard()
+            .retry_multi_region_with_snapshot_stats(
+                region_backoff.clone(),
+                None,
+                snapshot_variables.clone(),
+            )
+            .snapshot_retry_owner(Arc::clone(&scanner_retry_owner))
+            .one_region(reverse)
+            .merge(CollectScannerRegionBatch)
+            .plan();
+            let region_batch = plan.execute().await?;
+            let region_start: Key = region_batch.range.0.into();
+            let region_end: Key = region_batch.range.1.into();
+            let raw_batch = region_batch.pairs;
+            let raw_batch_len = raw_batch.len();
+            let raw_last_key = raw_batch.last().map(|raw_last| -> Result<Key> {
+                if raw_last.key.is_empty() {
+                    let error = raw_last.error.as_ref().ok_or_else(|| {
+                        Error::StringError(
+                            "scan pair has neither a key nor a key error".to_owned(),
+                        )
+                    })?;
+                    Ok(extract_lock_from_key_error(error)?.key.into())
+                } else {
+                    Ok(raw_last.key.clone().into())
+                }
+            });
+            let mut batch = Vec::new();
+            for mut pair in raw_batch {
+                if pair.error.is_none() {
+                    batch.push(KvPair::from(pair));
+                    continue;
+                }
+
+                let logical_key: Key = if pair.key.is_empty() {
+                    extract_lock_from_key_error(
+                        pair.error.as_ref().expect("pair error checked above"),
+                    )?
+                    .key
+                    .into()
+                } else {
+                    std::mem::take(&mut pair.key).into()
+                };
+                let request_key =
+                    logical_key.clone().encode_keyspace(keyspace, KeyMode::Txn);
+                let mut request = new_get_request(request_key, timestamp.clone());
+                let get_resource_group_tag = apply_snapshot_resource_group_tag(
+                    &mut request,
+                    resource_group_tag.as_ref(),
+                    transaction_resource_group_tagger.as_ref(),
+                    resource_group_tagger.as_ref(),
+                    SnapshotRequestType::Get,
+                );
+                let get_plan = plan_with_keyspace_name(
+                    rpc.clone(),
+                    keyspace,
+                    keyspace_name.as_deref(),
+                    get_rpc_interceptor.clone(),
+                    resource_group_name.as_deref(),
+                    resource_control.clone(),
+                    ru_details.clone(),
+                    get_replica_read_config.clone(),
+                    request,
+                )
+                .request_source(request_source.clone())
+                .priority(priority)
+                .not_fill_cache(not_fill_cache)
+                .isolation_level(isolation_level)
+                .task_id(task_id)
+                .resource_group_tag(get_resource_group_tag)
+                .snapshot_read_timeout(
+                    snapshot_read_timeout,
+                    SNAPSHOT_READ_TIMEOUT_SHORT,
+                )
+                .validate_read_timestamp(
+                    read_timestamp_validator.clone(),
+                    timestamp.version(),
+                    get_replica_read_config.stale_read,
+                    read_replica_scope.clone(),
+                )
+                .resolve_lock_for_read(
+                    timestamp.clone(),
+                    lock_backoff.clone(),
+                    keyspace,
+                    read_lock_context.clone(),
+                    lock_resolver_context.clone(),
+                    snapshot_runtime_stats.clone(),
+                    snapshot_variables.clone(),
+                )
+                .force_lite_lock_resolution()
+                .without_snapshot_lock_backoff_stats()
+                .max_timestamp_point_get(max_timestamp_point_get)
+                .retry_multi_region_with_snapshot_stats(
+                    DEFAULT_REGION_BACKOFF,
+                    snapshot_runtime_stats.clone(),
+                    snapshot_variables.clone(),
+                )
+                .snapshot_retry_owner(Arc::clone(&scanner_retry_owner))
+                .without_snapshot_region_backoff_stats()
+                .merge(CollectSingle)
+                .post_process_default()
+                .plan();
+                if let Some(value) = get_plan.execute().await? {
+                    if !value.is_empty() {
+                        batch.push(KvPair::new(logical_key, value));
+                    }
+                }
+            }
+            let mut batch: Vec<_> = batch
+                .into_iter()
+                .map(|pair| pair.encode_keyspace(keyspace, KeyMode::Txn))
+                .collect();
+            batch.sort_unstable_by(|left, right| {
+                if reverse {
+                    right.key().cmp(left.key())
+                } else {
+                    left.key().cmp(right.key())
+                }
+            });
+            pairs.extend(batch);
+            if pairs.len() >= new_limit as usize {
+                break;
+            }
+
+            let next_key = if raw_batch_len < request_limit as usize {
+                if reverse {
+                    region_start
+                } else {
+                    region_end
+                }
+            } else {
+                let raw_last_key = raw_last_key.ok_or_else(|| {
+                    Error::StringError("full scanner batch is empty".to_owned())
+                })??;
+                let raw_last_key = raw_last_key.encode_keyspace(keyspace, KeyMode::Txn);
+                if reverse {
+                    raw_last_key
+                } else {
+                    raw_last_key.next_key()
+                }
+            };
+            let exhausted = if reverse {
+                next_key.is_empty() || next_key <= scan_start
+            } else {
+                next_key.is_empty()
+                    || scan_end.as_ref().is_some_and(|end| next_key >= *end)
+            };
+            if exhausted {
+                break;
+            }
+            if reverse {
+                range.to = Bound::Excluded(next_key);
+            } else {
+                range.from = Bound::Included(next_key);
+            }
+        }
+
+        Ok(pairs)
+    }
+}
+
 /// client-go `KVSnapshot.BatchGet`'s request: the snapshot's settings for one
 /// batch read (`replica_read_config` before any adjustment, which the plan
 /// applies per region). [`Transaction::batch_get`] and
@@ -5372,27 +5650,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         reverse: bool,
     ) -> Result<impl Iterator<Item = KvPair>> {
         self.check_allow_operation().await?;
-        let timestamp = self.snapshot_timestamp.clone();
-        let snapshot_version = timestamp.version();
-        let rpc = self.rpc.clone();
-        let retry_options = self.options.retry_options.clone();
         let keyspace = self.keyspace;
-        let keyspace_name = self.keyspace_name.clone();
-        let scan_rpc_interceptor = snapshot_runtime_interceptor(self.rpc_interceptor.clone(), None);
-        let get_rpc_interceptor = snapshot_runtime_interceptor(
-            self.rpc_interceptor.clone(),
-            self.snapshot_runtime_stats.clone(),
-        );
-        let snapshot_runtime_stats = self.snapshot_runtime_stats.clone();
-        let snapshot_variables = self.snapshot_variables.clone();
-        let scanner_retry_owner =
-            crate::request::plan::new_snapshot_retry_owner(Arc::clone(&snapshot_variables));
-        let resource_group_name = self.snapshot_resource_group_name().map(str::to_owned);
-        let resource_control = self.resource_control.clone();
-        let ru_details = self.ru_details.clone();
-        let priority = self.options.priority;
-        let sample_step = self.sample_step;
-        let key_only = key_only || self.snapshot_key_only;
         // client-go defers this normalization to `newScanner`, so a stored
         // zero or one cannot make a scanner fail to advance.
         let scan_batch_size = if self.snapshot_scan_batch_size <= 1 {
@@ -5400,22 +5658,46 @@ impl<PdC: PdClient> Transaction<PdC> {
         } else {
             self.snapshot_scan_batch_size
         };
-        let not_fill_cache = self.not_fill_cache;
-        let isolation_level = self.isolation_level;
-        let task_id = self.task_id;
-        let resource_group_tag = self.resource_group_tag.clone();
-        let resource_group_tagger = self.resource_group_tagger.clone();
-        let transaction_resource_group_tagger = self.transaction_resource_group_tagger.clone();
-        let read_timestamp_validator = self.read_timestamp_validator.clone();
-        let snapshot_visibility_validator = self.snapshot_visibility_validator.clone();
-        let replica_read_config = self.snapshot_scanner_replica_read_config();
-        let get_replica_read_config = self.replica_read_config_for_items(1);
-        let snapshot_read_timeout = self.snapshot_read_timeout;
-        let read_replica_scope = self.read_replica_scope.clone();
-        let read_lock_context = self.read_lock_context.clone();
-        let lock_resolver_context = self.lock_resolver_context.clone();
-        let request_source = self.commit_settings.request_source.context_value();
-        let max_timestamp_point_get = timestamp.version() == u64::MAX;
+        let scan = SnapshotScan {
+            get: PointGet {
+                timestamp: self.snapshot_timestamp.clone(),
+                rpc: self.rpc.clone(),
+                keyspace,
+                keyspace_name: self.keyspace_name.clone(),
+                lock_backoff: self.options.retry_options.lock_backoff.clone(),
+                rpc_interceptor: snapshot_runtime_interceptor(
+                    self.rpc_interceptor.clone(),
+                    self.snapshot_runtime_stats.clone(),
+                ),
+                runtime_stats: self.snapshot_runtime_stats.clone(),
+                variables: self.snapshot_variables.clone(),
+                resource_group_name: self.snapshot_resource_group_name().map(str::to_owned),
+                resource_control: self.resource_control.clone(),
+                ru_details: self.ru_details.clone(),
+                priority: self.options.priority,
+                not_fill_cache: self.not_fill_cache,
+                isolation_level: self.isolation_level,
+                task_id: self.task_id,
+                resource_group_tag: self.resource_group_tag.clone(),
+                resource_group_tagger: self.resource_group_tagger.clone(),
+                transaction_resource_group_tagger: self.transaction_resource_group_tagger.clone(),
+                read_timeout: self.snapshot_read_timeout,
+                read_timestamp_validator: self.read_timestamp_validator.clone(),
+                visibility_validator: self.snapshot_visibility_validator.clone(),
+                read_replica_scope: self.read_replica_scope.clone(),
+                replica_read_config: self.replica_read_config_for_items(1),
+                read_lock_context: self.read_lock_context.clone(),
+                lock_resolver_context: self.lock_resolver_context.clone(),
+                request_source: self.commit_settings.request_source.context_value(),
+            },
+            scan_rpc_interceptor: snapshot_runtime_interceptor(self.rpc_interceptor.clone(), None),
+            replica_read_config: self.snapshot_scanner_replica_read_config(),
+            region_backoff: self.options.retry_options.region_backoff.clone(),
+            sample_step: self.sample_step,
+            key_only: key_only || self.snapshot_key_only,
+            scan_batch_size,
+            reverse,
+        };
         let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
 
         self.buffer
@@ -5425,225 +5707,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 // Go Scanner never populates the snapshot's point-read cache.
                 false,
                 reverse,
-                move |new_range, new_limit| async move {
-                    let mut range = new_range;
-                    let (scan_start, scan_end) = range.clone().into_keys();
-                    let mut pairs = Vec::new();
-
-                    while pairs.len() < new_limit as usize {
-                        let remaining = new_limit.saturating_sub(pairs.len() as u32);
-                        let request_limit = remaining.min(scan_batch_size);
-                        let mut request = new_scan_request(
-                            range.clone(),
-                            timestamp.clone(),
-                            request_limit,
-                            key_only,
-                            reverse,
-                            sample_step,
-                        );
-                        let scan_resource_group_tag = apply_snapshot_resource_group_tag(
-                            &mut request,
-                            resource_group_tag.as_ref(),
-                            transaction_resource_group_tagger.as_ref(),
-                            resource_group_tagger.as_ref(),
-                            SnapshotRequestType::Scan,
-                        );
-                        let plan = plan_with_keyspace_name(
-                            rpc.clone(),
-                            keyspace,
-                            keyspace_name.as_deref(),
-                            scan_rpc_interceptor.clone(),
-                            resource_group_name.as_deref(),
-                            resource_control.clone(),
-                            ru_details.clone(),
-                            replica_read_config.clone(),
-                            request,
-                        )
-                        .request_source(request_source.clone())
-                        .priority(priority)
-                        .not_fill_cache(not_fill_cache)
-                        .isolation_level(isolation_level)
-                        .task_id(task_id)
-                        .resource_group_tag(scan_resource_group_tag)
-                        .snapshot_read_timeout(None, SNAPSHOT_READ_TIMEOUT_MEDIUM)
-                        .validate_read_timestamp(
-                            read_timestamp_validator.clone(),
-                            timestamp.version(),
-                            replica_read_config.stale_read,
-                            String::new(),
-                        )
-                        .validate_snapshot_visibility(
-                            snapshot_visibility_validator.clone(),
-                            snapshot_version,
-                        )
-                        .resolve_response_lock_for_scan(
-                            timestamp.clone(),
-                            retry_options.lock_backoff.clone(),
-                            keyspace,
-                            lock_resolver_context.clone(),
-                            snapshot_variables.clone(),
-                        )
-                        .without_snapshot_lock_backoff_stats()
-                        .process(PreserveScannerPairErrors)
-                        .preserve_shard()
-                        .retry_multi_region_with_snapshot_stats(
-                            retry_options.region_backoff.clone(),
-                            None,
-                            snapshot_variables.clone(),
-                        )
-                        .snapshot_retry_owner(Arc::clone(&scanner_retry_owner))
-                        .one_region(reverse)
-                        .merge(CollectScannerRegionBatch)
-                        .plan();
-                        let region_batch = plan.execute().await?;
-                        let region_start: Key = region_batch.range.0.into();
-                        let region_end: Key = region_batch.range.1.into();
-                        let raw_batch = region_batch.pairs;
-                        let raw_batch_len = raw_batch.len();
-                        let raw_last_key = raw_batch.last().map(|raw_last| -> Result<Key> {
-                            if raw_last.key.is_empty() {
-                                let error = raw_last.error.as_ref().ok_or_else(|| {
-                                    Error::StringError(
-                                        "scan pair has neither a key nor a key error".to_owned(),
-                                    )
-                                })?;
-                                Ok(extract_lock_from_key_error(error)?.key.into())
-                            } else {
-                                Ok(raw_last.key.clone().into())
-                            }
-                        });
-                        let mut batch = Vec::new();
-                        for mut pair in raw_batch {
-                            if pair.error.is_none() {
-                                batch.push(KvPair::from(pair));
-                                continue;
-                            }
-
-                            let logical_key: Key = if pair.key.is_empty() {
-                                extract_lock_from_key_error(
-                                    pair.error.as_ref().expect("pair error checked above"),
-                                )?
-                                .key
-                                .into()
-                            } else {
-                                std::mem::take(&mut pair.key).into()
-                            };
-                            let request_key =
-                                logical_key.clone().encode_keyspace(keyspace, KeyMode::Txn);
-                            let mut request = new_get_request(request_key, timestamp.clone());
-                            let get_resource_group_tag = apply_snapshot_resource_group_tag(
-                                &mut request,
-                                resource_group_tag.as_ref(),
-                                transaction_resource_group_tagger.as_ref(),
-                                resource_group_tagger.as_ref(),
-                                SnapshotRequestType::Get,
-                            );
-                            let get_plan = plan_with_keyspace_name(
-                                rpc.clone(),
-                                keyspace,
-                                keyspace_name.as_deref(),
-                                get_rpc_interceptor.clone(),
-                                resource_group_name.as_deref(),
-                                resource_control.clone(),
-                                ru_details.clone(),
-                                get_replica_read_config.clone(),
-                                request,
-                            )
-                            .request_source(request_source.clone())
-                            .priority(priority)
-                            .not_fill_cache(not_fill_cache)
-                            .isolation_level(isolation_level)
-                            .task_id(task_id)
-                            .resource_group_tag(get_resource_group_tag)
-                            .snapshot_read_timeout(
-                                snapshot_read_timeout,
-                                SNAPSHOT_READ_TIMEOUT_SHORT,
-                            )
-                            .validate_read_timestamp(
-                                read_timestamp_validator.clone(),
-                                timestamp.version(),
-                                get_replica_read_config.stale_read,
-                                read_replica_scope.clone(),
-                            )
-                            .resolve_lock_for_read(
-                                timestamp.clone(),
-                                retry_options.lock_backoff.clone(),
-                                keyspace,
-                                read_lock_context.clone(),
-                                lock_resolver_context.clone(),
-                                snapshot_runtime_stats.clone(),
-                                snapshot_variables.clone(),
-                            )
-                            .force_lite_lock_resolution()
-                            .without_snapshot_lock_backoff_stats()
-                            .max_timestamp_point_get(max_timestamp_point_get)
-                            .retry_multi_region_with_snapshot_stats(
-                                DEFAULT_REGION_BACKOFF,
-                                snapshot_runtime_stats.clone(),
-                                snapshot_variables.clone(),
-                            )
-                            .snapshot_retry_owner(Arc::clone(&scanner_retry_owner))
-                            .without_snapshot_region_backoff_stats()
-                            .merge(CollectSingle)
-                            .post_process_default()
-                            .plan();
-                            if let Some(value) = get_plan.execute().await? {
-                                if !value.is_empty() {
-                                    batch.push(KvPair::new(logical_key, value));
-                                }
-                            }
-                        }
-                        let mut batch: Vec<_> = batch
-                            .into_iter()
-                            .map(|pair| pair.encode_keyspace(keyspace, KeyMode::Txn))
-                            .collect();
-                        batch.sort_unstable_by(|left, right| {
-                            if reverse {
-                                right.key().cmp(left.key())
-                            } else {
-                                left.key().cmp(right.key())
-                            }
-                        });
-                        pairs.extend(batch);
-                        if pairs.len() >= new_limit as usize {
-                            break;
-                        }
-
-                        let next_key = if raw_batch_len < request_limit as usize {
-                            if reverse {
-                                region_start
-                            } else {
-                                region_end
-                            }
-                        } else {
-                            let raw_last_key = raw_last_key.ok_or_else(|| {
-                                Error::StringError("full scanner batch is empty".to_owned())
-                            })??;
-                            let raw_last_key = raw_last_key.encode_keyspace(keyspace, KeyMode::Txn);
-                            if reverse {
-                                raw_last_key
-                            } else {
-                                raw_last_key.next_key()
-                            }
-                        };
-                        let exhausted = if reverse {
-                            next_key.is_empty() || next_key <= scan_start
-                        } else {
-                            next_key.is_empty()
-                                || scan_end.as_ref().is_some_and(|end| next_key >= *end)
-                        };
-                        if exhausted {
-                            break;
-                        }
-                        if reverse {
-                            range.to = Bound::Excluded(next_key);
-                        } else {
-                            range.from = Bound::Included(next_key);
-                        }
-                    }
-
-                    Ok(pairs)
-                },
+                move |new_range, new_limit| scan.run(new_range, new_limit),
             )
             .await
             .map(move |pairs| pairs.map(move |pair| pair.truncate_keyspace(keyspace)))
