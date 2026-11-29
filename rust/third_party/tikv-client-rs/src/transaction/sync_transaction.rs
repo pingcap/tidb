@@ -26,6 +26,14 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
         Self { inner, runtime }
     }
 
+    /// client-go `KVTxn.GetUnionStore`, blocking on this wrapper's runtime.
+    pub fn get_union_store(&self) -> SyncUnionStore<PdC> {
+        SyncUnionStore {
+            store: self.inner.get_union_store(),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
     /// client-go `KVTxn.GetSnapshot`, blocking on this wrapper's runtime.
     pub fn get_snapshot(&self) -> SyncKvSnapshot<PdC> {
         SyncKvSnapshot {
@@ -247,5 +255,52 @@ impl<PdC: PdClient> SyncKvSnapshot<PdC> {
     /// client-go `KVSnapshot.Iter` / `IterReverse` drained to `limit`.
     pub fn scan(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
         safe_block_on(&self.runtime, self.snapshot.scan(range, limit, reverse))
+    }
+}
+
+/// A transaction's [`crate::UnionStore`] with blocking reads, shared by its
+/// readers.
+pub struct SyncUnionStore<PdC: PdClient = PdRpcClient> {
+    store: crate::UnionStore<PdC>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl<PdC: PdClient> Clone for SyncUnionStore<PdC> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+}
+
+impl<PdC: PdClient> SyncUnionStore<PdC> {
+    /// The store, for its snapshot's settings.
+    pub fn inner(&self) -> &crate::UnionStore<PdC> {
+        &self.store
+    }
+
+    /// Runs one read of the store to completion on this wrapper's runtime,
+    /// for a caller that wraps the future (a trace span, a ctx).
+    pub fn block_on<'a, F, T>(&'a self, operation: impl FnOnce(&'a crate::UnionStore<PdC>) -> F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>> + 'a,
+    {
+        safe_block_on(&self.runtime, operation(&self.store))
+    }
+
+    /// client-go `KVUnionStore.Get`.
+    pub fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
+        safe_block_on(&self.runtime, self.store.get(key))
+    }
+
+    /// client-go `KVTxn.BatchGet`.
+    pub fn batch_get(&self, keys: impl IntoIterator<Item = impl Into<Key>>) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.store.batch_get(keys))
+    }
+
+    /// client-go `KVUnionStore.Iter` / `IterReverse` drained to `limit`.
+    pub fn scan(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.store.scan(range, limit, reverse))
     }
 }

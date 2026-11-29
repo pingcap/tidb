@@ -170,6 +170,12 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// The wrapped client transaction, for engine options TiDB sets directly
     /// (priorities, resource groups, schema hooks).
+    pub fn transaction(&self) -> &SyncTransaction<PdC> {
+        &self.transaction
+    }
+
+    /// The wrapped client transaction, for engine options TiDB sets directly
+    /// (priorities, resource groups, schema hooks).
     pub fn transaction_mut(&mut self) -> &mut SyncTransaction<PdC> {
         &mut self.transaction
     }
