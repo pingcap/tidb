@@ -131,9 +131,67 @@ fn start_thread(first: Job) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// Go's handoff of a value to the goroutine that uses it, returned when
+/// the goroutine ends (`go func() { defer func() { back <- v }(); ... }()`):
+/// the goroutine's hold on `T`. Dropping the hold, however the goroutine
+/// ends (or when it never starts), gives `T` back. The owner takes it back
+/// from its channel at `Close`, as Go's owner does after waiting for the
+/// goroutine, so no lock guards `T` while the goroutine uses it.
+pub struct GiveBack<T> {
+    item: Option<T>,
+    back: Option<Box<dyn FnOnce(T) + Send>>,
+}
+
+impl<T> GiveBack<T> {
+    /// Holds `item` until the hold drops, then calls `back` with it.
+    pub fn new(item: T, back: impl FnOnce(T) + Send + 'static) -> Self {
+        Self {
+            item: Some(item),
+            back: Some(Box::new(back)),
+        }
+    }
+
+    /// The held value.
+    pub fn get(&self) -> &T {
+        self.item.as_ref().expect("held until dropped")
+    }
+
+    /// The held value.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.item.as_mut().expect("held until dropped")
+    }
+}
+
+impl<T> Drop for GiveBack<T> {
+    fn drop(&mut self) {
+        if let (Some(item), Some(back)) = (self.item.take(), self.back.take()) {
+            back(item);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::go;
+    #[test]
+    fn a_give_back_returns_its_value_however_the_goroutine_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = GiveBack::new(7, move |v| tx.send(v).unwrap());
+        let ended = go(move || {
+            let mut held = held;
+            *held.get_mut() += 1;
+            panic!("the goroutine fails");
+        })
+        .unwrap()
+        .join();
+        assert!(ended.is_err());
+        assert_eq!(rx.recv().unwrap(), 8);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(GiveBack::new("never started", move |v| tx.send(v).unwrap()));
+        assert_eq!(rx.recv().unwrap(), "never started");
+    }
+
+    use super::{go, GiveBack};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 

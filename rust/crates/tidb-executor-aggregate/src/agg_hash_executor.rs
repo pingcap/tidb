@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select, Receiver, Sender};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
@@ -85,21 +86,6 @@ struct ParallelExec<C: Columns + Send + Sync + 'static> {
     /// until `Close` has drained `finalOutputCh`, which closes only after
     /// the fetcher ends. The fetcher gives it back when it ends.
     child_back: Option<Receiver<Box<dyn Executor>>>,
-}
-
-/// The fetcher's hold on the child: dropping it, however the fetcher
-/// ends, gives the child back.
-struct FetcherChild {
-    child: Option<Box<dyn Executor>>,
-    back: Sender<Box<dyn Executor>>,
-}
-
-impl Drop for FetcherChild {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            let _ = self.back.send(child);
-        }
-    }
 }
 
 struct PendingWorkers<C: Columns + Send + Sync + 'static> {
@@ -443,10 +429,14 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         if let Some(parallel) = self.parallel.as_mut() {
             parallel.child_back = Some(child_rx);
         }
-        let fetcher_child = FetcherChild {
-            child: Some(self.child.take().expect("the executor owns its child before the parallel run")),
-            back: child_tx,
-        };
+        // The fetcher's hold on the child: however the fetcher ends, the
+        // child goes back.
+        let fetcher_child = GiveBack::new(
+            self.child.take().expect("the executor owns its child before the parallel run"),
+            move |child| {
+                let _ = child_tx.send(child);
+            },
+        );
         let fetcher = {
             let mut fetcher_child = fetcher_child;
             let mem_tracker = Arc::clone(&self.mem_tracker);
@@ -504,7 +494,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         },
                     };
                     let m_size = input.chk.memory_usage();
-                    let result = fetcher_child.child.as_mut().expect("the fetcher holds the child").next(&mut input.chk);
+                    let result = fetcher_child.get_mut().next(&mut input.chk);
                     if let Err(error) = result {
                         let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
                         mem_tracker.consume(-m_size);

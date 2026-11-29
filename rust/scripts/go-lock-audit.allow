@@ -1,0 +1,48 @@
+# go-lock-audit --check allowlist: GO_PLAIN fields (a Rust lock where the Go field is plain).
+# One `Struct.field  why` per line. Remove a line when its lock goes; add one only with a reason
+# (a register row, or the Go lock the audit misses: sync.Map, a struct-level mutex).
+
+ArbitrationContext.arbitrate_helper  unreviewed: present 2026-11-29
+BrieQueue.last_clear_time  unreviewed: present 2026-11-29
+BrieQueue.tasks  Go sync.Map: a lock in Go too
+BrieQueueItem.info  unreviewed: present 2026-11-29
+Cluster.delay_events  unreviewed: present 2026-11-29
+CompressionEstimator.ratio  Go sync.Map: a lock in Go too
+CompressionEstimator.records  unreviewed: present 2026-11-29
+CorrelatedColumn.data  register T28 (Go shares *types.Datum with one goroutine at a time)
+DomainMap.domains  unreviewed: present 2026-11-29
+EntryMap.context_cache  unreviewed: present 2026-11-29
+EntryMap.quota_shards  unreviewed: present 2026-11-29
+EntryMapShard.entries  unreviewed: present 2026-11-29
+GcStatesManagerSimulator.keyspace_gc_states  unreviewed: present 2026-11-29
+HashAggRuntimeStats.final_stats  unreviewed: present 2026-11-29
+HashAggRuntimeStats.partial_stats  unreviewed: present 2026-11-29
+IndexScanExec.counts  unreviewed: present 2026-11-29
+Latches.slots  unreviewed: present 2026-11-29
+Manager.waiting_queues  unreviewed: present 2026-11-29
+MemArbitrator.actions  unreviewed: present 2026-11-29
+MemArbitrator.await_free  unreviewed: present 2026-11-29
+MemArbitrator.mu  unreviewed: present 2026-11-29
+MemArbitrator.privileged_entry  unreviewed: present 2026-11-29
+MemArbitrator.under_cancel  unreviewed: present 2026-11-29
+MemArbitrator.under_kill  unreviewed: present 2026-11-29
+MinMaxRecomputeSingleRowWorker.exec  register T28 (MV recompute worker slot)
+MockGlobalAccessor.vals  unreviewed: present 2026-11-29
+MppExecBuilder.counts  unreviewed: present 2026-11-29
+MppTaskHandler.err  unreviewed: present 2026-11-29
+MppTaskHandler.tunnel_set  unreviewed: present 2026-11-29
+MppTaskHandlerMap.task_handlers  unreviewed: present 2026-11-29
+ParallelNestedLoopApplyExec.worker_wg  Go sync.WaitGroup over the worker handles
+QueryCopStoreLimiter.stores  Go sync.Map: a lock in Go too
+Queue.waiters  unreviewed: present 2026-11-29
+RootPoolEntry.arbitrator_mu  unreviewed: present 2026-11-29
+RootPoolEntry.task_mu  unreviewed: present 2026-11-29
+RuntimeStatsWithConcurrencyInfo.concurrency  unreviewed: present 2026-11-29
+SchemaCoordinator.sessions  unreviewed: present 2026-11-29
+Session.builtin_function_usage  unreviewed: present 2026-11-29
+SqlKiller.finish  unreviewed: present 2026-11-29
+StmtCopRuntimeStats.tiflash_network_stats  unreviewed: present 2026-11-29
+TableDeltaMap.delta  unreviewed: present 2026-11-29
+TableScanExec.counts  unreviewed: present 2026-11-29
+TidbGlue.info  unreviewed: present 2026-11-29
+UnionExec.max_opened_child_id  unreviewed: present 2026-11-29

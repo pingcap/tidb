@@ -13,12 +13,19 @@ mismatch (register rows T26-T33). Classes:
   GO_STRUCT_NO_FIELD*  the Go struct exists without the field.
   NO_GO_STRUCT         a Rust-only struct: read both sides.
 
-Usage: go-lock-audit.py [GO_PKG_DIR] [CRATE ...]   (run from rust/crates)
+Usage: go-lock-audit.py [--check] [GO_PKG_DIR] [CRATE ...]   (run from rust/crates)
+
+--check is the gate's ratchet: every GO_PLAIN `Struct.field` must be listed
+in go-lock-audit.allow (one per line, `Struct.field  why`), and every listed
+one must still exist. A new lock Go does not take fails the gate; so does a
+fixed one left in the list.
 """
 import collections, json, os, re, sys
 
-GO = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser('~/projects/tidb-wt/gomaster/pkg')
-CRATES = sys.argv[2:] or sorted(d for d in os.listdir('.') if d.startswith(('tidb-executor', 'tidb-chunk', 'tidb-memory', 'tidb-expr', 'tidb-table', 'tidb-store-driver-txn', 'tidb-kv', 'tidb-txnkv', 'tidb-sessionctx', 'tidb-variable', 'tidb-distsql', 'tidb-copr', 'tidb-unistore', 'tidb-cteutil', 'tidb-sqlkiller', 'tidb-execdetails', 'tidb-tblctx', 'tidb-session')))
+ARGS = [a for a in sys.argv[1:] if a != '--check']
+CHECK = '--check' in sys.argv[1:]
+GO = ARGS[0] if ARGS else os.path.expanduser('~/projects/tidb-wt/gomaster/pkg')
+CRATES = ARGS[1:] or sorted(d for d in os.listdir('.') if d.startswith(('tidb-executor', 'tidb-chunk', 'tidb-memory', 'tidb-expr', 'tidb-table', 'tidb-store-driver-txn', 'tidb-kv', 'tidb-txnkv', 'tidb-sessionctx', 'tidb-variable', 'tidb-distsql', 'tidb-copr', 'tidb-unistore', 'tidb-cteutil', 'tidb-sqlkiller', 'tidb-execdetails', 'tidb-tblctx', 'tidb-session')))
 rows=[]
 rows=[]
 for c in CRATES:
@@ -94,6 +101,28 @@ for c,struct,field,typ,loc in rows:
         out['GO_STRUCT_NO_FIELD'+('_STRUCT_HAS_MUTEX' if anymu else '')].append((loc,struct,field,typ,'')); continue
     l,t,p,b=res
     out['GO_LOCKED' if l else 'GO_PLAIN'].append((loc,struct,field,typ,t))
+if CHECK:
+    allow_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'go-lock-audit.allow')
+    allowed = {}
+    for line in open(allow_path):
+        line = line.strip()
+        if line and not line.startswith('#'):
+            allowed[line.split()[0]] = line
+    found = {}
+    for loc, st, f, typ, gt in out['GO_PLAIN']:
+        found.setdefault(f'{st}.{f}', (loc, typ, gt))
+    new = sorted(k for k in found if k not in allowed)
+    stale = sorted(k for k in allowed if k not in found)
+    for k in new:
+        loc, typ, gt = found[k]
+        print(f'NEW lock Go does not take: {loc}  {k}: {typ[:70]}   || Go: {gt}')
+    for k in stale:
+        print(f'STALE allow entry (no longer found): {k}')
+    if new or stale:
+        print(f'go-lock-audit: {len(new)} new, {len(stale)} stale; see scripts/go-lock-audit.allow')
+        sys.exit(1)
+    print(f'go-lock-audit: {len(found)} GO_PLAIN fields, all allowed')
+    sys.exit(0)
 for k,v in out.items(): print(k,len(v))
 print('\n=== GO_PLAIN ===')
 for loc, st, f, typ, gt in out['GO_PLAIN']:

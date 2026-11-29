@@ -18,6 +18,7 @@
 
 use super::native::{ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
 use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
+use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -546,28 +547,6 @@ impl Workers {
     }
 }
 
-/// A worker goroutine's hold on what it alone uses: dropping it, however
-/// the worker ends (or when its thread never starts), gives it back.
-struct GiveBack<T> {
-    item: Option<T>,
-    back: Sender<T>,
-}
-impl<T> GiveBack<T> {
-    fn new(item: T, back: Sender<T>) -> Self {
-        Self { item: Some(item), back }
-    }
-    fn get_mut(&mut self) -> &mut T {
-        self.item.as_mut().expect("held until dropped")
-    }
-}
-impl<T> Drop for GiveBack<T> {
-    fn drop(&mut self) {
-        if let Some(item) = self.item.take() {
-            let _ = self.back.send(item);
-        }
-    }
-}
-
 /// Go `ParallelNestedLoopApplyExec`.
 pub(crate) struct ParallelNestedLoopApplyExec {
     meta: ExecutorMeta,
@@ -642,7 +621,9 @@ impl ParallelNestedLoopApplyExec {
         self.outer_back = Some(outer_back_rx);
         let mut outer = GiveBack::new(
             self.outer_exec.take().expect("the apply owns its outer executor before the workers start"),
-            outer_back_tx,
+            move |outer| {
+                let _ = outer_back_tx.send(outer);
+            },
         );
         let filter = self.outer_filter.clone();
         let rows = self.outer_row_tx.take().unwrap();
@@ -654,9 +635,12 @@ impl ParallelNestedLoopApplyExec {
         self.worker_back = Some(worker_back_rx);
         for (index, slot) in self.workers.iter_mut().enumerate() {
             let e = self.shared.as_ref().unwrap().clone();
+            let worker_back_tx = worker_back_tx.clone();
             let mut worker = GiveBack::new(
                 (index, slot.take().expect("the apply owns its inner workers before they start")),
-                worker_back_tx.clone(),
+                move |worker| {
+                    let _ = worker_back_tx.send(worker);
+                },
             );
             let ordered = self.keep_order.then(|| ordered_tx.clone());
             lock(&self.worker_wg).push(spawn_worker(move || {

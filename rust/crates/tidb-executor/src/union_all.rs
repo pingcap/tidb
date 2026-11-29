@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tidb_goruntime::goroutine::GoHandle;
 
+use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 
 use crate::{ExecError, Executor, ExecutorMeta};
@@ -135,22 +136,6 @@ impl UnionExec {
     }
 }
 
-/// A puller's hold on a child: dropping it, however the puller leaves
-/// the child, gives the child back to the union.
-struct PulledChild<'a> {
-    child_id: usize,
-    child: Option<Box<dyn Executor>>,
-    back: &'a Sender<(usize, Box<dyn Executor>)>,
-}
-
-impl Drop for PulledChild<'_> {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            let _ = self.back.send((self.child_id, child));
-        }
-    }
-}
-
 /// Go `resultPuller`'s state: one worker of the union.
 struct ResultPuller {
     worker_id: usize,
@@ -187,8 +172,13 @@ impl ResultPuller {
                 let mut max_opened = self.max_opened_child_id.lock().unwrap_or_else(PoisonError::into_inner);
                 *max_opened = (*max_opened).max(child_id as i64);
             }
-            let mut child = PulledChild { child_id, child: Some(child), back: &self.child_back };
-            let child = child.child.as_mut().expect("the puller holds the child");
+            // The puller's hold on the child: however the puller leaves it,
+            // the child goes back to the union.
+            let child_back = self.child_back.clone();
+            let mut child = GiveBack::new(child, move |child| {
+                let _ = child_back.send((child_id, child));
+            });
+            let child = child.get_mut();
             if let Err(err) = child.open() {
                 self.stop_fetch_data.store(true, Ordering::SeqCst);
                 let result = UnionWorkerResult { chk: None, err: Some(err), src: self.worker_id };

@@ -17,10 +17,11 @@
 //! The parent owns child Open/Close and the built table until this stage closes.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver as CompletionReceiver, SyncSender};
+use std::sync::mpsc::Receiver as CompletionReceiver;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError, TrySendError};
 use tidb_chunk::chunk::Chunk;
 
@@ -61,19 +62,6 @@ struct ProbeFetcher {
     max_chunk_size: usize,
     closed: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
-}
-
-/// The fetcher's hold on the probe child: dropping it, however the
-/// fetcher ends (or when its thread never starts), hands the child back.
-struct FetcherSource {
-    source: Option<Box<dyn Executor>>,
-    completion: SyncSender<Option<Box<dyn Executor>>>,
-}
-
-impl Drop for FetcherSource {
-    fn drop(&mut self) {
-        let _ = self.completion.send(self.source.take());
-    }
 }
 
 enum FetchResult {
@@ -259,7 +247,11 @@ impl ProbeStage {
             closed: Arc::clone(&closed),
             finished: Arc::clone(&finished),
         };
-        let held = FetcherSource { source: Some(fetch_source), completion: completion_tx };
+        // The fetcher's hold on the probe child: however the fetcher ends
+        // (or when its goroutine never starts), the child goes back.
+        let held = GiveBack::new(fetch_source, move |source| {
+            let _ = completion_tx.send(Some(source));
+        });
         stage.fetcher = Some(FetcherHandle {
             closed,
             finished,
@@ -495,8 +487,8 @@ impl Drop for ProbeStage {
 impl ProbeFetcher {
     /// Go `fetchProbeSideChunks`, run by the fetcher goroutine, with
     /// `handleProbeSideFetcherPanic` at its exit.
-    fn run(self, mut held: FetcherSource) {
-        let source = held.source.as_deref_mut().expect("the fetcher holds the probe child");
+    fn run(self, mut held: GiveBack<Box<dyn Executor>>) {
+        let source = held.get_mut().as_mut();
         let result =
             tidb_driver_error::panic_recovery::recover_worker_panic(|| self.fetch_probe_side_chunks(source));
         match result {
