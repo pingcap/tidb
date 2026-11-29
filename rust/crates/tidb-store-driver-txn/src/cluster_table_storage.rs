@@ -838,41 +838,24 @@ impl<S: StoreClient> SessionTransaction<S> {
             .bound_buffer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(buffer.clone());
-        let state = self.state.clone();
-        buffer.bind_native(
-            self.start_ts,
-            Arc::new(move |visit| {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &mut *state {
-                    SessionTransactionState::Optimistic(transaction)
-                    | SessionTransactionState::Pessimistic { transaction, .. } => {
-                        visit(transaction.mem_buffer())
+        buffer.bind_native(self.start_ts, |local| {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &mut *state {
+                SessionTransactionState::Optimistic(transaction)
+                | SessionTransactionState::Pessimistic { transaction, .. } => {
+                    if let Some(local) =
+                        crate::cluster_storage::adopt_pending_writes(transaction.mem_buffer(), local)
+                    {
+                        transaction.replace_mem_buffer(local);
                     }
-                    SessionTransactionState::Finished => return false,
+                    Some(Arc::downgrade(transaction.mem_buffer()))
                 }
-                true
-            }),
-            |local| {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &mut *state {
-                    SessionTransactionState::Optimistic(transaction)
-                    | SessionTransactionState::Pessimistic { transaction, .. } => {
-                        if let Some(local) =
-                            crate::cluster_storage::adopt_pending_writes(transaction.mem_buffer(), local)
-                        {
-                            transaction.replace_mem_buffer(local);
-                        }
-                        true
-                    }
-                    SessionTransactionState::Finished => false,
-                }
-            },
-        );
+                SessionTransactionState::Finished => None,
+            }
+        });
     }
 
     /// Wall clock of BEGIN (Go's transaction-duration start point).

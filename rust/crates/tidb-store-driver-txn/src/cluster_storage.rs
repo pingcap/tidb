@@ -91,15 +91,14 @@ enum StatementChange {
     Presume { key: Key },
 }
 
-/// Borrows the store transaction's authoritative MemDB under its own lock.
-/// Returns false after the transaction has ended.
-pub type NativeMemBufferAccess = Arc<
-    dyn Fn(&mut dyn FnMut(&tikv_client::transaction::unionstore::MemDb)) -> bool + Send + Sync,
->;
+/// The store transaction's MemDB (client-go `KVTxn.GetMemBuffer`), held
+/// weakly: the transaction's end drops it, which is how a buffer learns that
+/// its transaction finished.
+pub type NativeMemDb = std::sync::Weak<tikv_client::transaction::unionstore::MemDb>;
 
 struct NativeMemBuffer {
     local: tikv_client::transaction::unionstore::MemDb,
-    bound: Option<(u64, NativeMemBufferAccess)>,
+    bound: Option<(u64, NativeMemDb)>,
 }
 impl Default for NativeMemBuffer {
     fn default() -> Self {
@@ -127,35 +126,18 @@ fn buffer_error(error: Box<dyn std::error::Error + Send + Sync>) -> StorageError
 
 impl NativeMemBuffer {
     fn read<T>(&self, f: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> T) -> T {
-        let mut f = Some(f);
-        if let Some((_, access)) = &self.bound {
-            let mut answer = None;
-            assert!(
-                access(&mut |buffer| {
-                    answer = Some(f.take().unwrap()(buffer));
-                }),
-                "SQL buffer outlived its native transaction"
-            );
-            return answer.unwrap();
+        match &self.bound {
+            Some((_, native)) => f(&native
+                .upgrade()
+                .expect("SQL buffer outlived its native transaction")),
+            None => f(&self.local),
         }
-        f.take().unwrap()(&self.local)
     }
     fn write<T>(
         &mut self,
         f: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> T,
     ) -> T {
-        let mut f = Some(f);
-        if let Some((_, access)) = &self.bound {
-            let mut answer = None;
-            assert!(
-                access(&mut |buffer| {
-                    answer = Some(f.take().unwrap()(buffer));
-                }),
-                "SQL buffer outlived its native transaction"
-            );
-            return answer.unwrap();
-        }
-        f.take().unwrap()(&self.local)
+        self.read(f)
     }
     fn iter(
         &self,
@@ -183,7 +165,7 @@ impl NativeMemBuffer {
         let finished = self
             .bound
             .as_ref()
-            .is_some_and(|(_, access)| !access(&mut |_| {}));
+            .is_some_and(|(_, native)| native.strong_count() == 0);
         if finished {
             self.bound = None;
         }
@@ -496,15 +478,14 @@ impl MutationBuffer {
         }
     }
 
-    /// Binds this buffer to the native transaction `owner`, whose MemDB
-    /// `access` reaches. `adopt` runs once against that transaction with the
-    /// writes staged before it opened (see [`adopt_pending_writes`]) and
-    /// answers false when the transaction has already finished.
+    /// Binds this buffer to the native transaction `owner`. `adopt` runs
+    /// once against that transaction with the writes staged before it opened
+    /// (see [`adopt_pending_writes`]) and answers its MemDB, or `None` when
+    /// the transaction has already finished.
     pub fn bind_native(
         &self,
         owner: u64,
-        access: NativeMemBufferAccess,
-        adopt: impl FnOnce(tikv_client::transaction::unionstore::MemDb) -> bool,
+        adopt: impl FnOnce(tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb>,
     ) {
         let mut state = self.state();
         if state
@@ -520,8 +501,8 @@ impl MutationBuffer {
             "SQL buffer is still owned by another native transaction"
         );
         let local = std::mem::replace(&mut state.memdb.local, NativeMemBuffer::default().local);
-        assert!(adopt(local), "cannot bind a finished transaction");
-        state.memdb.bound = Some((owner, access));
+        let native = adopt(local).expect("cannot bind a finished transaction");
+        state.memdb.bound = Some((owner, native));
     }
     /// Transfer an unbound statement buffer to its newly opened transaction.
     pub fn take_native_buffer(&self) -> tikv_client::transaction::unionstore::MemDb {
@@ -2202,37 +2183,45 @@ mod tests {
         assert_eq!(buffer.get(&key(b"c")), None);
     }
 
-    fn adopt_into(
-        native: &Arc<Mutex<tikv_client::transaction::unionstore::MemDb>>,
-    ) -> impl FnOnce(tikv_client::transaction::unionstore::MemDb) -> bool + '_ {
-        move |local| {
-            let mut native = native.lock().unwrap();
-            if let Some(local) = adopt_pending_writes(&native, local) {
-                *native = local;
+    /// A native transaction's MemDB slot: `finish` drops the MemDB as a
+    /// transaction's end does.
+    struct NativeTxn(Mutex<Option<Arc<tikv_client::transaction::unionstore::MemDb>>>);
+
+    impl NativeTxn {
+        fn new() -> Self {
+            Self(Mutex::new(Some(Arc::new(
+                tikv_client::transaction::unionstore::MemDb::default(),
+            ))))
+        }
+
+        fn memdb(&self) -> Arc<tikv_client::transaction::unionstore::MemDb> {
+            Arc::clone(self.0.lock().unwrap().as_ref().expect("open native transaction"))
+        }
+
+        fn finish(&self) {
+            self.0.lock().unwrap().take();
+        }
+
+        fn adopt(
+            &self,
+        ) -> impl FnOnce(tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb> + '_ {
+            move |local| {
+                let mut slot = self.0.lock().unwrap();
+                let native = slot.as_mut()?;
+                if let Some(local) = adopt_pending_writes(native, local) {
+                    *native = Arc::new(local);
+                }
+                Some(Arc::downgrade(native))
             }
-            true
         }
     }
 
     #[test]
-    fn owned_batch_borrows_the_native_buffer_once_and_keeps_statement_rollback() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn owned_batch_keeps_statement_rollback_in_the_native_buffer() {
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        let accesses = Arc::new(AtomicUsize::new(0));
-        buffer.bind_native(42, {
-            let native = Arc::clone(&native);
-            let accesses = Arc::clone(&accesses);
-            Arc::new(move |visit| {
-                accesses.fetch_add(1, Ordering::Relaxed);
-                visit(&native.lock().unwrap());
-                true
-            })
-        }, adopt_into(&native));
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
         let checkpoint = buffer.checkpoint();
-        accesses.store(0, Ordering::Relaxed);
         buffer
             .stage_owned_batch([
                 (
@@ -2244,13 +2233,11 @@ mod tests {
                 (key(b"b"), None, false, tidb_txnkv::AssertionOp::AssertNone),
             ])
             .unwrap();
-        assert_eq!(accesses.load(Ordering::Relaxed), 1);
         assert_eq!(buffer.write_details(), (7, 2));
         assert_eq!(buffer.get(&key(b"a")), Some(Some(b"value".to_vec())));
         assert_eq!(buffer.get(&key(b"b")), Some(None));
         assert!(native
-            .lock()
-            .unwrap()
+            .memdb()
             .get_flags_readonly(b"a")
             .unwrap()
             .has_presume_key_not_exists());
@@ -2263,22 +2250,14 @@ mod tests {
     fn binding_an_empty_sql_handle_preserves_native_lock_metadata() {
         use tikv_client::kv::FlagsOp;
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        native.lock().unwrap().update_flags(
+        let native = NativeTxn::new();
+        native.memdb().update_flags(
             b"locked",
             &[FlagsOp::SetKeyLocked, FlagsOp::SetAssertUnknown],
         );
-        buffer.bind_native(42, {
-            let native = native.clone();
-            Arc::new(move |visit| {
-                visit(&native.lock().unwrap());
-                true
-            })
-        }, adopt_into(&native));
+        buffer.bind_native(42, native.adopt());
         buffer.set(key(b"locked"), b"value".to_vec()).unwrap();
-        let native = native.lock().unwrap();
+        let native = native.memdb();
         let flags = native.get_flags_readonly(b"locked").unwrap();
         assert!(flags.has_locked());
         assert!(flags.has_assert_unknown());
@@ -2286,101 +2265,61 @@ mod tests {
     }
 
     #[test]
-    fn rollback_after_the_native_transaction_finished_detaches_the_buffer() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
+    fn binding_adopts_the_writes_staged_before_the_transaction_opened() {
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        let finished = Arc::new(AtomicBool::new(false));
-        buffer.bind_native(42, {
-            let native = native.clone();
-            let finished = finished.clone();
-            Arc::new(move |visit| {
-                if finished.load(Ordering::SeqCst) {
-                    return false;
-                }
-                visit(&native.lock().unwrap());
-                true
-            })
-        }, adopt_into(&native));
+        buffer.set(key(b"early"), b"value".to_vec()).unwrap();
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
+        assert_eq!(native.memdb().get_readonly(b"early").unwrap(), b"value");
+        buffer.set(key(b"late"), b"value".to_vec()).unwrap();
+        assert_eq!(native.memdb().get_readonly(b"late").unwrap(), b"value");
+    }
+
+    #[test]
+    fn rollback_after_the_native_transaction_finished_detaches_the_buffer() {
+        let buffer = MutationBuffer::new();
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
         let checkpoint = buffer.checkpoint();
         buffer.set(key(b"k"), b"v".to_vec()).unwrap();
 
         // A terminal lock failure ends the transaction before the statement
         // rolls its writes back.
-        finished.store(true, Ordering::SeqCst);
+        native.finish();
         buffer.restore(checkpoint);
         buffer.release(checkpoint);
 
         // The buffer is free for the next transaction.
-        let next = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        buffer.bind_native(43, {
-            let next = next.clone();
-            Arc::new(move |visit| {
-                visit(&next.lock().unwrap());
-                true
-            })
-        }, adopt_into(&next));
+        let next = NativeTxn::new();
+        buffer.bind_native(43, next.adopt());
         buffer.set(key(b"k2"), b"v2".to_vec()).unwrap();
-        assert_eq!(next.lock().unwrap().get_readonly(b"k2").unwrap(), b"v2");
+        assert_eq!(next.memdb().get_readonly(b"k2").unwrap(), b"v2");
     }
 
     #[test]
     fn bound_buffer_cannot_move_to_another_transaction() {
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        let access: NativeMemBufferAccess = {
-            let native = native.clone();
-            Arc::new(move |visit| {
-                visit(&native.lock().unwrap());
-                true
-            })
-        };
-        buffer.bind_native(42, access.clone(), adopt_into(&native));
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
         buffer.set(key(b"a"), b"value".to_vec()).unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             buffer.take_native_buffer();
         }))
         .is_err());
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            buffer.bind_native(43, access, adopt_into(&native));
+            buffer.bind_native(43, native.adopt());
         }))
         .is_err());
         assert_eq!(buffer.native_owner(), Some(42));
-        assert_eq!(native.lock().unwrap().get_readonly(b"a").unwrap(), b"value");
+        assert_eq!(native.memdb().get_readonly(b"a").unwrap(), b"value");
     }
 
     #[test]
     fn ended_native_owner_requires_transaction_reset_before_reuse() {
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(Some(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        )));
-        buffer.bind_native(42, {
-            let native = native.clone();
-            Arc::new(move |visit| {
-                if let Some(native) = native.lock().unwrap().as_mut() {
-                    visit(native);
-                    true
-                } else {
-                    false
-                }
-            })
-        }, |local| {
-            let mut native = native.lock().unwrap();
-            let native = native.as_mut().expect("open native transaction");
-            if let Some(local) = adopt_pending_writes(native, local) {
-                *native = local;
-            }
-            true
-        });
-        native.lock().unwrap().take();
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
+        native.finish();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             buffer.is_empty();
         }))
