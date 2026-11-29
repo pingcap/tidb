@@ -526,8 +526,8 @@ impl<C: Columns> OuterWorker<C> {
             if outer.rows.len() == 0 {
                 return Ok(());
             }
-            let charge = TrackerCharge::new(&self.shared.tracker, outer.bytes);
-            self.shared.memory.check().map_err(ExecError::from)?;
+            // Go `outerWorker`: the task's memory, and the kill its Consume meets.
+            let charge = TrackerCharge::new(&self.shared.tracker, outer.bytes)?;
             let (done_tx, done_rx) = sync_channel(1);
             if inner_ch.send((outer, charge, done_tx)).is_err() {
                 return Ok(());

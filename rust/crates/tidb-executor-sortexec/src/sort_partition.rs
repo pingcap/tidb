@@ -337,7 +337,7 @@ impl SortPartition {
     /// Go stores `chunk.Row` handles into the caller's chunk and charges
     /// `chunk.RowSize*rowNum + chk.MemoryUsage()`; this port owns the chunk,
     /// which is the same memory, charged the same way.
-    pub fn add(&mut self, chunk: Chunk) {
+    pub fn add(&mut self, chunk: Chunk) -> Result<(), tidb_memory::KillStop> {
         let rows = i64::try_from(chunk.num_rows()).unwrap_or(i64::MAX);
         let consumed = chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * rows;
         let chunk_index = self.chunks.len();
@@ -346,7 +346,7 @@ impl SortPartition {
         self.chunks.push(chunk);
         self.sorted = false;
         // Commit the complete chunk before its quota action can observe it.
-        let _ = self.mem_tracker.consume(consumed);
+        self.mem_tracker.consume(consumed)
     }
 
     /// Go `sortPartition.sortNoLock`: order the rows this partition holds.

@@ -413,7 +413,7 @@ where
             // Accounting happens INSIDE the loop, which is what makes a query
             // over a large table spill (or stop) early instead of first
             // materializing everything and only then noticing.
-            current.add(chunk);
+            current.add(chunk)?;
 
             if self.need_spill.swap(false, SeqCst) {
                 current.spill_to_disk_with_memory(
@@ -1304,7 +1304,7 @@ mod tests {
             let value = ((row * 7919) % batch_size) as i64;
             chunk.append_int64(0, value);
         }
-        partition.add(chunk);
+        partition.add(chunk).unwrap();
 
         memory
             .sql_killer()

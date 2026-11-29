@@ -315,8 +315,8 @@ impl<C: Columns> HashJoinOuterWorker<C> {
             if outer.rows.len() == 0 {
                 return Ok(());
             }
-            let charge = TrackerCharge::new(&self.shared.tracker, outer.bytes);
-            self.shared.memory.check().map_err(ExecError::from)?;
+            // Go `outerWorker`: the task's memory, and the kill its Consume meets.
+            let charge = TrackerCharge::new(&self.shared.tracker, outer.bytes)?;
             let (result_tx, result_rx) = if self.keep_outer_order {
                 let (tx, rx) = sync_channel(NUM_RES_CHK_HOLD);
                 (Some(tx), Some(rx))

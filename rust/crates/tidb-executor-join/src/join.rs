@@ -957,7 +957,7 @@ fn fill_outer_rows(
         }
         match adaptive.as_deref_mut() {
             Some(adaptive) if rows > fetch_required_rows => {
-                let charge = TrackerCharge::new(&adaptive.tracker, chk.memory_usage());
+                let charge = TrackerCharge::new(&adaptive.tracker, chk.memory_usage())?;
                 adaptive.pending = Some((chk, 0, charge));
                 adaptive.append_pending_outer_rows(outer, outer_types, outer_not_null, fetch_required_rows, max_chunk_size)?;
             }
@@ -1210,12 +1210,14 @@ fn index_task_probes<C: Columns>(
         }
         encoded_look_up_keys.push(encoded);
     }
-    outer.encoded_look_up_keys_charge = tracker.map(|tracker| {
-        TrackerCharge::new(
-            tracker,
-            encoded_look_up_keys.iter().map(Chunk::memory_usage).sum(),
-        )
-    });
+    outer.encoded_look_up_keys_charge = tracker
+        .map(|tracker| {
+            TrackerCharge::new(
+                tracker,
+                encoded_look_up_keys.iter().map(Chunk::memory_usage).sum(),
+            )
+        })
+        .transpose()?;
     outer.encoded_look_up_keys = encoded_look_up_keys;
     outer.inner_worker_tracker = inner_worker;
     probes_by_key.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -1269,12 +1271,12 @@ struct TrackerCharge {
 }
 
 impl TrackerCharge {
-    fn new(tracker: &Arc<Tracker>, bytes: i64) -> Self {
-        let _ = tracker.consume(bytes);
-        Self {
+    fn new(tracker: &Arc<Tracker>, bytes: i64) -> Result<Self, tidb_memory::KillStop> {
+        tracker.consume(bytes)?;
+        Ok(Self {
             tracker: Arc::clone(tracker),
             bytes,
-        }
+        })
     }
 }
 

@@ -222,7 +222,7 @@ impl ParallelSortWorker {
     ) -> Result<(), ExecError> {
         // Memory usage of the chunk has been consumed at the chunk fetcher.
         self.total_memory_usage += memory_usage;
-        self.batch.add(chunk);
+        self.batch.add(chunk)?;
         if self.batch.num_rows() >= self.max_sorted_rows_limit {
             self.sort_batch_rows(keys)?;
         }
