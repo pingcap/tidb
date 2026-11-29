@@ -2699,7 +2699,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// let result: Option<Value> = txn.get(key).await.unwrap();
     /// # });
     /// ```
-    pub async fn get(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
+    pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
         // The statement ctx's path boxes the operation (built lazily inside
         // the box), so the common path keeps the operation's own size.
         match self.snapshot_read_trace_context() {
@@ -2714,7 +2714,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
     }
 
-    async fn get_in_statement(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
+    async fn get_in_statement(&self, key: impl Into<Key>) -> Result<Option<Value>> {
         self.check_allow_operation().await?;
         let key = key.into();
         if self.is_pipelined() {
@@ -2751,7 +2751,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// [`GetOption::ReturnCommitTs`] requests TiKV's commit timestamp and will
     /// not reuse a cached non-empty entry whose timestamp is unknown.
     pub async fn get_with_options(
-        &mut self,
+        &self,
         key: impl Into<Key>,
         options: &[GetOption],
     ) -> Result<Option<ValueEntry>> {
@@ -2770,7 +2770,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn get_with_options_in_statement(
-        &mut self,
+        &self,
         key: impl Into<Key>,
         options: &[GetOption],
     ) -> Result<Option<ValueEntry>> {
@@ -2879,7 +2879,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// txn.commit().await.unwrap();
     /// # });
     /// ```
-    pub async fn key_exists(&mut self, key: impl Into<Key>) -> Result<bool> {
+    pub async fn key_exists(&self, key: impl Into<Key>) -> Result<bool> {
         // The statement ctx's path boxes the operation (built lazily inside
         // the box), so the common path keeps the operation's own size.
         match self.snapshot_read_trace_context() {
@@ -2894,7 +2894,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
     }
 
-    async fn key_exists_in_statement(&mut self, key: impl Into<Key>) -> Result<bool> {
+    async fn key_exists_in_statement(&self, key: impl Into<Key>) -> Result<bool> {
         Ok(self.get(key).await?.is_some())
     }
 
@@ -2927,7 +2927,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// # });
     /// ```
     pub async fn batch_get(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<impl Iterator<Item = KvPair>> {
         // The statement ctx's path boxes the operation (built lazily inside
@@ -2945,7 +2945,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn batch_get_in_statement(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<impl Iterator<Item = KvPair>> {
         self.check_allow_operation().await?;
@@ -2998,7 +2998,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     /// The snapshot half of [`Self::batch_get`] (client-go `KVSnapshot.BatchGet`).
     async fn batch_get_snapshot_in_statement(
-        &mut self,
+        &self,
         keys: Vec<Key>,
     ) -> Result<impl Iterator<Item = KvPair>> {
         // client-go `KVUnionStore`: the buffer answers the keys it
@@ -3023,7 +3023,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// keys are omitted and every returned [`ValueEntry`] retains its commit
     /// timestamp only when [`GetOption::ReturnCommitTs`] is requested.
     pub async fn batch_get_with_options(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
         options: &[GetOption],
     ) -> Result<BTreeMap<Key, ValueEntry>> {
@@ -3048,7 +3048,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn batch_get_with_options_in_statement(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
         options: &[GetOption],
     ) -> Result<BTreeMap<Key, ValueEntry>> {
@@ -3087,7 +3087,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// `KVSnapshot.BatchGetWithTier(BatchGetBufferTier)`. The tier is only
     /// available after [`Snapshot::set_pipelined`](super::Snapshot::set_pipelined).
     pub async fn batch_get_from_buffer(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<impl Iterator<Item = KvPair>> {
         self.batch_get_from_buffer_with_options(keys, &[]).await
@@ -3098,7 +3098,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// ignored: client-go's buffer-tier values are not committed and therefore
     /// have no commit timestamp.
     pub async fn batch_get_from_buffer_with_options(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
         _options: &[GetOption],
     ) -> Result<impl Iterator<Item = KvPair>> {
@@ -3123,7 +3123,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn batch_get_from_buffer_with_options_in_statement(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
         _options: &[GetOption],
     ) -> Result<impl Iterator<Item = KvPair>> {
@@ -3338,7 +3338,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// # });
     /// ```
     pub async fn scan(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = KvPair>> {
@@ -3357,7 +3357,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn scan_in_statement(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = KvPair>> {
@@ -3392,7 +3392,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// # });
     /// ```
     pub async fn scan_keys(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = Key>> {
@@ -3411,7 +3411,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn scan_keys_in_statement(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = Key>> {
@@ -3425,7 +3425,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     ///
     /// Similar to [`scan`](Transaction::scan), but scans in the reverse direction.
     pub async fn scan_reverse(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = KvPair>> {
@@ -3444,7 +3444,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn scan_reverse_in_statement(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = KvPair>> {
@@ -3455,7 +3455,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     ///
     /// Similar to [`scan`](Transaction::scan_keys), but scans in the reverse direction.
     pub async fn scan_keys_reverse(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = Key>> {
@@ -3476,7 +3476,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn scan_keys_reverse_in_statement(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
     ) -> Result<impl Iterator<Item = Key>> {
@@ -5175,7 +5175,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// Fetch exactly one source scanner region batch, retrying response-level
     /// locks in place and recovering pair-level locks with point reads.
     pub(crate) async fn scan_iterator_batch(
-        &mut self,
+        &self,
         range: BoundRange,
         batch_size: u32,
         reverse: bool,
@@ -5435,7 +5435,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     async fn scan_inner(
-        &mut self,
+        &self,
         range: impl Into<BoundRange>,
         limit: u32,
         key_only: bool,

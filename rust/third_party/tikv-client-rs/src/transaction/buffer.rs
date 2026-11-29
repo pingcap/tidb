@@ -411,7 +411,7 @@ impl Buffer {
     }
 
     pub(crate) fn cache_pipelined_batch_get(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = Key>,
         values: &BTreeMap<Key, Value>,
     ) {
@@ -472,7 +472,7 @@ impl Buffer {
 
     /// Run `f` to fetch entries in `range` from TiKV. Combine them with mutations in local buffer. Returns the results.
     pub async fn scan_and_fetch<F, Fut>(
-        &mut self,
+        &self,
         range: BoundRange,
         limit: u32,
         reverse: bool,
