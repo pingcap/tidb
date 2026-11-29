@@ -1513,12 +1513,13 @@ impl IndexWorker {
     }
 
     /// Go `consumePendingHandlesMemory`.
-    fn consume_pending_handles_memory(&mut self, usage: i64) {
+    fn consume_pending_handles_memory(&mut self, usage: i64) -> Result<(), ExecError> {
         if usage <= 0 {
-            return;
+            return Ok(());
         }
         self.pending_handles_mem_usage += usage;
-        let _ = self.mem_tracker.consume(usage);
+        self.mem_tracker.consume(usage)?;
+        Ok(())
     }
 
     /// Go `releasePendingHandlesMemory`.
@@ -1553,7 +1554,7 @@ impl IndexWorker {
         let mut pending_handles_mem_usage = 0;
         let extracted = self.extract_task_handles_inner(source, chk, handle_offsets, &mut pending_handles_mem_usage);
         if self.adaptive_limit_controller.is_some() {
-            self.consume_pending_handles_memory(pending_handles_mem_usage);
+            self.consume_pending_handles_memory(pending_handles_mem_usage)?;
         }
         extracted
     }

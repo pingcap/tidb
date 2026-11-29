@@ -206,8 +206,8 @@ impl<C: Columns> ProjectionExec<C> {
         self
     }
 
-    fn consume(&self, bytes: i64) {
-        consume(self.mem_tracker.as_ref(), bytes);
+    fn consume(&self, bytes: i64) -> Result<(), ExecError> {
+        consume(self.mem_tracker.as_ref(), bytes)
     }
 
     fn child(&mut self) -> &mut Box<dyn Executor> {
@@ -252,10 +252,12 @@ impl<C: Columns> ProjectionExec<C> {
     }
 }
 
-/// `memTracker.Consume`, when the projection has a tracker.
-fn consume(tracker: Option<&Arc<tidb_memory::Tracker>>, bytes: i64) {
-    if let Some(tracker) = tracker {
-        let _ = tracker.consume(bytes);
+/// `memTracker.Consume`, when the projection has a tracker: the kill Go's
+/// Consume panics with, which `recoveryProjection` makes the output's error.
+fn consume(tracker: Option<&Arc<tidb_memory::Tracker>>, bytes: i64) -> Result<(), ExecError> {
+    match tracker {
+        Some(tracker) => tracker.consume(bytes).map_err(ExecError::from),
+        None => Ok(()),
     }
 }
 
@@ -286,12 +288,12 @@ impl ParallelProjection {
             .expect("the fetcher gives the child back when it ends");
         let drain_inputs = |ch: &Receiver<ProjectionInput>| {
             while let Ok(item) = ch.try_recv() {
-                consume(tracker, -item.chk.memory_usage());
+                let _ = consume(tracker, -item.chk.memory_usage());
             }
         };
         let drain_outputs = |ch: &Receiver<OutputSlot>| {
             while let Ok(item) = ch.try_recv() {
-                consume(tracker, -item.chk.memory_usage());
+                let _ = consume(tracker, -item.chk.memory_usage());
             }
         };
         // clear fetcher
@@ -327,9 +329,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
         let mut chk = chk?;
         let m_size = chk.memory_usage();
         req.swap_columns(&mut chk);
-        self.consume(chk.memory_usage() - m_size);
+        let consumed = self.consume(chk.memory_usage() - m_size);
         let _ = fetcher_output_ch.send(OutputSlot { output, chk });
-        Ok(())
+        consumed
     }
 
     /// Go `prepare`: one input and one output chunk per worker on the
@@ -349,14 +351,14 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
             worker_chs.push((input_ch.1, output_ch.1));
 
             let input_chk = tidb_executor_internal_exec::new_first_chunk(self.child().as_ref());
-            self.consume(input_chk.memory_usage());
+            self.consume(input_chk.memory_usage())?;
             fetcher_input_ch
                 .0
                 .send(ProjectionInput { chk: input_chk, target_worker: i })
                 .expect("the fetcher's input channel holds every worker's input");
 
             let output_chk = self.meta.new_first_chunk();
-            self.consume(output_chk.memory_usage());
+            self.consume(output_chk.memory_usage())?;
             fetcher_output_ch
                 .0
                 .send(OutputSlot { output: ProjectionOutput::new(), chk: output_chk })
@@ -461,7 +463,7 @@ impl ProjectionInputFetcher {
             let target_worker = input.target_worker;
 
             let Some(slot) = read_projection(&self.output_ch, &self.global_finish_ch) else {
-                consume(self.mem_tracker.as_ref(), -input.chk.memory_usage());
+                let _ = consume(self.mem_tracker.as_ref(), -input.chk.memory_usage());
                 return;
             };
             *current_output = Some(Arc::clone(&slot.output));
@@ -477,10 +479,10 @@ impl ProjectionInputFetcher {
                 .set_required_rows(isize::try_from(required_rows).unwrap_or(isize::MAX), self.max_chunk_size);
             let m_size = input.chk.memory_usage();
             let err = child.next(&mut input.chk);
-            consume(self.mem_tracker.as_ref(), input.chk.memory_usage() - m_size);
+            let err = err.and(consume(self.mem_tracker.as_ref(), input.chk.memory_usage() - m_size));
             if err.is_err() || input.chk.num_rows() == 0 {
                 let _ = slot.output.done.0.send(err.map(|()| slot.chk));
-                consume(self.mem_tracker.as_ref(), -input.chk.memory_usage());
+                let _ = consume(self.mem_tracker.as_ref(), -input.chk.memory_usage());
                 return;
             }
 
@@ -531,15 +533,17 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
             let err = {
                 let m_size = chk.memory_usage() + input.chk.memory_usage();
                 let err = suite.run(&self.ctx, &mut input.chk, &mut chk);
-                consume(self.mem_tracker.as_ref(), chk.memory_usage() + input.chk.memory_usage() - m_size);
-                err
+                let consumed = consume(self.mem_tracker.as_ref(), chk.memory_usage() + input.chk.memory_usage() - m_size);
+                (err, consumed)
             };
+            let (err, consumed) = err;
             let in_coprocessor = self.in_coprocessor;
             let err = err.map_err(|error| match error {
                 EvaluatorError::Eval(error) if in_coprocessor => crate::driver::coprocessor_evaluation_error(error),
                 EvaluatorError::Eval(error) => ExecError::Eval(error),
                 EvaluatorError::Chunk(message) => ExecError::internal(message),
             });
+            let err = err.and(consumed);
             let failed = err.is_err();
             let _ = output.done.0.send(err.map(|()| chk));
             *current_output = None;
@@ -582,7 +586,7 @@ impl<C: ProjectionContext> ProjectionExec<C> {
         if self.is_unparallel_exec() {
             let child_chunk = self.child().new_chunk();
             self.child_chunk = child_chunk;
-            self.consume(self.child_chunk.memory_usage());
+            self.consume(self.child_chunk.memory_usage())?;
         }
         Ok(())
     }
@@ -610,7 +614,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
         if self.is_unparallel_exec() {
             let child_chunk = self.child().new_chunk();
             self.child_chunk = child_chunk;
-            self.consume(self.child_chunk.memory_usage());
+            self.consume(self.child_chunk.memory_usage())?;
         }
         Ok(())
     }
@@ -638,7 +642,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
             .as_mut()
             .expect("the serial projection owns its child")
             .next(&mut self.child_chunk);
-        self.consume(self.child_chunk.memory_usage() - m_size);
+        self.consume(self.child_chunk.memory_usage() - m_size)?;
         fetched?;
         let child_rows = self.child_chunk.num_rows();
         if child_rows == 0 {
@@ -722,6 +726,71 @@ mod tests {
         let mut constant = Constant::new(Datum::Int(99), long());
         constant.param_marker = Some(tidb_expr::constant::ParamMarker { order });
         Expression::Constant(constant)
+    }
+
+    /// One chunk holding one long string, then the end: a child whose chunk
+    /// grows, so the projection's consumption of it is positive.
+    struct GrowingChild {
+        meta: ExecutorMeta,
+        emitted: bool,
+    }
+
+    impl Executor for GrowingChild {
+        fn open(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+            req.reset();
+            if !std::mem::replace(&mut self.emitted, true) {
+                req.append_datum(0, &Datum::new_string_datum("x".repeat(1 << 16)));
+            }
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+        fn schema(&self) -> &Schema {
+            self.meta.schema()
+        }
+        fn ret_field_types(&self) -> &[FieldType] {
+            self.meta.ret_field_types()
+        }
+        fn init_cap(&self) -> usize {
+            self.meta.init_cap()
+        }
+        fn max_chunk_size(&self) -> usize {
+            self.meta.max_chunk_size()
+        }
+        fn new_chunk(&self) -> Chunk {
+            self.meta.new_chunk()
+        }
+    }
+
+    /// Go `ProjectionExec` consumes each child chunk it fetches; the kill a
+    /// quota's cancel action raised panics out of that Consume (Go checks
+    /// the killer on a positive consumption) and unwinds Next, over a child
+    /// that never checks the killer.
+    #[test]
+    fn a_projection_stops_at_the_consumption_that_meets_the_kill() {
+        let memory = tidb_variable::mem_quota::StatementMemory::new(1, tidb_vardef::OomAction::Cancel, 9);
+        let ctx = crate::StmtContext::for_query();
+        let child = GrowingChild {
+            meta: ExecutorMeta::new(Schema::new(vec![Column::new(0, FieldType::new(FieldTypeCode::VarString))]), 0, 1, 1024),
+            emitted: false,
+        };
+        let mut executor = ProjectionExec::new(
+            ExecutorMeta::new(Schema::new(vec![Column::new(1, long())]), 2, 1, 1024),
+            vec![parameter(0)],
+            Box::new(child),
+            ctx.with_prepared_params(vec![Datum::Int(1)].into()),
+        )
+        .with_mem_tracker(memory.operator_tracker(2));
+        // Open's consumption crosses the quota: the cancel action raises the kill.
+        executor.open().unwrap();
+        let mut output = executor.new_chunk();
+        let error = executor.next(&mut output).expect_err("the kill reaches Next");
+        assert!(matches!(error, ExecError::MemoryExceedForQuery { conn_id: 9 }), "{error:?}");
+        executor.close().unwrap();
     }
 
     #[test]
