@@ -397,14 +397,13 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let mut txn = pessimistic(&store);
-    let absent = std::collections::BTreeSet::new();
-    txn.acquire_locks(&[b"prior".to_vec()], &absent, LockWaitTime::NoWait, &call)
+    txn.acquire_locks(&[b"prior".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
     txn.set_fair_locking(true);
-    txn.acquire_locks(&[b"stale".to_vec()], &absent, LockWaitTime::NoWait, &call)
+    txn.acquire_locks(&[b"stale".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
     txn.advance_for_update_ts().unwrap();
-    txn.acquire_locks(&[b"wanted".to_vec()], &absent, LockWaitTime::NoWait, &call)
+    txn.acquire_locks(&[b"wanted".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
     txn.finish_statement(true).unwrap();
     assert_eq!(
@@ -413,7 +412,6 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
     );
     txn.acquire_locks(
         &[b"cancelled".to_vec()],
-        &absent,
         LockWaitTime::NoWait,
         &call,
     )
@@ -432,11 +430,9 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let mut txn = pessimistic(&store);
-    let absent = std::collections::BTreeSet::new();
     let result = txn
         .acquire_locks_returning_values(
             &[b"missing".to_vec()],
-            &absent,
             LockWaitTime::NoWait,
             &call,
         )
@@ -445,7 +441,6 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
     let result = txn
         .acquire_locks_returning_values(
             &[b"missing".to_vec()],
-            &absent,
             LockWaitTime::NoWait,
             &call,
         )
@@ -791,7 +786,6 @@ fn txn_resource_group_is_attached_to_pessimistic_lock_rpc_context() {
     txn.set_resource_group_name("analytics");
     txn.acquire_locks(
         &[b"a".to_vec()],
-        &std::collections::BTreeSet::new(),
         LockWaitTime::AlwaysWait,
         &call,
     )
@@ -816,10 +810,12 @@ fn a_presumed_absent_key_carries_the_not_exists_assertion() {
     let (sent, recorder) = record_requests();
     let mut txn = pessimistic(&store);
     txn.add_rpc_interceptor(recorder);
-    let presumed = std::collections::BTreeSet::from([b"a".to_vec()]);
+    // Go `LockKeys` reads the existence check from the MemDB: the statement
+    // presumed `a` absent with its write (`SetPresumeKeyNotExists`).
+    txn.mem_buffer()
+        .update_flags(b"a", &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists]);
     txn.acquire_locks(
         &[b"a".to_vec(), b"b".to_vec()],
-        &presumed,
         LockWaitTime::AlwaysWait,
         &call,
     )
@@ -850,7 +846,6 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     txn.add_rpc_interceptor(recorder);
     txn.acquire_locks(
         &[b"locked".to_vec()],
-        &std::collections::BTreeSet::new(),
         LockWaitTime::AlwaysWait,
         &call,
     )
@@ -919,7 +914,6 @@ fn a_returning_value_lock_carries_the_rows_answer() {
     let acquired = txn
         .acquire_locks_returning_values(
             &[b"row".to_vec(), b"absent".to_vec()],
-            &std::collections::BTreeSet::new(),
             LockWaitTime::AlwaysWait,
             &call,
         )
@@ -954,7 +948,6 @@ fn a_plain_lock_still_omits_return_values() {
     txn.add_rpc_interceptor(recorder);
     txn.acquire_locks(
         &[b"row".to_vec()],
-        &std::collections::BTreeSet::new(),
         LockWaitTime::AlwaysWait,
         &call,
     )
@@ -1049,15 +1042,14 @@ fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
     use tidb_txnkv::transaction::{LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
-    let none = std::collections::BTreeSet::new();
     let mut owner = pessimistic(&store);
     owner
-        .acquire_locks(&[b"k".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
     let mut waiter = pessimistic(&store);
     let started = std::time::Instant::now();
     let failure = waiter
-        .acquire_locks(&[b"k".to_vec()], &none, LockWaitTime::NoWait, &call)
+        .acquire_locks(&[b"k".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap_err();
     assert!(
         matches!(&failure, PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key } if key == b"k"),
@@ -1075,16 +1067,14 @@ fn an_exhausted_lock_wait_budget_reports_a_timeout() {
     use tidb_txnkv::transaction::{LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
-    let none = std::collections::BTreeSet::new();
     let mut owner = pessimistic(&store);
     owner
-        .acquire_locks(&[b"k".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
     let mut waiter = pessimistic(&store);
     let failure = waiter
         .acquire_locks(
             &[b"k".to_vec()],
-            &none,
             LockWaitTime::Timeout(Duration::from_millis(100)),
             &call,
         )
@@ -1105,7 +1095,6 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
     use tidb_txnkv::transaction::{BufferMutation, LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
-    let none = std::collections::BTreeSet::new();
     let mut txn = pessimistic(&store);
     store
         .facade()
@@ -1115,7 +1104,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
         )
         .unwrap();
     let failure = txn
-        .acquire_locks_returning_values(&[b"k".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
     assert!(
         matches!(failure, PessimisticLockFailure::WriteConflict { .. }),
@@ -1123,7 +1112,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
     );
     txn.advance_for_update_ts().unwrap();
     let acquired = txn
-        .acquire_locks_returning_values(&[b"k".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
     assert_eq!(
         acquired.values.get(b"k".as_slice()).map(|v| v.as_deref()),
@@ -1141,21 +1130,19 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     use tidb_txnkv::transaction::{LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(10));
-    let none = std::collections::BTreeSet::new();
     let mut first = pessimistic(&store);
     let mut second = pessimistic(&store);
     first
-        .acquire_locks(&[b"k1".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks(&[b"k1".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
     second
-        .acquire_locks(&[b"k2".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks(&[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
     let waiter = std::thread::spawn({
         let call = call.clone();
         move || {
             let result = first.acquire_locks(
                 &[b"k2".to_vec()],
-                &std::collections::BTreeSet::new(),
                 LockWaitTime::AlwaysWait,
                 &call,
             );
@@ -1165,7 +1152,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     // The first transaction waits on k2 before the second closes the cycle.
     std::thread::sleep(Duration::from_millis(200));
     let failure = second
-        .acquire_locks(&[b"k1".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks(&[b"k1".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
     assert!(
         matches!(failure, PessimisticLockFailure::Deadlock(_)),
@@ -1180,7 +1167,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     );
     first.advance_for_update_ts().unwrap();
     first
-        .acquire_locks(&[b"k2".to_vec()], &none, LockWaitTime::AlwaysWait, &call)
+        .acquire_locks(&[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
     first.rollback(&call).unwrap();
 }
