@@ -1017,21 +1017,20 @@ pub fn find_column_info_by_id(
 
 /// Go `table.FindCols`: resolves names in order, retaining the original
 /// column pointers, or returns the first missing name.
-pub fn find_cols(
+pub fn find_cols<S: AsRef<str>>(
     cols: &GoSharedPointerSlice<ColumnInfo>,
-    names: &[&str],
+    names: &[S],
     pk_is_handle: bool,
 ) -> (Option<GoSharedPointerSlice<ColumnInfo>>, String) {
-    match find_cols_with_missing_index(cols, names, pk_is_handle) {
+    match find_col_handles(cols, names, pk_is_handle) {
         Ok(found) => (Some(found), String::new()),
-        Err(i) => (None, names[i].to_owned()),
+        Err(i) => (None, names[i].as_ref().to_owned()),
     }
 }
 
-/// Implements Go `table.FindCols` for callers that own the names. On failure
-/// the index identifies the original missing name, so it can be borrowed or
-/// moved into the caller's error without copying its bytes.
-pub fn find_cols_with_missing_index<S: AsRef<str>>(
+/// [`find_cols`]'s search: the found handles, or the index of the first
+/// missing name.
+fn find_col_handles<S: AsRef<str>>(
     cols: &GoSharedPointerSlice<ColumnInfo>,
     names: &[S],
     pk_is_handle: bool,
@@ -1485,7 +1484,7 @@ mod tests {
             assert!(found.iter_deref().all(|column| column.ptr_eq(&first)));
         }
         assert!(std::panic::catch_unwind(|| find_cols(&cols, &["i"], true)).is_err());
-        assert!(!find_cols(&cols, &[], true).0.unwrap().is_allocated());
+        assert!(!find_cols::<&str>(&cols, &[], true).0.unwrap().is_allocated());
     }
 
     #[test]
@@ -1495,13 +1494,13 @@ mod tests {
             col("bx", FieldTypeCode::Long),
         ]);
         let names = ["ax", "bx", "ax", "ax", EXTRA_HANDLE_NAME, EXTRA_HANDLE_NAME];
-        let found = find_cols_with_missing_index(&cols, &names, false).unwrap();
+        let found = find_col_handles(&cols, &names, false).unwrap();
         for (i, src) in [0, 1, 0, 0].into_iter().enumerate() {
             assert!(found.get(i).unwrap().ptr_eq(&cols.get(src).unwrap()));
         }
         assert!(!found.get(4).unwrap().ptr_eq(&found.get(5).unwrap()));
         assert_eq!(
-            find_cols_with_missing_index(&cols, &["ax", "bad", "bad"], true).unwrap_err(),
+            find_col_handles(&cols, &["ax", "bad", "bad"], true).unwrap_err(),
             1
         );
     }

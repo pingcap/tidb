@@ -474,13 +474,10 @@ impl LoadDataController {
                 .map(|(_, col)| Some(col.info.clone()))
                 .collect(),
         );
-        let found = match tidb_model::column::find_cols_with_missing_index(
-            &cols,
-            &names,
-            self.table.meta().read().pk_is_handle,
-        ) {
-            Ok(found) => found,
-            Err(i) => return Err(missing_column_error(names.swap_remove(i))),
+        let (found, missing) =
+            tidb_model::column::find_cols(&cols, &names, self.table.meta().read().pk_is_handle);
+        let Some(found) = found else {
+            return Err(missing_column_error(missing));
         };
         tidb_model::column::check_once(&found).map_err(|error| {
             DriverError::from(
