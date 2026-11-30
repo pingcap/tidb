@@ -34,7 +34,7 @@ import (
 
 func TestIterRawIndexKeysClusteredPK(t *testing.T) {
 	p := parser.New()
-	node, _, err := p.ParseSQL("create table t (a varchar(10) primary key, b int, index idx(b));")
+	node, _, err := p.ParseSQL("create table t (a varchar(10) primary key, b int, index idx(b), index n(a) using ngram_bloom);")
 	require.NoError(t, err)
 	mockSctx := mock.NewContext()
 	mockSctx.GetSessionVars().EnableClusteredIndex = variable.ClusteredIndexDefModeOn

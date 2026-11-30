@@ -566,6 +566,7 @@ var tokenMap = map[string]int{
 	"NEXT_ROW_ID":              next_row_id,
 	"NEXT":                     next,
 	"NEXTVAL":                  nextval,
+	"NGRAM_BLOOM":              ngramBloom,
 	"NO_WRITE_TO_BINLOG":       noWriteToBinLog,
 	"NO":                       no,
 	"NOCACHE":                  nocache,

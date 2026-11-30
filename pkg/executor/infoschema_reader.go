@@ -531,6 +531,10 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 		if index.Unique {
 			nonUnique = "0"
 		}
+		indexType := "BTREE"
+		if index.IsNgramBloomIndex() {
+			indexType = index.Tp.String()
+		}
 		for i, key := range index.Columns {
 			col := nameToCol[key.Name.L]
 			nullable := "YES"
@@ -571,7 +575,7 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 				subPart,               // SUB_PART
 				nil,                   // PACKED
 				nullable,              // NULLABLE
-				"BTREE",               // INDEX_TYPE
+				indexType,             // INDEX_TYPE
 				"",                    // COMMENT
 				index.Comment,         // INDEX_COMMENT
 				visible,               // IS_VISIBLE

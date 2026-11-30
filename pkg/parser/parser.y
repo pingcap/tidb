@@ -755,6 +755,7 @@ import (
 	metadata              "METADATA"
 	min                   "MIN"
 	hnsw                  "HNSW"
+	ngramBloom            "NGRAM_BLOOM"
 	next_row_id           "NEXT_ROW_ID"
 	now                   "NOW"
 	optRuleBlacklist      "OPT_RULE_BLACKLIST"
@@ -6775,6 +6776,10 @@ IndexTypeName:
 	{
 		$$ = model.IndexTypeHNSW
 	}
+|	"NGRAM_BLOOM"
+	{
+		$$ = model.IndexTypeNgramBloom
+	}
 
 IndexInvisible:
 	"VISIBLE"
@@ -7249,6 +7254,7 @@ NotKeywordToken:
 |	"GET_FORMAT"
 |	"GROUP_CONCAT"
 |	"HNSW"
+|	"NGRAM_BLOOM"
 |	"INPLACE"
 |	"INSTANT"
 |	"INTERNAL"

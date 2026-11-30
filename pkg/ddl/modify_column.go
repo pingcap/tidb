@@ -243,6 +243,10 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
 		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
+			if idx.IsNgramBloomIndex() {
+				job.State = model.JobStateCancelled
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a NGRAM_BLOOM index")
+			}
 			if idx.FullTextInfo != nil {
 				job.State = model.JobStateCancelled
 				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a FULLTEXT index")
@@ -1902,6 +1906,9 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 		}
 		if !modified {
 			return
+		}
+		if indexInfo.IsNgramBloomIndex() {
+			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a NGRAM_BLOOM index")
 		}
 		if indexInfo.FullTextInfo != nil {
 			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a FULLTEXT index")

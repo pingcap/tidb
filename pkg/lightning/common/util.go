@@ -518,7 +518,8 @@ func GetDropIndexInfos(
 	cols := tblInfo.Columns
 loop:
 	for _, idxInfo := range tblInfo.Indices {
-		if idxInfo.State != model.StatePublic {
+		// Import rebuilds KV indexes. Keep indexes maintained by TiFlash in the schema.
+		if idxInfo.State != model.StatePublic || idxInfo.IsNonKVIndex() {
 			remainIndexes = append(remainIndexes, idxInfo)
 			continue
 		}
@@ -593,6 +594,9 @@ loop:
 			colStrs = append(colStrs, colStr)
 		}
 		fmt.Fprintf(&buf, "(%s)", strings.Join(colStrs, ","))
+		if desiredIdxInfo.IsNgramBloomIndex() {
+			fmt.Fprintf(&buf, " USING %s", desiredIdxInfo.Tp)
+		}
 
 		if desiredIdxInfo.Invisible {
 			fmt.Fprint(&buf, " INVISIBLE")

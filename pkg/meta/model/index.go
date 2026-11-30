@@ -263,10 +263,15 @@ func (index *IndexInfo) IsPublic() bool {
 	return index.State == StatePublic
 }
 
+// IsNgramBloomIndex reports whether TiFlash builds per-pack Bloom filters for this index.
+func (index *IndexInfo) IsNgramBloomIndex() bool {
+	return index.Tp == model.IndexTypeNgramBloom
+}
+
 // IsTiFlashLocalIndex checks whether the index is a TiFlash local index.
 // For a TiFlash local index, no actual index data need to be written to KV layer.
 func (index *IndexInfo) IsTiFlashLocalIndex() bool {
-	return index.VectorInfo != nil
+	return index.VectorInfo != nil || index.IsNgramBloomIndex()
 }
 
 // IsNonKVIndex reports whether the index is metadata-only in TiDB's KV layer.

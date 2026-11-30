@@ -69,6 +69,11 @@ func createTable(jobCtx *jobContext, job *model.Job, r autoid.Requirement, args 
 		return tbInfo, errors.Trace(err)
 	}
 
+	if err = checkNgramBloomReplicaOnCreateTable(tbInfo); err != nil {
+		job.State = model.JobStateCancelled
+		return tbInfo, err
+	}
+
 	metaMut := jobCtx.metaMut
 	err = checkConstraintNamesNotExists(metaMut, schemaID, tbInfo.Constraints)
 	if err != nil {
@@ -594,6 +599,15 @@ func checkGeneratedColumn(ctx *metabuild.Context, schemaName pmodel.CIStr, table
 	return nil
 }
 
+func checkNgramBloomReplicaOnCreateTable(tblInfo *model.TableInfo) error {
+	for _, index := range tblInfo.Indices {
+		if index.IsNgramBloomIndex() {
+			return checkNgramBloomReplica(tblInfo)
+		}
+	}
+	return nil
+}
+
 func checkVectorIndexIfNeedTiFlashReplica(store kv.Storage, dbName pmodel.CIStr, tblInfo *model.TableInfo) error {
 	var hasVectorIndex bool
 	for _, idx := range tblInfo.Indices {
@@ -662,6 +676,10 @@ func checkTableInfoValidExtra(ec errctx.Context, store kv.Storage, dbName pmodel
 	}
 	if err := checkVectorIndexIfNeedTiFlashReplica(store, dbName, tbInfo); err != nil {
 		return errors.Trace(err)
+	}
+	// Check the final replica configuration, including one inherited through CREATE TABLE LIKE.
+	if err := checkNgramBloomReplicaOnCreateTable(tbInfo); err != nil {
+		return err
 	}
 
 	// FIXME: perform checkConstraintNames
@@ -1008,6 +1026,13 @@ func setTemporaryType(tbInfo *model.TableInfo, s *ast.CreateTableStmt) error {
 	default:
 		tbInfo.TempTableType = model.TempTableNone
 	}
+	if tbInfo.TempTableType != model.TempTableNone {
+		for _, idx := range tbInfo.Indices {
+			if idx.IsNgramBloomIndex() {
+				return dbterror.ErrOptOnTemporaryTable.FastGenByArgs("NGRAM_BLOOM index")
+			}
+		}
+	}
 	return nil
 }
 
@@ -1171,6 +1196,9 @@ func setEmptyCheckConstraintName(tableLowerName string, namesMap map[string]bool
 }
 
 func setColumnFlagWithConstraint(colMap map[string]*table.Column, v *ast.Constraint) {
+	if isNgramBloomOption(v.Option) {
+		return
+	}
 	switch v.Tp {
 	case ast.ConstraintPrimaryKey:
 		for _, key := range v.Keys {
@@ -1332,8 +1360,12 @@ func BuildTableInfo(
 	}
 
 	for _, constr := range constraints {
+		ngramBloom := isNgramBloomOption(constr.Option)
+		if ngramBloom && constr.Tp != ast.ConstraintKey && constr.Tp != ast.ConstraintIndex {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires an ordinary non-unique index")
+		}
 		var hiddenCols []*model.ColumnInfo
-		if constr.Tp != ast.ConstraintVector {
+		if constr.Tp != ast.ConstraintVector && !ngramBloom {
 			// Build hidden columns if necessary.
 			hiddenCols, err = buildHiddenColumnInfoWithCheck(ctx, constr.Keys, pmodel.NewCIStr(constr.Name), tbInfo, tblColumns)
 			if err != nil {

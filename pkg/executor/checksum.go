@@ -254,7 +254,7 @@ func (c *checksumContext) appendRequest4PhysicalTable(
 		request:         req,
 	})
 	for _, indexInfo := range c.tableInfo.Indices {
-		if indexInfo.State != model.StatePublic {
+		if indexInfo.State != model.StatePublic || indexInfo.IsNonKVIndex() {
 			continue
 		}
 		req, err = c.buildIndexRequest(ctx, physicalTableID, indexInfo)

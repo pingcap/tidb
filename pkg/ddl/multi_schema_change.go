@@ -229,7 +229,7 @@ func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
 	case model.ActionDropIndex, model.ActionDropPrimaryKey:
 		args := job.JobArgs.(*model.ModifyIndexArgs)
 		info.DropIndexes = append(info.DropIndexes, args.IndexArgs[0].IndexName)
-	case model.ActionAddIndex, model.ActionAddPrimaryKey:
+	case model.ActionAddIndex, model.ActionAddPrimaryKey, model.ActionAddNgramBloomIndex:
 		args := job.JobArgs.(*model.ModifyIndexArgs)
 		// This job has not been merged, len(args) should be one.
 		intest.Assert(len(args.IndexArgs) == 1, "len(args.IndexArgs) != 1")

@@ -146,6 +146,11 @@ func TestGetWriterMemorySizeLimit(t *testing.T) {
 			dataKVMemSizePerCon: units.GiB,
 		},
 		{
+			createSQL:           "create table t (a varchar(50), key n(a) using ngram_bloom)",
+			numOfIndexGenKV:     0,
+			dataKVMemSizePerCon: units.GiB,
+		},
+		{
 			createSQL:           "create table t (a int primary key clustered)",
 			numOfIndexGenKV:     0,
 			dataKVMemSizePerCon: units.GiB,
