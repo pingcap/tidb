@@ -1460,6 +1460,19 @@ func (local *Backend) ImportEngine(
 		return nil
 	}
 	defer localEngine.unlock()
+	// A failed reset can leave the reopened engine without a TS. Allocate one
+	// before importing data written to it after the reset.
+	if size, _ := localEngine.KVStatistics(); size > 0 && localEngine.TS == 0 {
+		if err := local.engineMgr.allocateTSIfNotExists(ctx, localEngine); err != nil {
+			localEngine.TS = 0
+			return errors.Trace(err)
+		}
+		// The engine has no WAL, so persist the new TS before ingesting data with it.
+		if err := localEngine.getDB().Flush(); err != nil {
+			localEngine.TS = 0
+			return errors.Trace(err)
+		}
+	}
 	localEngine.regionSplitSize = regionSplitSize
 	localEngine.regionSplitKeyCnt = regionSplitKeys
 	return local.ingestEngine(ctx, localEngine, regionSplitSize, regionSplitKeys)
