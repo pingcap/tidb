@@ -289,6 +289,13 @@ fn memory_control_with_update() {
     let cache = Lfu::new_for_test(100).unwrap();
     for cols in 0..100 {
         cache.put(1, table(cols, 1, true, false, false));
+        // Each put is an update of the resident table only once the writer
+        // admitted the previous one. Go's test puts back to back: when the
+        // writer lags behind every put, all of them reach ristretto as new
+        // items, the first is admitted and the rest are rejected
+        // (`policy.Add`'s `updateIfHas`), and the 0-column table stays
+        // resident at cost 4 -- in Go as here (7 runs in 128 under load).
+        cache.wait_for_async_updates();
     }
     settled_cost(&cache, 0);
 }
