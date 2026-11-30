@@ -26,9 +26,13 @@ import (
 
 // Query is an executable no-score boolean fulltext query.
 type Query struct {
-	root           queryNode
-	matchesNothing bool
-	collator       collate.Collator
+	root            queryNode
+	matchesNothing  bool
+	collator        collate.Collator
+	selectivityTerm string
+	// gramPhrases is set when the query's phrases are runs of NGRAM grams,
+	// whose tokens appear together, rather than runs of words.
+	gramPhrases bool
 }
 
 // CompileBooleanQuery parses and normalizes a BOOLEAN MODE query for local
@@ -57,6 +61,10 @@ func CompileParsedBooleanQuery(group *matchagainst.BooleanGroup, config Analyzer
 		root:           root,
 		matchesNothing: queryNodeMatchesNothing(root),
 		collator:       parserInfoFromConfig(config).collator,
+		gramPhrases:    config.ParserType == model.FullTextParserTypeNgramV1,
+	}
+	if config.ParserType == model.FullTextParserTypeStandardV1 && !query.matchesNothing {
+		query.selectivityTerm, _ = singlePositiveTerm(root)
 	}
 	return query, nil
 }
@@ -73,6 +81,143 @@ func (q *Query) Match(doc *Document) bool {
 // match, for example because a required term was removed by the analyzer.
 func (q *Query) MatchesNothing() bool {
 	return q == nil || q.matchesNothing
+}
+
+// SelectivityTerm returns the analyzed token when a STANDARD query can be
+// approximated by one string-match predicate for cardinality estimation.
+func (q *Query) SelectivityTerm() (string, bool) {
+	if q == nil || q.selectivityTerm == "" {
+		return "", false
+	}
+	return q.selectivityTerm, true
+}
+
+// UsesPrefixPostings reports whether evaluating the query against an index
+// reads the postings of every term with some prefix, rather than the postings
+// of exact terms only. A reader that narrows exact-term postings to a range of
+// handles cannot narrow a prefix's postings the same way, so such a query
+// still needs the narrowing predicate re-checked on the rows it yields.
+func (q *Query) UsesPrefixPostings() bool {
+	if q == nil || q.matchesNothing {
+		return false
+	}
+	return queryNodeUsesPrefix(q.root)
+}
+
+// PostingRead is one posting list that evaluating the query against an index
+// reads in full: the postings of an exact term, or of every term with a
+// prefix.
+type PostingRead struct {
+	Term   string
+	Prefix bool
+}
+
+// PostingReads returns the posting lists OpenPostings reads, which is what
+// evaluating the query against an index costs: every list is read from start
+// to end, whatever the size of the result. A term read twice in one phrase
+// is read once.
+func (q *Query) PostingReads() []PostingRead {
+	if q == nil || q.matchesNothing {
+		return nil
+	}
+	return appendPostingReads(nil, q.root)
+}
+
+// appendPostingReads mirrors openPostingStream: a group reads its required
+// children, or its optional ones when it has none required, and its
+// prohibited children. A verified phrase reads the postings of its indexed
+// tokens; the words the index omits are checked on the row afterwards.
+func appendPostingReads(reads []PostingRead, node queryNode) []PostingRead {
+	switch n := node.(type) {
+	case termNode:
+		return append(reads, PostingRead{Term: n.token})
+	case prefixNode:
+		return append(reads, PostingRead{Term: n.prefix, Prefix: true})
+	case phraseNode:
+		seen := make(map[string]struct{}, len(n.tokens))
+		for _, token := range n.tokens {
+			if _, ok := seen[token]; ok {
+				continue
+			}
+			seen[token] = struct{}{}
+			reads = append(reads, PostingRead{Term: token})
+		}
+		return reads
+	case verifiedPhraseNode:
+		return appendPostingReads(reads, n.anchor)
+	case groupNode:
+		positive := n.must
+		if len(positive) == 0 {
+			positive = n.should
+		}
+		if len(positive) == 0 {
+			return reads
+		}
+		for _, child := range positive {
+			reads = appendPostingReads(reads, child)
+		}
+		for _, child := range n.mustNot {
+			reads = appendPostingReads(reads, child)
+		}
+		return reads
+	}
+	return reads
+}
+
+// DocumentMatchCostPerByte is what evaluating a query against one document costs
+// per byte of the document, as a multiple of the CPU factor, so that analyzing
+// documents in TiDB weighs against a TiKV scan as it does in practice. Measured
+// on 10M rows of ~28-byte documents (NGRAM and STANDARD alike): a root MATCH took
+// about 4.6x the time of the scan feeding it, which at the cost model's scan
+// factors is about 0.11 per byte on top of the filter's own CPU cost.
+const DocumentMatchCostPerByte = 0.125
+
+func queryNodeUsesPrefix(node queryNode) bool {
+	switch n := node.(type) {
+	case prefixNode:
+		return true
+	case verifiedPhraseNode:
+		return queryNodeUsesPrefix(n.anchor)
+	case groupNode:
+		// The lists read are the ones appendPostingReads names: with a
+		// required child, the optional ones only rank and are never read.
+		positive := n.must
+		if len(positive) == 0 {
+			positive = n.should
+		}
+		if len(positive) == 0 {
+			return false
+		}
+		for _, children := range [][]queryNode{positive, n.mustNot} {
+			for _, child := range children {
+				if queryNodeUsesPrefix(child) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func singlePositiveTerm(node queryNode) (string, bool) {
+	group, ok := node.(groupNode)
+	if !ok || len(group.mustNot) > 0 {
+		return "", false
+	}
+	var child queryNode
+	switch {
+	case len(group.must) == 1:
+		child = group.must[0]
+	case len(group.must) == 0 && len(group.should) == 1:
+		child = group.should[0]
+	default:
+		return "", false
+	}
+	term, ok := child.(termNode)
+	if !ok {
+		return "", false
+	}
+	return term.token, true
 }
 
 // ParseBooleanQuery selects the Boolean grammar for the configured parser.
@@ -123,7 +268,7 @@ func newPrefixNode(prefix string, collator collate.Collator) prefixNode {
 	// and may be shared by evaluator workers; never Compile it during Match.
 	node.pattern = collator.Pattern()
 	escaped := make([]byte, 0, len(prefix)+1)
-	for i := 0; i < len(prefix); i++ {
+	for i := range len(prefix) {
 		switch prefix[i] {
 		case '\\', '%', '_':
 			escaped = append(escaped, '\\')

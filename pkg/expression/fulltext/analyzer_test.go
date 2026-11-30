@@ -502,3 +502,35 @@ func setGlobalSysVar(t *testing.T, sctx *mock.Context, name, value string) {
 	require.True(t, ok)
 	require.NoError(t, globalAccessor.SetGlobalSysVarOnly(context.Background(), name, value, false))
 }
+
+func TestAnalyzerConfigRefusesInvertedTokenSizes(t *testing.T) {
+	sctx := newFulltextTestContext(t)
+	setGlobalSysVar(t, sctx, vardef.InnodbFtMinTokenSize, "16")
+	setGlobalSysVar(t, sctx, vardef.InnodbFtMaxTokenSize, "10")
+
+	_, err := AnalyzerConfigFromSessionVars(sctx.GetSessionVars(), model.FullTextParserTypeStandardV1)
+	require.ErrorContains(t, err, "innodb_ft_min_token_size (16) is greater than innodb_ft_max_token_size (10)")
+	_, err = AnalyzeStandardV1(sctx, "distributed database")
+	require.Error(t, err)
+
+	setGlobalSysVar(t, sctx, vardef.InnodbFtMinTokenSize, "10")
+	config, err := AnalyzerConfigFromSessionVars(sctx.GetSessionVars(), model.FullTextParserTypeStandardV1)
+	require.NoError(t, err)
+	require.Equal(t, 10, config.InnodbFtMinTokenSize)
+	require.Equal(t, 10, config.InnodbFtMaxTokenSize)
+}
+
+func TestAnalyzerConfigEqualComparesCollations(t *testing.T) {
+	base := standardConfigForTest()
+	base.Collation = "utf8mb4_general_ci"
+	base.StopwordCollation = "utf8mb4_bin"
+	require.True(t, base.Equal(base))
+
+	otherColumn := base
+	otherColumn.Collation = "utf8mb4_bin"
+	require.False(t, base.Equal(otherColumn))
+
+	otherServer := base
+	otherServer.StopwordCollation = "utf8mb4_general_ci"
+	require.False(t, base.Equal(otherServer))
+}
