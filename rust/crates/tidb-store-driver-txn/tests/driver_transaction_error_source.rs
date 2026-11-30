@@ -107,3 +107,42 @@ fn early_prewrite_conflict_prints_the_nil_primary() {
     let error = extract_key_err_with_redaction(write_conflict(conflict), Redaction::Disabled);
     assert_eq!(error.to_string(), "[kv:9007]Write conflict, txnStartTS=469895874272821254, conflictStartTS=469895874404155395, conflictCommitTS=0, key={tableID=28, handle=20}, originalKey=74800000000000001c5f728000000000000014, primary=[]byte(nil), originalPrimaryKey=, reason=Optimistic [try again later]");
 }
+
+/// Go `extractKeyErr`: client-go's `ErrSharedLockLost` is TiDB's
+/// `kv.ErrSharedLockLost` with the start ts and the redacted key.
+#[test]
+fn extract_key_err_names_a_lost_shared_lock() {
+    let lost = tikv_client::error::SharedLockLostError {
+        shared_lock_lost: tikv_client::proto::kvrpcpb::SharedLockLost {
+            start_ts: 101,
+            key: b"key".to_vec(),
+            ..Default::default()
+        },
+    };
+    let error = extract_key_err_with_redaction(Box::new(lost), Redaction::Disabled);
+    let terror = error.downcast_ref::<tidb_terror::TerrorError>().expect("ErrSharedLockLost");
+    assert!(tidb_kv::ERR_SHARED_LOCK_LOST.equal(Some(terror)));
+    assert!(terror.message().contains("txnStartTS=101"), "{}", terror.message());
+}
+
+/// Go `extractKeyErr`: a shared-lock upgrade conflict is a non-retryable
+/// deadlock on the owner's lock, so this transaction aborts and releases
+/// its shared lock for the waiting upgrader.
+#[test]
+fn extract_key_err_turns_an_upgrade_conflict_into_a_deadlock() {
+    let conflict = tikv_client::error::LockUpgradeConflictError {
+        conflict: tikv_client::proto::kvrpcpb::LockUpgradeConflict {
+            key: b"k".to_vec(),
+            start_ts: 5,
+            owner_start_ts: 9,
+            ..Default::default()
+        },
+    };
+    let error = extract_key_err_with_redaction(Box::new(conflict), Redaction::Disabled);
+    let Some(tikv_client::Error::Deadlock(deadlock)) = error.downcast_ref::<tikv_client::Error>() else {
+        panic!("expected ErrDeadlock, got {error}");
+    };
+    assert!(!deadlock.is_retryable);
+    assert_eq!(deadlock.deadlock.lock_ts, 9);
+    assert_eq!(deadlock.deadlock.lock_key, b"k".to_vec());
+}

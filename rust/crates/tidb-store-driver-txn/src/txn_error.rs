@@ -219,6 +219,14 @@ pub fn extract_key_err_with_redaction(
     redaction: Redaction,
 ) -> Box<dyn std::error::Error + Send + Sync> {
     let source: &(dyn std::error::Error + 'static) = error.as_ref();
+    if let Some(lost) = tikv_client::error::chain(source)
+        .find_map(|e| e.downcast_ref::<tikv_client::error::SharedLockLostError>())
+    {
+        return Box::new(tidb_kv::ERR_SHARED_LOCK_LOST.gen_with_stack_by_args(&[
+            lost.shared_lock_lost.start_ts.into(),
+            tikv_client::redact::key(&lost.shared_lock_lost.key).as_str().into(),
+        ]));
+    }
     if let Some(conflict) = tikv_client::error::chain(source)
         .find_map(|e| e.downcast_ref::<tikv_client::error::WriteConflictError>())
     {
@@ -226,6 +234,22 @@ pub fn extract_key_err_with_redaction(
             conflict: Some(write_conflict_from_proto(&conflict.conflict)),
             redaction,
         });
+    }
+    // Concurrent shared-lock upgraders keep their shared locks while waiting,
+    // so none can acquire the exclusive lock until one transaction is aborted.
+    // Return a non-retryable deadlock so TiDB aborts this transaction and
+    // releases its shared lock, allowing the already-waiting upgrader to proceed.
+    if let Some(upgrade) = tikv_client::error::chain(source)
+        .find_map(|e| e.downcast_ref::<tikv_client::error::LockUpgradeConflictError>())
+    {
+        return Box::new(tikv_client::Error::Deadlock(tikv_client::error::DeadlockError {
+            deadlock: tikv_client::proto::kvrpcpb::Deadlock {
+                lock_ts: upgrade.conflict.owner_start_ts,
+                lock_key: upgrade.conflict.key.clone(),
+                ..Default::default()
+            },
+            is_retryable: false,
+        }));
     }
     if let Some(retryable) = tikv_client::error::chain(source)
         .find_map(|e| e.downcast_ref::<tikv_client::error::RetryableError>())
