@@ -38,6 +38,12 @@ python3 rust/scripts/generate-go-simple-case.py --check
 `go-name-audit.py` lists Rust items whose names do not follow their Go
 counterparts.
 
+`go-port-census.py` lists Go files and symbols ported in two or more crates,
+crates whose modules claim more than one Go package, and claimed Go functions
+with no caller outside tests. The gate runs `--check` against
+`go-port-census.baseline`; after removing duplicates, lower it with
+`--update`.
+
 `tidb-errno`'s code constants and message catalog are generated from Go's
 `pkg/errno` (the Go master tree the drift ports read); after a Go error code
 change, regenerate instead of editing:

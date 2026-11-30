@@ -50,7 +50,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 
 ### B. Package boundaries and duplicates (new; next)
 
-- [ ] B1 Duplicate and dead-port census, as a script and a gate (extends R5):
+- [x] B1 (2026-11-30) `rust/scripts/go-port-census.py`, a ratchet in the gate
+  (`go-port-census.baseline`). First counts: 28 Go files claimed by modules in
+  two or more crates, 247 TiDB / client-go symbols claimed in two or more
+  crates, 35 crates claiming more than one Go package, 608 claimed Go
+  functions with no caller outside tests, 34 stdlib symbols ported more than
+  once. Leading findings: Go's one `sessionctx.Context` interface has eight
+  stand-in types in eight crates, `kv.Storage` eight, `table.Table` four;
+  `oracle.GetTimeFromTS` four copies; `context.*` five (R3); `pkg/kv/kv.go`
+  claimed by `tidb-kv`, `tidb-txnkv` and `tidb-distsql`. Original scope:
+- [ ] B1 scope (kept for reference):
   - Go symbols ported in two or more crates: module docs and item docs that
     cite the same Go file or `pkg.Symbol` from different crates.
   - Stand-in types: a Rust type whose doc says it mirrors a Go/client-go type
