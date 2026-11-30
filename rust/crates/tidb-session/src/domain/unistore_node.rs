@@ -87,7 +87,7 @@ mod transaction_buffer_tests {
     use super::*;
     use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-    use tidb_kv::{transaction::BufferMutation, AssertionOp, Key, UnaryCallContext};
+    use tidb_kv::{transaction::BufferMutation, AssertionOp, Key};
 
     /// Go `mockstore`'s `tikv.NewKVStore` over unistore: the embedded node's
     /// store loads its txn safe point from the mock PD (nothing GCed yet, so
@@ -119,7 +119,7 @@ mod transaction_buffer_tests {
     #[test]
     fn session_commit_preserves_deleted_insert_constraint() {
         let (_pd, opener) = in_process_write_stack().unwrap();
-        let call = UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
         let key = Key::from_bytes(b"existing".to_vec());
         let seed = opener.begin().unwrap();
         seed.commit_mutations(
@@ -224,7 +224,7 @@ mod transaction_buffer_tests {
             )
             .unwrap();
         let mut reader = opener.begin().unwrap();
-        let call = UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
         assert_eq!(
             reader.snapshot_get(&key, &call).unwrap().value,
             Some(b"value".to_vec())

@@ -25,7 +25,6 @@ use tidb_ddl::pre_split::BootstrapSplits;
 use tidb_datatype::current_time::utc_now_timestamp;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_ddl::real_tikv_ddl::{notify_schema_version, SchemaVersionNotifier};
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 use tidb_timeutil::infer_system_tz;
 
@@ -156,14 +155,14 @@ fn publish<S: StoreClient>(
     environment.ddl_table_version = get_ddl_table_version(
         &mut TransactionMetaSnapshot::new(&mut transaction, timeout),
     ).map_err(|error| error.to_string())?;
-    let _ = transaction.rollback_statement_and_txn(&UnaryCallContext::with_timeout(timeout));
+    let _ = transaction.rollback_statement_and_txn(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0);
     let (write, bootstrap_pool) = crate::mysql_bootstrap::jobs::execute_on(opener, timeout, &environment, layout(), domain)
         .map_err(|error| error.to_string())?;
     let mut transaction = opener.begin().map_err(|error| error.to_string())?;
     let schema_version = write.schema_version;
     let splits = write.splits.clone();
     // The DML commit starts after all DDL jobs have completed.
-    let call = UnaryCallContext::with_timeout(timeout);
+    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
     let resource_group_update = write.resource_group_update.clone();
     // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.
     transaction.stage_mutations(write.mutations).map_err(|error| error.to_string())?;

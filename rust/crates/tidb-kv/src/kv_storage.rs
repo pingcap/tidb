@@ -18,7 +18,6 @@
 //! them; packages below it read and write meta through them, as Go's
 //! `meta/autoid` does through `kv.Storage`.
 
-use crate::rpc::UnaryCallContext;
 use crate::transaction::{
     BufferMutation,
 };
@@ -55,7 +54,7 @@ pub trait Transaction: Send {
     fn get(
         &mut self,
         key: &[u8],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Option<Vec<u8>>, crate::Error>;
 
     /// Go `BatchGet` at the transaction's start timestamp: the keys that
@@ -63,7 +62,7 @@ pub trait Transaction: Send {
     fn batch_get(
         &mut self,
         keys: &[Vec<u8>],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::Error> {
         let mut pairs = Vec::new();
         for key in keys {
@@ -80,7 +79,7 @@ pub trait Transaction: Send {
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::Error>;
 
     /// [`Transaction::scan`] of `[start, end)` grouped by the regions that
@@ -89,7 +88,7 @@ pub trait Transaction: Send {
         &mut self,
         start: &[u8],
         end: &[u8],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<SnapshotScanRegion>, crate::Error>;
 
     /// A write into the transaction's MemBuffer with its flags and
@@ -110,7 +109,7 @@ pub trait Transaction: Send {
     /// Go `Commit(ctx)` of what the MemBuffer holds, then `CommitTS()`. The
     /// error is Go's: callers test it with [`crate::is_txn_retryable_error`]
     /// and the other `pkg/kv` predicates, as Go's do.
-    fn commit(self: Box<Self>, call: &UnaryCallContext) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
+    fn commit(self: Box<Self>, call: &tidb_gocontext::Context) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Go `Rollback`.
     fn rollback(self: Box<Self>) -> Result<(), crate::Error>;

@@ -92,7 +92,7 @@ impl Drop for BrSnapshot {
 
 impl tidb_br::glue::KvSnapshot for BrSnapshot {
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let call = tidb_kv::UnaryCallContext::with_timeout(READ_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
         self.txn()
             .snapshot_get(key, &call)
             .map(|r| r.value)
@@ -105,7 +105,7 @@ impl tidb_br::glue::KvSnapshot for BrSnapshot {
         end: &[u8],
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let call = tidb_kv::UnaryCallContext::with_timeout(READ_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
         self.txn()
             .snapshot_scan(start, end, limit, &call)
             .map_err(|e| errorf(e.to_string()))

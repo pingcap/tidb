@@ -22,7 +22,6 @@
 use crate::realtikv_fixture::CommitMutations;
 use std::time::Duration;
 
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::transaction::{BufferMutation, LockWaitTime};
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
@@ -33,8 +32,8 @@ const UNCONTENDED_KEY: &[u8] = b"pessimistic-lock-proof-uncontended";
 /// Key the fair-locking proof contends on, distinct from every other one here.
 const FAIR_LOCK_KEY: &[u8] = b"pessimistic-lock-proof-fair-locking";
 
-fn call() -> UnaryCallContext {
-    UnaryCallContext::with_timeout(RPC_TIMEOUT)
+fn call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0
 }
 
 /// Go `onTxnActiveFunc`: a pessimistic session's transaction is set to

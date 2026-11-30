@@ -487,7 +487,9 @@ struct CachedAutoIdState {
 /// AutoID request lifetime, sharing the SQL killer and transport cancellation.
 #[derive(Clone)]
 pub struct AutoIdCall {
-    rpc: tidb_kv::rpc::UnaryCallContext,
+    rpc: tidb_gocontext::Context,
+    /// Go `cancel` of `rpc`, which the statement killer trips.
+    cancel: Option<tidb_gocontext::CancelFunc>,
     killer: Option<Arc<tidb_sqlkiller::SqlKiller>>,
     /// Go `ctx.Value(AllocatorRuntimeStatsCtxKey)`.
     allocator_stats: Option<Arc<AllocatorRuntimeStats>>,
@@ -496,37 +498,38 @@ impl AutoIdCall {
     /// Go context.Background for service reads without a caller deadline.
     pub fn background() -> Self {
         Self {
-            rpc: tidb_kv::rpc::UnaryCallContext::with_optional_deadline(
-                None,
-                tidb_kv::rpc::UnaryCancellation::new(),
-            ),
+            rpc: tidb_gocontext::Context::background(),
+            cancel: None,
             killer: None,
             allocator_stats: None,
         }
     }
     /// Bounded internal operation (Go singlePointWriteOperationTimeout).
     pub fn with_timeout(timeout: Duration) -> Self {
+        let (rpc, cancel) = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout);
         Self {
-            rpc: tidb_kv::rpc::UnaryCallContext::with_timeout(timeout),
+            rpc,
+            cancel: Some(cancel),
             killer: None,
             allocator_stats: None,
         }
     }
     /// Explicit cancellation used by callers that already own a transport scope.
-    pub fn new(timeout: Duration, cancel: tidb_kv::rpc::UnaryCancellation) -> Self {
+    pub fn new(timeout: Duration, parent: &tidb_gocontext::Context) -> Self {
+        let (rpc, cancel) = tidb_gocontext::Context::with_timeout(parent, timeout);
         Self {
-            rpc: tidb_kv::rpc::UnaryCallContext::new(timeout, cancel),
+            rpc,
+            cancel: Some(cancel),
             killer: None,
             allocator_stats: None,
         }
     }
     /// SQL allocation follows the statement killer; DML has no SELECT deadline.
     pub fn statement(memory: &tidb_variable::mem_quota::StatementMemory) -> Self {
+        let (rpc, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         Self {
-            rpc: tidb_kv::rpc::UnaryCallContext::with_optional_deadline(
-                None,
-                tidb_kv::rpc::UnaryCancellation::new(),
-            ),
+            rpc,
+            cancel: Some(cancel),
             killer: Some(memory.sql_killer().clone()),
             allocator_stats: None,
         }
@@ -546,17 +549,32 @@ impl AutoIdCall {
         self.allocator_stats.as_deref()
     }
     /// Poll the shared SQL kill signal before transport admission and retry waits.
-    pub fn cancellation(&self) -> &tidb_kv::rpc::UnaryCancellation {
+    pub fn cancellation(&self) -> &tidb_gocontext::Context {
         if self.killer.as_ref().is_some_and(|k| {
             k.get_kill_signal() != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
         }) {
-            self.rpc.cancellation().cancel();
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
         }
-        self.rpc.cancellation()
+        &self.rpc
+    }
+
+    /// Whether a statement killer can end this call.
+    #[must_use]
+    pub fn watches_killer(&self) -> bool {
+        self.killer.is_some()
+    }
+
+    /// Go `cancel()` of the call's context.
+    pub fn cancel(&self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
     }
 }
 impl std::ops::Deref for AutoIdCall {
-    type Target = tidb_kv::rpc::UnaryCallContext;
+    type Target = tidb_gocontext::Context;
     fn deref(&self) -> &Self::Target {
         &self.rpc
     }

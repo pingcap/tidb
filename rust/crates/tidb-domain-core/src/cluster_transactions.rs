@@ -73,7 +73,6 @@ use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -1192,7 +1191,7 @@ where
         options.apply(&mut transaction);
         // The statement's writes go into the MemBuffer, then Go `Commit`.
         let committed = match transaction.stage_mutations(mutations) {
-            Ok(()) => transaction.commit(&UnaryCallContext::with_timeout(self.timeout)),
+            Ok(()) => transaction.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0),
             Err(error) => Err(error),
         };
         committed.map(|_| ()).map_err(|error| {

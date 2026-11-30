@@ -45,7 +45,6 @@ use std::time::Duration;
 use tidb_meta::transaction::MetaTransaction;
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 use tidb_meta::MetaError;
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::transaction::BufferMutation;
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
@@ -142,8 +141,8 @@ where
             .ok_or_else(|| MetaError::Storage("the transaction has already finished".to_owned()))
     }
 
-    fn call(&self) -> UnaryCallContext {
-        UnaryCallContext::with_timeout(self.timeout)
+    fn call(&self) -> tidb_gocontext::Context {
+        tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0
     }
 
     /// The snapshot over `[start, end)` with the buffer applied on top, in key

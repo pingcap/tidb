@@ -84,7 +84,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         }
         let storage = self.domain.transactions.kv_storage();
         let mut snapshot = storage.begin_read_only().map_err(|e| e.to_string())?;
-        let call = tidb_kv::UnaryCallContext::with_timeout(std::time::Duration::from_secs(60));
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(60)).0;
         for id in ids {
             let start = tidb_tablecodec::table_key::gen_table_record_prefix(id);
             let end = tidb_kv::Key::from(start.clone()).prefix_next().into_bytes();

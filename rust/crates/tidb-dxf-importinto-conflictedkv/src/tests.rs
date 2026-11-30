@@ -79,7 +79,7 @@ impl Transaction for MemTxn {
     fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
     fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
     fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
-    fn get(&mut self, key: &[u8], _: &tidb_kv::UnaryCallContext) -> TxnResult<Option<Vec<u8>>> {
+    fn get(&mut self, key: &[u8], _: &tidb_gocontext::Context) -> TxnResult<Option<Vec<u8>>> {
         Ok(self.snapshot.get(key).cloned())
     }
     fn scan(
@@ -87,7 +87,7 @@ impl Transaction for MemTxn {
         _: &[u8],
         _: &[u8],
         _: Option<usize>,
-        _: &tidb_kv::UnaryCallContext,
+        _: &tidb_gocontext::Context,
     ) -> TxnResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Err(unsupported())
     }
@@ -95,7 +95,7 @@ impl Transaction for MemTxn {
         &mut self,
         _: &[u8],
         _: &[u8],
-        _: &tidb_kv::UnaryCallContext,
+        _: &tidb_gocontext::Context,
     ) -> TxnResult<Vec<tidb_kv::kv_storage::SnapshotScanRegion>> {
         Err(unsupported())
     }
@@ -105,7 +105,7 @@ impl Transaction for MemTxn {
     }
     fn commit(
         self: Box<Self>,
-        _: &tidb_kv::UnaryCallContext,
+        _: &tidb_gocontext::Context,
     ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let mut data = self.store.data.lock().unwrap();
         for m in self.staged {

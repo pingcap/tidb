@@ -63,7 +63,6 @@ use std::time::{Duration, Instant};
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
-use tidb_kv::rpc::{UnaryCallContext, UnaryCancellation};
 use tidb_kv::transaction::{BufferMutation, LockWaitTime, SchemaLease, SchemaLeaseChecker};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::Key;
@@ -226,7 +225,7 @@ fn acquire_statement_locks<S: StoreClient>(
     lock_only_if_exists: bool,
     in_share_mode: bool,
     wait: LockWaitTime,
-    call: &UnaryCallContext,
+    call: &tidb_gocontext::Context,
 ) -> LockKeysOutcome {
     // KVTxn owns held-key filtering, existence checks, rollback of partial
     // lock attempts, and fair-lock retry state. TiDB only classifies the SQL
@@ -319,7 +318,7 @@ where
     start_ts: u64,
     timeout: Duration,
     /// Reused by all reads in this statement; see `SessionSnapshot`.
-    cancellation: UnaryCancellation,
+    cancellation: tidb_gocontext::Context,
 }
 
 /// One statement snapshot whose ordinary PD timestamp request is in flight.
@@ -352,7 +351,7 @@ impl<S: StoreClient> PreparedStatementSnapshot<S> {
             transaction: std::sync::Mutex::new(Some(transaction)),
             start_ts,
             timeout: self.timeout,
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
         })
     }
 }
@@ -380,7 +379,7 @@ impl StatementSnapshot {
             transaction: std::sync::Mutex::new(Some(transaction)),
             start_ts,
             timeout,
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
         })
     }
 
@@ -433,11 +432,11 @@ impl<S: StoreClient> StatementSnapshot<S> {
     }
 
     /// One call context per read, never one for the snapshot.
-    /// [`UnaryCallContext`] carries an ABSOLUTE deadline, so a context minted
+    /// [`tidb_gocontext::Context`] carries an ABSOLUTE deadline, so a context minted
     /// when the snapshot opened would charge a later read for the wall-clock
     /// time the statement spent between them.
-    fn call(&self) -> UnaryCallContext {
-        UnaryCallContext::with_deadline(Instant::now() + self.timeout, self.cancellation.clone())
+    fn call(&self) -> tidb_gocontext::Context {
+        tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0
     }
 
     fn reader(&self) -> Result<&crate::transaction::snapshot::TikvSnapshot<S>, StorageError> {
@@ -554,7 +553,7 @@ where
     timeout: Duration,
     /// Reused for the one direct read (and retained for the defensive scan
     /// path) so MaxTS does not allocate a cancellation channel per operation.
-    cancellation: UnaryCancellation,
+    cancellation: tidb_gocontext::Context,
     consumed: std::sync::atomic::AtomicBool,
     get_rpc_count: std::sync::atomic::AtomicU64,
     /// The statement's settings and ctx values for the direct read (Go
@@ -576,7 +575,7 @@ impl<S: StoreClient> MaxTsSnapshot<S> {
         Self {
             opener,
             timeout,
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
             consumed: Default::default(),
             get_rpc_count: Default::default(),
             settings: Default::default(),
@@ -632,10 +631,7 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.consume()?;
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         let (value, rpc_count) = self
             .opener
             .snapshot_get_at_max_ts(key.as_bytes(), &call, &self.read_options())
@@ -655,10 +651,7 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
         // A bounded single-row statement still has a range-shaped plan. Keep
         // its MaxTS declaration, but use the direct range reader rather than
         // activating an ordinary timestamped transaction for each scan.
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         self.opener
             .snapshot_scan_at_max_ts(
                 start.as_bytes(),
@@ -791,7 +784,7 @@ fn lock_pessimistic<S: StoreClient>(
     else {
         return None;
     };
-    let call = UnaryCallContext::with_timeout(timeout);
+    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
     let lock_started = Instant::now();
     let outcome = acquire_statement_locks(
         transaction,
@@ -1394,7 +1387,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     ) -> SessionSnapshot<S> {
         SessionSnapshot {
             state: Arc::clone(&self.state),
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
             start_ts: self.start_ts,
             timeout: self.timeout,
             read_ts,
@@ -1944,7 +1937,7 @@ struct SessionSnapshot<S: StoreClient> {
     /// Reused by all reads in this statement.  The transport does not cancel
     /// this carrier on an ordinary deadline, so sharing it avoids allocating
     /// one watch channel/condvar pair per point Get.
-    cancellation: UnaryCancellation,
+    cancellation: tidb_gocontext::Context,
     /// The timestamp the transaction opened at, which every statement of it
     /// reads at; a remote scan has to name it.
     start_ts: u64,
@@ -2022,7 +2015,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
         &self,
         cached: &[&[u8]],
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<StatementReader<S>, StorageError> {
         let options = self.settings().read_options.clone();
         let locking = self.locking.load(std::sync::atomic::Ordering::Acquire);
@@ -2060,7 +2053,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
     fn committed_reader(
         &self,
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<tikv_client::transaction::SyncTransaction<S>, StorageError> {
         let options = self.settings().read_options.clone();
         let mut state = self
@@ -2188,10 +2181,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         let bytes = key.as_bytes();
         let read_ts = self.statement_read_ts()?;
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         let reader = self.statement_reader(&[bytes], read_ts, &call)?;
         if let Some(cached) = reader.lock_values.and_then(|mut values| values.remove(bytes)) {
             return Ok(cached);
@@ -2206,10 +2196,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let read_ts = self.statement_read_ts()?;
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         let lookups = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let reader = self.statement_reader(&lookups, read_ts, &call)?;
         let Some(lock_values) = reader.lock_values else {
@@ -2247,10 +2234,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
         let read_ts = self.statement_read_ts()?;
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         self.statement_reader(&[], read_ts, &call)?
             .snapshot
             .scan(start.as_bytes(), end.as_bytes(), limit, &call)
@@ -2264,10 +2248,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
         let read_ts = self.statement_read_ts()?;
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         scan_committed(
             self.committed_reader(read_ts, &call)?,
             start.as_bytes(),
@@ -2278,10 +2259,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
 
     fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         let read_ts = self.statement_read_ts()?;
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         let mut committed = self.committed_reader(read_ts, &call)?;
         crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.as_bytes().to_vec()))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))
@@ -2290,10 +2268,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let read_ts = self.statement_read_ts()?;
-        let call = UnaryCallContext::with_deadline(
-            Instant::now() + self.timeout,
-            self.cancellation.clone(),
-        );
+        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         let mut committed = self.committed_reader(read_ts, &call)?;
         Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
@@ -2369,7 +2344,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
             // it as an `Op_Lock` mutation and COMMIT conflicts on a row a
             // peer committed after the transaction's start. Nothing returns
             // values, so this statement keeps reading its snapshot.
-            let call = UnaryCallContext::with_timeout(self.timeout);
+            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
             return transaction
                 .acquire_locks(&keys, wait, &call)
                 .map(|_| ())
@@ -2591,7 +2566,7 @@ mod tests {
     fn coprocessor_snapshot_timestamp_follows_the_statement_retry() {
         let mut snapshot = SessionSnapshot::<tikv_client::PdRpcClient> {
             state: Arc::new(Mutex::new(SessionTransactionState::Finished)),
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
             start_ts: 10,
             timeout: Duration::from_secs(1),
             read_ts: None,
@@ -2684,7 +2659,7 @@ mod tests {
             snapshot: None,
             start_ts: 42,
             timeout: Duration::from_secs(1),
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
         };
         assert_eq!(snapshot.start_ts(), 42);
         assert!(
@@ -2759,7 +2734,7 @@ mod tests {
         ));
         let at_transaction = SessionSnapshot {
             state: Arc::clone(&state),
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
             start_ts: 100,
             timeout: Duration::from_secs(1),
             read_ts: None,
@@ -2779,7 +2754,7 @@ mod tests {
 
         let retried = SessionSnapshot {
             state,
-            cancellation: UnaryCancellation::new(),
+            cancellation: tidb_gocontext::Context::background(),
             start_ts: 100,
             timeout: Duration::from_secs(1),
             read_ts: Some(200),
@@ -2834,6 +2809,7 @@ mod tests {
 /// Every path that ends a transaction shares it, including the served
 /// cluster-session one in this module.
 #[must_use]
-pub fn transaction_end_call() -> UnaryCallContext {
-    UnaryCallContext::with_optional_deadline(None, UnaryCancellation::new())
+pub fn transaction_end_call() -> tidb_gocontext::Context {
+    // client-go `c.store.Ctx()`: the store's context, no deadline.
+    tidb_gocontext::Context::background()
 }

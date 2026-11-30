@@ -1575,7 +1575,6 @@ where
     /// `getOwnerManager`), whose session outlives this DDL.
     owner_is_global: bool,
     server_state: Arc<dyn Syncer>,
-    server_state_context: GoContext,
     /// Go `ddl.cancel` of the context the state syncer runs under.
     server_state_cancel: tidb_gocontext::CancelFunc,
     min_job_id_refresher: Arc<MinJobIdRefresher>,
@@ -1834,7 +1833,6 @@ where
             owner,
             owner_is_global: global_owner.is_some(),
             server_state,
-            server_state_context,
             server_state_cancel,
             min_job_id_refresher,
             min_job_id_stop,
@@ -2408,7 +2406,7 @@ mod schema_sync_tests {
         }
                     tx.commit_mutations(
                 mutations,
-                &tidb_kv::UnaryCallContext::with_timeout(timeout)
+                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0
             )
             .unwrap();
         let barrier = Barrier(Mutex::new(Vec::new()), AtomicBool::new(true));
@@ -2490,7 +2488,7 @@ mod schema_sync_tests {
         insert_job_row(&opener, timeout, &mut job, false, "601", "0", false);
         tx.commit_mutations(
             mutations,
-            &tidb_kv::UnaryCallContext::with_timeout(timeout),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
         )
         .unwrap();
         let before_waits = barrier.0.lock().unwrap().len();
@@ -3094,7 +3092,7 @@ mod schema_sync_tests {
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
                 )
                 .unwrap()],
-                &tidb_kv::UnaryCallContext::with_timeout(timeout)
+                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0
             )
             .unwrap();
         let mut check_job = Job::default();
@@ -3181,7 +3179,7 @@ mod schema_sync_tests {
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
                 )
                 .unwrap()],
-                &tidb_kv::UnaryCallContext::with_timeout(timeout),
+                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
             )
             .unwrap();
         check_job.id = 704;
@@ -3237,7 +3235,7 @@ mod schema_sync_tests {
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
                 )
                 .unwrap()],
-                &tidb_kv::UnaryCallContext::with_timeout(timeout),
+                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
             )
             .unwrap();
         check_job.id = 702;
@@ -3302,7 +3300,7 @@ mod schema_sync_tests {
         assert!(tx
             .snapshot_get(
                 &marker,
-                &tidb_kv::UnaryCallContext::with_timeout(timeout)
+                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0
             )
             .unwrap()
             .value

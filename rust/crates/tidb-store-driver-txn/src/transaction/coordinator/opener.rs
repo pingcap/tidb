@@ -272,7 +272,7 @@ where
     pub fn snapshot_get_at_max_ts(
         &self,
         key: &[u8],
-        call: &tidb_kv::rpc::UnaryCallContext,
+        call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
         let snapshot = self.max_ts_snapshot(options)?;
@@ -292,7 +292,7 @@ where
         start_key: &[u8],
         end_key: &[u8],
         limit: Option<usize>,
-        call: &tidb_kv::rpc::UnaryCallContext,
+        call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         let snapshot = self.max_ts_snapshot(options)?;
@@ -424,7 +424,7 @@ where
     fn get(
         &mut self,
         key: &[u8],
-        call: &tidb_kv::UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         self.snapshot_get(key, call).map(|result| result.value)
     }
@@ -432,7 +432,7 @@ where
     fn batch_get(
         &mut self,
         keys: &[Vec<u8>],
-        call: &tidb_kv::UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_batch_get(keys, call)
     }
@@ -442,7 +442,7 @@ where
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
-        call: &tidb_kv::UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_scan(start, end, limit, call)
     }
@@ -451,7 +451,7 @@ where
         &mut self,
         start: &[u8],
         end: &[u8],
-        call: &tidb_kv::UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<tidb_kv::kv_storage::SnapshotScanRegion>, tidb_kv::Error> {
         self.snapshot_scan_regions(start, end, call)
     }
@@ -465,7 +465,7 @@ where
 
     fn commit(
         self: Box<Self>,
-        call: &tidb_kv::UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         TikvTxn::commit(*self, call)
     }

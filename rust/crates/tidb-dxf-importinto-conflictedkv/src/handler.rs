@@ -27,8 +27,8 @@ const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 pub static BUFFERED_HANDLE_LIMIT: AtomicUsize = AtomicUsize::new(256);
 
 /// The deadline of one store call.
-pub(crate) fn store_call() -> tidb_kv::UnaryCallContext {
-    tidb_kv::UnaryCallContext::with_timeout(Duration::from_secs(60))
+pub(crate) fn store_call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(60)).0
 }
 
 /// Go `TrafficRecorder`: the best-effort traffic between TiDB and TiKV, for

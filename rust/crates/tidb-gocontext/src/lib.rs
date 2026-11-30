@@ -325,6 +325,28 @@ impl Context {
         (ctx, CancelCauseFunc { inner })
     }
 
+    /// Not Go: this context's values and the cancellation of its nearest
+    /// ancestor without a deadline, but no deadline. The kv path's per-call
+    /// deadlines have no Go counterpart (Go's scanner runs on the statement
+    /// `ctx`); a scan that pages past one keeps the caller's cancellation
+    /// through this. A cancel of the deadline-carrying contexts in between
+    /// does not reach it.
+    pub fn without_deadline(&self) -> Self {
+        let mut scope = self.inner.clone();
+        while let Some(inner) = scope.as_ref().filter(|inner| inner.deadline.is_some()) {
+            scope = inner.parent.clone();
+        }
+        let parent = Self { inner: scope, values: None };
+        let (ctx, _inner) = Self::child(&parent, None);
+        Self { inner: ctx.inner, values: self.values.clone() }
+    }
+
+    /// Go `context.WithDeadline(parent, deadline)`.
+    pub fn with_deadline(parent: &Context, deadline: Instant) -> (Self, CancelFunc) {
+        let (ctx, inner) = Self::child(parent, Some(deadline));
+        (ctx, CancelFunc { inner })
+    }
+
     /// Go `context.WithTimeout(parent, timeout)`.
     pub fn with_timeout(parent: &Context, timeout: Duration) -> (Self, CancelFunc) {
         let (ctx, inner) = Self::child(parent, Instant::now().checked_add(timeout));
@@ -400,6 +422,24 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `without_deadline`: no deadline, the cancel-only ancestor's
+    /// cancellation, the values kept.
+    #[test]
+    fn without_deadline_keeps_cancellation_and_values_only() {
+        struct Key;
+        let (scope, cancel) = Context::with_cancel(&Context::background());
+        let scope = Context::with_value::<Key, u8>(&scope, 7);
+        let (call, _call_cancel) = Context::with_timeout(&scope, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(call.err(), Some(CtxError::DeadlineExceeded));
+        let scan = call.without_deadline();
+        assert_eq!(scan.deadline(), None);
+        assert_eq!(scan.err(), None);
+        assert_eq!(scan.value::<Key, u8>(), Some(&7));
+        cancel.cancel();
+        assert_eq!(scan.err(), Some(CtxError::Canceled));
+    }
 
     /// Async `<-ctx.Done()`: pending while the context lives, ready once
     /// it is cancelled or its deadline passes.

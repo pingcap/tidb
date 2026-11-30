@@ -473,7 +473,7 @@ fn test_manager() {
     let txn = opener.begin().unwrap();
     txn.commit_mutations(
         store.pairs.iter().map(|(key, value)| BufferMutation::set(key.clone(), value.clone()).unwrap()).collect(),
-        &tidb_kv::rpc::UnaryCallContext::with_timeout(Duration::from_secs(20)),
+        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(20)).0,
     ).unwrap();
     let pool = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
         opener, Duration::from_secs(20), Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),

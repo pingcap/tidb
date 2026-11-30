@@ -25,7 +25,6 @@ use crate::realtikv_fixture::CommitMutations;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::transaction::BufferMutation;
 use tidb_store_driver_txn::transaction::{CommitProtocol, RealOptimisticTransactionOpener};
 
@@ -114,7 +113,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
                 )
                 .unwrap(),
             ],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("run a real async-commit transaction");
     let receipt = &outcome;
@@ -133,7 +132,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
     let reader = opener
         .begin_read_only()
         .expect("open a reader after commit");
-    let call = UnaryCallContext::with_timeout(RPC_TIMEOUT);
+    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0;
     // `>=`, not `>`: TiKV answers with `start_ts + 1`, and PD's very next
     // allocation can be exactly that value. A snapshot at `commit_ts` still
     // sees the commit, which is the whole reason async commit may claim it.
@@ -187,7 +186,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
                 tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("run a real 1PC transaction");
     let receipt = &outcome;
@@ -217,7 +216,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
         .begin_read_only()
         .expect("open a reader after commit");
     let read = reader
-        .snapshot_get(ONE_PC_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .snapshot_get(ONE_PC_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("read back the 1PC-committed key");
     assert_eq!(read.value.as_deref(), Some(b"one-pc-v1".as_slice()));
 

@@ -30,25 +30,6 @@ use tokio::runtime::{Handle, Runtime};
 /// response decode scale the way gRPC-go's per-connection goroutines spread
 /// across `GOMAXPROCS`.
 
-/// Why [`wait_with_call`] stopped waiting.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CompletionError {
-    /// The call's cancellation fired.
-    Cancelled,
-    /// The call's deadline passed.
-    DeadlineExceeded,
-}
-
-impl std::fmt::Display for CompletionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Cancelled => "call cancelled",
-            Self::DeadlineExceeded => "call deadline exceeded",
-        })
-    }
-}
-
-impl std::error::Error for CompletionError {}
 
 /// The transport runtime: tonic/h2 framing, the batch stream loops, PD and
 /// TTL keep-alive. Connection scopes and transport joins own their lifetime,
@@ -132,44 +113,35 @@ impl Wake for ThreadWake {
     }
 }
 
-/// Waits for a native future while honoring the caller's cancellation and
-/// absolute deadline. A blocking caller returns its Tokio worker before
-/// parking; this does not create a second timer or completion queue.
+/// Waits for a native future under the caller's `ctx`: Go's
+/// `select { case r := <-done: ...; case <-ctx.Done(): return ctx.Err() }`.
+/// A blocking caller returns its Tokio worker before parking; the context's
+/// own timer ends it at its deadline.
 pub fn wait_with_call<F: Future>(
     future: F,
-    call: &super::UnaryCallContext,
-) -> Result<F::Output, CompletionError> {
+    ctx: &tidb_gocontext::Context,
+) -> Result<F::Output, tidb_gocontext::CtxError> {
     thread_local! {
         static WAKE: Waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     }
     blocking(|| {
         let mut future = std::pin::pin!(future);
-        let mut cancelled = std::pin::pin!(call.cancellation().cancelled());
+        let mut done = std::pin::pin!(ctx.done_async());
         WAKE.with(|waker| {
             let mut cx = Context::from_waker(waker);
             loop {
-                if cancelled.as_mut().poll(&mut cx).is_ready() {
-                    return Err(CompletionError::Cancelled);
-                }
-                if call.timeout().is_zero() {
-                    return Err(CompletionError::DeadlineExceeded);
+                if done.as_mut().poll(&mut cx).is_ready() {
+                    return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled));
                 }
                 if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
-                    return if call.cancellation().is_cancelled() {
-                        Err(CompletionError::Cancelled)
-                    } else if call.timeout().is_zero() {
-                        Err(CompletionError::DeadlineExceeded)
-                    } else {
-                        Ok(result)
+                    return match ctx.err() {
+                        Some(error) => Err(error),
+                        None => Ok(result),
                     };
                 }
-                // unpark retains a permit if publication/cancellation raced
-                // the poll. Spurious wakeups recheck both state and deadline.
-                if call.deadline().is_some() {
-                    std::thread::park_timeout(call.timeout());
-                } else {
-                    std::thread::park();
-                }
+                // unpark retains a permit if publication or cancellation
+                // raced the poll; a spurious wakeup polls both again.
+                std::thread::park();
             }
         })
     })
@@ -182,5 +154,39 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
         tokio::task::block_in_place(work)
     } else {
         work()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Go's `select` over the result and `ctx.Done()`: the result when it
+    /// comes first; `ctx.Err()` once the context ends first, whether
+    /// cancelled or past its deadline.
+    #[test]
+    fn wait_with_call_returns_the_result_or_ctx_err() {
+        let background = tidb_gocontext::Context::background();
+        assert_eq!(wait_with_call(async { 7 }, &background), Ok(7));
+
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&background);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            cancel.cancel();
+        });
+        assert_eq!(
+            wait_with_call(std::future::pending::<()>(), &ctx),
+            Err(tidb_gocontext::CtxError::Canceled)
+        );
+        canceller.join().unwrap();
+
+        let started = Instant::now();
+        let (ctx, _cancel) = tidb_gocontext::Context::with_timeout(&background, Duration::from_millis(20));
+        assert_eq!(
+            wait_with_call(std::future::pending::<()>(), &ctx),
+            Err(tidb_gocontext::CtxError::DeadlineExceeded)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

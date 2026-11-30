@@ -21,7 +21,6 @@ use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use crate::{DriverError, MysqlError, StmtContext};
 use tidb_proto::{coprocessor, tipb};
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_kv::rpc::UnaryCancellation;
 
 /// Go copr's `SendReqCtx` to a TiDB address (`buildTiDBMemCopTasks`' tasks):
 /// the store's TiKV client, outside region routing.
@@ -34,7 +33,7 @@ trait PeerSender: Send + Sync {
         address: &str,
         request: coprocessor::Request,
         timeout: Duration,
-        cancel: &UnaryCancellation,
+        cancel: &tidb_gocontext::Context,
         kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<coprocessor::Response, tikv_client::Error>;
@@ -46,7 +45,7 @@ impl<S: tikv_client::PdClient> PeerSender for TikvStore<S> {
         address: &str,
         mut request: coprocessor::Request,
         timeout: Duration,
-        cancel: &UnaryCancellation,
+        cancel: &tidb_gocontext::Context,
         kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<coprocessor::Response, tikv_client::Error> {
@@ -67,11 +66,8 @@ impl<S: tikv_client::PdClient> PeerSender for TikvStore<S> {
             let response = loop {
                 tokio::select! {
                     response = &mut send => break response,
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                        if cancel.is_cancelled() {
-                            break Err(tikv_client::Error::ContextCanceled);
-                        }
-                    }
+                    // Go `case <-ctx.Done()`.
+                    () = cancel.done_async() => break Err(tikv_client::Error::ContextCanceled),
                 }
             }?;
             response
@@ -368,7 +364,7 @@ impl ClusterPeerClient {
         address: &str,
         data: &Bytes,
         ranges: &[coprocessor::KeyRange],
-        cancel: &UnaryCancellation,
+        cancel: &tidb_gocontext::Context,
     ) -> Result<coprocessor::Response, String> {
         let request = coprocessor::Request {
             tp: 103,
@@ -388,7 +384,7 @@ impl ClusterPeerClient {
             &tidb_kv::StatementKvContext::default(),
             None,
         );
-        if cancel.is_cancelled() {
+        if cancel.err().is_some() {
             return Err("Query execution was interrupted".into());
         }
         let response = match response {
@@ -435,9 +431,9 @@ impl ClusterPeerClient {
     fn with_cancellation<T, E>(
         &self,
         ctx: &StmtContext,
-        run: impl FnOnce(&UnaryCancellation) -> Result<T, E>,
+        run: impl FnOnce(&tidb_gocontext::Context) -> Result<T, E>,
     ) -> Result<T, E> {
-        let cancel = UnaryCancellation::new();
+        let (call, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let killer = Arc::clone(ctx.statement_memory().sql_killer());
         let killed = killer.get_kill_event_chan();
         let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
@@ -452,7 +448,7 @@ impl ClusterPeerClient {
             if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal {
                 cancel.cancel();
             }
-            let result = run(cancel);
+            let result = run(&call);
             drop(done_tx);
             result
         })
@@ -551,7 +547,7 @@ impl tidb_kv::Client for TiDbMemCopClient {
             kv_context: request.kv_context(),
             cancellation: request
                 .request_cancellation()
-                .map(|handle| handle.unary_cancellation())
+                .map(|handle| handle.context())
                 .unwrap_or_default(),
             concurrency,
             mem_tracker: metadata.mem_tracker.clone(),
@@ -573,7 +569,7 @@ pub struct TiDbMemCopResponse {
     tasks: Vec<String>,
     request: coprocessor::Request,
     kv_context: tidb_kv::StatementKvContext,
-    cancellation: UnaryCancellation,
+    cancellation: tidb_gocontext::Context,
     concurrency: usize,
     /// Go `copIterator.memTracker` (the request's `MemTracker`).
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
@@ -607,7 +603,7 @@ impl TiDbMemCopResponse {
             &self.kv_context,
             Some(Arc::clone(&req_stats)),
         );
-        if self.cancellation.is_cancelled() {
+        if self.cancellation.err().is_some() {
             return Err(tidb_kv::QueryResponseError::Cancelled);
         }
         let response = match response {
@@ -718,7 +714,7 @@ impl tidb_kv::Response for TiDbMemCopResponse {
             }
             self.results = Some(results);
         }
-        if self.cancellation.is_cancelled() {
+        if self.cancellation.err().is_some() {
             return Err(tidb_kv::QueryResponseError::Cancelled);
         }
         match self.results.as_mut().and_then(std::collections::VecDeque::pop_front) {

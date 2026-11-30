@@ -21,8 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Wake, Waker};
 
 use tidb_kv::rpc::{
-    go_max_procs, query_worker_runtime, wait_with_call, CompletionError, UnaryCallContext,
-};
+    go_max_procs, query_worker_runtime, wait_with_call};
 
 use tidb_kv::Response;
 use tidb_kv::QueryResponseError;
@@ -32,7 +31,10 @@ pub(crate) trait CopTaskSource: tidb_kv::Response {
     fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError>;
     fn task_count(&self) -> usize;
     fn has_remaining_work(&self) -> bool;
-    fn call(&self) -> UnaryCallContext;
+    fn call(&self) -> tidb_gocontext::Context;
+    /// The cancel scope `call` derives from, which closing the iterator
+    /// cancels (Go `copIterator.Close`'s `cancel`).
+    fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle>;
     fn use_task_worker(&mut self);
     fn set_waker(&mut self, waker: Waker);
 }
@@ -384,7 +386,8 @@ struct WorkerGroup<R> {
     spaces: Vec<tokio::sync::Notify>,
     worker_wakes: Vec<Arc<tokio::sync::Notify>>,
     joined: Condvar,
-    call: UnaryCallContext,
+    call: tidb_gocontext::Context,
+    cancel_scope: Arc<tidb_kv::CancelHandle>,
     ordered: bool,
     window: usize,
     closed: AtomicBool,
@@ -594,7 +597,7 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.call.cancellation().cancel();
+        self.cancel_scope.cancel();
         for available in &self.available {
             available.notify_waiters();
         }
@@ -750,6 +753,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     action_on_exceed: Option<Arc<RateLimitAction>>,
 ) -> Box<dyn tidb_kv::Response + Send> {
     let call = source.call();
+    let cancel_scope = source.cancel_scope();
     let limiter_wait = source.limiter_wait_stats();
     let ordered = source.keep_order();
     let requested_concurrency = source.concurrency();
@@ -816,6 +820,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
             .collect(),
         joined: Condvar::new(),
         call,
+        cancel_scope,
         ordered,
         window: if ordered { 2 * workers } else { workers },
         closed: AtomicBool::new(false),
@@ -845,13 +850,12 @@ pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-pub(super) fn completion_error(error: CompletionError) -> QueryResponseError {
+pub(super) fn completion_error(error: tidb_gocontext::CtxError) -> QueryResponseError {
     match error {
-        CompletionError::Cancelled => QueryResponseError::Cancelled,
-        CompletionError::DeadlineExceeded => {
+        tidb_gocontext::CtxError::Canceled => QueryResponseError::Cancelled,
+        tidb_gocontext::CtxError::DeadlineExceeded => {
             QueryResponseError::Source(super::cop_config::QUERY_DEADLINE_EXCEEDED.to_owned())
         }
-        other => QueryResponseError::Source(format!("cop worker failed: {other}")),
     }
 }
 
@@ -909,8 +913,12 @@ mod tests {
             true
         }
 
-        fn call(&self) -> UnaryCallContext {
-            UnaryCallContext::with_timeout(Duration::from_secs(1))
+        fn call(&self) -> tidb_gocontext::Context {
+            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(1)).0
+        }
+
+        fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle> {
+            Arc::new(tidb_kv::CancelHandle::default())
         }
 
         fn use_task_worker(&mut self) {}

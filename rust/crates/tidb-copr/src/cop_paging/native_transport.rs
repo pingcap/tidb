@@ -55,7 +55,6 @@ use crate::response_channel::ResponseChannelEvent;
 use tidb_kv::TransportRequest;
 use crate::cop_store::{CopBackoffer, NativeCopSend, NativeCopStore};
 use tidb_kv::lock::SnapshotLockSet;
-use tidb_kv::UnaryCallContext;
 
 use super::tikv_rpc_contract::{build_tikv_unary_context, classify_tikv_unary_response};
 use super::{
@@ -334,10 +333,12 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let bound_at = request.bound_at().map_err(|e| format!("{e:?}"))?;
         let query_deadline = (metadata.max_execution_time_ms > 0)
             .then(|| bound_at + Duration::from_millis(metadata.max_execution_time_ms));
-        let call = UnaryCallContext::with_optional_deadline(
-            query_deadline,
-            cancellation.unary_cancellation(),
-        );
+        // Go copr's `ctx`: the request scope, bounded by the query deadline
+        // when the statement has one.
+        let call = match query_deadline {
+            Some(deadline) => tidb_gocontext::Context::with_deadline(&cancellation.context(), deadline).0,
+            None => cancellation.context(),
+        };
         // Go's copr workers inherit `distsql.Select`'s ctx and its span.
         let trace_parent = tidb_tracing::current_span();
         let source = NativeCopResponse {
@@ -407,7 +408,7 @@ pub struct NativeCopResponse<S: ?Sized> {
     trace_parent: Option<tidb_tracing::Span>,
     event_callback: Option<tidb_trxevents::EventCallback>,
     cancellation: Arc<CancelHandle>,
-    call: UnaryCallContext,
+    call: tidb_gocontext::Context,
     rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go `bo.GetCtx()`'s statement values: the `RUDetails` and
     /// `ExecDetails` charged for every send and lock resolution of the read.
@@ -457,7 +458,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         if self.closed || self.cancellation.is_cancelled() {
             return Err("query cancelled by caller".to_owned().into());
         }
-        if self.call.timeout().is_zero() {
+        if tidb_kv::rpc::time_until_deadline(&self.call).is_zero() {
             return Err("query deadline exceeded".to_owned().into());
         }
         Ok(())
@@ -541,7 +542,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             prepared.request(),
             &context,
             region,
-            self.timeout.min(self.call.timeout()),
+            self.timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
             &self.kv_context,
             Some(Arc::clone(&req_stats)),
         );
@@ -1090,8 +1091,12 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
         !self.closed && self.logical_index < self.logical_order.len()
     }
 
-    fn call(&self) -> UnaryCallContext {
+    fn call(&self) -> tidb_gocontext::Context {
         self.call.clone()
+    }
+
+    fn cancel_scope(&self) -> Arc<CancelHandle> {
+        Arc::clone(&self.cancellation)
     }
 
     fn use_task_worker(&mut self) {}
@@ -1458,7 +1463,7 @@ mod lock_hint_tests {
         };
         locks.absorb(&classified);
         let cancellation = Arc::new(CancelHandle::default());
-        let call = UnaryCallContext::with_optional_deadline(None, cancellation.unary_cancellation());
+        let call = cancellation.context();
         NativeCopResponse {
             store,
             cluster_id: 0,

@@ -19,7 +19,6 @@
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use tidb_kv::rpc::UnaryCallContext;
 use tikv_client::PdClient;
 
 use super::call_interceptor::CallSlot;
@@ -185,7 +184,7 @@ impl<S: PdClient> TikvSnapshot<S> {
     /// Prepares one read: Go passes the read the statement ctx (its deadline
     /// and interceptor, its `RUDetails`, `ExecDetails` and tagger, which
     /// `SetOption` installs on the `KVSnapshot`).
-    fn prepare_read(&self, call: &UnaryCallContext) {
+    fn prepare_read(&self, call: &tidb_gocontext::Context) {
         let (interceptor, context) = {
             let state = self.read_state();
             (
@@ -193,7 +192,7 @@ impl<S: PdClient> TikvSnapshot<S> {
                 state.kv_context.as_ref().map(|cell| cell.get()),
             )
         };
-        self.calls.set(&call.clone().with_rpc_interceptor(interceptor));
+        self.calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
         let snapshot = self.union.inner().get_snapshot();
         if let Some(context) = context {
             if let Some(caller) = &context.caller_context {
@@ -231,7 +230,7 @@ impl<S: PdClient> TikvSnapshot<S> {
     pub fn get(
         &self,
         key: &[u8],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.prepare_read(call);
         let before = self.snapshot_point_rpc_counts().0;
@@ -251,7 +250,7 @@ impl<S: PdClient> TikvSnapshot<S> {
     pub fn batch_get(
         &self,
         keys: &[Vec<u8>],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.prepare_read(call);
         Ok(self
@@ -269,11 +268,11 @@ impl<S: PdClient> TikvSnapshot<S> {
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         // Go Scanner bounds each page RPC independently while retaining the
         // caller's cancellation across the scan.
-        let scan_call = UnaryCallContext::with_optional_deadline(None, call.cancellation().clone());
+        let scan_call = call.without_deadline();
         self.prepare_read(&scan_call);
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let range = (

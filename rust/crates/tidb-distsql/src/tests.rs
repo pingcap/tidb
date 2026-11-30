@@ -152,31 +152,32 @@ fn test_context_detach_shared_kill_and_cancel_state_remains_observable() {
     assert!(context.execution.cancel.is_cancelled());
 }
 
+/// The scope's context sees a cancel made before it was taken.
 #[test]
-fn test_cancel_handle_cancel_before_carrier_acquisition_shares_identity() {
+fn test_cancel_handle_cancel_before_context_acquisition() {
     let cancel = CancelHandle::default();
 
     cancel.cancel();
-    let first = cancel.unary_cancellation();
-    let second = cancel.unary_cancellation();
+    let first = cancel.context();
+    let second = cancel.context();
 
     assert!(cancel.is_cancelled());
-    assert!(first.is_cancelled());
-    assert!(first.shares_state_with(&second));
+    assert_eq!(first.err(), Some(tidb_gocontext::CtxError::Canceled));
+    assert_eq!(second.err(), Some(tidb_gocontext::CtxError::Canceled));
 }
 
+/// Contexts taken before the cancel see it too.
 #[test]
-fn test_cancel_handle_cancel_after_carrier_acquisition_shares_identity() {
+fn test_cancel_handle_cancel_after_context_acquisition() {
     let cancel = CancelHandle::default();
-    let first = cancel.unary_cancellation();
-    let second = cancel.unary_cancellation();
+    let first = cancel.context();
+    let second = cancel.context();
 
-    assert!(first.shares_state_with(&second));
-    assert!(!first.is_cancelled());
+    assert!(first.err().is_none());
     cancel.cancel();
     assert!(cancel.is_cancelled());
-    assert!(first.is_cancelled());
-    assert!(second.is_cancelled());
+    assert_eq!(first.err(), Some(tidb_gocontext::CtxError::Canceled));
+    assert_eq!(second.err(), Some(tidb_gocontext::CtxError::Canceled));
 }
 
 #[test]

@@ -412,7 +412,6 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
     use std::sync::Arc;
     use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
     use tidb_domain_core::cluster_transactions::{ClusterTransactions, RealClusterTransactions};
-    use tidb_kv::rpc::UnaryCallContext;
     let error = |error: String| BootstrapError::Encode(error);
     let transactions = RealClusterTransactions::new(opener.clone(), timeout);
     let snapshot = || {
@@ -428,7 +427,7 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
             if !started {
                 let mut txn = opener.begin().map_err(|e| error(e.to_string()))?;
                 txn.stage_mutations(overlay.net_mutations()?).map_err(|e| error(e.to_string()))?;
-                txn.commit(&UnaryCallContext::with_timeout(timeout))
+                txn.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0)
                     .map_err(|e| error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*e).message))?;
                 overlay.writes.clear();
                 if domain.is_none() {

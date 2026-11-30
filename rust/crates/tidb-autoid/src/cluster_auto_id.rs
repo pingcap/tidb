@@ -60,7 +60,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::AutoIdCall as UnaryCallContext;
+use crate::AutoIdCall;
 use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
 use tidb_meta::{key, value};
 use tidb_model::table_info::TableInfo;
@@ -235,7 +235,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
     /// cancellation/deadline win before connection reset or backoff.
     pub fn alloc(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         n: u64,
         increment: i64,
         offset: i64,
@@ -246,7 +246,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
 
     fn alloc_inner(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         n: u64,
         increment: i64,
         offset: i64,
@@ -303,7 +303,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
     /// as allocation.
     pub fn rebase(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         new_base: i64,
         force: bool,
     ) -> Result<(), AutoIdServiceError> {
@@ -318,7 +318,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
 
     fn rebase_inner(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         new_base: i64,
         force: bool,
         db_id: i64,
@@ -380,7 +380,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
     /// rebase restores the source binding.
     pub fn transfer(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         db_id: i64,
         table_id: i64,
     ) -> Result<(), AutoIdServiceError> {
@@ -443,7 +443,7 @@ impl AutoIdServiceBackoff {
         self.duration = AUTO_ID_BACKOFF_MIN;
     }
 
-    fn backoff(&mut self, call: Option<&UnaryCallContext>) -> Result<(), AutoIdServiceError> {
+    fn backoff(&mut self, call: Option<&AutoIdCall>) -> Result<(), AutoIdServiceError> {
         if self.duration.is_zero() {
             self.duration = AUTO_ID_BACKOFF_MIN;
         }
@@ -454,25 +454,20 @@ impl AutoIdServiceBackoff {
             return Ok(());
         };
         stopped(call)?;
-        let remaining = call.timeout();
-        let wait = self.duration.min(remaining);
-        if call.cancellation().wait_timeout(wait) {
-            return Err(AutoIdServiceError::Cancelled);
-        }
-        if call.timeout().is_zero() {
-            return Err(AutoIdServiceError::DeadlineExceeded);
+        // Go `select { case <-time.After(d): case <-ctx.Done(): }`.
+        if call.cancellation().sleep(self.duration) {
+            return stopped(call);
         }
         Ok(())
     }
 }
 
-fn stopped(call: &UnaryCallContext) -> Result<(), AutoIdServiceError> {
-    if call.cancellation().is_cancelled() {
-        Err(AutoIdServiceError::Cancelled)
-    } else if call.timeout().is_zero() {
-        Err(AutoIdServiceError::DeadlineExceeded)
-    } else {
-        Ok(())
+/// Go `ctx.Err()` as the service's error.
+fn stopped(call: &AutoIdCall) -> Result<(), AutoIdServiceError> {
+    match call.cancellation().err() {
+        None => Ok(()),
+        Some(tidb_gocontext::CtxError::Canceled) => Err(AutoIdServiceError::Cancelled),
+        Some(tidb_gocontext::CtxError::DeadlineExceeded) => Err(AutoIdServiceError::DeadlineExceeded),
     }
 }
 
@@ -486,7 +481,7 @@ impl<C: AutoIdServiceRpc + ?Sized> std::fmt::Debug for SinglePointAlloc<C> {
 impl<C: AutoIdServiceRpc + ?Sized> crate::AutoIdService for SinglePointAlloc<C> {
     fn alloc(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         n: u64,
         increment: u64,
         offset: u64,
@@ -497,7 +492,7 @@ impl<C: AutoIdServiceRpc + ?Sized> crate::AutoIdService for SinglePointAlloc<C> 
     }
     fn rebase(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         base: u64,
         force: bool,
     ) -> Result<(), AutoIdStoreError> {
@@ -666,7 +661,7 @@ impl ClusterAutoIdStore {
     ) -> Result<T, AutoIdStoreError> {
         let mut conflicts = 0usize;
         loop {
-            let call = UnaryCallContext::with_timeout(self.timeout);
+            let call = AutoIdCall::with_timeout(self.timeout);
             let mut transaction = {
                 let _untraced = tidb_tracing::with_thread_span(None);
                 self.opener
@@ -691,7 +686,7 @@ impl ClusterAutoIdStore {
                 transaction
                     .get(
                         &self.counter_key,
-                        &tidb_kv::rpc::UnaryCallContext::with_timeout(self.timeout),
+                        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0,
                     )
                     .map_err(|error| store_error("read", &snapshot_read_error(error)))?
             };
@@ -927,7 +922,7 @@ mod tests {
     impl AutoIdServiceRpc for MockAutoIdServiceRpc {
         fn alloc_auto_id(
             &self,
-            _call: &UnaryCallContext,
+            _call: &AutoIdCall,
             _request: AutoIdServiceAllocRequest,
         ) -> Result<(i64, i64), AutoIdServiceRpcError> {
             self.alloc_calls.fetch_add(1, Ordering::Relaxed);
@@ -936,7 +931,7 @@ mod tests {
 
         fn rebase(
             &self,
-            _call: &UnaryCallContext,
+            _call: &AutoIdCall,
             _request: AutoIdServiceRebaseRequest,
         ) -> Result<(), AutoIdServiceRpcError> {
             self.rebase_calls.fetch_add(1, Ordering::Relaxed);
@@ -953,7 +948,7 @@ mod tests {
     impl AutoIdServiceRpc for ScriptedAutoIdServiceRpc {
         fn alloc_auto_id(
             &self,
-            _call: &UnaryCallContext,
+            _call: &AutoIdCall,
             _request: AutoIdServiceAllocRequest,
         ) -> Result<(i64, i64), AutoIdServiceRpcError> {
             self.alloc_calls.fetch_add(1, Ordering::Relaxed);
@@ -966,7 +961,7 @@ mod tests {
 
         fn rebase(
             &self,
-            _call: &UnaryCallContext,
+            _call: &AutoIdCall,
             _request: AutoIdServiceRebaseRequest,
         ) -> Result<(), AutoIdServiceRpcError> {
             Ok(())
@@ -984,7 +979,7 @@ mod tests {
     impl AutoIdServiceRpc for TransferRecordingRpc {
         fn alloc_auto_id(
             &self,
-            _call: &UnaryCallContext,
+            _call: &AutoIdCall,
             request: AutoIdServiceAllocRequest,
         ) -> Result<(i64, i64), AutoIdServiceRpcError> {
             self.alloc_requests
@@ -1000,7 +995,7 @@ mod tests {
 
         fn rebase(
             &self,
-            _call: &UnaryCallContext,
+            _call: &AutoIdCall,
             request: AutoIdServiceRebaseRequest,
         ) -> Result<(), AutoIdServiceRpcError> {
             self.rebase_requests
@@ -1015,10 +1010,10 @@ mod tests {
         }
     }
 
-    fn canceled_call() -> UnaryCallContext {
-        let cancellation = tidb_kv::rpc::UnaryCancellation::new();
-        cancellation.cancel();
-        UnaryCallContext::new(Duration::from_secs(1), cancellation)
+    fn canceled_call() -> AutoIdCall {
+        let call = AutoIdCall::new(Duration::from_secs(1), &tidb_gocontext::Context::background());
+        call.cancel();
+        call
     }
 
     /// Source: `pkg/meta/autoid/autoid_test.go::TestAllocComputationIssue`.
@@ -1138,10 +1133,7 @@ mod tests {
             rebase_responses: Mutex::new(VecDeque::from([Ok(()), Ok(())])),
         });
         let allocator = SinglePointAlloc::new(Arc::clone(&client), 1, 9, false, 0);
-        let call = UnaryCallContext::new(
-            Duration::from_secs(1),
-            tidb_kv::rpc::UnaryCancellation::new(),
-        );
+        let call = AutoIdCall::new(Duration::from_secs(1), &tidb_gocontext::Context::background());
 
         allocator
             .transfer(&call, 2, 9)
@@ -1211,10 +1203,7 @@ mod tests {
             ])),
         });
         let allocator = SinglePointAlloc::new(Arc::clone(&client), 1, 9, false, 0);
-        let call = UnaryCallContext::new(
-            Duration::from_secs(1),
-            tidb_kv::rpc::UnaryCancellation::new(),
-        );
+        let call = AutoIdCall::new(Duration::from_secs(1), &tidb_gocontext::Context::background());
 
         assert_eq!(
             allocator.transfer(&call, 2, 9),
@@ -1246,10 +1235,7 @@ mod tests {
             alloc_calls: AtomicUsize::new(0),
         });
         let allocator = SinglePointAlloc::new(Arc::clone(&successful), 1, 1, false, 0);
-        let call = UnaryCallContext::new(
-            Duration::from_secs(5),
-            tidb_kv::rpc::UnaryCancellation::new(),
-        );
+        let call = AutoIdCall::new(Duration::from_secs(5), &tidb_gocontext::Context::background());
 
         assert_eq!(allocator.alloc(&call, 1, 1, 1), Ok((0, 7)));
         assert_eq!(allocator.alloc(&call, 1, 1, 1), Ok((1, 3)));
@@ -1349,13 +1335,12 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(10));
 
         backoff.reset();
-        let cancellation = tidb_kv::rpc::UnaryCancellation::new();
-        let cancel_from_thread = cancellation.clone();
+        let (scope, cancel_from_thread) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));
             cancel_from_thread.cancel();
         });
-        let call = UnaryCallContext::new(Duration::from_secs(1), cancellation);
+        let call = AutoIdCall::new(Duration::from_secs(1), &scope);
         let start = Instant::now();
         let _ = backoff.backoff(Some(&call));
         assert!(start.elapsed() < Duration::from_millis(50));

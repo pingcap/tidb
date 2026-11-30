@@ -84,7 +84,7 @@ impl Transaction for Txn {
     fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
     fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
     fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
-    fn get(&mut self, _: &[u8], _: &tidb_kv::UnaryCallContext) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
+    fn get(&mut self, _: &[u8], _: &tidb_gocontext::Context) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         Ok(None)
     }
     fn scan(
@@ -92,7 +92,7 @@ impl Transaction for Txn {
         _: &[u8],
         _: &[u8],
         _: Option<usize>,
-        _: &tidb_kv::UnaryCallContext,
+        _: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         Err(unsupported())
     }
@@ -100,14 +100,14 @@ impl Transaction for Txn {
         &mut self,
         _: &[u8],
         _: &[u8],
-        _: &tidb_kv::UnaryCallContext,
+        _: &tidb_gocontext::Context,
     ) -> Result<Vec<SnapshotScanRegion>, tidb_kv::Error> {
         Err(unsupported())
     }
     fn stage(&mut self, _: BufferMutation) -> Result<(), CommitError> {
         Ok(())
     }
-    fn commit(self: Box<Self>, _: &tidb_kv::UnaryCallContext) -> Result<u64, CommitError> {
+    fn commit(self: Box<Self>, _: &tidb_gocontext::Context) -> Result<u64, CommitError> {
         let next = self.store.commits.lock().unwrap().pop_front().expect("a scripted commit");
         next.map(|()| self.start_ts + 1)
     }

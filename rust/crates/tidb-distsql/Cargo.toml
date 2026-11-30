@@ -47,5 +47,6 @@ path = "tests/all.rs"
 workspace = true
 
 [dev-dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-copr-metrics = { path = "../tidb-copr-metrics" }

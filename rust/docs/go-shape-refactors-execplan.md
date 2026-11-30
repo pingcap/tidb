@@ -242,12 +242,29 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   (`interceptor.WithRPCInterceptor`, `tikvrpc/interceptor/interceptor.go:207`).
   Steps: (1) done 2026-12-01: `tidb_gocontext` has an async `Done()`
   (wakers, no thread per wait); Go's `context.AfterFunc` lands with its
-  first caller in step 3; (2) `UnaryCallContext` becomes `tidb_gocontext::Context`
+  first caller in step 3; (2) done 2026-12-01: `UnaryCallContext` /
+  `UnaryCancellation` are gone for `tidb_gocontext::Context`; the
+  interceptor is a context value (`with_rpc_interceptor` /
+  `get_rpc_interceptor_from_ctx`), `CancelHandle` is a `WithCancel` scope,
+  `wait_with_call` selects on `Done()` and returns Go's `CtxError`
+  (`CompletionError` went); the 10 ms / 5 ms cancel polls in cluster_peer
+  and the autoid client are Go `select`s. Not Go, kept:
+  `Context::without_deadline` (scans keep the caller's cancellation past
+  the Rust-only per-call deadline) and the per-call `WithTimeout`s
+  themselves (Go runs these calls on the statement `ctx`); (2) `UnaryCallContext` becomes `tidb_gocontext::Context`
   (deadline = `Deadline()`, interceptor = a context value), callers that
   build one take a `WithTimeout` child; (3) client-rust's `Cancellation`
   (its own context stand-in, 423 refs, upstream) is derived per call with
   `AfterFunc(ctx, cancellation.cancel)`, as client-go's `client_async.go:142`
   bridges its own; `CancelHandle` and `MppContext::check` go.
+  Found 2026-12-01: client-rust splits Go's `ctx` in two of its own —
+  `trace::TraceContext` (values: trace id, the RPC interceptor chain;
+  122 refs there, 125 here) and `async_util::Cancellation` (423) — with
+  deadlines passed beside them. The end state is one `Context` type in
+  client-rust (client-go's `context.Context`), upstreamed, that
+  `tidb_gocontext` re-exports; until then step 2 bridges at the client
+  call (interceptor value -> `with_rpc_interceptor(TraceContext)`,
+  cancellation -> a per-call `Cancellation`).
 - [ ] R3 One `context.Context`: adopt the existing `tidb-gocontext` (do not
   write another) in place of `schemaver::Context`, serverstate
   `SleepContext`, `UnaryCallContext`, `CancelHandle`, `MppContext::check`;

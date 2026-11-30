@@ -1331,13 +1331,12 @@ mod tests {
         assert_eq!(progress.residual(), 7);
     }
 
-    use tidb_kv::rpc::UnaryCallContext;
 
     #[test]
     fn the_commit_budget_is_minted_after_the_scan_not_before_it() {
         // Regression for the ANALYZE commit that reached prewrite with
         // {bt}timed out after 0ms{bt}: the commit used to inherit one
-        // {bt}UnaryCallContext{bt} stamped at function entry, so a
+        // {bt}tidb_gocontext::Context{bt} stamped at function entry, so a
         // table-sized sample consumed the whole statement budget before the
         // commit was ever submitted -- on a 5.5M-row table the scan alone ran
         // past the 300s deadline and every commit arrived expired. The
@@ -1345,16 +1344,16 @@ mod tests {
         // {bt}MultiStatementTransaction::transaction_end_call{bt} already
         // does for sessions.
         let statement_budget = Duration::from_millis(50);
-        let inherited = UnaryCallContext::with_timeout(statement_budget);
+        let inherited = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), statement_budget).0;
         // The sample of a deep table: far longer than one request's budget.
         thread::sleep(statement_budget * 3);
         assert!(
-            inherited.timeout().is_zero(),
+            inherited.err() == Some(tidb_gocontext::CtxError::DeadlineExceeded),
             "a context minted before the scan is exhausted by it"
         );
-        let commit_call = UnaryCallContext::with_timeout(statement_budget);
+        let commit_call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), statement_budget).0;
         assert!(
-            commit_call.timeout() > Duration::ZERO,
+            commit_call.err().is_none(),
             "the commit mints its own full budget at commit time"
         );
     }

@@ -18,7 +18,6 @@ use super::snapshot::TikvSnapshot;
 use super::CommitProtocol;
 use tidb_kv::transaction::*;
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_kv::rpc::UnaryCallContext;
 use crate::session_commit_protocol::TiDBKVFilter;
 use std::sync::Arc;
 use std::time::Duration;
@@ -543,7 +542,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn snapshot_at(
         &mut self,
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<TikvSnapshot<S>, tidb_kv::Error> {
         if read_ts == self.start_ts {
             return Ok(self.snapshot.clone());
@@ -560,7 +559,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn snapshot_get(
         &self,
         key: &[u8],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.snapshot.get(key, call)
     }
@@ -569,7 +568,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         key: &[u8],
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.snapshot_at(read_ts, call)?.get(key, call)
     }
@@ -577,7 +576,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn snapshot_batch_get(
         &self,
         keys: &[Vec<u8>],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot.batch_get(keys, call)
     }
@@ -586,7 +585,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         keys: &[Vec<u8>],
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_at(read_ts, call)?.batch_get(keys, call)
     }
@@ -596,7 +595,7 @@ impl<S: PdClient> TikvTxn<S> {
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot.scan(start, end, limit, call)
     }
@@ -607,7 +606,7 @@ impl<S: PdClient> TikvTxn<S> {
         end: &[u8],
         limit: Option<usize>,
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_at(read_ts, call)?.scan(start, end, limit, call)
     }
@@ -618,15 +617,15 @@ impl<S: PdClient> TikvTxn<S> {
     pub(crate) fn committed_snapshot_driver(
         &mut self,
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<tikv_client::transaction::SyncTransaction<S>, tidb_kv::Error> {
-        let scan_call = UnaryCallContext::with_optional_deadline(None, call.cancellation().clone())
-            .with_rpc_interceptor(
-                self.snapshot_read_options
-                    .as_ref()
-                    .map(|o| o.rpc_interceptor.clone())
-                    .unwrap_or_default(),
-            );
+        let scan_call = tidb_kv::rpc::with_rpc_interceptor(
+            &call.without_deadline(),
+            self.snapshot_read_options
+                .as_ref()
+                .map(|o| o.rpc_interceptor.clone())
+                .unwrap_or_default(),
+        );
         self.calls.set(&scan_call);
         self.apply_statement_kv_context();
         let mut transaction = Self::begin_on(&self.store, read_ts, true, None, &self.calls)?;
@@ -665,7 +664,7 @@ impl<S: PdClient> TikvTxn<S> {
         end: &[u8],
         limit: Option<usize>,
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
         use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -695,7 +694,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         key: &[u8],
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
         crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.to_vec()))
@@ -708,7 +707,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         keys: &[Vec<u8>],
         read_ts: u64,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
         let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
@@ -777,7 +776,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// nothing was committed).
     pub fn commit(
         mut self,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         self.finish_statement(true)?;
         self.calls.set(call);
@@ -823,7 +822,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         start: &[u8],
         end: &[u8],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Vec<SnapshotScanRegion>, tidb_kv::Error> {
         self.calls.capture_scan_pages(true);
         let result = self.snapshot_scan(start, end, None, call);
@@ -939,7 +938,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn for_update_get(
         &mut self,
         key: &[u8],
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         self.snapshot_get_at(key, self.for_update_ts, call)
             .map(|r| r.value)
@@ -1000,7 +999,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(keys, wait, call, false, false, false)
     }
@@ -1009,7 +1008,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(keys, wait, call, true, false, false)
     }
@@ -1020,7 +1019,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(
             keys,
@@ -1037,7 +1036,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(keys, wait, call, false, false, true)
     }
@@ -1045,7 +1044,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
         return_values: bool,
         lock_only_if_exists: bool,
         in_share_mode: bool,
@@ -1150,7 +1149,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// Cancels the active statement, then [`Self::rollback`].
     pub fn rollback_statement_and_txn(
         mut self,
-        call: &UnaryCallContext,
+        call: &tidb_gocontext::Context,
     ) -> Result<(), tidb_kv::Error> {
         self.calls.set(call);
         self.apply_statement_kv_context();

@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
 use tidb_kv::Key;
 
@@ -84,7 +83,7 @@ impl MetaSnapshot for TransactionMetaSnapshot<'_> {
     }
 
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-        let call = UnaryCallContext::with_timeout(self.timeout);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
         self.transaction
             .get(key, &call)
             .map_err(coordinator_catalog_error)
@@ -93,14 +92,14 @@ impl MetaSnapshot for TransactionMetaSnapshot<'_> {
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         // Go `structure`'s `[prefix, prefix.PrefixNext())`.
         let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
-        let call = UnaryCallContext::with_timeout(self.timeout);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
         self.transaction
             .scan(prefix, &end, None, &call)
             .map_err(coordinator_catalog_error)
     }
 
     fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = UnaryCallContext::with_timeout(self.timeout);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
         self.transaction
             .scan(start, end, None, &call)
             .map_err(coordinator_catalog_error)
@@ -114,7 +113,7 @@ impl PagedMetaSnapshot for TransactionMetaSnapshot<'_> {
         end: &[u8],
         limit: usize,
     ) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = UnaryCallContext::with_timeout(self.timeout);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
         self.transaction
             .scan(start, end, Some(limit), &call)
             .map_err(coordinator_catalog_error)
@@ -127,7 +126,7 @@ impl tidb_infoschema::cluster_catalog::RegionPagedMetaSnapshot for TransactionMe
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<SnapshotScanRegion>, ClusterCatalogError> {
-        let call = UnaryCallContext::with_timeout(self.timeout);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
         self.transaction
             .scan_regions(start, end, &call)
             .map_err(coordinator_catalog_error)

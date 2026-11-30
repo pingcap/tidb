@@ -19,7 +19,7 @@ use crate::cluster_auto_id::{
 };
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-use crate::AutoIdCall as UnaryCallContext;
+use crate::AutoIdCall;
 use tidb_pd_client::{secure_endpoint, ClusterSecurity, EtcdClient};
 use tikv_client::proto::autoid::{self, auto_id_alloc_client::AutoIdAllocClient};
 use tonic::transport::Channel;
@@ -50,12 +50,12 @@ impl AutoIdLeader for EtcdAutoIdLeader {
 
 enum Command {
     Alloc(
-        UnaryCallContext,
+        AutoIdCall,
         AutoIdServiceAllocRequest,
         mpsc::Sender<Result<(i64, i64), Error>>,
     ),
     Rebase(
-        UnaryCallContext,
+        AutoIdCall,
         AutoIdServiceRebaseRequest,
         mpsc::Sender<Result<(), Error>>,
     ),
@@ -123,7 +123,7 @@ impl Discovery {
 
     async fn alloc(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         request: AutoIdServiceAllocRequest,
     ) -> Result<(i64, i64), Error> {
         let (generation, mut client) = self.client().await?;
@@ -151,7 +151,7 @@ impl Discovery {
                 Ok((response.min, response.max))
             }
             Err(error) => {
-                if !call.cancellation().is_cancelled() && !call.timeout().is_zero() {
+                if call.cancellation().err().is_none() {
                     self.failed(generation).await;
                 }
                 Err(Error::Rpc(error.to_string()))
@@ -161,7 +161,7 @@ impl Discovery {
 
     async fn rebase(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         request: AutoIdServiceRebaseRequest,
     ) -> Result<(), Error> {
         let (generation, mut client) = self.client().await?;
@@ -187,7 +187,7 @@ impl Discovery {
                 Ok(())
             }
             Err(error) => {
-                if !call.cancellation().is_cancelled() && !call.timeout().is_zero() {
+                if call.cancellation().err().is_none() {
                     self.failed(generation).await;
                 }
                 Err(Error::Rpc(error.to_string()))
@@ -196,22 +196,29 @@ impl Discovery {
     }
 }
 
+/// Go's gRPC call under `ctx`: the reply, or `ctx.Err()` once the context
+/// ends first.
 async fn bounded<T>(
-    call: &UnaryCallContext,
+    call: &AutoIdCall,
     future: impl std::future::Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
     tokio::pin!(future);
     loop {
-        if call.cancellation().is_cancelled() {
-            return Err(Error::Other("AutoID request canceled".into()));
-        }
-        let remaining = call.timeout();
-        if remaining.is_zero() {
-            return Err(Error::Other("AutoID request deadline exceeded".into()));
-        }
+        // `cancellation` trips the context when the statement was killed;
+        // the killer is a polled flag (Go `sqlkiller`), so a statement call
+        // looks again every few milliseconds.
+        let ctx = call.cancellation();
         tokio::select! {
             result = &mut future => return result,
-            _ = tokio::time::sleep(remaining.min(Duration::from_millis(5))) => {},
+            () = ctx.done_async() => {
+                return Err(match ctx.err() {
+                    Some(tidb_gocontext::CtxError::DeadlineExceeded) => {
+                        Error::Other("AutoID request deadline exceeded".into())
+                    }
+                    _ => Error::Other("AutoID request canceled".into()),
+                });
+            }
+            () = tokio::time::sleep(Duration::from_millis(5)), if call.watches_killer() => {}
         }
     }
 }
@@ -269,7 +276,7 @@ impl Drop for AutoIdClient {
 impl AutoIdServiceRpc for AutoIdClient {
     fn alloc_auto_id(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         request: AutoIdServiceAllocRequest,
     ) -> Result<(i64, i64), Error> {
         let (reply, receive) = mpsc::channel();
@@ -284,7 +291,7 @@ impl AutoIdServiceRpc for AutoIdClient {
     }
     fn rebase(
         &self,
-        call: &UnaryCallContext,
+        call: &AutoIdCall,
         request: AutoIdServiceRebaseRequest,
     ) -> Result<(), Error> {
         let (reply, receive) = mpsc::channel();

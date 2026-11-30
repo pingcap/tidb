@@ -44,7 +44,6 @@ use crate::sequence::{
 };
 use tidb_tablecodec::table_key::encode_meta_key;
 use tidb_meta::{key, value};
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::cluster_auto_id::MAX_RESERVE_RETRIES;
@@ -104,7 +103,7 @@ impl ClusterSequenceCounter {
     fn read(&self, transaction: &mut CounterTransaction) -> Result<(i64, i64), String> {
         let mut get = |key: &[u8]| {
             transaction
-                .get(key, &UnaryCallContext::with_timeout(self.timeout))
+                .get(key, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0)
                 .map_err(crate::cluster_auto_id::snapshot_read_error)
         };
         let stored = get(&self.value_key)?;
@@ -120,7 +119,7 @@ impl ClusterSequenceCounter {
 
     fn commit_end_and_round(
         &self,
-        call: UnaryCallContext,
+        call: tidb_gocontext::Context,
         mut transaction: CounterTransaction,
         new_end: i64,
         round: i64,
@@ -159,7 +158,7 @@ impl SequenceCounter for ClusterSequenceCounter {
         let size = if info.cache { info.cache_value } else { 1 };
         let mut conflicts = 0usize;
         loop {
-            let call = UnaryCallContext::with_timeout(self.timeout);
+            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
             // Two keys at most: the batch end, and the cycle round only when
             // a wrap happens -- sharing the transaction so the wrap and its
             // round bump commit together.
@@ -253,7 +252,7 @@ impl SequenceCounter for ClusterSequenceCounter {
 
     fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
         loop {
-            let call = UnaryCallContext::with_timeout(self.timeout);
+            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
             let mut transaction = self
                 .opener
                 .begin()
@@ -295,7 +294,7 @@ impl SequenceCounter for ClusterSequenceCounter {
         // not serve `ALTER SEQUENCE`; the arm exists so the trait contract
         // holds should that change. Go returns a failure to the statement and
         // logs nothing; this contract has no error to return.
-        let call = UnaryCallContext::with_timeout(self.timeout);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
         if let Ok(mut transaction) = self.opener.begin() {
             if transaction.set(self.value_key.clone(), value::encode_int_value(stored)).is_ok() {
                 let _ = transaction.commit(&call);

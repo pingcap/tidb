@@ -26,7 +26,6 @@ use tidb_proto::{
     KvrpcOp, KvrpcPrewriteRequest, KvrpcPrewriteResponse,
 };
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::transaction::BufferMutation;
 
 /// The assertion failure along a commit error's chain (Go
@@ -140,7 +139,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         .expect("allocate real start timestamp before split");
     assert_eq!(transaction.authority_id(), opener.authority_id());
     let before_split = transaction
-        .snapshot_get(LOW_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .snapshot_get(LOW_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("locate source region through real BatchCommands Get");
     assert!(before_split.value.is_none());
     let (stale_address, source_context) = route(&fixture_store, LOW_KEY);
@@ -185,21 +184,21 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     ];
     let committed_start_ts = transaction.start_ts();
     let committed = transaction
-        .commit_mutations(mutations, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .commit_mutations(mutations, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("run normal optimistic 2PC");
     assert!(committed > committed_start_ts);
 
     let readback = opener.begin().expect("allocate readback snapshot");
     let low = readback
-        .snapshot_get(LOW_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .snapshot_get(LOW_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("read committed low key");
     let high = readback
-        .snapshot_get(HIGH_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .snapshot_get(HIGH_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("read committed high key");
     let low_sibling = readback
         .snapshot_get(
             LOW_SIBLING_KEY,
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("read committed same-region primary sibling");
     assert_eq!(low.value.as_deref(), Some(b"low-v1".as_slice()));
@@ -247,7 +246,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 )
                 .unwrap(),
             ],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect_err("the existing key fails the commit");
     // Go `extractKeyExistsErr`'s `ErrKeyExists`, or the not-exist
@@ -259,7 +258,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     );
     let after_rollback = opener.begin().expect("allocate cleanup snapshot");
     assert!(after_rollback
-        .snapshot_get(rollback_key, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .snapshot_get(rollback_key, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("read exact rolled-back key")
         .value
         .is_none());
@@ -278,7 +277,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("write rolled-back key immediately");
     assert!(post_cleanup > post_cleanup_start_ts);
@@ -293,7 +292,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 b"must-not-appear".to_vec(),
             )
             .unwrap()],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect_err("a missing PutExisting fails its assertion");
     assert_eq!(
@@ -306,7 +305,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let update = opener.begin().expect("allocate update snapshot");
     assert_eq!(
         update
-            .snapshot_get(LOW_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+            .snapshot_get(LOW_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
             .expect("read UPDATE row at own start_ts")
             .value
             .as_deref(),
@@ -316,7 +315,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let update = update
         .commit_mutations(
             vec![BufferMutation::put_existing(LOW_KEY.to_vec(), b"low-v2".to_vec()).unwrap()],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("commit strict existing-key update");
     assert!(update > update_start_ts);
@@ -324,7 +323,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let final_read = opener.begin().expect("allocate final snapshot");
     assert_eq!(
         final_read
-            .snapshot_get(LOW_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+            .snapshot_get(LOW_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
             .expect("read updated persisted value")
             .value
             .as_deref(),
@@ -359,7 +358,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("resolve older live fixture and commit at the same start_ts");
     assert!(
@@ -391,7 +390,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect_err("the newer lock fails the commit");
     // Go `extractKeyErr`'s `ErrWriteConflict`.
@@ -410,7 +409,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let lock_readback = opener.begin().expect("allocate lock readback");
     assert_eq!(
         lock_readback
-            .snapshot_get(NEWER_LOCK_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+            .snapshot_get(NEWER_LOCK_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
             .expect("read fixture committed after conflict")
             .value
             .as_deref(),

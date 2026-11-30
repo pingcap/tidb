@@ -95,8 +95,8 @@ fn txn_on(
 }
 
 
-fn call() -> tidb_kv::UnaryCallContext {
-    tidb_kv::UnaryCallContext::with_timeout(std::time::Duration::from_secs(5))
+fn call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(5)).0
 }
 
 fn k(value: &str) -> Key {

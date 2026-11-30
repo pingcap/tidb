@@ -29,7 +29,6 @@ use tidb_proto::{
     KvrpcPrewriteRequest, KvrpcPrewriteResponse,
 };
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_kv::rpc::UnaryCallContext;
 use tidb_kv::transaction::BufferMutation;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
@@ -68,8 +67,8 @@ impl Cluster {
     }
 }
 
-fn call() -> UnaryCallContext {
-    UnaryCallContext::with_timeout(RPC_TIMEOUT)
+fn call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0
 }
 
 fn connect() -> Cluster {
@@ -263,7 +262,7 @@ fn a_live_pessimistic_lock_survives_the_prewrite_and_still_commits() {
     assert!(writer.start_ts() > lock_start_ts);
     let writer_start_ts = writer.start_ts();
     let wait_started = std::time::Instant::now();
-    let writer_call = UnaryCallContext::with_timeout(Duration::from_secs(5));
+    let writer_call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0;
     let outcome = writer
         .commit_mutations(
             vec![BufferMutation::set_with_flags(

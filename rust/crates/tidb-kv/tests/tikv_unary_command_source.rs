@@ -16,7 +16,6 @@
 
 use prost::Message;
 use tidb_proto::{KvrpcCheckTxnStatusRequest, KvrpcContext, KvrpcResolveLockRequest, KvrpcTxnInfo};
-use tidb_kv::{UnaryCallContext, UnaryCancellation};
 
 #[test]
 fn pinned_transaction_commands_preserve_exact_fields() {
@@ -68,19 +67,18 @@ fn pinned_transaction_commands_preserve_exact_fields() {
     );
 }
 
+/// A call's `ctx` is a `WithTimeout` child of the caller's cancel scope:
+/// cancelling the scope ends every clone of the call, which keep one deadline.
 #[test]
-fn cancellation_carrier_is_monotonic_and_bound_to_call_context() {
-    let cancellation = UnaryCancellation::new();
-    let call = UnaryCallContext::new(std::time::Duration::from_millis(250), cancellation.clone());
+fn call_context_inherits_the_scope_cancellation() {
+    let (scope, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+    let call = tidb_gocontext::Context::with_timeout(&scope, std::time::Duration::from_millis(250)).0;
     let lock_call = call.clone();
-    assert!(!call.cancellation().is_cancelled());
-    assert!(call
-        .cancellation()
-        .shares_state_with(lock_call.cancellation()));
-    cancellation.cancel();
-    assert!(call.cancellation().is_cancelled());
-    assert!(lock_call.cancellation().is_cancelled());
+    assert!(call.err().is_none());
     assert_eq!(lock_call.deadline(), call.deadline());
-    assert!(call.timeout() <= std::time::Duration::from_millis(250));
-    assert!(!call.timeout().is_zero());
+    let left = tidb_kv::rpc::time_until_deadline(&call);
+    assert!(left <= std::time::Duration::from_millis(250) && !left.is_zero());
+    cancel.cancel();
+    assert_eq!(call.err(), Some(tidb_gocontext::CtxError::Canceled));
+    assert_eq!(lock_call.err(), Some(tidb_gocontext::CtxError::Canceled));
 }
