@@ -203,12 +203,12 @@ func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.A
 	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
 }
 
-// isUnsupportedError reports whether err carries a PD HTTP response status
+// IsUnsupportedError reports whether err carries a PD HTTP response status
 // showing that PD does not support the affinity group HTTP API (404/405/501 on
 // an older PD). Errors without a response status, such as network, timeout, or
 // proxy CONNECT failures, return false because PD may not have received the
 // request. Transient 5xx errors also return false.
-func isUnsupportedError(err error) bool {
+func IsUnsupportedError(err error) bool {
 	if isPDGroupNotFound(err) {
 		return false
 	}
