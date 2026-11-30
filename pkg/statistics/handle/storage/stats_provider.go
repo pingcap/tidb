@@ -52,9 +52,6 @@ func NewOnDemandStatsProvider(
 	ctx context.Context,
 	sessPool util.DestroyableSessionPool,
 ) *OnDemandStatsProvider {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	return &OnDemandStatsProvider{
 		ctx:      ctx,
 		sessPool: sessPool,
@@ -64,8 +61,8 @@ func NewOnDemandStatsProvider(
 
 // GetPhysicalTableStats returns cached statistics for physicalTableID, loading
 // them on demand from mysql.stats_* on a miss and falling back to pseudo stats
-// when unavailable, canceled, or on error. Missing and failed loads (except
-// caller context cancellation) are memoized for the provider's lifetime.
+// when unavailable, canceled, or on error. Missing and failed loads are
+// memoized as pseudo stats for the provider's lifetime.
 func (p *OnDemandStatsProvider) GetPhysicalTableStats(physicalTableID int64, tblInfo *model.TableInfo) *statistics.Table {
 	// Never query mysql.stats_* for reserved/system tables to avoid recursive
 	// stats lookups when loading mysql.stats_* itself.
@@ -79,21 +76,15 @@ func (p *OnDemandStatsProvider) GetPhysicalTableStats(physicalTableID int64, tbl
 	if tbl, ok := p.cache[physicalTableID]; ok {
 		return tbl
 	}
-	if p.ctx.Err() != nil {
-		return newPseudoPhysicalTable(physicalTableID, tblInfo)
-	}
 
 	tbl, err := p.loadFromStorage(physicalTableID, tblInfo)
 	if err != nil {
-		if p.ctx.Err() != nil {
-			return newPseudoPhysicalTable(physicalTableID, tblInfo)
-		}
 		logutil.BgLogger().Warn("failed to load table stats on demand, fallback to pseudo",
 			zap.Int64("physicalTableID", physicalTableID),
 			zap.String("table", tblInfo.Name.O),
 			zap.Error(err))
 	}
-	if tbl == nil {
+	if tbl == nil || err != nil {
 		tbl = newPseudoPhysicalTable(physicalTableID, tblInfo)
 	}
 	p.cache[physicalTableID] = tbl
@@ -110,9 +101,6 @@ func (p *OnDemandStatsProvider) loadFromStorage(
 	physicalTableID int64,
 	tblInfo *model.TableInfo,
 ) (_ *statistics.Table, err error) {
-	if err = p.ctx.Err(); err != nil {
-		return nil, err
-	}
 	res, err := p.sessPool.Get()
 	if err != nil {
 		return nil, err
@@ -133,9 +121,6 @@ func (p *OnDemandStatsProvider) loadFromStorage(
 		p.sessPool.Put(res)
 	}()
 
-	if err = p.ctx.Err(); err != nil {
-		return nil, err
-	}
 	if _, _, err = statsutil.ExecRowsWithCtx(execCtx, auxSCtx, "BEGIN"); err != nil {
 		return nil, err
 	}
@@ -149,9 +134,6 @@ func (p *OnDemandStatsProvider) loadFromStorage(
 		physicalTableID,
 	)
 	if err != nil {
-		return nil, err
-	}
-	if err = p.ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(metaRows) == 0 {
