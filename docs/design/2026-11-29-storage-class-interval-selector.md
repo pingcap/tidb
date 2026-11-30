@@ -173,7 +173,7 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 - **Job args.** `ModifyTableEngineAttributeArgs` gets an `IntervalRecalculation` field. Version 1 args append it to the argument array, and version 2 args add it as an `omitempty` JSON field. Jobs written by older versions decode with the flag false.
 - **Mixed versions.** An older DDL owner rejects a rule with an interval with `ErrStorageClassInvalidSpec` and changes nothing, and an older node fails partition DDL on a table that already has one. Nothing blocks the syntax during a rolling upgrade, so **users should only use it after all TiDB nodes are upgraded.**
 - **Downgrade.** An older version cannot evaluate interval rules when it runs partition DDL. Before downgrade, set the period to zero, let submitted jobs finish, and replace interval rules with literal rules that keep the wanted tiers. Do not remove the whole storage class setting from `ENGINE_ATTRIBUTE` instead; that moves partitions back to Standard.
-- **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on a `RANGE(expr)` key are now rejected.
+- **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on a `RANGE(expr)` key are now rejected. The precedence changes the result only for a partition matched both by a `names_in` rule and by an earlier `less_than` or `values_in` rule with another tier, and only when the table's rules are evaluated again, by ALTER TABLE ... ENGINE_ATTRIBUTE or REORGANIZE PARTITION. **Before upgrade, existing rules are checked for this case, and the owner of each affected table confirms the wanted tier**: to keep such a partition on IA, remove it from the `names_in` list.
 - **BR and PITR.** The rule is part of `EngineAttribute` and the tiers are part of partition metadata, so both are restored with the table.
 
 ## Test Design
@@ -231,14 +231,8 @@ The feature adds no row scan, no new system table, and no new persisted rule for
 
 ## Unresolved Questions
 
-These product questions are open:
-
-- Whether `HOUR`, `MINUTE`, or `SECOND` units are needed. Now: not supported.
-- Whether the less_than time should use the cluster time zone. Now: UTC.
-- Whether a short interval on coarse partitions (see Risks) should be warned about or rejected. Now: allowed.
-- Whether interval rules should also support a Standard target. Now: IA only.
-- Whether existing users have rules whose result changes with the `names_in` precedence, and how to describe it in the release notes. Now: not checked.
+None.
 
 ## Future Possibility
 
-If users need finer control, we can add `HOUR` units, which only needs one more entry in the unit table, or evaluate the less_than time in the cluster time zone. Both depend on the product questions above and do not change the rest of the design.
+If users need finer control, we can add `HOUR` units, which only needs one more entry in the unit table, or evaluate the less_than time in the cluster time zone. Neither is needed by current users, and neither changes the rest of the design.
