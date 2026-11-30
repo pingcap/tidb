@@ -182,6 +182,47 @@ func TestInsertOnDuplicateUpdateExpressionReuseLiteralTypes(t *testing.T) {
 	}
 }
 
+func TestInsertOnDuplicateUpdateExpressionReusePreservesLastInsertID(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_last_id(id int primary key, a int, b int, c int)")
+	for _, reuse := range []string{"off", "on"} {
+		t.Run("reuse_"+reuse, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("delete from t_last_id")
+			tk.MustExec("insert into t_last_id values (1, 0, 0, 0)")
+			// Nine function-like nodes enable reuse. The final repeated call must still set LAST_INSERT_ID.
+			tk.MustExec("insert into t_last_id values (1, 0, 0, 0) on duplicate key update a = last_insert_id(1) + 0 + 0, b = last_insert_id(2) + 0 + 0, c = last_insert_id(1) + 0 + 0")
+			tk.MustQuery("select last_insert_id()").Check(testkit.Rows("1"))
+			tk.MustQuery("select a, b, c from t_last_id").Check(testkit.Rows("1 2 1"))
+		})
+	}
+}
+
+func TestInsertOnDuplicateUpdateExpressionReusePreservesAdvisoryLock(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_lock(id int primary key, a int, b int, c int)")
+	for _, reuse := range []string{"off", "on"} {
+		t.Run("reuse_"+reuse, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			t.Cleanup(func() { tk.MustExec("do release_all_locks()") })
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("delete from t_lock")
+			tk.MustExec("insert into t_lock values (1, 0, 0, 0)")
+			// The final repeated call must reacquire the lock released by the middle assignment.
+			tk.MustExec("insert into t_lock values (1, 0, 0, 0) on duplicate key update a = get_lock('odku_reuse_guard', 0) + 0 + 0, b = release_lock('odku_reuse_guard') + 0 + 0, c = get_lock('odku_reuse_guard', 0) + 0 + 0")
+			tk.MustQuery("select is_free_lock('odku_reuse_guard')").Check(testkit.Rows("0"))
+			tk.MustQuery("select a, b, c from t_lock").Check(testkit.Rows("1 1 1"))
+		})
+	}
+}
+
 func TestAggPushDownEngine(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

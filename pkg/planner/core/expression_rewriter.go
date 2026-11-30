@@ -398,7 +398,7 @@ type onDuplicateExprMemo struct {
 
 	// keyableNodes contains subtrees that are worth building keys for in the current assignment.
 	keyableNodes map[ast.Node]struct{}
-	// depthFrames is a temporary stack used by prepareAssignment to calculate subtree depths.
+	// depthFrames is a temporary stack used by prepareAssignment to track subtree depths and eligibility.
 	depthFrames []onDuplicateExprDepthFrame
 }
 
@@ -420,6 +420,8 @@ type onDuplicateMemoFrame struct {
 type onDuplicateExprDepthFrame struct {
 	// maxChildDepth tracks the largest child expression depth while walking bottom-up.
 	maxChildDepth int
+	// hasUnreusableFunction tracks functions that must not be reused even if folding removes them.
+	hasUnreusableFunction bool
 }
 
 func newOnDuplicateExprMemo() *onDuplicateExprMemo {
@@ -457,6 +459,9 @@ func (p *onDuplicateExprReusePreparer) Enter(in ast.Node) (ast.Node, bool) {
 func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 	frame := p.memo.depthFrames[len(p.memo.depthFrames)-1]
 	p.memo.depthFrames = p.memo.depthFrames[:len(p.memo.depthFrames)-1]
+	if call, ok := in.(*ast.FuncCallExpr); ok && (call.Schema.L != "" || !expression.IsFunctionSafeToReuse(call.FnName.L)) {
+		frame.hasUnreusableFunction = true
+	}
 
 	depth := frame.maxChildDepth
 	if _, ok := in.(ast.ExprNode); ok {
@@ -465,7 +470,7 @@ func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 	if depth > maxOnDuplicateExprReuseKeyDepth+1 {
 		depth = maxOnDuplicateExprReuseKeyDepth + 1
 	}
-	if depth <= maxOnDuplicateExprReuseKeyDepth && isOnDuplicateFunctionLikeExprNode(in) {
+	if !frame.hasUnreusableFunction && depth <= maxOnDuplicateExprReuseKeyDepth && isOnDuplicateFunctionLikeExprNode(in) {
 		p.memo.keyableNodes[in] = struct{}{}
 	}
 	if len(p.memo.depthFrames) > 0 {
@@ -473,6 +478,7 @@ func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 		if depth > parentFrame.maxChildDepth {
 			parentFrame.maxChildDepth = depth
 		}
+		parentFrame.hasUnreusableFunction = parentFrame.hasUnreusableFunction || frame.hasUnreusableFunction
 	}
 	return in, true
 }

@@ -215,7 +215,7 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		domain.GetDomain(ctx).StatsHandle().Close()
 	}()
 
-	rewritePair := func(enableOnDuplicateExpressionReuse bool) (*Insert, expression.Expression, expression.Expression) {
+	rewritePair := func(enableOnDuplicateExpressionReuse bool, firstExprSQL, secondExprSQL string) (*Insert, expression.Expression, expression.Expression) {
 		ctx.GetSessionVars().EnableOnDuplicateExprReuse = enableOnDuplicateExpressionReuse
 
 		colNames := []string{"c1", "c2", "c3"}
@@ -257,7 +257,7 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		}
 		expr1, err := builder.rewriteInsertOnDuplicateUpdate(
 			context.Background(),
-			parseExpr("if(values(c1) is not null and c2 = 1, values(c1), c1)"),
+			parseExpr(firstExprSQL),
 			mockTablePlan,
 			insertPlan,
 			onDupMemo,
@@ -265,7 +265,7 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		require.NoError(t, err)
 		expr2, err := builder.rewriteInsertOnDuplicateUpdate(
 			context.Background(),
-			parseExpr("if(values(c1) is not null and c2 = 1, values(c2), c2)"),
+			parseExpr(secondExprSQL),
 			mockTablePlan,
 			insertPlan,
 			onDupMemo,
@@ -280,8 +280,10 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		return insertPlan, expr1, expr2
 	}
 
+	const firstExprSQL = "if(values(c1) is not null and c2 = 1, values(c1), c1)"
+	const secondExprSQL = "if(values(c1) is not null and c2 = 1, values(c2), c2)"
 	t.Run("enabled", func(t *testing.T) {
-		insertPlan, expr1, expr2 := rewritePair(true)
+		insertPlan, expr1, expr2 := rewritePair(true, firstExprSQL, secondExprSQL)
 		cond1 := expr1.(*expression.ScalarFunction).GetArgs()[0]
 		cond2 := expr2.(*expression.ScalarFunction).GetArgs()[0]
 		require.Same(t, cond1, cond2)
@@ -294,7 +296,7 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 	})
 
 	t.Run("disabled", func(t *testing.T) {
-		insertPlan, expr1, expr2 := rewritePair(false)
+		insertPlan, expr1, expr2 := rewritePair(false, firstExprSQL, secondExprSQL)
 		cond1 := expr1.(*expression.ScalarFunction).GetArgs()[0]
 		cond2 := expr2.(*expression.ScalarFunction).GetArgs()[0]
 		require.NotSame(t, cond1, cond2)
@@ -305,6 +307,14 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		resolvedCond2 := insertPlan.OnDuplicate[1].Expr.(*expression.ScalarFunction).GetArgs()[0]
 		require.NotSame(t, resolvedCond1, resolvedCond2)
 	})
+	for _, exprSQL := range []string{"random_bytes(32)", "hex(random_bytes(32))"} {
+		t.Run(exprSQL, func(t *testing.T) {
+			_, expr1, expr2 := rewritePair(true, exprSQL, exprSQL)
+			require.IsType(t, &expression.Constant{}, expr1)
+			require.IsType(t, &expression.Constant{}, expr2)
+			require.NotSame(t, expr1, expr2)
+		})
+	}
 }
 
 func TestInsertOnDuplicateUpdateExpressionReuseComplexityGate(t *testing.T) {
@@ -457,7 +467,6 @@ func TestOnDuplicateExprMemoBuildKeyKeepsSemantics(t *testing.T) {
 		{"argument boundaries", "concat('ab', 'c')", "concat('a', 'bc')"},
 		{"argument count", "concat('a', 'b')", "concat('a', 'b', '')"},
 		{"function name", "abs(c1)", "floor(c1)"},
-		{"function schema", "d1.f(c1)", "d2.f(c1)"},
 		{"column boundaries", "abs(`d1.t`.`c`)", "abs(`d1`.`t.c`)"},
 		{"values column", "abs(values(c1))", "abs(values(c2))"},
 		{"default column", "ifnull(default(c1), 0)", "ifnull(default(c2), 0)"},
@@ -526,6 +535,43 @@ func TestOnDuplicateExprMemoBuildKeyRejectsUnsupportedNodes(t *testing.T) {
 	memo.prepareAssignment(expr)
 	_, ok = memo.buildKey(expr)
 	require.True(t, ok)
+}
+
+func TestOnDuplicateExprMemoBuildKeySkipsUnreusableFunctions(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	for _, exprSQL := range []string{
+		"last_insert_id()", "last_insert_id(1)", "abs(last_insert_id(1) + 0) + 0",
+		"random_bytes(32)", "hex(random_bytes(32))", "rand()", "uuid()", "sleep(0)",
+		"benchmark(1, 1)", "nextval(s)", "lastval(s)", "setval(s, 1)",
+		"get_lock('l', 0)", "release_lock('l')", "release_all_locks()", "is_free_lock('l')", "is_used_lock('l')",
+		"custom_func(c1)", "d1.f(c1)", "d2.f(c1)", "d1.abs(c1)",
+	} {
+		t.Run(exprSQL, func(t *testing.T) {
+			stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "", "")
+			require.NoError(t, err)
+			expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+			memo.resetPerAssignmentState()
+			memo.prepareAssignment(expr)
+			_, ok := memo.buildKey(expr)
+			require.False(t, ok)
+		})
+	}
+
+	// Safe arguments and siblings remain eligible even when their ancestors are not.
+	stmt, err := parser.New().ParseOneStmt("select last_insert_id(abs(c1 + 1)) + abs(c1 + 2)", "", "")
+	require.NoError(t, err)
+	expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.BinaryOperationExpr)
+	call := expr.L.(*ast.FuncCallExpr)
+	memo.resetPerAssignmentState()
+	memo.prepareAssignment(expr)
+	for _, node := range []ast.Node{expr, call} {
+		_, ok := memo.buildKey(node)
+		require.False(t, ok)
+	}
+	for _, node := range []ast.Node{call.Args[0], expr.R} {
+		_, ok := memo.buildKey(node)
+		require.True(t, ok)
+	}
 }
 
 func TestOnDuplicateExprMemoBuildKeySkipsDeepNodes(t *testing.T) {
