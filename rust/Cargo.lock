@@ -9116,6 +9116,7 @@ dependencies = [
  "sha2 0.10.9",
  "tidb-ast",
  "tidb-codec",
+ "tidb-failpoint",
  "tidb-hack",
  "tidb-jemalloc",
  "tidb-model",

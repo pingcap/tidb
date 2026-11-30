@@ -447,33 +447,17 @@ pub fn new_bundle_from_options(
 impl fmt::Display for Bundle {
     /// Go `(*Bundle).String`, which returns `""` when marshaling fails.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(test)]
-        if mock_marshal_failure() {
-            return Ok(());
+        let mut rendered = serde_json::to_string(self);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/placement/MockMarshalFailure")
+            .is_some_and(|val| val.as_bool().is_some())
+        {
+            rendered = Err(serde::ser::Error::custom("test"));
         }
-        match serde_json::to_string(self) {
+        match rendered {
             Ok(rendered) => formatter.write_str(&rendered),
             Err(_) => Ok(()),
         }
     }
-}
-
-// boundary: Go's `failpoint.Inject("MockMarshalFailure", ...)` inside
-// `(*Bundle).String`. Serializing this struct cannot fail, so the injection
-// point is a test-only thread-local rather than a failpoint registry.
-#[cfg(test)]
-thread_local! {
-    static MOCK_MARSHAL_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn mock_marshal_failure() -> bool {
-    MOCK_MARSHAL_FAILURE.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-fn set_mock_marshal_failure(enabled: bool) {
-    MOCK_MARSHAL_FAILURE.with(|cell| cell.set(enabled));
 }
 
 /// Go `constraintsGroup`: a group of rules with the same constraints.

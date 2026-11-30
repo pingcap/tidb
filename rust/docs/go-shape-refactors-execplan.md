@@ -153,6 +153,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `set_for_update_ts` + `retry_fair_locking`. Left for (c): the driver's
   `fetch_for_update_ts` (deferred snapshot's first read,
   `fresh_statement_snapshot`).
+  (c) needs Go's order first: Go advises the plan
+  (`AdviseOptimizeWithPlanAndThenWarmUp`, which sets
+  `optimizeForNotFetchingLatestTS`) before the executor builder asks for
+  `GetSnapshotWithStmtForUpdateTS`; Rust binds the statement snapshot
+  before it builds the plan, so the snapshot defers its fetch to its first
+  read and `advise_keep_for_update_ts` cancels it. Moving the advice ahead
+  of the snapshot binding lets the provider fetch at creation, as Go.
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
@@ -378,6 +385,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - [ ] R4 Tests on `tidb_session::testkit`, placed by Go test file.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
+  2026-12-01: the census and the lock audit already gate;
+  `scripts/go-failpoint-audit.py` (a ratchet on
+  `go-failpoint-audit.baseline`) now gates the first: 534 of the 858
+  failpoints in claimed Go packages have no Rust site (`--list`: ddl 96,
+  executor 82, executor/join 32, session 22, store/copr 20, ...). The one
+  `cfg(test)` emulation found (`tidb-placement`'s `MockMarshalFailure`
+  thread-local) is a `tidb_failpoint` site now. Left: porting the missing
+  sites (the count only falls).
 - [x] R6 (2026-12-01): the four local client-rust patches (tonic / prost
   0.14) are upstream as ngaut/client-rust 9b662cb (lib suite 1825 passed);
   the patch directory is gone and the vendored copy equals upstream.
