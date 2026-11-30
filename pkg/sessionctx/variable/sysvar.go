@@ -1030,6 +1030,14 @@ var defaultSysVars = []*SysVar{
 				return (10 * time.Minute).String(), nil
 			}
 			return normalizedValue, nil
+		},
+		SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+			period, err := time.ParseDuration(val)
+			if err != nil {
+				return err
+			}
+			vardef.StorageClassIntervalRecalcPeriod.Store(int64(period))
+			return nil
 		}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeInstance, Name: vardef.TiDBStmtSummaryMaxStmtCount, Value: strconv.Itoa(vardef.DefTiDBStmtSummaryMaxStmtCount), Type: vardef.TypeInt, MinValue: 1, MaxValue: math.MaxInt16, AllowEmpty: true,
 		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {

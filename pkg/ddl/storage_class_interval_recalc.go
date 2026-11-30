@@ -23,7 +23,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
-	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -47,12 +46,10 @@ const (
 // re-evaluating the interval selectors of a table would make.
 type storageClassIntervalChanges struct {
 	hasInterval bool
-	// toIA are partitions converted from STANDARD to IA.
+	// toIA are partitions converted from STANDARD to IA. Other changes are not
+	// recorded: recalculation only moves partitions to IA, and the job rejects
+	// any other change when it runs.
 	toIA []string
-	// notToIA are partitions converted in any other way. Time only moves
-	// forward, so these indicate clock skew and are never applied by
-	// recalculation.
-	notToIA []string
 }
 
 func evalStorageClassIntervalChanges(tblInfo *model.TableInfo, now time.Time) (storageClassIntervalChanges, error) {
@@ -92,12 +89,8 @@ func evalStorageClassIntervalChanges(tblInfo *model.TableInfo, now time.Time) (s
 		}
 		oldTier := normalizedStorageClassTransitionTarget(part.StorageClassTier)
 		newTier = normalizedStorageClassTransitionTarget(newTier)
-		switch {
-		case oldTier == newTier:
-		case oldTier == model.StorageClassTierStandard && newTier == model.StorageClassTierIA:
+		if oldTier == model.StorageClassTierStandard && newTier == model.StorageClassTierIA {
 			changes.toIA = append(changes.toIA, part.Name.O)
-		default:
-			changes.notToIA = append(changes.notToIA, part.Name.O)
 		}
 	}
 	return changes, nil
@@ -127,10 +120,9 @@ func shouldApplyStorageClassIntervalRecalculation(tblInfo *model.TableInfo, old,
 
 // storageClassIntervalRecalculator periodically re-evaluates interval
 // selectors on the DDL owner and submits ActionModifyEngineAttribute jobs for
-// tables with partitions newly crossing the cutoff.
+// tables with partitions newly crossing their less_than time.
 type storageClassIntervalRecalculator struct {
 	infoCache *infoschema.InfoCache
-	sessPool  *sess.Pool
 	executor  *executor
 }
 
@@ -144,14 +136,9 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		period, err := r.loadPeriod(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			logutil.DDLLogger().Warn("load storage class interval recalculation period failed", zap.Error(err))
-			metrics.DDLCounter.WithLabelValues(storageClassIntervalRecalcFailedMetric).Inc()
-		} else if period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
+		period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
+		failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
+		if period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
 			config.GetGlobalConfig().EnableStorageClass {
 			lastRound = time.Now()
 			r.runRound(ctx)
@@ -161,28 +148,6 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 		failpoint.InjectCall("mockStorageClassIntervalRecalcCheckInterval", &checkInterval)
 		timer.Reset(checkInterval)
 	}
-}
-
-func (r *storageClassIntervalRecalculator) loadPeriod(ctx context.Context) (time.Duration, error) {
-	if r.sessPool == nil {
-		return 0, errors.New("session pool is unavailable")
-	}
-	sctx, err := r.sessPool.Get()
-	if err != nil {
-		return 0, errors.Trace(err)
-	}
-	defer r.sessPool.Put(sctx)
-	//nolint:forbidigo
-	value, err := sctx.GetSessionVars().GlobalVarsAccessor.GetGlobalSysVar(vardef.TiDBStorageClassIntervalRecalcPeriod)
-	if err != nil {
-		return 0, errors.Trace(err)
-	}
-	period, err := time.ParseDuration(value)
-	if err != nil {
-		return 0, errors.Trace(err)
-	}
-	failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
-	return period, ctx.Err()
 }
 
 func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
@@ -229,8 +194,8 @@ func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
 	}
 }
 
-// recalcTable submits a job if partitions of the table newly cross the cutoff,
-// and reports whether it did.
+// recalcTable submits a job if partitions of the table newly cross their
+// less_than time, and reports whether it did.
 func (r *storageClassIntervalRecalculator) recalcTable(
 	ctx context.Context,
 	dbInfo *model.DBInfo,
@@ -246,9 +211,6 @@ func (r *storageClassIntervalRecalculator) recalcTable(
 	changes, err := evalStorageClassIntervalChanges(tblInfo, now)
 	if err != nil || !changes.hasInterval {
 		return false, err
-	}
-	if len(changes.notToIA) > 0 {
-		return false, errors.Errorf("partitions %v would leave IA, the clock may have moved backwards", changes.notToIA)
 	}
 	if len(changes.toIA) == 0 {
 		return false, nil

@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -99,7 +100,7 @@ func TestStorageClassIntervalSelector(t *testing.T) {
 	require.Equal(t, map[string]string{"p0": "IA", "p1": "STANDARD"}, storageClassPartitionTiers(t, tk, "days"))
 
 	// UNIX_TIMESTAMP boundaries are fixed in the session time zone at CREATE time
-	// and compared with the cutoff as absolute seconds.
+	// and compared with the less_than time as absolute seconds.
 	tk.MustExec("SET time_zone = '+00:00'")
 	tk.MustExec(`CREATE TABLE seconds (ts TIMESTAMP) PARTITION BY RANGE (UNIX_TIMESTAMP(ts)) (
 	PARTITION p0 VALUES LESS THAN (UNIX_TIMESTAMP('2023-12-01 00:00:00')), PARTITION p1 VALUES LESS THAN (UNIX_TIMESTAMP('2023-12-01 00:00:01')))`)
@@ -147,6 +148,7 @@ func TestStorageClassIntervalRecalcPeriodVariable(t *testing.T) {
 	tk.MustExec("SET GLOBAL tidb_storage_class_interval_recalc_period = '1m'")
 	tk.MustQuery("SHOW WARNINGS").CheckContain("Truncated incorrect tidb_storage_class_interval_recalc_period")
 	tk.MustQuery("SELECT @@global.tidb_storage_class_interval_recalc_period").Check(testkit.Rows("10m0s"))
+	require.Equal(t, 10*time.Minute, time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load()))
 	tk.MustExec("SET GLOBAL tidb_storage_class_interval_recalc_period = '400h'")
 	tk.MustQuery("SELECT @@global.tidb_storage_class_interval_recalc_period").Check(testkit.Rows("400h0m0s"))
 	tk.MustExec("SET GLOBAL tidb_storage_class_interval_recalc_period = '9000h'")
@@ -155,6 +157,9 @@ func TestStorageClassIntervalRecalcPeriodVariable(t *testing.T) {
 	tk.MustGetErrCode("SET GLOBAL tidb_storage_class_interval_recalc_period = 'abc'", 1232)
 	tk.MustGetErrCode("SET GLOBAL tidb_storage_class_interval_recalc_period = '-1h'", 1231)
 	tk.MustQuery("SELECT @@global.tidb_storage_class_interval_recalc_period").Check(testkit.Rows("8760h0m0s"))
+	require.Equal(t, 8760*time.Hour, time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load()))
+	tk.MustExec("SET GLOBAL tidb_storage_class_interval_recalc_period = DEFAULT")
+	require.Equal(t, vardef.DefTiDBStorageClassIntervalRecalcPeriod, time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load()))
 }
 
 // storageClassIntervalRecalcHooks drives the DDL owner's recalculation loop:
@@ -260,12 +265,12 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	tk.MustExec("USE test")
 	tk.MustExec(storageClassIntervalTable)
 
-	// Nothing crossed the cutoff, so nothing is submitted.
+	// Nothing crossed the less_than time, so nothing is submitted.
 	h.waitFreshRounds(t, 2)
 	require.Zero(t, h.submitted.Load())
 	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
 
-	// p202311 crosses the cutoff at 2026-11-01 UTC.
+	// p202311 crosses the less_than time at 2026-11-01 UTC.
 	transitionsBefore := storageClassTransitionCount(t, tk)
 	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
 	require.Eventually(t, func() bool {

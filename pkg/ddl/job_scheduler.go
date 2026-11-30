@@ -114,7 +114,6 @@ func (l *ownerListener) OnBecomeOwner() {
 		storageClassTransitionReadyCh: make(chan struct{}),
 		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
 			infoCache: l.ddl.infoCache,
-			sessPool:  l.ddl.sessPool,
 			executor:  l.ddlExecutor,
 		},
 

@@ -416,7 +416,7 @@ func BuildStorageClassForPartitions(
 }
 
 // storageClassPartitionEvaluator decides partition storage classes without
-// modifying table metadata. Interval cutoffs are computed once per table.
+// modifying table metadata. Interval less_than times are computed once per table.
 type storageClassPartitionEvaluator struct {
 	tbInfo     *model.TableInfo
 	defs       []*model.StorageClassDef

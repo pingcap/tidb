@@ -2186,6 +2186,10 @@ var (
 	EnableConnectionEventLog = atomic.NewBool(DefTiDBEnableConnectionEventLog)
 )
 
+// StorageClassIntervalRecalcPeriod is the value of
+// tidb_storage_class_interval_recalc_period as a time.Duration.
+var StorageClassIntervalRecalcPeriod = atomic.NewInt64(int64(DefTiDBStorageClassIntervalRecalcPeriod))
+
 func serverMemoryLimitDefaultValue() string {
 	total, err := memory.MemTotal()
 	if err == nil && total != 0 {

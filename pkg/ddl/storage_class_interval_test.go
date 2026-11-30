@@ -53,7 +53,7 @@ func TestParseStorageClassInterval(t *testing.T) {
 	for _, invalid := range []string{
 		"INTERVAL", "INTERVAL 3", "INTERVAL YEAR", "INTERVAL 0 DAY", "INTERVAL -1 DAY", "INTERVAL +1 DAY",
 		"INTERVAL 1.5 DAY", "INTERVAL 1 HOUR", "INTERVAL 1 SECOND", "INTERVAL 1 DAYS", "INTERVAL 1 DAY + 1",
-		"INTERVAL 1 DAY 1", "INTERVAL @n DAY", "INTERVAL (SELECT 1) DAY", "INTERVAL a DAY", "INTERVAL 3650001 DAY",
+		"INTERVAL 1 DAY 1", "INTERVAL @n DAY", "INTERVAL (SELECT 1) DAY", "INTERVAL a DAY",
 		"INTERVAL 99999999999999999999 DAY", "INTERVAL '3' YEAR",
 	} {
 		_, isInterval, err := parseStorageClassInterval(invalid)
@@ -62,7 +62,7 @@ func TestParseStorageClassInterval(t *testing.T) {
 	}
 }
 
-func TestStorageClassIntervalCutoff(t *testing.T) {
+func TestStorageClassIntervalLessThanTime(t *testing.T) {
 	utc := func(s string) time.Time {
 		tm, err := time.Parse(time.DateTime, s)
 		require.NoError(t, err)
@@ -81,22 +81,32 @@ func TestStorageClassIntervalCutoff(t *testing.T) {
 		{utc("2026-05-31 00:00:00"), "INTERVAL 1 QUARTER", utc("2026-02-28 00:00:00")},
 		{utc("2026-01-07 00:00:00"), "INTERVAL 2 WEEK", utc("2025-12-24 00:00:00")},
 		{utc("2026-03-01 00:00:00"), "INTERVAL 1 DAY", utc("2026-02-28 00:00:00")},
-		// The cutoff is always computed in UTC.
+		// The less_than time is always computed in UTC.
 		{time.Date(2026, 11, 1, 2, 0, 0, 0, time.FixedZone("UTC+8", 8*3600)), "INTERVAL 3 YEAR", utc("2023-10-31 18:00:00")},
 	}
 	for _, c := range cases {
 		interval, _, err := parseStorageClassInterval(c.interval)
 		require.NoError(t, err)
-		cutoff, err := interval.cutoff(c.now)
+		lessThanTime, err := interval.lessThanTime(c.now)
 		require.NoError(t, err)
-		require.Equal(t, c.expected, cutoff, "%s - %s", c.now, c.interval)
-		require.Equal(t, time.UTC, cutoff.Location())
+		require.Equal(t, c.expected, lessThanTime, "%s - %s", c.now, c.interval)
+		require.Equal(t, time.UTC, lessThanTime.Location())
 	}
-
-	interval, _, err := parseStorageClassInterval("INTERVAL 2027 YEAR")
+	// Truncated to the second, as a TTL expire time.
+	interval, _, err := parseStorageClassInterval("INTERVAL 1 DAY")
 	require.NoError(t, err)
-	_, err = interval.cutoff(utc("2026-01-01 00:00:00"))
-	require.ErrorContains(t, err, "out of range")
+	lessThanTime, err := interval.lessThanTime(utc("2026-03-02 10:00:00").Add(1500 * time.Millisecond))
+	require.NoError(t, err)
+	require.Equal(t, utc("2026-03-01 10:00:01"), lessThanTime)
+
+	for _, outOfRange := range []string{
+		"INTERVAL 2027 YEAR", "INTERVAL 3650001 DAY", "INTERVAL 9000000000000000000 WEEK", "INTERVAL 99999999999 YEAR",
+	} {
+		interval, _, err := parseStorageClassInterval(outOfRange)
+		require.NoError(t, err, outOfRange)
+		_, err = interval.lessThanTime(utc("2026-01-01 00:00:00"))
+		require.ErrorContains(t, err, "out of range", outOfRange)
+	}
 }
 
 func TestStorageClassIntervalPartitionKeys(t *testing.T) {
@@ -156,7 +166,7 @@ func evalStorageClassTiers(t *testing.T, tbInfo *model.TableInfo, storageClass s
 func TestStorageClassIntervalMatchesPartitions(t *testing.T) {
 	ctx := metabuild.NewContext()
 	// B4: evaluated at UTC 2026-10-31 18:00 (2026-11-01 02:00 at +08:00), so the
-	// cutoff is 2023-10-31 18:00 and p202311 does not match.
+	// less_than time is 2023-10-31 18:00 and p202311 does not match.
 	now := time.Date(2026, 10, 31, 18, 0, 0, 0, time.UTC)
 	const rule = `{"tier":"IA","less_than":"INTERVAL 3 YEAR"}`
 	ia, std := model.StorageClassTierIA, model.StorageClassTierStandard
@@ -196,7 +206,7 @@ partition pmax values less than maxvalue)`,
 			expected: map[string]string{"p0": ia, "p1": std, "pmax": std},
 		},
 		{
-			// Rows of p2023 run until 2024-01-01, after the cutoff.
+			// Rows of p2023 run until 2024-01-01, after the less_than time.
 			create: `create table t (dt date) partition by range (year(dt)) (
 partition p2022 values less than (2023), partition p2023 values less than (2024),
 partition pmax values less than maxvalue)`,
@@ -259,7 +269,7 @@ partition p0 values less than ('2023-02-01'))`)
 	// B11: a date literal on an integer RANGE key would be evaluated as 2023-2-1 = 2020.
 	rangeInt := buildStorageClassTableInfo(t, ctx, `create table t (id int) partition by range (id) (partition p0 values less than (100))`)
 	for _, tbInfo := range []*model.TableInfo{toDays, rangeInt} {
-		for _, lessThan := range []string{"2023-02-01", "'2023-02-01'", " 2023-2-1 ", "2023-02-01 10:00:00", "'2023-02-01 10:00:00.5'"} {
+		for _, lessThan := range []string{"2023-02-01", "'2023-02-01'", " 2023-2-1 ", "2023-02-01 10:00:00", "'2023-02-01 10:00:00.5'", "'2023/02/01'", "'2023.02.01'"} {
 			require.ErrorContains(t, checkStorageClassLessThanPartitionKey(attr(lessThan), tbInfo), "is a date", lessThan)
 		}
 		require.ErrorContains(t, checkStorageClassLessThanPartitionKey(
@@ -284,18 +294,15 @@ partition p3 values less than ('2026-03-01'))`)
 	require.NoError(t, err)
 	require.True(t, changes.hasInterval)
 	require.Empty(t, changes.toIA)
-	require.Empty(t, changes.notToIA)
 
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
 	require.Equal(t, []string{"p2"}, changes.toIA)
-	require.Empty(t, changes.notToIA)
 
-	// The clock moved backwards: p1 would leave IA.
+	// The clock moved backwards: p1 would leave IA, which is not a change to IA.
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
 	require.Empty(t, changes.toIA)
-	require.Equal(t, []string{"p1"}, changes.notToIA)
 
 	tbInfo.ID = 100
 	for i := range tbInfo.Partition.Definitions {
@@ -322,9 +329,9 @@ func mustStorageClassSettings(t *testing.T, storageClass string) *model.StorageC
 	return settings
 }
 
-// FuzzStorageClassIntervalCutoff checks that evaluation never panics and that
+// FuzzStorageClassIntervalLessThanTime checks that evaluation never panics and that
 // RANGE COLUMNS(DATE) and RANGE(TO_DAYS) agree on the same boundary dates.
-func FuzzStorageClassIntervalCutoff(f *testing.F) {
+func FuzzStorageClassIntervalLessThanTime(f *testing.F) {
 	f.Add(int64(3), uint8(0), int64(1793469600), int64(19661))
 	f.Add(int64(1), uint8(2), int64(1711843200), int64(19782))
 	f.Add(int64(3650000), uint8(4), int64(253402300799), int64(0))

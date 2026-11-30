@@ -25,14 +25,11 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/ttl/cache"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 )
-
-// storageClassIntervalMaxCount bounds <n> so that converting QUARTER and WEEK
-// cannot overflow and the result stays within the range types.AddDate accepts.
-const storageClassIntervalMaxCount = 10000 * 365
 
 // storageClassInterval is a parsed `INTERVAL <n> <unit>` value of 'less_than'.
 type storageClassInterval struct {
@@ -66,7 +63,7 @@ func parseStorageClassInterval(value string) (_ storageClassInterval, isInterval
 		}
 	}
 	count, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil || count <= 0 || count > storageClassIntervalMaxCount {
+	if err != nil || count <= 0 {
 		return storageClassInterval{}, true, invalid
 	}
 	unit, ok := storageClassIntervalUnits[strings.ToUpper(fields[2])]
@@ -76,26 +73,15 @@ func parseStorageClassInterval(value string) (_ storageClassInterval, isInterval
 	return storageClassInterval{count: count, unit: unit}, true, nil
 }
 
-// cutoff returns now minus the interval in UTC, with MySQL month-end semantics.
-func (i storageClassInterval) cutoff(now time.Time) (time.Time, error) {
-	var years, months, days int64
-	switch i.unit {
-	case ast.TimeUnitYear:
-		years = i.count
-	case ast.TimeUnitQuarter:
-		months = 3 * i.count
-	case ast.TimeUnitMonth:
-		months = i.count
-	case ast.TimeUnitWeek:
-		days = 7 * i.count
-	default:
-		days = i.count
-	}
-	cutoff, err := types.AddDate(-years, -months, -days, now.UTC())
-	if err != nil || cutoff.Year() < 1 {
+// lessThanTime returns the time the interval stands for at now: now minus the
+// interval in UTC, truncated to the second. It is computed the same way as a TTL
+// expire time, with MySQL month-end semantics.
+func (i storageClassInterval) lessThanTime(now time.Time) (time.Time, error) {
+	lessThanTime, err := cache.EvalExpireTime(now.UTC(), strconv.FormatInt(i.count, 10), i.unit)
+	if err != nil || lessThanTime.Year() < 1 {
 		return time.Time{}, dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'less_than' interval is out of range")
 	}
-	return cutoff, nil
+	return lessThanTime, nil
 }
 
 // storageClassIntervalNow returns the time interval selectors are evaluated at.
@@ -120,7 +106,7 @@ func errStorageClassIntervalUnsupportedPartition() error {
 		"'less_than' interval only supports RANGE COLUMNS(DATE/DATETIME), RANGE(TO_DAYS(col)), RANGE(TO_SECONDS(col)), RANGE(YEAR(col)) or RANGE(UNIX_TIMESTAMP(col)) partitions")
 }
 
-// getStorageClassIntervalKeyKind returns how a cutoff time maps onto the
+// getStorageClassIntervalKeyKind returns how a less_than time maps onto the
 // partition key of tbInfo, or an error if interval selectors are unsupported.
 func getStorageClassIntervalKeyKind(tbInfo *model.TableInfo) (storageClassIntervalKeyKind, error) {
 	pi := tbInfo.Partition
@@ -173,24 +159,24 @@ func convertStorageClassIntervalToLessThan(tbInfo *model.TableInfo, interval sto
 	if err != nil {
 		return "", err
 	}
-	cutoff, err := interval.cutoff(now)
+	lessThanTime, err := interval.lessThanTime(now)
 	if err != nil {
 		return "", err
 	}
-	cutoffTime := types.NewTime(types.FromGoTime(cutoff), mysql.TypeDatetime, types.MaxFsp)
+	lessThanDatetime := types.NewTime(types.FromGoTime(lessThanTime), mysql.TypeDatetime, types.MaxFsp)
 	switch kind {
-	// Each key function rounds the cutoff down, the same way it maps a row, so a
-	// partition matches only if all its values are before the cutoff.
+	// Each key function rounds the less_than time down, the same way it maps a
+	// row, so a partition matches only if all its values are before that time.
 	case storageClassIntervalKeyToDays:
-		return strconv.FormatInt(types.TimestampDiff("DAY", types.ZeroDate, cutoffTime), 10), nil
+		return strconv.FormatInt(types.TimestampDiff("DAY", types.ZeroDate, lessThanDatetime), 10), nil
 	case storageClassIntervalKeyToSeconds:
-		return strconv.FormatInt(types.TimestampDiff("SECOND", types.ZeroDate, cutoffTime), 10), nil
+		return strconv.FormatInt(types.TimestampDiff("SECOND", types.ZeroDate, lessThanDatetime), 10), nil
 	case storageClassIntervalKeyYear:
-		return strconv.Itoa(cutoff.Year()), nil
+		return strconv.Itoa(lessThanTime.Year()), nil
 	case storageClassIntervalKeyUnixTimestamp:
-		return strconv.FormatInt(cutoff.Unix(), 10), nil
+		return strconv.FormatInt(lessThanTime.Unix(), 10), nil
 	}
-	return cutoffTime.String(), nil
+	return lessThanDatetime.String(), nil
 }
 
 // checkStorageClassIntervalDef validates the rule-level restrictions of an
@@ -214,13 +200,13 @@ func checkStorageClassIntervalDef(def *model.StorageClassDef) error {
 
 // storageClassDateLiteralPattern matches a 'less_than' literal written as a
 // date or datetime, optionally single-quoted.
-var storageClassDateLiteralPattern = regexp.MustCompile(`^'?\d{4}-\d{1,2}-\d{1,2}([ T]\d{1,2}:\d{1,2}(:\d{1,2}(\.\d*)?)?)?'?$`)
+var storageClassDateLiteralPattern = regexp.MustCompile(`^'?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}([ T]\d{1,2}:\d{1,2}(:\d{1,2}(\.\d*)?)?)?'?$`)
 
 // checkStorageClassLessThanPartitionKey rejects a 'less_than' selector that
 // cannot be compared with the partition key of tbInfo: an interval on a key it
-// cannot map a cutoff onto, or a date literal on an integer RANGE key, which
-// would be evaluated as arithmetic (2023-02-01 = 2020) and silently match no
-// partition. Only new CREATE/ALTER requests are checked; existing rules keep
+// cannot map a less_than time onto, or a date literal on an integer RANGE key,
+// which would be evaluated as arithmetic (2023-02-01 = 2020) and silently match
+// no partition. Only new CREATE/ALTER requests are checked; existing rules keep
 // their behavior when partitions are rebuilt or intervals are recalculated.
 func checkStorageClassLessThanPartitionKey(engineAttribute string, tbInfo *model.TableInfo) error {
 	if engineAttribute == "" || tbInfo == nil {
