@@ -171,8 +171,16 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 ### Compatibility
 
 - **Job args.** `ModifyTableEngineAttributeArgs` gets an `IntervalRecalculation` field. Version 1 args append it to the argument array, and version 2 args add it as an `omitempty` JSON field. Jobs written by older versions decode with the flag false.
-- **Mixed versions.** An older DDL owner rejects a rule with an interval with `ErrStorageClassInvalidSpec` and changes nothing, and an older node fails partition DDL on a table that already has one. Nothing blocks the syntax during a rolling upgrade, so **users should only use it after all TiDB nodes are upgraded.**
-- **Downgrade.** An older version cannot evaluate interval rules when it runs partition DDL. Before downgrade, set the period to zero and wait until the DDL owner logs `storage class interval recalculation round finished` with a time after the change: a round that was already running finishes with that line, and no new round starts while the period is zero. Then let all submitted jobs finish, and replace interval rules with literal rules that keep the wanted tiers. Do not remove the whole storage class setting from `ENGINE_ATTRIBUTE` instead; that moves partitions back to Standard.
+- **Mixed versions.** The two DDL paths behave differently while TiDB nodes run different versions:
+  - `ALTER TABLE ... ENGINE_ATTRIBUTE` is evaluated by the DDL owner. An older owner rejects a rule with an interval with `ErrStorageClassInvalidSpec` and changes nothing.
+  - `CREATE TABLE` is evaluated by the SQL node that receives it, which sends the finished table info to the owner. When that node is upgraded, an older owner stores the table with its interval rule, and later partition DDL on the table fails on older nodes until they are upgraded.
+
+  Nothing blocks the syntax during a rolling upgrade, because the feature is announced only after the upgrade finishes. **Users should only use it after all TiDB nodes are upgraded.**
+- **Downgrade.** An older version cannot evaluate interval rules when it runs partition DDL. Before downgrade:
+  1. Set the period to zero.
+  2. Wait until the DDL owner logs `storage class interval recalculation disabled` with a time after the change. The owner checks the period every minute and writes this line once when it sees zero; a round that is already running finishes first, and a new owner writes the line when it starts. After this line, no new job is submitted.
+  3. Wait until all submitted jobs finish, as `ADMIN SHOW DDL JOBS` shows.
+  4. Replace interval rules with literal rules that keep the wanted tiers. Do not remove the whole storage class setting from `ENGINE_ATTRIBUTE` instead; that moves partitions back to Standard.
 - **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on a `RANGE(expr)` key are now rejected. The precedence changes the result only for a partition matched both by a `names_in` rule and by an earlier `less_than` or `values_in` rule with another tier, and only when the table's rules are evaluated again, by ALTER TABLE ... ENGINE_ATTRIBUTE or REORGANIZE PARTITION. **Before upgrade, existing rules are checked for this case, and the owner of each affected table confirms the wanted tier**: to keep such a partition on IA, remove it from the `names_in` list.
 - **BR and PITR.** The rule is part of `EngineAttribute` and the tiers are part of partition metadata, so both are restored with the table.
 
