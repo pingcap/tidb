@@ -504,15 +504,21 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	return p, names, err
 }
 
+// CheckPreparedPriv checks the privilege of the prepared statement.
+func CheckPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+	return checkPreparedPriv(ctx, sctx, stmt, is)
+}
+
 // checkPreparedPriv checks the privilege of the prepared statement
 func checkPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+	visitInfos := stmt.effectiveVisitInfos(sctx.GetSessionVars())
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
-		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, stmt.VisitInfos)
+		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, visitInfos)
 		if err := CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo); err != nil {
 			return err
 		}
 	}
-	err := CheckTableLock(sctx, is, stmt.VisitInfos)
+	err := CheckTableLock(sctx, is, visitInfos)
 	return err
 }
 

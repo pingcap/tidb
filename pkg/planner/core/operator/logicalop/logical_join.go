@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
@@ -1237,6 +1238,17 @@ func planCanResolveUsedCol(p base.LogicalPlan, col *expression.Column) bool {
 	case *LogicalSelection, *LogicalLimit, *LogicalTopN, *LogicalSort, *LogicalMaxOneRow:
 		return planCanResolveUsedCol(x.Children()[0], col)
 	case *LogicalApply:
+		if col.ID == model.ExtraPhysTblID {
+			if planCanResolveUsedCol(x.Children()[0], col) {
+				return true
+			}
+			switch x.JoinType {
+			case base.SemiJoin, base.LeftOuterSemiJoin, base.AntiSemiJoin, base.AntiLeftOuterSemiJoin:
+				return false
+			default:
+				return planCanResolveUsedCol(x.Children()[1], col)
+			}
+		}
 		for _, child := range x.Children() {
 			if planCanResolveUsedCol(child, col) {
 				return true
@@ -1245,6 +1257,15 @@ func planCanResolveUsedCol(p base.LogicalPlan, col *expression.Column) bool {
 	case *LogicalJoin:
 		if x.FullSchema != nil && x.FullSchema.Contains(col) {
 			return true
+		}
+		if planCanResolveUsedCol(x.Children()[0], col) {
+			return true
+		}
+		switch x.JoinType {
+		case base.SemiJoin, base.LeftOuterSemiJoin, base.AntiSemiJoin, base.AntiLeftOuterSemiJoin:
+			return false
+		default:
+			return planCanResolveUsedCol(x.Children()[1], col)
 		}
 	}
 	return false

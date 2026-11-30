@@ -231,25 +231,26 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 	}
 
 	preparedObj := &PlanCacheStmt{
-		PreparedAst:         prepared,
-		ResolveCtx:          nodeW.GetResolveContext(),
-		StmtDB:              vars.CurrentDB,
-		StmtText:            paramSQL,
-		VisitInfos:          destBuilder.GetVisitInfo(),
-		NormalizedSQL:       normalizedSQL,
-		SQLDigest:           digest,
-		ForUpdateRead:       destBuilder.GetIsForUpdateRead(),
-		SnapshotTSEvaluator: ret.SnapshotTSEvaluator,
-		StmtCacheable:       cacheable,
-		UncacheableReason:   reason,
-		HasUsePlanCacheHint: hasUsePlanCacheHint,
-		BindingInfo:         bindingInfo,
-		dbName:              dbName,
-		tblName:             tblName,
-		tbls:                tbls,
-		SchemaVersion:       ret.InfoSchema.SchemaMetaVersion(),
-		RelateVersion:       relateVersion,
-		Params:              extractor.markers,
+		PreparedAst:           prepared,
+		ResolveCtx:            nodeW.GetResolveContext(),
+		StmtDB:                vars.CurrentDB,
+		StmtText:              paramSQL,
+		VisitInfos:            destBuilder.GetUnconditionalVisitInfo(),
+		ForShareLockVisitInfo: destBuilder.GetForShareLockVisitInfo(),
+		NormalizedSQL:         normalizedSQL,
+		SQLDigest:             digest,
+		ForUpdateRead:         destBuilder.GetIsForUpdateRead(),
+		SnapshotTSEvaluator:   ret.SnapshotTSEvaluator,
+		StmtCacheable:         cacheable,
+		UncacheableReason:     reason,
+		HasUsePlanCacheHint:   hasUsePlanCacheHint,
+		BindingInfo:           bindingInfo,
+		dbName:                dbName,
+		tblName:               tblName,
+		tbls:                  tbls,
+		SchemaVersion:         ret.InfoSchema.SchemaMetaVersion(),
+		RelateVersion:         relateVersion,
+		Params:                extractor.markers,
 	}
 
 	// The non-prepared caller has passed NonPreparedPlanCacheableWithCtx,
@@ -805,11 +806,12 @@ const (
 
 // PlanCacheStmt store prepared ast from PrepareExec and other related fields
 type PlanCacheStmt struct {
-	PreparedAst *ast.Prepared
-	ResolveCtx  *resolve.Context
-	StmtDB      string // which DB the statement will be processed over
-	VisitInfos  []visitInfo
-	Params      []ast.ParamMarkerExpr
+	PreparedAst           *ast.Prepared
+	ResolveCtx            *resolve.Context
+	StmtDB                string // which DB the statement will be processed over
+	VisitInfos            []visitInfo
+	ForShareLockVisitInfo []visitInfo
+	Params                []ast.ParamMarkerExpr
 
 	// exactDecimalParamOffsets indexes Params for arguments of COALESCE in
 	// eligible non-prepared UPDATE assignments. Other parameters keep the
@@ -893,6 +895,15 @@ func ExtractAndSortParamMarkers(stmtNode ast.StmtNode) []ast.ParamMarkerExpr {
 
 func (stmt *PlanCacheStmt) isForUpdateRead(vars *variable.SessionVars) bool {
 	return stmt.ForUpdateRead || (stmt.hasForShare && vars.EnableSelectForShare)
+}
+
+func (stmt *PlanCacheStmt) effectiveVisitInfos(vars *variable.SessionVars) []visitInfo {
+	if len(stmt.ForShareLockVisitInfo) > 0 && isForSharePromoted(vars) {
+		vs := make([]visitInfo, 0, len(stmt.VisitInfos)+len(stmt.ForShareLockVisitInfo))
+		vs = append(vs, stmt.VisitInfos...)
+		return append(vs, stmt.ForShareLockVisitInfo...)
+	}
+	return stmt.VisitInfos
 }
 
 // CollectPlanCacheStmtInfo walks the AST to populate the limits, hasSubquery,
