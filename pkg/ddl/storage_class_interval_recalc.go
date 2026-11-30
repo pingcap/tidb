@@ -124,6 +124,29 @@ func shouldApplyStorageClassIntervalRecalculation(tblInfo *model.TableInfo, old,
 type storageClassIntervalRecalculator struct {
 	infoCache *infoschema.InfoCache
 	executor  *executor
+	// pendingJobs are the jobs submitted by this owner that have not finished,
+	// by table ID. A table with a pending job is skipped, so a blocked DDL queue
+	// holds at most one recalculation job per table. Only the run goroutine uses
+	// it, so it needs no lock.
+	pendingJobs map[int64]storageClassIntervalPendingJob
+}
+
+type storageClassIntervalPendingJob struct {
+	jobID int64
+	// done is closed by the job scheduler when the job finishes.
+	done chan struct{}
+}
+
+// forgetFinishedJobs drops the pending jobs that have finished.
+func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
+	for tableID, job := range r.pendingJobs {
+		select {
+		case <-job.done:
+			r.executor.delJobDoneCh(job.jobID)
+			delete(r.pendingJobs, tableID)
+		default:
+		}
+	}
 }
 
 func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
@@ -164,6 +187,7 @@ func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
 		metrics.DDLCounter.WithLabelValues(storageClassIntervalRecalcFailedMetric).Inc()
 		return
 	}
+	r.forgetFinishedJobs()
 	now := storageClassIntervalNow()
 	var tables, submitted, failed int
 	defer func() {
@@ -208,6 +232,9 @@ func (r *storageClassIntervalRecalculator) recalcTable(
 			logutil.DDLLogger().Warn("storage class interval recalculation panicked", zap.Stack("stack"))
 		}
 	}()
+	if _, ok := r.pendingJobs[tblInfo.ID]; ok {
+		return false, nil
+	}
 	changes, err := evalStorageClassIntervalChanges(tblInfo, now)
 	if err != nil || !changes.hasInterval {
 		return false, err
@@ -222,8 +249,9 @@ func (r *storageClassIntervalRecalculator) recalcTable(
 	return true, nil
 }
 
-// submit enqueues the job without waiting for it to finish. A failed or
-// skipped job is retried by the next round, which re-evaluates the table.
+// submit enqueues the job without waiting for it to finish, and records it as
+// pending. A failed or skipped job is retried by a later round, which
+// re-evaluates the table.
 func (r *storageClassIntervalRecalculator) submit(
 	ctx context.Context,
 	dbInfo *model.DBInfo,
@@ -263,11 +291,15 @@ func (r *storageClassIntervalRecalculator) submit(
 	}
 	select {
 	case result := <-jobW.ResultCh[0]:
-		// Nobody waits for this job to finish.
-		r.executor.delJobDoneCh(result.jobID)
-		if result.err != nil {
+		done, ok := r.executor.getJobDoneCh(result.jobID)
+		if result.err != nil || !ok {
+			r.executor.delJobDoneCh(result.jobID)
 			return errors.Trace(result.err)
 		}
+		if r.pendingJobs == nil {
+			r.pendingJobs = make(map[int64]storageClassIntervalPendingJob)
+		}
+		r.pendingJobs[tblInfo.ID] = storageClassIntervalPendingJob{jobID: result.jobID, done: done}
 		logutil.DDLLogger().Info("storage class interval recalculation submitted",
 			zap.Int64("jobID", result.jobID), zap.Int64("tableID", tblInfo.ID),
 			zap.String("table", fmt.Sprintf("%s.%s", dbInfo.Name.O, tblInfo.Name.O)), zap.Strings("toIA", toIA))

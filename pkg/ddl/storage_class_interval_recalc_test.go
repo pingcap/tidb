@@ -290,8 +290,8 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	require.Zero(t, h.submitted.Load())
 	require.Equal(t, "IA", storageClassPartitionTiers(t, tk, "t")["p202311"])
 
-	// Jobs pile up while DDL execution is blocked. Only the first one applies;
-	// the duplicates finish without a schema version or a transition.
+	// While DDL execution is blocked, later rounds skip the table that already
+	// has a pending job, so only one job is queued for it.
 	releaseJobs := make(chan struct{})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(*model.Job) {
 		<-releaseJobs
@@ -300,7 +300,9 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	schemaVerBefore := dom.InfoSchema().SchemaMetaVersion()
 	transitionsBefore = storageClassTransitionCount(t, tk)
 	setMockStorageClassIntervalNow(h.now, "2026-12-01 00:00:00")
-	require.Eventually(t, func() bool { return h.submitted.Load() >= 3 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return h.submitted.Load() == 1 }, 10*time.Second, time.Millisecond)
+	h.waitFreshRounds(t, 3)
+	require.EqualValues(t, 1, h.submitted.Load())
 	close(releaseJobs)
 	waitStorageClassJobsDone(t, tk)
 	require.Equal(t, "IA", storageClassPartitionTiers(t, tk, "t")["p202312"])
