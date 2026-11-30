@@ -65,6 +65,9 @@ type EvalContext interface {
 	ParamValues
 	// CtxID indicates the id of the context.
 	CtxID() uint64
+	// MayHaveSharedExpressions indicates whether expressions may belong to a shared rewrite cache.
+	// Context wrappers must preserve this capability of the underlying context.
+	MayHaveSharedExpressions() bool
 	// SQLMode returns the sql mode
 	SQLMode() mysql.SQLMode
 	// TypeCtx returns the types.Context

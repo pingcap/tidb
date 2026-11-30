@@ -34,6 +34,9 @@ func TestSharedExpressionRewrite(t *testing.T) {
 	ctx := createContext(t)
 	shared := make(SharedExpressions)
 	protected := shared.WithContext(ctx)
+	require.False(t, ctx.MayHaveSharedExpressions())
+	require.False(t, exprstatic.NewEvalContext().MayHaveSharedExpressions())
+	require.True(t, protected.GetEvalCtx().MayHaveSharedExpressions())
 	checkCopy := func(t *testing.T, original, rewritten *ScalarFunction) {
 		t.Helper()
 		require.NotSame(t, original, rewritten)
@@ -104,6 +107,7 @@ func TestSharedExpressionRewrite(t *testing.T) {
 	})
 	t.Run("unpublished node and ordinary context", func(t *testing.T) {
 		expr := newColumn(1)
+		require.Same(t, expr, cloneIfShared(nil, expr))
 		require.Same(t, expr, cloneIfShared(protected.GetEvalCtx(), expr))
 		shared.Mark(expr)
 		require.Same(t, expr, cloneIfShared(ctx, expr))
@@ -126,9 +130,14 @@ func TestSharedExpressionRewrite(t *testing.T) {
 	t.Run("context override", func(t *testing.T) {
 		expr := newColumn(1)
 		shared.Mark(expr)
+		override := protected
 		for _, level := range []errctx.Level{errctx.LevelWarn, errctx.LevelIgnore} {
-			override := exprctx.CtxWithHandleTruncateErrLevel(protected, level)
+			override = exprctx.CtxWithHandleTruncateErrLevel(override, level)
+			require.True(t, override.GetEvalCtx().MayHaveSharedExpressions())
 			require.NotSame(t, expr, cloneIfShared(override.GetEvalCtx(), expr))
+			ordinary := exprctx.CtxWithHandleTruncateErrLevel(ctx, level)
+			require.False(t, ordinary.GetEvalCtx().MayHaveSharedExpressions())
+			require.Same(t, expr, cloneIfShared(ordinary.GetEvalCtx(), expr))
 		}
 	})
 	for _, constantIndex := range []int{0, 1} {

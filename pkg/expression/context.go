@@ -71,6 +71,8 @@ type sharedExpressionsEvalContext struct {
 	shared SharedExpressions
 }
 
+func (ctx *sharedExpressionsEvalContext) MayHaveSharedExpressions() bool { return true }
+
 type sharedExpressionsBuildContext struct {
 	BuildContext
 	evalCtx sharedExpressionsEvalContext
@@ -89,6 +91,9 @@ func (s SharedExpressions) WithContext(ctx BuildContext) BuildContext {
 // cloneIfShared isolates the node, its arguments and its type before mutation.
 // Children stay shared and must themselves be isolated if a rewrite changes them.
 func cloneIfShared(ctx EvalContext, expr Expression) Expression {
+	if ctx == nil || !ctx.MayHaveSharedExpressions() {
+		return expr
+	}
 	for {
 		if sharedCtx, ok := ctx.(*sharedExpressionsEvalContext); ok {
 			if _, shared := sharedCtx.shared[expr]; !shared {
