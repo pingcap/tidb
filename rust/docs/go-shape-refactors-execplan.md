@@ -80,6 +80,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `check_visibility` and `cluster_id`: client-go `KVStore` calls and the
   sync-over-async glue. Step 1: copr and txn hold client-go's `KvStore`
   (which already owns its `StoreRuntime`); step 2 (with R3): the runtime glue.
+  Found 2026-12-01: client-rust's `StoreRuntime` holds PD, the safe point and
+  the cluster id but no tokio runtime, so copr / txn's `block_on` (10 sites)
+  and `runtime()` (3) still need the one `TikvStore` carries; step 1 cannot
+  drop `TikvStore` from them before the sync-over-async glue has a home.
+  B2.3 therefore rides with R3-5 (one client context, whose calls the
+  blocking callers wait on).
 - [x] B3 (2026-11-30) `key.go` once (674badd1622: meta prefix scans end at
   Go's `PrefixNext`); `KvError` deleted: `pkg/kv/error.go`'s values are the
   generated terrors, its functions (`IsTxnRetryableError`, `IsErrNotFound`,
@@ -160,6 +166,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   before it builds the plan, so the snapshot defers its fetch to its first
   read and `advise_keep_for_update_ts` cancels it. Moving the advice ahead
   of the snapshot binding lets the provider fetch at creation, as Go.
+  Lighter route kept for (c): the advice already runs where Go's does
+  (before the executor build); only the binding is early. So the deferred
+  snapshot keeps its laziness but asks the provider (Go `getForUpdateTs`,
+  a source the provider installs) at its first read; the `RRPlanAdvisor`
+  sets the provider's `optimizeForNotFetchingLatestTS` instead of the
+  snapshot's `advise_keep_for_update_ts`; `fetch_for_update_ts` and
+  `advance_on_first_read` go.
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710

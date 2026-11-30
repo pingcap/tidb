@@ -9692,7 +9692,8 @@ fn a_parallel_projection_swaps_in_its_last_output_like_go() {
 /// result chunk that `Next` swaps into the parent's: the parallel Projection
 /// under the union fills that chunk, not the parent's. A Go testkit probe
 /// after the same `INSERT ... SELECT` at the default concurrency: the first
-/// child's `Projection_10` 29.6 KB in every run (the second child's racy).
+/// child's `Projection_10` 29.6 KB in every run (the second child's racy;
+/// the first's too, more rarely -- see the assertion).
 #[test]
 fn a_union_pulls_each_child_into_its_workers_chunk_like_go() {
     let mut session = Session::new();
@@ -9712,7 +9713,18 @@ fn a_union_pulls_each_child_into_its_workers_chunk_like_go() {
         .iter()
         .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == "Projection_10")
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!(projection[7], "29.6 KB", "{rows:?}");
+    // Go's peak is itself interleaving-dependent: `parallelExecute`'s swap
+    // charge (`projection.go:250`), the fetcher's input charge and final
+    // release (`:412`, `:415`) and the workers' output charges race on one
+    // tracker. Go's probe always saw the first interleaving (29.6 KB); the
+    // other -- the swap charged before the fetcher's final release, which a
+    // delay before that release forces -- peaks at 31.3 KB (seen once in a
+    // gate, 1 run in 16 under 16 parallel copies). Either is Go's answer;
+    // any other value is a charging bug.
+    assert!(
+        matches!(projection[7].as_str(), "29.6 KB" | "31.3 KB"),
+        "{rows:?}"
+    );
     let answer = row_text(session.run(union));
     assert_eq!(answer.len(), 250);
     assert_eq!(answer.iter().filter(|row| row[2] == "x").count(), 50);
