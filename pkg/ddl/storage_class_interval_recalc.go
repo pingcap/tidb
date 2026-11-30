@@ -161,10 +161,10 @@ func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
 func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 	defer r.forgetPendingJobs()
 	var lastRound time.Time
-	// loggedDisabled makes the disabled log appear once each time the period
-	// becomes zero, and once when a new owner starts with a zero period. The loop
-	// runs one round at a time, so the log never comes before a round that was
-	// running when the period changed; the downgrade procedure waits for it.
+	// loggedDisabled makes the disabled log appear once each time the loop sees
+	// the period become zero, and once when a new owner starts with a zero
+	// period. The loop runs one round at a time, so the log never comes before a
+	// round that was running when the period changed.
 	loggedDisabled := false
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -212,6 +212,9 @@ func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
 	}
 	r.forgetFinishedJobs()
 	now := storageClassIntervalNow()
+	// The downgrade procedure treats the owner as idle when its latest
+	// recalculation line is the disabled one, so every round logs its start.
+	logutil.DDLLogger().Info("storage class interval recalculation round started", zap.Time("now", now))
 	var tables, submitted, failed int
 	defer func() {
 		logutil.DDLLogger().Info("storage class interval recalculation round finished",
