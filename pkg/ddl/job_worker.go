@@ -780,8 +780,6 @@ func (w *worker) transitOneJobStep(
 			switch job.Type {
 			case model.ActionMViewRefreshOutOfPlaceCutover:
 				w.cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx, job)
-			case model.ActionTruncateTable:
-				cleanupTruncateTableAffinityGroupsAfterCommit(jobCtx, job)
 			case model.ActionAlterTableAffinity:
 				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
 			}

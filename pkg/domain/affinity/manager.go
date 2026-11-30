@@ -79,8 +79,8 @@ func (m *pdManager) DeleteAffinityGroups(ctx context.Context, ids []string) erro
 	}
 	err := m.Client.BatchDeleteAffinityGroups(ctx, ids, true)
 	// PD ignores missing group IDs for a forced batch delete. Older PD
-	// versions without the affinity endpoint return 404.
-	if isPDHTTPStatusError(err, http.StatusNotFound) {
+	// versions without the affinity endpoint return unsupported status codes.
+	if IsUnsupportedError(err) {
 		return nil
 	}
 	return err

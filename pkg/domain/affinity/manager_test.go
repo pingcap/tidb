@@ -592,3 +592,44 @@ func TestCreateGroupsIfNotExistsNilContextForwardsNonNil(t *testing.T) {
 	require.NoError(t, CreateGroupsIfNotExists(nil, groups))
 	client.AssertExpectations(t)
 }
+
+func TestPDWithoutAffinityAPI(t *testing.T) {
+	ctx := context.Background()
+	client := &mockPDClient{}
+	mgr := &pdManager{Client: client}
+	notFound := pdStatusErr(http.StatusNotFound)
+
+	// Creation fails with the 404, which callers classify as unsupported.
+	groups := map[string][]pdhttp.AffinityGroupKeyRange{
+		"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
+	}
+	client.On("CreateAffinityGroups", mock.Anything, groups, 1).Return(nil, notFound).Once()
+	err := mgr.CreateAffinityGroupsIfNotExists(ctx, groups)
+	require.ErrorIs(t, err, notFound)
+	require.True(t, IsUnsupportedError(err))
+
+	// Point and multi-batch reads (used by SHOW AFFINITY) return empty map without error.
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, notFound).Once()
+	client.On("GetAllAffinityGroups", mock.Anything).Return(nil, notFound).Once()
+	got, err := mgr.GetAffinityGroups(ctx, []string{"g1"})
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	manyIDs := make([]string, maxAffinityGroupIDsCount+1)
+	for i := range manyIDs {
+		manyIDs[i] = fmt.Sprintf("g%03d", i)
+	}
+	client.On("GetAffinityGroups", mock.Anything, manyIDs[:maxAffinityGroupIDsCount]).Return(nil, notFound).Once()
+	client.On("GetAllAffinityGroups", mock.Anything).Return(nil, notFound).Once()
+	got, err = mgr.GetAffinityGroups(ctx, manyIDs)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	// Forced delete on unsupported older-PD status codes is an idempotent no-op.
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		client.On("BatchDeleteAffinityGroups", mock.Anything, []string{"g1"}, true).Return(pdStatusErr(code)).Once()
+		require.NoError(t, mgr.DeleteAffinityGroups(ctx, []string{"g1"}))
+	}
+
+	client.AssertExpectations(t)
+}

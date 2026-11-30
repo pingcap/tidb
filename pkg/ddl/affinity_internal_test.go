@@ -16,17 +16,32 @@ package ddl
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain/affinity"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
+	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
 )
 
+type mockStoreWithCodec struct {
+	kv.Storage
+	codec tikv.Codec
+}
+
+func (m *mockStoreWithCodec) GetCodec() tikv.Codec {
+	return m.codec
+}
+
 type contextAffinityPDClient struct {
 	pdhttp.Client
-	calls int
+	calls       int
+	hasDeadline bool
 }
 
 func (c *contextAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context, _ []string, _ bool) error {
@@ -34,29 +49,137 @@ func (c *contextAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context,
 	if _, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://pd/affinity-groups", nil); err != nil {
 		return err
 	}
+	_, c.hasDeadline = ctx.Deadline()
 	return ctx.Err()
 }
 
-func TestAffinityBatchDeleteStepContext(t *testing.T) {
+func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "nil_step", true: "cancelled_step"}[cancelled], func(t *testing.T) {
+		t.Run(map[bool]string{false: "active_ctx", true: "cancelled_ctx"}[cancelled], func(t *testing.T) {
 			cli := &contextAffinityPDClient{}
 			affinity.InitManager(cli)
 			t.Cleanup(func() { affinity.InitManager(nil) })
-			jobCtx := &jobContext{ctx: context.Background()}
+			ctx, cancel := context.WithCancel(context.Background())
 			if cancelled {
-				ctx, cancel := context.WithCancel(context.Background())
 				cancel()
-				jobCtx.stepCtx = ctx
+			} else {
+				defer cancel()
 			}
-			err := batchDeleteTableAffinityGroups(jobCtx, map[string]struct{}{"g1": {}})
+			jobCtx := &jobContext{ctx: ctx, store: &mockStoreWithCodec{}}
+			tblInfo := &model.TableInfo{
+				ID:       10,
+				Name:     ast.NewCIStr("t"),
+				Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable},
+			}
+			err := deleteTableAffinityGroupsWithTimeout(jobCtx, tblInfo, nil)
 			if cancelled {
 				require.ErrorIs(t, err, context.Canceled)
 				require.Zero(t, cli.calls)
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, 1, cli.calls)
+				require.True(t, cli.hasDeadline)
 			}
 		})
+	}
+}
+
+type recordingDelRangeWrapper struct {
+	batches int
+	params  []any
+}
+
+func (*recordingDelRangeWrapper) UpdateTSOForJob() error                { return nil }
+func (w *recordingDelRangeWrapper) PrepareParamsList(sz int)            { w.params = make([]any, 0, sz) }
+func (*recordingDelRangeWrapper) RewriteTableID(id int64) (int64, bool) { return id, true }
+func (w *recordingDelRangeWrapper) AppendParamsList(jobID, elemID int64, startKey, endKey string) {
+	w.params = append(w.params, jobID, elemID, startKey, endKey, uint64(100))
+}
+func (w *recordingDelRangeWrapper) ConsumeDeleteRange(_ context.Context, _ string) error {
+	w.batches++
+	return nil
+}
+
+func TestAddDelRangeJobInternalV1TruncatePartition(t *testing.T) {
+	job := &model.Job{
+		ID:      777,
+		Version: model.JobVersion1,
+		Type:    model.ActionTruncateTablePartition,
+		State:   model.JobStateDone,
+	}
+	job.FillFinishedArgs(&model.TruncateTableArgs{
+		OldPartitionIDs:        []int64{101, 102},
+		NewPartitionIDs:        []int64{201, 202},
+		AffinityGroupsPrepared: true,
+		OldAffinityGroupIDs:    []string{"_tidb_pt_100_p101", "_tidb_pt_100_p102"},
+	})
+	raw, err := job.Encode(true)
+	require.NoError(t, err)
+
+	decoded := &model.Job{}
+	require.NoError(t, decoded.Decode(raw))
+
+	// Both GetTruncateTableArgs and AddDelRangeJobInternal must decode the V1
+	// finished payload cleanly and register the delete-range batch for both old partitions.
+	trArgs, err := model.GetTruncateTableArgs(decoded)
+	require.NoError(t, err)
+	require.Equal(t, []int64{101, 102}, trArgs.OldPartitionIDs)
+	require.True(t, trArgs.AffinityGroupsPrepared)
+	require.Equal(t, []string{"_tidb_pt_100_p101", "_tidb_pt_100_p102"}, trArgs.OldAffinityGroupIDs)
+
+	wrapper := &recordingDelRangeWrapper{}
+	require.NoError(t, AddDelRangeJobInternal(context.Background(), wrapper, decoded))
+	require.Equal(t, 1, wrapper.batches)
+	require.Len(t, wrapper.params, 2*5)
+}
+
+func TestBoundOldAffinityGroupIDsLargeDropSchema(t *testing.T) {
+	const (
+		tables     = 1024
+		partitions = 256
+		totalIDs   = tables * (partitions + 1)
+		sixMiB     = 6 * 1024 * 1024
+	)
+	allDroppedTableIDs := make([]int64, 0, totalIDs)
+	allGroupIDs := make([]string, 0, tables*partitions)
+	nextID := int64(10000)
+	for range tables {
+		tid := nextID
+		nextID++
+		allDroppedTableIDs = append(allDroppedTableIDs, tid)
+		for range partitions {
+			pid := nextID
+			nextID++
+			allDroppedTableIDs = append(allDroppedTableIDs, pid)
+			allGroupIDs = append(allGroupIDs, fmt.Sprintf("_tidb_pt_%d_p%d", tid, pid))
+		}
+	}
+
+	for _, ver := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
+		job := &model.Job{
+			ID:         99999,
+			Version:    ver,
+			Type:       model.ActionDropSchema,
+			SchemaID:   42,
+			SchemaName: "db_large_aff",
+			State:      model.JobStateDone,
+		}
+		args := &model.DropSchemaArgs{AllDroppedTableIDs: allDroppedTableIDs}
+		job.FillFinishedArgs(args)
+		args.OldAffinityGroupIDs = boundOldAffinityGroupIDsForJob(job, allGroupIDs)
+		job.FillFinishedArgs(args)
+
+		encoded, err := job.Encode(true)
+		require.NoError(t, err)
+		require.NotEmpty(t, args.OldAffinityGroupIDs)
+		require.Less(t, len(args.OldAffinityGroupIDs), len(allGroupIDs))
+		require.Less(t, len(encoded), 3*1024*1024, "version=%v encoded job (%d bytes) must stay well below 6 MiB (%d)", ver, len(encoded), sixMiB)
+
+		var decoded model.Job
+		require.NoError(t, decoded.Decode(encoded))
+		decodedArgs, err := model.GetFinishedDropSchemaArgs(&decoded)
+		require.NoError(t, err)
+		require.Len(t, decodedArgs.AllDroppedTableIDs, totalIDs)
+		require.Equal(t, args.OldAffinityGroupIDs, decodedArgs.OldAffinityGroupIDs)
 	}
 }

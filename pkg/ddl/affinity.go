@@ -17,21 +17,35 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
 
-const affinityCleanupTimeout = 10 * time.Second
+const (
+	affinityCleanupTimeout = 10 * time.Second
+
+	// Bound OldAffinityGroupIDs persisted in a single DDL job row so large
+	// operations such as DROP DATABASE cannot exceed kv.TxnEntrySizeLimit
+	// (kv:8025).
+	maxPersistedAffinityGroupIDs   = 1024
+	maxPersistedAffinityGroupBytes = 32 * 1024
+	ddlJobRowBaseOverheadBytes     = 1024
+	ddlJobEntrySafetyMarginBytes   = 1024
+	ddlJobAffinityJSONEnvelope     = 64
+)
 
 // GetTableAffinityGroupID returns the affinity group ID for a table, including
 // the keyspace ID when the table uses a NextGen keyspace codec.
@@ -152,15 +166,21 @@ func createTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo,
 	return nil
 }
 
-// deleteTableAffinityGroupsInPD deletes affinity groups for a table in PD.
-// This is a best-effort cleanup operation. Failures are logged but the operation continues.
-// TODO: add gc for unused affinity groups, which is similar to the placement rules.
-func deleteTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
-	ctx := jobCtx.stepCtx
-	if ctx == nil {
-		ctx = jobCtx.ctx
+// collectOldAffinityGroupIDsForGC returns a sorted slice of retired affinity
+// group IDs for tblInfo (or nil if tblInfo has no affinity configured).
+func collectOldAffinityGroupIDsForGC(codec tikv.Codec, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) []string {
+	if tblInfo == nil || tblInfo.Affinity == nil {
+		return nil
 	}
-	return deleteTableAffinityGroups(ctx, jobCtx.store.GetCodec(), tblInfo, partitionDefs)
+	groups, err := buildAffinityGroupDefinitions(codec, tblInfo, partitionDefs)
+	if err != nil {
+		logutil.DDLLogger().Warn("failed to collect affinity group IDs for GC",
+			zap.Error(err), zap.Int64("tableID", tblInfo.ID))
+		return nil
+	}
+	ids := collectAffinityGroupIDs(groups)
+	slices.Sort(ids)
+	return ids
 }
 
 func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
@@ -188,41 +208,117 @@ func partitionDefinitionsFromIDs(ids []int64) []model.PartitionDefinition {
 	return definitions
 }
 
-// collectTableAffinityGroupIDs adds the affinity group IDs of a table to groupIDs.
-func collectTableAffinityGroupIDs(
+// collectTableAffinityGroupIDsCapped adds the affinity group IDs of a table to
+// groupIDs up to limit entries. It returns truncated=true when any group ID was
+// omitted due to limit.
+func collectTableAffinityGroupIDsCapped(
 	codec tikv.Codec,
 	tblInfo *model.TableInfo,
 	groupIDs map[string]struct{},
-) error {
+	limit int,
+) (bool, error) {
+	if tblInfo == nil || tblInfo.Affinity == nil {
+		return false, nil
+	}
+	if limit > 0 && len(groupIDs) >= limit {
+		return true, nil
+	}
 	groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)
 	if err != nil {
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
-	for id := range groups {
+	if limit <= 0 || len(groupIDs)+len(groups) <= limit {
+		for id := range groups {
+			groupIDs[id] = struct{}{}
+		}
+		return false, nil
+	}
+	ids := collectAffinityGroupIDs(groups)
+	slices.Sort(ids)
+	truncated := false
+	for _, id := range ids {
+		if _, exists := groupIDs[id]; exists {
+			continue
+		}
+		if len(groupIDs) >= limit {
+			truncated = true
+			break
+		}
 		groupIDs[id] = struct{}{}
 	}
-	return nil
+	return truncated, nil
 }
 
-// batchDeleteTableAffinityGroups deletes affinity groups for multiple tables in PD.
-// This is used for DROP DATABASE to clean up all table affinity groups at once.
-// Returns error to let the caller decide whether to continue or fail.
-func batchDeleteTableAffinityGroups(jobCtx *jobContext, groupIDs map[string]struct{}) error {
+func effectiveTxnEntrySizeLimit() uint64 {
+	limit := kv.TxnEntrySizeLimit.Load()
+	if varLimit := vardef.TxnEntrySizeLimit.Load(); varLimit > 0 && (limit == 0 || varLimit < limit) {
+		limit = varLimit
+	}
+	return limit
+}
+
+func truncateAffinityGroupIDs(groupIDs []string, maxCount, maxBytes int) []string {
+	if len(groupIDs) == 0 || maxCount <= 0 || maxBytes <= 0 {
+		return nil
+	}
+	usedBytes := 0
+	keep := 0
+	for _, id := range groupIDs {
+		if keep >= maxCount {
+			break
+		}
+		// Each ASCII group ID encodes in JSON as `"id",` (len(id) + 3 bytes).
+		elemBytes := len(id) + 3
+		if usedBytes+elemBytes > maxBytes {
+			break
+		}
+		usedBytes += elemBytes
+		keep++
+	}
+	if keep == 0 {
+		return nil
+	}
+	return groupIDs[:keep]
+}
+
+// boundOldAffinityGroupIDsForJob returns a prefix of groupIDs that fits safely
+// within both the static cap and the remaining KV entry-size headroom for job.
+// Callers must pass job after populating its finished/base args with
+// OldAffinityGroupIDs left empty so the base encoded size is measured accurately.
+func boundOldAffinityGroupIDsForJob(job *model.Job, groupIDs []string) []string {
 	if len(groupIDs) == 0 {
 		return nil
 	}
+	entryLimit := effectiveTxnEntrySizeLimit()
+	if job == nil || entryLimit == 0 {
+		return truncateAffinityGroupIDs(groupIDs, maxPersistedAffinityGroupIDs, maxPersistedAffinityGroupBytes)
+	}
 
-	ctx := jobCtx.stepCtx
-	if ctx == nil {
-		ctx = jobCtx.ctx
+	origRawArgs := job.RawArgs
+	baseBytes, err := job.Encode(true)
+	job.RawArgs = origRawArgs
+	if err != nil {
+		return truncateAffinityGroupIDs(groupIDs, maxPersistedAffinityGroupIDs, maxPersistedAffinityGroupBytes)
+	}
+	rowOverhead := uint64(ddlJobRowBaseOverheadBytes + ddlJobAffinityJSONEnvelope + len(job.SchemaName) + len(job.TableName))
+	used := uint64(len(baseBytes)) + rowOverhead
+	if entryLimit <= used+ddlJobEntrySafetyMarginBytes {
+		return nil
+	}
+	budget := min(entryLimit-used-ddlJobEntrySafetyMarginBytes, uint64(maxPersistedAffinityGroupBytes))
+	return truncateAffinityGroupIDs(groupIDs, maxPersistedAffinityGroupIDs, int(budget))
+}
+
+func sortedAffinityGroupIDs(groupIDs map[string]struct{}) []string {
+	if len(groupIDs) == 0 {
+		return nil
 	}
 	ids := make([]string, 0, len(groupIDs))
 	for id := range groupIDs {
 		ids = append(ids, id)
 	}
-
-	logutil.DDLLogger().Info("deleting affinity groups for batch tables", zap.Strings("groupIDs", ids))
-	return affinity.DeleteGroupsWithRetry(ctx, ids)
+	slices.Sort(ids)
+	return ids
 }
 
 // BuildAffinityGroupDefinitionsForTest is exported for testing.

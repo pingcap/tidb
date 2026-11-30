@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -906,6 +907,9 @@ func (w *GCWorker) deleteRanges(
 	}
 	// Cache table ids on which placement rules have been GC-ed, to avoid redundantly GC the same table id multiple times.
 	var gcPlacementRuleCache sync.Map
+	// Cache per-job affinity GC state so concurrent ranges of a multi-range job
+	// (such as DROP DATABASE) query and delete the job's affinity groups once.
+	var gcAffinityJobCache sync.Map
 
 	logutil.Logger(ctx).Info("start delete ranges", zap.String("category", "gc worker"),
 		zap.String("uuid", w.uuid),
@@ -956,6 +960,14 @@ func (w *GCWorker) deleteRanges(
 		// We only delete rules, so concurrently updating rules should not return errors.
 		if err := w.doGCLabelRules(r); err != nil {
 			logutil.Logger(ctx).Error("gc label rules failed on range", zap.String("category", "gc worker"),
+				zap.String("uuid", w.uuid),
+				zap.Int64("jobID", r.JobID),
+				zap.Int64("elementID", r.ElementID),
+				zap.Error(err))
+			return
+		}
+		if err := w.doGCAffinityGroups(ctx, se, r, &gcAffinityJobCache); err != nil {
+			logutil.Logger(ctx).Warn("gc affinity groups failed on range", zap.String("category", "gc worker"),
 				zap.String("uuid", w.uuid),
 				zap.Int64("jobID", r.JobID),
 				zap.Int64("elementID", r.ElementID),
@@ -1929,6 +1941,122 @@ func (w *GCWorker) doGCLabelRules(dr util.DelRangeTask) (err error) {
 		err = infosync.UpdateLabelRules(context.TODO(), patch)
 	}
 	return
+}
+
+const maxGCAffinityGroupBatchSize = 100
+
+type gcAffinityJobState struct {
+	mu    sync.Mutex
+	tried bool
+	err   error
+}
+
+func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session, dr util.DelRangeTask, gcAffinityJobCache *sync.Map) (retErr error) {
+	var state *gcAffinityJobState
+	if gcAffinityJobCache != nil {
+		v, _ := gcAffinityJobCache.LoadOrStore(dr.JobID, &gcAffinityJobState{})
+		state = v.(*gcAffinityJobState)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.tried {
+			return state.err
+		}
+		defer func() {
+			state.tried = true
+			state.err = retErr
+		}()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var historyJob *model.Job
+	failpoint.InjectCall("mockGCAffinityHistoryJob", dr.JobID, &historyJob)
+	if historyJob == nil {
+		var skipForLegacyMock bool
+		failpoint.Inject("mockHistoryJobForGC", func() {
+			skipForLegacyMock = true
+		})
+		failpoint.Inject("mockHistoryJob", func() {
+			skipForLegacyMock = true
+		})
+		if skipForLegacyMock {
+			return nil
+		}
+		ownSession := false
+		if se == nil {
+			se = createSession(w.store)
+			ownSession = true
+		}
+		var err error
+		historyJob, err = ddl.GetHistoryJobByID(se, dr.JobID)
+		if ownSession {
+			se.Close()
+		}
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if historyJob == nil {
+			return dbterror.ErrDDLJobNotFound.GenWithStackByArgs(dr.JobID)
+		}
+	}
+
+	var groupIDs []string
+	switch historyJob.Type {
+	case model.ActionDropTable, model.ActionDropMaterializedView,
+		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
+		args, err := model.GetFinishedDropTableArgs(historyJob)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		groupIDs = args.OldAffinityGroupIDs
+	case model.ActionDropSchema:
+		args, err := model.GetFinishedDropSchemaArgs(historyJob)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		groupIDs = args.OldAffinityGroupIDs
+	case model.ActionTruncateTable, model.ActionTruncateTablePartition:
+		args, err := model.GetFinishedTruncateTableArgs(historyJob)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		groupIDs = args.OldAffinityGroupIDs
+	case model.ActionMViewRefreshOutOfPlaceCutover:
+		if !historyJob.IsCancelled() && !historyJob.IsRollbackDone() && !historyJob.IsRollingback() {
+			args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(historyJob)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			groupIDs = args.OldAffinityGroupIDs
+			if len(groupIDs) == 0 && args.OldMViewHasAffinity && args.OldMViewID != 0 {
+				// Jobs committed by #73720 before GC-based affinity cleanup only record
+				// OldMViewHasAffinity (V1 slot 12) without OldAffinityGroupIDs. Derive
+				// the retired MV group ID in the current keyspace so GC retries cleanup.
+				groupIDs = []string{ddl.GetTableAffinityGroupID(w.store.GetCodec(), args.OldMViewID)}
+			}
+		}
+	}
+
+	if len(groupIDs) == 0 {
+		return nil
+	}
+
+	for i := 0; i < len(groupIDs); i += maxGCAffinityGroupBatchSize {
+		end := min(i+maxGCAffinityGroupBatchSize, len(groupIDs))
+		if err := affinity.DeleteGroups(ctx, groupIDs[i:end]); err != nil {
+			if affinity.IsUnsupportedError(err) {
+				logutil.Logger(ctx).Info("skip gc affinity groups because PD does not support affinity API",
+					zap.String("category", "gc worker"),
+					zap.Int64("jobID", dr.JobID),
+					zap.Error(err))
+				return nil
+			}
+			return errors.Trace(err)
+		}
+	}
+
+	return nil
 }
 
 func getGCRules(ids []int64, rules map[string]*label.Rule) []string {
