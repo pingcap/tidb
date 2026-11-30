@@ -17,14 +17,19 @@ package driver
 import (
 	"errors"
 	"sync"
+
+	"github.com/pingcap/tidb/pkg/util"
 )
 
 var errStorePoolClosed = errors.New("store pool is closed")
 
 type storePool struct {
-	sem       chan struct{}
-	closeCh   chan struct{}
-	closeOnce sync.Once
+	sem     chan struct{}
+	closeCh chan struct{}
+	wg      util.WaitGroupWrapper
+
+	mu     sync.RWMutex
+	closed bool
 }
 
 func newStorePool(concurrency int) *storePool {
@@ -41,11 +46,6 @@ func (p *storePool) Run(fn func()) error {
 	if fn == nil {
 		return nil
 	}
-	select {
-	case <-p.closeCh:
-		return errStorePoolClosed
-	default:
-	}
 
 	select {
 	case p.sem <- struct{}{}:
@@ -53,22 +53,28 @@ func (p *storePool) Run(fn func()) error {
 		return errStorePoolClosed
 	}
 
-	select {
-	case <-p.closeCh:
+	// Hold RLock while checking closed and adding to wg so Close cannot call
+	// wg.Wait concurrently with wg.Add.
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
 		<-p.sem
 		return errStorePoolClosed
-	default:
 	}
-
-	go func() {
+	p.wg.RunWithLog(func() {
 		defer func() { <-p.sem }()
 		fn()
-	}()
+	})
+	p.mu.RUnlock()
 	return nil
 }
 
 func (p *storePool) Close() {
-	p.closeOnce.Do(func() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
 		close(p.closeCh)
-	})
+	}
+	p.mu.Unlock()
+	p.wg.Wait()
 }
