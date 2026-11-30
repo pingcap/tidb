@@ -16,6 +16,8 @@ nextgen = ["tidb-config/nextgen"]
 [dependencies]
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }

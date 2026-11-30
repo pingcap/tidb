@@ -69,6 +69,8 @@ struct Cancellation {
     err: Option<(CtxError, Option<Cause>)>,
     done: Option<Done>,
     children: HashMap<usize, Weak<Inner>>,
+    // Async `<-ctx.Done()` waiters, woken on cancellation.
+    wakers: Vec<std::task::Waker>,
     timer: Option<Instant>,
 }
 
@@ -85,12 +87,11 @@ impl Inner {
 
     fn detach(&self) {
         if let Some(parent) = &self.parent {
-            parent
+            let mut state = parent
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .children
-                .remove(&self.id());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.children.remove(&self.id());
         }
     }
 
@@ -108,6 +109,9 @@ impl Inner {
             state.err = Some((reason, cause.clone()));
             if let Some(done) = &mut state.done {
                 done.tx.take();
+            }
+            for waker in state.wakers.drain(..) {
+                waker.wake();
             }
             (std::mem::take(&mut state.children), state.timer.take())
         };
@@ -174,6 +178,32 @@ pub struct Context {
 impl std::fmt::Debug for Context {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Context").field("err", &self.err()).finish()
+    }
+}
+
+/// [`Context::done_async`]'s future.
+pub struct DoneFuture {
+    inner: Option<Arc<Inner>>,
+}
+
+impl std::future::Future for DoneFuture {
+    type Output = ();
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let Some(inner) = &self.inner else {
+            return std::task::Poll::Pending;
+        };
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.err.is_some() {
+            return std::task::Poll::Ready(());
+        }
+        if !state.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+            state.wakers.push(cx.waker().clone());
+        }
+        std::task::Poll::Pending
     }
 }
 
@@ -301,6 +331,12 @@ impl Context {
         (ctx, CancelFunc { inner })
     }
 
+    /// Go `ctx.Deadline()`: when the context will be cancelled for its
+    /// deadline (its own or an ancestor's), `None` when it has none.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.inner.as_ref().and_then(|inner| inner.deadline)
+    }
+
     /// Go `ctx.Done()`: a channel that disconnects once the context ends.
     /// `context.Background()`'s never does.
     pub fn done(&self) -> Receiver<()> {
@@ -308,6 +344,12 @@ impl Context {
             Some(inner) => inner.done(),
             None => crossbeam_channel::never(),
         }
+    }
+
+    /// Go `<-ctx.Done()` in async code: resolves once the context ends;
+    /// `Background()`'s never does.
+    pub fn done_async(&self) -> DoneFuture {
+        DoneFuture { inner: self.inner.clone() }
     }
 
     /// Go `ctx.Err()`.
@@ -358,6 +400,39 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Async `<-ctx.Done()`: pending while the context lives, ready once
+    /// it is cancelled or its deadline passes.
+    #[test]
+    fn done_async_resolves_on_cancel_and_deadline() {
+        fn block_on(future: impl std::future::Future<Output = ()>) {
+            struct Unpark(std::thread::Thread);
+            impl std::task::Wake for Unpark {
+                fn wake(self: Arc<Self>) {
+                    self.0.unpark();
+                }
+            }
+            let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut future = std::pin::pin!(future);
+            while future.as_mut().poll(&mut cx).is_pending() {
+                std::thread::park();
+            }
+        }
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let waiter = std::thread::spawn({
+            let ctx = ctx.clone();
+            move || block_on(ctx.done_async())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished());
+        cancel.cancel();
+        waiter.join().unwrap();
+
+        let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(20));
+        block_on(ctx.done_async());
+        assert_eq!(ctx.err(), Some(CtxError::DeadlineExceeded));
+    }
 
     /// Go `context.WithValue`: a value reaches every context derived from
     /// it, the nearest one wins, and cancellation is the parent's.

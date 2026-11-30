@@ -133,7 +133,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             None => Arc::new(tidb_ddl_serverstate::MemSyncer::new()),
         };
         server_state
-            .get_global_state(&tidb_timeutil::SleepContext::background())
+            .get_global_state(&tidb_gocontext::Context::background())
             .map_err(|error| error.to_string())?;
         let timeout = Duration::from_secs(3); // Go Loader.LoadWithTS's TiKVClientReadTimeout.
         let transaction_timeout = tikv_client::tikv::READ_TIMEOUT_SHORT; // Go client.ReadTimeoutShort.

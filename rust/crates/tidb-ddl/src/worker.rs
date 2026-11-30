@@ -37,7 +37,7 @@ use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_ddl_serverstate::{EtcdSyncer, MemSyncer, Syncer};
-use tidb_timeutil::SleepContext;
+use tidb_gocontext::Context as GoContext;
 use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, InfoCache};
 use crate::cluster_ddl::{CheckConstraintValidation, ExchangePartitionValidation};
 use tidb_ddl_build::plan_error::DdlPlanError;
@@ -1091,7 +1091,7 @@ where
     schema_sync: Arc<ClusterSchemaSync<S>>,
     wake: Arc<(Mutex<u64>, Condvar)>,
     server_state: Arc<dyn Syncer>,
-    server_state_context: SleepContext,
+    server_state_context: GoContext,
     min_job_id_refresher: Arc<MinJobIdRefresher>,
     owner: Mutex<Option<Arc<dyn tidb_owner::Manager>>>,
     worker: Mutex<Option<SchedulerWorker>>,
@@ -1142,7 +1142,7 @@ where
 
     fn refresh_server_state(
         server_state: &dyn Syncer,
-        context: &SleepContext,
+        context: &GoContext,
         owner: &dyn tidb_owner::Manager,
     ) {
         match server_state.get_global_state(context) {
@@ -1173,7 +1173,7 @@ where
         schema_sync: Arc<ClusterSchemaSync<S>>,
         wake: Arc<(Mutex<u64>, Condvar)>,
         server_state: Arc<dyn Syncer>,
-        server_state_context: SleepContext,
+        server_state_context: GoContext,
         min_job_id_refresher: Arc<MinJobIdRefresher>,
         owner: Arc<dyn tidb_owner::Manager>,
         stop: Arc<AtomicBool>,
@@ -1575,7 +1575,9 @@ where
     /// `getOwnerManager`), whose session outlives this DDL.
     owner_is_global: bool,
     server_state: Arc<dyn Syncer>,
-    server_state_context: SleepContext,
+    server_state_context: GoContext,
+    /// Go `ddl.cancel` of the context the state syncer runs under.
+    server_state_cancel: tidb_gocontext::CancelFunc,
     min_job_id_refresher: Arc<MinJobIdRefresher>,
     min_job_id_stop: Sender<()>,
     min_job_id_worker: Mutex<Option<JoinHandle<()>>>,
@@ -1719,7 +1721,7 @@ where
         } else {
             None
         };
-        let server_state_context = SleepContext::background();
+        let (server_state_context, server_state_cancel) = GoContext::with_cancel(&GoContext::background());
         let server_state: Arc<dyn Syncer> = match notifier.as_ref() {
             Some(etcd) => Arc::new(EtcdSyncer::new(
                 Arc::clone(etcd),
@@ -1833,6 +1835,7 @@ where
             owner_is_global: global_owner.is_some(),
             server_state,
             server_state_context,
+            server_state_cancel,
             min_job_id_refresher,
             min_job_id_stop,
             min_job_id_worker: Mutex::new(Some(min_job_id_worker)),
@@ -3623,10 +3626,8 @@ where
         let Some(syncer) = self.schema_version_syncer.as_ref() else {
             return Ok(());
         };
-        let context = tidb_schemaver::Context::with_timeout(
-            &tidb_schemaver::Context::background(),
-            self.timeout,
-        );
+        let (context, _cancel) =
+            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout);
         syncer
             .wait_version_synced(&context, ddl_job_id, version, false)
             .map(|_summary| ())
@@ -3657,7 +3658,7 @@ where
     /// closes), the job scheduler stops and the delete-range emulator clears.
     /// A second call finds every worker already taken.
     fn stop(&self) {
-        self.server_state_context.cancel();
+        self.server_state_cancel.cancel();
         let _ = self.min_job_id_stop.send(());
         if let Some(worker) = take_slot(&self.min_job_id_worker) {
             let _ = worker.join();

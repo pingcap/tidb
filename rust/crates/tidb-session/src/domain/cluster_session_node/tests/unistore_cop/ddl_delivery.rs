@@ -224,7 +224,7 @@ fn test_upgrading_related_job_state() {
                 if job.state == state {
                     hook_syncer
                         .update_global_state(
-                            &tidb_timeutil::SleepContext::background(),
+                            &tidb_gocontext::Context::background(),
                             &tidb_ddl_serverstate::StateInfo {
                                 state: tidb_ddl_serverstate::STATE_UPGRADING.to_owned(),
                             },
@@ -247,7 +247,7 @@ fn test_upgrading_related_job_state() {
         );
         syncer
             .update_global_state(
-                &tidb_timeutil::SleepContext::background(),
+                &tidb_gocontext::Context::background(),
                 &tidb_ddl_serverstate::StateInfo {
                     state: tidb_ddl_serverstate::STATE_NORMAL_RUNNING.to_owned(),
                 },

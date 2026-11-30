@@ -110,7 +110,7 @@ impl<S: StoreClient> DdlClient<S> {
             return Err(error.to_string());
         }
         self.server_state
-            .get_global_state(&tidb_timeutil::SleepContext::background())
+            .get_global_state(&tidb_gocontext::Context::background())
             .map_err(|error| error.to_string())?;
         if let Some(error) = ctx.err() {
             return Err(error.to_string());

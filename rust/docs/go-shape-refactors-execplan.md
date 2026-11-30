@@ -226,6 +226,28 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 
 ### D. Continuous
 
+- [x] R3-1 (2026-12-01): `tidb_timeutil::SleepContext` / `SleepError`
+  go; `timeutil.Sleep` takes `tidb_gocontext::Context` (Go's
+  `select` on the timer and `ctx.Done()`), and `Context::deadline` is Go's
+  `ctx.Deadline()`. The DDL server-state syncer runs under a
+  `WithCancel` context its `stop` cancels.
+- [x] R3-2 (2026-12-01): `tidb_schemaver::Context` / `CtxError` (a second
+  hand-written context: 2 ms polling sleep, a cancel that did not reach
+  derived contexts) go for `tidb_gocontext`; the schema syncer's owner
+  keeps Go's `CancelFunc`.
+- [ ] R3-3 (recon 2026-12-01) `UnaryCallContext` (236 refs / 42 files),
+  `UnaryCancellation` (48) and `CancelHandle` are Go's `ctx` on the kv
+  path: a deadline, cancellation, and the statement's RPC interceptor —
+  which client-go carries as a `ctx` value
+  (`interceptor.WithRPCInterceptor`, `tikvrpc/interceptor/interceptor.go:207`).
+  Steps: (1) done 2026-12-01: `tidb_gocontext` has an async `Done()`
+  (wakers, no thread per wait); Go's `context.AfterFunc` lands with its
+  first caller in step 3; (2) `UnaryCallContext` becomes `tidb_gocontext::Context`
+  (deadline = `Deadline()`, interceptor = a context value), callers that
+  build one take a `WithTimeout` child; (3) client-rust's `Cancellation`
+  (its own context stand-in, 423 refs, upstream) is derived per call with
+  `AfterFunc(ctx, cancellation.cancel)`, as client-go's `client_async.go:142`
+  bridges its own; `CancelHandle` and `MppContext::check` go.
 - [ ] R3 One `context.Context`: adopt the existing `tidb-gocontext` (do not
   write another) in place of `schemaver::Context`, serverstate
   `SleepContext`, `UnaryCallContext`, `CancelHandle`, `MppContext::check`;

@@ -5901,12 +5901,12 @@ dependencies = [
  "tidb-ddl-logutil",
  "tidb-ddl-util",
  "tidb-failpoint",
+ "tidb-gocontext",
  "tidb-jemalloc",
  "tidb-log",
  "tidb-metrics",
  "tidb-model",
  "tidb-pd-client",
- "tidb-timeutil",
 ]
 
 [[package]]
@@ -10033,10 +10033,12 @@ dependencies = [
  "tidb-domain-serverinfo",
  "tidb-failpoint",
  "tidb-go-strconv",
+ "tidb-gocontext",
  "tidb-hack",
  "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
+ "tidb-timeutil",
  "tidb-vardef",
 ]
 
@@ -11927,6 +11929,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-dbterror",
  "tidb-errno",
+ "tidb-gocontext",
  "tidb-jemalloc",
  "tidb-terror",
  "tracing",

@@ -161,7 +161,7 @@ pub(crate) fn put_kv_to_etcd(
 ) -> Result<(), String> {
     let mut last = None;
     for i in 0..retry_cnt {
-        if let Err(error) = ctx.err() {
+        if let Some(error) = ctx.err() {
             return Err(error.to_string());
         }
 
@@ -202,7 +202,7 @@ pub(crate) fn put_kv_to_etcd_mono(
 ) -> Result<(), String> {
     let mut last = String::new();
     for i in 0..retry_cnt {
-        if let Err(error) = ctx.err() {
+        if let Some(error) = ctx.err() {
             return Err(error.to_string());
         }
         let prev_revision = match etcd.get_with_mod_revision(key) {
@@ -415,7 +415,7 @@ impl Session {
                 let mut slept = Duration::ZERO;
                 let mut failing_for = Duration::ZERO;
                 loop {
-                    if session_ctx.err().is_err() || keepalive_closed.load(Ordering::Acquire) {
+                    if session_ctx.err().is_some() || keepalive_closed.load(Ordering::Acquire) {
                         return;
                     }
                     if slept >= keep_alive {
@@ -556,7 +556,7 @@ impl GlobalVerWatcher {
                                 crate::Recv::Item(Err(_)) | crate::Recv::Closed => return,
                                 crate::Recv::Timeout => {
                                     if stream.stop.load(Ordering::Acquire)
-                                        || watch_ctx.err().is_err()
+                                        || watch_ctx.err().is_some()
                                     {
                                         stream.stop_watching();
                                         return;
@@ -647,7 +647,7 @@ impl EtcdSyncer {
         let log_prefix = format!("[{DDL_PROMPT}] {}", self.self_schema_ver_path);
         let mut last_error = String::new();
         for failed_count in 0..retry_count {
-            if let Err(error) = ctx.err() {
+            if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
             match Session::new(Arc::clone(&self.etcd), ctx, &log_prefix) {
@@ -726,7 +726,7 @@ impl Syncer for EtcdSyncer {
     /// Go `Restart`.
     fn restart(&self, ctx: &Context) -> Result<(), String> {
         let session = self.new_session(ctx, NEW_SESSION_RETRY_UNLIMITED)?;
-        let child_ctx = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
+        let (child_ctx, _cancel) = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
         put_kv_to_etcd(
             &child_ctx,
             self.etcd.as_ref(),
@@ -808,7 +808,7 @@ impl Syncer for EtcdSyncer {
         let mut updated_map: HashMap<String, ()> = HashMap::new();
 
         loop {
-            if let Err(error) = ctx.err() {
+            if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
 
@@ -848,7 +848,7 @@ impl Syncer for EtcdSyncer {
                 let notify_rx = SharedRecv::new(notify_rx);
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
                 loop {
-                    if let Err(error) = ctx.err() {
+                    if let Some(error) = ctx.err() {
                         item.clear_match_fn();
                         return Err(error.to_string());
                     }
@@ -923,7 +923,7 @@ impl Syncer for EtcdSyncer {
                         assumed_server_count: 0,
                     });
                 }
-                let _ = ctx.sleep(CHECK_VERS_INTERVAL);
+                let _ = tidb_timeutil::sleep(ctx, CHECK_VERS_INTERVAL);
                 not_match_ver_cnt += 1;
             }
         }
@@ -934,7 +934,7 @@ impl Syncer for EtcdSyncer {
         loop {
             self.sync_job_schema_ver(ctx);
             ddl_logger().info("schema version sync loop interrupted, retrying...", &[]);
-            if ctx.sleep(Duration::from_secs(1)).is_err() {
+            if tidb_timeutil::sleep(ctx, Duration::from_secs(1)).is_err() {
                 return;
             }
         }
@@ -1012,7 +1012,7 @@ impl EtcdSyncer {
             }
         };
         loop {
-            if ctx.err().is_err() {
+            if ctx.err().is_some() {
                 stream.stop_watching();
                 return;
             }
@@ -1641,10 +1641,10 @@ mod tests {
         let etcd2 = FakeEtcd::default();
         let syncer2 = new_syncer(&etcd2);
         let parent = Context::background();
-        let ctx2 = Context::with_cancel(&parent);
+        let (ctx2, cancel2) = Context::with_cancel(&parent);
         syncer2.init(&ctx2).expect("init must grant a lease");
         let done2 = syncer2.done();
-        ctx2.cancel();
+        cancel2.cancel();
         assert!(
             matches!(
                 done2.recv_timeout(Duration::from_secs(5)),
@@ -1749,7 +1749,7 @@ mod tests {
         let ctx = Context::background();
         etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/1/aa"), "123");
         let syncer = Arc::new(new_syncer(&etcd));
-        let loop_ctx = Context::with_cancel(&ctx);
+        let (loop_ctx, loop_cancel) = Context::with_cancel(&ctx);
         let loop_ctx_for_thread = loop_ctx.clone();
         let loop_handle = {
             let syncer = Arc::clone(&syncer);
@@ -1884,7 +1884,7 @@ mod tests {
             drop(guard);
         }
 
-        loop_ctx.cancel();
+        loop_cancel.cancel();
         loop_handle.join().unwrap();
     }
 
@@ -1901,7 +1901,7 @@ mod tests {
         let syncer = new_syncer(&etcd);
         let ctx = Context::background();
         syncer.init(&ctx).expect("syncer init");
-        let loop_ctx = Context::with_cancel(&ctx);
+        let (loop_ctx, loop_cancel) = Context::with_cancel(&ctx);
         let loop_ctx_for_thread = loop_ctx.clone();
         let loop_syncer = Arc::new(syncer);
         let loop_thread_syncer = Arc::clone(&loop_syncer);
@@ -1913,7 +1913,7 @@ mod tests {
             etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/8/{node}"), "7");
         }
 
-        let wait_ctx = Context::with_timeout(&Context::background(), Duration::from_millis(500));
+        let (wait_ctx, _wait_cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(500));
         let result = loop_syncer
             .wait_version_synced(&wait_ctx, 8, 7, false)
             .expect("the background mirror should satisfy the wait");
@@ -1924,7 +1924,7 @@ mod tests {
                 assumed_server_count: 0,
             }
         );
-        loop_ctx.cancel();
+        loop_cancel.cancel();
         loop_handle.join().expect("schema mirror thread");
         tidb_vardef::set_enable_mdl(false);
     }
@@ -1949,7 +1949,7 @@ mod tests {
 
         let result = syncer
             .wait_version_synced(
-                &Context::with_timeout(&Context::background(), Duration::from_millis(500)),
+                &Context::with_timeout(&Context::background(), Duration::from_millis(500)).0,
                 9,
                 7,
                 false,
@@ -2108,7 +2108,7 @@ mod tests {
         assert_eq!(current_ver.to_string().as_bytes(), event.value.as_slice());
 
         // for CheckAllVersions: nothing has reported 123 yet.
-        let child = Context::with_timeout(&ctx, Duration::from_millis(200));
+        let (child, _child_cancel) = Context::with_timeout(&ctx, Duration::from_millis(200));
         assert!(is_deadline_error(one.wait_version_synced(
             &child,
             0,
@@ -2121,7 +2121,7 @@ mod tests {
         two.update_self_version(&ctx, 0, current_ver).unwrap();
 
         // A spent context fails the write immediately.
-        let tiny = Context::with_timeout(&ctx, Duration::ZERO);
+        let (tiny, _tiny_cancel) = Context::with_timeout(&ctx, Duration::ZERO);
         assert!(two.update_self_version(&tiny, 0, current_ver).is_err());
 
         // for CheckAllVersions after both reported.
@@ -2142,7 +2142,7 @@ mod tests {
             }
         );
 
-        let tiny = Context::with_timeout(&ctx, Duration::ZERO);
+        let (tiny, _tiny_cancel) = Context::with_timeout(&ctx, Duration::ZERO);
         assert!(is_deadline_error(one.wait_version_synced(
             &tiny,
             0,

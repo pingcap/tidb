@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use tidb_ddl_serverstate::{StateInfo, Syncer, STATE_NORMAL_RUNNING, STATE_UPGRADING};
 use tidb_log::{Field, Value};
-use tidb_timeutil::SleepContext;
 
 /// Go `util.DDLOwnerKey`.
 use tidb_ddl_util::DDL_OWNER_KEY;
@@ -42,7 +41,7 @@ pub fn sync_upgrade_state(
     let deadline = Instant::now() + timeout;
     let logger = upgrading_logger();
     if let Err(error) = state_syncer.update_global_state(
-        &SleepContext::with_timeout(timeout),
+        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
         &StateInfo::new(STATE_UPGRADING),
     ) {
         logger.error(
@@ -117,7 +116,7 @@ pub fn sync_normal_running(
     // framework (O10), so there is no task overflow concurrency to adjust.
 
     if let Err(error) = state_syncer.update_global_state(
-        &SleepContext::with_timeout(Duration::from_secs(3)),
+        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(3)).0,
         &StateInfo::new(STATE_NORMAL_RUNNING),
     ) {
         logger.error("update global state to normal failed", &[tidb_logutil::zap_error(&error)]);
@@ -134,7 +133,7 @@ pub fn sync_normal_running(
 /// The state read's failure.
 pub fn is_upgrading_cluster_state(state_syncer: &dyn Syncer) -> Result<bool, String> {
     let state_info = state_syncer
-        .get_global_state(&SleepContext::with_timeout(Duration::from_secs(3)))
+        .get_global_state(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(3)).0)
         .map_err(|error| error.to_string())?;
     Ok(state_info.state == STATE_UPGRADING)
 }

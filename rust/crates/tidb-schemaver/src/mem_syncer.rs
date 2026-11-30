@@ -183,7 +183,7 @@ impl Syncer for MemSyncer {
         });
 
         loop {
-            if let Err(error) = ctx.sleep(CHECK_VERSIONS_INTERVAL) {
+            if let Err(error) = tidb_timeutil::sleep(ctx, CHECK_VERSIONS_INTERVAL) {
                 return Err(error.to_string());
             }
             if mdl_enabled() {
