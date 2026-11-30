@@ -49,12 +49,8 @@ impl tidb_kv::Response for MppTaskResponses {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         while let Some(stream) = self.streams.front_mut() {
             match stream.next() {
-                Ok(Some(packet)) => {
-                    // The stream charged the packet while receiving it; the
-                    // holder above charges what it buffers.
-                    stream.release_packet_memory();
-                    return Ok(Some(packet));
-                }
+                // The holder above charges what it buffers.
+                Ok(Some(packet)) => return Ok(Some(packet)),
                 Ok(None) => {
                     stream.close()?;
                     self.streams.pop_front();
@@ -486,7 +482,7 @@ mod recovery_tests {
         closed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl MppStreamResponse for Packets {
-        fn release_packet_memory(&mut self) -> i64 {
+        fn packet_size(&self) -> i64 {
             0
         }
 
@@ -513,7 +509,7 @@ mod recovery_tests {
         closed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl MppStreamResponse for FailingClose {
-        fn release_packet_memory(&mut self) -> i64 {
+        fn packet_size(&self) -> i64 {
             0
         }
 

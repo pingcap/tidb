@@ -40,7 +40,7 @@ use tidb_planner_core_operator_physicalop::{MppTask, PhysicalPlan, PhysicalTable
 use tidb_proto::mpp::{ReportTaskStatusRequest, TaskMeta};
 use tidb_proto::tipb::{self, EncodeType, ExecType};
 use tidb_kv::{
-    KeyRange, MppBuildTasksRequest, MppClient, MppContext, MppError, MppQueryId, MppRpcError,
+    KeyRange, MppBuildTasksRequest, MppClient, MppError, MppQueryId, MppRpcError,
     MppStoreTask, MppTaskLocation, MppTaskState, MppVersion, QueryResponseError, QueryResultSubset,
 };
 use tikv_client::tikv::Backoffer;
@@ -306,7 +306,7 @@ struct GeneratorContext<'a> {
     catalog: &'a tidb_infoschema::SessionExtendedInfoSchema,
     statement: &'a PushdownStatementContext,
     client: &'a Arc<dyn MppClient>,
-    mpp_ctx: &'a Arc<dyn MppContext>,
+    mpp_ctx: &'a tidb_gocontext::Context,
     start_ts: u64,
 }
 
@@ -638,29 +638,8 @@ pub struct LocalMppCoordinator {
     ru_details: Option<Arc<tikv_client::RuDetails>>,
     /// Go `execdetails.RUV2MetricsFromContext(ctx)`.
     ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
-}
-
-/// The coordinator's context: the statement's, cancelled once the
-/// coordinator closes (Go `ctxChild, c.cancelFunc = context.WithCancel(ctx)`).
-struct CoordinatorContext {
-    memory: StatementMemory,
-    closed: Arc<AtomicBool>,
-}
-
-impl MppContext for CoordinatorContext {
-    fn check(&self) -> Result<(), tidb_terror::MysqlError> {
-        tidb_kv::MppContext::check(&self.memory)?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_QUERY_INTERRUPTED.gen_with_stack_by_args(&[]),
-            ));
-        }
-        Ok(())
-    }
-
-    fn consume(&self, bytes: i64) {
-        tidb_kv::MppContext::consume(&self.memory, bytes);
-    }
+    /// Go `cancelFunc` of the dispatch context (`ctxChild`).
+    cancel_func: Option<tidb_gocontext::CancelFunc>,
 }
 
 impl LocalMppCoordinator {
@@ -699,6 +678,7 @@ impl LocalMppCoordinator {
             runtime_stats_coll: ctx.executor_runtime_stats_source().cloned(),
             ru_details: ctx.ru_details(),
             ruv2_metrics: ctx.ruv2_metrics().cloned(),
+            cancel_func: None,
         }
     }
 
@@ -732,11 +712,11 @@ impl LocalMppCoordinator {
     ) -> Result<Vec<KeyRange>, ExecError> {
         let (start_ts, mpp_query_id, gather_id) = (self.start_ts, self.mpp_query_id, self.gather_id);
         let statement = crate::remote_scan::pushdown_statement_context(ctx);
-        let closed = Arc::clone(&self.reports.closed);
-        let mpp_ctx: Arc<dyn MppContext> = Arc::new(CoordinatorContext {
-            memory: statement.memory.clone(),
-            closed: Arc::clone(&closed),
-        });
+        // Go `ctxChild, c.cancelFunc = context.WithCancel(ctx)`.
+        let (mpp_ctx, cancel_func) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        self.cancel_func = Some(cancel_func);
+        let memory = statement.memory.clone();
         let gen_ctx = GeneratorContext {
             ctx,
             catalog,
@@ -790,6 +770,7 @@ impl LocalMppCoordinator {
                 dispatch_all(
                     &client,
                     &mpp_ctx,
+                    &memory,
                     &kv_context,
                     &rpc_interceptor,
                     need_trigger_fallback,
@@ -811,6 +792,9 @@ impl LocalMppCoordinator {
     /// id, so it does that here.
     fn close_without_report(&mut self) {
         self.reports.closed.store(true, Ordering::Release);
+        if let Some(cancel_func) = &self.cancel_func {
+            cancel_func.cancel();
+        }
         self.resp_rx = None;
         if let Some(dispatch_all) = self.dispatch_all.take() {
             let _ = dispatch_all.join();
@@ -976,7 +960,8 @@ impl LocalMppCoordinator {
 /// `respChan` closes once they all end.
 fn dispatch_all(
     client: &Arc<dyn MppClient>,
-    mpp_ctx: &Arc<dyn MppContext>,
+    mpp_ctx: &tidb_gocontext::Context,
+    memory: &StatementMemory,
     kv_context: &tidb_kv::StatementKvContext,
     rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
@@ -1000,6 +985,7 @@ fn dispatch_all(
                 handle_dispatch_req(
                     client,
                     mpp_ctx,
+                    memory,
                     kv_context,
                     rpc_interceptor,
                     need_trigger_fallback,
@@ -1039,7 +1025,8 @@ fn dispatch_log_fields(req_meta: &TaskMeta, err: String) -> [tidb_log::Field; 4]
 #[allow(clippy::too_many_arguments)]
 fn handle_dispatch_req(
     client: &Arc<dyn MppClient>,
-    mpp_ctx: &Arc<dyn MppContext>,
+    mpp_ctx: &tidb_gocontext::Context,
+    memory: &StatementMemory,
     kv_context: &tidb_kv::StatementKvContext,
     rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
@@ -1145,6 +1132,7 @@ fn handle_dispatch_req(
     receive_results(
         client,
         mpp_ctx,
+        memory,
         kv_context,
         rpc_interceptor,
         need_trigger_fallback,
@@ -1180,7 +1168,8 @@ fn mpp_stream_error(reports: &CoordinatorReports, msg: &str, req_meta: &TaskMeta
 #[allow(clippy::too_many_arguments)]
 fn receive_results(
     client: &Arc<dyn MppClient>,
-    mpp_ctx: &Arc<dyn MppContext>,
+    mpp_ctx: &tidb_gocontext::Context,
+    memory: &StatementMemory,
     kv_context: &tidb_kv::StatementKvContext,
     rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
@@ -1204,7 +1193,7 @@ fn receive_results(
     };
     let stream = loop {
         match client.establish_mpp_conns(
-            Arc::clone(mpp_ctx),
+            mpp_ctx,
             &req_meta.address,
             &task_meta,
             &receiver,
@@ -1233,8 +1222,8 @@ fn receive_results(
     loop {
         match stream.next() {
             Ok(Some(resp)) => {
-                let resp_size = stream.release_packet_memory();
-                if send_to_resp_ch(mpp_ctx, resp_tx, resp, resp_size) {
+                let resp_size = stream.packet_size();
+                if send_to_resp_ch(memory, resp_tx, resp, resp_size) {
                     break;
                 }
             }
@@ -1264,7 +1253,7 @@ fn receive_results(
 /// a charge the statement's quota refuses is sent as the response's error,
 /// as Go's recovered `Consume` panic is. `true` once the gather has gone.
 fn send_to_resp_ch(
-    mpp_ctx: &Arc<dyn MppContext>,
+    memory: &StatementMemory,
     resp_tx: &SyncSender<MppResponse>,
     resp: tidb_kv::QueryResultSubset,
     resp_size: i64,
@@ -1274,16 +1263,19 @@ fn send_to_resp_ch(
     } else {
         resp_size
     };
-    mpp_ctx.consume(resp_size);
-    let resp = match mpp_ctx.check() {
+    let _ = memory.stmt_tracker().consume(resp_size);
+    let resp = match memory.check() {
         Ok(()) => Ok(resp),
-        Err(err) => Err(QueryResponseError::Sql {
-            code: err.code,
-            message: err.message,
-        }),
+        Err(err) => {
+            let err = err.to_mysql_error();
+            Err(QueryResponseError::Sql {
+                code: err.code,
+                message: err.message,
+            })
+        }
     };
     let exit = resp_tx.send(resp).is_err();
-    mpp_ctx.consume(-resp_size);
+    let _ = memory.stmt_tracker().consume(-resp_size);
     exit
 }
 
@@ -1483,7 +1475,7 @@ mod tests {
         }
         fn construct_mpp_tasks(
             &self,
-            _: &Arc<dyn MppContext>,
+            _: &tidb_gocontext::Context,
             _: MppBuildTasksRequest,
             _: &tidb_kv::StatementKvContext,
             _: tidb_tiflashcompute::DispatchPolicy,
@@ -1494,7 +1486,7 @@ mod tests {
         }
         fn dispatch_mpp_task(
             &self,
-            _: &Arc<dyn MppContext>,
+            _: &tidb_gocontext::Context,
             _: &MppStoreTask,
             _: &TaskMeta,
             _: &[u8],
@@ -1506,7 +1498,7 @@ mod tests {
         }
         fn establish_mpp_conns(
             &self,
-            _: Arc<dyn MppContext>,
+            _: &tidb_gocontext::Context,
             _: &str,
             _: &TaskMeta,
             _: &TaskMeta,
@@ -1819,6 +1811,7 @@ mod tests {
             runtime_stats_coll: Some(Arc::clone(coll) as _),
             ru_details: None,
             ruv2_metrics: None,
+            cancel_func: None,
         }
     }
 

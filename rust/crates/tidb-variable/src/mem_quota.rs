@@ -525,18 +525,6 @@ impl std::fmt::Debug for StatementMemory {
     }
 }
 
-/// The statement an MPP call runs for: its killer is the call's `ctx`, and
-/// its tracker holds the packets the call buffers.
-impl tidb_kv::MppContext for StatementMemory {
-    fn check(&self) -> Result<(), tidb_terror::MysqlError> {
-        StatementMemory::check(self).map_err(KillStop::to_mysql_error)
-    }
-
-    fn consume(&self, bytes: i64) {
-        let _ = self.stmt_tracker().consume(bytes);
-    }
-}
-
 impl Default for StatementMemory {
     /// A budget with the SHIPPED defaults: `tidb_mem_quota_query` = 1GiB and
     /// `tidb_mem_oom_action` = `CANCEL`.

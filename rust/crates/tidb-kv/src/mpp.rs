@@ -229,29 +229,6 @@ pub struct CancelMppTasksParam {
     pub requests: Vec<tidb_proto::mpp::TaskMeta>,
 }
 
-/// What one MPP call runs under: Go's `ctx`, which the statement's killer
-/// cancels, and the statement memory tracker the buffered packets charge.
-pub trait MppContext: Send + Sync {
-    /// Go `ctx.Err()` under the SQL killer: the statement's kill or
-    /// memory-quota stop, with its SQL identity, once raised.
-    fn check(&self) -> Result<(), tidb_terror::MysqlError>;
-
-    /// Charges `bytes` (or, negative, releases them) to the statement.
-    fn consume(&self, bytes: i64);
-}
-
-/// Go `context.Background()` for an MPP call no statement owns (the store
-/// health probe): nothing cancels it and nothing is charged.
-pub struct BackgroundMppContext;
-
-impl MppContext for BackgroundMppContext {
-    fn check(&self) -> Result<(), tidb_terror::MysqlError> {
-        Ok(())
-    }
-
-    fn consume(&self, _bytes: i64) {}
-}
-
 /// An MPP call's failure as the reader reports it.
 #[derive(Clone, Debug)]
 pub enum MppError {
@@ -267,18 +244,6 @@ impl std::fmt::Display for MppError {
         match self {
             Self::Sql(error) => formatter.write_str(&error.message),
             Self::Other(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl MppError {
-    /// Go's precedence after a failed MPP setup step: a statement that was
-    /// stopped reports the stop, whatever the step's own error was.
-    #[must_use]
-    pub fn after_stop(ctx: &dyn MppContext, message: String) -> Self {
-        match ctx.check() {
-            Err(error) => Self::Sql(error),
-            Ok(()) => Self::Other(message),
         }
     }
 }
@@ -323,13 +288,12 @@ impl MppTaskLocation for MppStoreTask {
     }
 }
 
-/// Go `tikvrpc.MPPStreamResponse` as the gather reads it: a raw response
-/// whose received packet is charged to the statement until it is handed on.
+/// Go `tikvrpc.MPPStreamResponse` as the gather reads it.
 pub trait MppStreamResponse: crate::Response + Send {
-    /// Releases the charge for the packet the last `next` returned, and
-    /// answers its size (Go `MPPDataPacket.Size`); the gather that holds the
-    /// packet charges it itself.
-    fn release_packet_memory(&mut self) -> i64;
+    /// Go `mppResponse.MemSize()`: the size (`MPPDataPacket.Size`) of the
+    /// packet the last `next` returned, which the gather charges while it
+    /// holds the packet.
+    fn packet_size(&self) -> i64;
 
     /// Go `MPPDataPacket.Error`'s message, when the last `next` failed on a
     /// packet that carries the task's error.
@@ -350,7 +314,7 @@ pub trait MppClient: std::fmt::Debug + Send + Sync {
     /// The builder takes ownership of the request's keys for its native ranges.
     fn construct_mpp_tasks(
         &self,
-        ctx: &Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         request: MppBuildTasksRequest,
         kv_context: &crate::StatementKvContext,
         dispatch_policy: tidb_tiflashcompute::DispatchPolicy,
@@ -366,7 +330,7 @@ pub trait MppClient: std::fmt::Debug + Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_mpp_task(
         &self,
-        ctx: &Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         task: &MppStoreTask,
         meta: &tidb_proto::mpp::TaskMeta,
         encoded_plan: &[u8],
@@ -381,7 +345,7 @@ pub trait MppClient: std::fmt::Debug + Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn establish_mpp_conns(
         &self,
-        ctx: Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         address: &str,
         sender: &tidb_proto::mpp::TaskMeta,
         receiver: &tidb_proto::mpp::TaskMeta,

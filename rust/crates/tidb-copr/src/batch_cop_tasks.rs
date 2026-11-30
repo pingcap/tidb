@@ -30,10 +30,8 @@
 //!   tiflash_compute node the dispatch policy picks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 
 use tidb_tiflashcompute::{DispatchPolicy, TopologyError};
-use tidb_kv::MppContext;
 
 use tidb_kv::driver::tikv_store::TikvStore;
 use tikv_client::tikv::Backoffer;
@@ -151,7 +149,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     mut ranges_for_each_physical_table: Vec<Ranges>,
     partition_ids: &[i64],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
     is_mpp: bool,
     balance_with_continuity: bool,
     balance_continuous_region_count: usize,
@@ -166,7 +164,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
                 bo,
                 store,
                 &ranges_for_each_physical_table,
-                memory,
+                ctx,
                 is_mpp,
                 balance_with_continuity,
                 balance_continuous_region_count,
@@ -179,7 +177,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
             build_batch_cop_tasks_consistent_hash(
                 store,
                 &ranges_for_each_physical_table,
-                memory,
+                ctx,
                 kv_context,
                 dispatch_policy,
             )
@@ -190,7 +188,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
                 bo,
                 store,
                 &ranges_for_each_physical_table,
-                memory,
+                ctx,
                 kv_context,
                 dispatch_policy,
             )
@@ -206,10 +204,10 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
 /// or the statement stops.
 async fn backoff_tiflash_rpc(
     bo: &mut Backoffer,
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     err: String,
 ) -> Result<(), String> {
-    if crate::mpp_client::mpp_backoff(bo, memory, tikv_client::retry::BO_TIFLASH_RPC, err.clone()).await {
+    if crate::mpp_client::mpp_backoff(bo, ctx, tikv_client::retry::BO_TIFLASH_RPC, err.clone()).await {
         Ok(())
     } else {
         Err(err)
@@ -221,13 +219,13 @@ async fn backoff_tiflash_rpc(
 fn split_ranges_for_each_physical_table<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
     kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<Vec<LocatedRegion>, String> {
     let mut tasks = Vec::new();
     for (i, ranges) in ranges_for_each_physical_table.iter().enumerate() {
         let locations =
-            crate::mpp_client::split_key_ranges_by_locations(store, ranges, memory.as_ref(), kv_context)?;
+            crate::mpp_client::split_key_ranges_by_locations(store, ranges, ctx, kv_context)?;
         for mut lo in locations {
             lo.partition_index = i as i64;
             tasks.push(lo);
@@ -315,14 +313,14 @@ fn batch_cop_tasks_by_addr(tasks: Vec<LocatedRegion>, rpc_ctxs: Vec<String>) -> 
 async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
     kv_context: &tidb_kv::StatementKvContext,
     dispatch_policy: DispatchPolicy,
 ) -> Result<Vec<BatchCopTask>, TopologyError> {
     failpoint_check_which_policy(dispatch_policy);
     // Go `backoff.NewBackofferWithVars(ctx, fetchTopoMaxBackoff, nil)`.
     let mut fetch_topo_bo = Backoffer::new(Default::default(), FETCH_TOPO_MAX_BACKOFF);
-    let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, memory, kv_context)?;
+    let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, ctx, kv_context)?;
     let mut retry_num = 0;
     let stores_str = loop {
         retry_num += 1;
@@ -332,7 +330,7 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
             .await
             .map_err(|error| TopologyError::from(error.to_string()))??;
         let stores_bef_filter = stores_str.len();
-        let stores_str = crate::mpp_client::filter_alive_stores_str(store, &stores_str, memory).await;
+        let stores_str = crate::mpp_client::filter_alive_stores_str(store, &stores_str, ctx).await;
         if stores_str.is_empty() {
             let err_msg = format!(
                 "Cannot find proper topo to dispatch MPPTask: {}",
@@ -345,7 +343,7 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
             if tidb_intest::IN_TEST && retry_num > 3 {
                 return Err(err_msg.into());
             }
-            backoff_tiflash_rpc(&mut fetch_topo_bo, memory.as_ref(), err_msg).await?;
+            backoff_tiflash_rpc(&mut fetch_topo_bo, ctx, err_msg).await?;
             continue;
         }
         break stores_str;
@@ -360,32 +358,32 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
     bo: &mut Backoffer,
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
     kv_context: &tidb_kv::StatementKvContext,
     dispatch_policy: DispatchPolicy,
 ) -> Result<Vec<BatchCopTask>, TopologyError> {
     failpoint_check_which_policy(dispatch_policy);
     let pd = store.store().pd_client();
     loop {
-        let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, memory, kv_context)?;
+        let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, ctx, kv_context)?;
         let stores = pd
             .get_tiflash_compute_stores()
             .await
             .map_err(|error| TopologyError::from(error.to_string()))?;
-        let stores = crate::mpp_client::filter_alive_stores(store, &stores, memory).await;
+        let stores = crate::mpp_client::filter_alive_stores(store, &stores, ctx).await;
         if stores.is_empty() {
             if tidb_intest::IN_TEST {
                 // To avoid keep retrying, which makes CI slow.
                 return Err("tiflash_compute node is unavailable".into());
             }
             pd.invalidate_tiflash_compute_stores();
-            backoff_tiflash_rpc(bo, memory.as_ref(), "tiflash_compute node is unavailable".to_owned()).await?;
+            backoff_tiflash_rpc(bo, ctx, "tiflash_compute node is unavailable".to_owned()).await?;
             continue;
         }
         let stores_str: Vec<String> = stores.into_iter().map(|store| store.address).collect();
         let rpc_ctxs = get_tiflash_compute_rpc_contexts(dispatch_policy, &tasks, &stores_str)?;
         if rpc_ctxs.is_empty() {
-            backoff_tiflash_rpc(bo, memory.as_ref(), "Cannot find region with TiFlash peer".to_owned()).await?;
+            backoff_tiflash_rpc(bo, ctx, "Cannot find region with TiFlash peer".to_owned()).await?;
             continue;
         }
         return Ok(batch_cop_tasks_by_addr(tasks, rpc_ctxs));
@@ -414,7 +412,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
     bo: &mut Backoffer,
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
     is_mpp: bool,
     balance_with_continuity: bool,
     balance_continuous_region_count: usize,
@@ -435,7 +433,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
         let mut tasks_for_partitions = Vec::with_capacity(ranges_for_each_physical_table.len());
         for (i, ranges) in ranges_for_each_physical_table.iter().enumerate() {
             let mut located =
-                crate::mpp_client::split_key_ranges_by_locations(store, ranges, memory.as_ref(), kv_context)?;
+                crate::mpp_client::split_key_ranges_by_locations(store, ranges, ctx, kv_context)?;
             for task in &mut located {
                 task.partition_index = i as i64;
             }
@@ -487,7 +485,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
         if !need_retry {
             alive_stores = get_alive_stores_and_store_ids(
                 store,
-                memory,
+                ctx,
                 pd.get_tiflash_stores(TiFlashLabelFilter::NoWriteNode),
                 &used_tiflash_stores_map,
                 tiflash_replica_read_policy,
@@ -515,7 +513,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
             }
         }
         if need_retry {
-            backoff_tiflash_rpc(bo, memory.as_ref(), "Cannot find region with TiFlash peer".to_owned()).await?;
+            backoff_tiflash_rpc(bo, ctx, "Cannot find region with TiFlash peer".to_owned()).await?;
             continue;
         }
 
@@ -651,7 +649,7 @@ pub(crate) fn store_tasks(
 /// Go `getAliveStoresAndStoreIDs`.
 async fn get_alive_stores_and_store_ids<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
-    memory: &std::sync::Arc<dyn tidb_kv::MppContext>,
+    ctx: &tidb_gocontext::Context,
     all_tiflash_stores: Vec<tidb_proto::metapb::Store>,
     used: &BTreeSet<u64>,
     policy: ReplicaRead,
@@ -663,7 +661,7 @@ async fn get_alive_stores_and_store_ids<S: tikv_client::PdClient>(
         .filter(|store| used.contains(&store.id))
         .collect();
     let stores_in_all_zones =
-        crate::mpp_client::filter_alive_stores(store, &used_stores, memory).await;
+        crate::mpp_client::filter_alive_stores(store, &used_stores, ctx).await;
     let store_ids_in_all_zones = stores_in_all_zones.iter().map(|store| store.id).collect();
     let mut store_ids_in_tidb_zone = BTreeSet::new();
     if !policy.is_all_replicas() {

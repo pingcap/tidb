@@ -265,6 +265,27 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_gocontext` re-exports; until then step 2 bridges at the client
   call (interceptor value -> `with_rpc_interceptor(TraceContext)`,
   cancellation -> a per-call `Cancellation`).
+- [x] R3-4 (2026-12-01, done as below) `tidb_kv::MppContext` (60 refs, 8 files)
+  bundles three Go values: the coordinator's `ctxChild, cancelFunc =
+  context.WithCancel(ctx)` (Rust: `CoordinatorContext.closed`), the
+  statement's `SQLKiller.HandleSignal()` and the memory tracker the packets
+  charge. In Go, copr's `DispatchMPPTask` / `EstablishMPPConns` take only
+  `Param.Ctx`; the coordinator charges `memTracker` in `sendToRespCh` and
+  checks `SQLKiller` in its receive loop (`local_mpp_coordinator.go:537,
+  870`). So the work is an ownership move: copr's MPP calls take
+  `tidb_gocontext::Context`, the coordinator charges and checks.
+  Done: `MppContext`, `BackgroundMppContext`, `MppError::after_stop`, the
+  batch cop's `RequestContext` and `StatementMemory`'s impl go; copr's MPP
+  stream reports `packet_size` (Go `MemSize`) and charges nothing; the
+  coordinator's `WithCancel` ctx is cancelled by `closeWithoutReport`;
+  `mpp_setup`'s 10 ms stop poll is a `select` on `Done()`. A kill now
+  surfaces the way Go's does: the coordinator's 3 s tick reports
+  `ErrQueryInterrupted` and its close cancels the ctx.
+- [ ] R3-5 client-rust: `async_util::Cancellation` (423 refs) and
+  `trace::TraceContext` (122) are one Go `context.Context` in client-go;
+  in TiDB crates every client `Cancellation` is `default()` (Go
+  `Background()`). One context type in client-rust, upstreamed, that
+  `tidb_gocontext` re-exports; `AfterFunc` lands with it.
 - [ ] R3 One `context.Context`: adopt the existing `tidb-gocontext` (do not
   write another) in place of `schemaver::Context`, serverstate
   `SleepContext`, `UnaryCallContext`, `CancelHandle`, `MppContext::check`;

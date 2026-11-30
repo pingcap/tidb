@@ -27,7 +27,7 @@ use tidb_proto::coprocessor;
 use tidb_kv::driver::tikv_store::TikvStore;
 use tikv_client::tikv::Backoffer;
 use tidb_kv::{
-    CancelHandle, KvRequestMetadata, MppContext, MppStoreTask, QueryResponseError,
+    CancelHandle, KvRequestMetadata, MppStoreTask, QueryResponseError,
     QueryResultSubset, TransportRequest,
 };
 use tikv_client::tikv::{BatchCoprocessorStreamRequest, BatchCoprocessorStreamResponse};
@@ -43,23 +43,6 @@ const RESP_CHAN_SIZE: usize = 2048;
 /// Go `handleBatchCopResponse`: the retry regions it invalidates (`idx >= 10`
 /// breaks after the eleventh).
 const MAX_INVALIDATED_RETRY_REGIONS: usize = 11;
-
-/// The request's ctx as the batch task builder and sender read it: the
-/// request's cancellation is its `Done`.
-struct RequestContext(Arc<CancelHandle>);
-
-impl MppContext for RequestContext {
-    fn check(&self) -> Result<(), tidb_terror::MysqlError> {
-        if self.0.is_cancelled() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_kv::tikv_errors::ERR_QUERY_INTERRUPTED,
-            ));
-        }
-        Ok(())
-    }
-
-    fn consume(&self, _bytes: i64) {}
-}
 
 /// A registered storage error as the response carries it.
 fn sql_error(error: &tidb_terror::TerrorError) -> QueryResponseError {
@@ -81,7 +64,7 @@ struct BatchCopWorker<S: tikv_client::PdClient> {
     rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go `ctx`'s `Done`.
     cancellation: Arc<CancelHandle>,
-    ctx: Arc<dyn MppContext>,
+    ctx: tidb_gocontext::Context,
     /// Go `respChan`.
     resp_chan: tokio::sync::mpsc::Sender<Result<QueryResultSubset, QueryResponseError>>,
     /// Go `appendWarning`.
@@ -102,7 +85,7 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     bo: &mut Backoffer,
     store: &TikvStore<S>,
     req: &KvRequestMetadata,
-    ctx: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
     kv_context: &tidb_kv::StatementKvContext,
     ranges_for_each_physical_table: Vec<Ranges>,
     partition_ids: &[i64],
@@ -151,7 +134,8 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
         return Err("batch coprocessor cannot prove keep order or desc property".to_owned());
     }
     let kv_context = request.kv_context().with_txn_start_ts(req.start_ts);
-    let ctx: Arc<dyn MppContext> = Arc::new(RequestContext(Arc::clone(&cancellation)));
+    // Go `ctx`: the request's cancel scope.
+    let ctx = cancellation.context();
     let to_native = |ranges: &[tidb_kv::KeyRange]| -> Ranges {
         Ranges::Native(crate::key_ranges::key_ranges_to_proto(
             ranges.iter().map(|range| (range.start_key.as_slice(), range.end_key.as_slice())),
@@ -380,7 +364,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         // Go `sender.SendReqToAddr(bo, task.ctx, task.regionInfos, req,
         // readTimeoutUltraLong)`.
         let sent = mpp_setup(
-            Some(self.ctx.as_ref()),
+            Some(&self.ctx),
             Some(MPP_RECEIVE_TIMEOUT),
             "batch coprocessor",
             send_mpp::<_, _, BatchCoprocessorStreamResponse>(
@@ -396,7 +380,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             Ok(response) => self.handle_streamed_batch_cop_response(bo, response, task).await.map(|()| Vec::new()),
             Err(error) => {
                 // E.g. RPC error like "connection refused"? retry the task
-                if on_send_fail_for_batch_regions(self.ctx.as_ref(), bo, &target, task, &error).await {
+                if on_send_fail_for_batch_regions(&self.ctx, bo, &target, task, &error).await {
                     return self.retry_batch_cop_task(bo, task).await;
                 }
                 // Go `derr.ToTiDBErr(err)`: a canceled send is its own
@@ -424,7 +408,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         loop {
             self.handle_batch_cop_response(resp, task, bo).await?;
             let received = mpp_setup(
-                Some(self.ctx.as_ref()),
+                Some(&self.ctx),
                 None,
                 "batch coprocessor recv",
                 response.message(),
@@ -438,7 +422,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                     // stream response error: %v, task store addr: %s", ...))`.
                     if !crate::mpp_client::mpp_backoff(
                         bo,
-                        self.ctx.as_ref(),
+                        &self.ctx,
                         tikv_client::retry::BO_TIKV_RPC,
                         error.to_string(),
                     )

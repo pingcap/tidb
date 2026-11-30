@@ -473,7 +473,7 @@ impl MppClient for MockMppClient {
 
     fn construct_mpp_tasks(
         &self,
-        _: &Arc<dyn MppContext>,
+        _: &tidb_gocontext::Context,
         _: MppBuildTasksRequest,
         _: &StatementKvContext,
         _: tidb_tiflashcompute::DispatchPolicy,
@@ -484,7 +484,7 @@ impl MppClient for MockMppClient {
     }
     fn dispatch_mpp_task(
         &self,
-        _: &Arc<dyn MppContext>,
+        _: &tidb_gocontext::Context,
         _: &MppStoreTask,
         _: &tidb_proto::mpp::TaskMeta,
         _: &[u8],
@@ -496,7 +496,7 @@ impl MppClient for MockMppClient {
     }
     fn establish_mpp_conns(
         &self,
-        _: Arc<dyn MppContext>,
+        _: &tidb_gocontext::Context,
         _: &str,
         _: &tidb_proto::mpp::TaskMeta,
         _: &tidb_proto::mpp::TaskMeta,

@@ -41,7 +41,7 @@ use tidb_proto::mpp::{
 use tidb_kv::driver::tikv_store::TikvStore;
 use tikv_client::tikv::Backoffer;
 use tidb_kv::{
-    MppBuildTasksRequest, MppContext, MppError, MppRpcError, MppStoreTask, MppStreamResponse,
+    MppBuildTasksRequest, MppError, MppRpcError, MppStoreTask, MppStreamResponse,
     QueryResponseError, QueryResultSubset,
 };
 
@@ -53,7 +53,7 @@ impl<S: tikv_client::PdClient> crate::mpp_probe::MppAliveClient for MppHealthCli
         // Go's background ctx: no statement can stop a health probe.
         self.0.block_on(probe_mpp_store(
             address,
-            &tidb_kv::BackgroundMppContext,
+            &tidb_gocontext::Context::background(),
             &self.0,
             timeout,
         ))
@@ -61,12 +61,12 @@ impl<S: tikv_client::PdClient> crate::mpp_probe::MppAliveClient for MppHealthCli
 }
 async fn probe_mpp_store<S: tikv_client::PdClient>(
     address: &str,
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     store: &TikvStore<S>,
     timeout: std::time::Duration,
 ) -> Result<bool, String> {
     mpp_setup(
-        Some(memory),
+        Some(ctx),
         Some(timeout),
         "detect compute node",
         send_mpp::<_, _, tidb_proto::mpp::IsAliveResponse>(
@@ -321,7 +321,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
 
     fn construct_mpp_tasks(
         &self,
-        ctx: &Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         request: MppBuildTasksRequest,
         kv_context: &tidb_kv::StatementKvContext,
         dispatch_policy: tidb_tiflashcompute::DispatchPolicy,
@@ -364,11 +364,10 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                 replica_read,
                 kv_context,
             ))
-            .map_err(|error| match (ctx.check(), error.code) {
-                (Err(stop), _) => MppError::Sql(stop),
-                (Ok(()), 1105) => refuse(error.message),
+            .map_err(|error| match error.code {
+                1105 => refuse(error.message),
                 // Go's terror keeps its code.
-                (Ok(()), code) => MppError::Sql(tidb_terror::MysqlError::sql_error(code, error.message)),
+                code => MppError::Sql(tidb_terror::MysqlError::sql_error(code, error.message)),
             })?;
         for warning in warnings {
             append_warning(warning);
@@ -378,7 +377,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
 
     fn dispatch_mpp_task(
         &self,
-        ctx: &Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         task: &MppStoreTask,
         meta: &TaskMeta,
         encoded_plan: &[u8],
@@ -413,7 +412,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                 kv_context,
                 under_rpc_interceptor(&target.rpc_interceptor, async {
                     let dispatch_response = mpp_setup(
-                        Some(ctx.as_ref()),
+                        Some(ctx),
                         Some(tikv_client::tikv::READ_TIMEOUT_MEDIUM),
                         "dispatch",
                         send_mpp::<_, _, tidb_proto::mpp::DispatchTaskResponse>(
@@ -432,10 +431,10 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                                 target.invalidate_compute_cache();
                             }
                             let retry = if has_regions {
-                                on_send_fail_for_batch_regions(ctx.as_ref(), bo, &target, task, &error)
+                                on_send_fail_for_batch_regions(ctx, bo, &target, task, &error)
                                     .await
                             } else {
-                                backoff_tiflash_rpc(ctx.as_ref(), bo, &error).await
+                                backoff_tiflash_rpc(ctx, bo, &error).await
                             };
                             return Err((retry, error.to_string()));
                         }
@@ -457,13 +456,13 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
             ))
             .map_err(|(retry, message)| MppRpcError {
                 retry,
-                err: MppError::after_stop(ctx.as_ref(), message),
+                err: MppError::Other(message),
             })
     }
 
     fn establish_mpp_conns(
         &self,
-        ctx: Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         address: &str,
         sender: &TaskMeta,
         receiver: &TaskMeta,
@@ -475,12 +474,12 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
         self.store
             .block_on(crate::cop_store::with_statement_kv_context(
                 kv_context,
-                establish_mpp_response(&target, sender, receiver, Arc::clone(&ctx), bo),
+                establish_mpp_response(&target, sender, receiver, ctx.clone(), bo),
             ))
             .map(|response| Box::new(response) as Box<dyn MppStreamResponse>)
             .map_err(|(retry, message)| MppRpcError {
                 retry,
-                err: MppError::after_stop(ctx.as_ref(), message),
+                err: MppError::Other(message),
             })
     }
 }
@@ -847,7 +846,7 @@ fn mpp_region_infos(
 pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     ranges: &crate::batch_cop_tasks::Ranges,
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<Vec<crate::batch_cop_tasks::LocatedRegion>, String> {
     use crate::batch_cop_tasks::Ranges;
@@ -855,7 +854,7 @@ pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    mpp_memory_error(memory).map_err(|error| error.to_string())?;
+    ctx_error(ctx).map_err(|error| error.to_string())?;
     let regions = match ranges {
         Ranges::Logical(ranges) => {
             let mut keys = ranges.iter().map(|range| {
@@ -878,24 +877,24 @@ pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
 async fn filter_alive_stores_helper<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     stores: &[String],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
 ) -> Vec<usize> {
     let mut probes = tokio::task::JoinSet::new();
     for (index, address) in stores.iter().enumerate() {
         let address = address.clone();
         let store = store.clone();
-        let memory = memory.clone();
+        let ctx = ctx.clone();
         probes.spawn(tidb_cpuprofile::labels::inherit_future(async move {
             let prober = crate::mpp_probe::global_mpp_failed_store_prober();
             // Go deprecated tidb_mpp_store_fail_ttl is always zero.
             if !prober.is_recovery(&address, std::time::Duration::ZERO) {
                 return None;
             }
-            match probe_mpp_store(&address, memory.as_ref(), &store, crate::mpp_probe::DETECT_TIMEOUT_LIMIT).await
+            match probe_mpp_store(&address, &ctx, &store, crate::mpp_probe::DETECT_TIMEOUT_LIMIT).await
             {
                 Ok(true) => Some(index),
                 _ => {
-                    if memory.check().is_ok() {
+                    if ctx.err().is_none() {
                         prober.add(address, Arc::new(MppHealthClient(store)));
                     }
                     None
@@ -917,10 +916,10 @@ async fn filter_alive_stores_helper<S: tikv_client::PdClient>(
 pub(crate) async fn filter_alive_stores<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     stores: &[tidb_proto::metapb::Store],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
 ) -> Vec<tidb_proto::metapb::Store> {
     let stores_str: Vec<String> = stores.iter().map(|store| store.address.clone()).collect();
-    filter_alive_stores_helper(store, &stores_str, memory)
+    filter_alive_stores_helper(store, &stores_str, ctx)
         .await
         .into_iter()
         .map(|index| stores[index].clone())
@@ -931,9 +930,9 @@ pub(crate) async fn filter_alive_stores<S: tikv_client::PdClient>(
 pub(crate) async fn filter_alive_stores_str<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     stores_str: &[String],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
 ) -> Vec<String> {
-    filter_alive_stores_helper(store, stores_str, memory)
+    filter_alive_stores_helper(store, stores_str, ctx)
         .await
         .into_iter()
         .map(|index| stores_str[index].clone())
@@ -943,10 +942,10 @@ pub(crate) async fn filter_alive_stores_str<S: tikv_client::PdClient>(
 /// One backoff sleep while building batch tasks, interrupted by the
 /// statement's killer.
 pub(crate) async fn mpp_retry_wait(
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     delay: std::time::Duration,
 ) -> Result<(), String> {
-    mpp_setup(Some(memory), None, "batch task retry", async move {
+    mpp_setup(Some(ctx), None, "batch task retry", async move {
         tokio::time::sleep(delay).await;
         Ok(())
     })
@@ -959,14 +958,14 @@ pub(crate) async fn mpp_retry_wait(
 /// signal arrives.
 pub(crate) async fn mpp_backoff(
     bo: &mut Backoffer,
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     config: tikv_client::retry::RetryConfig,
     err: String,
 ) -> bool {
     let Ok(wait) = bo.prepare_backoff(config, None, err) else {
         return false;
     };
-    let waited = mpp_retry_wait(memory, wait.duration()).await;
+    let waited = mpp_retry_wait(ctx, wait.duration()).await;
     bo.finish_backoff(wait, waited.is_ok()).is_ok() && waited.is_ok()
 }
 
@@ -1041,7 +1040,7 @@ impl MppSetupError {
 /// reloads, and the answer is whether the send is retried. A canceled send
 /// and a TiDB that is shutting down do neither.
 pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     bo: &mut Backoffer,
     target: &MppTarget<S>,
     task: &MppStoreTask,
@@ -1066,61 +1065,63 @@ pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
             .await;
         }
     }
-    backoff_tiflash_rpc(memory, bo, error).await
+    backoff_tiflash_rpc(ctx, bo, error).await
 }
 
 /// Go `bo.Backoff(tikv.BoTiFlashRPC(), err) == nil` after an MPP send failed
 /// with `error`: whether the coordinator sends it again. A canceled send
 /// does not back off.
 async fn backoff_tiflash_rpc(
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     bo: &mut Backoffer,
     error: &MppSetupError,
 ) -> bool {
     if error.canceled() {
         return false;
     }
-    mpp_backoff(bo, memory, tikv_client::retry::BO_TIFLASH_RPC, error.to_string()).await
+    mpp_backoff(bo, ctx, tikv_client::retry::BO_TIFLASH_RPC, error.to_string()).await
 }
 
 pub(crate) async fn mpp_setup<T>(
-    memory: Option<&dyn MppContext>,
+    ctx: Option<&tidb_gocontext::Context>,
     timeout: Option<std::time::Duration>,
     stage: &str,
     future: impl std::future::Future<Output = Result<T, tikv_client::Error>>,
 ) -> Result<T, MppSetupError> {
     let check = || {
-        if let Some(memory) = memory {
-            mpp_memory_error(memory).map_err(|error| MppSetupError::stopped(error.to_string()))?;
+        if let Some(ctx) = ctx {
+            ctx_error(ctx).map_err(|error| MppSetupError::stopped(error.to_string()))?;
         }
         Ok(())
     };
     check()?;
-    tokio::pin!(future);
+    let background = tidb_gocontext::Context::background();
+    let done = ctx.unwrap_or(&background).done_async();
     let deadline = async {
         match timeout {
             Some(timeout) => tokio::time::sleep(timeout).await,
             None => std::future::pending::<()>().await,
         }
     };
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut deadline => return Err(MppSetupError {
-                message: format!("tiflash mpp: {stage}: timed out"),
-                transport: Some(tikv_client::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                    format!("{stage} timed out"),
-                ))),
-            }),
-            result = &mut future => {
-                check()?;
-                return result.map_err(|error| MppSetupError {
-                    message: format!("tiflash mpp: {stage}: {error}"),
-                    transport: Some(error),
-                });
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => { check()?; }
+    // Go's `select` over the call, its timeout and `ctx.Done()`.
+    tokio::select! {
+        biased;
+        () = done => {
+            check()?;
+            unreachable!("a done context has an error")
+        }
+        () = deadline => Err(MppSetupError {
+            message: format!("tiflash mpp: {stage}: timed out"),
+            transport: Some(tikv_client::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                format!("{stage} timed out"),
+            ))),
+        }),
+        result = future => {
+            check()?;
+            result.map_err(|error| MppSetupError {
+                message: format!("tiflash mpp: {stage}: {error}"),
+                transport: Some(error),
+            })
         }
     }
 }
@@ -1210,7 +1211,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
     target: &MppTarget<S>,
     meta: &TaskMeta,
     receiver_meta: &TaskMeta,
-    memory: Arc<dyn MppContext>,
+    ctx: tidb_gocontext::Context,
     bo: &mut Backoffer,
 ) -> Result<MppQueryResponse<S>, (bool, String)> {
     let result = {
@@ -1219,7 +1220,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
         let attempt = under_rpc_interceptor(
             &target.rpc_interceptor,
             mpp_setup(
-            Some(memory.as_ref()),
+            Some(&ctx),
             Some(MPP_RECEIVE_TIMEOUT),
             "connect stream",
             send_mpp::<_, _, tikv_client::tikv::MppStreamResponse>(
@@ -1239,7 +1240,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
             Ok(stream) => Ok(stream),
             Err(error) => {
                 target.invalidate_compute_cache();
-                if backoff_tiflash_rpc(memory.as_ref(), bo, &error).await {
+                if backoff_tiflash_rpc(&ctx, bo, &error).await {
                     return Err((true, error.to_string()));
                 }
                 Err(error.to_string())
@@ -1250,12 +1251,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
         Ok(mut stream) => {
             let first = stream.first.take();
             let completed = first.is_none();
-            let held_bytes = first
-                .as_ref()
-                .map_or(0, |packet| packet.encoded_len() as i64);
-            memory.consume(held_bytes);
-            if let Err(error) = mpp_memory_error(memory.as_ref()) {
-                memory.consume(-held_bytes);
+            if let Err(error) = ctx_error(&ctx) {
                 drop(stream);
                 cancel_mpp_task(target, cancel_task_meta(meta)).await;
                 return Err((false, error.to_string()));
@@ -1264,9 +1260,10 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
                 stream: (!completed).then_some(stream),
                 first_packet: first,
                 target: (!completed).then(|| target.clone()),
-                memory,
+                ctx,
                 cancel_meta: cancel_task_meta(meta),
-                held_bytes,
+                // Nothing handed on yet; `pull` sizes each packet it returns.
+                packet_size: 0,
                 receive_timeout: MPP_RECEIVE_TIMEOUT,
                 completed,
                 closed: false,
@@ -1330,12 +1327,15 @@ async fn cancel_mpp_task<S: tikv_client::PdClient>(target: &MppTarget<S>, meta: 
     }
 }
 
-/// The statement's stop as a response error, with its SQL identity.
-pub(crate) fn mpp_memory_error(ctx: &dyn MppContext) -> Result<(), QueryResponseError> {
-    ctx.check().map_err(|sql| QueryResponseError::Sql {
-        code: sql.code,
-        message: sql.message,
-    })
+/// Go `ctx.Err()` as a response error.
+pub(crate) fn ctx_error(ctx: &tidb_gocontext::Context) -> Result<(), QueryResponseError> {
+    match ctx.err() {
+        None => Ok(()),
+        Some(tidb_gocontext::CtxError::Canceled) => Err(QueryResponseError::Cancelled),
+        Some(error @ tidb_gocontext::CtxError::DeadlineExceeded) => {
+            Err(QueryResponseError::Source(error.to_string()))
+        }
+    }
 }
 
 /// Pull one packet at a time through the shared DistSQL decoder. No query-wide
@@ -1345,9 +1345,11 @@ struct MppQueryResponse<S: tikv_client::PdClient> {
     first_packet: Option<MppDataPacket>,
     stream: Option<tikv_client::tikv::MppStreamResponse>,
     target: Option<MppTarget<S>>,
-    memory: Arc<dyn MppContext>,
+    /// Go `Param.Ctx`: the coordinator cancels it on close or kill.
+    ctx: tidb_gocontext::Context,
     cancel_meta: TaskMeta,
-    held_bytes: i64,
+    /// Go `mppResponse.MemSize()` of the packet `pull` last returned.
+    packet_size: i64,
     receive_timeout: std::time::Duration,
     completed: bool,
     closed: bool,
@@ -1356,14 +1358,9 @@ struct MppQueryResponse<S: tikv_client::PdClient> {
 }
 
 impl<S: tikv_client::PdClient> MppQueryResponse<S> {
-    fn release_packet(&mut self) -> i64 {
-        let held_bytes = std::mem::take(&mut self.held_bytes);
-        self.memory.consume(-held_bytes);
-        held_bytes
-    }
     fn pull(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-        self.release_packet();
-        mpp_memory_error(self.memory.as_ref())?;
+        self.packet_size = 0;
+        ctx_error(&self.ctx)?;
         let Some(target) = self.target.clone() else {
             return Ok(None);
         };
@@ -1373,18 +1370,18 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
         let packet = if let Some(first) = self.first_packet.take() {
             Some(first)
         } else {
-            let memory = &self.memory;
+            let ctx = &self.ctx;
             let timeout = self.receive_timeout;
             target
                 .store
                 .block_on(mpp_setup(
-                    Some(memory.as_ref()),
+                    Some(ctx),
                     Some(timeout),
                     "stream receive",
                     async { stream.message().await },
                 ))
-                .map_err(|error| match mpp_memory_error(self.memory.as_ref()) {
-                    Err(sql) => sql,
+                .map_err(|error| match ctx_error(&self.ctx) {
+                    Err(stop) => stop,
                     Ok(()) => QueryResponseError::Source(error.to_string()),
                 })?
         };
@@ -1400,9 +1397,7 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
             self.packet_error = Some(error.msg);
             return Err(err);
         }
-        self.held_bytes = packet.encoded_len() as i64;
-        self.memory.consume(self.held_bytes);
-        mpp_memory_error(self.memory.as_ref())?;
+        self.packet_size = packet.encoded_len() as i64;
         Ok(Some(QueryResultSubset {
             data: packet.data.into(),
             runtime: None,
@@ -1410,10 +1405,10 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
     }
 }
 
-/// The gather holds the packet it was handed and charges it itself.
+/// The gather charges the packet it was handed (Go `sendToRespCh`).
 impl<S: tikv_client::PdClient> MppStreamResponse for MppQueryResponse<S> {
-    fn release_packet_memory(&mut self) -> i64 {
-        self.release_packet()
+    fn packet_size(&self) -> i64 {
+        self.packet_size
     }
 
     fn packet_error(&self) -> Option<&str> {
@@ -1440,7 +1435,7 @@ impl<S: tikv_client::PdClient> tidb_kv::Response for MppQueryResponse<S> {
         self.closed = true;
         self.first_packet = None;
         self.stream = None;
-        self.release_packet();
+        self.packet_size = 0;
         if let Some(target) = self.target.take() {
             if !self.completed {
                 target
@@ -1954,22 +1949,18 @@ mod mpp_read_batch_tests {
             }
         }
         fn open(&self) -> Result<MppQueryResponse<TestPd>, String> {
-            self.open_with_memory(tidb_variable::mem_quota::StatementMemory::default())
+            self.open_with_ctx(&tidb_gocontext::Context::background())
         }
-        fn open_with_memory(
-            &self,
-            memory: tidb_variable::mem_quota::StatementMemory,
-        ) -> Result<MppQueryResponse<TestPd>, String> {
-            self.open_target(&self.target(false), memory)
+        fn open_with_ctx(&self, ctx: &tidb_gocontext::Context) -> Result<MppQueryResponse<TestPd>, String> {
+            self.open_target(&self.target(false), ctx)
         }
         fn open_target(
             &self,
             target: &MppTarget<TestPd>,
-            memory: tidb_variable::mem_quota::StatementMemory,
+            ctx: &tidb_gocontext::Context,
         ) -> Result<MppQueryResponse<TestPd>, String> {
             self.store.block_on(async {
                 // Go `receiveResults`: the coordinator's retry loop.
-                let memory: Arc<dyn MppContext> = Arc::new(memory);
                 let mut bo = Backoffer::new(Default::default(), crate::cop_client::COP_NEXT_MAX_BACKOFF);
                 let response = tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
@@ -1977,7 +1968,7 @@ mod mpp_read_batch_tests {
                             target,
                             &TaskMeta::default(),
                             &TaskMeta::default(),
-                            Arc::clone(&memory),
+                            ctx.clone(),
                             &mut bo,
                         )
                         .await;
@@ -2063,7 +2054,7 @@ mod mpp_read_batch_tests {
         let mut target = fixture.target(false);
         target.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
         let mut response = fixture
-            .open_target(&target, tidb_variable::mem_quota::StatementMemory::default())
+            .open_target(&target, &tidb_gocontext::Context::background())
             .unwrap();
         assert!(response.next().unwrap().is_some());
         response.close().unwrap();
@@ -2094,10 +2085,7 @@ mod mpp_read_batch_tests {
             let fixture =
                 Fixture::with_opening(fail_tail, false, false, b"first".to_vec(), opening);
             fixture.warm_compute_cache();
-            let result = fixture.open_target(
-                &fixture.target(true),
-                tidb_variable::mem_quota::StatementMemory::default(),
-            );
+            let result = fixture.open_target(&fixture.target(true), &tidb_gocontext::Context::background());
             match result {
                 Ok(mut response) => {
                     let first = response.next();
@@ -2170,8 +2158,7 @@ mod mpp_read_batch_tests {
                 );
                 fixture.warm_compute_cache();
                 let client = MPPClient::new(fixture.store.clone(), || 1);
-                let ctx: Arc<dyn MppContext> =
-                    Arc::new(tidb_variable::mem_quota::StatementMemory::default());
+                let ctx = tidb_gocontext::Context::background();
                 // A budget with nothing left: the failed send is not retried.
                 let mut bo = Backoffer::new(Default::default(), 0);
                 let result = tidb_kv::MppClient::dispatch_mpp_task(
@@ -2249,8 +2236,7 @@ mod mpp_read_batch_tests {
         assert_eq!(selected(&region), Ok(failed_store));
 
         let client = MPPClient::new(fixture.store.clone(), || 1);
-        let ctx: Arc<dyn MppContext> =
-            Arc::new(tidb_variable::mem_quota::StatementMemory::default());
+        let ctx = tidb_gocontext::Context::background();
         let mut bo = Backoffer::new(Default::default(), 0);
         let epoch = region.region.region_epoch.clone().unwrap();
         tidb_kv::MppClient::dispatch_mpp_task(
@@ -2321,10 +2307,9 @@ mod mpp_read_batch_tests {
             Opening::MemoryLimit,
         ));
         let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let initial = fixture.open_with_memory(memory.clone()).unwrap();
+        let initial = fixture.open().unwrap();
         let connections = fixture.connections.load(Ordering::SeqCst);
         let next_fixture = fixture.clone();
-        let next_memory = memory.clone();
         let mut response = ExecutorWithRetry::new(
             Box::new(MppTaskResponses {
                 streams: [Box::new(initial) as Box<dyn MppStreamResponse>].into(),
@@ -2336,7 +2321,7 @@ mod mpp_read_batch_tests {
             Box::new(move || {
                 assert_eq!(next_fixture.cancels.load(Ordering::SeqCst), 1);
                 let raw = next_fixture
-                    .open_with_memory(next_memory.clone())
+                    .open()
                     .map_err(QueryResponseError::Source)?;
                 Ok(Box::new(MppTaskResponses {
                     streams: [Box::new(raw) as Box<dyn MppStreamResponse>].into(),
@@ -2364,7 +2349,7 @@ mod mpp_read_batch_tests {
         let fixture =
             Fixture::with_opening(false, false, false, b"raw".to_vec(), Opening::TwoPackets);
         let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let raw = fixture.open_with_memory(memory.clone()).unwrap();
+        let raw = fixture.open().unwrap();
         let mut response = ExecutorWithRetry::new(
             Box::new(MppTaskResponses {
                 streams: [Box::new(raw) as Box<dyn MppStreamResponse>].into(),
@@ -2472,8 +2457,7 @@ mod mpp_read_batch_tests {
         for opening in [Opening::StallFirstPacket, Opening::Unavailable] {
             let fixture = Fixture::with_opening(false, false, false, Vec::new(), opening);
             fixture.warm_compute_cache();
-            let memory = tidb_variable::mem_quota::StatementMemory::default();
-            let killer = memory.sql_killer().clone();
+            let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
             let attempts = fixture.attempts.clone();
             let thread = std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -2481,24 +2465,19 @@ mod mpp_read_batch_tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 std::thread::sleep(Duration::from_millis(10));
-                killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                // Go: the coordinator's `cancelFunc` after a kill.
+                cancel.cancel();
             });
-            let result = fixture.open_target(&fixture.target(true), memory.clone());
+            let result = fixture.open_target(&fixture.target(true), &ctx);
             thread.join().unwrap();
             assert_eq!(
                 fixture.compute_stores(),
                 2,
                 "interrupted establishment invalidates PD topology"
             );
-            let error = match result {
-                Err(error) => error,
-                Ok(_) => panic!("KILL must terminate setup"),
-            };
-            assert!(matches!(MppError::after_stop(&memory, error),
-            MppError::Sql(error) if error.code == 1317));
+            assert!(result.is_err(), "a cancelled ctx must terminate setup");
             assert_eq!(fixture.attempts.load(Ordering::SeqCst), 1);
             assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
-            assert_eq!(memory.bytes_consumed(), 0);
         }
     }
 
@@ -2581,7 +2560,7 @@ mod mpp_read_batch_tests {
             let result = tokio::time::timeout(
                 Duration::from_millis(250),
                 mpp_setup(
-                    Some(&tidb_variable::mem_quota::StatementMemory::default()),
+                    Some(&tidb_gocontext::Context::background()),
                     Some(Duration::from_millis(20)),
                     "dispatch",
                     operation,
@@ -2601,21 +2580,17 @@ mod mpp_read_batch_tests {
     }
 
     #[test]
-    fn mpp_kill_interrupts_establishment_and_cancels_registered_gather() {
+    fn mpp_cancel_interrupts_establishment_and_cancels_registered_gather() {
         let fixture = Fixture::with_transport(false, false, true);
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let killer = Arc::clone(memory.sql_killer());
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
-            killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+            cancel.cancel();
         });
-        let result = fixture.open_with_memory(memory.clone());
+        let result = fixture.open_with_ctx(&ctx);
         thread.join().unwrap();
-        let error = result.err().expect("KILL must abort setup");
+        let error = result.err().expect("a cancelled ctx must abort setup");
         assert!(!error.contains("opening drained"), "{error}");
-        assert!(matches!(MppError::after_stop(&memory, error),
-            MppError::Sql(error) if error.code == 1317
-        ));
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
     }
 
@@ -2650,56 +2625,33 @@ mod mpp_read_batch_tests {
     }
 
     #[test]
-    fn natural_completion_releases_memory_without_cancel() {
+    fn natural_completion_reports_packet_sizes_without_cancel() {
         let fixture = Fixture::with_tail(false);
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let mut response = fixture.open_with_memory(memory.clone()).unwrap();
-        assert!(
-            memory.bytes_consumed() > 0,
-            "setup's retained first packet is unaccounted"
-        );
+        let mut response = fixture.open().unwrap();
+        assert_eq!(response.packet_size(), 0, "nothing was handed on yet");
         response.next().unwrap().unwrap();
-        assert!(memory.bytes_consumed() > 0);
+        assert!(response.packet_size() > 0, "Go `mppResponse.MemSize()`");
         assert_eq!(response.next().unwrap(), None);
-        assert_eq!(memory.bytes_consumed(), 0);
+        assert_eq!(response.packet_size(), 0);
         response.close().unwrap();
         drop(response);
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn quota_exceeded_is_a_typed_sql_failure_and_cleans_up() {
+    fn a_cancelled_ctx_interrupts_a_stalled_receive() {
         let fixture = Fixture::new();
-        let memory = tidb_variable::mem_quota::StatementMemory::new(2, tidb_vardef::OomAction::Cancel, 42);
-        let error = match fixture.open_with_memory(memory.clone()) {
-            Err(error) => error,
-            Ok(_) => panic!("the first packet must be accounted before setup returns"),
-        };
-        assert!(matches!(MppError::after_stop(&memory, error),
-            MppError::Sql(error) if error.code == 8175));
-        assert_eq!(memory.bytes_consumed(), 0);
-        assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn canonical_kill_interrupts_a_stalled_receive() {
-        let fixture = Fixture::new();
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let mut response = fixture.open_with_memory(memory.clone()).unwrap();
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let mut response = fixture.open_with_ctx(&ctx).unwrap();
         response.next().unwrap().unwrap();
-        let killer = Arc::clone(memory.sql_killer());
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
-            killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+            cancel.cancel();
         });
         let started = std::time::Instant::now();
-        assert!(matches!(
-            response.next(),
-            Err(QueryResponseError::Sql { code: 1317, .. })
-        ));
+        assert!(matches!(response.next(), Err(QueryResponseError::Cancelled)));
         thread.join().unwrap();
         assert!(started.elapsed() < Duration::from_millis(250));
-        assert_eq!(memory.bytes_consumed(), 0);
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
     }
 
@@ -2814,9 +2766,9 @@ mod mpp_read_batch_tests {
         let mut ranges = crate::batch_cop_tasks::Ranges::Native(vec![
             native_range(b"b", b"c"), native_range(b"p", b"x"),
         ]);
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
+        let ctx = tidb_gocontext::Context::background();
         let kv_context = tidb_kv::StatementKvContext::default();
-        let infos = split_key_ranges_by_locations(&store, &ranges, &memory, &kv_context)
+        let infos = split_key_ranges_by_locations(&store, &ranges, &ctx, &kv_context)
             .unwrap()
             .into_iter()
             .map(|mut lo| lo.info.materialize(&mut lo.region, &mut ranges))
@@ -2839,7 +2791,7 @@ mod mpp_read_batch_tests {
             }],
         ));
         assert_eq!(
-            split_key_ranges_by_locations(&store, &ranges, &memory, &kv_context)
+            split_key_ranges_by_locations(&store, &ranges, &ctx, &kv_context)
             .unwrap()
             .into_iter()
             .map(|mut lo| lo.info.materialize(&mut lo.region, &mut ranges))
