@@ -16,8 +16,12 @@ package util
 
 import (
 	"bufio"
+	"io"
 	"net"
-	"syscall"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // DefaultReaderSize is the default size of bufio.Reader.
@@ -26,7 +30,21 @@ const DefaultReaderSize = 16 * 1024
 // BufferedReadConn is a net.Conn compatible structure that reads from bufio.Reader.
 type BufferedReadConn struct {
 	net.Conn
-	rb *bufio.Reader
+	rb       *bufio.Reader
+	readLoop atomic.Pointer[connReadLoop]
+}
+
+type connReadLoop struct {
+	chunks          chan []byte
+	pending         []byte // Only the packet handler reads from the loop.
+	done            chan struct{}
+	closeOnce       sync.Once
+	alive           atomic.Bool
+	errMu           sync.Mutex
+	err             error
+	deadlineMu      sync.Mutex
+	deadline        time.Time
+	deadlineChanged chan struct{}
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
@@ -38,8 +56,141 @@ func NewBufferedReadConn(conn net.Conn) *BufferedReadConn {
 }
 
 // Read reads data from the connection.
-func (conn BufferedReadConn) Read(b []byte) (n int, err error) {
-	return conn.rb.Read(b)
+func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
+	loop := conn.readLoop.Load()
+	if loop == nil {
+		return conn.rb.Read(b)
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if len(loop.pending) > 0 {
+		n = copy(b, loop.pending)
+		loop.pending = loop.pending[n:]
+		return n, nil
+	}
+	for {
+		loop.deadlineMu.Lock()
+		deadline, changed := loop.deadline, loop.deadlineChanged
+		loop.deadlineMu.Unlock()
+		var timer *time.Timer
+		var timeout <-chan time.Time
+		if !deadline.IsZero() {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(remaining)
+			timeout = timer.C
+		}
+		select {
+		case chunk, ok := <-loop.chunks:
+			if timer != nil {
+				timer.Stop()
+			}
+			if !ok {
+				loop.errMu.Lock()
+				err = loop.err
+				loop.errMu.Unlock()
+				if err == nil {
+					err = io.EOF
+				}
+				return 0, err
+			}
+			n = copy(b, chunk)
+			loop.pending = chunk[n:]
+			return n, nil
+		case <-changed:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timeout:
+			return 0, os.ErrDeadlineExceeded
+		case <-loop.done:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, net.ErrClosed
+		}
+	}
+}
+
+// StartReadLoop starts a network reader after the connection handshake. The
+// caller continues to decode packets from Read while the reader observes EOF,
+// including TLS close_notify, during statement execution. The channel bounds
+// read-ahead so a client cannot force unbounded buffering during a long query.
+func (conn *BufferedReadConn) StartReadLoop() {
+	loop := &connReadLoop{
+		chunks:          make(chan []byte, 4),
+		done:            make(chan struct{}),
+		deadlineChanged: make(chan struct{}),
+	}
+	loop.alive.Store(true)
+	conn.readLoop.Store(loop)
+	go func() {
+		defer close(loop.chunks)
+		for {
+			// Peek waits for data without allocating a second 16 KiB buffer
+			// for every idle connection. This goroutine alone accesses rb.
+			if _, err := conn.rb.Peek(1); err != nil {
+				loop.errMu.Lock()
+				loop.err = err
+				loop.errMu.Unlock()
+				loop.alive.Store(false)
+				return
+			}
+			buf := make([]byte, conn.rb.Buffered())
+			n, err := conn.rb.Read(buf)
+			if err != nil {
+				loop.errMu.Lock()
+				loop.err = err
+				loop.errMu.Unlock()
+				loop.alive.Store(false)
+			}
+			if n > 0 {
+				select {
+				case loop.chunks <- buf[:n]:
+				case <-loop.done:
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+}
+
+// SetReadDeadline applies to the packet handler after StartReadLoop; the
+// background network reader must keep waiting for a peer close during a query.
+func (conn *BufferedReadConn) SetReadDeadline(t time.Time) error {
+	if loop := conn.readLoop.Load(); loop != nil {
+		loop.deadlineMu.Lock()
+		loop.deadline = t
+		close(loop.deadlineChanged)
+		loop.deadlineChanged = make(chan struct{})
+		loop.deadlineMu.Unlock()
+		return nil
+	}
+	return conn.Conn.SetReadDeadline(t)
+}
+
+// SetDeadline updates both the packet handler's read deadline and the
+// underlying connection's write deadline.
+func (conn *BufferedReadConn) SetDeadline(t time.Time) error {
+	if err := conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return conn.Conn.SetWriteDeadline(t)
+}
+
+// Close unblocks both the packet handler and the network reader.
+func (conn *BufferedReadConn) Close() error {
+	if loop := conn.readLoop.Load(); loop != nil {
+		loop.alive.Store(false)
+		loop.closeOnce.Do(func() { close(loop.done) })
+	}
+	return conn.Conn.Close()
 }
 
 // IsAlive detects the connection is alive or not.
@@ -47,48 +198,14 @@ func (conn BufferedReadConn) Read(b []byte) (n int, err error) {
 // return value = 0, means not alive
 // return value = 1, means still alive
 //
-// It probes the underlying socket with a non-consuming peek instead of reading
-// through the shared bufio.Reader. This matters because the probe is invoked
-// from SQLKiller checkpoints on arbitrary goroutines and therefore runs
-// concurrently with the connection read loop: touching rb from both goroutines
-// corrupts the reader (see pingcap/tidb#71852), and even a synchronized peek
-// would consume protocol bytes the read loop still needs.
-func (conn BufferedReadConn) IsAlive() int {
-	sc := unwrapSyscallConn(conn.Conn)
-	if sc == nil {
-		return -1
-	}
-	return probeConnAlive(sc)
-}
-
-// underlayConn is implemented by net.Conn wrappers that can hand back the
-// net.Conn they wrap: *tls.Conn and, since go-proxyprotocol v1.0.8, the
-// PROXY-protocol conn. Naming the method the same as *crypto/tls.Conn lets a
-// single unwrap rule cover every wrapper.
-type underlayConn interface {
-	NetConn() net.Conn
-}
-
-// unwrapSyscallConn returns a syscall.Conn for conn so that the peer-liveness
-// probe can work on the underlying file descriptor. TiDB wraps the raw socket
-// with BufferedReadConn and, when TLS or the PROXY protocol is enabled, with a
-// *tls.Conn or the PROXY-protocol conn. Both provide an underlayConn, so unwrap
-// through that shared interface until a syscall.Conn is reached. It returns nil
-// when no probed connection is found.
-func unwrapSyscallConn(conn net.Conn) syscall.Conn {
-	c := conn
-	for depth := 0; c != nil && depth < 16; depth++ {
-		if sc, ok := c.(syscall.Conn); ok {
-			return sc
+// Once StartReadLoop has started, the reader reports EOF independently of the
+// packet handler. Before that, liveness is unknown.
+func (conn *BufferedReadConn) IsAlive() int {
+	if loop := conn.readLoop.Load(); loop != nil {
+		if loop.alive.Load() {
+			return 1
 		}
-		switch v := c.(type) {
-		case underlayConn:
-			c = v.NetConn()
-		case *BufferedReadConn:
-			c = v.Conn
-		default:
-			return nil
-		}
+		return 0
 	}
-	return nil
+	return -1
 }

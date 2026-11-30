@@ -16,9 +16,13 @@ package util
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"math/big"
 	"net"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -50,29 +54,15 @@ func newTCPConnPair(t *testing.T) (client, server net.Conn) {
 	return client, server
 }
 
-// requireRawSocketProbeSupport skips the caller on platforms that have no
-// raw-socket liveness probe. The supported set mirrors the build tag on
-// conn_alive_unix.go. Keying the skip on the platform rather than on IsAlive's
-// return value keeps a broken probe a hard test failure instead of silently
-// skipping the assertions.
-func requireRawSocketProbeSupport(t *testing.T) {
-	t.Helper()
-	switch runtime.GOOS {
-	case "linux", "darwin", "freebsd":
-		return
-	default:
-		t.Skipf("raw socket liveness probe is not supported on %s", runtime.GOOS)
-	}
-}
-
 func TestBufferedReadConnIsAlive(t *testing.T) {
-	requireRawSocketProbeSupport(t)
 	client, server := newTCPConnPair(t)
 	c := NewBufferedReadConn(server)
+	require.Equal(t, -1, c.IsAlive(), "liveness is unknown before the read loop starts")
+	c.StartReadLoop()
+	t.Cleanup(func() { _ = c.Close() })
 	require.Equal(t, 1, c.IsAlive(), "an idle but connected peer must be alive")
 
-	// Pending data must be reported as alive and must NOT be consumed by the
-	// probe, otherwise the connection read loop would lose protocol bytes.
+	// The reader must preserve pending protocol bytes while reporting liveness.
 	payload := []byte("ping")
 	_, err := client.Write(payload)
 	require.NoError(t, err)
@@ -80,7 +70,7 @@ func TestBufferedReadConnIsAlive(t *testing.T) {
 	buf := make([]byte, len(payload))
 	_, err = io.ReadFull(c, buf)
 	require.NoError(t, err)
-	require.Equal(t, payload, buf, "the probe must not consume buffered data")
+	require.Equal(t, payload, buf, "the reader must preserve protocol bytes")
 
 	// A closed peer must be reported as not alive.
 	require.NoError(t, client.Close())
@@ -88,13 +78,109 @@ func TestBufferedReadConnIsAlive(t *testing.T) {
 		"a closed peer must be reported as not alive")
 }
 
-// TestBufferedReadConnConcurrentReadAndIsAlive is the regression test for
-// pingcap/tidb#71852: the liveness probe used to Peek through the same
-// bufio.Reader as Read, which corrupted the reader and panicked with
-// "slice bounds out of range [:32768] with capacity 16384". Run with -race.
+func TestBufferedReadConnIsAliveAfterTLSClose(t *testing.T) {
+	client, server := newTCPConnPair(t)
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	certificate := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, publicKey, privateKey)
+	require.NoError(t, err)
+	parsedCertificate, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(parsedCertificate)
+
+	serverTLS := tls.Server(server, &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}},
+	})
+	clientTLS := tls.Client(client, &tls.Config{RootCAs: roots, ServerName: "localhost"})
+	serverHandshake := make(chan error, 1)
+	go func() { serverHandshake <- serverTLS.Handshake() }()
+	require.NoError(t, clientTLS.Handshake())
+	require.NoError(t, <-serverHandshake)
+
+	conn := NewBufferedReadConn(serverTLS)
+	conn.StartReadLoop()
+	t.Cleanup(func() { _ = conn.Close() })
+	require.Equal(t, 1, conn.IsAlive())
+	pending := []byte("next command")
+	_, err = clientTLS.Write(pending)
+	require.NoError(t, err)
+	require.NoError(t, clientTLS.CloseWrite())
+	require.Eventually(t, func() bool { return conn.IsAlive() == 0 },
+		2*time.Second, 10*time.Millisecond,
+		"a TLS close_notify must be observed without a packet read")
+	got := make([]byte, len(pending))
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	require.Equal(t, pending, got)
+	_, err = conn.Read(got)
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
+	client, server := newTCPConnPair(t)
+	conn := NewBufferedReadConn(server)
+	first := []byte("buffered before the read loop starts")
+	_, err := client.Write(first)
+	require.NoError(t, err)
+	_, err = conn.rb.Peek(len(first))
+	require.NoError(t, err)
+
+	conn.StartReadLoop()
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	got := make([]byte, len(first))
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	require.Equal(t, first, got)
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, readErr := conn.Read(got)
+		readDone <- readErr
+	}()
+	require.NoError(t, conn.SetReadDeadline(time.Now()))
+	select {
+	case err = <-readDone:
+	case <-time.After(time.Second):
+		t.Fatal("read deadline did not interrupt the packet handler")
+	}
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
+	require.Equal(t, 1, conn.IsAlive(), "a handler timeout must not stop the network reader")
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	second := []byte("following packet")
+	_, err = client.Write(second)
+	require.NoError(t, err)
+	got = make([]byte, len(second))
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	require.Equal(t, second, got)
+
+	require.NoError(t, conn.SetDeadline(time.Now()))
+	_, err = conn.Read(got)
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
+	require.Equal(t, 1, conn.IsAlive(), "a combined deadline must not stop the network reader")
+}
+
+// TestBufferedReadConnConcurrentReadAndIsAlive checks that the SQLKiller
+// liveness check does not race with the packet handler. Run with -race.
 func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 	client, server := newTCPConnPair(t)
 	c := NewBufferedReadConn(server)
+	c.StartReadLoop()
+	t.Cleanup(func() { _ = c.Close() })
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -116,7 +202,7 @@ func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 		}
 	}()
 
-	// The connection read loop.
+	// The packet handler reads while IsAlive checks the reader's state.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -133,7 +219,6 @@ func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 		}
 	}()
 
-	// The SQLKiller liveness probe, running concurrently with Read.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	probes := 0
 	for time.Now().Before(deadline) {
@@ -145,56 +230,4 @@ func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 	_ = client.Close()
 	wg.Wait()
 	require.Greater(t, probes, 0)
-}
-
-// netConnWrapper mirrors third-party net.Conn wrappers that embed a net.Conn
-// and expose it through NetConn() net.Conn instead of promoting SyscallConn:
-// *tls.Conn and, since go-proxyprotocol v1.0.8, the PROXY-protocol conn used
-// when proxy-protocol is enabled. Its method set is net.Conn's plus NetConn.
-type netConnWrapper struct {
-	net.Conn
-}
-
-func (w *netConnWrapper) NetConn() net.Conn { return w.Conn }
-
-// embeddedConnWrapper mirrors a net.Conn wrapper that only embeds net.Conn and
-// promotes neither SyscallConn nor NetConn, so its file descriptor is not
-// reachable and the unwrap must report it as unwrappable.
-type embeddedConnWrapper struct {
-	net.Conn
-}
-
-func TestUnwrapSyscallConn(t *testing.T) {
-	_, server := newTCPConnPair(t)
-
-	require.NotNil(t, unwrapSyscallConn(server),
-		"a raw syscall.Conn must unwrap to itself")
-	require.NotNil(t, unwrapSyscallConn(NewBufferedReadConn(server)),
-		"a BufferedReadConn must unwrap to its embedded conn")
-	require.NotNil(t, unwrapSyscallConn(&netConnWrapper{Conn: server}),
-		"a wrapper exposing NetConn must unwrap to the syscall.Conn")
-
-	// A wrapper that exposes neither SyscallConn nor NetConn hides the fd and
-	// must be reported as unwrappable.
-	require.Nil(t, unwrapSyscallConn(&embeddedConnWrapper{Conn: server}),
-		"a wrapper with only an embedded net.Conn exposes no syscall.Conn")
-}
-
-// TestBufferedReadConnIsAliveThroughNetConnWrapper is the regression test for
-// proxy-protocol connections: the liveness probe must reach the syscall.Conn
-// hidden behind a wrapper that only exposes NetConn (the PROXY-protocol conn
-// provides it since go-proxyprotocol v1.0.8, replacing the reflection-based
-// unwrap).
-func TestBufferedReadConnIsAliveThroughNetConnWrapper(t *testing.T) {
-	requireRawSocketProbeSupport(t)
-	client, server := newTCPConnPair(t)
-	c := NewBufferedReadConn(&netConnWrapper{Conn: server})
-
-	require.Equal(t, 1, c.IsAlive(),
-		"a live peer behind a NetConn wrapper must be alive")
-
-	require.NoError(t, client.Close())
-	require.Eventually(t, func() bool { return c.IsAlive() == 0 },
-		2*time.Second, 10*time.Millisecond,
-		"a closed peer behind a NetConn wrapper must be reported as dead")
 }

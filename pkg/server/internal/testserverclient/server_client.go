@@ -1114,6 +1114,7 @@ func (cli *TestServerClient) RunTestLoadDataInTransaction(t *testing.T) {
 			require.NoError(t, err)
 			rows, _ := txn.Query("select * from t")
 			cli.CheckRows(t, rows, "1")
+			require.NoError(t, txn.Rollback())
 		},
 	)
 

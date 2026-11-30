@@ -1178,6 +1178,9 @@ func (cc *clientConn) Run(ctx context.Context) {
 		close(cc.quit)
 	}()
 
+	// The TLS handshake is complete. Keep reading the connection while Run
+	// dispatches a statement so SQLKiller can observe a graceful TLS close.
+	cc.bufReadConn.StartReadLoop()
 	cc.addConnMetrics()
 
 	var traceInfo *tracing.TraceInfo
