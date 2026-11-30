@@ -4936,6 +4936,7 @@ func (e *executor) dropTableObject(
 			if err != nil {
 				return err
 			}
+			failpoint.InjectCall("afterPlanForeignKeyDrop")
 		}
 		switch tableObjectType {
 		case materializedViewObject:

@@ -493,3 +493,40 @@ func TestForeignKeyDropOrderBoundaries(t *testing.T) {
 	tk.MustQuery("show tables like 'a'").Check(testkit.Rows())
 	tk.MustQuery("show tables like 'b'").Check(testkit.Rows())
 }
+
+func TestForeignKeyDropConcurrentRename(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	other := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	other.MustExec("use test")
+	for _, ifExists := range []bool{false, true} {
+		for _, recreate := range []bool{false, true} {
+			tk.MustExec("create table p(id int primary key)")
+			tk.MustExec("create table c(id int primary key, pid int, foreign key(pid) references p(id))")
+			tk.MustExec("insert into p values (1)")
+			tk.MustExec("insert into c values (1,1)")
+			called := false
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop", func() {
+				called = true
+				other.MustExec("rename table c to c2")
+				if recreate {
+					other.MustExec("create table c(id int primary key)")
+				}
+			})
+			sql := "drop table p,c"
+			if ifExists {
+				sql = "drop table if exists p,c"
+			}
+			err := tk.ExecToErr(sql)
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop")
+			require.True(t, called)
+			require.Error(t, err, "ifExists=%v recreate=%v", ifExists, recreate)
+			t.Logf("ifExists=%v recreate=%v error=%v", ifExists, recreate, err)
+			tk.MustQuery("select * from p").Check(testkit.Rows("1"))
+			tk.MustQuery("select * from c2").Check(testkit.Rows("1 1"))
+			require.Error(t, tk.ExecToErr("insert into c2 values (2,999)"))
+			tk.MustExec("drop table if exists c2,c,p")
+		}
+	}
+}
