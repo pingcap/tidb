@@ -175,6 +175,7 @@ type storageClassIntervalRecalcHooks struct {
 	ticks     atomic.Int64
 	period    atomic.Int64
 	submitted atomic.Int64
+	disabled  atomic.Int64
 	rounds    chan struct{}
 	// beforeSubmit runs once, before the next job is submitted.
 	beforeSubmit atomic.Pointer[func()]
@@ -195,6 +196,9 @@ func enableStorageClassIntervalRecalcHooks(t *testing.T) *storageClassIntervalRe
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterStorageClassIntervalRecalcRound", func() {
 		h.rounds <- struct{}{}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterStorageClassIntervalRecalcDisabled", func() {
+		h.disabled.Add(1)
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeStorageClassIntervalRecalcSubmit", func(int64) {
 		h.submitted.Add(1)
@@ -437,6 +441,34 @@ func TestStorageClassIntervalRecalcDisabled(t *testing.T) {
 	})
 	h.waitTicksWithoutRounds(t)
 	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
+	// The disabled log is written once, not on every check.
+	require.EqualValues(t, 1, h.disabled.Load())
+
+	// The period becomes zero while a round is running: the disabled log comes
+	// only after that round finishes.
+	releaseRound := make(chan struct{})
+	roundBlocked := make(chan struct{})
+	blockRound := func() {
+		close(roundBlocked)
+		<-releaseRound
+	}
+	h.beforeSubmit.Store(&blockRound)
+	h.period.Store(int64(time.Millisecond))
+	select {
+	case <-roundBlocked:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "storage class interval recalculation round did not submit")
+	}
+	h.period.Store(-1)
+	time.Sleep(100 * time.Millisecond)
+	require.EqualValues(t, 1, h.disabled.Load())
+	for len(h.rounds) > 0 {
+		<-h.rounds
+	}
+	close(releaseRound)
+	require.Eventually(t, func() bool { return h.disabled.Load() == 2 }, 10*time.Second, time.Millisecond)
+	require.Len(t, h.rounds, 1, "the blocked round finishes before the disabled log")
+	waitStorageClassJobsDone(t, tk)
 }
 
 // TestStorageClassIntervalRecalcUnreachableInvalidLessThan checks that a rule an

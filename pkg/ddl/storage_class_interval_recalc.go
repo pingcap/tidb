@@ -161,6 +161,11 @@ func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
 func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 	defer r.forgetPendingJobs()
 	var lastRound time.Time
+	// loggedDisabled makes the disabled log appear once each time the period
+	// becomes zero, and once when a new owner starts with a zero period. The loop
+	// runs one round at a time, so the log never comes before a round that was
+	// running when the period changed; the downgrade procedure waits for it.
+	loggedDisabled := false
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -171,11 +176,19 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 		}
 		period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
 		failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
-		if period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
-			config.GetGlobalConfig().EnableStorageClass {
-			lastRound = time.Now()
-			r.runRound(ctx)
-			failpoint.InjectCall("afterStorageClassIntervalRecalcRound")
+		if period <= 0 {
+			if !loggedDisabled {
+				logutil.DDLLogger().Info("storage class interval recalculation disabled")
+				loggedDisabled = true
+				failpoint.InjectCall("afterStorageClassIntervalRecalcDisabled")
+			}
+		} else {
+			loggedDisabled = false
+			if (lastRound.IsZero() || time.Since(lastRound) >= period) && config.GetGlobalConfig().EnableStorageClass {
+				lastRound = time.Now()
+				r.runRound(ctx)
+				failpoint.InjectCall("afterStorageClassIntervalRecalcRound")
+			}
 		}
 		checkInterval := storageClassIntervalRecalcCheckInterval
 		failpoint.InjectCall("mockStorageClassIntervalRecalcCheckInterval", &checkInterval)
