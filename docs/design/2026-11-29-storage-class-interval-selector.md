@@ -2,7 +2,7 @@
 
 - Author(s): [Weiyang Huang](https://github.com/hhwyt)
 - Discussion PR: https://github.com/pingcap/tidb/pull/73918
-- Tracking Issue: https://github.com/pingcap/tidb/issues/69625
+- Tracking Issue: https://github.com/pingcap/tidb/issues/73919
 - Implementation PR: https://github.com/pingcap/tidb/pull/73235
 
 ## Table of Contents
