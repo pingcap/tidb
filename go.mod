@@ -110,9 +110,16 @@ require (
 	github.com/stathat/consistent v1.0.0
 	github.com/stretchr/testify v1.11.1
 	github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2
+<<<<<<< HEAD
 	github.com/tikv/client-go/v2 v2.0.8-0.20261009094410-e8f1bece4510
 	github.com/tikv/pd/client v0.0.0-20260514095636-e99988475b0c
 	github.com/timakin/bodyclose v0.0.0-20241222091800-1db5c5ca4d67
+=======
+	github.com/tiancaiamao/gp v0.0.0-20221230034425-4025bc8a4d4a
+	github.com/tikv/client-go/v2 v2.0.8-0.20261118060352-2e737721f509
+	github.com/tikv/pd/client v0.0.0-20261127111241-9de8977ba632
+	github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c
+>>>>>>> c720fd7b6b6 (*: update PD client to remove closed TSO stream metrics (#73898))
 	github.com/twmb/murmur3 v1.1.6
 	github.com/uber/jaeger-client-go v2.22.1+incompatible
 	github.com/vbauerster/mpb/v7 v7.5.3
