@@ -1151,6 +1151,36 @@ func TestConnExecutionTimeout(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestKillConnectionReadCannotBeReset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+
+	conn := CreateMockConn(t, srv).(*mockConn)
+	client, server := net.Pipe()
+	defer client.Close()
+	conn.bufReadConn = serverutil.NewBufferedReadConn(server)
+	conn.pkt = packetio.New(conn.bufReadConn)
+	conn.bufReadConn.StartReadLoop()
+	defer conn.Close()
+
+	// KILL can arrive after Run has entered the reading state but before
+	// PacketIO sets its next per-packet deadline.
+	srv.Kill(conn.ID(), false, false, false)
+	conn.pkt.SetReadTimeout(time.Hour)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := conn.pkt.ReadPacket()
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("killed connection blocked after PacketIO reset the read deadline")
+	}
+}
+
 func TestConnCopRPCExecutionTimeout(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

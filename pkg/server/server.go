@@ -1153,9 +1153,7 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
 				logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
 			}
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
+			conn.bufReadConn.InterruptRead()
 		}
 		if normalCloseMsg != "" && s.StandbyController != nil {
 			tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]

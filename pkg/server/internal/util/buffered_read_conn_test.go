@@ -172,6 +172,32 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 	require.ErrorAs(t, err, &netErr)
 	require.True(t, netErr.Timeout())
 	require.Equal(t, 1, conn.IsAlive(), "a combined deadline must not stop the network reader")
+
+	// An interrupt must let a packet read return without waiting for peer data.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Hour)))
+	readDone = make(chan error, 1)
+	go func() {
+		_, readErr := conn.Read(got)
+		readDone <- readErr
+	}()
+	conn.InterruptRead()
+	select {
+	case err = <-readDone:
+	case <-time.After(time.Second):
+		t.Fatal("packet read did not return after interruption")
+	}
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
+
+	// An interrupt before StartReadLoop must still affect later packet reads.
+	_, preLoopServer := newTCPConnPair(t)
+	preLoopConn := NewBufferedReadConn(preLoopServer)
+	preLoopConn.InterruptRead()
+	preLoopConn.StartReadLoop()
+	t.Cleanup(func() { _ = preLoopConn.Close() })
+	_, err = preLoopConn.Read(got)
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
 }
 
 // TestBufferedReadConnConcurrentReadAndIsAlive checks that the SQLKiller

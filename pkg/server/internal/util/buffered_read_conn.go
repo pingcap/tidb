@@ -30,8 +30,10 @@ const DefaultReaderSize = 16 * 1024
 // BufferedReadConn is a net.Conn compatible structure that reads from bufio.Reader.
 type BufferedReadConn struct {
 	net.Conn
-	rb       *bufio.Reader
-	readLoop atomic.Pointer[connReadLoop]
+	rb              *bufio.Reader
+	readLoop        atomic.Pointer[connReadLoop]
+	readInterrupted chan struct{}
+	interruptOnce   sync.Once
 }
 
 type connReadLoop struct {
@@ -40,8 +42,7 @@ type connReadLoop struct {
 	done            chan struct{}
 	closeOnce       sync.Once
 	alive           atomic.Bool
-	errMu           sync.Mutex
-	err             error
+	err             error // Written before chunks closes; read only after it closes.
 	deadlineMu      sync.Mutex
 	deadline        time.Time
 	deadlineChanged chan struct{}
@@ -50,19 +51,25 @@ type connReadLoop struct {
 // NewBufferedReadConn creates a BufferedReadConn.
 func NewBufferedReadConn(conn net.Conn) *BufferedReadConn {
 	return &BufferedReadConn{
-		Conn: conn,
-		rb:   bufio.NewReaderSize(conn, DefaultReaderSize),
+		Conn:            conn,
+		rb:              bufio.NewReaderSize(conn, DefaultReaderSize),
+		readInterrupted: make(chan struct{}),
 	}
 }
 
 // Read reads data from the connection.
 func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 	loop := conn.readLoop.Load()
+	if loop != nil && len(b) == 0 {
+		return 0, nil
+	}
+	select {
+	case <-conn.readInterrupted:
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
 	if loop == nil {
 		return conn.rb.Read(b)
-	}
-	if len(b) == 0 {
-		return 0, nil
 	}
 	if len(loop.pending) > 0 {
 		n = copy(b, loop.pending)
@@ -89,9 +96,7 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 				timer.Stop()
 			}
 			if !ok {
-				loop.errMu.Lock()
 				err = loop.err
-				loop.errMu.Unlock()
 				if err == nil {
 					err = io.EOF
 				}
@@ -111,6 +116,11 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 				timer.Stop()
 			}
 			return 0, net.ErrClosed
+		case <-conn.readInterrupted:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, os.ErrDeadlineExceeded
 		}
 	}
 }
@@ -133,18 +143,14 @@ func (conn *BufferedReadConn) StartReadLoop() {
 			// Peek waits for data without allocating a second 16 KiB buffer
 			// for every idle connection. This goroutine alone accesses rb.
 			if _, err := conn.rb.Peek(1); err != nil {
-				loop.errMu.Lock()
 				loop.err = err
-				loop.errMu.Unlock()
 				loop.alive.Store(false)
 				return
 			}
 			buf := make([]byte, conn.rb.Buffered())
 			n, err := conn.rb.Read(buf)
 			if err != nil {
-				loop.errMu.Lock()
 				loop.err = err
-				loop.errMu.Unlock()
 				loop.alive.Store(false)
 			}
 			if n > 0 {
@@ -173,6 +179,13 @@ func (conn *BufferedReadConn) SetReadDeadline(t time.Time) error {
 		return nil
 	}
 	return conn.Conn.SetReadDeadline(t)
+}
+
+// InterruptRead permanently interrupts packet reads when the connection is killed.
+// The server registers connections after the handshake and starts the read loop
+// before reading packets, so no pre-loop read can be pending when it calls this.
+func (conn *BufferedReadConn) InterruptRead() {
+	conn.interruptOnce.Do(func() { close(conn.readInterrupted) })
 }
 
 // SetDeadline updates both the packet handler's read deadline and the
