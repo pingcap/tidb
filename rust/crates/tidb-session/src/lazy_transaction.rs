@@ -477,10 +477,17 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
-    fn advance_for_update_ts(&self) -> Result<u64, String> {
+    fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
         let mut state = self.shared.state();
         Shared::activate_in(&mut state)?;
-        state.open.as_ref().expect("just activated").advance_for_update_ts()
+        state.open.as_ref().expect("just activated").set_for_update_ts(timestamp)
+    }
+
+    fn retry_fair_locking(&self) -> Result<(), String> {
+        match self.shared.state().open.as_ref() {
+            Some(transaction) => transaction.retry_fair_locking(),
+            None => Ok(()),
+        }
     }
 
     fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {

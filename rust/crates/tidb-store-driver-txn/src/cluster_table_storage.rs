@@ -851,7 +851,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             arm_fair_locking(&mut state, self.fair_locking.load(std::sync::atomic::Ordering::Acquire));
             match &mut *state {
                 SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                    .advance_for_update_ts()
+                    .fetch_for_update_ts()
                     .map_err(|error| StorageError::Backend(error.to_string()))?,
                 _ => {
                     return Err(StorageError::Backend(
@@ -1105,26 +1105,42 @@ impl<S: StoreClient> SessionTransaction<S> {
         }
     }
 
-    /// Go `updateForUpdateTS`: a fresh timestamp becomes the pessimistic
-    /// transaction's for-update timestamp, which a retried statement reads
-    /// and locks at.
+    /// Go `txn.SetOption(kv.SnapshotTS, ts)` / `TxnCtx.SetForUpdateTS`: the
+    /// for-update timestamp the provider's `updateForUpdateTS` fetched.
     ///
     /// # Errors
     ///
-    /// The timestamp could not be fetched, or the transaction is not
-    /// pessimistic.
-    pub fn advance_for_update_ts(&self) -> Result<u64, StorageError> {
+    /// The timestamp does not advance, or the transaction is not pessimistic.
+    pub fn set_for_update_ts(&self, timestamp: u64) -> Result<(), StorageError> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
             SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                .advance_for_update_ts()
+                .set_for_update_ts(timestamp)
                 .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
             _ => Err(StorageError::Backend(
                 "only a pessimistic transaction advances its for-update timestamp".to_owned(),
             )),
+        }
+    }
+
+    /// Go `KVTxn.RetryFairLocking` (the provider's `OnStmtRetry`).
+    ///
+    /// # Errors
+    ///
+    /// The client could not restart the fair-locking scope.
+    pub fn retry_fair_locking(&self) -> Result<(), StorageError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *state {
+            SessionTransactionState::Pessimistic { transaction, .. } => transaction
+                .retry_fair_locking()
+                .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
+            _ => Ok(()),
         }
     }
 
@@ -1753,7 +1769,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
             arm_fair_locking(&mut state, self.fair_locking.load(std::sync::atomic::Ordering::Acquire));
             let advanced = match &mut *state {
                 SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                    .advance_for_update_ts()
+                    .fetch_for_update_ts()
                     .map_err(|error| StorageError::Backend(error.to_string()))?,
                 _ => {
                     return Err(StorageError::Backend(

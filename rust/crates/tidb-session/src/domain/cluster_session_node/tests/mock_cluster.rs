@@ -455,6 +455,10 @@ impl MockTransactions {
 
 impl ClusterTransactions for MockTransactions {
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected mock Store call")}
+    /// A current read is at a fresh timestamp.
+    fn fresh_timestamp(&self) -> Result<u64, String> {
+        Ok(self.0.timestamp())
+    }
     fn prepare_snapshot(
         &self,
         resource_group: &str,
@@ -702,9 +706,13 @@ impl OpenClusterTransaction for MockSessionTransaction {
         self.cluster.statement_lock_failure.lock().unwrap().take()
     }
 
-    /// A pessimistic locking read is a current read, at a fresh timestamp.
-    fn advance_for_update_ts(&self) -> Result<u64, String> {
-        Ok(self.cluster.timestamp())
+    /// The provider's fresh for-update timestamp (`updateForUpdateTS`).
+    fn set_for_update_ts(&self, _timestamp: u64) -> Result<(), String> {
+        if self.pessimistic {
+            Ok(())
+        } else {
+            Err("only a pessimistic transaction advances its for-update timestamp".to_owned())
+        }
     }
 
     fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {

@@ -394,7 +394,7 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
     txn.set_fair_locking(true);
     txn.acquire_locks(&[b"stale".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
-    txn.advance_for_update_ts().unwrap();
+    txn.fetch_for_update_ts().unwrap();
     txn.acquire_locks(&[b"wanted".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
     txn.finish_statement(true).unwrap();
@@ -825,7 +825,7 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     )
     .unwrap();
     let lock_for_update_ts = sent.lock().unwrap().locks[0].for_update_ts;
-    let statement_ts = txn.advance_for_update_ts().unwrap();
+    let statement_ts = txn.fetch_for_update_ts().unwrap();
     assert!(statement_ts > lock_for_update_ts);
     let outcome_start_ts = txn.start_ts();
     let outcome = txn
@@ -1081,7 +1081,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
         .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*failure)), "{failure}");
-    txn.advance_for_update_ts().unwrap();
+    txn.fetch_for_update_ts().unwrap();
     let acquired = txn
         .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
@@ -1134,7 +1134,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     let (mut first, result) = waiter.join().unwrap();
     let woken = result.unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*woken)), "{woken}");
-    first.advance_for_update_ts().unwrap();
+    first.fetch_for_update_ts().unwrap();
     first
         .acquire_locks(&[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();

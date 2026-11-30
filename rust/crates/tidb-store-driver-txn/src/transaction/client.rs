@@ -974,25 +974,42 @@ impl<S: PdClient> TikvTxn<S> {
         }
         Ok(())
     }
-    /// Allocates a fresh statement timestamp and forwards the native fair retry hook.
-    pub fn advance_for_update_ts(&mut self) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let store = &self.store;
-        let timestamp = store
-            .block_on(store.store().current_timestamp())
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?
-            .version();
+    /// Go `txn.SetOption(kv.SnapshotTS, ts)` with `TxnCtx.SetForUpdateTS`:
+    /// the statement's for-update timestamp, which the provider fetched
+    /// (`updateForUpdateTS`), and the restart of a non-SQL user's statement
+    /// stage (Go `StmtRollback`).
+    pub fn set_for_update_ts(&mut self, timestamp: u64) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if timestamp <= self.for_update_ts {
             return Err("for_update_ts did not advance".into());
-        }
-        if self.is_statement_locking() {
-            self.retry_statement_locking().map_err(|error| self.extract_key_err(error))?;
         }
         if let Some(stage) = self.statement_stage.take() {
             self.cleanup(stage);
             self.statement_stage = Some(self.staging());
         }
         self.for_update_ts = timestamp;
+        Ok(())
+    }
+    /// Go `getForUpdateTs` done at the driver for the deferred snapshot's
+    /// first read and `fresh_statement_snapshot` (until the provider owns
+    /// that fetch too, ExecPlan R2b-5 step (ii)(c)): a fresh TSO set as the
+    /// for-update timestamp, retrying fair locking.
+    pub fn fetch_for_update_ts(&mut self) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let store = &self.store;
+        let timestamp = store
+            .block_on(store.store().current_timestamp())
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?
+            .version();
+        self.retry_fair_locking()?;
+        self.set_for_update_ts(timestamp)?;
         Ok(timestamp)
+    }
+    /// Go `KVTxn.RetryFairLocking`, which the provider's `OnStmtRetry` calls
+    /// in fair-locking mode.
+    pub fn retry_fair_locking(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_statement_locking() {
+            self.retry_statement_locking().map_err(|error| self.extract_key_err(error))?;
+        }
+        Ok(())
     }
     /// Forwards statement locking and absence checks to the native client.
     pub fn acquire_locks(

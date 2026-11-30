@@ -446,10 +446,16 @@ pub trait OpenClusterTransaction: Send {
         0
     }
 
-    /// Go `updateForUpdateTS`: a fresh for-update timestamp, which a retried
-    /// statement reads and locks at.
-    fn advance_for_update_ts(&self) -> Result<u64, String> {
+    /// Go `txn.SetOption(kv.SnapshotTS, ts)` / `TxnCtx.SetForUpdateTS`: the
+    /// for-update timestamp the provider fetched (`updateForUpdateTS`),
+    /// which a retried statement reads and locks at.
+    fn set_for_update_ts(&self, _timestamp: u64) -> Result<(), String> {
         Err("only a pessimistic transaction advances its for-update timestamp".to_owned())
+    }
+
+    /// Go `KVTxn.RetryFairLocking` (`OnStmtRetry` in fair-locking mode).
+    fn retry_fair_locking(&self) -> Result<(), String> {
+        Ok(())
     }
 
     /// Starts a current-read statement without changing the transaction's
@@ -1242,8 +1248,12 @@ where
         SessionTransaction::for_update_ts(self)
     }
 
-    fn advance_for_update_ts(&self) -> Result<u64, String> {
-        SessionTransaction::advance_for_update_ts(self).map_err(|error| error.to_string())
+    fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
+        SessionTransaction::set_for_update_ts(self, timestamp).map_err(|error| error.to_string())
+    }
+
+    fn retry_fair_locking(&self) -> Result<(), String> {
+        SessionTransaction::retry_fair_locking(self).map_err(|error| error.to_string())
     }
 
     fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {

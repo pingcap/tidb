@@ -129,6 +129,30 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `SessionTransaction::lock_key_if_exists` / `lock_keys_with_values`. The
   live surface is `lock_staged_keys_with_assertions` and
   `lock_staged_keys_in_share_mode` (Go `LockKeys` with `InShareMode`).
+- [ ] R2b-5 step (ii) (2026-12-01; (a) and (b) done, (c) open): Go's pessimistic RR provider
+  owns `forUpdateTS` / `latestForUpdateTS`: `getForUpdateTs` fetches a TSO
+  when `GetSnapshotWithStmtForUpdateTS` / `GetStmtForUpdateTS` first needs
+  it and hands it to the transaction (`TxnCtx.SetForUpdateTS`,
+  `txn.SetOption(kv.SnapshotTS, ts)`); `handleAfterPessimisticLockError`
+  calls `updateForUpdateTS` (a fresh `CurrentVersion`), and `OnStmtRetry`
+  promotes it and calls `RetryFairLocking` when in fair-locking mode. Rust:
+  the provider asks `txn.for_update_ts()` / `advance_for_update_ts()`;
+  `TikvTxn::advance_for_update_ts` fetches the TSO, retries fair locking
+  and resets the statement stage in one call, and the deferred snapshot
+  fetches lazily on its first read (`advance_on_first_read`), which Go does
+  at snapshot creation. Steps: (a) `TxnContext::current_version` (Go
+  `sctx.GetStore().CurrentVersion`) and the provider's two timestamps;
+  (b) `OpenClusterTransaction::set_for_update_ts` (Go `SnapshotTS`) and
+  `retry_fair_locking`, `advance_for_update_ts` goes; (c) the deferred
+  snapshot reads at the provider's timestamp, fetched at creation.
+  Done (a)+(b): `TxnContext::current_version`; the RR / RC providers keep
+  `latest_for_update_ts`, run `updateForUpdateTS` at
+  `OnStmtErrorForNextAction(AfterPessimisticLock)` (RC also when a retry
+  comes without one) and promote it with `RetryFairLocking` at
+  `OnStmtRetry`; `OpenClusterTransaction::advance_for_update_ts` is
+  `set_for_update_ts` + `retry_fair_locking`. Left for (c): the driver's
+  `fetch_for_update_ts` (deferred snapshot's first read,
+  `fresh_statement_snapshot`).
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710

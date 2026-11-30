@@ -10736,8 +10736,10 @@ dependencies = [
  "tidb-kv",
  "tidb-planner",
  "tidb-planner-core-operator-physicalop",
+ "tidb-proto",
  "tidb-sessionctx",
  "tidb-store-driver-error",
+ "tidb-store-driver-txn",
  "tikv-client",
 ]
 

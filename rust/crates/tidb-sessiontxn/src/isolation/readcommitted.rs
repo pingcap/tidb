@@ -29,16 +29,19 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 /// step advanced to.
 pub struct PessimisticRCTxnContextProvider {
     txn: Box<dyn OpenClusterTransaction>,
-    /// The for-update timestamp `OnStmtRetry` fetched for the current
-    /// statement's retry.
+    /// The for-update timestamp the current statement's retry reads and
+    /// locks at.
     retry_ts: Option<u64>,
+    /// What `updateForUpdateTS` fetched after a lock error, promoted by
+    /// `OnStmtRetry`.
+    latest_for_update_ts: Option<u64>,
 }
 
 impl PessimisticRCTxnContextProvider {
     /// The provider of a pessimistic READ-COMMITTED transaction.
     #[must_use]
     pub fn new(txn: Box<dyn OpenClusterTransaction>) -> Self {
-        Self { txn, retry_ts: None }
+        Self { txn, retry_ts: None, latest_for_update_ts: None }
     }
 
     /// Go `GetSnapshotWithStmtReadTS` and `GetSnapshotWithStmtForUpdateTS`
@@ -128,13 +131,19 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
             cx.set_rc_check_ts();
         }
         self.retry_ts = None;
+        self.latest_for_update_ts = None;
         Ok(())
     }
 
-    // Go `updateForUpdateTS` (RC: `prepareStmt`'s fresh statement future).
-    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
-        self.retry_ts = Some(self.txn.advance_for_update_ts().map_err(SqlQueryError::unknown)?);
-        Ok(())
+    // Go RC `OnStmtRetry`: a fresh statement timestamp (`prepareStmt`), the
+    // one a lock error's `updateForUpdateTS` fetched when there is one, and
+    // fair locking retries.
+    fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+        if self.latest_for_update_ts.is_none() {
+            super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
+        }
+        self.retry_ts = self.latest_for_update_ts.take();
+        self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict or a
@@ -148,7 +157,10 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         error: SqlQueryError,
     ) -> Result<StmtErrorAction, SqlQueryError> {
         match point {
-            StmtErrorHandlePoint::AfterPessimisticLock => retry_ready(),
+            StmtErrorHandlePoint::AfterPessimisticLock => {
+                super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
+                retry_ready()
+            }
             // Go `handleAfterQueryError`: a write conflict met by a
             // statement that read with `RCCheckTS` is retried from the
             // beginning.

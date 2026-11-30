@@ -155,6 +155,9 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     /// Whether the statement is a locking read (`SELECT ... FOR UPDATE`):
     /// the snapshot handle takes it to route reads that lock in execution.
     fn locking_read(&self) -> bool;
+    /// Go `sctx.GetStore().CurrentVersion(txnScope)`: a fresh TSO, which
+    /// `updateForUpdateTS` makes the statement's for-update timestamp.
+    fn current_version(&self) -> Result<u64, SqlQueryError>;
 }
 
 /// The provider's pending transaction future, held weakly by its advisor:

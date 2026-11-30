@@ -156,7 +156,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     // taking the key now must first advance to a statement timestamp that can
     // see the new version. This is the whole point of statement-level retry.
     let statement_ts = waiter
-        .advance_for_update_ts()
+        .fetch_for_update_ts()
         .expect("a retried statement gets a newer timestamp");
     assert!(statement_ts > commit_ts);
     let acquired = waiter

@@ -536,10 +536,11 @@ impl StatementLifecycle<'_> {
     fn provider_retries_lock_error(&mut self, lock_error: LockSqlError) -> Result<(), SqlQueryError> {
         let error = transactions::sql_error(lock_error);
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Err(error);
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         match provider.on_stmt_error_for_next_action(
             &mut cx,
             tidb_sessiontxn::StmtErrorHandlePoint::AfterPessimisticLock,
@@ -555,10 +556,11 @@ impl StatementLifecycle<'_> {
     /// failed with `code` before any row reached the client.
     pub fn retry_after_query_error(&mut self, code: u16) -> bool {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return false;
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         matches!(
             provider.on_stmt_error_for_next_action(
                 &mut cx,
@@ -572,20 +574,22 @@ impl StatementLifecycle<'_> {
     /// Go `OnPessimisticStmtStart` on the session transaction's provider.
     fn on_provider_pessimistic_stmt_start(&mut self) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         provider.on_pessimistic_stmt_start(&mut cx)
     }
 
     /// Go `OnPessimisticStmtEnd` on the session transaction's provider.
     fn on_provider_pessimistic_stmt_end(&mut self, is_successful: bool) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         provider.on_pessimistic_stmt_end(&mut cx, is_successful)
     }
 
@@ -603,10 +607,11 @@ impl StatementLifecycle<'_> {
 
     fn on_provider_stmt(&mut self, retry: bool, node: Option<&tidb_ast::Stmt>) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         if retry {
             return provider.on_stmt_retry(&mut cx);
         }
@@ -625,9 +630,10 @@ impl StatementLifecycle<'_> {
         // `GetSnapshotWithStmtReadTS` / `GetSnapshotWithStmtForUpdateTS`; a
         // DML or locking read takes the for-update one).
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         if let Some(provider) = self.txn.provider_mut() {
             let locking_read = shape == StatementReadShape::LockingRead;
-            let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read };
+            let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read };
             let snapshot = if is_dml || locking_read {
                 provider.get_snapshot_with_stmt_for_update_ts(&mut cx)
             } else {
@@ -638,7 +644,7 @@ impl StatementLifecycle<'_> {
             // timestamp (`GetSnapshotWithStmtReadTS`); an insert / update /
             // delete reads everything at the for-update one.
             if locking_read && !is_dml && provider.stmt_read_ts_precedes_for_update_ts() {
-                let mut read_cx = SessionTxnContext { session: cx.session, in_txn, locking_read: false };
+                let mut read_cx = SessionTxnContext { session: cx.session, transactions: &transactions, in_txn, locking_read: false };
                 let read_snapshot = provider.get_snapshot_with_stmt_read_ts(&mut read_cx)?;
                 self.slot
 

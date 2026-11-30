@@ -22,3 +22,5 @@ tikv-client = { workspace = true }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-proto = { path = "../tidb-proto" }
+tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }

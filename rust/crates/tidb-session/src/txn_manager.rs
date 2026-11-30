@@ -212,6 +212,9 @@ fn new_provider_with_request(
 /// The session as Go's providers read `sctx` (see [`TxnContext`]).
 pub(crate) struct SessionTxnContext<'a> {
     pub(crate) session: &'a mut Session,
+    /// Go `sctx.GetStore()`, which the provider's `updateForUpdateTS` asks
+    /// for a `CurrentVersion`.
+    pub(crate) transactions: &'a Arc<dyn ClusterTransactions>,
     /// Go `InTxn()` at the moment of the call.
     pub(crate) in_txn: bool,
     /// The statement is a `SELECT ... FOR UPDATE`.
@@ -236,6 +239,9 @@ impl TxnContext for SessionTxnContext<'_> {
     }
     fn locking_read(&self) -> bool {
         self.locking_read
+    }
+    fn current_version(&self) -> Result<u64, SqlQueryError> {
+        self.transactions.fresh_timestamp().map_err(SqlQueryError::unknown)
     }
 }
 
