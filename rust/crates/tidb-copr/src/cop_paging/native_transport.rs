@@ -127,12 +127,10 @@ impl From<NativeCopError> for QueryResponseError {
                     message: cop_other_error(&error).unwrap_or_default().to_owned(),
                 }
             }
-            // Go `ToTiDBErr`: an exhausted backoff is its class's storage error.
+            // Go `handleTaskOnce`: `derr.ToTiDBErr(err)` of every send error.
             NativeCopError::Client(error) => {
-                let converted = tidb_store_driver_error::backoff::client_backoff_terminal(&error)
-                    .map(|_| tidb_store_driver_error::driver_error::to_tidb_err(&error));
-                match converted {
-                    Some(tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted)) => Self::Sql {
+                match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
+                    tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
                         code: u16::try_from(converted.code().value())
                             .expect("registered storage error fits the MySQL protocol"),
                         // The client reads Go's `terror.ToSQLError`
@@ -1213,6 +1211,12 @@ mod tests {
             ),
             "{region_unavailable:?}"
         );
+        // Not a backoff sentinel: Go's `handleTaskOnce` still converts it
+        // (`ErrLockAcquireFailAndNoWaitSet`, 3572).
+        let no_wait = QueryResponseError::from(NativeCopError::Client(tikv_client::Error::Static(
+            tikv_client::error::StaticError::LockAcquireFailedNoWait,
+        )));
+        assert!(matches!(no_wait, QueryResponseError::Sql { code: 3572, .. }), "{no_wait:?}");
         let max_keys_read =
             QueryResponseError::from(NativeCopError::Task(super::CopReadTaskError::MaxKeysRead));
         assert!(

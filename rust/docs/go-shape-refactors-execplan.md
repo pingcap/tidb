@@ -213,8 +213,10 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `Commit(ctx)` takes no mutations.
 - [ ] R2f `StorageError`'s text variants carry the error value (641
   references; last).
-- [ ] The copr client path converts every client error through `ToTiDBErr`,
-  as Go does (it still converts only exhausted backoffs).
+- [x] (2026-11-30) The copr client path converts every client error
+  through `ToTiDBErr`, as Go's `handleTaskOnce` does (it converted only
+  exhausted backoffs; a no-wait lock failure now reaches the client as
+  3572, not 1105).
 
 ### D. Continuous
 
