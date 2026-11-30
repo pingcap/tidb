@@ -151,6 +151,33 @@ func TestEngineManager(t *testing.T) {
 	require.NoError(t, em.cleanupEngine(ctx, engine1ID))
 	require.Equal(t, 0, syncMapLen(&em.engines))
 
+	// Simulate a restart after writes to an engine whose reset failed to get a TS.
+	recoveryID := uuid.New()
+	recoveryDB, err := em.openEngineDB(recoveryID, false)
+	require.NoError(t, err)
+	recoveryMeta := &engineMeta{}
+	recoveryMeta.TotalSize.Store(1)
+	require.NoError(t, saveEngineMetaToDB(recoveryMeta, recoveryDB))
+	require.NoError(t, recoveryDB.Flush())
+	require.NoError(t, recoveryDB.Close())
+	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, recoveryID))
+	recoveryVal, ok := em.engines.Load(recoveryID)
+	require.True(t, ok)
+	recoveryEngine := recoveryVal.(*Engine)
+	require.Zero(t, recoveryEngine.TS)
+	require.Equal(t, int64(1), recoveryEngine.TotalSize.Load())
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(4), int64(0), nil)
+	require.ErrorContains(t, importBackend.ImportEngine(ctx, recoveryID, 0, 0), "could not find first pair")
+	require.NotZero(t, recoveryEngine.TS)
+	recoveredTS = recoveryEngine.TS
+	require.NoError(t, recoveryEngine.Close())
+	em.engines.Delete(recoveryID)
+	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, recoveryID))
+	recoveryVal, ok = em.engines.Load(recoveryID)
+	require.True(t, ok)
+	require.Equal(t, recoveredTS, recoveryVal.(*Engine).TS)
+	require.NoError(t, em.cleanupEngine(ctx, recoveryID))
+
 	require.True(t, isEmptyDir(backendConfig.LocalStoreDir))
 	em.close()
 }

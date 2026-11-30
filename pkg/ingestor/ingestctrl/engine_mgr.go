@@ -311,6 +311,17 @@ func (em *engineManager) closeEngine(
 		if err = engine.loadEngineMeta(); err != nil {
 			return errors.Trace(err)
 		}
+		// ImportEngine must persist a new TS if a failed reset left data without one.
+		if engine.TS == 0 && engine.TotalSize.Load() > 0 {
+			if err = engine.Close(); err != nil {
+				return err
+			}
+			db, err = em.openEngineDB(engineUUID, false)
+			if err != nil {
+				return err
+			}
+			engine.db.Store(db)
+		}
 		em.engines.Store(engineUUID, engine)
 		return nil
 	}
