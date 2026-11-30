@@ -429,7 +429,7 @@ func (parser *CSVParser) readUntil(chars *byteSet) ([]byte, byte, error) {
 	}
 }
 
-func (parser *CSVParser) readRecord(dst []field, copyRecord bool) ([]field, error) {
+func (parser *CSVParser) readRecord(dst []field) ([]field, error) {
 	parser.recordBuffer = parser.recordBuffer[:0]
 	parser.fieldIndexes = parser.fieldIndexes[:0]
 	parser.fieldIsQuoted = parser.fieldIsQuoted[:0]
@@ -549,13 +549,13 @@ outside:
 		isEmptyLine = false
 	}
 	// Create a single string and create slices out of it.
-	// When copyRecord is false, callers opt into zero-copy views backed by
+	// When reuseRecordBuffer is enabled, callers opt into zero-copy views backed by
 	// parser.recordBuffer and must consume the row before the next ReadRow.
 	var str string
-	if copyRecord {
-		str = string(parser.recordBuffer) // Convert to string once to batch allocations
-	} else {
+	if parser.reuseRecordBuffer {
 		str = string(hack.String(parser.recordBuffer))
+	} else {
+		str = string(parser.recordBuffer) // Convert to string once to batch allocations
 	}
 	dst = dst[:0]
 	if cap(dst) < len(parser.fieldIndexes) {
@@ -661,7 +661,7 @@ func (parser *CSVParser) ReadRow() error {
 	parser.beginRowLenCheck()
 	defer parser.endRowLenCheck()
 
-	fields, err := parser.readRecord(parser.lastRecord, !parser.reuseRecordBuffer)
+	fields, err := parser.readRecord(parser.lastRecord)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -700,7 +700,7 @@ func (parser *CSVParser) ReadRow() error {
 func (parser *CSVParser) ReadColumns() error {
 	parser.beginRowLenCheck()
 	defer parser.endRowLenCheck()
-	columns, err := parser.readRecord(nil, true)
+	columns, err := parser.readRecord(nil)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -713,7 +713,8 @@ func (parser *CSVParser) ReadColumns() error {
 		if err != nil {
 			return errors.Trace(err)
 		}
-		parser.columns = append(parser.columns, strings.ToLower(colNameStr))
+		// Clone so lowercase header names do not alias parser.recordBuffer when reuseRecordBuffer is enabled.
+		parser.columns = append(parser.columns, strings.Clone(strings.ToLower(colNameStr)))
 	}
 	return nil
 }
