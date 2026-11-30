@@ -272,6 +272,7 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		)
 		require.NoError(t, err)
 
+		require.Same(t, ctx.GetExprCtx(), builder.rewriterPool[0].sctx)
 		insertPlan.OnDuplicate = []*expression.Assignment{
 			{Col: cols[0], ColName: names[0].ColName, Expr: expr1},
 			{Col: cols[1], ColName: names[1].ColName, Expr: expr2},

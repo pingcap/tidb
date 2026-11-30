@@ -2521,6 +2521,8 @@ func WrapWithCastAsInt(ctx BuildContext, expr Expression) Expression {
 			col = col.Clone().(*Column)
 			col.RetType = col.RetType.Clone()
 			expr = col
+		} else {
+			expr = cloneIfShared(ctx.GetEvalCtx(), expr)
 		}
 		expr.GetType(ctx.GetEvalCtx()).AddFlag(mysql.EnumSetAsIntFlag)
 	}
@@ -2757,6 +2759,8 @@ func TryPushCastIntoControlFunctionForHybridType(ctx BuildContext, expr Expressi
 	switch sf.FuncName.L {
 	case ast.If:
 		if isHybrid(args[1].GetType(ctx.GetEvalCtx())) || isHybrid(args[2].GetType(ctx.GetEvalCtx())) {
+			sf = cloneIfShared(ctx.GetEvalCtx(), sf).(*ScalarFunction)
+			args = sf.GetArgs()
 			args[1] = wrapCastFunc(ctx, args[1])
 			args[2] = wrapCastFunc(ctx, args[2])
 			f, err := funcs[ast.If].getFunction(ctx, args)
@@ -2778,6 +2782,8 @@ func TryPushCastIntoControlFunctionForHybridType(ctx BuildContext, expr Expressi
 			return expr
 		}
 
+		sf = cloneIfShared(ctx.GetEvalCtx(), sf).(*ScalarFunction)
+		args = sf.GetArgs()
 		for i := 0; i < len(args)-1; i += 2 {
 			args[i+1] = wrapCastFunc(ctx, args[i+1])
 		}
@@ -2799,6 +2805,8 @@ func TryPushCastIntoControlFunctionForHybridType(ctx BuildContext, expr Expressi
 			return expr
 		}
 
+		sf = cloneIfShared(ctx.GetEvalCtx(), sf).(*ScalarFunction)
+		args = sf.GetArgs()
 		for i := 1; i < len(args); i++ {
 			args[i] = wrapCastFunc(ctx, args[i])
 		}

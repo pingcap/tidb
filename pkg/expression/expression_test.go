@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/errctx"
+	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -27,6 +29,109 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSharedExpressionRewrite(t *testing.T) {
+	ctx := createContext(t)
+	shared := make(SharedExpressions)
+	protected := shared.WithContext(ctx)
+	checkCopy := func(t *testing.T, original, rewritten *ScalarFunction) {
+		t.Helper()
+		require.NotSame(t, original, rewritten)
+		require.NotSame(t, original.RetType, rewritten.RetType)
+		require.Same(t, original.RetType, original.Function.getRetTp())
+		require.Same(t, rewritten.RetType, rewritten.Function.getRetTp())
+		require.Equal(t, original.IsExplicitCharset(), rewritten.IsExplicitCharset())
+	}
+
+	t.Run("hybrid control function", func(t *testing.T) {
+		enumTp := types.NewFieldType(mysql.TypeEnum)
+		enumTp.SetElems([]string{"one", "two"})
+		enumCol := &Column{RetType: enumTp, UniqueID: 2}
+		cond := newColumn(1)
+		expr, err := newFunctionForTest(ctx, ast.If, cond, enumCol, NewStrConst("one"))
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		originalType := original.RetType.Clone()
+		originalArg := original.GetArgs()[1]
+		shared.Mark(original)
+		rewritten := TryPushCastIntoControlFunctionForHybridType(protected, original, types.NewFieldType(mysql.TypeLonglong)).(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, originalType.Equals(original.RetType))
+		require.Same(t, originalArg, original.GetArgs()[1])
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+		require.NotSame(t, original.GetArgs()[1], rewritten.GetArgs()[1])
+	})
+	t.Run("decimal propagation", func(t *testing.T) {
+		tp := types.NewFieldType(mysql.TypeNewDecimal)
+		tp.SetFlen(9)
+		tp.SetDecimal(8)
+		expr, err := newFunctionForTest(ctx, ast.Div, &Column{RetType: tp, UniqueID: 1}, NewInt64Const(36000))
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		originalType := original.RetType.Clone()
+		shared.Mark(original)
+		args := []Expression{original}
+		PropagateType(protected.GetEvalCtx(), types.ETReal, args...)
+		rewritten := args[0].(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, originalType.Equals(original.RetType))
+		require.NotEqual(t, original.RetType.GetDecimal(), rewritten.RetType.GetDecimal())
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+		require.Same(t, original.GetArgs()[1], rewritten.GetArgs()[1])
+	})
+	t.Run("folded child", func(t *testing.T) {
+		expr, err := newFunctionForTest(ctx, ast.Plus, newColumn(1), NewOne())
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		shared.Mark(original)
+		parent, err := NewFunctionBase(protected, ast.If, original.RetType, NewOne(), original, NewZero())
+		require.NoError(t, err)
+		rewritten := FoldConstant(protected, parent).(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+		require.Same(t, original, FoldConstant(ctx, parent))
+	})
+	t.Run("JSON parsing flag", func(t *testing.T) {
+		col := &Column{RetType: types.NewFieldType(mysql.TypeVarString), UniqueID: 1}
+		original := BuildCastFunction(ctx, col, types.NewFieldType(mysql.TypeJSON)).(*ScalarFunction)
+		original.SetExplicitCharset(true)
+		shared.Mark(original)
+		rewritten := DisableParseJSONFlag4Expr(protected.GetEvalCtx(), original).(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, mysql.HasParseToJSONFlag(original.RetType.GetFlag()))
+		require.False(t, mysql.HasParseToJSONFlag(rewritten.RetType.GetFlag()))
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+	})
+	t.Run("unpublished node and ordinary context", func(t *testing.T) {
+		expr := newColumn(1)
+		require.Same(t, expr, cloneIfShared(protected.GetEvalCtx(), expr))
+		shared.Mark(expr)
+		require.Same(t, expr, cloneIfShared(ctx, expr))
+		require.NotSame(t, expr, cloneIfShared(protected.GetEvalCtx(), expr))
+	})
+	t.Run("extract input scale", func(t *testing.T) {
+		col := &Column{RetType: types.NewFieldType(mysql.TypeVarString), UniqueID: 1}
+		expr, err := newFunctionForTest(ctx, ast.Concat, col, NewStrConst("00:00:00"))
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		originalType := original.RetType.Clone()
+		shared.Mark(original)
+		extract, err := newFunctionForTest(protected, ast.Extract, NewStrConst("day_second"), original)
+		require.NoError(t, err)
+		rewritten := extract.(*ScalarFunction).GetArgs()[1].(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, originalType.Equals(original.RetType))
+		require.Equal(t, types.MaxFsp, rewritten.RetType.GetDecimal())
+	})
+	t.Run("context override", func(t *testing.T) {
+		expr := newColumn(1)
+		shared.Mark(expr)
+		for _, level := range []errctx.Level{errctx.LevelWarn, errctx.LevelIgnore} {
+			override := exprctx.CtxWithHandleTruncateErrLevel(protected, level)
+			require.NotSame(t, expr, cloneIfShared(override.GetEvalCtx(), expr))
+		}
+	})
+}
 
 func TestNewValuesFunc(t *testing.T) {
 	ctx := createContext(t)

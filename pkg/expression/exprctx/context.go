@@ -179,6 +179,11 @@ type innerOverrideEvalContext struct {
 	errCtx  errctx.Context
 }
 
+// Unwrap preserves access to optional capabilities of the underlying context.
+func (ctx *innerOverrideEvalContext) Unwrap() EvalContext {
+	return ctx.EvalContext
+}
+
 // TypeCtx implements EvalContext.TypeCtx
 func (ctx *innerOverrideEvalContext) TypeCtx() types.Context {
 	return ctx.typeCtx

@@ -199,7 +199,10 @@ func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNo
 		onDupMemo.resetPerAssignmentState()
 		onDupMemo.prepareAssignment(exprNode)
 		rewriter.onDuplicateMemo = onDupMemo
+		originalCtx := rewriter.sctx
+		rewriter.sctx = onDupMemo.shared.WithContext(originalCtx)
 		defer func() {
+			rewriter.sctx = originalCtx
 			rewriter.onDuplicateMemo = nil
 			rewriter.onDuplicateMemoDisableDepth = 0
 			onDupMemo.resetPerAssignmentState()
@@ -389,6 +392,8 @@ type expressionRewriter struct {
 type onDuplicateExprMemo struct {
 	// cache maps a restored AST subtree key to the expression produced by the expression rewriter.
 	cache map[string]expression.Expression
+	// shared includes cached nodes and their children, including implicit casts.
+	shared expression.SharedExpressions
 	// frames mirrors the AST visitor stack and carries memo state from Enter to Leave.
 	frames []onDuplicateMemoFrame
 	// restoreBuf and restoreCtx are reused to build memo keys without per-node RestoreCtx allocations.
@@ -424,6 +429,7 @@ type onDuplicateExprDepthFrame struct {
 func newOnDuplicateExprMemo() *onDuplicateExprMemo {
 	return &onDuplicateExprMemo{
 		cache:        make(map[string]expression.Expression),
+		shared:       make(expression.SharedExpressions),
 		keyableNodes: make(map[ast.Node]struct{}),
 	}
 }
@@ -1857,6 +1863,7 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) (retNode ast.Node, ok
 	if hasOnDupFrame && onDupFrame.valid && er.ctxStackLen() == onDupFrame.stackLen+1 {
 		expr := er.ctxStack[len(er.ctxStack)-1]
 		if !expression.IsMutableEffectsExpr(expr) {
+			er.onDuplicateMemo.shared.Mark(expr)
 			er.onDuplicateMemo.cache[onDupFrame.key] = expr
 		}
 	}

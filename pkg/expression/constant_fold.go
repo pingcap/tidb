@@ -38,7 +38,11 @@ func init() {
 
 // FoldConstant does constant folding optimization on an expression excluding deferred ones.
 func FoldConstant(ctx BuildContext, expr Expression) Expression {
+	expr = cloneIfShared(ctx.GetEvalCtx(), expr)
 	e, _ := foldConstant(ctx, expr)
+	if e != expr {
+		e = cloneIfShared(ctx.GetEvalCtx(), e)
+	}
 	// keep the original coercibility, charset, collation and repertoire values after folding
 	e.SetCoercibility(expr.Coercibility())
 
@@ -61,6 +65,7 @@ func isNullHandler(ctx BuildContext, expr *ScalarFunction) (Expression, bool) {
 			logutil.BgLogger().Debug("fold expression to constant", zap.String("expression", expr.ExplainInfo(ctx.GetEvalCtx())), zap.Error(err))
 			return expr, isDeferredConst
 		}
+		expr = cloneIfShared(ctx.GetEvalCtx(), expr).(*ScalarFunction)
 		if isDeferredConst {
 			return &Constant{Value: value, RetType: expr.RetType, DeferredExpr: expr}, true
 		}
@@ -106,6 +111,7 @@ func ifNullFoldHandler(ctx BuildContext, expr *ScalarFunction) (Expression, bool
 			// See https://github.com/pingcap/tidb/issues/51765. If the first argument can
 			// be folded into NULL, the collation of IFNULL should be the same as the second
 			// arguments.
+			expr = cloneIfShared(ctx.GetEvalCtx(), expr).(*ScalarFunction)
 			expr.GetType(ctx.GetEvalCtx()).SetCharset(args[1].GetType(ctx.GetEvalCtx()).GetCharset())
 			expr.GetType(ctx.GetEvalCtx()).SetCollate(args[1].GetType(ctx.GetEvalCtx()).GetCollate())
 
@@ -118,6 +124,7 @@ func ifNullFoldHandler(ctx BuildContext, expr *ScalarFunction) (Expression, bool
 }
 
 func caseWhenHandler(ctx BuildContext, expr *ScalarFunction) (Expression, bool) {
+	expr = cloneIfShared(ctx.GetEvalCtx(), expr).(*ScalarFunction)
 	args, l := expr.GetArgs(), len(expr.GetArgs())
 	var isDeferred, isDeferredConst bool
 	for i := 0; i < l-1; i += 2 {
@@ -138,6 +145,7 @@ func caseWhenHandler(ctx BuildContext, expr *ScalarFunction) (Expression, bool) 
 			foldedExpr, isDeferred := foldConstant(ctx, args[i+1])
 			isDeferredConst = isDeferredConst || isDeferred
 			if _, isConst := foldedExpr.(*Constant); isConst {
+				foldedExpr = cloneIfShared(ctx.GetEvalCtx(), foldedExpr)
 				foldedExpr.GetType(ctx.GetEvalCtx()).SetDecimal(expr.GetType(ctx.GetEvalCtx()).GetDecimal())
 				return foldedExpr, isDeferredConst
 			}
@@ -151,6 +159,7 @@ func caseWhenHandler(ctx BuildContext, expr *ScalarFunction) (Expression, bool) 
 		foldedExpr, isDeferred := foldConstant(ctx, args[l-1])
 		isDeferredConst = isDeferredConst || isDeferred
 		if _, isConst := foldedExpr.(*Constant); isConst {
+			foldedExpr = cloneIfShared(ctx.GetEvalCtx(), foldedExpr)
 			foldedExpr.GetType(ctx.GetEvalCtx()).SetDecimal(expr.GetType(ctx.GetEvalCtx()).GetDecimal())
 			return foldedExpr, isDeferredConst
 		}

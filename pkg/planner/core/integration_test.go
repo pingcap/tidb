@@ -91,6 +91,60 @@ func TestInsertSelectOnDuplicateUpdateExpressionReuseKeepsSchemaName(t *testing.
 	tk.MustQuery("select c1, c2 from d1.t where id = 1").Check(testkit.Rows("0 200"))
 }
 
+func TestInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table shared_enum(id int primary key, e enum('one','two'), n int, s varchar(100))")
+	tk.MustExec("create table shared_decimal(id int primary key, d decimal(9,8), r double, s varchar(100))")
+
+	for _, reuse := range []string{"off", "on"} {
+		for _, reverse := range []bool{false, true} {
+			name := fmt.Sprintf("reuse_%s/reverse_%t", reuse, reverse)
+			t.Run(name, func(t *testing.T) {
+				for _, expr := range []string{
+					"if(id > 0, e, 'one')",
+					"case when id > 0 then e else 'one' end",
+					"elt(1 + (id < 0), e, 'one')",
+				} {
+					t.Run(expr, func(t *testing.T) {
+						tk := testkit.NewTestKit(t, store)
+						tk.MustExec("use test")
+						tk.MustExec("set @@tidb_enable_on_duplicate_expression_reuse=" + reuse)
+						tk.MustExec("delete from shared_enum")
+						tk.MustExec("insert into shared_enum values(1, 'two', 0, 'initial')")
+						assignments := []string{
+							"n = (" + expr + ") + 0 + 0 + 0 + 0 + 0",
+							"s = concat(" + expr + ", '!')",
+						}
+						if reverse {
+							assignments[0], assignments[1] = assignments[1], assignments[0]
+						}
+						tk.MustExec("insert into shared_enum values(1, 'two', 0, 'initial') on duplicate key update " + strings.Join(assignments, ", "))
+						tk.MustQuery("select e, n, s from shared_enum").Check(testkit.Rows("two 2 two!"))
+					})
+				}
+				t.Run("decimal", func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set @@tidb_enable_on_duplicate_expression_reuse=" + reuse)
+					tk.MustExec("delete from shared_decimal")
+					tk.MustExec("insert into shared_decimal values(1, 5.04600000, 0, 'initial')")
+					assignments := []string{
+						"r = cast(d / 36000 as double) + 0 + 0 + 0 + 0 + 0",
+						"s = cast(d / 36000 as char(100))",
+					}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					tk.MustExec("insert into shared_decimal values(1, 5.04600000, 0, 'initial') on duplicate key update " + strings.Join(assignments, ", "))
+					tk.MustQuery("select s from shared_decimal").Check(testkit.Rows("0.000140166666666666"))
+				})
+			})
+		}
+	}
+}
+
 func TestAggPushDownEngine(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
