@@ -26,5 +26,5 @@ pub use pessimistic::{
     AcquiredLocks, LockWaitTime,
 };
 pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
-pub use state::{OptimisticTransactionReceipt, OptimisticTransactionState, ReadOnlyTransaction};
+pub use state::OptimisticTransactionReceipt;
 

@@ -158,7 +158,7 @@ mod transaction_buffer_tests {
             reader.snapshot_get(key.as_bytes(), &call).unwrap().value,
             Some(b"original".to_vec())
         );
-        reader.finish_without_writes().unwrap();
+        reader.rollback().unwrap();
     }
 
     #[test]
@@ -229,7 +229,7 @@ mod transaction_buffer_tests {
             reader.snapshot_get(&key, &call).unwrap().value,
             Some(b"value".to_vec())
         );
-        reader.finish_without_writes().unwrap();
+        reader.rollback().unwrap();
     }
 }
 
@@ -1159,7 +1159,7 @@ mod startup_schema_lease_tests {
             .expect("catalog reloader");
         let transaction = opener.begin_read_only().expect("commit-time timestamp");
         let commit_ts = transaction.start_ts();
-        transaction.finish_without_writes().expect("finish");
+        transaction.rollback().expect("finish");
         let (_, result) = validator.check(commit_ts, version, Some(&[]), false);
         assert_eq!(result, ValidatorResult::Succ);
     }

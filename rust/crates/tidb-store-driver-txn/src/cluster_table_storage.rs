@@ -55,7 +55,6 @@
 //! [`ClusterSnapshot`]: tidb_kv::cluster_storage::ClusterSnapshot
 //! [`MutationBuffer`]: crate::cluster_storage::MutationBuffer
 
-use tidb_store_driver_error::coordinator::engine_sql_error;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -64,7 +63,6 @@ use std::time::{Duration, Instant};
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
-use tidb_hack::GoToLower;
 use tidb_kv::rpc::{UnaryCallContext, UnaryCancellation};
 use tidb_kv::transaction::{BufferMutation, LockWaitTime, SchemaLease, SchemaLeaseChecker};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
@@ -429,7 +427,7 @@ impl<S: StoreClient> StatementSnapshot<S> {
             return Ok(());
         };
         transaction
-            .finish_without_writes()
+            .rollback()
             .map(|_| ())
             .map_err(|error| StorageError::Backend(error.to_string()))
     }
@@ -445,7 +443,7 @@ impl<S: StoreClient> StatementSnapshot<S> {
     fn reader(&self) -> Result<&crate::transaction::snapshot::TikvSnapshot<S>, StorageError> {
         self.snapshot
             .as_ref()
-            .ok_or_else(|| StorageError::Backend("the transaction is already finished".to_owned()))
+            .ok_or_else(|| invalid_txn())
     }
 
     /// A statement setting on the open transaction.
@@ -475,7 +473,7 @@ impl<S: StoreClient> Drop for StatementSnapshot<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            let _ = transaction.finish_without_writes();
+            let _ = transaction.rollback();
         }
     }
 }
@@ -947,9 +945,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                 tidb_kv::set_txn_resource_group(transaction, name);
             }
             SessionTransactionState::Finished => {
-                return Err(StorageError::Backend(
-                    "the transaction is already finished".to_owned(),
-                ));
+                return Err(invalid_txn());
             }
         }
         Ok(())
@@ -971,9 +967,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                 transaction.set_statement_assertion_level(level);
             }
             SessionTransactionState::Finished => {
-                return Err(StorageError::Backend(
-                    "the transaction is already finished".to_owned(),
-                ));
+                return Err(invalid_txn());
             }
         }
         Ok(())
@@ -1248,9 +1242,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         );
         match (outcome, &*state) {
             (Some(outcome), _) => Ok(outcome),
-            (None, SessionTransactionState::Finished) => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
+            (None, SessionTransactionState::Finished) => Err(invalid_txn()),
             (None, _) => Ok(LockKeysOutcome::Locked {
                 for_update_ts: 0,
                 newly_locked: Vec::new(),
@@ -1317,9 +1309,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         );
         match (outcome, &*state) {
             (Some(outcome), _) => Ok(outcome),
-            (None, SessionTransactionState::Finished) => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
+            (None, SessionTransactionState::Finished) => Err(invalid_txn()),
             (None, _) => {
                 let error = LockKeysOutcome::TransactionError(LockSqlError::from(
                     tidb_terror::MysqlError::unknown(
@@ -1579,10 +1569,10 @@ impl<S: StoreClient> SessionTransaction<S> {
                     Err(error) => Err(error),
                 }
             }
+            // client-go `KVTxn.Commit` of an invalid transaction:
+            // `ErrInvalidTxn`, which `ToTiDBErr` makes `kv.ErrInvalidTxn`.
             SessionTransactionState::Finished => {
-                return Err(engine_sql_error(
-                    "the transaction is already finished".to_owned(),
-                ));
+                return Err(storage_sql_error(invalid_txn()));
             }
         }
         .map_err(|error| commit_sql_error(error.as_ref()))?;
@@ -1937,16 +1927,12 @@ fn finish_session_transaction<S: StoreClient>(
     state: &mut SessionTransactionState<S>,
 ) -> Result<(), StorageError> {
     match std::mem::replace(state, SessionTransactionState::Finished) {
-        SessionTransactionState::Optimistic(transaction) => transaction
-            .finish_without_writes()
-            .map(|_| ())
-            .map_err(|error| StorageError::Backend(error.to_string())),
+        SessionTransactionState::Optimistic(transaction) => transaction.rollback().map_err(classify),
         SessionTransactionState::Pessimistic { transaction, .. } => {
             let call = transaction_end_call();
             transaction
-                .rollback(&call)
-                .map(|_| ())
-                .map_err(|error| StorageError::Backend(error.to_string()))
+                .rollback_statement_and_txn(&call)
+                .map_err(classify)
         }
         SessionTransactionState::Finished => Ok(()),
     }
@@ -2078,9 +2064,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
                         .collect()
                 }),
             }),
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
+            SessionTransactionState::Finished => Err(invalid_txn()),
         }
     }
 
@@ -2102,9 +2086,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
             | SessionTransactionState::Pessimistic { transaction, .. } => {
                 transaction.committed_snapshot_driver(read_ts, call).map_err(classify)
             }
-            SessionTransactionState::Finished => Err(StorageError::Backend(
-                "the transaction is already finished".to_owned(),
-            )),
+            SessionTransactionState::Finished => Err(invalid_txn()),
         }
     }
 
@@ -2441,26 +2423,12 @@ impl<S: StoreClient> SessionSnapshot<S> {
     }
 }
 
-/// Maps a coordinator failure onto the seam's error kinds.
-///
-/// Registered exhausted retry budgets keep their terminal SQL identity. The
-/// remaining untyped diagnostics retain the existing statement-retry heuristic;
-/// their text must not override a registered storage error.
+/// Go's storage error at the seam: a TiDB error (its cause, as
+/// `errors.Cause`) keeps its SQL identity; any other is its text.
 fn classify(error: tidb_kv::Error) -> StorageError {
-    if let Some(terror) = tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
-        return StorageError::Sql(tidb_terror::MysqlError::from_terror(terror));
-    }
-    let message = error.to_string();
-    let lowered = message.go_to_lower();
-    let retryable = [
-        "region", "epoch", "lock", "leader", "stale", "budget", "deadline",
-    ]
-    .iter()
-    .any(|cause| lowered.contains(cause));
-    if retryable {
-        StorageError::Retryable(message)
-    } else {
-        StorageError::Backend(message)
+    match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+        Some(terror) => StorageError::Sql(tidb_terror::MysqlError::from_terror(terror)),
+        None => StorageError::Backend(error.to_string()),
     }
 }
 
@@ -2512,10 +2480,17 @@ pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlErr
     go_error_to_sql_error(error)
 }
 
+/// client-go's `ErrInvalidTxn` for a transaction that already committed or
+/// rolled back, as `ToTiDBErr` maps it (`kv.ErrInvalidTxn`).
+fn invalid_txn() -> StorageError {
+    StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::ERR_INVALID_TXN))
+}
+
 fn storage_sql_error(error: StorageError) -> LockSqlError {
     match error {
         StorageError::Sql(error) => LockSqlError::from(error),
-        other => engine_sql_error(other.to_string()),
+        // Go `ToSQLError` of an error with no TiDB identity: 1105, its text.
+        other => LockSqlError::from(tidb_terror::MysqlError::unknown(other.to_string())),
     }
 }
 
@@ -2730,9 +2705,9 @@ mod tests {
             "finishing an already-finished snapshot is a no-op, not an error"
         );
         let refused = snapshot.get(&Key::from_bytes(b"k".to_vec()));
+        // client-go `ErrInvalidTxn`, which `ToTiDBErr` makes `kv.ErrInvalidTxn`.
         assert!(
-            matches!(refused, Err(StorageError::Backend(ref message))
-                if message.contains("already finished")),
+            refused == Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::ERR_INVALID_TXN))),
             "a read after finish must be refused: {refused:?}"
         );
     }
@@ -2761,16 +2736,14 @@ mod tests {
         }
     }
 
+    /// Go has no text-classified storage error: a failure without a TiDB
+    /// identity is its text, whatever it names.
     #[test]
-    fn topology_and_lock_causes_are_retryable() {
-        assert!(matches!(
+    fn untyped_failures_keep_their_text() {
+        assert_eq!(
             classify("region epoch is stale".into()),
-            StorageError::Retryable(_)
-        ));
-        assert!(matches!(
-            classify("snapshot lock retry budget exhausted".into()),
-            StorageError::Retryable(_)
-        ));
+            StorageError::Backend("region epoch is stale".to_owned())
+        );
         assert!(matches!(
             classify("real optimistic 2PC requires a nonzero cluster ID".into()),
             StorageError::Backend(_)

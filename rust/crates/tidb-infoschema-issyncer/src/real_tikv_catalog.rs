@@ -288,7 +288,7 @@ fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: boo
         catalog.set_schema_commit_ts(opener.mvcc_commit_ts(&tidb_meta::key::schema_diff_kv_key(catalog.schema_meta_version()), lease_grant_ts).unwrap_or(0));
     }
     transaction
-        .finish_without_writes()
+        .rollback()
         .map_err(coordinator_catalog_error)?;
     Ok((catalog, lease_grant_ts))
 }
@@ -322,7 +322,7 @@ pub fn reload(
         })?
     };
     transaction
-        .finish_without_writes()
+        .rollback()
         .map_err(coordinator_catalog_error)?;
     Ok(ReloadedCatalogAt {
         lease_grant_ts,

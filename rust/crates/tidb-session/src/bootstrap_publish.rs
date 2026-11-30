@@ -156,7 +156,7 @@ fn publish<S: StoreClient>(
     environment.ddl_table_version = get_ddl_table_version(
         &mut TransactionMetaSnapshot::new(&mut transaction, timeout),
     ).map_err(|error| error.to_string())?;
-    let _ = transaction.rollback(&UnaryCallContext::with_timeout(timeout));
+    let _ = transaction.rollback_statement_and_txn(&UnaryCallContext::with_timeout(timeout));
     let (write, bootstrap_pool) = crate::mysql_bootstrap::jobs::execute_on(opener, timeout, &environment, layout(), domain)
         .map_err(|error| error.to_string())?;
     let mut transaction = opener.begin().map_err(|error| error.to_string())?;

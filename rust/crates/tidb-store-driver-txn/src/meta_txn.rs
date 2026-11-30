@@ -280,7 +280,7 @@ where
         self.writes.clear();
         match self.transaction.take() {
             Some(transaction) => transaction
-                .finish_without_writes()
+                .rollback()
                 .map(|_| ())
                 .map_err(|error| MetaTxnError::terminal(error.to_string())),
             None => Ok(()),
@@ -295,7 +295,7 @@ where
         if self.writes.is_empty() {
             // Go commits an empty memory buffer without a 2PC round trip.
             return transaction
-                .finish_without_writes()
+                .rollback()
                 .map(|_| ())
                 .map_err(|error| MetaTxnError::terminal(error.to_string()));
         }

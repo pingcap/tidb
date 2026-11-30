@@ -144,7 +144,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
         )
         .map_err(|error| error.to_string())?;
-        txn.finish_without_writes()
+        txn.rollback()
             .map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
             tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
@@ -221,7 +221,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                     current,
                 )
                 .map_err(|error| error.to_string())?;
-                txn.finish_without_writes()
+                txn.rollback()
                     .map_err(|error| error.to_string())?;
                 Ok(note_reload(
                     &reload_validator,

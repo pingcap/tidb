@@ -20,7 +20,7 @@
 
 use crate::rpc::UnaryCallContext;
 use crate::transaction::{
-    BufferMutation, ReadOnlyTransaction,
+    BufferMutation,
 };
 
 /// The rows served by one snapshot region.
@@ -112,10 +112,8 @@ pub trait Transaction: Send {
     /// and the other `pkg/kv` predicates, as Go's do.
     fn commit(self: Box<Self>, call: &UnaryCallContext) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Go `Rollback` of a transaction that wrote nothing.
-    fn finish_without_writes(
-        self: Box<Self>,
-    ) -> Result<ReadOnlyTransaction, crate::Error>;
+    /// Go `Rollback`.
+    fn rollback(self: Box<Self>) -> Result<(), crate::Error>;
 }
 
 /// Go `kv.Storage`, narrowed to `Begin` and `GetSnapshot`.

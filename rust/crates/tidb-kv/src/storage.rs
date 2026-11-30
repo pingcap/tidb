@@ -80,33 +80,52 @@ pub enum StorageError {
     Sql(tidb_terror::MysqlError),
     /// Go `kv.ErrNotExist`: the key has no value.
     NotFound,
-    /// The iterator is exhausted, so it cannot advance further.
-    InvalidIterator,
-    /// The backend refused the operation and the caller cannot retry.
+    /// Go's error with no TiDB identity: its text (Go `ToSQLError` makes it
+    /// 1105 with that text).
     Backend(String),
-    /// The backend refused the operation but the statement may retry: a region
-    /// error, a stale epoch, or a resolvable lock. Never produced in-process.
-    Retryable(String),
 }
 
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StorageError::Sql(error) => error.fmt(f),
-            StorageError::NotFound => f.write_str("key not found"),
-            StorageError::InvalidIterator => f.write_str("iterator is exhausted"),
+            StorageError::NotFound => self.to_mysql_error().fmt(f),
             // Go passes a storage error up as it is: its text is its own.
-            StorageError::Backend(message) | StorageError::Retryable(message) => f.write_str(message),
+            StorageError::Backend(message) => f.write_str(message),
         }
     }
 }
 
 
+impl StorageError {
+    /// Go `ToSQLError`: an error with a TiDB identity keeps it (`kv.ErrNotExist`
+    /// is 8021); any other is 1105 with its text.
+    #[must_use]
+    pub fn to_mysql_error(&self) -> tidb_terror::MysqlError {
+        match self {
+            StorageError::Sql(error) => error.clone(),
+            StorageError::NotFound => tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST),
+            StorageError::Backend(message) => tidb_terror::MysqlError::unknown(message.clone()),
+        }
+    }
+}
+
+/// client-go's scanner `Next` past its end: `errors.New("scanner iterator is
+/// invalid")` (`txnkv/txnsnapshot/scan.go`).
+#[must_use]
+pub fn scanner_iterator_invalid() -> StorageError {
+    StorageError::Backend("scanner iterator is invalid".to_owned())
+}
+
 impl From<crate::MemStorageError> for StorageError {
     fn from(error: crate::MemStorageError) -> Self {
         match error {
             crate::MemStorageError::NotFound => StorageError::NotFound,
-            crate::MemStorageError::InvalidIterator => StorageError::InvalidIterator,
+            // client-go's memdb iterator `Next` past its end
+            // (`internal/unionstore/art/art_iterator.go`).
+            crate::MemStorageError::InvalidIterator => {
+                StorageError::Backend("Art: iterator is finished".to_owned())
+            }
         }
     }
 }
@@ -611,7 +630,7 @@ impl StorageIterator for MaterializedStorageIterator {
 
     fn next(&mut self) -> Result<(), StorageError> {
         if !self.valid() {
-            return Err(StorageError::InvalidIterator);
+            return Err(scanner_iterator_invalid());
         }
         self.position += 1;
         Ok(())
@@ -945,6 +964,19 @@ mod tests {
         );
     }
 
+    /// Go `ToSQLError(kv.ErrNotExist)`: 8021 with the terror's message; an
+    /// error with no TiDB identity is 1105 with its own text.
+    #[test]
+    fn storage_errors_reach_sql_as_go_sends_them() {
+        let not_found = StorageError::NotFound.to_mysql_error();
+        assert_eq!(not_found, tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST));
+        assert_eq!(not_found.code, 8021);
+        assert_eq!(StorageError::NotFound.to_string(), not_found.to_string());
+        let backend = StorageError::Backend("scanner iterator is invalid".to_owned()).to_mysql_error();
+        assert_eq!(backend.code, 1105);
+        assert_eq!(backend.to_string(), "scanner iterator is invalid");
+    }
+
     #[test]
     fn iteration_is_half_open_and_ordered() {
         let mut store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
@@ -959,9 +991,12 @@ mod tests {
         }
         iterator.close();
         assert_eq!(seen, vec![b'b', b'c']);
-        // Advancing past the end reports the source iterator error.
+        // Advancing past the end reports client-go memdb's iterator error.
         let mut iterator = store.iter(Some(&key(b"z")), None).unwrap();
-        assert_eq!(iterator.next(), Err(StorageError::InvalidIterator));
+        assert_eq!(
+            iterator.next(),
+            Err(StorageError::Backend("Art: iterator is finished".to_owned()))
+        );
     }
 
     #[test]

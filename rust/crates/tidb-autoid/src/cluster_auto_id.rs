@@ -707,7 +707,7 @@ impl ClusterAutoIdStore {
             drop(region);
             let Some(new_value) = new_value else {
                 transaction
-                    .finish_without_writes()
+                    .rollback()
                     .map_err(|error| store_error("finish", &error))?;
                 return Ok(outcome);
             };

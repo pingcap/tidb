@@ -1633,7 +1633,6 @@ impl tidb_kv::NewTxnError for ClusterWriteTxnError {
             StorageError::Sql(error) => {
                 matches!(error.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
             }
-            StorageError::Retryable(_) => true,
             _ => false,
         }
     }

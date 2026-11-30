@@ -268,7 +268,7 @@ impl SequenceCounter for ClusterSequenceCounter {
             };
             if already_satisfied {
                 transaction
-                    .finish_without_writes()
+                    .rollback()
                     .map_err(|error| SequenceError::Store(error.to_string()))?;
                 return Ok((0, true));
             }

@@ -141,17 +141,13 @@ use tidb_table::column::{CastError, ColumnError};
 use tidb_table::generated_column::GenerationError;
 use tidb_table::tables::KvTableError;
 
-/// The SQL layer's view of a storage failure. A retryable route error is
-/// Go's `ErrRegionUnavailable`; any other non-SQL failure is a 1105 carrying
-/// the `Display` text verbatim.
+/// The SQL layer's view of a storage failure (Go `ToSQLError`): an error
+/// with a TiDB identity keeps it; any other is a 1105 carrying its text.
 impl From<StorageError> for DriverError {
     fn from(error: StorageError) -> Self {
         match error {
-            StorageError::Sql(error) => Self::Mysql(error),
-            StorageError::Retryable(_) => tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE
-                .gen_with_stack_by_args(&[])
-                .into(),
-            other => Self::Exec(ExecError::Internal(other.to_string().into())),
+            StorageError::Backend(message) => Self::Exec(ExecError::Internal(message.into())),
+            other => Self::Mysql(other.to_mysql_error()),
         }
     }
 }
@@ -159,8 +155,8 @@ impl From<StorageError> for DriverError {
 impl From<StorageError> for ExecError {
     fn from(error: StorageError) -> Self {
         match error {
-            StorageError::Sql(error) => Self::Mysql(error),
-            other => Self::unsupported(other.to_string()),
+            StorageError::Backend(message) => Self::unsupported(message),
+            other => Self::Mysql(other.to_mysql_error()),
         }
     }
 }

@@ -195,7 +195,7 @@ mod keyspace_tests {
             let mut txn=tidb_kv::kv_storage::Storage::begin_read_only(&stack.opener).unwrap();
             let pairs=txn.scan(b"a",b"zz",None,&tidb_kv::rpc::UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT)).unwrap();
             assert_eq!(pairs,vec![(b"a".to_vec(),b"a".to_vec()),(b"m".to_vec(),b"m".to_vec()),(b"z".to_vec(),b"z".to_vec())]);
-            txn.finish_without_writes().unwrap();
+            txn.rollback().unwrap();
         }
     }
 }

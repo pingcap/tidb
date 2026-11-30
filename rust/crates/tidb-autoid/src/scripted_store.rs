@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
-use tidb_kv::transaction::{BufferMutation, ReadOnlyTransaction};
+use tidb_kv::transaction::BufferMutation;
 
 type CommitError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -111,7 +111,7 @@ impl Transaction for Txn {
         let next = self.store.commits.lock().unwrap().pop_front().expect("a scripted commit");
         next.map(|()| self.start_ts + 1)
     }
-    fn finish_without_writes(self: Box<Self>) -> Result<ReadOnlyTransaction, tidb_kv::Error> {
+    fn rollback(self: Box<Self>) -> Result<(), tidb_kv::Error> {
         Err(unsupported())
     }
 }

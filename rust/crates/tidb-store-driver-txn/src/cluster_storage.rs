@@ -2067,7 +2067,7 @@ impl StorageIterator for MergedIterator {
 
     fn next(&mut self) -> Result<(), StorageError> {
         if !self.valid() {
-            return Err(StorageError::InvalidIterator);
+            return Err(tidb_kv::storage::scanner_iterator_invalid());
         }
         self.advance()
     }
@@ -2538,7 +2538,7 @@ mod tests {
             vec![(b"a".to_vec(), b"f".to_vec())]
         );
         // An exhausted cursor reports the source's iterator error.
-        assert_eq!(iterator.next(), Err(StorageError::InvalidIterator));
+        assert_eq!(iterator.next(), Err(tidb_kv::storage::scanner_iterator_invalid()));
     }
 
     #[test]
@@ -2581,17 +2581,16 @@ mod tests {
     }
 
     #[test]
-    fn retryable_snapshot_failures_reach_the_caller() {
+    fn snapshot_failures_reach_the_caller() {
         let (mut store, snapshot, _) = storage(&[(b"a", b"1")]);
-        snapshot.lock().unwrap().fail_with =
-            Some(StorageError::Retryable("region epoch is stale".to_owned()));
+        snapshot.lock().unwrap().fail_with = Some(StorageError::Backend("region epoch is stale".to_owned()));
         assert_eq!(
             store.get(&key(b"a")),
-            Err(StorageError::Retryable("region epoch is stale".to_owned()))
+            Err(StorageError::Backend("region epoch is stale".to_owned()))
         );
         assert!(matches!(
             store.iter(Some(&key(b"a")), Some(&key(b"b"))),
-            Err(StorageError::Retryable(_))
+            Err(StorageError::Backend(_))
         ));
     }
 

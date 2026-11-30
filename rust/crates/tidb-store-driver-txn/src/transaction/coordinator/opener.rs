@@ -279,7 +279,7 @@ where
         let result = snapshot
             .snapshot_get(key, call)
             .map(|result| (result.value, result.rpc_count));
-        snapshot.finish_without_writes()?;
+        snapshot.rollback()?;
         result
     }
 
@@ -297,7 +297,7 @@ where
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         let snapshot = self.max_ts_snapshot(options)?;
         let result = snapshot.snapshot_scan(start_key, end_key, limit, call);
-        snapshot.finish_without_writes()?;
+        snapshot.rollback()?;
         result
     }
 
@@ -466,9 +466,7 @@ where
         TikvTxn::commit(*self, call).map(|receipt| receipt.commit_ts)
     }
 
-    fn finish_without_writes(
-        self: Box<Self>,
-    ) -> Result<tidb_kv::transaction::ReadOnlyTransaction, tidb_kv::Error> {
-        TikvTxn::finish_without_writes(*self)
+    fn rollback(self: Box<Self>) -> Result<(), tidb_kv::Error> {
+        TikvTxn::rollback(*self)
     }
 }

@@ -121,7 +121,7 @@ impl Store {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         let mut reader = self.begin(false);
         let value = reader.get(&Key::from(key.to_vec())).unwrap();
-        reader.finish_without_writes().unwrap();
+        reader.rollback().unwrap();
         value
     }
 }
@@ -197,7 +197,7 @@ fn shared_engine_reads_ordered_snapshot_without_staged_writes() {
             (Key::from(b"b".to_vec()), b"two".to_vec())
         ]
     );
-    reader.finish_without_writes().unwrap();
+    reader.rollback().unwrap();
 }
 
 #[test]
@@ -325,7 +325,7 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
     assert_eq!(outcome.start_ts, start_ts);
     assert!(outcome.commit_ts > start_ts);
     assert_eq!(old.snapshot_get(b"a", &call).unwrap().value, None);
-    old.finish_without_writes().unwrap();
+    old.rollback().unwrap();
     assert_eq!(store.get(b"a"), Some(b"value".to_vec()));
 }
 
@@ -399,7 +399,7 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
         txn.locked_keys(),
         vec![b"prior".to_vec(), b"wanted".to_vec()]
     );
-    txn.rollback(&call).unwrap();
+    txn.rollback_statement_and_txn(&call).unwrap();
 }
 
 #[test]
@@ -425,7 +425,7 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
         .unwrap();
     assert!(result.values.is_empty());
     assert!(result.keys.is_empty());
-    txn.rollback(&call).unwrap();
+    txn.rollback_statement_and_txn(&call).unwrap();
 }
 
 #[test]
@@ -452,7 +452,7 @@ fn store_facade_scan_regions_uses_actual_serving_responses() {
     );
     // Go's `MockRegionManager` bootstraps store 1, region 2, peer 3.
     assert_eq!(regions[0].region.id, 2);
-    txn.finish_without_writes().unwrap();
+    txn.rollback().unwrap();
 }
 
 /// A scan pair that met a lock is resolved and read again by a point Get
@@ -508,7 +508,7 @@ fn store_facade_scan_regions_serves_a_row_its_scan_found_locked() {
             (b"b".to_vec(), b"two".to_vec())
         ]
     );
-    txn.finish_without_writes().unwrap();
+    txn.rollback().unwrap();
 }
 
 /// A split the region cache has not seen: the scan meets the store's
@@ -530,7 +530,7 @@ fn shared_engine_scan_retries_a_split_its_cache_has_not_seen() {
             .into_iter()
             .map(|(key, _)| key)
             .collect::<Vec<_>>();
-        reader.finish_without_writes().unwrap();
+        reader.rollback().unwrap();
         keys
     };
     let all = vec![
@@ -953,7 +953,7 @@ fn snapshot_read_options_reach_native_requests_and_reset() {
         );
         *sent = Sent::default();
     }
-    txn.finish_without_writes().unwrap();
+    txn.rollback().unwrap();
 }
 
 /// Go `snapshot.SetOption(kv.CollectRuntimeStats, stats)`: a point reader's
@@ -988,7 +988,7 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     txn.snapshot_get(b"stats-d", &call).unwrap();
     assert_eq!(txn.snapshot_point_rpc_counts(), (1, 0));
     assert_eq!(stats.rpc_count(tikv_client::SnapshotRpcCommand::Get), 1);
-    txn.finish_without_writes().unwrap();
+    txn.rollback().unwrap();
 }
 
 /// `NOWAIT` fails the statement at once instead of queueing behind a live
@@ -1013,8 +1013,8 @@ fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
         "{failure}"
     );
     assert!(started.elapsed() < Duration::from_secs(1));
-    waiter.rollback(&call).unwrap();
-    owner.rollback(&call).unwrap();
+    waiter.rollback_statement_and_txn(&call).unwrap();
+    owner.rollback_statement_and_txn(&call).unwrap();
 }
 
 /// A statement's lock-wait budget ends in a lock-wait timeout while the
@@ -1038,8 +1038,8 @@ fn an_exhausted_lock_wait_budget_reports_a_timeout() {
         .unwrap_err();
     // Go `ToTiDBErr`'s `ErrLockWaitTimeout`.
     assert!(tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.equal(Some(&*failure)), "{failure}");
-    waiter.rollback(&call).unwrap();
-    owner.rollback(&call).unwrap();
+    waiter.rollback_statement_and_txn(&call).unwrap();
+    owner.rollback_statement_and_txn(&call).unwrap();
 }
 
 /// A commit newer than the statement's `for_update_ts` is a statement-scoped
@@ -1070,7 +1070,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
         acquired.values.get(b"k".as_slice()).map(|v| v.as_deref()),
         Some(Some(b"newer".as_slice()))
     );
-    txn.rollback(&call).unwrap();
+    txn.rollback_statement_and_txn(&call).unwrap();
 }
 
 /// TiKV's deadlock detector proves the cycle two transactions form; the
@@ -1111,7 +1111,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
         tikv_client::error::chain(&*failure).any(|e| e.is::<tikv_client::DeadlockError>()),
         "{failure}"
     );
-    second.rollback(&call).unwrap();
+    second.rollback_statement_and_txn(&call).unwrap();
     let (mut first, result) = waiter.join().unwrap();
     let woken = result.unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*woken)), "{woken}");
@@ -1119,7 +1119,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     first
         .acquire_locks(&[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
-    first.rollback(&call).unwrap();
+    first.rollback_statement_and_txn(&call).unwrap();
 }
 
 /// Go `SetTxnOption` / `prepareTxn`: a transaction's requests carry the

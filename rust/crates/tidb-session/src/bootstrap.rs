@@ -128,7 +128,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
                 .map_err(|error| error.to_string())?
         };
         transaction
-            .finish_without_writes()
+            .rollback()
             .map_err(|error| error.to_string())?;
         Ok(version)
     }

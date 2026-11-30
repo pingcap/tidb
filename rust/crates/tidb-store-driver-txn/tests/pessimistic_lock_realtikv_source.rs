@@ -171,7 +171,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
 
     // Releasing without committing must leave nothing behind for the next run.
     waiter
-        .rollback(&call())
+        .rollback_statement_and_txn(&call())
         .expect("the waiter releases every lock it holds");
 
     println!(
@@ -263,7 +263,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
     // requested `for_update_ts` would silently leave it behind, so a NOWAIT
     // attempt by a third transaction after the rollback is the proof it went.
     reader
-        .rollback(&call())
+        .rollback_statement_and_txn(&call())
         .expect("the fair lock is released at the timestamp it really carries");
     let mut prober = opener
         .begin()
@@ -277,7 +277,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         )
         .expect("a released fair lock leaves the key immediately lockable");
     prober
-        .rollback(&call())
+        .rollback_statement_and_txn(&call())
         .expect("the prober releases what it took");
     println!("fair_locking_realtikv phase=released_at_conflict_ts");
 

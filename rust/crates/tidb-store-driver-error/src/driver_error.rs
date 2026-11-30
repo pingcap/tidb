@@ -16,7 +16,6 @@
 //! vendored client's, found along the error's chain as Go's `errors.Is` /
 //! `errors.As` find them) as TiDB reports them.
 
-use std::fmt;
 
 use tidb_errno as tidb;
 use tidb_mysql::errors::{ErrMessage, FormatArg};

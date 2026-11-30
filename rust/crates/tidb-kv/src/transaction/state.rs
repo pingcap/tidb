@@ -13,21 +13,6 @@
 // limitations under the License.
 
 
-/// Truthful terminal classification at the normal-2PC publication boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OptimisticTransactionState {
-    /// No write command was published.
-    ReadOnly,
-    /// The primary commit response was confirmed and secondaries were attempted.
-    Committed,
-    /// No primary attempt may have committed and every possibly-prewritten key was rolled back.
-    RolledBack,
-    /// Pre-primary cleanup did not confirm rollback of every possibly prewritten key.
-    CleanupFailed,
-    /// A primary Commit was published but its outcome could not be determined.
-    Undetermined,
-}
-
 /// What a transaction attempt did, for its caller.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OptimisticTransactionReceipt {
@@ -67,15 +52,4 @@ impl OptimisticTransactionReceipt {
             lock_ttl_ms: 0,
         }
     }
-}
-
-/// Explicit zero-write completion for missing or unchanged point UPDATE.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReadOnlyTransaction {
-    /// Shared process authority identity that served this transaction.
-    pub authority_id: u64,
-    /// Real PD snapshot timestamp used by this transaction.
-    pub start_ts: u64,
-    /// No Prewrite, Commit, or BatchRollback was published.
-    pub state: OptimisticTransactionState,
 }

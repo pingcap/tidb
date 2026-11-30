@@ -1095,7 +1095,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             .map_err(ClusterAnalyzeError::Analyze)?
         };
         sample_transaction
-            .finish_without_writes()
+            .rollback()
             .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
         Ok((report.stats, task.base_count, task.base_modify_count))
     }
@@ -1134,7 +1134,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         )
         .map_err(ClusterAnalyzeError::Analyze)?;
         transaction
-            .finish_without_writes()
+            .rollback()
             .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
         Ok(report.stats)
     }

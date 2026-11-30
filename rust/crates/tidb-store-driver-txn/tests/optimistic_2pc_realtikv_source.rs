@@ -27,7 +27,7 @@ use tidb_proto::{
 };
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, OptimisticTransactionState};
+use tidb_kv::transaction::BufferMutation;
 
 /// The assertion failure along a commit error's chain (Go
 /// `errors.As(err, &tikverr.ErrAssertionFailed)`), by its key.
@@ -215,11 +215,9 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         route(&fixture_store, LOW_SIBLING_KEY).1.region_id
     );
     assert_ne!(low_region, high_region);
-    let read_only = readback
-        .finish_without_writes()
+    readback
+        .rollback()
         .expect("finish readback without publishing writes");
-    assert_eq!(read_only.state, OptimisticTransactionState::ReadOnly);
-    assert_eq!(read_only.authority_id, opener.authority_id());
 
     // The low-region Insert prewrites first; the high-region existing Insert
     // fails. The coordinator must synchronously rollback every published batch.
@@ -265,7 +263,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         .value
         .is_none());
     after_rollback
-        .finish_without_writes()
+        .rollback()
         .expect("finish cleanup read without writes");
 
     let post_cleanup = opener.begin().expect("allocate post-cleanup write");
@@ -329,7 +327,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         Some(b"low-v2".as_slice())
     );
     final_read
-        .finish_without_writes()
+        .rollback()
         .expect("finish final read without writes");
 
     // A real older lock must first be observed alive, waited to expiry,
@@ -414,7 +412,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         Some(b"newer-holder".as_slice())
     );
     lock_readback
-        .finish_without_writes()
+        .rollback()
         .expect("finish lock readback without writes");
 
     println!(

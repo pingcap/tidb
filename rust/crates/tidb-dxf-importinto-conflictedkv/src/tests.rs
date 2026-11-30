@@ -24,7 +24,7 @@ use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
 use tidb_tablecodec::table_key::RecordHandle;
 use tidb_kv::kv_storage::{Storage, Transaction};
-use tidb_kv::transaction::{BufferMutation, BufferMutationOp, ReadOnlyTransaction};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::*;
 
@@ -121,7 +121,7 @@ impl Transaction for MemTxn {
         }
         Ok(self.start_ts + 1)
     }
-    fn finish_without_writes(self: Box<Self>) -> TxnResult<ReadOnlyTransaction> {
+    fn rollback(self: Box<Self>) -> TxnResult<()> {
         Err(unsupported())
     }
 }

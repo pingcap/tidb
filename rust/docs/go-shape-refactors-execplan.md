@@ -58,18 +58,7 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   once. Leading findings: Go's one `sessionctx.Context` interface has eight
   stand-in types in eight crates, `kv.Storage` eight, `table.Table` four;
   `oracle.GetTimeFromTS` four copies; `context.*` five (R3); `pkg/kv/kv.go`
-  claimed by `tidb-kv`, `tidb-txnkv` and `tidb-distsql`. Original scope:
-- [ ] B1 scope (kept for reference):
-  - Go symbols ported in two or more crates: module docs and item docs that
-    cite the same Go file or `pkg.Symbol` from different crates.
-  - Stand-in types: a Rust type whose doc says it mirrors a Go/client-go type
-    that another crate already ports (`VisibilityError` for client-go's
-    `CheckVisibility` errors; `PessimisticLockFailure`; `TransactionCause`).
-  - Ports off the live path: a ported Go function with no non-test caller
-    while a Rust-only path does its job (`extract_key_err` was test-only while
-    `classify_cause` handled commits).
-  - Crates whose modules cite more than one Go package.
-  Output: a ranked register; the daily review task reads it.
+  claimed by `tidb-kv`, `tidb-txnkv` and `tidb-distsql`.
 - [x] B2.1 (42a869eaede) Direction reversed after a dependency check:
   `tidb-kv`'s dependencies never reach `tidb-txnkv`, so `tidb-kv`'s 13
   modules folded into `tidb-txnkv` (no cycle); moving the other way would
@@ -91,17 +80,6 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `check_visibility` and `cluster_id`: client-go `KVStore` calls and the
   sync-over-async glue. Step 1: copr and txn hold client-go's `KvStore`
   (which already owns its `StoreRuntime`); step 2 (with R3): the runtime glue.
-  Original B2 scope:
-- [ ] B2 One crate for Go `pkg/kv` (`tidb-kv`): move `tidb-txnkv`'s
-  `pkg/kv` modules (`key`, `key_flags`, `kv_request`, `kv_response`,
-  `kv_storage`, `option`, `mpp`, `handle`, `checker`, `cache_db`, `iteration`,
-  `txn_scope`, `txn_source`, `version`, `variables`, `fault_injection`,
-  `new_txn`, `error`, `retry`) into `tidb-kv`, and the dependency becomes
-  Go's: `pkg/kv` depends on nothing in the store driver. Store-driver pieces
-  (`driver/tikv_store`, `gc_state`, `tikv_errors`) move to the store-driver
-  crates; the Rust facade vocabulary (`transaction/*`) stays until R2 deletes
-  it. Pure moves first (`cargo check --tests` only, batched), one gate per
-  batch.
 - [x] B3 (2026-11-30) `key.go` once (674badd1622: meta prefix scans end at
   Go's `PrefixNext`); `KvError` deleted: `pkg/kv/error.go`'s values are the
   generated terrors, its functions (`IsTxnRetryableError`, `IsErrNotFound`,
@@ -109,30 +87,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   bare message where a terror's is Go's `Error()` (`[kv:8025]...`), so every
   site that made a SQL message from a kv error now uses `MysqlError::from_terror`
   (Go `ToSQLError`); one arm that gave a kv error code 1105 keeps Go's code.
-- [ ] B3 scope (kept for reference) Remove the duplicates B2 exposes: one `key.rs`; `KvError` deleted for
-  the generated `kv_errors` terrors (was R2b-3; no orphan-rule workaround
-  once both live in one crate); Go `GenKeyExistsErr`, `IsErrNotFound`,
-  `IsTxnRetryableError` once, in `tidb-kv`.
-
 ### C. Commit error path (R2 continued, after B)
 
-- [ ] R2b-4 design (2026-11-30 recon). Every caller commits through
-  `SessionTransaction::commit` / `commit_with` (`cluster_table_storage.rs`),
-  which returns `Result<Option<OptimisticCommitOutcome>, LockSqlError>`:
-  the SQL-facing error, and the outcome only for last-txn info (R2c). Today:
-  `TikvTxn::commit(mutations)` -> outcome -> `deferred_duplicate_hint` (the
-  duplicate-entry text rebuilt from the SQL `MutationBuffer`'s table infos)
-  -> `commit_outcome_to_sql_error_with_hint`. Go: `tikvTxn.Commit(ctx)` =
-  `extractKeyErr(KVTxn.Commit)` (`extractKeyExistsErr` over the table infos
-  the executor cached with `CacheTableInfo`) then the session's
-  `ToSQLError`. Steps: (1) `TikvTxn` gets Go's `Commit(ctx) -> Result<(),
-  error>` beside the old one; the table-info cache is the bound
-  `MutationBuffer`'s (it is the SQL staging handle of the same MemDB), so
-  `extractKeyExistsErr` reads it there; (2) `commit_bound_buffer` calls it
-  and converts the Go error to `LockSqlError` once (terror ->
-  `from_terror`; `ErrWriteConflict` keeps its retry arguments); the outcome
-  is built from the commit ts until R2c; (3) delete `deferred_duplicate_hint`
-  and `commit_outcome_to_sql_error_with_hint` once no caller uses them.
 - [x] R2b-4 steps 1-2 (2026-11-30): `TikvTxn::go_commit` (Go
   `tikvTxn.Commit`) with `idxNameCache` on the transaction (set from the
   buffer's cache at commit) and `tikvTxn.extractKeyErr` /
@@ -146,32 +102,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `ExtractedErrors` (client-go returns `keyErrs[0]`). Step 3 waits for R2d:
   `TikvTxn::commit` and `commit_outcome_to_sql_error[_with_hint]` still
   serve meta_txn, autoid, the opener, domain and dxf.
-- [ ] R2b-4 `TikvTxn::commit(ctx) -> Result<(), error>`: `extractKeyErr`
-  (`extractKeyExistsErr` over `CacheTableInfo` / `GetTableInfo`) then
-  `ToTiDBErr`; old `commit()` a thin adapter while callers move;
-  `DuplicateKeyHint` path deleted; `VisibilityError` deleted (the store's
-  `CheckVisibility` returns client-go's error).
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
-- [ ] R2c design (2026-11-30 recon). Go: `isolation/base.go:531` sets
-  `kv.CommitHook` = `func(info, _) { sessVars.LastTxnInfo = info }`;
-  client-go `KVTxn.onCommitted(err)` (`txn.go:1106`) calls it on success
-  AND failure with `json.Marshal(TxnInfo)` (struct field order, `error`
-  omitempty between `one_pc_fallback` and `pipelined`); `LazyTxn` keeps
-  `lastCommitTS = CommitTS()`. Rust today: client-rust builds the JSON
-  with `json!` (key order not Go's), `TikvTxn` parses it back into the
-  `commit_mode` slot, the receipt carries it, `CommittedTxnInfo` carries it
-  to the session, which re-formats Go's JSON on success only (a failed
-  commit leaves the started-only info; Go records the error). Steps:
-  (1) client-rust serializes a `TxnInfo` struct in Go's field order;
-  (2) `SessionVars.last_txn_info` is a cell the hook shares (Go's closure
-  captures `sessVars`); `SessionTransactionOptions.commit_hook` is Go's
-  `kv.CommitHook`, set where `base.go` sets it; `TikvTxn` hands it to
-  `set_commit_callback` (`txn_driver.go:258`); mock clusters call it with
-  the same struct; (3) `ClusterTransaction::commit` returns the commit ts
-  (Go `CommitTS()`, 0 when nothing committed); `CommittedTxnInfo`, the
-  `commit_mode` slot, the receipt's protocol fields and
-  `record_committed_txn_info` go.
 - [x] R2c done (2026-11-30): client-rust marshals Go's `TxnInfo` struct;
   `SessionVars.last_txn_info` is a `LastTxnInfo` cell the hook shares;
   `SessionTransactionOptions.commit_hook` (Go `kv.CommitHook`) is set at
@@ -182,9 +114,6 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   records its `error` (client-go `TxnInfo.ErrMsg`). Regression: Go
   `TestTiDBLastTxnInfo` ported (`executor_test_executor_executor_test.rs`).
   `Undetermined` / `CleanupFailed` stay with the outcome types (R2d).
-- [ ] R2c (original scope) `@@tidb_last_txn_info` through Go's `kv.CommitHook` and
-  `CommitTS()`: the receipt, `CommittedTxnInfo`, the `commit_mode` slot and
-  `CleanupFailed` go; `Undetermined` is `terror.ErrResultUndetermined`.
 - [x] R2d-1 (2026-11-30): `kv_storage::Transaction::commit` and
   `TikvTxn::commit` are Go's `Commit(ctx)` then `CommitTS()` (the old
   outcome-returning `commit` is deleted; `go_commit` took its name);
@@ -206,22 +135,6 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `commit_outcome_to_sql_error[_with_hint]`, `cluster_commit_error`,
   `TikvTxn::commit_staged` / `commit_mutations` / `finish_commit` are gone.
   `TransactionCause` stays: the pessimistic-lock path still speaks it.
-- [ ] R2d (original scope) Callers per crate (autoid, ddl, domain, dxf, session, meta) test
-  errors as Go does; then the outcome types and the adapter go.
-- [ ] R2g The pessimistic-lock path speaks Go's errors (recon 2026-11-30).
-  Go `tikvTxn.LockKeys` = `extractKeyErr(KVTxn.LockKeys)` then
-  `generateWriteConflictForLockedWithConflict` (`txn_driver.go:89-113`);
-  the session's `handlePessimisticLockError` tests the error
-  (`ErrDeadlock`, `ErrWriteConflict`, lock-wait timeout, no-wait). Rust:
-  `PessimisticLockFailure` (Deadlock / WriteConflict / NoWait /
-  LockWaitTimeout / Interrupted / `Transaction(TransactionCause)`), built by
-  `classify_client_cause`, read by `lock_failure_to_sql_error` and
-  `is_retryable_statement_failure` (~70 sites in store-driver-txn and
-  store-driver-error). Steps: (1) `TikvTxn::lock_keys` returns Go's error
-  (`extract_key_err`, then the locked-with-conflict write conflict); (2) the
-  statement retry and the SQL conversion test it as Go does; (3)
-  `PessimisticLockFailure`, `TransactionCause` and `classify_client_cause`
-  go.
 - [x] R2g-1 (2026-11-30): `TikvTxn`'s lock calls (`acquire*`,
   `finish_statement`, `advance_for_update_ts`) return Go's error
   (`extractKeyErr`, with the SQL buffer's table infos as `idxNameCache`, so
@@ -249,14 +162,6 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   autocommit restricted commit and `SessionTransaction::commit_with` stage
   their mutations, then commit. Tests stage through
   `cluster_storage_test_util::CommitMutations`.
-- [ ] R2e-1 (recon 2026-11-30, kept for reference): `kv_storage::Transaction` gains Go
-  `kv.Mutator`'s `Set` / `Delete` (and the flag/assertion setters the
-  `BufferMutation` callers need: `SetWithFlags`, `SetAssertion`), and
-  `commit(self, call)` takes no mutations. Callers that hand mutations to
-  commit today: cluster_transactions (autocommit restricted), bootstrap
-  publish, mysql_bootstrap jobs, cluster_table_storage (2), meta_txn,
-  autoid (1), sequence (3), conflictedkv deleter; mocks in tidb-kv tests,
-  ddl-session tests, conflictedkv tests, tidb-autoid's scripted store.
 - [x] (2026-11-30) The held lock-error difference, settled from Go: a
   lock error only retries or fails the statement
   (`handlePessimisticLockError`); the transaction rolls back after the
@@ -275,11 +180,32 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `ErrPDServerTimeout`, which `ToTiDBErr` maps to 9006 / 9001;
   `coordinator_sql_error`, `exhausted_backoff`, `client_backoff_terminal`
   go. Consumers read the terror cause (`root_cause`) for a SQL identity.
+- [x] R2e-3 (2026-12-01): `finish_without_writes` is Go's `Rollback()
+  error`; `ReadOnlyTransaction` and `OptimisticTransactionState` go. A
+  failed rollback keeps its error's identity (`classify`), not its text.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
-  `Commit(ctx)` takes no mutations.
-- [ ] R2f `StorageError`'s text variants carry the error value (641
-  references; last).
+  `Commit(ctx)` takes no mutations. Left: `Storage::begin_read_only`
+  (Go `GetSnapshot` returns a `Snapshot`, not a transaction) and
+  `mvcc_commit_ts` / `oldest_schema_version` (Go `helper.Storage` and
+  `meta.GetOldestSchemaVersion`, not `kv.Storage`).
+- [x] R2f-1 (2026-12-01): `StorageError::Retryable` and the text
+  heuristic behind it go: a storage error whose text mentioned
+  region / epoch / lock / leader / stale / budget / deadline became 9005
+  (`ErrRegionUnavailable`) and txn-retryable, which Go never does. A
+  failure with a TiDB identity is `Sql`; any other is `Backend` (its text,
+  Go `ToSQLError`'s 1105). An exhausted region backoff still reaches 9005
+  through `ToTiDBErr`.
+- [x] R2f-2 (2026-12-01): `StorageError` is Go's error set as text:
+  `Sql` (a TiDB identity), `NotFound` (`kv.ErrNotExist`, 8021 through
+  `to_mysql_error`, Go `ToSQLError`), `Backend` (1105 with its text).
+  `InvalidIterator` goes: an iterator stepped past its end returns
+  client-go's own error text (`scanner iterator is invalid`,
+  `Art: iterator is finished`). An operation on a finished transaction is
+  client-go's `ErrInvalidTxn` (`kv.ErrInvalidTxn`), not a Rust sentence;
+  `engine_sql_error` and its `transaction failed: ` prefix go.
+  `StorageError` keeps `Clone + Eq` and text, which is what Go's
+  `ToSQLError` sends.
 - [x] (2026-11-30) The copr client path converts every client error
   through `ToTiDBErr`, as Go's `handleTaskOnce` does (it converted only
   exhausted backoffs; a no-wait lock failure now reaches the client as

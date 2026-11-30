@@ -33,8 +33,8 @@ pub type SnapshotPairs = Vec<(Vec<u8>, Vec<u8>)>;
 /// The read half of a cluster transaction: one consistent timestamp.
 ///
 /// Both methods speak raw TiKV-format keys, like [`TableStorage`] itself. An
-/// implementation maps region errors, stale epochs and unresolvable locks onto
-/// [`StorageError::Retryable`]; anything else is [`StorageError::Backend`].
+/// implementation reports Go's error: a TiDB error as [`StorageError::Sql`],
+/// any other as [`StorageError::Backend`].
 pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// Installs immutable statement policy on the native snapshot, where available.
     fn set_snapshot_read_options(&self, _options: crate::SnapshotReadOptions) {}

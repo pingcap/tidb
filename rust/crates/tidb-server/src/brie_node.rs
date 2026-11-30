@@ -85,7 +85,7 @@ impl BrSnapshot {
 impl Drop for BrSnapshot {
     fn drop(&mut self) {
         if let Some(txn) = self.0.take() {
-            let _ = txn.finish_without_writes();
+            let _ = txn.rollback();
         }
     }
 }

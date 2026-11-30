@@ -184,7 +184,7 @@ fn read_back(opener: &RealOptimisticTransactionOpener, key: &[u8]) -> Option<Vec
         .expect("read the key back through real BatchCommands")
         .value;
     transaction
-        .finish_without_writes()
+        .rollback()
         .expect("finish the readback without writes");
     observed
 }

@@ -814,18 +814,12 @@ impl<S: PdClient> TikvTxn<S> {
         let hint = self.idx_name_cache.extract_key_exists_err(key, &value);
         tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()])
     }
-    /// Ends the transaction and releases client-owned locks without publishing writes.
-    pub fn finish_without_writes(
-        mut self,
-    ) -> Result<ReadOnlyTransaction, tidb_kv::Error> {
+    /// Go `KVTxn.Rollback`: ends the transaction and releases its locks
+    /// without publishing writes.
+    pub fn rollback(mut self) -> Result<(), tidb_kv::Error> {
         self.apply_statement_kv_context();
         self.kv_finish_without_writes()
-            .map_err(Self::transaction_error)?;
-        Ok(ReadOnlyTransaction {
-            authority_id: self.authority_id,
-            start_ts: self.start_ts,
-            state: OptimisticTransactionState::ReadOnly,
-        })
+            .map_err(Self::transaction_error)
     }
 }
 impl<S: PdClient> TikvTxn<S> {
@@ -1158,15 +1152,15 @@ impl<S: PdClient> TikvTxn<S> {
             lock_keys_detail: context.stats.take(),
         })
     }
-    /// Cancels the active statement and rolls back the native transaction.
-    pub fn rollback(
+    /// Cancels the active statement, then [`Self::rollback`].
+    pub fn rollback_statement_and_txn(
         mut self,
         call: &UnaryCallContext,
-    ) -> Result<ReadOnlyTransaction, tidb_kv::Error> {
+    ) -> Result<(), tidb_kv::Error> {
         self.calls.set(call);
         self.apply_statement_kv_context();
         self.finish_statement(false).map_err(Self::read_error)?;
-        self.finish_without_writes()
+        self.rollback()
     }
 }
 impl<S: PdClient> Drop for TikvTxn<S> {

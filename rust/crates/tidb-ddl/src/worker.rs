@@ -3304,7 +3304,7 @@ mod schema_sync_tests {
             .unwrap()
             .value
             .is_none());
-        tx.finish_without_writes().unwrap();
+        tx.rollback().unwrap();
         let after =
             tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
         assert_eq!(after.schema_meta_version(), before_panic_version);

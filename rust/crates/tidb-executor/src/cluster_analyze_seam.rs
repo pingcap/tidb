@@ -209,7 +209,7 @@ where
                 .collect()
         };
         transaction
-            .finish_without_writes()
+            .rollback()
             .map_err(|error| error.to_string())?;
         Ok(result)
     }

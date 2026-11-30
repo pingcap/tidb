@@ -66,7 +66,7 @@ fn transaction_reads_charge_the_statement_exec_details() {
     let charged = exec_details.snapshot();
     assert!(charged.wait_kv_response_duration_ns > 0, "{charged:?}");
     assert!(charged.traffic.sent_kv_total > 0, "{charged:?}");
-    transaction.finish_without_writes().unwrap();
+    transaction.rollback().unwrap();
 }
 
 /// Go `copIteratorWorker`'s `bo`, made on the statement ctx with
