@@ -625,3 +625,17 @@ func TestForeignKeyDropOrderInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestForeignKeyStateUsesConstraintIdentity(t *testing.T) {
+	target := &model.FKInfo{Name: ast.NewCIStr("target"), State: model.StateWriteOnly}
+	other := &model.FKInfo{Name: ast.NewCIStr("other"), State: model.StatePublic}
+	tbl := &model.TableInfo{ForeignKeys: []*model.FKInfo{target, other}}
+	for _, state := range []model.SchemaState{model.StateWriteReorganization, model.StatePublic} {
+		require.NoError(t, setForeignKeyState(tbl, ast.NewCIStr("TARGET"), state))
+		require.Equal(t, state, target.State)
+		require.Equal(t, model.StatePublic, other.State)
+	}
+	require.Error(t, setForeignKeyState(tbl, ast.NewCIStr("missing"), model.StateNone))
+	require.Equal(t, model.StatePublic, target.State)
+	require.Equal(t, model.StatePublic, other.State)
+}
