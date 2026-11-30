@@ -17,14 +17,19 @@ package affinity
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	pdhttp "github.com/tikv/pd/client/http"
+	"github.com/tikv/pd/client/servicediscovery"
 )
 
 type mockPDClient struct {
@@ -306,7 +311,6 @@ type policyPDClient struct {
 	batchErrs   []error
 	batchCalls  [][]string
 	singleCalls []string
-	createOpts  int
 }
 
 func (c *policyPDClient) UpdateAffinityGroupPolicies(
@@ -330,19 +334,6 @@ func (c *policyPDClient) UpdateAffinityGroupPolicy(
 	return nil, errors.New("unexpected single-group policy request")
 }
 
-func (c *policyPDClient) CreateAffinityGroups(
-	_ context.Context,
-	groups map[string][]pdhttp.AffinityGroupKeyRange,
-	opts ...pdhttp.CreateAffinityGroupsOption,
-) (map[string]*pdhttp.AffinityGroupState, error) {
-	c.createOpts = len(opts)
-	states := make(map[string]*pdhttp.AffinityGroupState, len(groups))
-	for id := range groups {
-		states[id] = affinityGroupState(id)
-	}
-	return states, nil
-}
-
 // pdGroupNotFoundBody is the body of the 404 response of PD for a missing group.
 const pdGroupNotFoundBody = `"[PD:affinity:ErrAffinityGroupNotFound]affinity group g2 not found"`
 
@@ -355,23 +346,24 @@ func TestUpdateAffinityGroupPolicies(t *testing.T) {
 	client := &policyPDClient{}
 	manager := &pdManager{Client: client}
 
-	// A request has at most 1024 groups.
-	ids := make([]string, maxPolicyGroupIDsPerRequest+1)
+	require.NoError(t, manager.UpdateAffinityGroupPolicies(ctx, nil, "fixed"))
+	require.Empty(t, client.batchCalls)
+
+	// PD receives all the IDs, even above the old client batch limit.
+	ids := make([]string, 1025)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("_tidb_pt_1_p%d", i+2)
 	}
 	require.NoError(t, manager.UpdateAffinityGroupPolicies(ctx, ids, "fixed"))
-	require.Len(t, client.batchCalls, 2)
-	require.Len(t, client.batchCalls[0], maxPolicyGroupIDsPerRequest)
-	require.Equal(t, ids[maxPolicyGroupIDsPerRequest:], client.batchCalls[1])
+	require.Equal(t, [][]string{ids}, client.batchCalls)
 	require.Empty(t, client.singleCalls)
 
-	// A failure after the first request tells how many groups have the policy.
-	client = &policyPDClient{batchErrs: []error{nil, pdStatusErr(http.StatusInternalServerError)}}
+	// A server failure is returned as-is and remains retryable.
+	serverErr := pdStatusErr(http.StatusInternalServerError)
+	client = &policyPDClient{batchErrs: []error{serverErr}}
 	manager = &pdManager{Client: client}
 	err := manager.UpdateAffinityGroupPolicies(ctx, ids, "fixed")
-	require.ErrorContains(t, err, fmt.Sprintf("set the balance policy of %d of %d affinity groups before the failure",
-		maxPolicyGroupIDsPerRequest, len(ids)))
+	require.ErrorIs(t, err, serverErr)
 	require.True(t, IsRetryablePolicyError(err))
 
 	// A missing group is reported by its error code.
@@ -431,17 +423,45 @@ func TestUpdateGroupPoliciesWithRetry(t *testing.T) {
 	require.True(t, IsRetryablePolicyError(context.DeadlineExceeded))
 }
 
+func TestCreateReplacementAffinityGroupsWirePayload(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/pd/api/v2/affinity-groups", r.URL.Path)
+		assert.Equal(t, "true", r.URL.Query().Get("skip_exist_check"))
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.JSONEq(t, `{"affinity_groups":{
+			"g2":{"ranges":[{"start_key":"YQ==","end_key":"Yg=="}],"inherit_policy_from":"g1"},
+			"g3":{"ranges":[{"start_key":"Yg==","end_key":"Yw=="}],"inherit_policy_from":"g0"},
+			"g4":{"ranges":[{"start_key":"Yw==","end_key":"ZA=="}]}}}`, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		_, err = io.WriteString(w, `{"affinity_groups":{
+			"g2":{"id":"g2","range_count":1},"g3":{"id":"g3","range_count":1},"g4":{"id":"g4","range_count":1}}}`)
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	discovery := servicediscovery.NewMockServiceDiscovery([]string{server.URL}, nil)
+	require.NoError(t, discovery.Init())
+	client := pdhttp.NewClientWithServiceDiscovery(t.Name(), discovery)
+	t.Cleanup(client.Close)
+	groups := map[string][]pdhttp.AffinityGroupKeyRange{
+		"g2": {{StartKey: []byte("a"), EndKey: []byte("b")}},
+		"g3": {{StartKey: []byte("b"), EndKey: []byte("c")}},
+		"g4": {{StartKey: []byte("c"), EndKey: []byte("d")}},
+	}
+	require.NoError(t, NewPDManager(client).CreateReplacementAffinityGroupsIfNotExists(
+		t.Context(), groups, map[string]string{"g2": "g1", "g3": "g0"}))
+	require.Equal(t, int32(1), requests.Load())
+}
+
 func TestCreateReplacementAffinityGroups(t *testing.T) {
-	ctx := context.Background()
-	groups := map[string][]pdhttp.AffinityGroupKeyRange{"g2": {{StartKey: []byte("a"), EndKey: []byte("b")}}}
-
-	client := &policyPDClient{}
-	manager := &pdManager{Client: client}
-	require.NoError(t, manager.CreateReplacementAffinityGroupsIfNotExists(ctx, groups, map[string]string{"g2": "g1"}))
-	require.Equal(t, 2, client.createOpts, "skip_exist_check and inherit_policy_from")
-	require.NoError(t, manager.CreateAffinityGroupsIfNotExists(ctx, groups))
-	require.Equal(t, 1, client.createOpts, "skip_exist_check only")
-
+	ctx := t.Context()
 	// The mock manager copies the policy of an existing source group.
 	mockManager := NewMockManager()
 	require.NoError(t, mockManager.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{"g1": nil}))

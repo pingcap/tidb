@@ -28,8 +28,10 @@ go_test(
     shard_count = 19,
     deps = [
         "@com_github_pingcap_errors//:errors",
+        "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//mock",
         "@com_github_stretchr_testify//require",
         "@com_github_tikv_pd_client//http",
+        "@com_github_tikv_pd_client//servicediscovery",
     ],
 )

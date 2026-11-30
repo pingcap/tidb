@@ -20,7 +20,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,9 +53,6 @@ const (
 	maxAffinityGroupIDsQueryLen = 4096
 	// Cap the number of IDs in each PD request.
 	maxAffinityGroupIDsCount = 100
-	// maxPolicyGroupIDsPerRequest caps the group IDs of one request to set a
-	// balance policy. PD writes the groups of a request in several etcd transactions.
-	maxPolicyGroupIDsPerRequest = 1024
 	// pdGroupNotFoundCode is in the body of the 404 response of PD for a missing
 	// group. A 404 response without it means that PD does not have the API.
 	pdGroupNotFoundCode = "PD:affinity:ErrAffinityGroupNotFound"
@@ -95,24 +91,18 @@ func (m *pdManager) CreateReplacementAffinityGroupsIfNotExists(ctx context.Conte
 
 // UpdateAffinityGroupPolicies sets the balance policy of the affinity groups in PD.
 func (m *pdManager) UpdateAffinityGroupPolicies(ctx context.Context, ids []string, policy string) error {
-	done := 0
-	for chunk := range slices.Chunk(ids, maxPolicyGroupIDsPerRequest) {
-		_, err := m.Client.UpdateAffinityGroupPolicies(ctx, chunk, policy)
-		if err != nil {
-			switch {
-			case isPDGroupNotFound(err):
-				err = errors.Annotate(ErrGroupNotFound, err.Error())
-			case isPDRouteNotFound(err):
-				err = errors.Annotate(ErrPolicyNotSupported, err.Error())
-			}
-			if done > 0 {
-				err = errors.Annotatef(err, "set the balance policy of %d of %d affinity groups before the failure", done, len(ids))
-			}
-			return err
-		}
-		done += len(chunk)
+	if len(ids) == 0 {
+		return nil
 	}
-	return nil
+	// PD checks all groups before splitting the writes into transactions.
+	_, err := m.Client.UpdateAffinityGroupPolicies(ctx, ids, policy)
+	switch {
+	case isPDGroupNotFound(err):
+		return errors.Annotate(ErrGroupNotFound, err.Error())
+	case isPDRouteNotFound(err):
+		return errors.Annotate(ErrPolicyNotSupported, err.Error())
+	}
+	return err
 }
 
 func isPDGroupNotFound(err error) bool {
