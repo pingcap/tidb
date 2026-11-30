@@ -665,7 +665,7 @@ INSERT INTO ...;
 
 	// check schema
 	tk.MustQuery(`select COUNT(*) from information_schema.columns
-WHERE table_name = 'slow_query' and column_name = '` + columnName + `'`).
+WHERE table_name = 'SLOW_QUERY' and column_name = '` + columnName + `'`).
 		Check(testkit.Rows("1"))
 
 	// check select
