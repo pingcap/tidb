@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -364,6 +365,50 @@ func TestParallelApplyOuterMemory(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestIndexReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
+	sctx := mock.NewContext()
+	keyType := types.NewFieldType(mysql.TypeVarString)
+	keyType.SetCharset("binary")
+	keyType.SetCollate("binary")
+	idxCol := &expression.Column{Index: 0, RetType: keyType}
+	corCol := &expression.CorrelatedColumn{Column: *idxCol, Data: new(types.Datum)}
+	scan := &physicalop.PhysicalIndexScan{
+		AccessCondition: []expression.Expression{
+			expression.NewFunctionInternal(sctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), idxCol, corCol),
+		},
+		GroupByColIdxs: []int{0},
+	}
+
+	reader, outerBuffer := func() (*IndexReaderExecutor, weak.Pointer[byte]) {
+		outer := chunk.New([]*types.FieldType{keyType}, 1, 1)
+		outer.AppendBytes(0, []byte(strings.Repeat("x", 4096)))
+		buffer := weak.Make(&outer.Column(0).GetBytes(0)[0])
+		*corCol.Data = outer.GetRow(0).GetDatum(0, keyType)
+		ranges, err := rebuildIndexRanges(sctx.GetExprCtx(), sctx.GetRangerCtx(), scan,
+			[]*expression.Column{idxCol}, []int{types.UnspecifiedLength})
+		require.NoError(t, err)
+		require.Len(t, ranges, 1)
+		require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
+		groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs)
+		require.NoError(t, err)
+		require.Same(t, ranges[0], groupedRanges[0][0])
+		return &IndexReaderExecutor{
+			corColInAccess: true,
+			ranges:         ranges,
+			groupedRanges:  groupedRanges,
+		}, buffer
+	}()
+
+	require.NoError(t, reader.Close())
+	*corCol.Data = types.Datum{}
+	runtime.GC()
+	require.Nil(t, outerBuffer.Value(), "closed correlated reader must release the outer buffer")
+	require.Nil(t, reader.ranges)
+	require.Nil(t, reader.groupedRanges)
+	runtime.KeepAlive(reader)
+	runtime.KeepAlive(scan)
 }
 
 func TestAdaptiveLimitEligibility(t *testing.T) {

@@ -294,6 +294,11 @@ func (e *IndexReaderExecutor) Close() (err error) {
 	}
 	e.result = nil
 	e.kvRanges = e.kvRanges[:0]
+	if e.corColInAccess {
+		// Rebuilt range bounds can alias the correlated outer row.
+		e.ranges = nil
+		e.groupedRanges = nil
+	}
 	if e.dummy {
 		return nil
 	}
