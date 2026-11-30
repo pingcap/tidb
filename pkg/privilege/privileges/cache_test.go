@@ -600,14 +600,38 @@ func TestDBIsVisible(t *testing.T) {
 
 type hookSessionPool struct {
 	util.SessionPool
-	onGet func()
+	onGet atomic.Pointer[func()]
+	onPut atomic.Pointer[func()]
+}
+
+func (p *hookSessionPool) setOnGet(fn func()) {
+	if fn == nil {
+		p.onGet.Store(nil)
+		return
+	}
+	p.onGet.Store(&fn)
+}
+
+func (p *hookSessionPool) setOnPut(fn func()) {
+	if fn == nil {
+		p.onPut.Store(nil)
+		return
+	}
+	p.onPut.Store(&fn)
 }
 
 func (p *hookSessionPool) Get() (pools.Resource, error) {
-	if p.onGet != nil {
-		p.onGet()
+	if fn := p.onGet.Load(); fn != nil {
+		(*fn)()
 	}
 	return p.SessionPool.Get()
+}
+
+func (p *hookSessionPool) Put(r pools.Resource) {
+	p.SessionPool.Put(r)
+	if fn := p.onPut.Load(); fn != nil {
+		(*fn)()
+	}
 }
 
 func TestHandleUpdateCoalesce(t *testing.T) {
@@ -622,15 +646,22 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 
 	pool := &hookSessionPool{
 		SessionPool: dom.SysSessionPool(),
-		onGet: func() {
-			n := getCount.Add(1)
-			if n == 1 {
-				once.Do(func() { close(firstEntered) })
-				<-releaseFirst
-			}
-		},
 	}
+	pool.setOnGet(func() {
+		n := getCount.Add(1)
+		if n == 1 {
+			once.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+	})
+
 	h := privileges.NewHandle(pool, tk.Session().GetSessionVars().GlobalVarsAccessor)
+	var afterStartHook atomic.Pointer[func()]
+	h.SetAfterStartTimeForTest(func() {
+		if fn := afterStartHook.Load(); fn != nil {
+			(*fn)()
+		}
+	})
 
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv) VALUES ("%", "coalesce_u1", "Y")`)
 
@@ -646,27 +677,31 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv) VALUES ("%", "coalesce_u2", "Y")`)
 
 	const workers = 20
-	var readyWg, doneWg sync.WaitGroup
-	readyWg.Add(workers)
+	var startedWg, doneWg sync.WaitGroup
+	startedWg.Add(workers)
 	doneWg.Add(workers)
+	onWorkerStart := func() {
+		startedWg.Done()
+	}
+	afterStartHook.Store(&onWorkerStart)
+
 	for range workers {
 		go func() {
 			defer doneWg.Done()
-			readyWg.Done()
 			require.NoError(t, h.UpdateAll())
 			require.True(t, h.Get().RequestVerification(nil, "coalesce_u2", "%", "test", "", "", mysql.SelectPriv))
 		}()
 	}
-	readyWg.Wait()
-	// Give workers a brief moment to record startTime and park on h.mu before releasing the first UpdateAll.
-	time.Sleep(20 * time.Millisecond)
+	// Wait until every worker has captured startTime before releasing the blocked refresh.
+	startedWg.Wait()
+	afterStartHook.Store(nil)
 	close(releaseFirst)
 
 	firstWg.Wait()
 	doneWg.Wait()
 	h.CheckFullData(t, true)
-	// First UpdateAll + one coalesced follow-up UpdateAll (far fewer than 1+workers).
-	require.LessOrEqual(t, getCount.Load(), int32(3))
+	// First UpdateAll + exactly one coalesced follow-up UpdateAll.
+	require.Equal(t, int32(2), getCount.Load())
 
 	// Switching to UpdateAllActive must still execute even immediately after UpdateAll,
 	// and concurrent UpdateAllActive calls must also coalesce.
@@ -674,13 +709,13 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 	firstActiveEntered := make(chan struct{})
 	releaseFirstActive := make(chan struct{})
 	var activeOnce sync.Once
-	pool.onGet = func() {
+	pool.setOnGet(func() {
 		n := getCount.Add(1)
 		if n == 1 {
 			activeOnce.Do(func() { close(firstActiveEntered) })
 			<-releaseFirstActive
 		}
-	}
+	})
 
 	firstWg.Add(1)
 	go func() {
@@ -689,26 +724,152 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 	}()
 	<-firstActiveEntered
 
-	readyWg.Add(workers)
+	startedWg.Add(workers)
 	doneWg.Add(workers)
+	onActiveWorkerStart := func() {
+		startedWg.Done()
+	}
+	afterStartHook.Store(&onActiveWorkerStart)
+
 	for range workers {
 		go func() {
 			defer doneWg.Done()
-			readyWg.Done()
 			require.NoError(t, h.UpdateAllActive())
 		}()
 	}
-	readyWg.Wait()
-	time.Sleep(20 * time.Millisecond)
+	startedWg.Wait()
+	afterStartHook.Store(nil)
 	close(releaseFirstActive)
 
 	firstWg.Wait()
 	doneWg.Wait()
 	h.CheckFullData(t, false)
-	require.LessOrEqual(t, getCount.Load(), int32(3))
+	require.Equal(t, int32(2), getCount.Load())
 
 	// Switching back to UpdateAll must reload fullData even right after UpdateAllActive.
-	pool.onGet = nil
+	pool.setOnGet(nil)
 	require.NoError(t, h.UpdateAll())
 	h.CheckFullData(t, true)
+
+	// Verify an in-flight lazy load (ensureActiveUser) that read privileges before a revoke
+	// cannot overwrite a newer UpdateAll (and coalesced UpdateAll) refresh via merge.
+	t.Run("lazy load does not overwrite full or partial refresh after revoke", func(t *testing.T) {
+		tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv) VALUES ("%", "lazy_revoke_u1", "Y")`)
+		lazyPool := &hookSessionPool{SessionPool: dom.SysSessionPool()}
+		lazyHandle := privileges.NewHandle(lazyPool, tk.Session().GetSessionVars().GlobalVarsAccessor)
+		var lazyAfterStart atomic.Pointer[func()]
+		lazyHandle.SetAfterStartTimeForTest(func() {
+			if fn := lazyAfterStart.Load(); fn != nil {
+				(*fn)()
+			}
+		})
+		up := privileges.NewUserPrivileges(lazyHandle, nil)
+
+		// Pause the lazy load right after it finishes reading Select_priv='Y' from KV, before merge.
+		lazyReadDone := make(chan struct{})
+		releaseLazyMerge := make(chan struct{})
+		var putOnce sync.Once
+		lazyPool.setOnPut(func() {
+			putOnce.Do(func() {
+				close(lazyReadDone)
+				<-releaseLazyMerge
+			})
+		})
+
+		var lazyWg sync.WaitGroup
+		lazyWg.Add(1)
+		var lazyAllowed bool
+		go func() {
+			defer lazyWg.Done()
+			lazyAllowed = up.RequestVerificationWithUser(
+				context.Background(), "test", "", "", mysql.SelectPriv,
+				&auth.UserIdentity{Username: "lazy_revoke_u1", Hostname: "%"},
+			)
+		}()
+		<-lazyReadDone
+		lazyPool.setOnPut(nil)
+
+		// Revoke SELECT in KV, then run UpdateAll + a coalesced UpdateAll before the lazy load merges.
+		tk.MustExec(`UPDATE mysql.user SET Select_priv = 'N' WHERE User = 'lazy_revoke_u1'`)
+
+		refreshEntered := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+		var refreshOnce sync.Once
+		lazyPool.setOnGet(func() {
+			refreshOnce.Do(func() {
+				close(refreshEntered)
+				<-releaseRefresh
+			})
+		})
+
+		var refreshWg sync.WaitGroup
+		refreshWg.Add(1)
+		go func() {
+			defer refreshWg.Done()
+			require.NoError(t, lazyHandle.UpdateAll())
+		}()
+		<-refreshEntered
+
+		coalescedStarted := make(chan struct{})
+		var coalescedOnce sync.Once
+		onCoalescedStart := func() {
+			coalescedOnce.Do(func() { close(coalescedStarted) })
+		}
+		lazyAfterStart.Store(&onCoalescedStart)
+
+		refreshWg.Add(1)
+		go func() {
+			defer refreshWg.Done()
+			require.NoError(t, lazyHandle.UpdateAll())
+		}()
+		<-coalescedStarted
+		lazyAfterStart.Store(nil)
+		lazyPool.setOnGet(nil)
+		close(releaseRefresh)
+		refreshWg.Wait()
+
+		require.False(t, lazyHandle.Get().RequestVerification(nil, "lazy_revoke_u1", "%", "test", "", "", mysql.SelectPriv))
+
+		// Resume the stale lazy load; it must not overwrite the post-revoke snapshot.
+		close(releaseLazyMerge)
+		lazyWg.Wait()
+		require.False(t, lazyAllowed)
+		require.False(t, lazyHandle.Get().RequestVerification(nil, "lazy_revoke_u1", "%", "test", "", "", mysql.SelectPriv))
+
+		// Also verify partial refresh mode (fullData == false): Update bumps refreshGen even if user
+		// was not yet in activeUsers, forcing the in-flight lazy load to reload fresh revoked state.
+		tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv) VALUES ("%", "lazy_revoke_u2", "Y")`)
+		require.NoError(t, lazyHandle.Update([]string{"non_existent_user"}))
+		lazyHandle.CheckFullData(t, false)
+
+		lazyReadDone2 := make(chan struct{})
+		releaseLazyMerge2 := make(chan struct{})
+		var putOnce2 sync.Once
+		lazyPool.setOnPut(func() {
+			putOnce2.Do(func() {
+				close(lazyReadDone2)
+				<-releaseLazyMerge2
+			})
+		})
+
+		lazyWg.Add(1)
+		var lazyAllowed2 bool
+		go func() {
+			defer lazyWg.Done()
+			lazyAllowed2 = up.RequestVerificationWithUser(
+				context.Background(), "test", "", "", mysql.SelectPriv,
+				&auth.UserIdentity{Username: "lazy_revoke_u2", Hostname: "%"},
+			)
+		}()
+		<-lazyReadDone2
+		lazyPool.setOnPut(nil)
+
+		tk.MustExec(`UPDATE mysql.user SET Select_priv = 'N' WHERE User = 'lazy_revoke_u2'`)
+		require.NoError(t, lazyHandle.Update([]string{"lazy_revoke_u2"}))
+
+		close(releaseLazyMerge2)
+		lazyWg.Wait()
+		require.False(t, lazyAllowed2)
+		require.False(t, lazyHandle.Get().RequestVerification(nil, "lazy_revoke_u2", "%", "test", "", "", mysql.SelectPriv))
+	})
 }

@@ -2163,8 +2163,10 @@ type Handle struct {
 	fullData             atomic.Bool
 	globalVars           variable.GlobalVarAccessor
 	mu                   syncutil.Mutex
+	refreshGen           uint64
 	lastUpdateAllTime    time.Time
 	lastUpdateActiveTime time.Time
+	testAfterStartTime   func()
 }
 
 // NewHandle returns a Handle.
@@ -2192,7 +2194,41 @@ func (h *Handle) ensureActiveUser(ctx context.Context, user string) error {
 	if exist {
 		return nil
 	}
-	return h.updateUsers([]string{user})
+
+	for {
+		h.mu.Lock()
+		if h.fullData.Load() {
+			h.mu.Unlock()
+			return nil
+		}
+		if _, exist := h.activeUsers.Load(user); exist {
+			h.mu.Unlock()
+			return nil
+		}
+		gen := h.refreshGen
+		h.mu.Unlock()
+
+		p, userAndRoles, err := h.loadUsers([]string{user})
+		if err != nil {
+			return err
+		}
+
+		h.mu.Lock()
+		if h.fullData.Load() {
+			h.mu.Unlock()
+			return nil
+		}
+		if _, exist := h.activeUsers.Load(user); exist {
+			h.mu.Unlock()
+			return nil
+		}
+		if h.refreshGen == gen {
+			h.merge(p, userAndRoles)
+			h.mu.Unlock()
+			return nil
+		}
+		h.mu.Unlock()
+	}
 }
 
 func (h *Handle) merge(data *MySQLPrivilege, userList map[string]struct{}) {
@@ -2220,6 +2256,9 @@ func (h *Handle) UpdateAll() error {
 
 func (h *Handle) mutexUpdateAll() error {
 	startTime := time.Now()
+	if h.testAfterStartTime != nil {
+		h.testAfterStartTime()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.fullData.Load() && h.lastUpdateAllTime.After(startTime) {
@@ -2249,6 +2288,7 @@ func (h *Handle) mutexUpdateAll() error {
 	h.priv.Store(priv)
 	h.fullData.Store(true)
 	h.lastUpdateAllTime = updateTime
+	h.refreshGen++
 	return nil
 }
 
@@ -2259,6 +2299,9 @@ func (h *Handle) UpdateAllActive() error {
 
 func (h *Handle) mutexUpdateAllActive() error {
 	startTime := time.Now()
+	if h.testAfterStartTime != nil {
+		h.testAfterStartTime()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.fullData.Load() && h.lastUpdateActiveTime.After(startTime) {
@@ -2267,6 +2310,7 @@ func (h *Handle) mutexUpdateAllActive() error {
 	updateTime := time.Now()
 
 	h.fullData.Store(false)
+	h.refreshGen++
 	userList := make([]string, 0, 20)
 	h.activeUsers.Range(func(key, _ any) bool {
 		userList = append(userList, key.(string))
@@ -2282,10 +2326,13 @@ func (h *Handle) mutexUpdateAllActive() error {
 
 // Update loads the privilege info from kv storage for the list of users.
 func (h *Handle) Update(userList []string) error {
-	h.fullData.Store(false)
 	if len(userList) > 100 {
 		logutil.BgLogger().Warn("update user list is long", zap.Int("len", len(userList)))
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.fullData.Store(false)
+	h.refreshGen++
 	needReload := false
 	for _, user := range userList {
 		if _, ok := h.activeUsers.Load(user); ok {
@@ -2300,10 +2347,10 @@ func (h *Handle) Update(userList []string) error {
 	return h.updateUsers(userList)
 }
 
-func (h *Handle) updateUsers(userList []string) error {
+func (h *Handle) loadUsers(userList []string) (*MySQLPrivilege, map[string]struct{}, error) {
 	res, err := h.sctx.Get()
 	if err != nil {
-		return errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 	defer h.sctx.Put(res)
 	exec := res.(sqlexec.SQLExecutor)
@@ -2314,12 +2361,20 @@ func (h *Handle) updateUsers(userList []string) error {
 	p.roleGraph = make(map[auth.RoleIdentity]roleGraphEdgesTable)
 	err = loadTable(exec, sqlLoadRoleGraph, p.decodeRoleEdgesTable)
 	if err != nil {
-		return errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 
 	// Including the user and also their roles
 	userAndRoles := findUserAndAllRoles(userList, p.roleGraph)
 	err = p.loadSomeUsers(exec, userAndRoles)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, userAndRoles, nil
+}
+
+func (h *Handle) updateUsers(userList []string) error {
+	p, userAndRoles, err := h.loadUsers(userList)
 	if err != nil {
 		return err
 	}

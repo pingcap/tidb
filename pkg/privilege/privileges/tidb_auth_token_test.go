@@ -580,4 +580,8 @@ func (h *Handle) CheckFullData(t *testing.T, value bool) {
 	require.True(t, h.fullData.Load() == value)
 }
 
+func (h *Handle) SetAfterStartTimeForTest(fn func()) {
+	h.testAfterStartTime = fn
+}
+
 var NewMySQLPrivilege = newMySQLPrivilege
