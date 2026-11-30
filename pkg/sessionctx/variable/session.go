@@ -1294,6 +1294,9 @@ type SessionVars struct {
 	// TxnMode indicates should be pessimistic or optimistic.
 	TxnMode string
 
+	// EnablePointGetMaxTS allows eligible autocommit point reads to use MaxTS.
+	EnablePointGetMaxTS bool
+
 	// lowResolutionTSO is used for reading data with low resolution TSO which is updated once every two seconds.
 	// Do not use it directly, use the `UseLowResolutionTSO` method below.
 	lowResolutionTSO bool
@@ -2394,6 +2397,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		AlwaysKeepJoinKey:                vardef.DefOptAlwaysKeepJoinKey,
 		CartesianJoinOrderThreshold:      vardef.DefOptCartesianJoinOrderThreshold,
 		EnableOuterJoinReorder:           vardef.DefTiDBEnableOuterJoinReorder,
+		EnablePointGetMaxTS:              vardef.DefTiDBEnablePointGetMaxTS,
 		EnableNoDecorrelateInSelect:      vardef.DefOptEnableNoDecorrelateInSelect,
 		EnableAlternativeLogicalPlans:    vardef.DefOptEnableAlternativeLogicalPlans,
 		EnableSemiJoinRewrite:            vardef.DefOptEnableSemiJoinRewrite,
