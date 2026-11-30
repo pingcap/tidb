@@ -24,6 +24,8 @@ import (
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -435,4 +437,42 @@ func TestStorageClassIntervalRecalcDisabled(t *testing.T) {
 	})
 	h.waitTicksWithoutRounds(t)
 	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
+}
+
+// TestStorageClassIntervalRecalcUnreachableInvalidLessThan checks that a rule an
+// older version stored with an invalid less_than that no partition reaches does
+// not cancel the recalculation job. User DDL rejects such a rule, so the test
+// writes it to the table meta directly.
+func TestStorageClassIntervalRecalcUnreachableInvalidLessThan(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableStorageClass = true
+	})
+	h := enableStorageClassIntervalRecalcHooks(t)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+	tk.MustExec(storageClassIntervalTable)
+
+	tbl := external.GetTableByName(t, tk, "test", "t")
+	tblInfo := tbl.Meta().Clone()
+	tblInfo.EngineAttribute = `{"storage_class": [{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}, {"tier": "STANDARD", "less_than": "MAXVALUE"}, {"tier": "IA", "less_than": "abc"}]}`
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+	require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+		return meta.NewMutator(txn).UpdateTable(tblInfo.DBID, tblInfo)
+	}))
+	// A DDL that keeps the engine attribute makes the info schema load the meta.
+	tk.MustExec("ALTER TABLE t COMMENT = 'reload'")
+	require.Contains(t, external.GetTableByName(t, tk, "test", "t").Meta().EngineAttribute, "abc")
+	tk.MustGetErrMsg("ALTER TABLE t ENGINE_ATTRIBUTE = '"+tblInfo.EngineAttribute+"'",
+		"[ddl:8271]Invalid storage class: invalid 'less_than' value: 'abc'")
+
+	// p202311 crosses the less_than time at 2026-11-01 UTC.
+	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
+	require.Eventually(t, func() bool {
+		return storageClassPartitionTiers(t, tk, "t")["p202311"] == "IA"
+	}, 10*time.Second, 10*time.Millisecond)
+	waitStorageClassJobsDone(t, tk)
+	require.Equal(t, map[string]string{"p202310": "IA", "p202311": "IA", "p202312": "STANDARD", "pmax": "STANDARD"},
+		storageClassPartitionTiers(t, tk, "t"))
 }
