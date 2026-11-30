@@ -50,7 +50,6 @@ use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
 
-use tidb_kv::key::prefix_scan_end;
 
 type LiveTransaction<S> = TikvTxn<S>;
 
@@ -217,11 +216,8 @@ where
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MetaError> {
-        let Some(end) = prefix_scan_end(prefix) else {
-            return Err(MetaError::Storage(
-                "meta prefix has no finite scan end".to_owned(),
-            ));
-        };
+        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         Ok(self.merged_range(prefix, &end)?.into_iter().collect())
     }
 

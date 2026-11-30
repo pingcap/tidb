@@ -29,7 +29,6 @@ use tidb_infoschema::cluster_catalog::{
 };
 
 
-use tidb_kv::key::prefix_scan_end;
 use tidb_meta::{key, value};
 
 #[test]
@@ -192,7 +191,7 @@ impl MetaSnapshot for RecordedSnapshot {
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         self.scans += 1;
-        let end = prefix_scan_end(prefix).expect("finite scan end");
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         Ok(self
             .pairs
             .range(prefix.to_vec()..end)
@@ -314,14 +313,6 @@ fn absent_schema_version_reads_as_go_zero() {
     let catalog = load_info_schema(&mut snapshot).expect("catalog loads");
     assert_eq!(catalog.schema_meta_version(), 0);
     assert!(catalog.stored_schemas()[0].read().deprecated_tables.iter_deref().next().is_none());
-}
-
-#[test]
-fn prefix_scan_end_increments_the_last_byte_below_ff() {
-    assert_eq!(prefix_scan_end(b"ab"), Some(b"ac".to_vec()));
-    assert_eq!(prefix_scan_end(&[0x01, 0xFF]), Some(vec![0x02]));
-    assert_eq!(prefix_scan_end(&[0xFF, 0xFF]), None);
-    assert_eq!(prefix_scan_end(b""), None);
 }
 
 /// Go `initVirtualTables` adds each memory schema's driver `DBInfo`, whose

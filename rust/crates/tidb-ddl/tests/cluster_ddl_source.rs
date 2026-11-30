@@ -27,7 +27,6 @@ use tidb_datatype::Datum;
 use tidb_ddl_notifier::SchemaChangeEvent;
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
 
-use tidb_kv::key::prefix_scan_end;
 use tidb_ddl::cluster_ddl::{MdlInfoUpdate, PersistedDdlJobFailure, PersistedDdlJobPlan, PersistedDdlJobStep};
 use crate::fixture_ddl::{Ddl, DdlPlan, FixtureDdl};
 use tidb_ddl::ClusterDdl as _;
@@ -307,7 +306,7 @@ impl MetaSnapshot for MetaStore {
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let end = prefix_scan_end(prefix).expect("finite scan end");
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         Ok(self
             .pairs
             .range(prefix.to_vec()..end)

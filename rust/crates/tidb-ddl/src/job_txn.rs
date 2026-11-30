@@ -315,8 +315,9 @@ impl MetaSnapshot for JobTxn<'_> {
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         let stored = self.inner.scan_prefix(prefix)?;
-        let end = tidb_kv::key::prefix_scan_end(prefix);
-        Ok(self.overlay(stored, prefix, end.as_deref()))
+        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
+        Ok(self.overlay(stored, prefix, Some(&end)))
     }
 
     fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {

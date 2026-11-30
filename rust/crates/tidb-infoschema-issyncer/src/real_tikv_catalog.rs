@@ -29,7 +29,6 @@ use crate::catalog_reload::load_info_schema;
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot, PagedMetaSnapshot};
 use tidb_infoschema::SessionExtendedInfoSchema;
 
-use tidb_kv::key::prefix_scan_end;
 
 /// A transaction's read failure as a catalog load reports it: a storage
 /// error Go's `ToTiDBErr` gives a SQL identity (`ErrTxnAbortedByGC`, an
@@ -101,11 +100,8 @@ impl MetaSnapshot for TransactionMetaSnapshot<'_> {
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let Some(end) = prefix_scan_end(prefix) else {
-            return Err(ClusterCatalogError::Snapshot(
-                "catalog prefix has no finite scan end".to_owned(),
-            ));
-        };
+        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         let call = UnaryCallContext::with_timeout(self.timeout);
         self.transaction
             .scan(prefix, &end, None, &call)
@@ -219,11 +215,8 @@ impl MetaSnapshot for SnapshotMetaSnapshot {
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let Some(end) = prefix_scan_end(prefix) else {
-            return Err(ClusterCatalogError::Snapshot(
-                "catalog prefix has no finite scan end".to_owned(),
-            ));
-        };
+        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         self.snapshot
             .scan(
                 &Key::from_bytes(prefix.to_vec()),

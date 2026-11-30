@@ -33,7 +33,6 @@ use tidb_infoschema_issyncer::catalog_reload::{
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_infoschema::SessionExtendedInfoSchema;
 
-use tidb_kv::key::prefix_scan_end;
 use tidb_meta::{key, value};
 use tidb_model::action_type::ActionType;
 
@@ -78,7 +77,7 @@ impl MetaSnapshot for RecordedSnapshot {
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let end = prefix_scan_end(prefix).expect("finite scan end");
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         Ok(self
             .pairs
             .range(prefix.to_vec()..end)

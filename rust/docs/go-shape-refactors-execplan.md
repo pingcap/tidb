@@ -76,9 +76,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   have made one.
 - [x] B2.2 (2026-11-30) The merged crate is `tidb-kv` (Go `pkg/kv`); the old
   name is gone from manifests, sources, scripts and `gate.sh`.
-- [ ] B2.3 Store-driver modules out of `tidb-kv`: `driver/tikv_store`,
-  `gc_state`, `tikv_errors` to the store-driver crates; the Rust facade
-  (`transaction/*`) stays until R2 deletes it. Original B2 scope:
+- [ ] B2.3 Store-driver modules out of `tidb-kv`. Not a pure move: a move of
+  `driver/tikv_store` into `tidb-store-driver` is a cycle (`tidb-store-driver`
+  depends on `tidb-copr` and `tidb-store-driver-txn`, which use `TikvStore`).
+  The cycle is a mismatch: Go's `pkg/store/copr` and `pkg/store/driver/txn`
+  hold client-go's `*tikv.KVStore`; only `pkg/store/driver`'s `tikvStore`
+  wraps it. Rust's `TikvStore` (54 files, 17 crates) is used as client-go's
+  `KVStore` plus a runtime. So B2.3 is a layer removal (like R1): copr and
+  txn take client-go's `KvStore`, and only Go's `tikvStore` moves to
+  `tidb-store-driver`, with `gc_state` and `tikv_region_store`. Original B2
+  scope:
 - [ ] B2 One crate for Go `pkg/kv` (`tidb-kv`): move `tidb-txnkv`'s
   `pkg/kv` modules (`key`, `key_flags`, `kv_request`, `kv_response`,
   `kv_storage`, `option`, `mpp`, `handle`, `checker`, `cache_db`, `iteration`,
