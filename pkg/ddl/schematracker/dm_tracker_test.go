@@ -640,6 +640,24 @@ func TestImmutableTableInfo(t *testing.T) {
 	require.Equal(t, "utf8mb4_general_ci", tblInfo.Collate)
 	require.Equal(t, "utf8mb4", tblInfo.Columns[0].GetCharset())
 	require.Equal(t, "utf8mb4_general_ci", tblInfo.Columns[0].GetCollate())
+
+	t.Run("affinity", func(t *testing.T) {
+		execCreate(t, tracker, "CREATE TABLE test.affinity_test (id BIGINT PRIMARY KEY)")
+		original := mustTableByName(t, tracker, "test", "affinity_test")
+		require.Nil(t, original.Affinity)
+
+		execAlter(t, tracker, "ALTER TABLE test.affinity_test AFFINITY = 'TABLE'")
+		assigned := mustTableByName(t, tracker, "test", "affinity_test")
+		want := &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+		require.Equal(t, want, assigned.Affinity)
+		require.Nil(t, original.Affinity)
+
+		execAlter(t, tracker, "ALTER TABLE test.affinity_test AFFINITY = 'none'")
+		cleared := mustTableByName(t, tracker, "test", "affinity_test")
+		require.Nil(t, cleared.Affinity)
+		require.Equal(t, want, assigned.Affinity)
+		require.Nil(t, original.Affinity)
+	})
 }
 
 var _ sqlexec.RestrictedSQLExecutor = (*mockRestrictedSQLExecutor)(nil)
