@@ -110,13 +110,10 @@ impl Default for NativeMemBuffer {
 
 fn buffer_error(error: Box<dyn std::error::Error + Send + Sync>) -> StorageError {
     match crate::driver::tikv_mem_buffer::TikvMemBufferError::from_native_write(error) {
-        crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error) => StorageError::Sql(
-            tidb_terror::MysqlError::sql_error(error.mysql_code().as_u16(), error.to_string())
-                .with_identity(tidb_terror::TerrorIdentity::new(
-                    tidb_terror::TerrorClass::from_value(error.class().as_u8() as isize),
-                    tidb_terror::TerrorCode::new(error.mysql_code().as_u16() as isize),
-                )),
-        ),
+        // Go `terror.ToSQLError`.
+        crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error) => {
+            StorageError::Sql(tidb_terror::MysqlError::from_terror(&error))
+        }
         error => StorageError::Backend(error.to_string()),
     }
 }
@@ -2192,15 +2189,18 @@ mod tests {
             .memdb
             .write(|native| native.set_entry_size_limit(10, 16));
         let oversized = buffer.set(key(b"123456"), b"12345".to_vec()).unwrap_err();
+        // Go `terror.ToSQLError`: the message without `Error()`'s `[kv:8025]`.
         assert!(matches!(oversized, StorageError::Sql(ref error)
-            if error.code == tidb_kv::MysqlErrorCode::EntryTooLarge.as_u16()));
+            if error.code == tidb_kv::ERR_ENTRY_TOO_LARGE.code().value() as u16
+                && error.message.starts_with("entry too large, the max entry size is 10, the size of data is ")));
         assert!(buffer.is_empty());
         buffer.set(key(b"a"), b"1234567".to_vec()).unwrap();
         let checkpoint = buffer.checkpoint();
         buffer.set(key(b"b"), b"1234567".to_vec()).unwrap();
         let oversized = buffer.set(key(b"c"), b"1".to_vec()).unwrap_err();
         assert!(matches!(oversized, StorageError::Sql(ref error)
-            if error.code == tidb_kv::MysqlErrorCode::TxnTooLarge.as_u16()));
+            if error.code == tidb_kv::ERR_TXN_TOO_LARGE.code().value() as u16
+                && error.message.starts_with("Transaction is too large, size: ")));
         buffer.restore(checkpoint);
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.get(&key(b"a")), Some(Some(b"1234567".to_vec())));

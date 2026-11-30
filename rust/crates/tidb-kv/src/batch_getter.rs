@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use crate::{is_err_not_found, Key, KvError};
+use crate::{is_err_not_found, Key};
 
 /// The value and optional commit timestamp returned by a KV read.
 ///
@@ -147,7 +147,7 @@ pub trait BatchGetError: Clone {
     fn is_not_found(&self) -> bool;
 }
 
-impl BatchGetError for KvError {
+impl BatchGetError for tidb_terror::TerrorError {
     fn is_not_found(&self) -> bool {
         is_err_not_found(Some(self))
     }

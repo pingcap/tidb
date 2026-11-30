@@ -47,14 +47,14 @@ fn driver_captures_configured_byte_limits_at_begin() {
         .unwrap_err();
     assert!(
         matches!(error, TikvTransactionError::Buffer(TikvMemBufferError::Kv(ref e))
-        if e.mysql_code() == tidb_kv::MysqlErrorCode::EntryTooLarge)
+        if *e == *tidb_kv::ERR_ENTRY_TOO_LARGE)
     );
     txn.set(Key::from(b"a".to_vec()), vec![1; 9]).unwrap();
     txn.set(Key::from(b"b".to_vec()), vec![2; 9]).unwrap();
     let error = txn.set(Key::from(b"c".to_vec()), vec![3]).unwrap_err();
     assert!(
         matches!(error, TikvTransactionError::Buffer(TikvMemBufferError::Kv(ref e))
-        if e.mysql_code() == tidb_kv::MysqlErrorCode::TxnTooLarge)
+        if *e == *tidb_kv::ERR_TXN_TOO_LARGE)
     );
     txn.kv_rollback().unwrap();
 }

@@ -96,7 +96,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   crates; the Rust facade vocabulary (`transaction/*`) stays until R2 deletes
   it. Pure moves first (`cargo check --tests` only, batched), one gate per
   batch.
-- [ ] B3 Remove the duplicates B2 exposes: one `key.rs`; `KvError` deleted for
+- [x] B3 (2026-11-30) `key.go` once (674badd1622: meta prefix scans end at
+  Go's `PrefixNext`); `KvError` deleted: `pkg/kv/error.go`'s values are the
+  generated terrors, its functions (`IsTxnRetryableError`, `IsErrNotFound`,
+  `GenKeyExistsErr`) are ported once over them. `KvError`'s `Display` was the
+  bare message where a terror's is Go's `Error()` (`[kv:8025]...`), so every
+  site that made a SQL message from a kv error now uses `MysqlError::from_terror`
+  (Go `ToSQLError`); one arm that gave a kv error code 1105 keeps Go's code.
+- [ ] B3 scope (kept for reference) Remove the duplicates B2 exposes: one `key.rs`; `KvError` deleted for
   the generated `kv_errors` terrors (was R2b-3; no orphan-rule workaround
   once both live in one crate); Go `GenKeyExistsErr`, `IsErrNotFound`,
   `IsTxnRetryableError` once, in `tidb-kv`.

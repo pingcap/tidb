@@ -233,7 +233,6 @@ pub fn extract_key_err_with_redaction(
         return Box::new(TransactionError::Retryable(retryable.message.clone()));
     }
     match tidb_store_driver_error::driver_error::to_tidb_err(source) {
-        ConvertedDriverError::Kv(converted) => Box::new(converted),
         ConvertedDriverError::Terror(converted) => Box::new(converted),
         ConvertedDriverError::Passthrough => error,
     }

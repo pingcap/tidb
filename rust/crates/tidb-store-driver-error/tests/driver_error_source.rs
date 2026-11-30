@@ -28,7 +28,6 @@ use std::time::{Duration, UNIX_EPOCH};
 use tidb_errno as tidb;
 use tidb_store_driver_error::driver_error::{to_tidb_err, ConvertedDriverError};
 use tidb_terror::{TerrorClass, CODE_RESULT_UNDETERMINED};
-use tidb_kv::MysqlErrorCode;
 use tikv_client::error::{self as tikverr, StaticError};
 
 /// Go `TestConvertError`'s wrappers: as is, a connection annotation (the
@@ -72,44 +71,44 @@ fn test_convert_error() {
 /// Go `TestMemBufferOversizeError`.
 #[test]
 fn test_mem_buffer_oversize_error() {
-    let cases: [(Box<dyn Error + Send + Sync>, MysqlErrorCode, &str); 3] = [
+    let cases: [(Box<dyn Error + Send + Sync>, u16, &str); 3] = [
         (
             Box::new(tikverr::TransactionTooLargeError { size: 100 }),
-            MysqlErrorCode::TxnTooLarge,
+            tidb::errcode::ErrTxnTooLarge,
             "Transaction is too large, size: 100",
         ),
         (
             Box::new(tikverr::EntryTooLargeError { limit: 10, size: 20 }),
-            MysqlErrorCode::EntryTooLarge,
+            tidb::errcode::ErrEntryTooLarge,
             "entry too large, the max entry size is 10, the size of data is 20",
         ),
         (
             Box::new(tikverr::KeyTooLargeError { key_size: (u16::MAX as isize) + 1 }),
-            MysqlErrorCode::KeyTooLarge,
+            tidb::errcode::ErrKeyTooLarge,
             "key is too large, the size of given key is 65536",
         ),
     ];
     for (source, expected_code, expected_message) in cases {
-        let ConvertedDriverError::Kv(error) = to_tidb_err(source.as_ref()) else {
+        let ConvertedDriverError::Terror(error) = to_tidb_err(source.as_ref()) else {
             panic!("source size errors must map to existing KV identities")
         };
-        assert_eq!(error.mysql_code(), expected_code);
-        assert!(error.to_string().contains(expected_message), "{error}");
+        assert_eq!(error.code().value(), expected_code as isize);
+        assert!(error.message().contains(expected_message), "{error}");
     }
 }
 
 #[test]
 fn immediate_read_path_identities_reuse_existing_kv_errors() {
     for (sentinel, expected_code) in [
-        (StaticError::NotExist, MysqlErrorCode::NotExist),
-        (StaticError::CannotSetNilValue, MysqlErrorCode::CannotSetNilValue),
-        (StaticError::InvalidTransaction, MysqlErrorCode::InvalidTxn),
+        (StaticError::NotExist, tidb::errcode::ErrNotExist),
+        (StaticError::CannotSetNilValue, tidb::errcode::ErrCannotSetNilValue),
+        (StaticError::InvalidTransaction, tidb::errcode::ErrInvalidTxn),
     ] {
         for error in wrapped(sentinel) {
-            let ConvertedDriverError::Kv(converted) = to_tidb_err(error.as_ref()) else {
+            let ConvertedDriverError::Terror(converted) = to_tidb_err(error.as_ref()) else {
                 panic!("source identity must map to its existing KV error")
             };
-            assert_eq!(converted.mysql_code(), expected_code);
+            assert_eq!(converted.code().value(), expected_code as isize);
         }
     }
 }
@@ -120,12 +119,12 @@ fn latch_write_conflict_preserves_start_ts_through_wrappers() {
         start_timestamp: 408_090_278_408_224_772,
     });
     let source = tikv_client::Error::Connection { source: Box::new(latch), address: "a".to_owned(), version: 1 };
-    let ConvertedDriverError::Kv(converted) = to_tidb_err(&source) else {
+    let ConvertedDriverError::Terror(converted) = to_tidb_err(&source) else {
         panic!("latch conflicts must map to ErrWriteConflictInTiDB")
     };
-    assert_eq!(converted.mysql_code(), MysqlErrorCode::WriteConflictInTiDb);
+    assert_eq!(converted.code().value(), tidb::errcode::ErrWriteConflictInTiDB as isize);
     assert_eq!(
-        converted.to_string(),
+        converted.message(),
         "Write conflict, txnStartTS 408090278408224772 is stale [try again later]"
     );
 }

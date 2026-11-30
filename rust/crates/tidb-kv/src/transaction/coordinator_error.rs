@@ -24,7 +24,7 @@ use crate::gc_state::VisibilityError;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OptimisticCoordinatorError {
     /// Typed TiDB error returned while staging a native buffer write.
-    Storage(crate::KvError),
+    Storage(tidb_terror::TerrorError),
     /// PD and RegionCache must describe the same real cluster.
     ClusterMismatch {
         /// Cluster ID reported by the sole PD worker.
@@ -61,7 +61,8 @@ pub enum OptimisticCoordinatorError {
 impl fmt::Display for OptimisticCoordinatorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Storage(error) => error.fmt(formatter),
+            // The SQL message (Go `GetMsg()`), as this error has always shown.
+            Self::Storage(error) => formatter.write_str(error.message()),
             Self::ClusterMismatch { pd, region_cache } => write!(
                 formatter,
                 "PD cluster {pd} does not match RegionCache cluster {region_cache}"

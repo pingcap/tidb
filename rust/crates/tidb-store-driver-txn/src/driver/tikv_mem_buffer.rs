@@ -60,7 +60,7 @@ use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TikvMemBufferError {
     /// A native buffer failure with its TiDB SQL identity.
-    Kv(tidb_kv::KvError),
+    Kv(tidb_terror::TerrorError),
     /// The canonical TiDB not-found identity.
     NotFound,
     /// Client-go rejects storing an empty value through `Set`.
@@ -72,7 +72,7 @@ pub enum TikvMemBufferError {
 impl std::fmt::Display for TikvMemBufferError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Kv(error) => error.fmt(formatter),
+            Self::Kv(error) => formatter.write_str(error.message()),
             Self::NotFound => formatter.write_str("key not exist"),
             Self::CannotSetNilValue => formatter.write_str("can not set nil value"),
             Self::Backend(message) => formatter.write_str(message),
@@ -105,13 +105,13 @@ impl TikvMemBufferError {
     /// Converts native MemDB failures without discarding their SQL identity.
     pub fn from_native_write(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
         if let Some(error) = error.downcast_ref::<tikv_client::error::EntryTooLargeError>() {
-            return Self::Kv(tidb_kv::gen_entry_too_large_err(error.limit, error.size));
+            return Self::Kv(tidb_kv::ERR_ENTRY_TOO_LARGE.gen_with_stack_by_args(&[error.limit.into(), error.size.into()]));
         }
         if let Some(error) = error.downcast_ref::<tikv_client::error::TransactionTooLargeError>() {
-            return Self::Kv(tidb_kv::gen_txn_too_large_err(error.size as i64));
+            return Self::Kv(tidb_kv::ERR_TXN_TOO_LARGE.gen_with_stack_by_args(&[(error.size as i64).into()]));
         }
         if let Some(error) = error.downcast_ref::<tikv_client::error::KeyTooLargeError>() {
-            return Self::Kv(tidb_kv::gen_key_too_large_err(error.key_size as i64));
+            return Self::Kv(tidb_kv::ERR_KEY_TOO_LARGE.gen_with_stack_by_args(&[(error.key_size as i64).into()]));
         }
         match error.downcast_ref::<TikvStaticError>() {
             Some(TikvStaticError::CannotSetNilValue) => Self::CannotSetNilValue,

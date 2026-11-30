@@ -296,10 +296,10 @@ fn TestIsPoint() {
 #[test]
 fn TestBasicFunc() {
     assert!(!is_txn_retryable_error(None));
-    assert!(is_txn_retryable_error(Some(&ERR_TXN_RETRYABLE)));
-    assert!(is_txn_retryable_error(Some(&ERR_WRITE_CONFLICT)));
-    assert!(is_txn_retryable_error(Some(&ERR_WRITE_CONFLICT_IN_TIDB)));
-    assert!(!is_txn_retryable_error(Some(&ERR_NOT_EXIST)));
+    assert!(is_txn_retryable_error(Some(&*ERR_TXN_RETRYABLE)));
+    assert!(is_txn_retryable_error(Some(&*ERR_WRITE_CONFLICT)));
+    assert!(is_txn_retryable_error(Some(&*ERR_WRITE_CONFLICT_IN_TIDB)));
+    assert!(!is_txn_retryable_error(Some(&*ERR_NOT_EXIST)));
     assert!(!is_txn_retryable_error(Some(&std::io::Error::other(
         "test"
     ))));
@@ -1130,18 +1130,17 @@ fn TestError() {
         &ERR_WRITE_CONFLICT_IN_TIDB,
         &ERR_SHARED_LOCK_LOST,
     ] {
-        assert_ne!(error.mysql_code().as_u16(), 1105);
+        assert_ne!(error.code().value(), 1105);
         assert_eq!(
-            error.mysql_code().as_u16().to_string(),
+            error.code().value().to_string(),
             error.rfc_code().split(':').nth(1).expect("code")
         );
     }
-    assert_eq!(ERR_SHARED_LOCK_LOST.mysql_code().as_u16(), 9015);
+    assert_eq!(ERR_SHARED_LOCK_LOST.code().value(), 9015);
     assert_eq!(
-        ERR_SHARED_LOCK_LOST.message_template(),
+        ERR_SHARED_LOCK_LOST.message(),
         "Shared lock was lost during lock upgrade; transaction cannot continue, txnStartTS=%d, key=%s"
     );
-    assert_eq!(ERR_SHARED_LOCK_LOST.redact_arg_positions(), &[1]);
 }
 
 #[test]

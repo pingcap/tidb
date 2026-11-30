@@ -309,43 +309,19 @@ pub fn transaction_cause_to_sql_error(cause: &TransactionCause) -> LockSqlError 
                 |_| assertion.to_string(),
                 |value| value.as_str_name().to_owned(),
             );
-            let prototype = &tidb_kv::ERR_ASSERTION_FAILED;
-            let error = tidb_mysql::errors::SqlError::new_f(
-                prototype.mysql_code().as_u16(),
-                prototype.message_template(),
-                prototype.redact_arg_positions(),
-                &[
-                    tidb_tablecodec::table_key::hex(key).into(),
-                    direction.into(),
-                    (*start_ts).into(),
-                    (*existing_start_ts).into(),
-                    (*existing_commit_ts).into(),
-                ],
-            );
-            LockSqlError {
-                code: error.code,
-                state: error
-                    .state
-                    .as_bytes()
-                    .try_into()
-                    .expect("five-byte SQLSTATE"),
-                message: error.message,
-                write_conflict: None,
-                identity: Some(txnkv_identity(prototype)),
-            }
+            let error = tidb_kv::ERR_ASSERTION_FAILED.gen_with_stack_by_args(&[
+                tidb_tablecodec::table_key::hex(key).into(),
+                direction.into(),
+                (*start_ts).into(),
+                (*existing_start_ts).into(),
+                (*existing_commit_ts).into(),
+            ]);
+            LockSqlError::from(tidb_terror::MysqlError::from_terror(&error))
         }
         other => LockSqlError::from(tidb_terror::MysqlError::unknown(format!(
             "transaction failed: {other}"
         ))),
     }
-}
-
-/// The identity a registered `pkg/kv` / `ClassTiKV` error carries.
-fn txnkv_identity(error: &tidb_kv::KvError) -> tidb_terror::TerrorIdentity {
-    tidb_terror::TerrorIdentity::new(
-        tidb_terror::TerrorClass::from_value(isize::from(error.class().as_u8())),
-        tidb_terror::TerrorCode::new(error.mysql_code().as_u16() as isize),
-    )
 }
 
 /// Only client-go ErrKeyExist consumes the table's duplicate-entry hint.
@@ -356,14 +332,8 @@ pub fn duplicate_cause(cause: &TransactionCause) -> bool {
 
 fn shared_lock_lost_to_sql_error(start_ts: u64, key: &str) -> LockSqlError {
     // Go `extractKeyErr`'s `ErrSharedLockLost`.
-    let error = tidb_kv::gen_shared_lock_lost_err(start_ts, key);
-    LockSqlError {
-        code: error.mysql_code().as_u16(),
-        state: DEFAULT_SQL_STATE,
-        message: error.to_string(),
-        write_conflict: None,
-        identity: Some(txnkv_identity(&error)),
-    }
+    let error = tidb_kv::ERR_SHARED_LOCK_LOST.fast_gen_by_args(&[start_ts.into(), key.into()]);
+    LockSqlError::from(tidb_terror::MysqlError::from_terror(&error))
 }
 
 /// Go `bo.Backoff` exhausted: the class's sentinel (client-go
@@ -380,9 +350,6 @@ fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTerminal, d
     match to_tidb_err(&sentinel) {
         ConvertedDriverError::Terror(converted) => {
             LockSqlError::from(tidb_terror::MysqlError::from_terror(&converted))
-        }
-        ConvertedDriverError::Kv(error) => {
-            LockSqlError::from(tidb_terror::MysqlError::unknown(error.to_string()))
         }
         // Go returns the sentinel itself.
         ConvertedDriverError::Passthrough => LockSqlError::from(tidb_terror::MysqlError::unknown(sentinel.to_string())),

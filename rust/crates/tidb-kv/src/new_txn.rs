@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    is_txn_retryable_error, retry_backoff_upper_bound_ms, InnerTxnStartTsBox, KvError, OptionKey,
+    is_txn_retryable_error, retry_backoff_upper_bound_ms, InnerTxnStartTsBox, OptionKey,
     RequestSource, GLOBAL_INNER_TXN_START_TS,
 };
 
@@ -73,7 +73,7 @@ pub trait NewTxnError: Error {
     fn is_retryable(&self) -> bool;
 }
 
-impl NewTxnError for KvError {
+impl NewTxnError for tidb_terror::TerrorError {
     fn is_retryable(&self) -> bool {
         is_txn_retryable_error(Some(self))
     }

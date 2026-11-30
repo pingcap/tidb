@@ -20,7 +20,7 @@ use tidb_kv::{
     gen_key_exists_err, get_cdc_write_source, get_lossy_ddl_reorg_source,
     get_min_inner_txn_start_ts, is_cdc_write_source_set, is_err_not_found,
     is_lossy_ddl_reorg_source_set, is_txn_retryable_error, set_cdc_write_source,
-    set_lossy_ddl_reorg_source, ErrorClass, InnerTxnStartTsBox, Key, KeyRange, MysqlErrorCode,
+    set_lossy_ddl_reorg_source, InnerTxnStartTsBox, Key, KeyRange,
     RequestTypeSupportedChecker, Version, ERR_ASSERTION_FAILED, ERR_CANNOT_SET_NIL_VALUE,
     ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN, ERR_KEY_EXISTS, ERR_KEY_TOO_LARGE, ERR_LOCK_EXPIRE,
     ERR_NOT_EXIST, ERR_NOT_IMPLEMENTED, ERR_TXN_RETRYABLE, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT,
@@ -115,8 +115,8 @@ fn test_version() {
 /// pin every error identity declared by `pkg/kv/error.go`.
 #[test]
 fn test_error_identity() {
-    assert_eq!(ErrorClass::Kv.as_u8(), 8);
-    assert_eq!(ErrorClass::TiKv.as_u8(), 24);
+    assert_eq!(tidb_terror::TerrorClass::Kv.code(), 8);
+    assert_eq!(tidb_terror::TerrorClass::TiKv.code(), 24);
 
     let original_test_error_prototypes = [
         (&ERR_NOT_EXIST, 8021),
@@ -131,37 +131,33 @@ fn test_error_identity() {
     ];
     assert_eq!(original_test_error_prototypes.len(), 9);
     for (error, registered_code) in original_test_error_prototypes {
-        let sql_error_code = error.mysql_code().as_u16();
+        let sql_error_code = error.code().value() as u16;
         assert_ne!(sql_error_code, 1105);
         assert_eq!(sql_error_code, registered_code);
     }
 
     let source_error_rows = [
-        (&ERR_NOT_EXIST, ErrorClass::Kv, MysqlErrorCode::NotExist, "Error: key not exist", &[][..]),
-        (&ERR_TXN_RETRYABLE, ErrorClass::Kv, MysqlErrorCode::TxnRetryable, "Error: KV error safe to retry %s [try again later]", &[0][..]),
-        (&ERR_CANNOT_SET_NIL_VALUE, ErrorClass::Kv, MysqlErrorCode::CannotSetNilValue, "can not set nil value", &[][..]),
-        (&ERR_INVALID_TXN, ErrorClass::Kv, MysqlErrorCode::InvalidTxn, "invalid transaction", &[][..]),
-        (&ERR_TXN_TOO_LARGE, ErrorClass::Kv, MysqlErrorCode::TxnTooLarge, "Transaction is too large, size: %d", &[][..]),
-        (&ERR_ENTRY_TOO_LARGE, ErrorClass::Kv, MysqlErrorCode::EntryTooLarge, "entry too large, the max entry size is %d, the size of data is %d", &[][..]),
-        (&ERR_KEY_TOO_LARGE, ErrorClass::Kv, MysqlErrorCode::KeyTooLarge, "key is too large, the size of given key is %d", &[][..]),
-        (&ERR_KEY_EXISTS, ErrorClass::Kv, MysqlErrorCode::DupEntry, "Duplicate entry '%-.64s' for key '%-.192s'", &[0][..]),
-        (&ERR_NOT_IMPLEMENTED, ErrorClass::Kv, MysqlErrorCode::NotImplemented, "not implemented", &[][..]),
-        (&ERR_WRITE_CONFLICT, ErrorClass::Kv, MysqlErrorCode::WriteConflict, "Write conflict, txnStartTS=%d, conflictStartTS=%d, conflictCommitTS=%d, key=%s%s%s%s, reason=%s [try again later]", &[3, 4, 5, 6][..]),
-        (&ERR_WRITE_CONFLICT_IN_TIDB, ErrorClass::Kv, MysqlErrorCode::WriteConflictInTiDb, "Write conflict, txnStartTS %d is stale [try again later]", &[][..]),
-        (&ERR_LOCK_EXPIRE, ErrorClass::TiKv, MysqlErrorCode::LockExpire, "TTL manager has timed out, pessimistic locks may expire, please commit or rollback this transaction", &[][..]),
-        (&ERR_ASSERTION_FAILED, ErrorClass::TiKv, MysqlErrorCode::AssertionFailed, "assertion failed: key: %s, assertion: %s, start_ts: %v, existing start ts: %v, existing commit ts: %v", &[0][..]),
+        (&ERR_NOT_EXIST, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrNotExist, "Error: key not exist", &[][..]),
+        (&ERR_TXN_RETRYABLE, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrTxnRetryable, "Error: KV error safe to retry %s [try again later]", &[0][..]),
+        (&ERR_CANNOT_SET_NIL_VALUE, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrCannotSetNilValue, "can not set nil value", &[][..]),
+        (&ERR_INVALID_TXN, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrInvalidTxn, "invalid transaction", &[][..]),
+        (&ERR_TXN_TOO_LARGE, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrTxnTooLarge, "Transaction is too large, size: %d", &[][..]),
+        (&ERR_ENTRY_TOO_LARGE, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrEntryTooLarge, "entry too large, the max entry size is %d, the size of data is %d", &[][..]),
+        (&ERR_KEY_TOO_LARGE, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrKeyTooLarge, "key is too large, the size of given key is %d", &[][..]),
+        (&ERR_KEY_EXISTS, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrDupEntry, "Duplicate entry '%-.64s' for key '%-.192s'", &[0][..]),
+        (&ERR_NOT_IMPLEMENTED, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrNotImplemented, "not implemented", &[][..]),
+        (&ERR_WRITE_CONFLICT, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrWriteConflict, "Write conflict, txnStartTS=%d, conflictStartTS=%d, conflictCommitTS=%d, key=%s%s%s%s, reason=%s [try again later]", &[3, 4, 5, 6][..]),
+        (&ERR_WRITE_CONFLICT_IN_TIDB, tidb_terror::TerrorClass::Kv, tidb_errno::errcode::ErrWriteConflictInTiDB, "Write conflict, txnStartTS %d is stale [try again later]", &[][..]),
+        (&ERR_LOCK_EXPIRE, tidb_terror::TerrorClass::TiKv, tidb_errno::errcode::ErrLockExpire, "TTL manager has timed out, pessimistic locks may expire, please commit or rollback this transaction", &[][..]),
+        (&ERR_ASSERTION_FAILED, tidb_terror::TerrorClass::TiKv, tidb_errno::errcode::ErrAssertionFailed, "assertion failed: key: %s, assertion: %s, start_ts: %v, existing start ts: %v, existing commit ts: %v", &[0][..]),
     ];
 
-    for (error, class, code, template, redact_arg_positions) in source_error_rows {
+    for (error, class, code, template, _redact_arg_positions) in source_error_rows {
         assert_eq!(error.class(), class);
-        assert_eq!(error.mysql_code(), code);
-        assert_eq!(error.message_template(), template);
-        assert_eq!(error.redact_arg_positions(), redact_arg_positions);
-        assert_eq!(error.to_string(), template);
-        assert_eq!(
-            error.rfc_code(),
-            format!("{}:{}", class.name(), code.as_u16())
-        );
+        assert_eq!(error.code().value(), code as isize);
+        assert_eq!(error.message(), template);
+        let class_name = if class == tidb_terror::TerrorClass::Kv { "kv" } else { "tikv" };
+        assert_eq!(error.rfc_code(), format!("{class_name}:{code}"));
     }
 }
 
@@ -170,17 +166,17 @@ fn test_error_identity() {
 #[test]
 fn test_basic_func() {
     assert!(!is_txn_retryable_error(None));
-    assert!(is_txn_retryable_error(Some(&ERR_TXN_RETRYABLE)));
-    assert!(is_txn_retryable_error(Some(&ERR_WRITE_CONFLICT)));
-    assert!(is_txn_retryable_error(Some(&ERR_WRITE_CONFLICT_IN_TIDB)));
-    assert!(!is_txn_retryable_error(Some(&ERR_NOT_EXIST)));
+    assert!(is_txn_retryable_error(Some(&*ERR_TXN_RETRYABLE)));
+    assert!(is_txn_retryable_error(Some(&*ERR_WRITE_CONFLICT)));
+    assert!(is_txn_retryable_error(Some(&*ERR_WRITE_CONFLICT_IN_TIDB)));
+    assert!(!is_txn_retryable_error(Some(&*ERR_NOT_EXIST)));
     assert!(!is_txn_retryable_error(Some(&std::io::Error::other(
         "test"
     ))));
 
-    assert!(is_err_not_found(Some(&ERR_NOT_EXIST)));
+    assert!(is_err_not_found(Some(&*ERR_NOT_EXIST)));
     assert!(!is_err_not_found(None));
-    assert!(!is_err_not_found(Some(&ERR_TXN_RETRYABLE)));
+    assert!(!is_err_not_found(Some(&*ERR_TXN_RETRYABLE)));
 }
 
 /// Direct translation of `pkg/kv/error.go:97-101 GenKeyExistsErr` with the
@@ -188,15 +184,15 @@ fn test_basic_func() {
 #[test]
 fn test_gen_key_exists_err() {
     let error = gen_key_exists_err(&["a", "b", "c"], "table.index");
-    assert!(ERR_KEY_EXISTS.equal(&error));
-    assert_eq!(error.mysql_code(), MysqlErrorCode::DupEntry);
+    assert!(ERR_KEY_EXISTS.equal(Some(&error)));
+    assert_eq!(error.code().value(), tidb_errno::errcode::ErrDupEntry as isize);
     assert_eq!(
-        error.to_string(),
+        error.message(),
         "Duplicate entry 'a-b-c' for key 'table.index'"
     );
 
     assert_eq!(
-        gen_key_exists_err::<&str>(&[], "empty").to_string(),
+        gen_key_exists_err::<&str>(&[], "empty").message(),
         "Duplicate entry '' for key 'empty'"
     );
 
@@ -204,7 +200,7 @@ fn test_gen_key_exists_err() {
     let long_name = "索".repeat(193);
     let error = gen_key_exists_err(&[long_value.as_str()], &long_name);
     assert_eq!(
-        error.to_string(),
+        error.message(),
         format!(
             "Duplicate entry '{}' for key '{}'",
             "好".repeat(64),
@@ -214,7 +210,7 @@ fn test_gen_key_exists_err() {
     let value = "好".repeat(63);
     let error = gen_key_exists_err(&[value.as_str(), "should be discarded"], "index");
     assert_eq!(
-        error.to_string(),
+        error.message(),
         format!("Duplicate entry '{value}-' for key 'index'")
     );
     assert_eq!(TXN_RETRYABLE_MARK, "[try again later]");

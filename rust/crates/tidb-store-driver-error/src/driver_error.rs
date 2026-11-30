@@ -22,9 +22,8 @@ use tidb_errno as tidb;
 use tidb_mysql::errors::{ErrMessage, FormatArg};
 use tidb_terror::{TerrorClass, TerrorCode, TerrorError, ERR_RESULT_UNDETERMINED};
 use tidb_kv::{
-    gen_entry_too_large_err, gen_key_too_large_err, gen_txn_too_large_err,
-    gen_write_conflict_in_tidb_err, KvError, ERR_CANNOT_SET_NIL_VALUE, ERR_INVALID_TXN,
-    ERR_NOT_EXIST,
+    ERR_CANNOT_SET_NIL_VALUE, ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN, ERR_KEY_TOO_LARGE,
+    ERR_NOT_EXIST, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT_IN_TIDB,
 };
 use tikv_client::error::{self as tikverr, StaticError};
 
@@ -53,9 +52,7 @@ fn catalog_error(
 /// TiDB's error for a client error, or the client error as it is.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConvertedDriverError {
-    /// Existing `pkg/kv/error.go` identity, optionally generated with arguments.
-    Kv(KvError),
-    /// Shared `pkg/parser/terror` class/code/RFC identity.
+    /// TiDB's error (a `pkg/kv` or `pkg/store/driver/error` terror).
     Terror(TerrorError),
     /// Go's final `return errors.Trace(err)`: no TiDB error stands for it, so
     /// the caller's error is the result.
@@ -93,25 +90,25 @@ fn go_time_string(time: std::time::SystemTime) -> String {
 #[must_use]
 pub fn to_tidb_err(err: &(dyn std::error::Error + 'static)) -> ConvertedDriverError {
     if tikverr::is_not_found(err) {
-        return ConvertedDriverError::Kv(ERR_NOT_EXIST.clone());
+        return ConvertedDriverError::Terror(ERR_NOT_EXIST.clone());
     }
     if let Some(latch) = find::<tikverr::WriteConflictInLatchError>(err) {
-        return ConvertedDriverError::Kv(gen_write_conflict_in_tidb_err(latch.start_timestamp));
+        return ConvertedDriverError::Terror(ERR_WRITE_CONFLICT_IN_TIDB.fast_gen_by_args(&[latch.start_timestamp.into()]));
     }
     if let Some(too_large) = find::<tikverr::TransactionTooLargeError>(err) {
-        return ConvertedDriverError::Kv(gen_txn_too_large_err(too_large.size as i64));
+        return ConvertedDriverError::Terror(ERR_TXN_TOO_LARGE.gen_with_stack_by_args(&[(too_large.size as i64).into()]));
     }
     if is(err, StaticError::CannotSetNilValue) {
-        return ConvertedDriverError::Kv(ERR_CANNOT_SET_NIL_VALUE.clone());
+        return ConvertedDriverError::Terror(ERR_CANNOT_SET_NIL_VALUE.clone());
     }
     if let Some(too_large) = find::<tikverr::EntryTooLargeError>(err) {
-        return ConvertedDriverError::Kv(gen_entry_too_large_err(too_large.limit, too_large.size));
+        return ConvertedDriverError::Terror(ERR_ENTRY_TOO_LARGE.gen_with_stack_by_args(&[too_large.limit.into(), too_large.size.into()]));
     }
     if let Some(too_large) = find::<tikverr::KeyTooLargeError>(err) {
-        return ConvertedDriverError::Kv(gen_key_too_large_err(too_large.key_size as i64));
+        return ConvertedDriverError::Terror(ERR_KEY_TOO_LARGE.gen_with_stack_by_args(&[(too_large.key_size as i64).into()]));
     }
     if is(err, StaticError::InvalidTransaction) {
-        return ConvertedDriverError::Kv(ERR_INVALID_TXN.clone());
+        return ConvertedDriverError::Terror(ERR_INVALID_TXN.clone());
     }
     if is(err, StaticError::TiKvServerTimeout) {
         return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVServerTimeout, tidb::errname::ErrTiKVServerTimeout, &[]);

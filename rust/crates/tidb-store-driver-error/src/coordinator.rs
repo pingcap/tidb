@@ -24,13 +24,10 @@ use crate::pessimistic_lock_error::{transaction_cause_to_sql_error, LockSqlError
 /// verdict retain the existing generic transaction diagnostic.
 pub fn coordinator_sql_error(error: OptimisticCoordinatorError) -> LockSqlError {
     match error {
-        OptimisticCoordinatorError::Storage(error) => LockSqlError {
-            code: error.mysql_code().as_u16(),
-            state: *b"HY000",
-            message: error.to_string(),
-            write_conflict: None,
-            identity: None,
-        },
+        // Go `terror.ToSQLError`: the error's code, state and message.
+        OptimisticCoordinatorError::Storage(error) => {
+            LockSqlError::from(tidb_terror::MysqlError::from_terror(&error))
+        }
         OptimisticCoordinatorError::SnapshotBackoff { terminal, detail } => {
             transaction_cause_to_sql_error(&TransactionCause::BackoffExhausted { terminal, detail })
         }
