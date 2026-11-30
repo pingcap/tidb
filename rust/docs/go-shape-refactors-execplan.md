@@ -116,6 +116,23 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 
 ### C. Commit error path (R2 continued, after B)
 
+- [ ] R2b-4 design (2026-11-30 recon). Every caller commits through
+  `SessionTransaction::commit` / `commit_with` (`cluster_table_storage.rs`),
+  which returns `Result<Option<OptimisticCommitOutcome>, LockSqlError>`:
+  the SQL-facing error, and the outcome only for last-txn info (R2c). Today:
+  `TikvTxn::commit(mutations)` -> outcome -> `deferred_duplicate_hint` (the
+  duplicate-entry text rebuilt from the SQL `MutationBuffer`'s table infos)
+  -> `commit_outcome_to_sql_error_with_hint`. Go: `tikvTxn.Commit(ctx)` =
+  `extractKeyErr(KVTxn.Commit)` (`extractKeyExistsErr` over the table infos
+  the executor cached with `CacheTableInfo`) then the session's
+  `ToSQLError`. Steps: (1) `TikvTxn` gets Go's `Commit(ctx) -> Result<(),
+  error>` beside the old one; the table-info cache is the bound
+  `MutationBuffer`'s (it is the SQL staging handle of the same MemDB), so
+  `extractKeyExistsErr` reads it there; (2) `commit_bound_buffer` calls it
+  and converts the Go error to `LockSqlError` once (terror ->
+  `from_terror`; `ErrWriteConflict` keeps its retry arguments); the outcome
+  is built from the commit ts until R2c; (3) delete `deferred_duplicate_hint`
+  and `commit_outcome_to_sql_error_with_hint` once no caller uses them.
 - [ ] R2b-4 `TikvTxn::commit(ctx) -> Result<(), error>`: `extractKeyErr`
   (`extractKeyExistsErr` over `CacheTableInfo` / `GetTableInfo`) then
   `ToTiDBErr`; old `commit()` a thin adapter while callers move;
