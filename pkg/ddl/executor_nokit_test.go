@@ -591,7 +591,27 @@ func TestForeignKeyDropOrderInvariants(t *testing.T) {
 			}
 		}
 		rng.Shuffle(len(objects), func(i, j int) { objects[i], objects[j] = objects[j], objects[i] })
-		ordered := orderDropTableObjectsByForeignKey(infoschema.MockInfoSchema(tables), objects)
+		deps := make(foreignKeyDependencies)
+		for _, edge := range edges {
+			parent := schemaAndTable{schema: "test", table: tables[edge[1]].Name.L}
+			deps[parent] = append(deps[parent], &model.ReferredFKInfo{
+				ChildSchema: ast.NewCIStr("test"), ChildTable: tables[edge[0]].Name,
+			})
+		}
+		var removed []ast.Ident
+		selected := make([]bool, n)
+		for i, tbl := range tables {
+			selected[i] = rng.Intn(2) == 0
+			if selected[i] {
+				removed = append(removed, ast.Ident{Schema: ast.NewCIStr("test"), Name: tbl.Name})
+			}
+		}
+		blocked := false
+		for _, edge := range edges {
+			blocked = blocked || (selected[edge[1]] && !selected[edge[0]])
+		}
+		require.Equal(t, blocked, deps.checkDrop(removed) != nil, "seed=%d", seed)
+		ordered := deps.orderDropTables(objects)
 		require.ElementsMatch(t, objects, ordered, "seed=%d", seed)
 		first, last := map[string]int{}, map[string]int{}
 		for i, o := range ordered {

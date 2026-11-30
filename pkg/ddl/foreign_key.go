@@ -449,25 +449,66 @@ func isAcceptableForeignKeyColumnChange(newCol, originalCol, relatedCol *model.C
 	return true
 }
 
+// foreignKeyDependencies belongs to one metadata view. It contains incoming
+// references to the requested tables, including children outside that set.
+// Names identify tables only within this view; owner checks must build a new view.
+type foreignKeyDependencies map[schemaAndTable][]*model.ReferredFKInfo
+
+func loadForeignKeyDependencies(is infoschemactx.MetaOnlyInfoSchema, tables []ast.Ident) foreignKeyDependencies {
+	deps := make(foreignKeyDependencies, len(tables))
+	for _, tbl := range tables {
+		key := schemaAndTable{schema: tbl.Schema.L, table: tbl.Name.L}
+		if _, loaded := deps[key]; loaded {
+			continue
+		}
+		deps[key] = nil
+		for _, ref := range is.GetTableReferredForeignKeys(key.schema, key.table) {
+			if is.TableExists(ref.ChildSchema, ref.ChildTable) {
+				deps[key] = append(deps[key], ref)
+			}
+		}
+	}
+	return deps
+}
+
+func foreignKeyTableSet(tables []ast.Ident) map[schemaAndTable]struct{} {
+	set := make(map[schemaAndTable]struct{}, len(tables))
+	for _, tbl := range tables {
+		set[schemaAndTable{schema: tbl.Schema.L, table: tbl.Name.L}] = struct{}{}
+	}
+	return set
+}
+
+func (deps foreignKeyDependencies) firstReferenceOutside(
+	table schemaAndTable, removed map[schemaAndTable]struct{},
+) *model.ReferredFKInfo {
+	for _, ref := range deps[table] {
+		child := schemaAndTable{schema: ref.ChildSchema.L, table: ref.ChildTable.L}
+		if _, included := removed[child]; !included {
+			return ref
+		}
+	}
+	return nil
+}
+
+func (deps foreignKeyDependencies) checkDrop(tables []ast.Ident) error {
+	removed := foreignKeyTableSet(tables)
+	for _, tbl := range tables {
+		key := schemaAndTable{schema: tbl.Schema.L, table: tbl.Name.L}
+		if ref := deps.firstReferenceOutside(key, removed); ref != nil {
+			return errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
+				tbl.Name, ref.ChildFKName, ref.ChildTable))
+		}
+	}
+	return nil
+}
+
 func checkTableHasForeignKeyReferred(is infoschemactx.MetaOnlyInfoSchema, schema, tbl string, ignoreTables []ast.Ident, fkCheck bool) *model.ReferredFKInfo {
 	if !fkCheck {
 		return nil
 	}
-	ignored := make(map[schemaAndTable]struct{}, len(ignoreTables))
-	for _, tb := range ignoreTables {
-		ignored[schemaAndTable{schema: tb.Schema.L, table: tb.Name.L}] = struct{}{}
-	}
-	referredFKs := is.GetTableReferredForeignKeys(schema, tbl)
-	for _, referredFK := range referredFKs {
-		child := schemaAndTable{schema: referredFK.ChildSchema.L, table: referredFK.ChildTable.L}
-		if _, found := ignored[child]; found {
-			continue
-		}
-		if is.TableExists(referredFK.ChildSchema, referredFK.ChildTable) {
-			return referredFK
-		}
-	}
-	return nil
+	deps := loadForeignKeyDependencies(is, []ast.Ident{{Schema: ast.NewCIStr(schema), Name: ast.NewCIStr(tbl)}})
+	return deps.firstReferenceOutside(schemaAndTable{schema: schema, table: tbl}, foreignKeyTableSet(ignoreTables))
 }
 
 func checkDropTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, job *model.Job, args *model.DropTableArgs) error {
@@ -664,12 +705,7 @@ func checkDatabaseHasForeignKeyReferred(ctx context.Context, is infoschema.InfoS
 	for i := range tableNameInfos {
 		tableNames[i] = ast.Ident{Schema: schema, Name: tableNameInfos[i].Name}
 	}
-	for _, tbl := range tableNameInfos {
-		if referredFK := checkTableHasForeignKeyReferred(is, schema.L, tbl.Name.L, tableNames, fkCheck); referredFK != nil {
-			return errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(tbl.Name, referredFK.ChildFKName, referredFK.ChildTable))
-		}
-	}
-	return nil
+	return loadForeignKeyDependencies(is, tableNames).checkDrop(tableNames)
 }
 
 func checkDatabaseHasForeignKeyReferredInOwner(jobCtx *jobContext, job *model.Job) error {
@@ -809,21 +845,19 @@ func prepareDropTablesWithForeignKeys(
 	if !fkCheck {
 		return objects, nil
 	}
-	for _, object := range objects {
-		if ref := checkTableHasForeignKeyReferred(is, object.Schema.L, object.Name.L, idents, true); ref != nil {
-			return nil, errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
-				object.Name, ref.ChildFKName, ref.ChildTable))
-		}
+	deps := loadForeignKeyDependencies(is, idents)
+	if err := deps.checkDrop(idents); err != nil {
+		return nil, err
 	}
-	return orderDropTableObjectsByForeignKey(is, objects), nil
+	return deps.orderDropTables(objects), nil
 }
 
-// orderDropTableObjectsByForeignKey orders children before their referenced
+// orderDropTables orders children before their referenced
 // parents. Each table is dropped by an independent DDL job, so this prevents a
 // referring child from being renamed between an earlier parent job and its own
 // later job. Cycles retain their input order and are rejected by the owner-side
 // foreign-key check unless foreign_key_checks is disabled.
-func orderDropTableObjectsByForeignKey(is infoschema.InfoSchema, objects []*ast.TableName) []*ast.TableName {
+func (deps foreignKeyDependencies) orderDropTables(objects []*ast.TableName) []*ast.TableName {
 	// The graph represents tables, not occurrences in the DROP statement.
 	// Keep occurrences together when expanding the order so duplicate/missing-table
 	// diagnostics remain the responsibility of the existing DROP executor.
@@ -846,20 +880,10 @@ func orderDropTableObjectsByForeignKey(is infoschema.InfoSchema, objects []*ast.
 	children := make([][]int, len(objects))
 	indegree := make([]int, len(objects))
 	edges := make(map[[2]int]struct{})
-	for childIdx, child := range objects {
-		childTable, err := is.TableByName(context.Background(), child.Schema, child.Name)
-		if err != nil {
-			continue
-		}
-		for _, fk := range childTable.Meta().ForeignKeys {
-			if fk.Version < model.FKVersion1 {
-				continue
-			}
-			parentSchema := fk.RefSchema.L
-			if parentSchema == "" {
-				parentSchema = child.Schema.L
-			}
-			parentIdx, ok := objectIndex[schemaAndTable{schema: parentSchema, table: fk.RefTable.L}]
+	for parentIdx, parent := range objects {
+		key := schemaAndTable{schema: parent.Schema.L, table: parent.Name.L}
+		for _, ref := range deps[key] {
+			childIdx, ok := objectIndex[schemaAndTable{schema: ref.ChildSchema.L, table: ref.ChildTable.L}]
 			if !ok || childIdx == parentIdx {
 				continue
 			}
