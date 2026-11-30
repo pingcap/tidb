@@ -847,6 +847,10 @@ type CSVConfig struct {
 	// This means we will meet unescaped quote in a unquoted field
 	// > The "BIG" boss      -> The "BIG" boss
 	UnescapedQuote bool `toml:"-" json:"-"`
+	// ReuseRecordBuffer allows CSVParser.ReadRow to return string datums backed
+	// directly by its internal recordBuffer without copying per row.
+	// Callers enabling this must consume or copy LastRow() before the next ReadRow().
+	ReuseRecordBuffer bool `toml:"-" json:"-"`
 }
 
 func (csv *CSVConfig) adjust() error {

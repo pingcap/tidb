@@ -94,14 +94,6 @@ type CSVParser struct {
 	reuseRecordBuffer bool
 }
 
-// SetReuseRecordBuffer controls whether ReadRow returns string datums backed
-// directly by the parser's internal recordBuffer without allocating a copy.
-// When enabled, callers must consume or copy all values from LastRow() before
-// the next ReadRow() call.
-func (parser *CSVParser) SetReuseRecordBuffer(reuse bool) {
-	parser.reuseRecordBuffer = reuse
-}
-
 type field struct {
 	content string
 	quoted  bool
@@ -186,6 +178,7 @@ func NewCSVParser(
 		allowEmptyLine:    cfg.AllowEmptyLine,
 		quotedNullIsText:  cfg.QuotedNullIsText,
 		unescapedQuote:    cfg.UnescapedQuote,
+		reuseRecordBuffer: cfg.ReuseRecordBuffer,
 	}, nil
 }
 

@@ -1767,9 +1767,10 @@ func TestCSVParserReuseRecordBuffer(t *testing.T) {
 	require.Equal(t, `\N`, defaultRows[2][2].GetString())
 
 	// Opt-in reuse mode produces identical datums and preserves parsed header columns.
-	reuseParser, err := mydump.NewCSVParser(context.Background(), &cfg, mydump.NewStringReader(inputData), int64(config.ReadBlockSize), ioWorkersForCSV, true, nil)
+	reuseCfg := cfg
+	reuseCfg.ReuseRecordBuffer = true
+	reuseParser, err := mydump.NewCSVParser(context.Background(), &reuseCfg, mydump.NewStringReader(inputData), int64(config.ReadBlockSize), ioWorkersForCSV, true, nil)
 	require.NoError(t, err)
-	reuseParser.SetReuseRecordBuffer(true)
 	for i, want := range defaultRows {
 		require.NoError(t, reuseParser.ReadRow())
 		got := reuseParser.LastRow().Row
@@ -1793,10 +1794,10 @@ func TestCSVParserReuseRecordBuffer(t *testing.T) {
 		FieldsEnclosedBy:   `"`,
 		FieldsEscapedBy:    `\`,
 		FieldNullDefinedBy: []string{`\N`},
+		ReuseRecordBuffer:  true,
 	}
 	allocParser, err := mydump.NewCSVParser(context.Background(), &benchCfg, mydump.NewStringReader(repeated), int64(config.ReadBlockSize), nil, false, nil)
 	require.NoError(t, err)
-	allocParser.SetReuseRecordBuffer(true)
 	// Warm up buffers and rowPool.
 	for range 5 {
 		require.NoError(t, allocParser.ReadRow())
@@ -1820,10 +1821,9 @@ func BenchmarkReadRowUsingMydumpCSVParserReuseBuffer(b *testing.B) {
 		require.NoError(b, file.Close())
 	}()
 
-	cfg := config.CSVConfig{FieldsTerminatedBy: ","}
+	cfg := config.CSVConfig{FieldsTerminatedBy: ",", ReuseRecordBuffer: true}
 	parser, err := mydump.NewCSVParser(context.Background(), &cfg, file, 65536, ioWorkersForCSV, false, nil)
 	require.NoError(b, err)
-	parser.SetReuseRecordBuffer(true)
 	parser.SetLogger(log.Logger{Logger: zap.NewNop()})
 
 	rowsCount := 0
