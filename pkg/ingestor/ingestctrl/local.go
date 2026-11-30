@@ -1884,10 +1884,14 @@ func (local *Backend) SetTSBeforeImportEngine(ctx context.Context, engineUUID uu
 				err = ctxErr
 				break
 			}
-			// PD can cancel an internal TSO stream while the caller is still active.
+			// PD can cancel or close an internal TSO stream while the caller is still active.
 			if !common.IsContextCanceledError(err) &&
 				!goerrors.Is(err, pderr.ErrClientCreateTSOStream) &&
+				!goerrors.Is(err, pderr.ErrClientTSOStreamClosed) &&
 				!common.IsRetryableError(err) {
+				break
+			}
+			if attempts == maxRetryTimes {
 				break
 			}
 			select {
@@ -1898,7 +1902,7 @@ func (local *Backend) SetTSBeforeImportEngine(ctx context.Context, engineUUID uu
 			}
 		}
 		if err != nil {
-			if ctx.Err() == context.Canceled {
+			if goerrors.Is(ctx.Err(), context.Canceled) {
 				return errors.Trace(ctx.Err())
 			}
 			return errdef.ErrSetTSBeforeImport.GenWithStackByArgs(engineUUID.String(), attempts, err)

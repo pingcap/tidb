@@ -126,6 +126,7 @@ func TestEngineManager(t *testing.T) {
 	require.ErrorContains(t, err, "after 1 attempts")
 	require.Equal(t, int64(1), nonRetryablePDCli.tsCalls.Load())
 	streamErr := pderr.ErrClientCreateTSOStream.FastGenByArgs(pderr.RetryTimeoutErr)
+	streamClosedErr := pderr.ErrClientTSOStreamClosed.GenWithStackByArgs()
 	for _, testCase := range []struct {
 		name string
 		err  error
@@ -134,6 +135,8 @@ func TestEngineManager(t *testing.T) {
 		{name: "wrapped internal cancellation", err: fmt.Errorf("TSO stream: %w", context.Canceled)},
 		{name: "stream creation timeout", err: streamErr},
 		{name: "wrapped stream creation timeout", err: fmt.Errorf("TSO stream: %w", streamErr)},
+		{name: "stream closed", err: streamClosedErr},
+		{name: "wrapped stream closed", err: fmt.Errorf("TSO stream: %w", streamClosedErr)},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			pdClient := &mockPdClient{tsErrors: []error{testCase.err}}
@@ -148,6 +151,7 @@ func TestEngineManager(t *testing.T) {
 	}{
 		{name: "persistent internal cancellation", err: context.Canceled},
 		{name: "persistent stream creation timeout", err: streamErr},
+		{name: "persistent stream closed", err: streamClosedErr},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			pdClient := &mockPdClient{tsErrors: make([]error, maxRetryTimes)}
