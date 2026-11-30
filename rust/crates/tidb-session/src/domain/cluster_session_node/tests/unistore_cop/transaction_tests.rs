@@ -903,13 +903,15 @@ fn an_internal_transaction_takes_its_callers_request_source() {
 }
 
 /// Go `newLockCtx` asks for existence metadata when assertions are enabled,
-/// including fair locks that do not return the record value.
+/// including fair locks that do not return the record value: an INSERT of an
+/// absent row and an UPDATE of an existing one both pass the native client's
+/// assertion check from the lock metadata, at every level.
 #[test]
 fn session_activation_checks_existence_for_pessimistic_locks() {
-    use tidb_kv::transaction::BufferMutation;
-
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(904)).unwrap();
+    rows(&mut session, "USE test");
+    rows(&mut session, "CREATE TABLE assert_existence (id INT PRIMARY KEY, v VARCHAR(10))");
     for (id, (level, fair)) in [
         ("FAST", "ON"),
         ("STRICT", "ON"),
@@ -921,46 +923,21 @@ fn session_activation_checks_existence_for_pessimistic_locks() {
     .into_iter()
     .enumerate()
     {
-        rows(
-            &mut session,
-            &format!("SET tidb_txn_assertion_level = '{level}'"),
-        );
-        rows(
-            &mut session,
-            &format!("SET tidb_pessimistic_txn_fair_locking = {fair}"),
-        );
-        let key = format!("assert-existence/{id}").into_bytes();
-        for existing in [false, true] {
+        rows(&mut session, &format!("SET tidb_txn_assertion_level = '{level}'"));
+        rows(&mut session, &format!("SET tidb_pessimistic_txn_fair_locking = {fair}"));
+        for statement in [
+            format!("INSERT INTO assert_existence VALUES ({id}, 'inserted')"),
+            format!("UPDATE assert_existence SET v = 'updated' WHERE id = {id}"),
+        ] {
             session
                 .node_conn()
                 .control_transaction("BEGIN PESSIMISTIC")
                 .unwrap();
-            // Restricted SQL locks its planned keys without loading values,
-            // then stages them. Both absent and existing records must survive
-            // the native client's assertion check from the lock metadata.
-            super::super::super::transactions::stage_pessimistic_statement(
-                session.node().txn.explicit().as_deref().unwrap(),
-                &session.node().buffer,
-                session.lock_wait_timeout(),
-                |_, _| {
-                    let mutation = if existing {
-                        BufferMutation::put_existing(key.clone(), b"updated".to_vec())
-                    } else {
-                        BufferMutation::set_with_flags(
-                            key.clone(),
-                            b"inserted".to_vec(),
-                            true,
-                            tidb_kv::AssertionOp::AssertNotExist,
-                        )
-                    }
-                    .unwrap();
-                    Ok(((), vec![mutation]))
-                },
-            )
-            .unwrap();
+            rows(&mut session, &statement);
             session.node_conn().control_transaction("COMMIT").unwrap();
         }
     }
+    assert_eq!(rows(&mut session, "SELECT id FROM assert_existence WHERE v = 'updated'").len(), 6);
 }
 
 /// A `DATETIME(n)`/`TIMESTAMP(n) DEFAULT CURRENT_TIMESTAMP(n)` column must

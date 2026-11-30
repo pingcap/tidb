@@ -824,6 +824,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                 }
             }
         };
+        // Go `ExecStmt.Exec`'s deferred `StatementPessimisticRetryCount`
+        // observation of `a.retryCount`.
+        tidb_store_driver_txn::cluster_table_storage::record_lock_retries(retries.count());
         if result.is_err() {
             self.rollback_failed_statement(committing, savepoint);
         }

@@ -69,7 +69,14 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
             cluster
                 .retry_pessimistic_locks
                 .store(limit, Ordering::Release);
+            // Go `ExecStmt.Exec` observes `a.retryCount` once per statement
+            // that retried.
+            let retry_count = tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT
+                .with_label_values(&[] as &[&str]);
+            let (samples, sum) = (retry_count.get_sample_count(), retry_count.get_sample_sum());
             session.node_conn().execute_write(sql).unwrap();
+            let expected = if limit > 0 { (samples + 1, sum + limit as f64) } else { (samples, sum) };
+            assert_eq!((retry_count.get_sample_count(), retry_count.get_sample_sum()), expected);
             session.node_conn().control_transaction("COMMIT").unwrap();
             let second_value = if sql.contains("WHERE") { 20 } else { 21 };
             assert_eq!(
@@ -79,84 +86,6 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
                     vec![Datum::Int(2), Datum::Int(second_value)]
                 ]
             );
-        }
-    }
-}
-
-#[test]
-fn restricted_pessimistic_statement_retries_obey_live_config() {
-    if crate::domain::isolate_process_globals() {
-        return;
-    }
-    use tidb_config::config_tree::config::update_global;
-    use tidb_store_driver_txn::cluster_table_storage::lock_pessimistic_statement_with;
-    use tidb_kv::transaction::BufferMutation;
-
-    let (session, _) = open_session();
-    for (limit, conflicts, lower_during_retry) in [
-        (0, 1, false),
-        (2, 3, false),
-        (2, 2, false),
-        (300, 257, false),
-        (2, 2, true),
-    ] {
-        update_global(|config| config.pessimistic_txn.max_retry_count = limit);
-        let mut calls = 0;
-        let mut read_timestamps = Vec::new();
-        let mut advances = 0u64;
-        let result = lock_pessimistic_statement_with(
-            1,
-            &tidb_store_driver_txn::cluster_storage::MutationBuffer::new(),
-            |read_ts| {
-                read_timestamps.push(read_ts);
-                session.node().transactions.open_snapshot("")
-            },
-            |keys, _| {
-                calls += 1;
-                if lower_during_retry && calls == 2 {
-                    update_global(|config| config.pessimistic_txn.max_retry_count = 0);
-                }
-                if calls <= conflicts {
-                    Ok(LockKeysOutcome::RetryStatement {
-                        lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
-                    })
-                } else {
-                    Ok(LockKeysOutcome::Locked {
-                        for_update_ts: calls as u64 + 10,
-                    })
-                }
-            },
-            || {
-                // Go `updateForUpdateTS` before each retry.
-                advances += 1;
-                Ok(advances + 10)
-            },
-            |_, _| {
-                Ok((
-                    (),
-                    vec![BufferMutation::lock_only(b"key".to_vec()).unwrap()],
-                ))
-            },
-        );
-        let exhausted = conflicts > limit || lower_during_retry;
-        if exhausted {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "pessimistic lock retry limit reached"
-            );
-        } else {
-            assert!(result.is_ok(), "{result:?}");
-        }
-        let expected = if lower_during_retry {
-            2
-        } else {
-            conflicts.min(limit) + 1
-        };
-        assert_eq!(calls, expected);
-        assert_eq!(read_timestamps.len(), expected);
-        assert_eq!(read_timestamps[0], None);
-        for (attempt, read_ts) in read_timestamps.iter().enumerate().skip(1) {
-            assert_eq!(*read_ts, Some(attempt as u64 + 10));
         }
     }
 }

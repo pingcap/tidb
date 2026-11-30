@@ -111,6 +111,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   nothing but mocks) go, with `locked_with_conflict_error` and the
   test-only driver `lock_keys` (tests lock through the real one with Go's
   initial `LockCtx`).
+- [x] R2b-5 step 1b-0 (2026-12-01): a second, dead port of Go
+  `handlePessimisticDML` goes (`commit_pessimistic_statement`,
+  `lock_pessimistic_statement[_with]`, `stage_pessimistic_statement`,
+  `PessimisticStatementTransactionError`, `overlay_staged_mutations`): the
+  live one is the executor adapter's. Its tests move onto the live types
+  (the retry limit onto `PessimisticStatementRetry`, the existence check
+  onto SQL DML, the tombstone reinsert onto `stage_mutations`). Found with
+  it: the live path never recorded its retry count, so
+  `StatementPessimisticRetryCount` was never observed; the adapter now
+  records it where Go's `ExecStmt.Exec` observes `a.retryCount`.
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
@@ -127,6 +137,19 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   (`lock_values` = `LockCtx.Values`, fair locking, assertion level) move to
   where Go keeps them; (3) `LazyClusterTransaction` holds it as `LazyTxn`
   holds `kv.Transaction`, and `SessionTransaction` goes.
+  Step 1b (recon 2026-12-01): Go `newLockCtx` (`executor/select.go:339`)
+  is built in `TikvTxn::acquire` from the applied `StatementKvContext`
+  (killed, lock_expired, lock_wait_start, max_execution_deadline, tagger)
+  and the transaction's own `for_update_ts` / `check_existence`. In Go the
+  executor builds it from `sessionVars` and
+  `TxnManager.GetStmtForUpdateTS()`, and `OnDeadlock` pushes the deadlock
+  history (Rust records it in `acquire_statement_locks`). Order: (i)
+  `new_lock_ctx` in `tidb-executor` from the statement's inputs, the
+  session's `lock_txn_keys` / `lock_pessimistic_statement_with` call one
+  `OpenClusterTransaction::lock_keys(lock_ctx, keys)`; (ii) the statement's
+  `for_update_ts` moves to the txn provider (session), where Go's
+  `GetStmtForUpdateTS` reads it; (iii) `StatementKvContext` splits into
+  ctx values (R3-5) and the session vars `newLockCtx` reads.
 - [x] R2c done (2026-11-30): client-rust marshals Go's `TxnInfo` struct;
   `SessionVars.last_txn_info` is a `LastTxnInfo` cell the hook shares;
   `SessionTransactionOptions.commit_hook` (Go `kv.CommitHook`) is set at

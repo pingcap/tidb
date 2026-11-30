@@ -62,8 +62,7 @@ use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_store_driver_txn::cluster_table_storage::{
-    lock_pessimistic_statement_with,
-    overlay_staged_mutations, LockKeysOutcome, MaxTsSnapshot,
+    LockKeysOutcome, MaxTsSnapshot,
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
@@ -677,43 +676,6 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     fn rollback(self: Box<Self>) -> Result<(), String> {
         Ok(())
     }
-}
-
-/// Rebuilds and stages one Go SQL statement inside a caller-owned pessimistic
-/// transaction, leaving transaction commit or rollback to that caller.
-pub fn stage_pessimistic_statement<T>(
-    transaction: &dyn OpenClusterTransaction,
-    staged: &MutationBuffer,
-    lock_wait_timeout: Duration,
-    build: impl FnMut(
-        Box<dyn ClusterSnapshot>,
-        u64,
-    ) -> Result<(T, Vec<tidb_kv::transaction::BufferMutation>), String>,
-) -> Result<T, String> {
-    transaction.bind_mutation_buffer(staged);
-    let result = lock_pessimistic_statement_with(
-        transaction.start_ts(),
-        staged,
-        |retry_ts| {
-            let snapshot = match retry_ts {
-                Some(retry_ts) => transaction.snapshot_at_for(retry_ts, true),
-                None => transaction.snapshot_for(true),
-            }?;
-            Ok(overlay_staged_mutations(snapshot, staged))
-        },
-        |keys, duplicate_hints| {
-            transaction.lock_staged_keys_with_assertions(
-                keys,
-                duplicate_hints,
-                tidb_kv::transaction::LockWaitTime::Timeout(lock_wait_timeout),
-            )
-        },
-        || transaction.advance_for_update_ts(),
-        build,
-    )
-    .map_err(|error| error.to_string());
-    transaction.finish_pessimistic_statement(result.is_ok())?;
-    result
 }
 
 /// The timestamp one autocommit statement is at: written when the first read

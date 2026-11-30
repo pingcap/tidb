@@ -70,7 +70,6 @@ use tidb_kv::Key;
 use tidb_store_driver_error::pessimistic_lock_error::{
     go_error_to_sql_error, lock_error_action, lock_error_deadlock, lock_error_to_sql_error,
     write_conflict_sql_error, LockErrorAction, LockSqlError,
-    PessimisticStatementRetry,
 };
 
 /// What one statement's lock acquisition came to -- the session layer's
@@ -145,27 +144,6 @@ impl StatementLockFailure {
         StorageError::Backend(message)
     }
 }
-
-/// Failure while executing one restricted SQL statement in a pessimistic
-/// transaction.
-#[derive(Debug)]
-pub enum PessimisticStatementTransactionError {
-    /// Snapshot creation or statement planning failed before locking.
-    Build(String),
-    /// Locking or the final transaction commit produced a SQL error.
-    Transaction(LockSqlError),
-}
-
-impl fmt::Display for PessimisticStatementTransactionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Build(detail) => formatter.write_str(detail),
-            Self::Transaction(error) => formatter.write_str(&error.message),
-        }
-    }
-}
-
-impl std::error::Error for PessimisticStatementTransactionError {}
 
 /// Converts a direct system-table mutation plan into the session transaction
 /// buffer used by the ordinary pessimistic statement path.
@@ -1548,173 +1526,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     }
 }
 
-/// Executes and commits one restricted SQL statement inside the ordinary
-/// pessimistic transaction path.
-///
-/// The statement is rebuilt after Go-equivalent pessimistic lock conflicts at
-/// the advanced `for_update_ts`; its transaction `start_ts` remains stable and
-/// is supplied separately for version columns. Callers with multiple Go SQL
-/// statements must call [`lock_pessimistic_statement`] once per statement and
-/// commit their combined mutations only after every statement succeeds.
-pub fn commit_pessimistic_statement<S: StoreClient, T>(
-    opener: &RealOptimisticTransactionOpener<S>,
-    timeout: Duration,
-    build: impl FnMut(Box<dyn ClusterSnapshot>, u64) -> Result<(T, Vec<BufferMutation>), String>,
-) -> Result<T, PessimisticStatementTransactionError> {
-    let transaction = SessionTransaction::begin_pessimistic(
-        Arc::new(opener.clone()),
-        timeout,
-        opener.commit_protocol(),
-    )
-    .map_err(|error| PessimisticStatementTransactionError::Build(error.to_string()))?;
-    let staged = MutationBuffer::new();
-    let value = lock_pessimistic_statement(&transaction, &staged, build)?;
-    transaction
-        .commit(&staged)
-        .map_err(PessimisticStatementTransactionError::Transaction)?;
-    Ok(value)
-}
-
-struct MutationOverlaySnapshot {
-    snapshot: Box<dyn ClusterSnapshot>,
-    staged: MutationBuffer,
-}
-
-/// Gives one later statement in a transaction read-your-own-writes over the
-/// mutations staged by earlier statements.
-pub fn overlay_staged_mutations(
-    snapshot: Box<dyn ClusterSnapshot>,
-    staged: &MutationBuffer,
-) -> Box<dyn ClusterSnapshot> {
-    Box::new(MutationOverlaySnapshot::new(snapshot, staged.clone()))
-}
-
-impl MutationOverlaySnapshot {
-    fn new(snapshot: Box<dyn ClusterSnapshot>, staged: MutationBuffer) -> Self {
-        Self { snapshot, staged }
-    }
-}
-
-impl fmt::Debug for MutationOverlaySnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MutationOverlaySnapshot")
-            .field("start_ts", &self.snapshot.start_ts())
-            .finish()
-    }
-}
-
-impl ClusterSnapshot for MutationOverlaySnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        self.snapshot.set_snapshot_read_options(options);
-    }
-
-    fn advise_keep_for_update_ts(&self, check_ts: bool) {
-        self.snapshot.advise_keep_for_update_ts(check_ts);
-    }
-
-    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
-        self.snapshot.stmt_for_update_ts()
-    }
-
-    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        self.snapshot.set_statement_kv_context(context);
-    }
-
-    fn point_rpc_counts(&self) -> (u64, u64) {
-        self.snapshot.point_rpc_counts()
-    }
-
-    fn prepare(&self) -> Result<(), StorageError> {
-        self.snapshot.prepare()
-    }
-
-    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        match self.staged.get(key) {
-            Some(value) => Ok(value),
-            None => self.snapshot.get(key),
-        }
-    }
-
-    fn scan(
-        &self,
-        start: &Key,
-        end: &Key,
-        limit: Option<usize>,
-    ) -> Result<SnapshotPairs, StorageError> {
-        let mut rows = self
-            .snapshot
-            .scan(start, end, None)?
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
-        for (key, value) in self.staged.range(start, end) {
-            match value {
-                Some(value) => {
-                    rows.insert(key.as_bytes().to_vec(), value);
-                }
-                None => {
-                    rows.remove(key.as_bytes());
-                }
-            }
-        }
-        Ok(rows.into_iter().take(limit.unwrap_or(usize::MAX)).collect())
-    }
-
-    fn scan_committed(
-        &self,
-        start: &Key,
-        end: &Key,
-        limit: Option<usize>,
-    ) -> Result<SnapshotPairs, StorageError> {
-        self.snapshot.scan_committed(start, end, limit)
-    }
-
-    fn start_ts(&self) -> u64 {
-        self.snapshot.start_ts()
-    }
-}
-
-/// Locks one Go SQL statement and returns its mutations for the enclosing
-/// transaction's eventual commit.
-pub fn lock_pessimistic_statement<S: StoreClient, T>(
-    transaction: &SessionTransaction<S>,
-    staged: &MutationBuffer,
-    build: impl FnMut(Box<dyn ClusterSnapshot>, u64) -> Result<(T, Vec<BufferMutation>), String>,
-) -> Result<T, PessimisticStatementTransactionError> {
-    transaction.bind_mutation_buffer(staged);
-    let result = lock_pessimistic_statement_with(
-        transaction.start_ts(),
-        staged,
-        |read_ts| {
-            match read_ts {
-                Some(for_update_ts) => transaction.snapshot_at_for(for_update_ts, true),
-                None => transaction.snapshot_for(true),
-            }
-            .map(|snapshot| overlay_staged_mutations(snapshot, staged))
-            .map_err(|error| error.to_string())
-        },
-        |keys, duplicate_hints| {
-            transaction
-                .lock_keys_with_assertions(
-                    keys,
-                    duplicate_hints,
-                    false,
-                    LockWaitTime::default(),
-                )
-                .map_err(|error| error.to_string())
-        },
-        || {
-            transaction
-                .advance_for_update_ts()
-                .map_err(|error| error.to_string())
-        },
-        build,
-    );
-    transaction
-        .finish_statement(result.is_ok())
-        .map_err(|e| PessimisticStatementTransactionError::Build(e.to_string()))?;
-    result
-}
 
 /// Shared Go pessimistic statement rebuild loop used by both the concrete
 /// TiKV transaction and the server's testable transaction authority.
@@ -1793,89 +1604,14 @@ fn accumulate_lock_observation(keys: u64, elapsed: std::time::Duration) {
     });
 }
 
-fn record_lock_retries(retries: usize) {
+/// Records the statement's pessimistic retry count for the session's
+/// `StatementPessimisticRetryCount` observation.
+pub fn record_lock_retries(retries: usize) {
     LAST_LOCK_OBSERVATION.with(|slot| {
         let mut observation = slot.get();
         observation.retries = retries;
         slot.set(observation);
     });
-}
-
-/// Go `handlePessimisticDML` for one restricted statement: the statement
-/// stages its writes into the transaction's MemDB under a staging handle, the
-/// keys its stage needs locked (`LazyTxn.KeysNeedToLock`) and the plan's
-/// lock-only keys are locked, and a retry cleans the stage up
-/// (`cleanupStmtBuf`) and rebuilds at the advanced `for_update_ts`.
-pub fn lock_pessimistic_statement_with<T>(
-    start_ts: u64,
-    staged: &MutationBuffer,
-    mut snapshot: impl FnMut(Option<u64>) -> Result<Box<dyn ClusterSnapshot>, String>,
-    mut lock: impl FnMut(Vec<Vec<u8>>, TableInfoCache) -> Result<LockKeysOutcome, String>,
-    mut advance_for_update_ts: impl FnMut() -> Result<u64, String>,
-    mut build: impl FnMut(Box<dyn ClusterSnapshot>, u64) -> Result<(T, Vec<BufferMutation>), String>,
-) -> Result<T, PessimisticStatementTransactionError> {
-    let mut retry_read_ts = None;
-    let mut retries = PessimisticStatementRetry::default();
-    loop {
-        let snapshot =
-            snapshot(retry_read_ts).map_err(PessimisticStatementTransactionError::Build)?;
-        let (value, mutations) =
-            build(snapshot, start_ts).map_err(PessimisticStatementTransactionError::Build)?;
-        let lock_only = mutations
-            .iter()
-            .filter(|mutation| mutation.kind() == tidb_kv::transaction::BufferMutationOp::Lock)
-            .map(|mutation| mutation.key().to_vec())
-            .collect::<Vec<_>>();
-        let checkpoint = staged.checkpoint();
-        let outcome = stage_mutations(staged, mutations)
-            .map_err(|error| PessimisticStatementTransactionError::Build(error.to_string()))
-            .and_then(|()| {
-                let mut keys = lock_only;
-                keys.extend(staged.pessimistic_keys_since(checkpoint));
-                keys.sort();
-                keys.dedup();
-                if keys.is_empty() {
-                    return Ok(None);
-                }
-                lock(keys, TableInfoCache::default())
-                    .map(Some)
-                    .map_err(PessimisticStatementTransactionError::Build)
-            });
-        match outcome {
-            Ok(None) => {
-                staged.release(checkpoint);
-                return Ok(value);
-            }
-            Ok(Some(LockKeysOutcome::Locked { .. })) => {
-                staged.release(checkpoint);
-                record_lock_retries(retries.count());
-                return Ok(value);
-            }
-            Ok(Some(LockKeysOutcome::RetryStatement { .. })) => {
-                staged.restore(checkpoint);
-                staged.release(checkpoint);
-                retries
-                    .retry()
-                    .map_err(PessimisticStatementTransactionError::Transaction)?;
-                // Go `updateForUpdateTS` before the statement retries.
-                retry_read_ts = Some(
-                    advance_for_update_ts().map_err(PessimisticStatementTransactionError::Build)?,
-                );
-            }
-            Ok(Some(
-                LockKeysOutcome::StatementError(error) | LockKeysOutcome::TransactionError(error),
-            )) => {
-                staged.restore(checkpoint);
-                staged.release(checkpoint);
-                return Err(PessimisticStatementTransactionError::Transaction(error));
-            }
-            Err(error) => {
-                staged.restore(checkpoint);
-                staged.release(checkpoint);
-                return Err(error);
-            }
-        }
-    }
 }
 
 fn finish_session_transaction<S: StoreClient>(
@@ -2479,6 +2215,9 @@ mod tests {
         assert_eq!((plain.code, plain.message.as_str()), (1105, "boom"));
     }
 
+    /// Go `handlePessimisticDML` stages a statement before locking its keys:
+    /// the deferred absence check rides in the MemDB's flags on the fresh key
+    /// alone; a reinsert over this transaction's tombstone asserts existence.
     #[test]
     fn stats_ndv_batch_reinsert_does_not_lock_a_tombstone_as_absent() {
         use tidb_kv::AssertionOp;
@@ -2488,47 +2227,20 @@ mod tests {
             vec![BufferMutation::delete_existing(b"deleted".to_vec()).unwrap()],
         )
         .unwrap();
-        let mut locked = Vec::new();
-        lock_pessimistic_statement_with(
-            1,
+        stage_mutations(
             &staged,
-            |_| Ok(Box::new(MapSnapshot(BTreeMap::new()))),
-            |keys, _| {
-                // The statement is staged before its keys lock, as Go's
-                // `handlePessimisticDML`: the deferred absence check rides
-                // in the MemDB's flags, on the fresh key alone.
-                for key in [b"deleted".as_slice(), b"fresh".as_slice()] {
-                    assert_eq!(
-                        staged.get_flags(key).unwrap().has_need_check_exists(),
-                        key == b"fresh",
-                    );
-                }
-                locked = keys.clone();
-                Ok(LockKeysOutcome::Locked {
-                    for_update_ts: 2,
+            [b"deleted".as_slice(), b"fresh".as_slice()]
+                .into_iter()
+                .map(|key| {
+                    BufferMutation::set_with_flags(key.to_vec(), b"new".to_vec(), true, AssertionOp::AssertUnknown)
+                        .unwrap()
                 })
-            },
-            || Ok(3),
-            |_, _| {
-                Ok((
-                    (),
-                    [b"deleted".as_slice(), b"fresh".as_slice()]
-                        .into_iter()
-                        .map(|key| {
-                            BufferMutation::set_with_flags(
-                                key.to_vec(),
-                                b"new".to_vec(),
-                                true,
-                                AssertionOp::AssertUnknown,
-                            )
-                            .unwrap()
-                        })
-                        .collect(),
-                ))
-            },
+                .collect(),
         )
         .unwrap();
-        assert_eq!(locked, vec![b"deleted".to_vec(), b"fresh".to_vec()]);
+        for key in [b"deleted".as_slice(), b"fresh".as_slice()] {
+            assert_eq!(staged.get_flags(key).unwrap().has_need_check_exists(), key == b"fresh");
+        }
         assert_eq!(
             staged.presume_not_exists_keys(),
             std::collections::BTreeSet::from([b"fresh".to_vec()])
@@ -2582,43 +2294,6 @@ mod tests {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect())
         }
-    }
-
-    #[test]
-    fn later_restricted_statements_read_the_transactions_staged_writes() {
-        let staged = MutationBuffer::new();
-        staged
-            .set(Key::from_bytes(b"b".to_vec()), b"new".to_vec())
-            .unwrap();
-        staged.delete(Key::from_bytes(b"c".to_vec())).unwrap();
-        let snapshot = MutationOverlaySnapshot::new(
-            Box::new(MapSnapshot(BTreeMap::from([
-                (b"a".to_vec(), b"one".to_vec()),
-                (b"b".to_vec(), b"old".to_vec()),
-                (b"c".to_vec(), b"gone".to_vec()),
-            ]))),
-            staged,
-        );
-
-        assert_eq!(
-            snapshot
-                .get(&Key::from_bytes(b"b".to_vec()))
-                .expect("overlay get"),
-            Some(b"new".to_vec())
-        );
-        assert_eq!(
-            snapshot
-                .scan(
-                    &Key::from_bytes(b"a".to_vec()),
-                    &Key::from_bytes(b"d".to_vec()),
-                    None,
-                )
-                .expect("overlay scan"),
-            vec![
-                (b"a".to_vec(), b"one".to_vec()),
-                (b"b".to_vec(), b"new".to_vec()),
-            ]
-        );
     }
 
     #[test]

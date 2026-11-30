@@ -271,6 +271,45 @@ mod tests {
     use tikv_client::proto::{deadlock::WaitForEntry, kvrpcpb};
     use tikv_client::DeadlockError;
 
+    /// Go `handlePessimisticLockError`: each retry reads the live
+    /// `PessimisticTxn.MaxRetryCount`; past it the statement fails with
+    /// `pessimistic lock retry limit reached`, a limit lowered between
+    /// retries applying at once.
+    #[test]
+    fn statement_retries_obey_the_live_max_retry_count() {
+        use tidb_config::config_tree::config::update_global;
+        for (limit, conflicts, lower_during_retry) in [
+            (0usize, 1usize, false),
+            (2, 3, false),
+            (2, 2, false),
+            (300, 257, false),
+            (2, 2, true),
+        ] {
+            update_global(|config| config.pessimistic_txn.max_retry_count = limit);
+            let mut retries = super::PessimisticStatementRetry::default();
+            let mut result = Ok(());
+            for attempt in 0..conflicts {
+                if lower_during_retry && attempt == 1 {
+                    update_global(|config| config.pessimistic_txn.max_retry_count = 0);
+                }
+                if let Err(error) = retries.retry() {
+                    result = Err(error);
+                    break;
+                }
+            }
+            let exhausted = conflicts > limit || lower_during_retry;
+            match result {
+                Err(error) => {
+                    assert!(exhausted, "limit {limit}, conflicts {conflicts}");
+                    assert_eq!(error.message, "pessimistic lock retry limit reached");
+                }
+                Ok(()) => assert!(!exhausted, "limit {limit}, conflicts {conflicts}"),
+            }
+            let expected = if lower_during_retry { 1 } else { conflicts.min(limit) };
+            assert_eq!(retries.count(), expected);
+        }
+    }
+
     /// The TiDB error Go `ToTiDBErr` makes of a client-go static sentinel.
     fn converted(error: tikv_client::error::StaticError) -> tidb_terror::TerrorError {
         let crate::driver_error::ConvertedDriverError::Terror(converted) =
