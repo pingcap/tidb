@@ -208,6 +208,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `TransactionCause` stays: the pessimistic-lock path still speaks it.
 - [ ] R2d (original scope) Callers per crate (autoid, ddl, domain, dxf, session, meta) test
   errors as Go does; then the outcome types and the adapter go.
+- [ ] R2g The pessimistic-lock path speaks Go's errors (recon 2026-11-30).
+  Go `tikvTxn.LockKeys` = `extractKeyErr(KVTxn.LockKeys)` then
+  `generateWriteConflictForLockedWithConflict` (`txn_driver.go:89-113`);
+  the session's `handlePessimisticLockError` tests the error
+  (`ErrDeadlock`, `ErrWriteConflict`, lock-wait timeout, no-wait). Rust:
+  `PessimisticLockFailure` (Deadlock / WriteConflict / NoWait /
+  LockWaitTimeout / Interrupted / `Transaction(TransactionCause)`), built by
+  `classify_client_cause`, read by `lock_failure_to_sql_error` and
+  `is_retryable_statement_failure` (~70 sites in store-driver-txn and
+  store-driver-error). Steps: (1) `TikvTxn::lock_keys` returns Go's error
+  (`extract_key_err`, then the locked-with-conflict write conflict); (2) the
+  statement retry and the SQL conversion test it as Go does; (3)
+  `PessimisticLockFailure`, `TransactionCause` and `classify_client_cause`
+  go.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations.
