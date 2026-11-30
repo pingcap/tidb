@@ -49,6 +49,17 @@ func mviewRefreshTestContext() *mock.Context {
 	return sctx
 }
 
+type mviewRefreshZeroStartTSTxn struct{ kv.Transaction }
+
+func (mviewRefreshZeroStartTSTxn) StartTS() uint64 { return 0 }
+
+type mviewRefreshZeroStartTSContext struct{ *mock.Context }
+
+func (ctx mviewRefreshZeroStartTSContext) Txn(active bool) (kv.Transaction, error) {
+	txn, err := ctx.Context.Txn(active)
+	return mviewRefreshZeroStartTSTxn{txn}, err
+}
+
 func TestMViewSelectLock(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -459,6 +470,11 @@ func TestBuildRefreshMVFastPlan(t *testing.T) {
 		[]string{"MViewDeltaMerge", "N/A", "root", "", "agg_deps:[count(*)@1->[0], count(b)@2->[1], sum(b)@3->[2,5]]"},
 		explain.Rows[0],
 	)
+
+	builder, _ = plannercore.NewPlanBuilder().Init(mviewRefreshZeroStartTSContext{sctx}, is, hint.NewQBHintHandler(nil))
+	p, err = builder.Build(context.Background(), resolve.NewNodeW(implementStmt))
+	require.EqualError(t, err, "RefreshMaterializedViewImplementStmt: invalid transaction start tso")
+	require.Nil(t, p)
 }
 
 func TestBuildRefreshMVFastPlanWithMinMaxHasFullUpdate(t *testing.T) {
@@ -1143,7 +1159,7 @@ func TestExplainRefreshMVFastPlanTreeMinMax(t *testing.T) {
 		{"│ │       └─TableFullScan", "10000.00", "cop[tikv]", "table:$mlog$t", "keep order:false, stats:pseudo"},
 		{"│ └─TableReader(Probe)", "10000.00", "root", "", "data:TableFullScan"},
 		{"│   └─TableFullScan", "10000.00", "cop[tikv]", "table:mv", "keep order:false, stats:pseudo"},
-		{"└─StreamAgg", "1.00", "root", "", "group by:test.t.a, funcs:max(test.t.b)->Column#40, funcs:min(test.t.b)->Column#41, funcs:firstrow(test.t.a)->test.t.a"},
+		{"└─HashAgg", "1.00", "root", "", "group by:test.t.a, funcs:max(test.t.b)->Column#40, funcs:min(test.t.b)->Column#41, funcs:firstrow(test.t.a)->test.t.a"},
 		{"  └─IndexLookUp", "1.00", "root", "", ""},
 		{"    ├─IndexRangeScan(Build)", "1.00", "cop[tikv]", "table:t, index:idx_a(a)", "range: decided by [eq(test.t.a, test.t.a)], keep order:false, stats:pseudo"},
 		{"    └─TableRowIDScan(Probe)", "1.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"},
