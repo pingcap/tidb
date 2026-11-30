@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -77,9 +78,21 @@ func parseStorageClassInterval(value string) (_ storageClassInterval, isInterval
 // interval in UTC, truncated to the second. It is computed the same way as a TTL
 // expire time, with MySQL month-end semantics.
 func (i storageClassInterval) lessThanTime(now time.Time) (time.Time, error) {
-	lessThanTime, err := cache.EvalExpireTime(now.UTC(), strconv.FormatInt(i.count, 10), i.unit)
-	if err != nil || lessThanTime.Year() < 1 {
-		return time.Time{}, dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'less_than' interval is out of range")
+	outOfRange := func() error {
+		return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'less_than' interval is out of range")
+	}
+	// The date arithmetic multiplies WEEK by 7 and QUARTER by 3 without an
+	// overflow check.
+	if (i.unit == ast.TimeUnitWeek && i.count > math.MaxInt64/7) ||
+		(i.unit == ast.TimeUnitQuarter && i.count > math.MaxInt64/3) {
+		return time.Time{}, outOfRange()
+	}
+	now = now.UTC()
+	lessThanTime, err := cache.EvalExpireTime(now, strconv.FormatInt(i.count, 10), i.unit)
+	// EvalExpireTime goes through a time.Duration, which saturates for
+	// intervals longer than about 292 years.
+	if err != nil || lessThanTime.Year() < 1 || now.Sub(lessThanTime) == math.MaxInt64 {
+		return time.Time{}, outOfRange()
 	}
 	return lessThanTime, nil
 }

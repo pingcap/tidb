@@ -17,6 +17,7 @@ package ddl_test
 import (
 	"context"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -294,6 +295,10 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	// While DDL execution is blocked, later rounds skip the table that already
 	// has a pending job, so only one job is queued for it.
 	releaseJobs := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseJobs) }) }
+	// Release the blocked DDL workers even if an assertion below fails.
+	t.Cleanup(release)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(*model.Job) {
 		<-releaseJobs
 	})
@@ -304,7 +309,7 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	require.Eventually(t, func() bool { return h.submitted.Load() == 1 }, 10*time.Second, time.Millisecond)
 	h.waitFreshRounds(t, 3)
 	require.EqualValues(t, 1, h.submitted.Load())
-	close(releaseJobs)
+	release()
 	waitStorageClassJobsDone(t, tk)
 	require.Equal(t, "IA", storageClassPartitionTiers(t, tk, "t")["p202312"])
 	require.Equal(t, schemaVerBefore+1, dom.InfoSchema().SchemaMetaVersion())

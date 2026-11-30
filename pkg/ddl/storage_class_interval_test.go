@@ -101,6 +101,8 @@ func TestStorageClassIntervalLessThanTime(t *testing.T) {
 
 	for _, outOfRange := range []string{
 		"INTERVAL 2027 YEAR", "INTERVAL 3650001 DAY", "INTERVAL 9000000000000000000 WEEK", "INTERVAL 99999999999 YEAR",
+		// Longer than a time.Duration can hold, and WEEK or QUARTER counts whose product overflows.
+		"INTERVAL 400 YEAR", "INTERVAL 2635249153387078803 WEEK", "INTERVAL 3074457345618258603 QUARTER",
 	} {
 		interval, _, err := parseStorageClassInterval(outOfRange)
 		require.NoError(t, err, outOfRange)
