@@ -137,7 +137,7 @@ func onAlterResourceGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ erro
 		ctx, cancel := context.WithTimeout(context.Background(), defaultInfosyncTimeout)
 		defer cancel()
 		if err := infosync.ModifyResourceGroup(ctx, oldProtoGroup); err != nil {
-			logutil.DDLLogger().Error("restore resource group after failed DDL transaction", zap.String("group-name", oldProtoGroup.Name), zap.Error(err))
+			logutil.DDLLogger().Warn("restore resource group after failed DDL transaction", zap.String("group-name", oldProtoGroup.Name), zap.Error(err))
 		}
 	}
 
