@@ -101,7 +101,7 @@ partition by range (id) (partition p0 values less than (100), partition p1 value
 		require.Equal(t, model.StorageClassTierIA, tbInfo.Partition.Definitions[1].StorageClassTier)
 
 		tbInfo.EngineAttribute = `{"future_field":true}`
-		require.NoError(t, onAlterTableStorageClassSettings(nil, tbInfo))
+		require.NoError(t, onAlterTableStorageClassSettings(nil, tbInfo, true))
 		require.Equal(t, model.StorageClassTierIA, tbInfo.StorageClassTier)
 		require.Equal(t, model.StorageClassTierIA, tbInfo.Partition.Definitions[0].StorageClassTier)
 		require.Equal(t, model.StorageClassTierIA, tbInfo.Partition.Definitions[1].StorageClassTier)

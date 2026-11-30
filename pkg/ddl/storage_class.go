@@ -393,6 +393,19 @@ func BuildStorageClassForPartitions(
 	tbInfo *model.TableInfo,
 	settings *model.StorageClassSettings,
 ) error {
+	return buildStorageClassForPartitions(partitions, tbInfo, settings, true)
+}
+
+// buildStorageClassForPartitions builds storage class tier for partitions.
+// checkLessThanValues parses every literal less_than, even one that no partition
+// reaches, such as when names_in names every partition. Interval recalculation
+// jobs pass false, so a rule an older version stored does not cancel them.
+func buildStorageClassForPartitions(
+	partitions []model.PartitionDefinition,
+	tbInfo *model.TableInfo,
+	settings *model.StorageClassSettings,
+	checkLessThanValues bool,
+) error {
 	if settings == nil {
 		return nil
 	}
@@ -400,10 +413,10 @@ func BuildStorageClassForPartitions(
 	if err != nil {
 		return err
 	}
-	// Parse every literal less_than, even one that no partition reaches, such as
-	// when names_in names every partition. Only DDL checks this: background
-	// recalculation must not start failing on a rule an older version stored.
 	for _, def := range settings.Defs {
+		if !checkLessThanValues {
+			break
+		}
 		if def.LessThan == nil {
 			continue
 		}

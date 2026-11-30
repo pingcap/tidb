@@ -157,7 +157,7 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 	// Keep the original string for SHOW CREATE TABLE.
 	newTblInfo.EngineAttribute = args.EngineAttribute
 
-	if err := onAlterTableStorageClassSettings(attr.StorageClass, newTblInfo); err != nil {
+	if err := onAlterTableStorageClassSettings(attr.StorageClass, newTblInfo, !args.IntervalRecalculation); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
@@ -312,7 +312,7 @@ func (w *worker) flushPendingStorageClassTransitions(jobCtx *jobContext) error {
 	return nil
 }
 
-func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *model.TableInfo) error {
+func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *model.TableInfo, checkLessThanValues bool) error {
 	if storageClass == nil {
 		return nil
 	}
@@ -329,7 +329,7 @@ func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *mod
 		return errors.Trace(err)
 	}
 	if tblInfo.Partition != nil && len(tblInfo.Partition.Definitions) > 0 {
-		if err = BuildStorageClassForPartitions(tblInfo.Partition.Definitions, tblInfo, settings); err != nil {
+		if err = buildStorageClassForPartitions(tblInfo.Partition.Definitions, tblInfo, settings, checkLessThanValues); err != nil {
 			return errors.Trace(err)
 		}
 	}

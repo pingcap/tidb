@@ -331,11 +331,15 @@ partition p3 values less than ('2026-03-01'))`)
 	require.False(t, changes.hasInterval)
 
 	// A rule an older version stored with an invalid value that no partition
-	// reaches does not fail the recalculation; DDL rejects it.
-	tbInfo.EngineAttribute = `{"storage_class":[{"tier":"STANDARD","names_in":["p1","p2","p3"]},{"tier":"IA","less_than":"abc"},{"tier":"IA","less_than":"INTERVAL 1 MONTH"}]}`
+	// reaches fails neither the evaluation nor the recalculation job; user DDL
+	// rejects it.
+	storedStorageClass := `[{"tier":"STANDARD","names_in":["p1","p2","p3"]},{"tier":"IA","less_than":"abc"},{"tier":"IA","less_than":"INTERVAL 1 MONTH"}]`
+	tbInfo.EngineAttribute = `{"storage_class":` + storedStorageClass + `}`
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Now())
 	require.NoError(t, err)
 	require.True(t, changes.hasInterval)
+	require.NoError(t, onAlterTableStorageClassSettings(json.RawMessage(storedStorageClass), tbInfo.Clone(), false))
+	require.ErrorContains(t, onAlterTableStorageClassSettings(json.RawMessage(storedStorageClass), tbInfo.Clone(), true), "invalid 'less_than' value")
 }
 
 func mustStorageClassSettings(t *testing.T, storageClass string) *model.StorageClassSettings {
