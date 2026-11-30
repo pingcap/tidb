@@ -986,3 +986,106 @@ func TestUniqueGlobalIndexKeyWithNullValues(t *testing.T) {
 			"legacy (v0) global index key should NOT contain partition ID flag")
 	}
 }
+
+func TestAppendRecordKeyAndGenIndexReuse(t *testing.T) {
+	prefix := GenTableRecordPrefix(100)
+	chBytes, err := codec.EncodeKey(time.UTC, nil, types.NewIntDatum(7), types.NewStringDatum("abc"))
+	require.NoError(t, err)
+	ch, err := kv.NewCommonHandle(chBytes)
+	require.NoError(t, err)
+
+	var keyBuf []byte
+	for _, h := range []kv.Handle{
+		kv.IntHandle(42),
+		ch,
+		kv.NewPartitionHandle(200, kv.IntHandle(99)),
+		kv.NewPartitionHandle(201, ch),
+	} {
+		want := EncodeRecordKey(prefix, h)
+		keyBuf = AppendRecordKey(keyBuf[:0], prefix, h)
+		require.Equal(t, want, kv.Key(keyBuf))
+	}
+
+	ftInt := *types.NewFieldType(mysql.TypeLonglong)
+	ftStr := *types.NewFieldType(mysql.TypeVarchar)
+	ftStr.SetCharset("utf8mb4")
+	ftStr.SetCollate("utf8mb4_general_ci")
+	tblInfo := &model.TableInfo{
+		ID: 100,
+		Columns: []*model.ColumnInfo{
+			{ID: 1, Offset: 0, FieldType: ftInt},
+			{ID: 2, Offset: 1, FieldType: ftStr},
+		},
+	}
+	idxInt := &model.IndexInfo{
+		ID:      1,
+		Unique:  true,
+		Columns: []*model.IndexColumn{{Offset: 0, Length: types.UnspecifiedLength}},
+	}
+	idxPrefixStr := &model.IndexInfo{
+		ID:      2,
+		Unique:  false,
+		Columns: []*model.IndexColumn{{Offset: 1, Length: 3}},
+	}
+
+	enc := codec.NewEncoder(true)
+	var idxKeyBuf, idxValBuf []byte
+	rowEnc := &rowcodec.Encoder{Enable: true}
+
+	for _, tc := range []struct {
+		idx          *model.IndexInfo
+		hasPrefixCol bool
+		vals         []types.Datum
+		needRestore  bool
+		h            kv.Handle
+	}{
+		{idxInt, false, []types.Datum{types.NewIntDatum(10)}, false, kv.IntHandle(1)},
+		{idxInt, false, []types.Datum{types.NewDatum(nil)}, false, kv.IntHandle(2)},
+		{idxPrefixStr, true, []types.Datum{types.NewStringDatum("AbCdEf")}, true, kv.IntHandle(3)},
+	} {
+		idxPrefix := EncodeTableIndexPrefix(tblInfo.ID, tc.idx.ID)
+		valsCopy := append([]types.Datum(nil), tc.vals...)
+		wantKey, wantDistinct, err := GenIndexKey(enc, time.UTC, tblInfo, tc.idx, tblInfo.ID, tc.vals, tc.h, nil)
+		require.NoError(t, err)
+		gotKey, gotDistinct, err := GenIndexKeyWithPrefix(enc, time.UTC, tblInfo, tc.idx, idxPrefix, tc.hasPrefixCol, valsCopy, tc.h, idxKeyBuf)
+		require.NoError(t, err)
+		require.Equal(t, wantDistinct, gotDistinct)
+		require.Equal(t, wantKey, gotKey)
+		idxKeyBuf = gotKey
+
+		wantVal, err := GenIndexValuePortal(true, time.UTC, tblInfo, tc.idx, tc.needRestore, wantDistinct, false, tc.vals, tc.h, tblInfo.ID, nil, nil)
+		require.NoError(t, err)
+		gotVal, err := GenIndexValuePortalWithEncoder(true, time.UTC, tblInfo, tc.idx, tc.needRestore, gotDistinct, false, valsCopy, tc.h, tblInfo.ID, nil, idxValBuf, rowEnc)
+		require.NoError(t, err)
+		require.Equal(t, wantVal, gotVal)
+		idxValBuf = gotVal
+	}
+
+	// CommonHandle V1: both handle-only restored data and index+handle restored data.
+	chTbl := tblInfo.Clone()
+	chTbl.IsCommonHandle = true
+	chTbl.CommonHandleVersion = 1
+	chTbl.Columns[1].AddFlag(mysql.PriKeyFlag)
+	chTbl.Indices = []*model.IndexInfo{
+		{ID: 10, Primary: true, Columns: []*model.IndexColumn{{Offset: 0, Length: types.UnspecifiedLength}, {Offset: 1, Length: types.UnspecifiedLength}}},
+		idxInt,
+		idxPrefixStr,
+	}
+	handleRestored := []types.Datum{types.NewStringDatum("AbC")}
+	for _, tc := range []struct {
+		idx         *model.IndexInfo
+		needRestore bool
+		distinct    bool
+		vals        []types.Datum
+	}{
+		{idxInt, false, true, []types.Datum{types.NewIntDatum(5)}},
+		{idxPrefixStr, true, false, []types.Datum{types.NewStringDatum("XyZ")}},
+	} {
+		wantVal, err := GenIndexValuePortal(true, time.UTC, chTbl, tc.idx, tc.needRestore, tc.distinct, false, tc.vals, ch, chTbl.ID, handleRestored, nil)
+		require.NoError(t, err)
+		gotVal, err := GenIndexValuePortalWithEncoder(true, time.UTC, chTbl, tc.idx, tc.needRestore, tc.distinct, false, tc.vals, ch, chTbl.ID, handleRestored, idxValBuf, rowEnc)
+		require.NoError(t, err)
+		require.Equal(t, wantVal, gotVal)
+		idxValBuf = gotVal
+	}
+}

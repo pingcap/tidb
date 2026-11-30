@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,4 +86,40 @@ func TestLogKVConvertFailed(t *testing.T) {
 func TestDatumToValueStringForCastError(t *testing.T) {
 	require.Equal(t, "\"hello\"", datumToValueStringForCastError(types.NewStringDatum("hello")))
 	require.Equal(t, "0x000102", datumToValueStringForCastError(types.NewBytesDatum([]byte{0x00, 0x01, 0x02})))
+}
+
+func TestRecord2KVRowIDCap(t *testing.T) {
+	c1 := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("id"), State: model.StatePublic, Offset: 0, FieldType: *types.NewFieldType(mysql.TypeLonglong)}
+	c1.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	c2 := &model.ColumnInfo{ID: 2, Name: ast.NewCIStr("v"), State: model.StatePublic, Offset: 1, FieldType: *types.NewFieldType(mysql.TypeLonglong)}
+	idx := &model.IndexInfo{
+		ID:      1,
+		Name:    ast.NewCIStr("idx_v"),
+		State:   model.StatePublic,
+		Columns: []*model.IndexColumn{{Name: ast.NewCIStr("v"), Offset: 1, Length: types.UnspecifiedLength}},
+	}
+	tblInfo := &model.TableInfo{
+		ID:         10,
+		Name:       ast.NewCIStr("t"),
+		State:      model.StatePublic,
+		PKIsHandle: true,
+		Columns:    []*model.ColumnInfo{c1, c2},
+		Indices:    []*model.IndexInfo{idx},
+	}
+	tbl, err := tables.TableFromMetaWithCollate(true, NewPanickingAllocators(false), tblInfo)
+	require.NoError(t, err)
+	enc, err := NewBaseKVEncoder(&encode.EncodingConfig{Table: tbl, Logger: log.L()})
+	require.NoError(t, err)
+	defer enc.SessionCtx.Close()
+
+	row := types.MakeDatums(int64(7), int64(70))
+	pairs, err := enc.Record2KV(row, row, 123456)
+	require.NoError(t, err)
+	defer pairs.Clear()
+	require.Len(t, pairs.Pairs, 2)
+	wantRowID := codec.EncodeComparableVarint(nil, 123456)
+	for _, p := range pairs.Pairs {
+		require.Equal(t, wantRowID, p.RowID)
+		require.Equal(t, len(p.RowID), cap(p.RowID))
+	}
 }

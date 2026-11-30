@@ -88,7 +88,24 @@ type TableCommon struct {
 	encoder codec.Encoder
 	// skipAssert is used for partitions that are in WriteOnly/DeleteOnly state.
 	skipAssert bool
+
+	// Cached metadata derived from meta/Columns in ResetColumnsCache to avoid
+	// repeated scans on the hot AddRecord/UpdateRecord path.
+	pkColOffset         int
+	pkIdx               *model.IndexInfo
+	pkHasPrefixCol      bool
+	pkRestoredIdxCols   []*model.IndexColumn
+	colSkipMode         []colSkipKind
+	allPublicNoChanging bool
 }
+
+type colSkipKind uint8
+
+const (
+	colSkipNever colSkipKind = iota
+	colSkipAlways
+	colSkipIfNull
+)
 
 // ResetColumnsCache implements testingKnob interface.
 func (t *TableCommon) ResetColumnsCache() {
@@ -123,6 +140,70 @@ func (t *TableCommon) ResetColumnsCache() {
 			t.writableConstraints = append(t.writableConstraints, con)
 		}
 	}
+
+	t.pkColOffset = -1
+	t.pkIdx = nil
+	t.pkHasPrefixCol = false
+	t.pkRestoredIdxCols = nil
+	if t.meta != nil {
+		if t.meta.PKIsHandle {
+			if pkCol := t.meta.GetPkColInfo(); pkCol != nil {
+				t.pkColOffset = pkCol.Offset
+			}
+		} else if t.meta.IsCommonHandle {
+			t.pkIdx = FindPrimaryIndex(t.meta)
+			if t.pkIdx != nil {
+				useNewCollate := t.encoder.UseNewCollate()
+				for _, idxCol := range t.pkIdx.Columns {
+					if idxCol.Length != types.UnspecifiedLength {
+						t.pkHasPrefixCol = true
+					}
+					if useNewCollate && t.meta.CommonHandleVersion != 0 &&
+						idxCol.Offset < len(t.meta.Columns) &&
+						types.NeedRestoredDataWithCollate(&t.meta.Columns[idxCol.Offset].FieldType, true) {
+						t.pkRestoredIdxCols = append(t.pkRestoredIdxCols, idxCol)
+					}
+				}
+			}
+		}
+	}
+
+	t.colSkipMode = make([]colSkipKind, len(t.Columns))
+	t.allPublicNoChanging = len(t.Columns) > 0 && t.meta != nil
+	for i, col := range t.Columns {
+		if col.State != model.StatePublic || col.ChangingFieldType != nil || col.ChangeStateInfo != nil {
+			t.allPublicNoChanging = false
+		}
+		if t.meta != nil {
+			t.colSkipMode[i] = t.computeColSkipKind(col)
+		}
+	}
+}
+
+func (t *TableCommon) computeColSkipKind(col *table.Column) colSkipKind {
+	info := t.meta
+	if col.IsPKHandleColumn(info) {
+		return colSkipAlways
+	}
+	if col.IsCommonHandleColumn(info) && t.pkIdx != nil {
+		useNewCollate := t.encoder.UseNewCollate()
+		for _, idxCol := range t.pkIdx.Columns {
+			if info.Columns[idxCol.Offset].ID != col.ID {
+				continue
+			}
+			if idxCol.Length == types.UnspecifiedLength && !types.NeedRestoredDataWithCollate(&col.FieldType, useNewCollate) {
+				return colSkipAlways
+			}
+			return colSkipNever
+		}
+	}
+	if col.IsVirtualGenerated() {
+		return colSkipAlways
+	}
+	if col.GetDefaultValue() == nil && col.GetOriginDefaultValue() == nil {
+		return colSkipIfNull
+	}
+	return colSkipNever
 }
 
 // Copy copies a TableCommon struct, and reset its column cache. This is not a deep copy.
@@ -513,7 +594,9 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 		return err
 	}
 
-	key := t.RecordKey(h)
+	writeBufs := mutateBuffers.GetWriteStmtBufs()
+	key := tablecodec.AppendRecordKey(writeBufs.RecordKeyBuf[:0], t.recordPrefix, h)
+	writeBufs.RecordKeyBuf = key
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
 	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
 	err = encodeRowBuffer.WriteMemBufferEncoded(sctx.GetRowEncodingConfig(), tc.Location(), ec, memBuffer, key, h)
@@ -759,6 +842,8 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
 	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
+	mutateBuffers := sctx.GetMutateBuffers()
+	writeBufs := mutateBuffers.GetWriteStmtBufs()
 
 	var hasRecordID bool
 	cols := t.Cols()
@@ -775,15 +860,25 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 		tblInfo := t.Meta()
 		txn.CacheTableInfo(t.physicalTableID, tblInfo)
 		if tblInfo.PKIsHandle {
-			recordID = kv.IntHandle(r[tblInfo.GetPkColInfo().Offset].GetInt64())
+			pkOffset := t.pkColOffset
+			if pkOffset < 0 {
+				pkOffset = tblInfo.GetPkColInfo().Offset
+			}
+			recordID = kv.IntHandle(r[pkOffset].GetInt64())
 			hasRecordID = true
 		} else if tblInfo.IsCommonHandle {
-			pkIdx := FindPrimaryIndex(tblInfo)
-			pkDts := make([]types.Datum, 0, len(pkIdx.Columns))
+			pkIdx := t.pkIdx
+			if pkIdx == nil {
+				pkIdx = FindPrimaryIndex(tblInfo)
+			}
+			pkDts := writeBufs.HandleValsBuf[:0]
 			for _, idxCol := range pkIdx.Columns {
 				pkDts = append(pkDts, r[idxCol.Offset])
 			}
-			tablecodec.TruncateIndexValues(tblInfo, pkIdx, pkDts)
+			writeBufs.HandleValsBuf = pkDts
+			if t.pkHasPrefixCol {
+				tablecodec.TruncateIndexValues(tblInfo, pkIdx, pkDts)
+			}
 			var handleBytes []byte
 			handleBytes, err = t.encoder.EncodeKey(tc.Location(), nil, pkDts...)
 			err = ec.HandleError(err)
@@ -821,71 +916,87 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 	// a reusable buffer to save malloc
 	// Note: The buffer should not be referenced or modified outside this function.
 	// It can only act as a temporary buffer for the current function call.
-	mutateBuffers := sctx.GetMutateBuffers()
 	encodeRowBuffer := mutateBuffers.GetEncodeRowBufferWithCap(len(r))
 	memBuffer := txn.GetMemBuffer()
 	sh := memBuffer.Staging()
 	defer memBuffer.Cleanup(sh)
 
-	for _, col := range t.Columns {
-		if err := checkDataForModifyColumn(r, col); err != nil {
-			return nil, err
-		}
-
-		var value types.Datum
-		if col.State == model.StateDeleteOnly || col.State == model.StateDeleteReorganization {
-			continue
-		}
-		// In column type change, since we have set the origin default value for changing col, but
-		// for the new insert statement, we should use the casted value of relative column to insert.
-		if col.ChangeStateInfo != nil && col.State != model.StatePublic {
-			// TODO: Check overflow or ignoreTruncate.
-			value, err = table.CastColumnValue(sctx.GetExprCtx(), r[col.DependencyColumnOffset], col.ColumnInfo, false, false)
-			if err != nil {
-				return nil, err
+	if t.allPublicNoChanging {
+		for i, col := range t.Columns {
+			skip := t.colSkipMode[i]
+			if skip == colSkipAlways {
+				continue
 			}
-			if len(r) < len(t.WritableCols()) {
-				r = append(r, value)
-			} else {
-				r[col.Offset] = value
+			value := r[col.Offset]
+			if skip == colSkipIfNull && value.IsNull() {
+				continue
 			}
 			encodeRowBuffer.AddColVal(col.ID, value)
-			continue
 		}
-		if col.State == model.StatePublic {
-			value = r[col.Offset]
-		} else {
-			// col.ChangeStateInfo must be nil here.
-			// because `col.State != model.StatePublic` is true here, if col.ChangeStateInfo is not nil, the col should
-			// be handle by the previous if-block.
+	} else {
+		for _, col := range t.Columns {
+			if err := checkDataForModifyColumn(r, col); err != nil {
+				return nil, err
+			}
 
-			if opt.IsUpdate() {
-				// If `AddRecord` is called by an update, the default value should be handled the update.
-				value = r[col.Offset]
-			} else {
-				// If `AddRecord` is called by an insert and the col is in write only or write reorganization state, we must
-				// add it with its default value.
-				value, err = table.GetColOriginDefaultValue(sctx.GetExprCtx(), col.ToInfo())
+			var value types.Datum
+			if col.State == model.StateDeleteOnly || col.State == model.StateDeleteReorganization {
+				continue
+			}
+			// In column type change, since we have set the origin default value for changing col, but
+			// for the new insert statement, we should use the casted value of relative column to insert.
+			if col.ChangeStateInfo != nil && col.State != model.StatePublic {
+				// TODO: Check overflow or ignoreTruncate.
+				value, err = table.CastColumnValue(sctx.GetExprCtx(), r[col.DependencyColumnOffset], col.ColumnInfo, false, false)
 				if err != nil {
 					return nil, err
 				}
-				// add value to `r` for dirty db in transaction.
-				// Otherwise when update will panic cause by get value of column in write only state from dirty db.
-				if col.Offset < len(r) {
-					r[col.Offset] = value
-				} else {
+				if len(r) < len(t.WritableCols()) {
 					r = append(r, value)
+				} else {
+					r[col.Offset] = value
+				}
+				encodeRowBuffer.AddColVal(col.ID, value)
+				continue
+			}
+			if col.State == model.StatePublic {
+				value = r[col.Offset]
+			} else {
+				// col.ChangeStateInfo must be nil here.
+				// because `col.State != model.StatePublic` is true here, if col.ChangeStateInfo is not nil, the col should
+				// be handle by the previous if-block.
+
+				if opt.IsUpdate() {
+					// If `AddRecord` is called by an update, the default value should be handled the update.
+					value = r[col.Offset]
+				} else {
+					// If `AddRecord` is called by an insert and the col is in write only or write reorganization state, we must
+					// add it with its default value.
+					value, err = table.GetColOriginDefaultValue(sctx.GetExprCtx(), col.ToInfo())
+					if err != nil {
+						return nil, err
+					}
+					// add value to `r` for dirty db in transaction.
+					// Otherwise when update will panic cause by get value of column in write only state from dirty db.
+					if col.Offset < len(r) {
+						r[col.Offset] = value
+					} else {
+						r = append(r, value)
+					}
 				}
 			}
-		}
-		if !t.canSkip(col, &value) {
-			encodeRowBuffer.AddColVal(col.ID, value)
+			if !t.canSkip(col, &value) {
+				encodeRowBuffer.AddColVal(col.ID, value)
+			}
 		}
 	}
-	if err = table.CheckRowConstraintWithDatum(sctx.GetExprCtx(), t.WritableConstraint(), r, t.meta); err != nil {
-		return nil, err
+	if constraints := t.WritableConstraint(); len(constraints) > 0 {
+		if err = table.CheckRowConstraintWithDatum(sctx.GetExprCtx(), constraints, r, t.meta); err != nil {
+			return nil, err
+		}
 	}
-	key := t.RecordKey(recordID)
+	key := tablecodec.AppendRecordKey(writeBufs.RecordKeyBuf[:0], t.recordPrefix, recordID)
+	writeBufs.RecordKeyBuf = key
 	var setPresume bool
 	if opt.DupKeyCheck() != table.DupKeyCheckSkip {
 		if t.meta.TempTableType != model.TempTableNone {
@@ -1027,7 +1138,11 @@ func (t *TableCommon) addIndices(sctx table.MutateContext, recordID kv.Handle, r
 			// Make error message consistent with MySQL.
 			tablecodec.TruncateIndexValues(t.meta, v.Meta(), indexVals)
 		}
-		rsData := TryGetHandleRestoredDataWrapper(t, r, nil, v.Meta())
+		var rsData []types.Datum
+		if len(t.pkRestoredIdxCols) > 0 {
+			rsData = t.appendHandleRestoredData(writeBufs.HandleRestoredBuf[:0], r, v.Meta())
+			writeBufs.HandleRestoredBuf = rsData
+		}
 		if dupHandle, err := asIndex(v).create(sctx, txn, indexVals, recordID, rsData, false, opt); err != nil {
 			if kv.ErrKeyExists.Equal(err) {
 				colStrVals, err := genIndexKeyStrs(indexVals)
@@ -1774,6 +1889,17 @@ func (t *TableCommon) GetSequenceID() int64 {
 // GetSequenceCommon is used in test to get sequenceCommon.
 func (t *TableCommon) GetSequenceCommon() *sequenceCommon {
 	return t.sequence
+}
+
+func (t *TableCommon) appendHandleRestoredData(dst []types.Datum, row []types.Datum, idx *model.IndexInfo) []types.Datum {
+	for _, pkIdxCol := range t.pkRestoredIdxCols {
+		pkCol := t.meta.Columns[pkIdxCol.Offset]
+		datum := row[pkCol.Offset]
+		TryTruncateRestoredData(&datum, pkCol, pkIdxCol, idx)
+		ConvertDatumToTailSpaceCount(&datum, pkCol)
+		dst = append(dst, datum)
+	}
+	return dst
 }
 
 // TryGetHandleRestoredDataWrapper tries to get the restored data for handle if

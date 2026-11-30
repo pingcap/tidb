@@ -546,6 +546,8 @@ func (tc *TransactionContext) FlushStmtPessimisticLockCache() {
 type WriteStmtBufs struct {
 	// RowValBuf is used by tablecodec.EncodeRow, to reduce runtime.growslice.
 	RowValBuf []byte
+	// RecordKeyBuf is used by tablecodec.AppendRecordKey to avoid per-row key allocations.
+	RecordKeyBuf []byte
 	// AddRowValues use to store temp insert rows value, to reduce memory allocations when importing data.
 	AddRowValues []types.Datum
 
@@ -553,13 +555,26 @@ type WriteStmtBufs struct {
 	IndexValsBuf []types.Datum
 	// IndexKeyBuf is used by index.GenIndexKey
 	IndexKeyBuf []byte
+	// IndexValBuf is used by index.GenIndexValue
+	IndexValBuf []byte
+	// IndexRowEncoder is used by index value encoding for restored data.
+	IndexRowEncoder rowcodec.Encoder
+	// HandleValsBuf is used by common handle encoding in TableCommon.addRecord.
+	HandleValsBuf []types.Datum
+	// HandleRestoredBuf is used by common handle restored data extraction in TableCommon.addIndices.
+	HandleRestoredBuf []types.Datum
 }
 
 func (ib *WriteStmtBufs) clean() {
 	ib.RowValBuf = nil
+	ib.RecordKeyBuf = nil
 	ib.AddRowValues = nil
 	ib.IndexValsBuf = nil
 	ib.IndexKeyBuf = nil
+	ib.IndexValBuf = nil
+	ib.IndexRowEncoder = rowcodec.Encoder{}
+	ib.HandleValsBuf = nil
+	ib.HandleRestoredBuf = nil
 }
 
 // TableSnapshot represents a data snapshot of the table contained in `information_schema`.

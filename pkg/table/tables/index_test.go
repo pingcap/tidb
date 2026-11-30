@@ -959,3 +959,72 @@ func TestGlobalUniqueIndexDeleteGuardPartitionID(t *testing.T) {
 		})
 	}
 }
+
+func TestAddRecordWriteStmtBufsReuse(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// 1. IntHandle with unique/non-unique/NULL/prefix/collation-restored/virtual-generated cols,
+	//    across RowFormatV2 and RowFormatV1.
+	tk.MustExec(`create table t_int (
+		id bigint primary key,
+		u int unique,
+		s varchar(32) collate utf8mb4_general_ci,
+		p varchar(32),
+		v int as (id + 1) virtual,
+		key idx_s (s),
+		key idx_p (p(4))
+	)`)
+	for _, rfv := range []string{"2", "1"} {
+		tk.MustExec("set @@tidb_row_format_version = " + rfv)
+		tk.MustExec("delete from t_int")
+		tk.MustExec(`insert into t_int (id, u, s, p) values
+			(1, 10, 'Alpha', 'prefix_111'),
+			(2, null, 'alpha', 'prefix_222'),
+			(3, null, 'Beta ', 'short'),
+			(4, 40, null, null)`)
+		tk.MustExec("update t_int set s = 'Gamma', p = 'updated_1234' where id = 2")
+		tk.MustExec("admin check table t_int")
+	}
+	tk.MustExec("set @@tidb_row_format_version = 2")
+
+	// 2. CommonHandle V1 with collation PK restored data + non-collation/collation/unique secondary indexes.
+	tk.MustExec(`create table t_common (
+		k1 bigint not null,
+		k2 varchar(32) collate utf8mb4_general_ci not null,
+		c0 bigint,
+		c1 varchar(32) collate utf8mb4_general_ci,
+		c2 bigint,
+		primary key (k1, k2) clustered,
+		key idx_c0 (c0),
+		key idx_c1 (c1),
+		unique key idx_c2 (c2)
+	)`)
+	tk.MustExec(`insert into t_common values
+		(1, 'KeyA', 100, 'ValA', 1000),
+		(2, 'KeyB ', 200, 'ValB', null),
+		(3, 'KeyC', 100, 'ValC ', 3000)`)
+	tk.MustExec("update t_common set c0 = 250, c1 = 'ValB2' where k1 = 2")
+	tk.MustExec("admin check table t_common")
+
+	// 3. Partitioned table with local index and global unique index.
+	tk.MustExec(`create table t_part (
+		id bigint primary key,
+		c0 bigint,
+		g bigint,
+		key idx_c0 (c0),
+		unique key idx_g (g) global
+	) partition by hash(id) partitions 4`)
+	tk.MustExec("insert into t_part values (1, 10, 100), (2, 20, null), (3, 30, 300), (4, 10, null)")
+	tk.MustExec("admin check table t_part")
+
+	// 4. Multi-valued index.
+	tk.MustExec(`create table t_mv (
+		id bigint primary key,
+		j json,
+		key idx_mv ((cast(j as signed array)))
+	)`)
+	tk.MustExec(`insert into t_mv values (1, '[1, 2, 2]'), (2, '[]'), (3, '[3, 4]'), (4, null)`)
+	tk.MustExec("admin check table t_mv")
+}

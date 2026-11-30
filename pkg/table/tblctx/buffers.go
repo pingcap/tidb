@@ -61,12 +61,14 @@ func (b *EncodeRowBuffer) WriteMemBufferEncoded(
 
 	stmtBufs := b.writeStmtBufs
 
-	// Adjust writeBufs.AddRowValues length, AddRowValues stores the inserting values that is used
-	// by tablecodec.EncodeOldRow, the encoded row format is `id1, colval, id2, colval`,
-	// so the correct length is rowLen * 2.
-	// If the inserting row has null value,
-	// AddRecord will skip it, so the rowLen will be different, so we need to adjust it.
-	stmtBufs.AddRowValues = ensureCapacityAndReset(stmtBufs.AddRowValues, len(b.row)*2)
+	if !cfg.RowEncoder.Enable {
+		// Adjust writeBufs.AddRowValues length, AddRowValues stores the inserting values that is used
+		// by tablecodec.EncodeOldRow, the encoded row format is `id1, colval, id2, colval`,
+		// so the correct length is rowLen * 2.
+		// If the inserting row has null value,
+		// AddRecord will skip it, so the rowLen will be different, so we need to adjust it.
+		stmtBufs.AddRowValues = ensureCapacityAndReset(stmtBufs.AddRowValues, len(b.row)*2)
+	}
 
 	encoded, err := tablecodec.EncodeRow(
 		loc, b.row, b.colIDs, stmtBufs.RowValBuf, stmtBufs.AddRowValues, checksum, cfg.RowEncoder,

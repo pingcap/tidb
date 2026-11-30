@@ -64,7 +64,7 @@ go_test(
     embed = [":kv"],
     flaky = True,
     race = "on",
-    shard_count = 22,
+    shard_count = 23,
     deps = [
         "//pkg/ddl",
         "//pkg/errctx",
@@ -88,6 +88,7 @@ go_test(
         "//pkg/table/tblctx",
         "//pkg/tablecodec",
         "//pkg/types",
+        "//pkg/util/codec",
         "//pkg/util/context",
         "//pkg/util/mock",
         "//pkg/util/rowcodec",
