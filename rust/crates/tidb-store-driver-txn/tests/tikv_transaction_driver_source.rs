@@ -262,7 +262,10 @@ fn pessimistic_locks_are_acquired_at_statement_time() {
     let mut txn = txn_on(&pd, &runtime, pessimistic);
 
     // Statement-time lock acquisition, then a write under that lock.
-    txn.lock_keys(&[k("row")]).unwrap();
+    txn.lock_keys(
+        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &[k("row")].map(|key| key.as_bytes().to_vec()),
+    ).unwrap();
     txn.set(k("row"), b"v2".to_vec()).unwrap();
     txn.kv_commit().expect("pessimistic commit succeeds");
 

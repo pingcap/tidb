@@ -1052,7 +1052,6 @@ impl<S: PdClient> TikvTxn<S> {
         self.calls.set(call);
         self.apply_statement_kv_context();
         self.start_statement();
-        let before: std::collections::BTreeSet<_> = self.locked_keys().into_iter().collect();
         let wait_ms = match wait {
             tidb_kv::transaction::LockWaitTime::NoWait => -1,
             tidb_kv::transaction::LockWaitTime::AlwaysWait => i64::MAX,
@@ -1099,52 +1098,42 @@ impl<S: PdClient> TikvTxn<S> {
         if self.for_update_ts > 0 && self.check_existence {
             context.init_check_existence(keys.len());
         }
-        let newly_locked = keys
-            .iter()
-            .filter(|key| {
-                !before.contains(*key)
-                    && !self.kv_txn
-                        .inner_mut()
-                        .is_in_aggressive_locking_stage((*key).clone())
-            })
-            .cloned()
-            .collect();
-        self.run(|transaction| {
-                let context = &mut context;
-                async move {
-                    transaction
-                        .lock_keys_with_context(context, keys.iter().cloned())
-                        .await
-                }
-            })
-            // Go `tikvTxn.LockKeys`: `extractKeyErr` of client-go's error.
-            .map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
-        if context.max_locked_with_conflict_ts != 0 {
-            // Go `tikvTxn.generateWriteConflictForLockedWithConflict`.
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/driver/txn/lockedWithConflictOccurs");
-        }
+        let result = self.lock_keys(&mut context, keys);
         self.max_conflict_ts = self
             .max_conflict_ts
             .max(context.max_locked_with_conflict_ts);
+        result?;
         let mut values = std::collections::BTreeMap::new();
-        let mut locked_with_conflict = Vec::new();
-        for key in keys {
-            if let Some(value) = context.returned_value(key) {
-                if value.locked_with_conflict_ts > 0 {
-                    locked_with_conflict.push((key.clone(), value.locked_with_conflict_ts));
-                }
-                if return_values && !value.already_locked && value.locked_with_conflict_ts == 0 {
-                    values.insert(key.clone(), value.exists.then(|| value.value.clone()));
+        if return_values {
+            for key in keys {
+                if let Some(value) = context.returned_value(key) {
+                    if !value.already_locked && value.locked_with_conflict_ts == 0 {
+                        values.insert(key.clone(), value.exists.then(|| value.value.clone()));
+                    }
                 }
             }
         }
         Ok(tidb_kv::transaction::AcquiredLocks {
             for_update_ts: self.for_update_ts,
-            keys: newly_locked,
-            locked_with_conflict,
             values,
             lock_keys_detail: context.stats.take(),
         })
+    }
+    /// Go `tikvTxn.LockKeys`: client-go's `LockKeys` under `lock_ctx`, its
+    /// error through `extractKeyErr`, then
+    /// `generateWriteConflictForLockedWithConflict`.
+    pub fn lock_keys(
+        &mut self,
+        lock_ctx: &mut tikv_client::kv::LockContext,
+        keys: &[Vec<u8>],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.run(|transaction| {
+            let lock_ctx = &mut *lock_ctx;
+            let keys = keys.to_vec();
+            async move { transaction.lock_keys_with_context(lock_ctx, keys).await }
+        })
+        .map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
+        generate_write_conflict_for_locked_with_conflict(self.start_ts, lock_ctx, keys)
     }
     /// Cancels the active statement, then [`Self::rollback`].
     pub fn rollback_statement_and_txn(
@@ -1156,6 +1145,39 @@ impl<S: PdClient> TikvTxn<S> {
         self.finish_statement(false).map_err(Self::read_error)?;
         self.rollback()
     }
+}
+/// Go `tikvTxn.generateWriteConflictForLockedWithConflict`: a lock fair
+/// locking granted over a newer commit is `ErrWriteConflict`, naming a
+/// key whose conflict is the latest.
+fn generate_write_conflict_for_locked_with_conflict(
+    start_ts: u64,
+    lock_ctx: &tikv_client::kv::LockContext,
+    keys: &[Vec<u8>],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let max = lock_ctx.max_locked_with_conflict_ts;
+    if max == 0 {
+        return Ok(());
+    }
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/driver/txn/lockedWithConflictOccurs");
+    let (table_id, rest) = keys
+        .iter()
+        .find(|key| {
+            lock_ctx
+                .returned_value(key)
+                .is_some_and(|value| value.locked_with_conflict_ts >= max)
+        })
+        .map_or_else(|| ("<unknown>".to_owned(), String::new()), |key| crate::txn_error::pretty_write_key(key));
+    // TODO in Go too: the primary is not exported here.
+    Err(Box::new(tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
+        start_ts.into(),
+        0u64.into(),
+        max.into(),
+        table_id.into(),
+        rest.into(),
+        " primary=<unknown>".into(),
+        "".into(),
+        "LockedWithConflict".into(),
+    ])))
 }
 impl<S: PdClient> Drop for TikvTxn<S> {
     fn drop(&mut self) {
@@ -1171,6 +1193,31 @@ impl<S: PdClient> Drop for TikvTxn<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `generateWriteConflictForLockedWithConflict`: no conflict, no
+    /// error; a fair-locking grant over a newer commit is `ErrWriteConflict`
+    /// at that commit, naming the key.
+    #[test]
+    fn a_lock_granted_with_conflict_is_go_s_write_conflict() {
+        let mut lock_ctx = tikv_client::kv::LockContext::new(10, 0, std::time::SystemTime::now());
+        let key = tidb_tablecodec::table_key::encode_row_key_with_handle(
+            7,
+            &tidb_tablecodec::table_key::RecordHandle::Int(3),
+        );
+        assert!(generate_write_conflict_for_locked_with_conflict(5, &lock_ctx, &[key.clone()]).is_ok());
+        lock_ctx.max_locked_with_conflict_ts = 42;
+        lock_ctx.insert_returned_value(
+            key.clone(),
+            tikv_client::kv::ReturnedValue { locked_with_conflict_ts: 42, ..Default::default() },
+        );
+        let error = generate_write_conflict_for_locked_with_conflict(5, &lock_ctx, &[key]).unwrap_err();
+        assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error.as_ref())));
+        assert_eq!(
+            error.to_string(),
+            "[kv:9007]Write conflict, txnStartTS=5, conflictStartTS=0, conflictCommitTS=42, \
+             key={tableID=7, handle=3} primary=<unknown>, reason=LockedWithConflict [try again later]"
+        );
+    }
 
     /// Go `tikvSnapshot`'s `derr.ToTiDBErr`: an exhausted backoff's
     /// sentinel reaches the client with its TiDB code.

@@ -252,15 +252,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         self.mem_buffer_driver().release(handle);
     }
 
-    /// Acquires pessimistic locks at statement time, as Go `KVTxn.LockKeys`
-    /// does for `SELECT ... FOR UPDATE` and for pessimistic DML.
-    pub fn lock_keys(&mut self, keys: &[Key]) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| {
-            transaction.lock_keys(keys.iter().map(|key| key.as_bytes().to_vec()))
-        })?;
-        Ok(())
-    }
-
     /// Runs client-go two-phase commit over the staged buffer. Returns the
     /// commit timestamp for a transaction that wrote anything.
     /// Go `txn.KVTxn.Commit(ctx)`.

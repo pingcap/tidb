@@ -118,13 +118,11 @@ fn restricted_pessimistic_statement_retries_obey_live_config() {
                 }
                 if calls <= conflicts {
                     Ok(LockKeysOutcome::RetryStatement {
-                        lock_error: tidb_store_driver_error::pessimistic_lock_error::locked_with_conflict_error(0, 1, b"k"),
-                        newly_locked: keys,
+                        lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
                     })
                 } else {
                     Ok(LockKeysOutcome::Locked {
                         for_update_ts: calls as u64 + 10,
-                        newly_locked: keys,
                     })
                 }
             },

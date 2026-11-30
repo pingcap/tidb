@@ -69,7 +69,7 @@ use tidb_kv::Key;
 
 use tidb_store_driver_error::pessimistic_lock_error::{
     go_error_to_sql_error, lock_error_action, lock_error_deadlock, lock_error_to_sql_error,
-    locked_with_conflict_error, write_conflict_sql_error, LockErrorAction, LockSqlError,
+    write_conflict_sql_error, LockErrorAction, LockSqlError,
     PessimisticStatementRetry,
 };
 
@@ -81,11 +81,6 @@ pub enum LockKeysOutcome {
     Locked {
         /// The statement timestamp the locks carry.
         for_update_ts: u64,
-        /// The keys THIS call newly locked (already-held keys excluded), so
-        /// the session can release exactly a failed statement's accumulation
-        /// -- Go `OnPessimisticStmtEnd(isSuccessful=false)` ->
-        /// `CancelFairLocking`.
-        newly_locked: Vec<Vec<u8>>,
     },
     /// The locks are HELD, but a newer committed version beat the statement
     /// (fair locking's `locked_with_conflict`, or a write conflict during
@@ -98,9 +93,6 @@ pub enum LockKeysOutcome {
         /// retryable deadlock. The statement's provider decides whether the
         /// statement retries (`OnStmtErrorForNextAction`).
         lock_error: LockSqlError,
-        /// The keys THIS call newly locked and RETAINED across the retry
-        /// (fair locking's whole point); see [`LockKeysOutcome::Locked`].
-        newly_locked: Vec<Vec<u8>>,
     },
     /// The statement fails with this error and its locks are released; the
     /// transaction stays open (Go's statement-scoped 1205/1213 family).
@@ -248,24 +240,8 @@ fn acquire_statement_locks<S: StoreClient>(
                 accumulate_lock_keys_detail(detail);
             }
             lock_values.current.extend(acquired.values);
-            if acquired.locked_with_conflict.is_empty() {
-                return LockKeysOutcome::Locked {
-                    for_update_ts: acquired.for_update_ts,
-                    newly_locked: acquired.keys,
-                };
-            }
-            lock_values.current.clear();
-            // Go `generateWriteConflictForLockedWithConflict`: the key with
-            // the latest conflicting commit names the write conflict.
-            let lock_error = acquired
-                .locked_with_conflict
-                .iter()
-                .max_by_key(|(_, ts)| *ts)
-                .map(|(key, ts)| locked_with_conflict_error(transaction.start_ts(), *ts, key))
-                .expect("a locked-with-conflict result names its keys");
-            LockKeysOutcome::RetryStatement {
-                lock_error,
-                newly_locked: acquired.keys,
+            LockKeysOutcome::Locked {
+                for_update_ts: acquired.for_update_ts,
             }
         }
         Err(error) => {
@@ -280,7 +256,7 @@ fn acquire_statement_locks<S: StoreClient>(
             match lock_error_action(error) {
                 LockErrorAction::RetryStatement => {
                     lock_values.current.clear();
-                    LockKeysOutcome::RetryStatement { lock_error: sql_error, newly_locked: Vec::new() }
+                    LockKeysOutcome::RetryStatement { lock_error: sql_error }
                 }
                 LockErrorAction::StatementError => LockKeysOutcome::StatementError(sql_error),
             }
@@ -1238,7 +1214,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             (None, SessionTransactionState::Finished) => Err(invalid_txn()),
             (None, _) => Ok(LockKeysOutcome::Locked {
                 for_update_ts: 0,
-                newly_locked: Vec::new(),
             }),
         }
     }
@@ -2531,7 +2506,6 @@ mod tests {
                 locked = keys.clone();
                 Ok(LockKeysOutcome::Locked {
                     for_update_ts: 2,
-                    newly_locked: keys,
                 })
             },
             || Ok(3),

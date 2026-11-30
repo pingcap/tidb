@@ -40,18 +40,6 @@ impl Default for LockWaitTime {
 pub struct AcquiredLocks {
     /// Statement timestamp every lock in this batch carries.
     pub for_update_ts: u64,
-    /// Exact encoded keys newly locked, in encoded-key order.
-    pub keys: Vec<Vec<u8>>,
-    /// Keys fair locking locked *despite* a conflict, with the commit
-    /// timestamp of the version that beat this statement.
-    ///
-    /// Non-empty only under [`crate::transaction::TikvTxn::set_fair_locking`].
-    /// Each entry says "the lock exists, but at this higher timestamp": the
-    /// statement's own result is stale and must be recomputed, while the lock
-    /// itself carries over to the retry. Go turns the same fact into
-    /// `ErrWriteConflict{reason: "LockedWithConflict"}` in
-    /// `pkg/store/driver/txn.generateWriteConflictForLockedWithConflict`.
-    pub locked_with_conflict: Vec<(Vec<u8>, u64)>,
     /// Row values TiKV returned with the locks — Go `LockCtx.Values`, filled
     /// when the request carried `return_values`
     /// (`pkg/executor/point_get.go:614 InitReturnValues(1)`; the response

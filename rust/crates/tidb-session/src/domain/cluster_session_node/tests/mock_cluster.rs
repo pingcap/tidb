@@ -353,7 +353,7 @@ impl ClusterSnapshot for MockSnapshot {
             .is_ok()
         {
             StatementLockFailure::Retry {
-                lock_error: tidb_store_driver_error::pessimistic_lock_error::locked_with_conflict_error(0, 1, b"k"),
+                lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
             }
         } else {
             return Ok(());
@@ -783,13 +783,11 @@ impl OpenClusterTransaction for MockSessionTransaction {
             .is_ok()
         {
             return Ok(LockKeysOutcome::RetryStatement {
-                lock_error: tidb_store_driver_error::pessimistic_lock_error::locked_with_conflict_error(0, 1, b"k"),
-                newly_locked: keys,
+                lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
             });
         }
         Ok(LockKeysOutcome::Locked {
             for_update_ts: self.start_ts,
-            newly_locked: keys,
         })
     }
 }

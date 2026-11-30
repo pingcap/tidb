@@ -102,6 +102,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `ExtractedErrors` (client-go returns `keyErrs[0]`). Step 3 waits for R2d:
   `TikvTxn::commit` and `commit_outcome_to_sql_error[_with_hint]` still
   serve meta_txn, autoid, the opener, domain and dxf.
+- [x] R2b-5 step 1a (2026-12-01): `TikvTxn::lock_keys(lock_ctx, keys)` is
+  Go `tikvTxn.LockKeys`: client-go's `LockKeys`, `extractKeyErr`, then
+  `generateWriteConflictForLockedWithConflict` as Go's `ErrWriteConflict`
+  terror (key named by `prettyWriteKey`, `primary=<unknown>`), which the
+  session classifies like any write conflict. `AcquiredLocks.keys` /
+  `.locked_with_conflict` and `LockKeysOutcome`'s `newly_locked` (read by
+  nothing but mocks) go, with `locked_with_conflict_error` and the
+  test-only driver `lock_keys` (tests lock through the real one with Go's
+  initial `LockCtx`).
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710

@@ -70,7 +70,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
             &call(),
         )
         .expect("an uncontended key is lockable");
-    assert_eq!(held.keys, vec![CONTENDED_KEY.to_vec()]);
+    assert!(holder.locked_keys().contains(&CONTENDED_KEY.to_vec()));
     println!(
         "pessimistic_lock_realtikv phase=held start_ts={} for_update_ts={}",
         holder.start_ts(),
@@ -167,7 +167,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
         )
         .expect("the released key is lockable by the waiter");
     assert_eq!(acquired.for_update_ts, statement_ts);
-    assert!(acquired.keys.contains(&CONTENDED_KEY.to_vec()));
+    assert!(waiter.locked_keys().contains(&CONTENDED_KEY.to_vec()));
 
     // Releasing without committing must leave nothing behind for the next run.
     waiter
@@ -235,19 +235,23 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
 
     // One key, fair locking armed: this is exactly the shape that goes out in
     // WakeUpModeForceLock.
-    let acquired = reader
+    // Go `tikvTxn.LockKeys`: the lock stands, and
+    // `generateWriteConflictForLockedWithConflict` reports it as a write
+    // conflict at the conflicting version's commit timestamp.
+    let error = reader
         .acquire_locks(
             &[FAIR_LOCK_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
-        .expect("fair locking takes the lock instead of reporting a write conflict");
-    assert_eq!(acquired.keys, vec![FAIR_LOCK_KEY.to_vec()]);
-    assert_eq!(
-        acquired.locked_with_conflict,
-        vec![(FAIR_LOCK_KEY.to_vec(), commit_ts)],
-        "TiKV must report the conflicting version's commit timestamp as the lock's own"
+        .expect_err("a locked-with-conflict grant is Go's write conflict");
+    let message = error.to_string();
+    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error.as_ref())), "{message}");
+    assert!(
+        message.contains(&format!("conflictCommitTS={commit_ts}")) && message.contains("reason=LockedWithConflict"),
+        "{message}"
     );
+    assert!(reader.locked_keys().contains(&FAIR_LOCK_KEY.to_vec()), "the lock stands");
     assert_eq!(
         reader.for_update_ts(),
         reader_for_update_ts,

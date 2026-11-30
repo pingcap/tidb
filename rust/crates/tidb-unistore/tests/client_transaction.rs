@@ -167,15 +167,24 @@ fn shared_engine_owns_pessimistic_locks_until_transaction_end() {
     let store = Store::new();
     let key = Key::from(b"a".to_vec());
     let mut writer = store.begin(true);
-    writer.lock_keys(&[key.clone()]).unwrap();
+    writer.lock_keys(
+        &mut tikv_client::kv::LockContext::new(writer.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &[key.clone()].map(|key| key.as_bytes().to_vec()),
+    ).unwrap();
     writer.set(key.clone(), b"committed".to_vec()).unwrap();
     writer.kv_commit().unwrap();
     assert_eq!(store.get(b"a"), Some(b"committed".to_vec()));
     let mut writer = store.begin(true);
-    writer.lock_keys(&[key.clone()]).unwrap();
+    writer.lock_keys(
+        &mut tikv_client::kv::LockContext::new(writer.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &[key.clone()].map(|key| key.as_bytes().to_vec()),
+    ).unwrap();
     writer.kv_rollback().unwrap();
     let mut next = store.begin(true);
-    next.lock_keys(&[key]).unwrap();
+    next.lock_keys(
+        &mut tikv_client::kv::LockContext::new(next.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &[key].map(|key| key.as_bytes().to_vec()),
+    ).unwrap();
     next.kv_rollback().unwrap();
 }
 
@@ -283,7 +292,10 @@ fn shared_engine_statement_cleanup_retains_ordinary_pessimistic_locks() {
     let store = Store::new();
     let mut txn = store.begin(true);
     let key = Key::from(b"a".to_vec());
-    txn.lock_keys(&[key.clone()]).unwrap();
+    txn.lock_keys(
+        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &[key.clone()].map(|key| key.as_bytes().to_vec()),
+    ).unwrap();
     let stage = txn.staging();
     txn.set(key.clone(), b"discarded".to_vec()).unwrap();
     txn.cleanup(stage);
@@ -298,7 +310,10 @@ fn shared_engine_fair_statement_cancel_keeps_prior_locks() {
     let mut txn = store.begin(true);
     let prior = Key::from(b"a".to_vec());
     let current = Key::from(b"b".to_vec());
-    txn.lock_keys(&[prior.clone()]).unwrap();
+    txn.lock_keys(
+        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &[prior.clone()].map(|key| key.as_bytes().to_vec()),
+    ).unwrap();
     txn.start_statement_locking();
     txn.lock_statement_keys(&[current], false, txn.start_ts(), -1, None)
         .unwrap();
@@ -422,8 +437,7 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
             &call,
         )
         .unwrap();
-    assert!(result.values.is_empty());
-    assert!(result.keys.is_empty());
+    assert!(result.values.is_empty(), "a held key returns no value");
     txn.rollback_statement_and_txn(&call).unwrap();
 }
 
