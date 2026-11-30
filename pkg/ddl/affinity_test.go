@@ -1987,7 +1987,7 @@ func TestAffinityPolicy(t *testing.T) {
 	require.Equal(t, []string{"", "", ""}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
 
 	// The table clause sets every group, and the value is case-insensitive.
-	tk.MustExec("alter table tp affinity_policy = 'FIXED'")
+	tk.MustExec("alter table tp algorithm=default affinity_policy = 'FIXED'")
 	tk.MustQuery("show warnings").Check(testkit.Rows())
 	require.Equal(t, []string{"fixed", "fixed", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
 	job := tk.MustQuery("admin show ddl jobs 1").Rows()[0]
@@ -1995,11 +1995,9 @@ func TestAffinityPolicy(t *testing.T) {
 	require.Equal(t, "synced", job[11])
 
 	// The partition clause sets one group, and repeating it changes nothing.
-	tk.MustExec("alter table tp partition p1 affinity_policy 'auto'")
+	tk.MustExec("alter table tp algorithm=instant partition p1 affinity_policy 'auto'")
 	tk.MustExec("alter table tp partition p1 affinity_policy 'auto'")
 	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
-	// PD stores the policy, so the table definition does not change.
-	tk.MustQuery("show create table tp").Check(showCreate)
 
 	// PD does not balance the group of a table with AFFINITY='table'.
 	tk.MustExec("alter table t affinity_policy = 'fixed'")
@@ -2021,8 +2019,10 @@ func TestAffinityPolicy(t *testing.T) {
 	tk.MustGetErrMsg("alter table t partition p0 affinity_policy = 'fixed'", "[ddl:8266]Can not set AFFINITY_POLICY on a partition of a table with AFFINITY='table'.")
 	tk.MustContainErrMsg("alter table tp partition p9 affinity_policy = 'fixed'", "Unknown partition 'p9'")
 	tk.MustContainErrMsg("alter table missing affinity_policy = 'fixed'", "doesn't exist")
-	tk.MustContainErrMsg("alter table tp add column b int affinity_policy = 'auto'", "Unsupported multi schema change for AFFINITY_POLICY")
+	tk.MustContainErrMsg("alter table tp add column b int affinity_policy = 'auto'", "AFFINITY_POLICY must be the only ALTER TABLE action")
+	tk.MustContainErrMsg("alter table tp lock=none partition p0 affinity_policy = 'auto'", "AFFINITY_POLICY must be the only ALTER TABLE action")
 	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+	tk.MustQuery("show create table tp").Check(showCreate)
 
 	// TRUNCATE PARTITION and TRUNCATE TABLE keep the policies.
 	oldIDs := affinityGroupIDsOf(t, dom, "tp")
