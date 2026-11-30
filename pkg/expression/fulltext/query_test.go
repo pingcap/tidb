@@ -530,3 +530,71 @@ func TestCompileBooleanQueryMultiTokenTerm(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, query.MatchesNothing(), "a required term that analyzes away can match nothing")
 }
+
+func TestCompiledQueryEstimationMetadata(t *testing.T) {
+	simple, err := CompileBooleanQuery("+tidb", standardConfigForTest())
+	require.NoError(t, err)
+	require.False(t, simple.MatchesNothing())
+	term, ok := simple.SelectivityTerm()
+	require.True(t, ok)
+	require.Equal(t, "tidb", term)
+
+	filtered, err := CompileBooleanQuery("+go", standardConfigForTest())
+	require.NoError(t, err)
+	require.True(t, filtered.MatchesNothing())
+	_, ok = filtered.SelectivityTerm()
+	require.False(t, ok)
+	require.Empty(t, filtered.PostingReads())
+
+	phrase, err := CompileBooleanQuery(`"tidb database"`, standardConfigForTest())
+	require.NoError(t, err)
+	_, ok = phrase.SelectivityTerm()
+	require.False(t, ok)
+
+	// A phrase holding a word the index omits reads the postings of its
+	// indexed words only; the omitted word is verified on the row.
+	verified, err := CompileBooleanQuery(`"tidb a database"`, standardConfigForTest())
+	require.NoError(t, err)
+	require.IsType(t, verifiedPhraseNode{}, verified.root.(groupNode).should[0])
+	require.Equal(t, []PostingRead{{Term: "tidb"}, {Term: "database"}}, verified.PostingReads())
+	require.False(t, verified.UsesPrefixPostings())
+
+	ngram, err := CompileBooleanQuery("tidb", ngramConfigForTest())
+	require.NoError(t, err)
+	_, ok = ngram.SelectivityTerm()
+	require.False(t, ok)
+}
+
+func TestQueryUsesPrefixPostings(t *testing.T) {
+	standard := standardConfigForTest()
+	ngram := ngramConfigForTest()
+	for _, tc := range []struct {
+		config AnalyzerConfig
+		search string
+		prefix bool
+	}{
+		{standard, "+distributed", false},
+		{standard, "+distributed -database", false},
+		{standard, `"distributed sql"`, false},
+		{standard, "distrib*", true},
+		{standard, "+distributed -datab*", true},
+		{standard, "+foo.bar*", true},
+		// An optional prefix beside a required term only ranks; its
+		// postings are read when nothing is required.
+		{standard, "+distributed datab*", false},
+		{standard, "distributed datab*", true},
+		// An NGRAM search at least as long as a gram is a phrase of exact
+		// grams, wildcard or not; only a wildcard shorter than a gram is a
+		// prefix of one.
+		{ngram, "ab", false},
+		{ngram, "abcd", false},
+		{ngram, "abc*", false},
+		{ngram, "a*", true},
+	} {
+		query, err := CompileBooleanQuery(tc.search, tc.config)
+		require.NoError(t, err, tc.search)
+		require.Equal(t, tc.prefix, query.UsesPrefixPostings(), tc.search)
+	}
+	var none *Query
+	require.False(t, none.UsesPrefixPostings())
+}

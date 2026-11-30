@@ -17,6 +17,7 @@ package fulltext
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -51,6 +52,23 @@ type AnalyzerConfig struct {
 	InnodbFtEnableStopword bool
 	Stopwords              []string
 	NgramTokenSize         int
+}
+
+// Equal reports whether two analyzer configurations analyze and match text
+// the same way. The collations are part of that: the MATCH column's collation
+// decides which tokens are equal, and collation_server which tokens are
+// stopwords. Stopword order does not affect analysis; DDL stores it sorted,
+// so an order-sensitive comparison also catches malformed or non-canonical
+// metadata.
+func (c AnalyzerConfig) Equal(other AnalyzerConfig) bool {
+	return c.ParserType == other.ParserType &&
+		c.Collation == other.Collation &&
+		c.StopwordCollation == other.StopwordCollation &&
+		c.InnodbFtMinTokenSize == other.InnodbFtMinTokenSize &&
+		c.InnodbFtMaxTokenSize == other.InnodbFtMaxTokenSize &&
+		c.InnodbFtEnableStopword == other.InnodbFtEnableStopword &&
+		c.NgramTokenSize == other.NgramTokenSize &&
+		slices.Equal(c.Stopwords, other.Stopwords)
 }
 
 // Analyzer analyzes text into fulltext tokens.
@@ -123,6 +141,14 @@ func AnalyzerConfigFromSessionVars(sessVars *variable.SessionVars, parserType mo
 	maxTokenSize, err := getFulltextIntSysVar(sessVars, vardef.InnodbFtMaxTokenSize)
 	if err != nil {
 		return AnalyzerConfig{}, err
+	}
+	// Setting either variable checks it against the other, but two concurrent
+	// updates, or updates between the two reads above, can still give a
+	// minimum above the maximum. The STANDARD analyzer would then drop every
+	// token and a search would silently match nothing, so the pair is refused.
+	if minTokenSize > maxTokenSize {
+		return AnalyzerConfig{}, fmt.Errorf("fulltext analyzer: %s (%d) is greater than %s (%d)",
+			vardef.InnodbFtMinTokenSize, minTokenSize, vardef.InnodbFtMaxTokenSize, maxTokenSize)
 	}
 	ngramTokenSize, err := getFulltextIntSysVar(sessVars, vardef.NgramTokenSize)
 	if err != nil {
