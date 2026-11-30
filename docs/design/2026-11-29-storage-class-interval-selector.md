@@ -78,7 +78,7 @@ New CREATE TABLE and ALTER TABLE ... ENGINE_ATTRIBUTE statements also reject a d
 
 The less_than time is the current UTC time minus the interval, **computed in the same way as a TTL expire time** (`ttl/cache.EvalExpireTime`): MySQL `DATE_SUB` calendar arithmetic, truncated to the second. Subtracting one month from `2024-03-31` gives `2024-02-29`. An interval whose result is not a valid date fails with `'less_than' interval is out of range`, for example `INTERVAL 3650001 DAY`.
 
-UTC is used on every node, so the result does not depend on the server or session time zone. A user in UTC+8 sees a partition cross the boundary at 08:00 local time.
+UTC is used on every node, so the result does not depend on the server or session time zone. For example, a DATE boundary is midnight UTC, so a user in UTC+8 sees it cross at 08:00 local time.
 
 The less_than time is converted into the key domain from the table above and rounded down in the same way the key function maps a row. For example, with `INTERVAL 1 DAY` at `2026-11-29 10:00:00` UTC, the less_than time is `2026-11-28 10:00:00`; on `TO_DAYS(col)` it becomes `TO_DAYS('2026-11-28')`, so a partition whose upper bound is `TO_DAYS('2026-11-28')` matches and the next one does not.
 
@@ -198,7 +198,7 @@ Matching 8192 `RANGE COLUMNS(DATE)` partitions against an interval rule takes ab
 - **Many tables crossing in one round.** Tables partitioned by day can all cross at 00:00 UTC. The round submits one job per table without a limit. The jobs share the general DDL worker pool, so user DDL submitted after them queues behind them. Each job is a short metadata change, and the TiKV conversion work is limited by the existing conversion controls.
 - **Long transactions.** With metadata lock, a job waits for transactions that use the old schema of its table. Jobs of other tables keep running on other workers.
 - **Clock.** The less_than time uses the local clock of the node that evaluates the rule, as TTL does: the DDL owner for ALTER and background jobs, the statement's node for CREATE TABLE and ADD or REORGANIZE PARTITION. A user DDL on a node whose clock is behind can move a partition near the boundary back to Standard; the next round moves it to IA again.
-- **Delay.** A partition can wait up to one period (default 24 hours) after it crosses the less_than time before its job is submitted, plus the time the job and the TiKV conversion take.
+- **Delay.** A partition can wait up to one period (default 24 hours) plus one check interval (one minute) after it crosses the less_than time before its job is submitted. A round that is still running when the period ends delays the next one, and the job and the TiKV conversion take extra time.
 - **Coarse partitions with a short interval.** A partition moves only when all of its rows are older than the less_than time. With monthly partitions and `INTERVAL 7 DAY`, the November partition moves around December 8.
 
 ## Investigation & Alternatives
