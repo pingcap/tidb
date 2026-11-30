@@ -758,7 +758,10 @@ func TestMaterializedViewOutOfPlaceCutoverFailureKeepsOldAffinityGroup(t *testin
 	require.NotNil(t, cutoverJob)
 	cutoverArgs, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(cutoverJob)
 	require.NoError(t, err)
-	require.Equal(t, []string{oldAffinityGroupID}, cutoverArgs.OldAffinityGroupIDs)
+	require.True(t, cutoverArgs.OldMViewHasAffinity)
+	resolved, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), store.GetCodec(), cutoverJob)
+	require.NoError(t, err)
+	require.Equal(t, []string{oldAffinityGroupID}, resolved)
 }
 
 func TestMaterializedViewShadowManualDrop(t *testing.T) {

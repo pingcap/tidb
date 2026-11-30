@@ -105,9 +105,6 @@ func DeleteGroups(ctx context.Context, ids []string) error {
 	if len(ids) == 0 || manager == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	return manager.DeleteAffinityGroups(ctx, ids)
 }
 
@@ -153,6 +150,14 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 		ctx = context.Background()
 	}
 	return manager.GetAffinityGroups(ctx, ids)
+}
+
+// GetAllGroups gets all affinity groups currently stored in PD.
+func GetAllGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+	if manager == nil {
+		return make(map[string]*pdhttp.AffinityGroupState), nil
+	}
+	return manager.GetAllAffinityGroups(ctx)
 }
 
 // IsUnsupportedError reports whether err carries a PD HTTP response status

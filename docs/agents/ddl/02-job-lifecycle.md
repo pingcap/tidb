@@ -80,10 +80,11 @@ Affinity groups follow two rules:
   `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
   `transitOneJobStep`. `DROP TABLE` (including materialized views and logs),
   `DROP DATABASE`, `TRUNCATE TABLE`, `TRUNCATE PARTITION`, and materialized view
-  out-of-place cutover record retired group IDs in `OldAffinityGroupIDs` on the
-  finished job arguments (bounded by job entry size) so they survive the GC
-  window, and `GCWorker.doGCAffinityGroups` deletes persisted IDs in PD after
-  the GC safe point.
+  out-of-place cutover defer deletion until `GCWorker.doGCAffinityGroups` runs
+  after the GC safe point (reconstructing retired group IDs from the finished
+  job's table/partition metadata or querying PD for `DROP DATABASE`), while
+  falling back to post-commit deletion in `transitOneJobStep` during rolling
+  upgrades until all TiDB servers advertise `gc_affinity_groups`.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

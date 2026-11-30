@@ -90,6 +90,7 @@ func (w *worker) cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx *jobContext, jo
 			)
 		}
 	}
+	cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 }
 
 func repairTableOrViewWithCheck(t *meta.Mutator, job *model.Job, schemaID int64, tbInfo *model.TableInfo) error {
@@ -229,7 +230,6 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 
 		// Keep affinity groups until delete-range GC so flashback/recover can retain
 		// the dropped table's affinity groups. doGCAffinityGroups removes them later.
-		oldAffinityGroupIDs := collectOldAffinityGroupIDsForGC(jobCtx.store.GetCodec(), tblInfo, nil)
 
 		// Clean up masking policies associated with the dropped table.
 		if err := w.dropMaskingPoliciesOnTable(jobCtx, tblInfo.ID); err != nil {
@@ -239,14 +239,11 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 		// Finish this job.
 		job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
 		startKey := tablecodec.EncodeTablePrefix(job.TableID)
-		dropArgs := &model.DropTableArgs{
+		job.FillFinishedArgs(&model.DropTableArgs{
 			StartKey:        startKey,
 			OldPartitionIDs: oldIDs,
 			OldRuleIDs:      ruleIDs,
-		}
-		job.FillFinishedArgs(dropArgs)
-		dropArgs.OldAffinityGroupIDs = boundOldAffinityGroupIDsForJob(job, oldAffinityGroupIDs)
-		job.FillFinishedArgs(dropArgs)
+		})
 	default:
 		return ver, errors.Trace(dbterror.ErrInvalidDDLState.GenWithStackByArgs("table", tblInfo.State))
 	}
@@ -938,15 +935,10 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 		return ver, errors.Trace(err)
 	}
 
-	oldAffinityGroupIDs := collectOldAffinityGroupIDsForGC(jobCtx.store.GetCodec(), oldTblInfo, nil)
-
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 	// see truncateTableByReassignPartitionIDs for why they might change.
 	args.OldPartitionIDs = oldPartitionIDs
 	args.NewPartitionIDs = newPartitionIDs
-	args.OldAffinityGroupIDs = nil
-	job.FillFinishedArgs(args)
-	args.OldAffinityGroupIDs = boundOldAffinityGroupIDsForJob(job, oldAffinityGroupIDs)
 	job.FillFinishedArgs(args)
 	return ver, nil
 }
@@ -2581,24 +2573,9 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 	if err := asyncNotifyEvent(jobCtx, notifier.NewMViewRefreshOutOfPlaceCutoverEvent(newMViewTblInfo, oldMViewTblInfo, newMLog, oldMLog), job, noSubJob, w.sess); err != nil {
 		return ver, errors.Trace(err)
 	}
-	oldAffinityGroupIDSet := make(map[string]struct{})
-	for _, retired := range []*model.TableInfo{oldMViewTblInfo, oldMLog} {
-		if retired == nil || retired.Affinity == nil {
-			continue
-		}
-		if _, affinityErr := collectTableAffinityGroupIDsCapped(jobCtx.store.GetCodec(), retired, oldAffinityGroupIDSet, maxPersistedAffinityGroupIDs); affinityErr != nil {
-			logutil.DDLLogger().Warn("failed to collect affinity group IDs for materialized view cutover GC",
-				zap.Error(affinityErr), zap.Int64("tableID", retired.ID))
-		}
-	}
-	args.OldMViewHasAffinity = oldMViewTblInfo != nil && oldMViewTblInfo.Affinity != nil
+	args.OldMViewHasAffinity = oldMViewTblInfo.Affinity != nil
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, newMViewTblInfo)
-	if len(oldAffinityGroupIDSet) > 0 {
-		args.OldAffinityGroupIDs = nil
-		job.FillArgs(args)
-		args.OldAffinityGroupIDs = boundOldAffinityGroupIDsForJob(job, sortedAffinityGroupIDs(oldAffinityGroupIDSet))
-		job.FillArgs(args)
-	} else if args.OldMViewHasAffinity {
+	if args.OldMViewHasAffinity {
 		job.FillArgs(args)
 	}
 	return ver, nil

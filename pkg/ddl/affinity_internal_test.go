@@ -16,7 +16,6 @@ package ddl
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"testing"
 
@@ -84,56 +83,7 @@ func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 	}
 }
 
-type recordingDelRangeWrapper struct {
-	batches int
-	params  []any
-}
-
-func (*recordingDelRangeWrapper) UpdateTSOForJob() error                { return nil }
-func (w *recordingDelRangeWrapper) PrepareParamsList(sz int)            { w.params = make([]any, 0, sz) }
-func (*recordingDelRangeWrapper) RewriteTableID(id int64) (int64, bool) { return id, true }
-func (w *recordingDelRangeWrapper) AppendParamsList(jobID, elemID int64, startKey, endKey string) {
-	w.params = append(w.params, jobID, elemID, startKey, endKey, uint64(100))
-}
-func (w *recordingDelRangeWrapper) ConsumeDeleteRange(_ context.Context, _ string) error {
-	w.batches++
-	return nil
-}
-
-func TestAddDelRangeJobInternalV1TruncatePartition(t *testing.T) {
-	job := &model.Job{
-		ID:      777,
-		Version: model.JobVersion1,
-		Type:    model.ActionTruncateTablePartition,
-		State:   model.JobStateDone,
-	}
-	job.FillFinishedArgs(&model.TruncateTableArgs{
-		OldPartitionIDs:        []int64{101, 102},
-		NewPartitionIDs:        []int64{201, 202},
-		AffinityGroupsPrepared: true,
-		OldAffinityGroupIDs:    []string{"_tidb_pt_100_p101", "_tidb_pt_100_p102"},
-	})
-	raw, err := job.Encode(true)
-	require.NoError(t, err)
-
-	decoded := &model.Job{}
-	require.NoError(t, decoded.Decode(raw))
-
-	// Both GetTruncateTableArgs and AddDelRangeJobInternal must decode the V1
-	// finished payload cleanly and register the delete-range batch for both old partitions.
-	trArgs, err := model.GetTruncateTableArgs(decoded)
-	require.NoError(t, err)
-	require.Equal(t, []int64{101, 102}, trArgs.OldPartitionIDs)
-	require.True(t, trArgs.AffinityGroupsPrepared)
-	require.Equal(t, []string{"_tidb_pt_100_p101", "_tidb_pt_100_p102"}, trArgs.OldAffinityGroupIDs)
-
-	wrapper := &recordingDelRangeWrapper{}
-	require.NoError(t, AddDelRangeJobInternal(context.Background(), wrapper, decoded))
-	require.Equal(t, 1, wrapper.batches)
-	require.Len(t, wrapper.params, 2*5)
-}
-
-func TestBoundOldAffinityGroupIDsLargeDropSchema(t *testing.T) {
+func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 	const (
 		tables     = 1024
 		partitions = 256
@@ -141,19 +91,33 @@ func TestBoundOldAffinityGroupIDsLargeDropSchema(t *testing.T) {
 		sixMiB     = 6 * 1024 * 1024
 	)
 	allDroppedTableIDs := make([]int64, 0, totalIDs)
-	allGroupIDs := make([]string, 0, tables*partitions)
+	expectedGroups := make([]string, 0, tables*partitions)
+	seedGroups := make(map[string][]pdhttp.AffinityGroupKeyRange, 64)
+	var codec tikv.Codec
 	nextID := int64(10000)
-	for range tables {
+	for i := range tables {
 		tid := nextID
 		nextID++
 		allDroppedTableIDs = append(allDroppedTableIDs, tid)
-		for range partitions {
+		for j := range partitions {
 			pid := nextID
 			nextID++
 			allDroppedTableIDs = append(allDroppedTableIDs, pid)
-			allGroupIDs = append(allGroupIDs, fmt.Sprintf("_tidb_pt_%d_p%d", tid, pid))
+			// Seed a representative subset across tables to verify exact
+			// namespace-scoped reconstruction without allocating 262k mock ranges.
+			if i%64 == 0 && j < 4 {
+				gid := GetPartitionAffinityGroupID(codec, tid, pid)
+				expectedGroups = append(expectedGroups, gid)
+				seedGroups[gid] = []pdhttp.AffinityGroupKeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}
+			}
 		}
 	}
+	// Seed an unrelated live table's group to ensure it is not matched.
+	unrelatedGroup := GetTableAffinityGroupID(codec, 99999999)
+	seedGroups[unrelatedGroup] = []pdhttp.AffinityGroupKeyRange{{StartKey: []byte("c"), EndKey: []byte("d")}}
+	affinity.InitManager(nil)
+	t.Cleanup(func() { affinity.InitManager(nil) })
+	require.NoError(t, affinity.CreateGroupsIfNotExists(context.Background(), seedGroups))
 
 	for _, ver := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
 		job := &model.Job{
@@ -164,15 +128,13 @@ func TestBoundOldAffinityGroupIDsLargeDropSchema(t *testing.T) {
 			SchemaName: "db_large_aff",
 			State:      model.JobStateDone,
 		}
-		args := &model.DropSchemaArgs{AllDroppedTableIDs: allDroppedTableIDs}
-		job.FillFinishedArgs(args)
-		args.OldAffinityGroupIDs = boundOldAffinityGroupIDsForJob(job, allGroupIDs)
-		job.FillFinishedArgs(args)
+		job.FillFinishedArgs(&model.DropSchemaArgs{
+			AllDroppedTableIDs: allDroppedTableIDs,
+			HasAffinityTables:  true,
+		})
 
 		encoded, err := job.Encode(true)
 		require.NoError(t, err)
-		require.NotEmpty(t, args.OldAffinityGroupIDs)
-		require.Less(t, len(args.OldAffinityGroupIDs), len(allGroupIDs))
 		require.Less(t, len(encoded), 3*1024*1024, "version=%v encoded job (%d bytes) must stay well below 6 MiB (%d)", ver, len(encoded), sixMiB)
 
 		var decoded model.Job
@@ -180,6 +142,11 @@ func TestBoundOldAffinityGroupIDsLargeDropSchema(t *testing.T) {
 		decodedArgs, err := model.GetFinishedDropSchemaArgs(&decoded)
 		require.NoError(t, err)
 		require.Len(t, decodedArgs.AllDroppedTableIDs, totalIDs)
-		require.Equal(t, args.OldAffinityGroupIDs, decodedArgs.OldAffinityGroupIDs)
+		require.True(t, decodedArgs.HasAffinityTables)
+
+		resolved, err := ResolveRetiredAffinityGroupIDs(context.Background(), codec, &decoded)
+		require.NoError(t, err)
+		require.ElementsMatch(t, expectedGroups, resolved)
+		require.NotContains(t, resolved, unrelatedGroup)
 	}
 }

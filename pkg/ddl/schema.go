@@ -489,31 +489,20 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	case model.StateDeleteOnly:
 		dbInfo.State = model.StateNone
 		var (
-			miniTables              []*notifier.MiniTableInfoForSchemaEvent
-			mviewIDs                []int64
-			mlogIDs                 []int64
-			allDroppedTableIDs      []int64
-			truncatedAffinityGroups bool
+			miniTables         []*notifier.MiniTableInfoForSchemaEvent
+			mviewIDs           []int64
+			mlogIDs            []int64
+			allDroppedTableIDs []int64
+			hasAffinityTables  bool
 		)
-		affinityGroupIDs := make(map[string]struct{})
 		allDroppedTableIDs = make([]int64, 0)
-		codec := jobCtx.store.GetCodec()
 		err = metaMut.IterTables(job.SchemaID, func(tblInfo *model.TableInfo) error {
 			if err := jobCtx.stepCtx.Err(); err != nil {
 				return err
 			}
 			miniTables = append(miniTables, notifier.NewMiniTableInfoForSchemaEvent(tblInfo))
 			if tblInfo.Affinity != nil {
-				truncated, affinityErr := collectTableAffinityGroupIDsCapped(codec, tblInfo, affinityGroupIDs, maxPersistedAffinityGroupIDs)
-				if truncated {
-					truncatedAffinityGroups = true
-				}
-				if affinityErr != nil {
-					logutil.DDLLogger().Warn("failed to collect affinity group IDs for table in drop database, continuing with other tables",
-						zap.Error(affinityErr),
-						zap.Int64("databaseID", dbInfo.ID),
-						zap.Int64("tableID", tblInfo.ID))
-				}
+				hasAffinityTables = true
 			}
 			if tblInfo.MaterializedView != nil {
 				mviewIDs = append(mviewIDs, tblInfo.ID)
@@ -580,21 +569,10 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		}
 		// Finish this job.
 		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, dbInfo)
-		dropSchemaArgs := &model.DropSchemaArgs{
+		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
-		}
-		job.FillFinishedArgs(dropSchemaArgs)
-		candidates := sortedAffinityGroupIDs(affinityGroupIDs)
-		bounded := boundOldAffinityGroupIDsForJob(job, candidates)
-		if truncatedAffinityGroups || len(bounded) < len(candidates) {
-			logutil.DDLLogger().Info("truncated persisted old affinity group IDs in drop schema job args",
-				zap.Int64("jobID", job.ID),
-				zap.Int64("databaseID", dbInfo.ID),
-				zap.Int("persistedCount", len(bounded)),
-				zap.Int("collectedCount", len(candidates)))
-		}
-		dropSchemaArgs.OldAffinityGroupIDs = bounded
-		job.FillFinishedArgs(dropSchemaArgs)
+			HasAffinityTables:  hasAffinityTables,
+		})
 	default:
 		// We can't enter here.
 		return ver, errors.Trace(errors.Errorf("invalid db state %v", dbInfo.State))

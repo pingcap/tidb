@@ -2869,10 +2869,6 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 
 		// Keep old partition affinity groups until delete-range GC removes them
 		// after the GC safe point, so flashback/recover can retain them.
-		var oldAffinityGroupIDs []string
-		if tblInfo.Affinity != nil && tblInfo.Affinity.Level == ast.TableAffinityLevelPartition && len(oldDefinitions) > 0 {
-			oldAffinityGroupIDs = collectOldAffinityGroupIDsForGC(jobCtx.store.GetCodec(), tblInfo, oldDefinitions)
-		}
 
 		failpoint.Inject("truncatePartFail3", func(val failpoint.Value) {
 			if val.(bool) {
@@ -2904,12 +2900,9 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		// Finish this job.
 		job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
 		// A delete-range task will be enqueued when this DDL job finishes.
-		truncArgs := &model.TruncateTableArgs{
+		job.FillFinishedArgs(&model.TruncateTableArgs{
 			OldPartitionIDs: droppedIDs,
-		}
-		job.FillFinishedArgs(truncArgs)
-		truncArgs.OldAffinityGroupIDs = boundOldAffinityGroupIDsForJob(job, oldAffinityGroupIDs)
-		job.FillFinishedArgs(truncArgs)
+		})
 	default:
 		return ver, dbterror.ErrInvalidDDLState.GenWithStackByArgs("partition", job.SchemaState)
 	}

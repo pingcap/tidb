@@ -782,6 +782,11 @@ func (w *worker) transitOneJobStep(
 				w.cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx, job)
 			case model.ActionAlterTableAffinity:
 				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
+			case model.ActionDropSchema,
+				model.ActionDropTable, model.ActionDropMaterializedView,
+				model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow,
+				model.ActionTruncateTable, model.ActionTruncateTablePartition:
+				cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 			}
 			job.State = model.JobStateSynced
 		}

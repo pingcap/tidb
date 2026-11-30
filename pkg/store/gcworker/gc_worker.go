@@ -1943,8 +1943,6 @@ func (w *GCWorker) doGCLabelRules(dr util.DelRangeTask) (err error) {
 	return
 }
 
-const maxGCAffinityGroupBatchSize = 100
-
 type gcAffinityJobState struct {
 	mu    sync.Mutex
 	tried bool
@@ -1965,9 +1963,6 @@ func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session
 			state.tried = true
 			state.err = retErr
 		}()
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	var historyJob *model.Job
@@ -2001,61 +1996,30 @@ func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session
 		}
 	}
 
-	var groupIDs []string
-	switch historyJob.Type {
-	case model.ActionDropTable, model.ActionDropMaterializedView,
-		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
-		args, err := model.GetFinishedDropTableArgs(historyJob)
-		if err != nil {
-			return errors.Trace(err)
+	groupIDs, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, w.store.GetCodec(), historyJob)
+	if err != nil {
+		if affinity.IsUnsupportedError(err) {
+			logutil.Logger(ctx).Info("skip gc affinity groups because PD does not support affinity API",
+				zap.String("category", "gc worker"),
+				zap.Int64("jobID", dr.JobID),
+				zap.Error(err))
+			return nil
 		}
-		groupIDs = args.OldAffinityGroupIDs
-	case model.ActionDropSchema:
-		args, err := model.GetFinishedDropSchemaArgs(historyJob)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		groupIDs = args.OldAffinityGroupIDs
-	case model.ActionTruncateTable, model.ActionTruncateTablePartition:
-		args, err := model.GetFinishedTruncateTableArgs(historyJob)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		groupIDs = args.OldAffinityGroupIDs
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		if !historyJob.IsCancelled() && !historyJob.IsRollbackDone() && !historyJob.IsRollingback() {
-			args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(historyJob)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			groupIDs = args.OldAffinityGroupIDs
-			if len(groupIDs) == 0 && args.OldMViewHasAffinity && args.OldMViewID != 0 {
-				// Jobs committed by #73720 before GC-based affinity cleanup only record
-				// OldMViewHasAffinity (V1 slot 12) without OldAffinityGroupIDs. Derive
-				// the retired MV group ID in the current keyspace so GC retries cleanup.
-				groupIDs = []string{ddl.GetTableAffinityGroupID(w.store.GetCodec(), args.OldMViewID)}
-			}
-		}
+		return errors.Trace(err)
 	}
-
 	if len(groupIDs) == 0 {
 		return nil
 	}
-
-	for i := 0; i < len(groupIDs); i += maxGCAffinityGroupBatchSize {
-		end := min(i+maxGCAffinityGroupBatchSize, len(groupIDs))
-		if err := affinity.DeleteGroups(ctx, groupIDs[i:end]); err != nil {
-			if affinity.IsUnsupportedError(err) {
-				logutil.Logger(ctx).Info("skip gc affinity groups because PD does not support affinity API",
-					zap.String("category", "gc worker"),
-					zap.Int64("jobID", dr.JobID),
-					zap.Error(err))
-				return nil
-			}
-			return errors.Trace(err)
+	if err := affinity.DeleteGroups(ctx, groupIDs); err != nil {
+		if affinity.IsUnsupportedError(err) {
+			logutil.Logger(ctx).Info("skip gc affinity groups because PD does not support affinity API",
+				zap.String("category", "gc worker"),
+				zap.Int64("jobID", dr.JobID),
+				zap.Error(err))
+			return nil
 		}
+		return errors.Trace(err)
 	}
-
 	return nil
 }
 
