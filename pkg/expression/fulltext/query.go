@@ -124,8 +124,8 @@ func (q *Query) PostingReads() []PostingRead {
 }
 
 // appendPostingReads mirrors openPostingStream: a group reads its required
-// children, or its optional ones when it has none required, and its
-// prohibited children. A verified phrase reads the postings of its indexed
+// children, or its optional ones when it has none required, and the
+// prohibited children it can subtract (see subtractable). A verified phrase reads the postings of its indexed
 // tokens; the words the index omits are checked on the row afterwards.
 func appendPostingReads(reads []PostingRead, node queryNode) []PostingRead {
 	switch n := node.(type) {
@@ -156,7 +156,7 @@ func appendPostingReads(reads []PostingRead, node queryNode) []PostingRead {
 		for _, child := range positive {
 			reads = appendPostingReads(reads, child)
 		}
-		for _, child := range n.mustNot {
+		for _, child := range subtractable(n.mustNot) {
 			reads = appendPostingReads(reads, child)
 		}
 		return reads

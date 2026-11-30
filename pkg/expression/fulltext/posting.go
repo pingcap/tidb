@@ -166,11 +166,51 @@ func openPostingStream(node queryNode, src PostingSource) (postingStream, error)
 		return openPrefixStream(n.prefix, src)
 	case phraseNode:
 		return openPhraseStream(n, src)
+	case verifiedPhraseNode:
+		// The index holds only the phrase's indexed words. Their rows are the
+		// candidates; the MATCH kept above the index read checks the phrase
+		// against the text, as InnoDB checks its candidates.
+		return openPostingStream(n.anchor, src)
+	case neverNode:
+		return emptyStream{}, nil
 	case groupNode:
 		return openGroupStream(n, src)
 	default:
 		return nil, errors.Errorf("unsupported fulltext query node %T", node)
 	}
+}
+
+// postingsExact reports whether the postings of node are exactly the rows it
+// matches. A phrase checked against the text yields a superset, which is
+// sound wherever rows are added but not where they are removed.
+func postingsExact(node queryNode) bool {
+	switch n := node.(type) {
+	case verifiedPhraseNode:
+		return false
+	case groupNode:
+		for _, children := range [][]queryNode{n.must, n.should, n.mustNot} {
+			for _, child := range children {
+				if !postingsExact(child) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// subtractable returns the excluded children whose postings can be
+// subtracted from a group's rows. Subtracting a superset would remove rows
+// the query matches, so an inexact child is left to the MATCH above the
+// index read, and the group yields a superset of its rows.
+func subtractable(mustNot []queryNode) []queryNode {
+	exact := mustNot[:0:0]
+	for _, child := range mustNot {
+		if postingsExact(child) {
+			exact = append(exact, child)
+		}
+	}
+	return exact
 }
 
 func openChildren(nodes []queryNode, src PostingSource) ([]postingStream, error) {
@@ -719,7 +759,8 @@ func openGroupStream(n groupNode, src PostingSource) (postingStream, error) {
 	default:
 		return emptyStream{}, nil
 	}
-	if len(n.mustNot) == 0 {
+	mustNot := subtractable(n.mustNot)
+	if len(mustNot) == 0 {
 		return positive, nil
 	}
 	opened := false
@@ -728,7 +769,7 @@ func openGroupStream(n groupNode, src PostingSource) (postingStream, error) {
 			_ = positive.close()
 		}
 	}()
-	streams, err := openChildren(n.mustNot, src)
+	streams, err := openChildren(mustNot, src)
 	if err != nil {
 		return nil, err
 	}
@@ -817,7 +858,7 @@ func (q *Query) RowsFromPostings() bool {
 
 func containsPhrase(node queryNode) bool {
 	switch n := node.(type) {
-	case phraseNode:
+	case phraseNode, verifiedPhraseNode:
 		return true
 	case groupNode:
 		for _, children := range [][]queryNode{n.must, n.should, n.mustNot} {
@@ -859,6 +900,8 @@ func (e postingEstimator) rows(node queryNode) float64 {
 		// independence would have them, and every row with the word
 		// holds each of them: the rarest one bounds it closely.
 		return slices.Min(lists)
+	case verifiedPhraseNode:
+		return e.rows(n.anchor)
 	case groupNode:
 		var positive float64
 		switch {
@@ -869,8 +912,8 @@ func (e postingEstimator) rows(node queryNode) float64 {
 		default:
 			return 0
 		}
-		if len(n.mustNot) > 0 && e.model.Rows > 0 {
-			negative := e.union(e.childRows(n.mustNot))
+		if mustNot := subtractable(n.mustNot); len(mustNot) > 0 && e.model.Rows > 0 {
+			negative := e.union(e.childRows(mustNot))
 			positive *= max(0, 1-negative/e.model.Rows)
 		}
 		return positive
@@ -942,6 +985,8 @@ func (e postingEstimator) cost(node queryNode, seeks float64) PostingCost {
 			cost.add(e.termCost(token, driver))
 		}
 		return cost
+	case verifiedPhraseNode:
+		return e.cost(n.anchor, seeks)
 	case groupNode:
 		var cost PostingCost
 		var positive float64
@@ -967,7 +1012,7 @@ func (e postingEstimator) cost(node queryNode, seeks float64) PostingCost {
 		default:
 			return PostingCost{}
 		}
-		for _, child := range n.mustNot {
+		for _, child := range subtractable(n.mustNot) {
 			cost.add(e.cost(child, positive))
 		}
 		return cost
