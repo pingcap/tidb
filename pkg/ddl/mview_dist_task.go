@@ -193,8 +193,9 @@ func (w *worker) stopMViewDistTask(ctx context.Context, job *model.Job) error {
 			if err != nil {
 				return err
 			}
-			defer w.sessPool.Put(sctx)
-			return errors.Trace(importer.CancelJob(ctx, sctx.GetSQLExecutor(), args.ImportJobID))
+			err = importer.CancelJob(ctx, sctx.GetSQLExecutor(), args.ImportJobID)
+			w.sessPool.Put(sctx)
+			return errors.Trace(err)
 		}
 		if err != nil {
 			return err
