@@ -71,7 +71,7 @@ Intervals are supported on these single-column RANGE partition keys:
 | `RANGE(YEAR(col))` | year |
 | `RANGE(UNIX_TIMESTAMP(col))` | Unix seconds |
 
-These key functions only increase as time increases, so "upper boundary at or before the converted value" means "all rows are older than the less_than time". Other expressions, such as `MONTH(col)` or `YEAR(col)*100+MONTH(col)`, are not monotonic in time and are rejected with `ErrStorageClassInvalidSpec`. TIMESTAMP columns can only use `UNIX_TIMESTAMP`. TiDB does not allow TIMESTAMP in RANGE COLUMNS or in other partition functions.
+These key functions only increase as time increases, so "upper boundary at or before the converted value" means "all rows are older than the less_than time". Other expressions, such as `MONTH(col)` or `YEAR(col)*100+MONTH(col)`, are not monotonic in time and are rejected with `ErrStorageClassInvalidSpec`. TIMESTAMP columns can only use `UNIX_TIMESTAMP`. A nonpartitioned table ignores partition selectors, intervals included, as it does for literal ones, so `SHOW CREATE TABLE` after `REMOVE PARTITIONING` can be replayed. TiDB does not allow TIMESTAMP in RANGE COLUMNS or in other partition functions.
 
 New CREATE TABLE and ALTER TABLE ... ENGINE_ATTRIBUTE statements also reject a date literal in `less_than` on an integer RANGE key, such as `"less_than":"2023-02-01"` on `RANGE(TO_DAYS(dt))`. The partition comparison evaluates such a literal as arithmetic (2023 - 2 - 1 = 2020), so the rule would match no partition. Dates written with `-`, `/`, or `.` separators, quoted or not, with or without a time part, are rejected. CREATE TABLE ... LIKE copies the rule without checking it again, so a table copied from an old table with such a rule keeps it.
 
