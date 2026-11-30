@@ -329,38 +329,8 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     }
 }
 
-/// Commit-outcome parity with the coordinator facade.
-///
-/// This is the seam consumers branch on: every caller of the previous
-/// coordinator matched on [`OptimisticCommitOutcome`], so the engine's simpler
-/// result is mapped back onto exactly those four terminal states.
+/// Staging source mutations into the transaction's buffer.
 impl<PdC: PdClient> TikvTxn<PdC> {
-    /// Stages one source mutation set and runs two-phase commit, reporting the
-    /// terminal outcome in the coordinator facade's vocabulary.
-    ///
-    /// The kind-to-op/assertion mapping is the source's own
-    /// (`BufferMutation::to_proto`), expressed here as buffer state because
-    /// the engine reads its mutations off the staged buffer the way client-go's
-    /// `initKeysAndMutations` does: a presume-key-not-exists flag makes the
-    /// mutation an `Op_Insert`, and the assertion rides along per key.
-    pub fn commit_mutations(
-        &mut self,
-        mutations: Vec<tidb_kv::transaction::BufferMutation>,
-    ) -> Result<tidb_kv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
-        let mutation_count = mutations.len();
-        let primary_key = mutations
-            .iter()
-            .map(|mutation| mutation.key().to_vec())
-            .min()
-            .unwrap_or_default();
-
-        for mutation in mutations {
-            self.stage_mutation(&mutation)?;
-        }
-
-        Ok(self.finish_commit(primary_key, mutation_count))
-    }
-
     /// Stages one source mutation with its op and assertion, the way client-go's
     /// `initKeysAndMutations` reads them back off the memdb at commit.
     pub fn stage_mutation(
@@ -393,84 +363,9 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         Ok(())
     }
 
-    /// Commits whatever the transaction's statements have already staged.
-    ///
-    /// This is the multi-statement shape: statements stage into the buffer as
-    /// they run, and the commit has no separate mutation set to hand over --
-    /// client-go's `KVTxn.Commit` reads its mutations off the memdb the same
-    /// way. The receipt's primary is the buffer's smallest key, which is the
-    /// primary the engine pins.
-    pub fn commit_staged(
-        &mut self,
-    ) -> Result<tidb_kv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
-        let (mutation_count, primary_key) = self.staged_stats_with_primary();
-        Ok(self.finish_commit(primary_key, mutation_count))
-    }
 
-    fn finish_commit(
-        &mut self,
-        primary_key: Vec<u8>,
-        mutation_count: usize,
-    ) -> tidb_kv::transaction::OptimisticCommitOutcome {
-        use tidb_kv::transaction::{
-            CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt,
-            RolledBackTransaction, TransactionCause, UndeterminedTransaction,
-        };
-
-        // The physical publication telemetry the previous receipt carried
-        // (per-batch publications, observed region epochs) is now the engine's
-        // own internal accounting and is not exposed; consumers read the
-        // commit timestamp and the terminal state, which are.
-        let mut receipt =
-            OptimisticTransactionReceipt::new(0, self.start_ts, primary_key, mutation_count);
-
-        match self.kv_commit() {
-            Ok(commit_ts) => {
-                receipt.commit_ts = commit_ts.unwrap_or_default();
-                OptimisticCommitOutcome::Committed(CommittedTransaction {
-                    receipt,
-                    secondary_failures: Vec::new(),
-                })
-            }
-            Err(error) => {
-                if is_undetermined(&error) {
-                    // The primary was published and its result is unknown:
-                    // retrying an ambiguously committed write is a correctness
-                    // bug, so this stays its own terminal state.
-                    return OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-                        receipt,
-                        cause: TransactionCause::Transport {
-                            detail: error.to_string(),
-                        },
-                    });
-                }
-                // Every other failure is definitive. The client schedules its
-                // own cleanup on the store context, as Go does.
-                let mut cause = classify_cause(&error);
-                // Go `extractKeyExistsErr` reads the duplicated key's staged
-                // value from the transaction's MemDB, which outlives the
-                // failed commit there; here the commit's owner drops it next.
-                if let TransactionCause::AlreadyExists { key, value, .. } = &mut cause {
-                    if value.is_empty() {
-                        *value = crate::cluster_storage::select_staged_value(
-                            self.kv_txn.get_mem_buffer(),
-                            key,
-                        );
-                    }
-                }
-                OptimisticCommitOutcome::RolledBack(RolledBackTransaction { receipt, cause })
-            }
-        }
-    }
 }
 
-/// Whether the engine reported an ambiguous commit result.
-fn is_undetermined(error: &TikvTransactionError) -> bool {
-    matches!(
-        error,
-        TikvTransactionError::Client(tikv_client::Error::UndeterminedError(_))
-    )
-}
 
 /// The Go error an engine failure is. client-go's backoffer returns the
 /// longest-slept config's sentinel; for a PD region lookup that is

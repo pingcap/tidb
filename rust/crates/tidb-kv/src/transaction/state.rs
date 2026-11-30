@@ -139,24 +139,6 @@ impl std::fmt::Display for TransactionCause {
     }
 }
 
-/// One secondary key batch not confirmed committed synchronously.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SecondaryCommitFailure {
-    /// Exact encoded secondary keys whose commit was not confirmed.
-    pub keys: Vec<Vec<u8>>,
-    /// Typed failure identity.
-    pub cause: TransactionCause,
-}
-
-/// One rollback batch whose exact keys were not confirmed cleaned.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CleanupBatchFailure {
-    /// Exact possibly-prewritten keys still outstanding.
-    pub keys: Vec<Vec<u8>>,
-    /// Typed cleanup failure.
-    pub cause: TransactionCause,
-}
-
 /// Truthful terminal classification at the normal-2PC publication boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OptimisticTransactionState {
@@ -213,81 +195,6 @@ impl OptimisticTransactionReceipt {
     }
 }
 
-/// A confirmed primary commit with synchronous secondary attempts complete.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CommittedTransaction {
-    /// Complete physical receipt.
-    pub receipt: OptimisticTransactionReceipt,
-    /// Failures from secondary commits. The primary remains committed.
-    pub secondary_failures: Vec<SecondaryCommitFailure>,
-}
-
-/// A definitive non-commit. The client owns detached cleanup of prewrites.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RolledBackTransaction {
-    /// Complete physical receipt.
-    pub receipt: OptimisticTransactionReceipt,
-    /// Original failure that triggered rollback.
-    pub cause: TransactionCause,
-}
-
-/// A definitive non-commit followed by incomplete cleanup.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CleanupFailedTransaction {
-    /// Partial physical receipt.
-    pub receipt: OptimisticTransactionReceipt,
-    /// Original failure that triggered rollback.
-    pub cause: TransactionCause,
-    /// Exact cleanup failures observed synchronously.
-    pub cleanup_failures: Vec<CleanupBatchFailure>,
-}
-
-/// A published primary whose response was lost or otherwise ambiguous.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UndeterminedTransaction {
-    /// Partial physical receipt including the primary publication identity.
-    pub receipt: OptimisticTransactionReceipt,
-    /// Ambiguous transport/completion failure.
-    pub cause: TransactionCause,
-}
-
-/// Terminal outcome returned by a consuming write commit.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OptimisticCommitOutcome {
-    /// Primary confirmed committed; secondary failures cannot change that fact.
-    Committed(CommittedTransaction),
-    /// No primary attempt may have committed. Client cleanup runs independently.
-    RolledBack(RolledBackTransaction),
-    /// Every published primary attempt was definitively rejected, but cleanup was incomplete.
-    CleanupFailed(CleanupFailedTransaction),
-    /// Primary was published and the result is not safe to retry.
-    Undetermined(UndeterminedTransaction),
-}
-
-impl OptimisticCommitOutcome {
-    /// Truthful terminal classification.
-    #[must_use]
-    pub const fn state(&self) -> OptimisticTransactionState {
-        match self {
-            Self::Committed(_) => OptimisticTransactionState::Committed,
-            Self::RolledBack(_) => OptimisticTransactionState::RolledBack,
-            Self::CleanupFailed(_) => OptimisticTransactionState::CleanupFailed,
-            Self::Undetermined(_) => OptimisticTransactionState::Undetermined,
-        }
-    }
-
-    /// Physical transaction receipt for this exact outcome.
-    #[must_use]
-    pub const fn receipt(&self) -> &OptimisticTransactionReceipt {
-        match self {
-            Self::Committed(outcome) => &outcome.receipt,
-            Self::RolledBack(outcome) => &outcome.receipt,
-            Self::CleanupFailed(outcome) => &outcome.receipt,
-            Self::Undetermined(outcome) => &outcome.receipt,
-        }
-    }
-}
-
 /// Explicit zero-write completion for missing or unchanged point UPDATE.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadOnlyTransaction {
@@ -297,49 +204,4 @@ pub struct ReadOnlyTransaction {
     pub start_ts: u64,
     /// No Prewrite, Commit, or BatchRollback was published.
     pub state: OptimisticTransactionState,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_states_do_not_conflate_cleanup_or_publication_ambiguity() {
-        let receipt = OptimisticTransactionReceipt::new(9, 7, b"p".to_vec(), 2);
-        let rolled_back = OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-            receipt: receipt.clone(),
-            cause: TransactionCause::WriteConflict {
-                detail: "conflict".to_owned(),
-                args: None,
-            },
-        });
-        let cleanup_failed = OptimisticCommitOutcome::CleanupFailed(CleanupFailedTransaction {
-            receipt: receipt.clone(),
-            cause: TransactionCause::WriteConflict {
-                detail: "conflict".to_owned(),
-                args: None,
-            },
-            cleanup_failures: vec![CleanupBatchFailure {
-                keys: vec![b"p".to_vec()],
-                cause: TransactionCause::Transport {
-                    detail: "rollback timeout".to_owned(),
-                },
-            }],
-        });
-        let undetermined = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-            receipt,
-            cause: TransactionCause::Transport {
-                detail: "primary response lost".to_owned(),
-            },
-        });
-        assert_eq!(rolled_back.state(), OptimisticTransactionState::RolledBack);
-        assert_eq!(
-            cleanup_failed.state(),
-            OptimisticTransactionState::CleanupFailed
-        );
-        assert_eq!(
-            undetermined.state(),
-            OptimisticTransactionState::Undetermined
-        );
-    }
 }

@@ -13,8 +13,7 @@ use super::super::*;
 use super::node_fixture::*;
 use std::sync::atomic::Ordering;
 use tidb_datatype::Datum;
-use tidb_store_driver_error::pessimistic_lock_error::{commit_outcome_to_sql_error, ERR_WRITE_CONFLICT};
-use tidb_kv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
+use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
 
 #[test]
 fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
@@ -337,14 +336,10 @@ fn txn_write_throughput_sli_matches_source() {
 /// may already have landed.
 #[test]
 fn an_undetermined_cluster_commit_reaches_the_connection_fatal_identity() {
-    let outcome = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-        receipt: OptimisticTransactionReceipt::new(1, 2, b"k".to_vec(), 1),
-        cause: TransactionCause::Transport {
-            detail: "commit response lost".to_owned(),
-        },
-    });
-    let lock_error = commit_outcome_to_sql_error(&outcome)
-        .expect_err("an ambiguous commit cannot answer success");
+    // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
+    let lock_error = commit_lock_error_of(tikv_client::Error::UndeterminedError(Box::new(
+        tikv_client::Error::StringError("commit response lost".to_owned()),
+    )));
     let query_error = super::super::sql_error(lock_error);
     assert_undetermined_closes_without_packet(&query_error);
 }

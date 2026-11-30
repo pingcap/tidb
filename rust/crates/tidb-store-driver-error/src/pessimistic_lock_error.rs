@@ -33,23 +33,11 @@
 use tidb_terror::ERR_RESULT_UNDETERMINED;
 use tidb_kv::cluster_storage::DuplicateKeyHint;
 use tidb_kv::driver::transaction_error::WriteConflictArgs;
-use tidb_kv::transaction::{OptimisticCommitOutcome, PessimisticLockFailure, TransactionCause};
+use tidb_kv::transaction::{PessimisticLockFailure, TransactionCause};
 use crate::driver_error::to_tidb_err;
 use crate::driver_error::ConvertedDriverError;
 
 /// Go `errno.ErrLockWaitTimeout`.
-
-/// A commit outcome as the session-visible error it is, if it is one.
-/// Returns the client error for a cluster state change that did not commit,
-/// preserving the ambiguous outcome instead of reporting a false failure.
-pub fn cluster_commit_error(
-    outcome: &OptimisticCommitOutcome,
-    _subject: &str,
-) -> Option<crate::sql_query_error::SqlQueryError> {
-    commit_outcome_to_sql_error(outcome)
-        .err()
-        .map(|error| crate::sql_query_error::lock_sql_error(&error))
-}
 
 #[cfg(test)]
 const ERR_LOCK_WAIT_TIMEOUT: u16 = 1205;
@@ -203,54 +191,6 @@ pub fn lock_failure_to_sql_error(failure: &PessimisticLockFailure) -> LockSqlErr
     }
 }
 
-/// Maps a terminal commit outcome to what the client is told.
-///
-/// Only `Committed` may answer `COMMIT` with success. Every other outcome
-/// means the writes are not durable, and the coordinator reports those as an
-/// `Ok` value carrying the cause rather than as an `Err` -- so a caller that
-/// only checks for `Err` tells the client its transaction committed when TiKV
-/// rolled it back. SQL-facing commit consumers use this authority for that
-/// reason; domain-specific retry loops must apply their own typed policy.
-///
-/// # Errors
-///
-/// Returns the client-visible error for any outcome other than `Committed`.
-pub fn commit_outcome_to_sql_error(outcome: &OptimisticCommitOutcome) -> Result<(), LockSqlError> {
-    commit_outcome_to_sql_error_with_hint(outcome, None)
-}
-
-/// Maps a commit outcome while preserving the duplicate-key text captured by
-/// the INSERT executor before it deferred the primary assertion to prewrite.
-/// TiKV returns only the encoded key at that boundary; Go still reports the
-/// original `ErrDupEntry` (1062), so the session supplies the matching hint.
-pub fn commit_outcome_to_sql_error_with_hint(
-    outcome: &OptimisticCommitOutcome,
-    duplicate_hint: Option<&DuplicateKeyHint>,
-) -> Result<(), LockSqlError> {
-    match outcome {
-        OptimisticCommitOutcome::Committed(_) => Ok(()),
-        OptimisticCommitOutcome::RolledBack(rolled_back) => {
-            if duplicate_cause(&rolled_back.cause) {
-                if let Some(hint) = duplicate_hint {
-                    return Err(duplicate_key_sql_error(hint));
-                }
-            }
-            Err(transaction_cause_to_sql_error(&rolled_back.cause))
-        }
-        OptimisticCommitOutcome::CleanupFailed(failed) => {
-            if duplicate_cause(&failed.cause) {
-                if let Some(hint) = duplicate_hint {
-                    return Err(duplicate_key_sql_error(hint));
-                }
-            }
-            Err(transaction_cause_to_sql_error(&failed.cause))
-        }
-        OptimisticCommitOutcome::Undetermined(_) => Err(LockSqlError::from(
-            tidb_terror::MysqlError::from_terror(&ERR_RESULT_UNDETERMINED),
-        )),
-    }
-}
-
 /// Go `ErrKeyExists` rendered with the table's duplicate-entry hint.
 pub fn duplicate_key_sql_error(hint: &DuplicateKeyHint) -> LockSqlError {
     LockSqlError::from(tidb_terror::MysqlError::from_terror(
@@ -395,102 +335,20 @@ pub const fn is_retryable_statement_failure(failure: &PessimisticLockFailure) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        commit_outcome_to_sql_error, commit_outcome_to_sql_error_with_hint,
-        transaction_cause_to_sql_error,
-    };
+    use super::transaction_cause_to_sql_error;
     use super::{
         is_retryable_statement_failure, lock_failure_to_sql_error,
         ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET, ERR_LOCK_DEADLOCK, ERR_LOCK_WAIT_TIMEOUT,
         ERR_REGION_UNAVAILABLE, ERR_SHARED_LOCK_LOST, ERR_WRITE_CONFLICT,
     };
-    use tidb_terror::ERR_RESULT_UNDETERMINED;
-    use tidb_kv::cluster_storage::DuplicateKeyHint;
     use tikv_client::proto::{deadlock::WaitForEntry, kvrpcpb};
     use tikv_client::DeadlockError;
-    use tidb_kv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, PessimisticLockFailure, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
+    use tidb_kv::transaction::{PessimisticLockFailure, TransactionCause};
 
-    fn receipt() -> OptimisticTransactionReceipt {
-        OptimisticTransactionReceipt::new(1, 2, b"k".to_vec(), 1)
-    }
-
-    /// The regression this exists for: the coordinator reports a 2PC TiKV
-    /// refused as an `Ok` value carrying the cause. A commit path that reads
-    /// that as success tells the client its transaction committed while the
-    /// rows were rolled back -- the silent-wrong COMMIT.
+    /// Go `session.handleAssertionFailure`'s `ErrAssertionFailed`, the
+    /// commit's and the lock path's alike, whatever the direction.
     #[test]
-    fn a_rolled_back_outcome_is_a_failure_with_its_own_code() {
-        let refused = OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-            receipt: receipt(),
-            cause: TransactionCause::WriteConflict {
-                detail: "conflictStartTS=7".to_owned(),
-                args: None,
-            },
-        });
-        let error = commit_outcome_to_sql_error(&refused)
-            .expect_err("a rolled-back commit can never answer OK");
-        assert_eq!(error.code, ERR_WRITE_CONFLICT);
-        assert!(error.message.contains("conflictStartTS=7"));
-    }
-
-    #[test]
-    fn only_a_committed_outcome_answers_ok() {
-        assert!(
-            commit_outcome_to_sql_error(&OptimisticCommitOutcome::Committed(
-                CommittedTransaction {
-                    receipt: receipt(),
-                    secondary_failures: Vec::new(),
-                }
-            ))
-            .is_ok()
-        );
-        let undetermined = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-            receipt: receipt(),
-            cause: TransactionCause::Transport {
-                detail: "connection reset".to_owned(),
-            },
-        });
-        let error = commit_outcome_to_sql_error(&undetermined)
-            .expect_err("an undetermined commit is not a durable one");
-        assert_eq!(error.message, ERR_RESULT_UNDETERMINED.message());
-        assert!(error.is_result_undetermined());
-    }
-
-    /// Go's lazy `AddRecord` carries the table/index text into the deferred
-    /// prewrite assertion; the wire result must remain ErrDupEntry (1062), not
-    /// the generic 1105 used for an untyped transaction failure.
-    #[test]
-    fn a_deferred_duplicate_outcome_keeps_go_err_dup_entry_identity() {
-        let refused = OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-            receipt: receipt(),
-            cause: TransactionCause::AlreadyExists {
-                key: b"encoded-primary".to_vec(),
-                value: Vec::new(),
-                detail: "key already exists".to_owned(),
-            },
-        });
-        let hint = DuplicateKeyHint {
-            value: "1".to_owned(),
-            key: "hbx_dup.PRIMARY".to_owned(),
-        };
-        let error = commit_outcome_to_sql_error_with_hint(&refused, Some(&hint))
-            .expect_err("deferred duplicate must be reported as a SQL error");
-        assert_eq!(error.code, 1062);
-        assert_eq!(error.state, *b"23000");
-        assert_eq!(
-            error.message,
-            "Duplicate entry '1' for key 'hbx_dup.PRIMARY'"
-        );
-    }
-
-    #[test]
-    fn assertion_failure_is_not_a_deferred_duplicate() {
-        use tidb_kv::transaction::CleanupFailedTransaction;
-
-        let hint = DuplicateKeyHint {
-            value: "1".to_owned(),
-            key: "t.PRIMARY".to_owned(),
-        };
+    fn assertion_failure_keeps_its_sql_identity_in_every_direction() {
         for (assertion, direction) in [(0, "None"), (1, "Exist"), (2, "NotExist"), (99, "99")] {
             let cause = TransactionCause::AssertionFailed {
                 key: vec![0xab, 0xcd],
@@ -500,29 +358,14 @@ mod tests {
                 existing_commit_ts: 11,
                 detail: "assertion failed".to_owned(),
             };
-            let outcomes = [
-                OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-                    receipt: receipt(),
-                    cause: cause.clone(),
-                }),
-                OptimisticCommitOutcome::CleanupFailed(CleanupFailedTransaction {
-                    receipt: receipt(),
-                    cause: cause.clone(),
-                    cleanup_failures: Vec::new(),
-                }),
-            ];
             let expected = format!(
                 "assertion failed: key: abcd, assertion: {direction}, \
                  start_ts: 42, existing start ts: 7, existing commit ts: 11"
             );
-            for outcome in outcomes {
-                for hint in [Some(&hint), None] {
-                    let error = commit_outcome_to_sql_error_with_hint(&outcome, hint).unwrap_err();
-                    assert_eq!(error.code, 8141);
-                    assert_eq!(error.state, *b"HY000");
-                    assert_eq!(error.message, expected);
-                }
-            }
+            let error = transaction_cause_to_sql_error(&cause);
+            assert_eq!(error.code, 8141);
+            assert_eq!(error.state, *b"HY000");
+            assert_eq!(error.message, expected);
             let error = lock_failure_to_sql_error(&PessimisticLockFailure::Transaction(cause));
             assert_eq!(error.code, 8141);
             assert_eq!(error.message, expected);

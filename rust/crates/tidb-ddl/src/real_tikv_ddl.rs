@@ -1944,7 +1944,7 @@ fn zap_error(error: impl fmt::Display) -> tidb_log::Field {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_kv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
+    use tidb_kv::transaction::TransactionCause;
 
     #[test]
     fn committed_action_retry_matches_go_classification_and_budget() {
@@ -1991,14 +1991,14 @@ mod tests {
 
     #[test]
     fn a_session_ddl_commit_keeps_an_undetermined_verdict_distinct() {
-        let outcome = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-            receipt: OptimisticTransactionReceipt::new(1, 2, b"key".to_vec(), 1),
-            cause: TransactionCause::Transport {
-                detail: "commit response lost".to_owned(),
-            },
-        });
-        let error = tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome)
-            .expect_err("an unknown commit verdict must not answer success");
+        // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
+        let error = tidb_store_driver_txn::cluster_table_storage::commit_sql_error(
+            &*tidb_store_driver_txn::txn_error::extract_key_err(Box::new(
+                tikv_client::Error::UndeterminedError(Box::new(tikv_client::Error::StringError(
+                    "commit response lost".to_owned(),
+                ))),
+            )),
+        );
         assert!(matches!(
             classify_session_ddl_commit_error(61, error),
             ClusterDdlError::Undetermined(_)

@@ -28,10 +28,5 @@ pub use pessimistic::{
     AcquiredLocks, LockWaitTime, PessimisticLockFailure,
 };
 pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
-pub use state::{
-    CleanupBatchFailure, CleanupFailedTransaction, CommittedTransaction,
-    OptimisticCommitOutcome, OptimisticTransactionReceipt, OptimisticTransactionState,
-    ReadOnlyTransaction, RolledBackTransaction, SecondaryCommitFailure, TransactionCause,
-    UndeterminedTransaction,
-};
+pub use state::{OptimisticTransactionReceipt, OptimisticTransactionState, ReadOnlyTransaction, TransactionCause};
 

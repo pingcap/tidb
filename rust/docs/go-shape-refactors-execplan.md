@@ -196,9 +196,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `commit_sql_error` (Go `ToSQLError`). `TransactionError::WriteConflict`
   carries its `ErrWriteConflict` as its cause, so `IsTxnRetryableError`
   holds for it.
-- [ ] R2d-2 The session tests' mock cluster produces Go errors; then
-  `OptimisticCommitOutcome` and its family, `commit_outcome_to_sql_error*`,
-  `commit_staged` / `finish_commit` / `classify_cause` go.
+- [x] R2d-2 (2026-11-30): the session tests' mock cluster publishes
+  Go's commit errors (and calls the commit hook on failure too, as
+  `onCommitted(err)`); the tests that pinned SQL messages build them from
+  client-go errors through `extractKeyErr` + `commit_sql_error`.
+  `OptimisticCommitOutcome`, `CommittedTransaction`, `RolledBackTransaction`,
+  `CleanupFailedTransaction`, `UndeterminedTransaction`,
+  `SecondaryCommitFailure`, `CleanupBatchFailure`,
+  `commit_outcome_to_sql_error[_with_hint]`, `cluster_commit_error`,
+  `TikvTxn::commit_staged` / `commit_mutations` / `finish_commit` are gone.
+  `TransactionCause` stays: the pessimistic-lock path still speaks it.
 - [ ] R2d (original scope) Callers per crate (autoid, ddl, domain, dxf, session, meta) test
   errors as Go does; then the outcome types and the adapter go.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`

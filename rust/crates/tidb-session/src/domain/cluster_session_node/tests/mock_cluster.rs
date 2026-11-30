@@ -16,30 +16,38 @@ use super::super::transactions::{
 use super::super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error;
 use tidb_store_driver_txn::session_commit_protocol::{CommitHook, SessionTransactionOptions};
 
-/// What client-go's `onCommitted` hands a commit hook for the mock's
-/// two-phase publication; the value is Go `CommitTS()`.
-fn on_committed(hook: Option<&CommitHook>, outcome: &OptimisticCommitOutcome) -> u64 {
-    let OptimisticCommitOutcome::Committed(committed) = outcome else {
-        return 0;
-    };
+/// client-go's `onCommitted(err)` for the mock's two-phase publication:
+/// the commit hook gets the `TxnInfo`, success or failure. The value is Go
+/// `CommitTS()`; the error is Go `ToSQLError` of the commit's error.
+fn on_committed(
+    hook: Option<&CommitHook>,
+    start_ts: u64,
+    result: Result<u64, Box<dyn std::error::Error + Send + Sync>>,
+) -> Result<u64, SqlQueryError> {
     if let Some(hook) = hook {
         let info = tikv_client::transaction::TxnInfo {
             txn_scope: "global".to_owned(),
-            start_ts: committed.receipt.start_ts,
-            commit_ts: committed.receipt.commit_ts,
+            start_ts,
+            commit_ts: *result.as_ref().unwrap_or(&0),
             txn_commit_mode: "2pc".to_owned(),
+            err_msg: result.as_ref().err().map(ToString::to_string).unwrap_or_default(),
             ..Default::default()
         };
-        (hook.0)(info.marshal(), None);
+        (hook.0)(info.marshal(), result.as_ref().err().map(ToString::to_string));
     }
-    committed.receipt.commit_ts
+    result.map_err(commit_error)
+}
+
+/// The session's conversion of a commit's client-go error: `tikvTxn.Commit`'s
+/// `extractKeyErr`, then `ToSQLError`.
+fn commit_error(error: Box<dyn std::error::Error + Send + Sync>) -> SqlQueryError {
+    let error = tidb_store_driver_txn::txn_error::extract_key_err(error);
+    sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
 }
 use tidb_kv::cluster_storage::{DuplicateKeyHint, SnapshotPairs};
 use tidb_kv::storage::StorageError;
-use tidb_kv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
 use tidb_kv::Key;
 
 /// The committed cluster: what a statement's snapshot reads and what a
@@ -138,23 +146,17 @@ impl MockCluster {
     /// The one-shot region failures a commit is told to report, whichever
     /// transaction commits.
     fn injected_commit_failure(&self) -> Option<SqlQueryError> {
-        let cause = if self.fail_next_region_commit.swap(false, Ordering::AcqRel) {
-            TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::BO_REGION_MISS.terminal_error,
-                detail: "regionMiss backoffer exhausted".to_owned(),
-            }
+        let error: tikv_client::Error = if self.fail_next_region_commit.swap(false, Ordering::AcqRel) {
+            // client-go's backoffer returns `BoRegionMiss`'s sentinel.
+            tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable)
         } else if self.fail_next_generic_region_commit.swap(false, Ordering::AcqRel) {
-            TransactionCause::Region {
-                detail: "TiKV returned terminal region error: FlashbackInProgress region=42".to_owned(),
-            }
+            tikv_client::Error::StringError(
+                "TiKV returned terminal region error: FlashbackInProgress region=42".to_owned(),
+            )
         } else {
             return None;
         };
-        let outcome = OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-            receipt: OptimisticTransactionReceipt::new(1, 2, b"k".to_vec(), 1),
-            cause,
-        });
-        commit_outcome_to_sql_error(&outcome).err().map(sql_error)
+        Some(commit_error(Box::new(error)))
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -192,11 +194,8 @@ impl MockCluster {
             return;
         };
         let start_ts = self.timestamp();
-        let outcome = self.publish(vec![(Key::from(key), Some(value))], start_ts);
-        assert!(
-            matches!(outcome, OptimisticCommitOutcome::Committed(_)),
-            "the racing session's own commit must land: {outcome:?}"
-        );
+        self.publish(vec![(Key::from(key), Some(value))], start_ts)
+            .expect("the racing session's own commit must land");
     }
 
     pub(super) fn snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
@@ -214,40 +213,29 @@ impl MockCluster {
         }
     }
 
-    /// Publishes `staged` at `commit_ts`, refusing any key another
-    /// transaction committed after `start_ts`.
+    /// Publishes `staged` at a new commit timestamp, refusing any key
+    /// another transaction committed after `start_ts`.
     ///
-    /// A refusal is returned the way the real coordinator returns one: as
-    /// an `Ok` outcome carrying its cause, not as an `Err`. That is the
-    /// shape a caller can mistake for success, so the mock reproduces it
-    /// and lets the production classifier decide what the client is told.
+    /// A refusal is the error Go's `tikvTxn.Commit` returns (its
+    /// `extractKeyErr` applied), which the production conversion turns into
+    /// what the client is told; success is Go `CommitTS()`.
     pub(super) fn publish(
         self: &Arc<Self>,
         staged: Vec<(Key, Option<Vec<u8>>)>,
         start_ts: u64,
-    ) -> OptimisticCommitOutcome {
-        let receipt = OptimisticTransactionReceipt::new(1, start_ts, b"primary".to_vec(), 1);
-        let rolled_back = |cause| {
-            OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-                receipt: OptimisticTransactionReceipt::new(1, start_ts, b"primary".to_vec(), 1),
-                cause,
-            })
-        };
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         if self.fail_commit.load(Ordering::Acquire) {
-            return rolled_back(TransactionCause::Transport {
-                detail: "the mock cluster refused this publication".to_owned(),
-            });
+            return Err(Box::new(tikv_client::Error::StringError(
+                "the mock cluster refused this publication".to_owned(),
+            )));
         }
         if self
             .fail_next_commit_undetermined
             .swap(false, Ordering::AcqRel)
         {
-            return OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-                receipt,
-                cause: TransactionCause::Transport {
-                    detail: "commit response lost".to_owned(),
-                },
-            });
+            return Err(Box::new(tikv_client::Error::UndeterminedError(Box::new(
+                tikv_client::Error::StringError("commit response lost".to_owned()),
+            ))));
         }
         let mut versions = self.versions.lock().expect("versions");
         for (key, _) in &staged {
@@ -258,8 +246,8 @@ impl MockCluster {
                 // TiKV's conflict fields, rendered as Go's
                 // `newWriteConflictError` renders them; the first staged key
                 // stands in for the primary.
-                let args = tidb_store_driver_txn::txn_error::new_write_conflict_args(
-                    &tidb_kv::driver::transaction_error::WriteConflict {
+                return Err(Box::new(tidb_store_driver_txn::txn_error::TransactionError::write_conflict(
+                    tidb_kv::driver::transaction_error::WriteConflict {
                         start_ts,
                         conflict_ts: 0,
                         conflict_commit_ts: *last,
@@ -268,11 +256,7 @@ impl MockCluster {
                         reason: "Optimistic".to_owned(),
                     },
                     tidb_kv::driver::transaction_error::Redaction::Disabled,
-                );
-                return rolled_back(TransactionCause::WriteConflict {
-                    detail: args.detail(),
-                    args: Some(Box::new(args)),
-                });
+                )));
             }
         }
         let commit_ts = self.timestamp();
@@ -293,10 +277,7 @@ impl MockCluster {
         drop(committed);
         drop(versions);
         self.publications.fetch_add(1, Ordering::AcqRel);
-        OptimisticCommitOutcome::Committed(CommittedTransaction {
-            receipt,
-            secondary_failures: Vec::new(),
-        })
+        Ok(commit_ts)
     }
 }
 
@@ -462,10 +443,9 @@ impl MockTransactions {
             Some(read_ts) => read_ts,
             None => self.0.timestamp(),
         };
-        let outcome = self.0.publish(staged, start_ts);
-        commit_outcome_to_sql_error(&outcome).map_err(sql_error)?;
+        let commit_ts = on_committed(commit_hook, start_ts, self.0.publish(staged, start_ts))?;
         buffer.reset();
-        Ok(on_committed(commit_hook, &outcome))
+        Ok(commit_ts)
     }
 }
 
@@ -698,10 +678,10 @@ impl OpenClusterTransaction for MockSessionTransaction {
                 ));
             }
         }
-        let outcome = self.cluster.publish(staged, self.start_ts);
-        commit_outcome_to_sql_error(&outcome).map_err(sql_error)?;
+        let commit_ts =
+            on_committed(self.commit_hook.as_ref(), self.start_ts, self.cluster.publish(staged, self.start_ts))?;
         buffer.reset();
-        Ok(on_committed(self.commit_hook.as_ref(), &outcome))
+        Ok(commit_ts)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {
