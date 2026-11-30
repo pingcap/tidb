@@ -718,18 +718,23 @@ mod tests {
 
     #[test]
     fn excluded_busy_cap_keeps_the_current_error_generic() {
-        let mut budget =
-            tidb_txnkv::retry::RegionBackoffBudget::new(std::time::Duration::from_secs(20));
+        let busy = tikv_client::retry::BO_TIKV_SERVER_BUSY;
+        let mut bo = tikv_client::tikv::Backoffer::new(Default::default(), 20_000);
         let exhausted = loop {
-            match budget.next_delay(tikv_client::retry::BO_TIKV_SERVER_BUSY) {
-                Ok(_) => continue,
+            match bo.prepare_backoff(busy, None, "server is busy") {
+                Ok(wait) => bo.finish_backoff(wait, true).unwrap(),
                 Err(exhausted) => break exhausted,
             }
         };
-        assert_eq!(exhausted.config, tikv_client::retry::BO_TIKV_SERVER_BUSY);
+        // client-go `longestSleepCfg` skips classes with their own budget, so
+        // the exhausted busy cap returns the current error, not a sentinel.
+        assert!(matches!(
+            exhausted,
+            tikv_client::retry::RetryError::Exhausted { terminal: None, .. }
+        ));
 
         let error = transaction_cause_to_sql_error(&TransactionCause::BackoffExhausted {
-            terminal: exhausted.config.terminal_error,
+            terminal: busy.terminal_error,
             detail: "server is busy".to_owned(),
         });
         assert_eq!(error.code, 1105);

@@ -372,7 +372,7 @@ pub trait MppClient: std::fmt::Debug + Send + Sync {
         encoded_plan: &[u8],
         kv_context: &crate::StatementKvContext,
         rpc_interceptor: &crate::option::RpcInterceptorOption,
-        bo: &mut crate::retry::RegionBackoffBudget,
+        bo: &mut tikv_client::tikv::Backoffer,
     ) -> Result<tidb_proto::mpp::DispatchTaskResponse, MppRpcError>;
 
     /// Go `EstablishMPPConns`: the coordinator's (`receiver`) stream from the
@@ -387,7 +387,7 @@ pub trait MppClient: std::fmt::Debug + Send + Sync {
         receiver: &tidb_proto::mpp::TaskMeta,
         kv_context: &crate::StatementKvContext,
         rpc_interceptor: &crate::option::RpcInterceptorOption,
-        bo: &mut crate::retry::RegionBackoffBudget,
+        bo: &mut tikv_client::tikv::Backoffer,
     ) -> Result<Box<dyn MppStreamResponse>, MppRpcError>;
 
     /// Go `helper.Storage.GetRegionCache().GetTiFlashStores(

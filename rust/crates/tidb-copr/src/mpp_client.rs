@@ -39,7 +39,7 @@ use tidb_proto::mpp::{
     DispatchTaskRequest, EstablishMppConnectionRequest, MppDataPacket, TaskMeta,
 };
 use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::retry::RegionBackoffBudget;
+use tikv_client::tikv::Backoffer;
 use tidb_txnkv::{
     MppBuildTasksRequest, MppContext, MppError, MppRpcError, MppStoreTask, MppStreamResponse,
     QueryResponseError, QueryResultSubset,
@@ -344,9 +344,15 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
                     .map(|partition| (crate::batch_cop_tasks::Ranges::Logical(partition.key_ranges), partition.id))
                     .unzip()
             };
+        // Go `backoff.NewBackofferWithVars(ctx, copBuildTaskMaxBackoff, nil)`.
+        let mut bo = crate::cop_client::new_backoffer_with_vars(
+            crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
+            None,
+        );
         let (tasks, warnings) = self
             .store
             .block_on(crate::batch_cop_tasks::build_batch_cop_tasks(
+                &mut bo,
                 &self.store,
                 ranges_for_each_physical_table,
                 &partition_ids,
@@ -378,7 +384,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
         encoded_plan: &[u8],
         kv_context: &tidb_txnkv::StatementKvContext,
         rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
-        bo: &mut RegionBackoffBudget,
+        bo: &mut Backoffer,
     ) -> Result<tidb_proto::mpp::DispatchTaskResponse, MppRpcError> {
         let target = self.target(&task.address, rpc_interceptor);
         // Go: `mppReq.TableRegions = originalTask.PartitionTableRegions`, and a
@@ -463,7 +469,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
         receiver: &TaskMeta,
         kv_context: &tidb_txnkv::StatementKvContext,
         rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
-        bo: &mut RegionBackoffBudget,
+        bo: &mut Backoffer,
     ) -> Result<Box<dyn MppStreamResponse>, MppRpcError> {
         let target = self.target(address, rpc_interceptor);
         self.store
@@ -948,6 +954,22 @@ pub(crate) async fn mpp_retry_wait(
     .map_err(|error| error.to_string())
 }
 
+/// Go `bo.Backoff(cfg, err) == nil` under the statement's ctx: false once
+/// the budget is spent, the statement stops during the sleep, or a kill
+/// signal arrives.
+pub(crate) async fn mpp_backoff(
+    bo: &mut Backoffer,
+    memory: &dyn MppContext,
+    config: tikv_client::retry::RetryConfig,
+    err: String,
+) -> bool {
+    let Ok(wait) = bo.prepare_backoff(config, None, err) else {
+        return false;
+    };
+    let waited = mpp_retry_wait(memory, wait.duration()).await;
+    bo.finish_backoff(wait, waited.is_ok()).is_ok() && waited.is_ok()
+}
+
 /// Go `MPPClient.DispatchMPPTask`'s retry regions: invalidated in the store's
 /// region cache.
 pub(crate) async fn invalidate_mpp_retry_regions<S: tikv_client::PdClient>(
@@ -1020,7 +1042,7 @@ impl MppSetupError {
 /// and a TiDB that is shutting down do neither.
 pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
     memory: &dyn MppContext,
-    bo: &mut RegionBackoffBudget,
+    bo: &mut Backoffer,
     target: &MppTarget<S>,
     task: &MppStoreTask,
     error: &MppSetupError,
@@ -1052,22 +1074,13 @@ pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
 /// does not back off.
 async fn backoff_tiflash_rpc(
     memory: &dyn MppContext,
-    bo: &mut RegionBackoffBudget,
+    bo: &mut Backoffer,
     error: &MppSetupError,
 ) -> bool {
     if error.canceled() {
         return false;
     }
-    let Ok(delay) = bo.next_delay(tikv_client::retry::BO_TIFLASH_RPC) else {
-        return false;
-    };
-    let waited = mpp_setup(Some(memory), None, "retry wait", async {
-        tokio::time::sleep(delay).await;
-        Ok(())
-    })
-    .await;
-    bo.finish_wait(waited.is_ok());
-    waited.is_ok()
+    mpp_backoff(bo, memory, tikv_client::retry::BO_TIFLASH_RPC, error.to_string()).await
 }
 
 pub(crate) async fn mpp_setup<T>(
@@ -1198,7 +1211,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
     meta: &TaskMeta,
     receiver_meta: &TaskMeta,
     memory: Arc<dyn MppContext>,
-    bo: &mut RegionBackoffBudget,
+    bo: &mut Backoffer,
 ) -> Result<MppQueryResponse<S>, (bool, String)> {
     let result = {
         // client-go getMPPStreamResponse receives once inside SendRequest;
@@ -1957,7 +1970,7 @@ mod mpp_read_batch_tests {
             self.store.block_on(async {
                 // Go `receiveResults`: the coordinator's retry loop.
                 let memory: Arc<dyn MppContext> = Arc::new(memory);
-                let mut bo = RegionBackoffBudget::campaign_default();
+                let mut bo = Backoffer::new(Default::default(), crate::cop_client::COP_NEXT_MAX_BACKOFF);
                 let response = tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
                         let attempt = establish_mpp_response(
@@ -2160,7 +2173,7 @@ mod mpp_read_batch_tests {
                 let ctx: Arc<dyn MppContext> =
                     Arc::new(tidb_variable::mem_quota::StatementMemory::default());
                 // A budget with nothing left: the failed send is not retried.
-                let mut bo = RegionBackoffBudget::new(Duration::ZERO);
+                let mut bo = Backoffer::new(Default::default(), 0);
                 let result = tidb_txnkv::MppClient::dispatch_mpp_task(
                     &client,
                     &ctx,
@@ -2238,7 +2251,7 @@ mod mpp_read_batch_tests {
         let client = MPPClient::new(fixture.store.clone(), || 1);
         let ctx: Arc<dyn MppContext> =
             Arc::new(tidb_variable::mem_quota::StatementMemory::default());
-        let mut bo = RegionBackoffBudget::new(Duration::ZERO);
+        let mut bo = Backoffer::new(Default::default(), 0);
         let epoch = region.region.region_epoch.clone().unwrap();
         tidb_txnkv::MppClient::dispatch_mpp_task(
             &client,

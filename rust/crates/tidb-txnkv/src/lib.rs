@@ -153,8 +153,8 @@ pub use resource_group::{
     set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };
 pub use retry::{
-    retry_backoff_upper_bound_ms, should_retry_after_failure, RegionBackoffBudget,
-    RegionBackoffExhausted, RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_CAP_MS,
+    retry_backoff_upper_bound_ms, should_retry_after_failure, RETRY_BACKOFF_BASE_MS,
+    RETRY_BACKOFF_CAP_MS,
 };
 pub use rpc::{CancelHandle, UnaryCallContext, UnaryCancellation};
 pub use txn_scope::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};

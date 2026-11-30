@@ -490,7 +490,7 @@ impl MppClient for MockMppClient {
         _: &[u8],
         _: &StatementKvContext,
         _: &tidb_txnkv::RpcInterceptorOption,
-        _: &mut tidb_txnkv::RegionBackoffBudget,
+        _: &mut tikv_client::tikv::Backoffer,
     ) -> Result<tidb_proto::mpp::DispatchTaskResponse, tidb_txnkv::MppRpcError> {
         Ok(tidb_proto::mpp::DispatchTaskResponse::default())
     }
@@ -502,7 +502,7 @@ impl MppClient for MockMppClient {
         _: &tidb_proto::mpp::TaskMeta,
         _: &StatementKvContext,
         _: &tidb_txnkv::RpcInterceptorOption,
-        _: &mut tidb_txnkv::RegionBackoffBudget,
+        _: &mut tikv_client::tikv::Backoffer,
     ) -> Result<Box<dyn MppStreamResponse>, tidb_txnkv::MppRpcError> {
         Err(tidb_txnkv::MppRpcError {
             retry: false,

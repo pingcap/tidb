@@ -31,22 +31,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
 
 use tidb_tiflashcompute::{DispatchPolicy, TopologyError};
 use tidb_txnkv::MppContext;
 
 use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::retry::RegionBackoffBudget;
+use tikv_client::tikv::Backoffer;
 use tidb_tiflash::ReplicaRead;
 use tidb_tiflash::MAX_REMOTE_READ_COUNT_PER_NODE_FOR_CLOSEST_REPLICAS;
 use tikv_client::TiFlashLabelFilter;
 
-/// Go `copBuildTaskMaxBackoff`.
-const COP_BUILD_TASK_MAX_BACKOFF: Duration = Duration::from_millis(5_000);
+/// Go `copBuildTaskMaxBackoff`, in milliseconds.
+pub(crate) const COP_BUILD_TASK_MAX_BACKOFF: u64 = 5_000;
 
-/// Go `fetchTopoMaxBackoff`.
-const FETCH_TOPO_MAX_BACKOFF: Duration = Duration::from_millis(20_000);
+/// Go `fetchTopoMaxBackoff`, in milliseconds.
+const FETCH_TOPO_MAX_BACKOFF: u64 = 20_000;
 
 /// One physical table's ranges as the task builder takes them.
 pub(crate) enum Ranges {
@@ -148,6 +147,7 @@ pub(crate) struct LocatedRegion {
 /// table's ranges, and the warnings Go's `appendWarning` receives.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
+    bo: &mut Backoffer,
     store: &TikvStore<S>,
     mut ranges_for_each_physical_table: Vec<Ranges>,
     partition_ids: &[i64],
@@ -163,6 +163,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     let build = async {
         if !config.disaggregated_tiflash {
             return Ok(build_batch_cop_tasks_core(
+                bo,
                 store,
                 &ranges_for_each_physical_table,
                 memory,
@@ -186,6 +187,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
         } else {
             // todo: remove this after AutoScaler is stable.
             build_batch_cop_tasks_consistent_hash_for_pd(
+                bo,
                 store,
                 &ranges_for_each_physical_table,
                 memory,
@@ -203,14 +205,15 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
 /// Go `bo.Backoff(tikv.BoTiFlashRPC(), err)`: `err` once the budget is spent
 /// or the statement stops.
 async fn backoff_tiflash_rpc(
-    bo: &mut RegionBackoffBudget,
+    bo: &mut Backoffer,
     memory: &dyn MppContext,
     err: String,
 ) -> Result<(), String> {
-    let delay = bo.next_delay(tikv_client::retry::BO_TIFLASH_RPC).map_err(|_| err)?;
-    let waited = crate::mpp_client::mpp_retry_wait(memory, delay).await;
-    bo.finish_wait(waited.is_ok());
-    waited
+    if crate::mpp_client::mpp_backoff(bo, memory, tikv_client::retry::BO_TIFLASH_RPC, err.clone()).await {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 /// Go's `SplitKeyRangesByLocations` loop of the consistent-hash builders:
@@ -317,7 +320,8 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
     dispatch_policy: DispatchPolicy,
 ) -> Result<Vec<BatchCopTask>, TopologyError> {
     failpoint_check_which_policy(dispatch_policy);
-    let mut fetch_topo_bo = RegionBackoffBudget::new(FETCH_TOPO_MAX_BACKOFF);
+    // Go `backoff.NewBackofferWithVars(ctx, fetchTopoMaxBackoff, nil)`.
+    let mut fetch_topo_bo = Backoffer::new(Default::default(), FETCH_TOPO_MAX_BACKOFF);
     let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, memory, kv_context)?;
     let mut retry_num = 0;
     let stores_str = loop {
@@ -353,6 +357,7 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
 /// Go `buildBatchCopTasksConsistentHashForPD`: the regions over PD's alive
 /// tiflash_compute stores. Only called when UseAutoScaler is false.
 async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
+    bo: &mut Backoffer,
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
     memory: &Arc<dyn MppContext>,
@@ -361,7 +366,6 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
 ) -> Result<Vec<BatchCopTask>, TopologyError> {
     failpoint_check_which_policy(dispatch_policy);
     let pd = store.store().pd_client();
-    let mut bo = RegionBackoffBudget::new(COP_BUILD_TASK_MAX_BACKOFF);
     loop {
         let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, memory, kv_context)?;
         let stores = pd
@@ -375,13 +379,13 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
                 return Err("tiflash_compute node is unavailable".into());
             }
             pd.invalidate_tiflash_compute_stores();
-            backoff_tiflash_rpc(&mut bo, memory.as_ref(), "tiflash_compute node is unavailable".to_owned()).await?;
+            backoff_tiflash_rpc(bo, memory.as_ref(), "tiflash_compute node is unavailable".to_owned()).await?;
             continue;
         }
         let stores_str: Vec<String> = stores.into_iter().map(|store| store.address).collect();
         let rpc_ctxs = get_tiflash_compute_rpc_contexts(dispatch_policy, &tasks, &stores_str)?;
         if rpc_ctxs.is_empty() {
-            backoff_tiflash_rpc(&mut bo, memory.as_ref(), "Cannot find region with TiFlash peer".to_owned()).await?;
+            backoff_tiflash_rpc(bo, memory.as_ref(), "Cannot find region with TiFlash peer".to_owned()).await?;
             continue;
         }
         return Ok(batch_cop_tasks_by_addr(tasks, rpc_ctxs));
@@ -407,6 +411,7 @@ fn failpoint_check_which_policy(act: DispatchPolicy) {
 /// Go's `appendWarning` receives.
 #[allow(clippy::too_many_arguments)]
 async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
+    bo: &mut Backoffer,
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
     memory: &Arc<dyn MppContext>,
@@ -424,7 +429,6 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
         tiflash_replica_read_policy = ReplicaRead::AllReplicas;
     }
     let tidb_zone = tidb_zone.unwrap_or_default();
-    let mut budget = RegionBackoffBudget::new(COP_BUILD_TASK_MAX_BACKOFF);
     let mut retry_num = 0;
     loop {
         retry_num += 1;
@@ -511,7 +515,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
             }
         }
         if need_retry {
-            backoff_tiflash_rpc(&mut budget, memory.as_ref(), "Cannot find region with TiFlash peer".to_owned()).await?;
+            backoff_tiflash_rpc(bo, memory.as_ref(), "Cannot find region with TiFlash peer".to_owned()).await?;
             continue;
         }
 

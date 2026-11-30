@@ -42,8 +42,8 @@ use tidb_proto::tipb::{self, EncodeType, ExecType};
 use tidb_txnkv::{
     KeyRange, MppBuildTasksRequest, MppClient, MppContext, MppError, MppQueryId, MppRpcError,
     MppStoreTask, MppTaskLocation, MppTaskState, MppVersion, QueryResponseError, QueryResultSubset,
-    RegionBackoffBudget,
 };
+use tikv_client::tikv::Backoffer;
 
 use crate::mpp_coordinator::MppGatherResponse;
 use crate::mppcoordmanager::{CoordinatorUniqueId, MppCoordinator, INSTANCE_MPP_COORDINATOR_MANAGER};
@@ -1063,10 +1063,13 @@ fn handle_dispatch_req(
             region_peers: Vec::new(),
         });
     // Go `backoff.NewBackoffer(ctx, copr.CopNextMaxBackoff)`.
-    let mut bo = RegionBackoffBudget::campaign_default();
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff").is_some_and(|val| val.bool()) {
-        bo = RegionBackoffBudget::new(std::time::Duration::from_millis(2));
-    }
+    let mut bo_max_sleep = tidb_copr::cop_client::COP_NEXT_MAX_BACKOFF;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff", |val| {
+        if val.bool() {
+            bo_max_sleep = 2;
+        }
+    });
+    let mut bo = Backoffer::new(Default::default(), bo_max_sleep);
     let rpc_resp = loop {
         match client.dispatch_mpp_task(
             mpp_ctx,
@@ -1183,7 +1186,7 @@ fn receive_results(
     need_trigger_fallback: bool,
     req_meta: &TaskMeta,
     task_meta: TaskMeta,
-    bo: &mut RegionBackoffBudget,
+    bo: &mut Backoffer,
     reports: &CoordinatorReports,
     resp_tx: &SyncSender<MppResponse>,
 ) {
@@ -1497,7 +1500,7 @@ mod tests {
             _: &[u8],
             _: &tidb_txnkv::StatementKvContext,
             _: &tidb_txnkv::RpcInterceptorOption,
-            _: &mut RegionBackoffBudget,
+            _: &mut Backoffer,
         ) -> Result<tidb_proto::mpp::DispatchTaskResponse, MppRpcError> {
             unreachable!()
         }
@@ -1509,7 +1512,7 @@ mod tests {
             _: &TaskMeta,
             _: &tidb_txnkv::StatementKvContext,
             _: &tidb_txnkv::RpcInterceptorOption,
-            _: &mut RegionBackoffBudget,
+            _: &mut Backoffer,
         ) -> Result<Box<dyn tidb_txnkv::MppStreamResponse>, MppRpcError> {
             unreachable!()
         }

@@ -169,9 +169,6 @@ impl From<NativeCopError> for QueryResponseError {
     }
 }
 
-/// Go `copNextMaxBackoff`: a task's backoff budget, shared by its sends,
-/// its region-miss rebuilds and its lock resolution.
-const COP_NEXT_MAX_BACKOFF_MS: u64 = 20_000;
 
 /// Go `maxExceedsBoundRetries`: rebuilds without buckets after a
 /// bucket-less task still met "Request range exceeds bound".
@@ -512,7 +509,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // whose `TxnStartKey` its `retry later` lines report.
             let backoffer =
                 tidb_txnkv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
-                    new_cop_backoffer(variables)
+                    crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
                     .with_rpc_interceptor(interceptors)
                 });
             Arc::new(tokio::sync::Mutex::new(backoffer))
@@ -1256,16 +1253,6 @@ mod tests {
     }
 }
 
-/// Go `backoff.NewBackofferWithVars` on the coprocessor worker's request.
-fn new_cop_backoffer(
-    variables: Option<Arc<tikv_client::Variables>>,
-) -> tikv_client::tikv::Backoffer {
-    tikv_client::tikv::Backoffer::with_variables(
-        tikv_client::async_util::Cancellation::default(),
-        COP_NEXT_MAX_BACKOFF_MS,
-        variables.unwrap_or_else(|| Arc::new(tikv_client::Variables::default())),
-    )
-}
 #[cfg(test)]
 mod checksum_variables_tests {
     /// Go `ingestctrl.TestDoChecksumWithTikv` through `checksum.Executor.Execute`:
@@ -1281,11 +1268,11 @@ mod checksum_variables_tests {
         )
         .with_variables(variables.clone());
         let request = request.bind(tidb_txnkv::TransportBinding::new()).unwrap();
-        let backoffer = super::new_cop_backoffer(request.variables());
+        let backoffer = crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, request.variables());
         assert!(std::sync::Arc::ptr_eq(backoffer.variables(), &variables));
         assert_eq!(backoffer.variables().backoff_weight, 30);
         assert_eq!(
-            super::new_cop_backoffer(None).variables().backoff_weight,
+            crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, None).variables().backoff_weight,
             tikv_client::Variables::default().backoff_weight
         );
     }

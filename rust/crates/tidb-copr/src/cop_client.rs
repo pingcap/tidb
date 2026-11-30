@@ -24,6 +24,21 @@ use crate::query_transport::{send_request, QueryOperation, QueryTransport};
 use tidb_txnkv::TransportRequest;
 use tidb_txnkv::RequestTypeSupportedChecker;
 
+/// Go `CopNextMaxBackoff`, in milliseconds: a task's backoff budget, shared
+/// by its sends, its region-miss rebuilds and its lock resolution.
+pub const COP_NEXT_MAX_BACKOFF: u64 = 20_000;
+
+/// Go `backoff.NewBackofferWithVars(ctx, maxSleep, vars)`: nil vars are
+/// client-go's `kv.DefaultVars`.
+pub fn new_backoffer_with_vars(
+    max_sleep: u64,
+    vars: Option<Arc<tikv_client::Variables>>,
+) -> tikv_client::tikv::Backoffer {
+    match vars {
+        Some(vars) => tikv_client::tikv::Backoffer::with_variables(Default::default(), max_sleep, vars),
+        None => tikv_client::tikv::Backoffer::new(Default::default(), max_sleep),
+    }
+}
 
 /// Builds one worker-local query transport from process-owned shared handles.
 ///
@@ -109,5 +124,23 @@ where
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
         RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
+    }
+}
+
+#[cfg(test)]
+mod backoffer_tests {
+    /// Go `NewBackofferWithVars(ctx, copBuildTaskMaxBackoff, nil)`: nil vars
+    /// are `kv.DefaultVars`, whose `BackOffWeight` (2) scales the budget;
+    /// a request's vars scale it by their own weight.
+    #[test]
+    fn nil_vars_are_client_go_default_vars() {
+        let bo = super::new_backoffer_with_vars(crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF, None);
+        assert_eq!(bo.max_sleep_ms(), 10_000);
+        let vars = tikv_client::Variables {
+            backoff_weight: 3,
+            ..Default::default()
+        };
+        let bo = super::new_backoffer_with_vars(super::COP_NEXT_MAX_BACKOFF, Some(std::sync::Arc::new(vars)));
+        assert_eq!(bo.max_sleep_ms(), 60_000);
     }
 }

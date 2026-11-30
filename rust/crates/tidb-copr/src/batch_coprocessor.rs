@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use tidb_proto::coprocessor;
 use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::retry::RegionBackoffBudget;
+use tikv_client::tikv::Backoffer;
 use tidb_txnkv::{
     CancelHandle, KvRequestMetadata, MppContext, MppStoreTask, QueryResponseError,
     QueryResultSubset, TransportRequest,
@@ -89,6 +89,8 @@ struct BatchCopWorker<S: tikv_client::PdClient> {
     /// Go `enableCollectExecutionInfo`: distsql's
     /// `ClientSendOption.EnableCollectExecutionInfo`, the instance config.
     enable_collect_execution_info: bool,
+    /// Go `vars`.
+    vars: Option<Arc<tikv_client::Variables>>,
 }
 
 use crate::batch_cop_tasks::Ranges;
@@ -97,6 +99,7 @@ use crate::batch_cop_tasks::Ranges;
 /// `buildBatchCopTasksForPartitionedTable` as the batch coprocessor calls
 /// them: not MPP, no continuity balance, Go's `DispatchPolicyInvalid`.
 async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
+    bo: &mut Backoffer,
     store: &TikvStore<S>,
     req: &KvRequestMetadata,
     ctx: &Arc<dyn MppContext>,
@@ -105,6 +108,7 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     partition_ids: &[i64],
 ) -> Result<(Vec<MppStoreTask>, Vec<String>), String> {
     crate::batch_cop_tasks::build_batch_cop_tasks(
+        bo,
         store,
         ranges_for_each_physical_table,
         partition_ids,
@@ -168,7 +172,11 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
             .map(|pi| (to_native(&pi.key_ranges), pi.id))
             .unzip()
     };
-    let build = build_batch_cop_tasks(store, &req, &ctx, &kv_context, ranges, &partition_ids);
+    let mut bo = crate::cop_client::new_backoffer_with_vars(
+        crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
+        request.variables(),
+    );
+    let build = build_batch_cop_tasks(&mut bo, store, &req, &ctx, &kv_context, ranges, &partition_ids);
     let tasks = store.block_on(async {
         if req.max_execution_time_ms == 0 {
             return Some(build.await);
@@ -202,6 +210,7 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
             .instance
             .enable_collect_execution_info
             .load(),
+        vars: request.variables(),
     });
     // Go `batchCopIterator.run`: a goroutine per task; the channel closes
     // when the last of them returns.
@@ -234,10 +243,13 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
     /// Go `batchCopIterator.handleTask`.
     async fn handle_task(&self, task: MppStoreTask) {
         // Go `backoff.NewBackofferWithVars(ctx, CopNextMaxBackoff, b.vars)`.
-        let mut bo = RegionBackoffBudget::campaign_default();
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ReduceCopNextMaxBackoff").is_some_and(|val| val.bool()) {
-            bo = RegionBackoffBudget::new(std::time::Duration::from_millis(2));
-        }
+        let mut bo_max_sleep = crate::cop_client::COP_NEXT_MAX_BACKOFF;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/copr/ReduceCopNextMaxBackoff", |val| {
+            if val.bool() {
+                bo_max_sleep = 2;
+            }
+        });
+        let mut bo = crate::cop_client::new_backoffer_with_vars(bo_max_sleep, self.vars.clone());
         let mut tasks = vec![task];
         let mut idx = 0;
         while idx < tasks.len() {
@@ -264,6 +276,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
     /// them into tasks again.
     async fn retry_batch_cop_task(
         &self,
+        bo: &mut Backoffer,
         task: &MppStoreTask,
     ) -> Result<Vec<MppStoreTask>, QueryResponseError> {
         let sorted = |regions: &[coprocessor::RegionInfo]| -> Ranges {
@@ -285,6 +298,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 .unzip()
         };
         build_batch_cop_tasks(
+            bo,
             &self.store,
             &self.req,
             &self.ctx,
@@ -304,7 +318,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
     /// when its store could not be reached.
     async fn handle_task_once(
         &self,
-        bo: &mut RegionBackoffBudget,
+        bo: &mut Backoffer,
         task: &MppStoreTask,
     ) -> Result<Vec<MppStoreTask>, QueryResponseError> {
         let first_key = task
@@ -383,7 +397,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             Err(error) => {
                 // E.g. RPC error like "connection refused"? retry the task
                 if on_send_fail_for_batch_regions(self.ctx.as_ref(), bo, &target, task, &error).await {
-                    return self.retry_batch_cop_task(task).await;
+                    return self.retry_batch_cop_task(bo, task).await;
                 }
                 // Go `derr.ToTiDBErr(err)`: a canceled send is its own
                 // error; an exhausted TiFlash RPC backoff is the server
@@ -399,7 +413,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
     /// Go `batchCopIterator.handleStreamedBatchCopResponse`.
     async fn handle_streamed_batch_cop_response(
         &self,
-        bo: &mut RegionBackoffBudget,
+        bo: &mut Backoffer,
         mut response: BatchCoprocessorStreamResponse,
         task: &MppStoreTask,
     ) -> Result<(), QueryResponseError> {
@@ -422,12 +436,14 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 Err(error) => {
                     // Go `bo.Backoff(tikv.BoTiKVRPC(), errors.Errorf("recv
                     // stream response error: %v, task store addr: %s", ...))`.
-                    let Ok(delay) = bo.next_delay(tikv_client::retry::BO_TIKV_RPC) else {
-                        return Err(QueryResponseError::Source(error.to_string()));
-                    };
-                    let waited = crate::mpp_client::mpp_retry_wait(self.ctx.as_ref(), delay).await;
-                    bo.finish_wait(waited.is_ok());
-                    if waited.is_err() {
+                    if !crate::mpp_client::mpp_backoff(
+                        bo,
+                        self.ctx.as_ref(),
+                        tikv_client::retry::BO_TIKV_RPC,
+                        error.to_string(),
+                    )
+                    .await
+                    {
                         return Err(QueryResponseError::Source(error.to_string()));
                     }
                     // No coprocessor.Response for network error, rebuild task based on the last success one.
@@ -442,7 +458,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         &self,
         response: coprocessor::BatchResponse,
         task: &MppStoreTask,
-        bo: &RegionBackoffBudget,
+        bo: &Backoffer,
     ) -> Result<(), QueryResponseError> {
         if !response.other_error.is_empty() {
             return Err(QueryResponseError::Source(format!(
@@ -461,7 +477,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         let mut runtime = tidb_txnkv::ResponseRuntimeStats::default();
         if self.enable_collect_execution_info {
             runtime.callee_address.clone_from(&task.address);
-            bo.with_backoffer(|bo| runtime.collect_backoff(bo));
+            runtime.collect_backoff(bo);
         }
         let resp = QueryResultSubset {
             data: response.data,
