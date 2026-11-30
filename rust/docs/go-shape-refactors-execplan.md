@@ -63,6 +63,19 @@ that a Go call site ports as written: callers hold client-go's types
 
 ## Surprises & Discoveries
 
+- R2b recon: a session's transaction is four layers where Go has two.
+  `cluster_table_storage::SessionTransaction` (state behind a Mutex) ->
+  `transaction/client.rs::TikvTxn` -> `driver/tikv_transaction.rs::
+  TikvTransactionDriver` -> client `SyncTransaction` (Go: `LazyTxn` ->
+  `tikvTxn{*tikv.KVTxn}`). `TikvTxn` and the driver layer share 8 method
+  names (commit, rollback, finish_without_writes, mem_buffer, locked_keys,
+  staged_value, staged_entries, set_commit_details) and `TikvTxn` makes 54
+  `self.engine` calls. Go `KVTxn.GetSnapshot()` is emulated by beginning a
+  second read-only transaction (`committed_snapshot_driver`) though `TikvTxn`
+  already holds its `TikvSnapshot`. Target layout follows Go's flat
+  `pkg/store/driver/txn`: `txn_driver.rs` (tikvTxn), `txn_error.rs`
+  (error.go), `snapshot.rs`, `unionstore_driver.rs`.
+
 - `RegionBackoffBudget` set `backoff_weight: 1`; Go's nil vars are
   `kv.DefaultVars` (weight 2), so every MPP / batch-cop budget was half of Go's.
 - Go's batch-cop task builders take the caller's `bo`; the Rust builders made
