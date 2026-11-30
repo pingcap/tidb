@@ -18,6 +18,9 @@
 //! over the batch's handles -- and to the result channel, which `Next` drains
 //! in index order.
 
+mod worker_pool;
+
+use self::worker_pool::LookupWorkerPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -187,6 +190,55 @@ fn abort_adaptive_limit_reservation(
     }
 }
 
+/// The index worker publishes tasks in index order. Only tasks that carry
+/// unresolved handles need to be submitted to the lookup worker pool.
+struct LookupTaskSender {
+    results: SyncSender<TaskDone>,
+    workers: Arc<LookupWorkerPool>,
+    shared: Arc<Shared>,
+    table_request: Arc<tidb_proto::tipb::DagRequest>,
+}
+
+impl LookupTaskSender {
+    fn submit_table(&self, task: LookupTask) {
+        let shared = Arc::clone(&self.shared);
+        let request = Arc::clone(&self.table_request);
+        let job = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+            if shared.finished.load(Ordering::Acquire) {
+                return;
+            }
+            let started = std::time::Instant::now();
+            let done = task.done.clone();
+            let rows = execute_table_task(&shared, &request, task);
+            if let (Some(stats), Ok(rows)) = (shared.stats.as_ref(), rows.as_ref()) {
+                stats
+                    .table_task_recorder()
+                    .record_table_task(started, rows.order.len());
+            }
+            let _ = done.send(rows);
+        });
+        self.workers.submit(job);
+    }
+
+    fn dispatch(&self, task: LookupTask, done: TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> {
+        self.submit_table(task);
+        self.publish(done)
+    }
+
+    fn publish(&self, task: TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> {
+        match self.results.try_send(task) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(task)) => Err(std::sync::mpsc::SendError(task)),
+            Err(std::sync::mpsc::TrySendError::Full(task)) => {
+                // The reader may be waiting on a table job in this worker's
+                // queue. Complete an earlier FIFO job before waiting for room.
+                self.workers.run_one_queued_job();
+                self.results.send(task)
+            }
+        }
+    }
+}
+
 /// Go `IndexLookUpExecutor`.
 pub struct IndexLookUpExecutor {
     meta: ExecutorMeta,
@@ -255,8 +307,8 @@ pub struct IndexLookUpExecutor {
     /// Go `cancelFunc` of `workerCtx`, which an index worker waiting for
     /// adaptive admission listens on.
     worker_cancel: Option<tidb_gocontext::CancelFunc>,
-    workers: Vec<tidb_goruntime::goroutine::GoHandle<()>>,
-    worker_started: bool,
+    /// Go `pool`, present between the first Next and Close.
+    workers: Option<Arc<LookupWorkerPool>>,
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
@@ -528,8 +580,7 @@ impl IndexLookUpExecutor {
             adaptive_limit_controller: None,
             report_adaptive_limit_stats: false,
             worker_cancel: None,
-            workers: Vec::new(),
-            worker_started: false,
+            workers: None,
             dummy,
         }))
     }
@@ -808,9 +859,6 @@ impl IndexLookUpExecutor {
         self.worker_cancel = Some(worker_cancel);
         let (result_tx, result_rx) = sync_channel::<TaskDone>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
         self.result_ch = Some(result_rx);
-        // Go's workerPool: up to `indexLookupConcurrency` table workers.
-        let (work_tx, work_rx) = sync_channel::<LookupTask>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
-        let work_rx = Arc::new(Mutex::new(work_rx));
         // Go `tableRequest` (`buildTableReq`), rebuilt on `open` for
         // `corColInTblSide`.
         let table_plans: Vec<&PhysicalPlan> = self.shared.table_plans.iter().collect();
@@ -822,31 +870,13 @@ impl IndexLookUpExecutor {
         )
         .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
-        let table_request = Arc::new(table_request);
-        for _ in 0..self.index_lookup_concurrency.max(1) {
-            let shared = Arc::clone(&self.shared);
-            let work_rx = Arc::clone(&work_rx);
-            let table_request = Arc::clone(&table_request);
-            // Go's table workers run under `e.workerCtx`, the context of the
-            // `Next` that started them.
-            self.workers.push(tidb_goruntime::goroutine::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || loop {
-                let next = work_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
-                let Ok(task) = next else {
-                    return;
-                };
-                if shared.finished.load(Ordering::Acquire) {
-                    return;
-                }
-                let started = std::time::Instant::now();
-                let done = task.done.clone();
-                let rows = execute_table_task(&shared, &table_request, task);
-                // Go `execTableTask`'s `TableRowScan` / `TableTaskNum`.
-                if let (Some(stats), Ok(rows)) = (shared.stats.as_ref(), rows.as_ref()) {
-                    stats.table_task_recorder().record_table_task(started, rows.order.len());
-                }
-                let _ = done.send(rows);
-            })));
-        }
+        let workers = LookupWorkerPool::new(self.index_lookup_concurrency, adaptive_limit_controller.is_some());
+        let sender = LookupTaskSender {
+            results: result_tx,
+            workers: Arc::clone(&workers),
+            shared: Arc::clone(&self.shared),
+            table_request: Arc::new(table_request),
+        };
         // Go `startIndexWorker`: the index worker's tracker, which its
         // requests charge (`SetMemTracker(tracker)`).
         let index_mem_tracker = tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_INDEX_WORKER, -1);
@@ -880,10 +910,11 @@ impl IndexLookUpExecutor {
             pending_handles: Vec::new(),
             pending_handles_mem_usage: 0,
         };
-        self.workers.push(tidb_goruntime::goroutine::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
-            index_worker.run(&result_tx, &work_tx);
-        })));
-        self.worker_started = true;
+        let worker = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+            index_worker.run(&sender);
+        });
+        workers.submit(worker);
+        self.workers = Some(workers);
         Ok(())
     }
 
@@ -1060,21 +1091,17 @@ impl IndexWorker {
     /// Go `startIndexWorker`'s goroutine: the handles of every key range,
     /// one result at a time (or, for a merge, every range merged by the
     /// order-by columns), cut into table tasks.
-    fn run(
-        mut self,
-        result_tx: &SyncSender<TaskDone>,
-        work_tx: &SyncSender<LookupTask>,
-    ) {
+    fn run(mut self, sender: &LookupTaskSender) {
         let total = self.kv_ranges.len();
         let ranges = std::mem::take(&mut self.kv_ranges);
         let fail = |error: ExecError| {
             // Go `syncErr`: a failed task that carries the error.
             let (done_tx, done_rx) = sync_channel(1);
             let _ = done_tx.send(Err(error));
-            let _ = result_tx.send(done_rx.into());
+            let _ = sender.publish(done_rx.into());
         };
         if self.index_look_up_push_down {
-            if let Err(error) = self.run_push_down(ranges, result_tx, work_tx) {
+            if let Err(error) = self.run_push_down(ranges, sender) {
                 fail(error);
             }
             return;
@@ -1114,7 +1141,7 @@ impl IndexWorker {
         for (idx, source) in results.iter_mut().enumerate() {
             // Go `tableLookUpTask.partitionTable = prunedPartitions[curResultIdx]`.
             let partition = self.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
-            match self.fetch_handles(source.as_mut(), partition, &mut chk, &handle_offsets, result_tx, work_tx) {
+            match self.fetch_handles(source.as_mut(), partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done)) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
@@ -1213,8 +1240,7 @@ impl IndexWorker {
         partition: Option<i64>,
         chk: &mut Chunk,
         handle_offsets: &[usize],
-        result_tx: &SyncSender<TaskDone>,
-        work_tx: &SyncSender<LookupTask>,
+        mut dispatch: impl FnMut(LookupTask, TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>>,
     ) -> Result<bool, ExecError> {
         loop {
             if self.reached_pushed_limit() {
@@ -1266,12 +1292,7 @@ impl IndexWorker {
             if self.reached_pushed_limit() {
                 let _ = source.close();
             }
-            if work_tx.send(task).is_err() {
-                let mut reservation = done.adaptive_limit_reservation;
-                abort_adaptive_limit_reservation(self.adaptive_limit_controller.as_deref(), &mut reservation);
-                return Ok(false);
-            }
-            if let Err(std::sync::mpsc::SendError(mut done)) = result_tx.send(done) {
+            if let Err(std::sync::mpsc::SendError(mut done)) = dispatch(task, done) {
                 abort_adaptive_limit_reservation(
                     self.adaptive_limit_controller.as_deref(),
                     &mut done.adaptive_limit_reservation,
@@ -1292,8 +1313,7 @@ impl IndexWorker {
     fn run_push_down(
         &mut self,
         ranges: Vec<Vec<tidb_kv::KeyRange>>,
-        result_tx: &SyncSender<TaskDone>,
-        work_tx: &SyncSender<LookupTask>,
+        sender: &LookupTaskSender,
     ) -> Result<(), ExecError> {
         let total = ranges.len();
         let mut results = Vec::with_capacity(total);
@@ -1339,7 +1359,7 @@ impl IndexWorker {
                         mem_usage: 0,
                         mem_tracker,
                     }));
-                    if result_tx.send(done_rx.into()).is_err() {
+                    if sender.publish(done_rx.into()).is_err() {
                         break 'results;
                     }
                 }
@@ -1348,7 +1368,7 @@ impl IndexWorker {
                     let handles_cap = handles.capacity();
                     let task = LookupTask { id: self.next_task_id, handles, handles_cap, partition, idx_rows: None, done: done_tx };
                     self.next_task_id += 1;
-                    if work_tx.send(task).is_err() || result_tx.send(done_rx.into()).is_err() {
+                    if sender.dispatch(task, done_rx.into()).is_err() {
                         break 'results;
                     }
                 }
@@ -2091,7 +2111,7 @@ impl Executor for IndexLookUpExecutor {
             req.reset();
             return Ok(());
         }
-        if !self.worker_started {
+        if self.workers.is_none() {
             self.start_workers(req.required_rows())?;
         }
         req.reset();
@@ -2126,10 +2146,9 @@ impl Executor for IndexLookUpExecutor {
         if let Some(result_ch) = self.result_ch.take() {
             while result_ch.recv().is_ok() {}
         }
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        if let Some(workers) = self.workers.take() {
+            workers.wait();
         }
-        self.worker_started = false;
         self.result_curr = None;
         // Go `RegisterStats(e.ID(), e.stats)`, with the direct lookup's
         // adaptive snapshot.

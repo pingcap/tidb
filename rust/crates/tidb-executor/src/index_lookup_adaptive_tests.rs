@@ -186,6 +186,20 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
     }
 }
 
+/// Capture the dispatched tasks so the test can inspect their reservations
+/// without opening a table reader or issuing a storage request.
+fn capture_tasks<'a>(
+    result: &'a std::sync::mpsc::SyncSender<TaskDone>,
+    work: &'a std::sync::mpsc::SyncSender<LookupTask>,
+) -> impl FnMut(LookupTask, TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> + 'a {
+    move |task, done| {
+        if work.send(task).is_err() {
+            return Err(std::sync::mpsc::SendError(done));
+        }
+        result.send(done)
+    }
+}
+
 fn int_values(handles: &[Handle]) -> Vec<i64> {
     handles.iter().map(|handle| handle.int_value().expect("an int handle")).collect()
 }
@@ -264,7 +278,7 @@ fn test_adaptive_limit_pending_handles() {
     let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     let error = canceled_worker
-        .fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx)
+        .fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx))
         .expect_err("a canceled reservation fails the extraction");
     assert!(format!("{error:?}").contains("context canceled"), "{error:?}");
     assert_eq!(canceled_controller.snapshot().lookup_reserved, 0);
@@ -283,7 +297,7 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     source.error = Some("adaptive limit extraction failed");
     let error = worker
-        .fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx)
+        .fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx))
         .expect_err("the extraction error surfaces");
     assert!(format!("{error:?}").contains("adaptive limit extraction failed"), "{error:?}");
     let snapshot = controller.snapshot();
@@ -295,7 +309,7 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
     let mut source = OversizedChunkSelectResult::new(Vec::new());
-    assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx).unwrap());
+    assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
 
     // partial extraction dispatch: the task owns the trimmed reservation
@@ -304,7 +318,7 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let (result_tx, result_rx) = sync_channel::<TaskDone>(4);
     let (work_tx, work_rx) = sync_channel::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
-    assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx).unwrap());
+    assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
     let done = result_rx.try_recv().expect("one dispatched task");
     assert_eq!(done.adaptive_limit_reservation, 1);
     assert_eq!(done.handles, 1);
@@ -322,7 +336,7 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
     worker.shared.finished.store(true, std::sync::atomic::Ordering::Release);
     let mut source = OversizedChunkSelectResult::new(vec![1, 2]);
-    assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx).unwrap());
+    assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
 
     // a closed result channel aborts the dispatched reservation
@@ -332,6 +346,6 @@ fn test_adaptive_limit_reservation_exit_paths() {
     drop(result_rx);
     let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1, 2]);
-    assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx).unwrap());
+    assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
 }
