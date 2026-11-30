@@ -116,7 +116,11 @@ func (m *memIndex) Prefix(prefix string) (PostingCursor, error) {
 		}
 	}
 	slices.Sort(terms)
-	var postings []Posting
+	n := 0
+	for _, term := range terms {
+		n += len(m.postings[term])
+	}
+	postings := make([]Posting, 0, n)
 	for _, term := range terms {
 		postings = append(postings, m.postings[term]...)
 	}
@@ -207,7 +211,7 @@ func TestOpenPostingsBooleanForms(t *testing.T) {
 			} else {
 				require.Equal(t, tc.want, got)
 			}
-			require.Equal(t, index.scan(t, query), got, "index and scan must agree")
+			requirePostingsMatch(t, index, query, got, "index and scan must agree")
 		})
 	}
 	// Every cursor that was opened was closed.
@@ -217,6 +221,46 @@ func TestOpenPostingsBooleanForms(t *testing.T) {
 // TestOpenPostingsNgramPhrases covers the case that motivates positions: an
 // NGRAM query is a phrase over grams, and rows that merely contain the grams
 // somewhere must not be returned.
+// A phrase holding a stopword is read through its indexed words, which can
+// line up in a row whose stopword differs. Such a row is a candidate when the
+// phrase is required, and must not be removed when the phrase is excluded:
+// the MATCH above the index read decides it.
+func TestOpenPostingsPhraseWithStopword(t *testing.T) {
+	index := newMemIndex(t, standardConfig())
+	index.add(t, 1, "alpha the beta")
+	index.add(t, 2, "alpha of beta")
+	index.add(t, 3, "alpha beta")
+
+	for _, tc := range []struct {
+		search     string
+		matches    []int64
+		candidates []int64
+	}{
+		{`+"alpha the beta"`, []int64{1}, []int64{1, 2}},
+		{`+alpha -"alpha the beta"`, []int64{2, 3}, []int64{1, 2, 3}},
+		{`+alpha +the`, nil, nil},
+	} {
+		t.Run(tc.search, func(t *testing.T) {
+			query, err := CompileBooleanQuery(tc.search, standardConfig())
+			require.NoError(t, err)
+			require.Equal(t, tc.matches, nilIfEmpty(index.scan(t, query)))
+			iter, err := query.OpenPostings(index)
+			require.NoError(t, err)
+			got := drain(t, iter)
+			require.Equal(t, tc.candidates, nilIfEmpty(got))
+			requirePostingsMatch(t, index, query, got)
+		})
+	}
+	require.Equal(t, index.opened, index.closed)
+}
+
+func nilIfEmpty(handles []int64) []int64 {
+	if len(handles) == 0 {
+		return nil
+	}
+	return handles
+}
+
 func TestOpenPostingsNgramPhrases(t *testing.T) {
 	index := newMemIndex(t, ngramConfig())
 	index.add(t, 1, "数据库系统")
@@ -247,7 +291,7 @@ func TestOpenPostingsNgramPhrases(t *testing.T) {
 			require.NoError(t, err)
 			got := drain(t, iter)
 			require.Equal(t, tc.want, got)
-			require.Equal(t, index.scan(t, query), got)
+			requirePostingsMatch(t, index, query, got)
 		})
 	}
 }
@@ -282,7 +326,7 @@ func TestOpenPostingsAgreesWithScan(t *testing.T) {
 				iter, err := query.OpenPostings(index)
 				require.NoError(t, err)
 				got := drain(t, iter)
-				require.Equal(t, index.scan(t, query), got, "config %v round %d query %d: %q", config.ParserType, round, q, search)
+				requirePostingsMatch(t, index, query, got, "config %v round %d query %d: %q", config.ParserType, round, q, search)
 			}
 			require.Equal(t, index.opened, index.closed)
 		}
@@ -696,7 +740,7 @@ func TestOpenPostingsCommonHandles(t *testing.T) {
 		require.NoError(t, iter.Close())
 		require.Zero(t, src.charged, search)
 		slices.Sort(got)
-		require.Equal(t, index.scan(t, query), got, search)
+		requirePostingsMatch(t, index, query, got, search)
 	}
 }
 
@@ -847,4 +891,57 @@ func TestEstimatePostingRows(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, c.exact, query.RowsFromPostings(), c.search)
 	}
+}
+
+// requirePostingsMatch checks the rows OpenPostings yielded for query. They
+// are the rows the query matches when its postings are exact. A phrase the
+// index checks only through its indexed words yields a superset: every row
+// the query matches, and no row outside the candidates the index can name.
+func requirePostingsMatch(t *testing.T, index *memIndex, query *Query, got []int64, msgAndArgs ...any) {
+	want := index.scan(t, query)
+	if query.matchesNothing || postingsExact(query.root) {
+		require.Equal(t, want, got, msgAndArgs...)
+		return
+	}
+	candidates := make([]int64, 0)
+	for handle, doc := range index.docs {
+		document, err := BuildDocument([]ColumnInput{{Text: doc}}, index.analyzer)
+		require.NoError(t, err)
+		if candidateMatch(query.root, document, query) {
+			candidates = append(candidates, handle)
+		}
+	}
+	slices.Sort(candidates)
+	require.Subset(t, got, want, msgAndArgs...)
+	require.Equal(t, candidates, got, msgAndArgs...)
+}
+
+// candidateMatch is the match the posting engine computes: a verified phrase
+// is its indexed words, and a group subtracts only exact children.
+func candidateMatch(node queryNode, doc *Document, query *Query) bool {
+	switch n := node.(type) {
+	case verifiedPhraseNode:
+		return candidateMatch(n.anchor, doc, query)
+	case groupNode:
+		for _, child := range n.must {
+			if !candidateMatch(child, doc, query) {
+				return false
+			}
+		}
+		for _, child := range n.mustNot {
+			if postingsExact(child) && child.match(doc, query.collator) {
+				return false
+			}
+		}
+		if len(n.must) > 0 {
+			return true
+		}
+		for _, child := range n.should {
+			if candidateMatch(child, doc, query) {
+				return true
+			}
+		}
+		return false
+	}
+	return node.match(doc, query.collator)
 }
