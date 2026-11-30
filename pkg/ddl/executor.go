@@ -2992,6 +2992,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	if t.Meta().Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("ALTER TABLE PARTITIONING of a table with AFFINITY option")
 	}
+	if err = checkTablePartitioningForeignKeys(e.infoCache.GetLatest(), schema.Name.L, meta); err != nil {
+		return err
+	}
 
 	piOld := meta.GetPartitionInfo()
 	var partNames []string
@@ -3663,7 +3666,7 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 	return nil
 }
 
-func checkExchangePartition(pt *model.TableInfo, nt *model.TableInfo) error {
+func checkExchangePartition(is infoschema.InfoSchema, ntSchema string, pt *model.TableInfo, nt *model.TableInfo) error {
 	if nt.IsView() || nt.IsSequence() {
 		return errors.Trace(dbterror.ErrCheckNoSuchTable)
 	}
@@ -3678,8 +3681,8 @@ func checkExchangePartition(pt *model.TableInfo, nt *model.TableInfo) error {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("EXCHANGE PARTITION of a table with AFFINITY option")
 	}
 
-	if len(nt.ForeignKeys) > 0 {
-		return errors.Trace(dbterror.ErrPartitionExchangeForeignKey.GenWithStackByArgs(nt.Name))
+	if err := checkExchangePartitionForeignKeys(is, ntSchema, nt); err != nil {
+		return err
 	}
 	if err := checkExchangePartitionMaterializedViewConstraints(pt, "partitioned table"); err != nil {
 		return err
@@ -3732,7 +3735,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 	if metadef.IsReservedID(ntMeta.ID) || isSystemTableInNextGen(ntSchema.Name.L, ntMeta.Name.L) {
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Exchange partition on system table '%s.%s'", ntSchema.Name.L, ntMeta.Name.L))
 	}
-	err = checkExchangePartition(ptMeta, ntMeta)
+	err = checkExchangePartition(e.infoCache.GetLatest(), ntSchema.Name.L, ptMeta, ntMeta)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6106,7 +6109,7 @@ func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName
 	if err != nil {
 		return err
 	}
-	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
+	if !hasForeignKeySupportingIndex(t.Meta(), t.Meta().Indices, fkInfo.Cols, true, false) {
 		// Need to auto create index for fk cols
 		if ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
 			ctx.GetSessionVars().StmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
@@ -6168,14 +6171,7 @@ func (e *executor) DropForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName a
 		return errors.Trace(infoschema.ErrTableNotExists.GenWithStackByArgs(ti.Schema, ti.Name))
 	}
 
-	foundFK := false
-	for _, fk := range t.Meta().ForeignKeys {
-		if fk.Name.L == fkName.L {
-			foundFK = true
-			break
-		}
-	}
-	if !foundFK {
+	if model.FindFKInfoByName(t.Meta().ForeignKeys, fkName.L) == nil {
 		return infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
 	}
 

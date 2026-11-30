@@ -94,15 +94,15 @@ func prepareDropTablesWithForeignKeys(
 	if err := deps.checkDrop(idents); err != nil {
 		return nil, err
 	}
-	return deps.orderDropTables(objects), nil
+	return deps.orderDropTables(objects)
 }
 
 // orderDropTables orders children before their referenced
 // parents. Each table is dropped by an independent DDL job, so this prevents a
 // referring child from being renamed between an earlier parent job and its own
-// later job. Cycles retain their input order and are rejected by the owner-side
-// foreign-key check unless foreign_key_checks is disabled.
-func (deps foreignKeyDependencies) orderDropTables(objects []*ast.TableName) []*ast.TableName {
+// later job. Multi-table cycles cannot succeed through independent jobs while
+// foreign_key_checks is enabled, so reject them before submitting any job.
+func (deps foreignKeyDependencies) orderDropTables(objects []*ast.TableName) ([]*ast.TableName, error) {
 	// The graph represents tables, not occurrences in the DROP statement.
 	// Keep occurrences together when expanding the order so duplicate/missing-table
 	// diagnostics remain the responsibility of the existing DROP executor.
@@ -153,9 +153,17 @@ func (deps foreignKeyDependencies) orderDropTables(objects []*ast.TableName) []*
 			}
 		}
 		if selected < 0 {
-			for i := range objects {
-				if !processed[i] {
-					ordered = append(ordered, groups[i]...)
+			for i, parent := range objects {
+				if processed[i] {
+					continue
+				}
+				key := schemaAndTable{schema: parent.Schema.L, table: parent.Name.L}
+				for _, ref := range deps[key] {
+					childIdx, ok := objectIndex[schemaAndTable{schema: ref.ChildSchema.L, table: ref.ChildTable.L}]
+					if ok && childIdx != i && !processed[childIdx] {
+						return nil, errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
+							parent.Name, ref.ChildFKName, ref.ChildTable))
+					}
 				}
 			}
 			break
@@ -166,5 +174,5 @@ func (deps foreignKeyDependencies) orderDropTables(objects []*ast.TableName) []*
 			indegree[parentIdx]--
 		}
 	}
-	return ordered
+	return ordered, nil
 }

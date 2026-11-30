@@ -16,6 +16,7 @@ package ddl_test
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -255,7 +256,7 @@ func TestTruncateOrDropTableWithForeignKeyReferred2(t *testing.T) {
 	tk.MustExec("create table t2 (a int, b int, foreign key fk(b) references t1(id));")
 	wg.Wait()
 	require.Error(t, dropErr)
-	require.Equal(t, "[ddl:1701]Cannot truncate a table referenced in a foreign key constraint (`test`.`t2` CONSTRAINT `fk`)", dropErr.Error())
+	require.Equal(t, "[ddl:3730]Cannot drop table 't1' referenced by a foreign key constraint 'fk' on table 't2'.", dropErr.Error())
 }
 
 func TestDropIndexNeededInForeignKey2(t *testing.T) {
@@ -485,13 +486,52 @@ func TestForeignKeyDropOrderBoundaries(t *testing.T) {
 	tk.MustExec("create table a(id int primary key, pid int)")
 	tk.MustExec("create table b(id int primary key, pid int, foreign key(pid) references a(id))")
 	tk.MustExec("alter table a add foreign key(pid) references b(id)")
-	require.Error(t, tk.ExecToErr("drop table if exists a,a,b"))
+	tk.MustExec("create table unrelated(id int primary key)")
+	err := tk.ExecToErr("drop table if exists unrelated,a,a,b")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "[ddl:3730]")
+	tk.MustQuery("show tables like 'unrelated'").Check(testkit.Rows("unrelated"))
 	tk.MustQuery("show tables like 'a'").Check(testkit.Rows("a"))
 	tk.MustQuery("show tables like 'b'").Check(testkit.Rows("b"))
 	tk.MustExec("set foreign_key_checks=0")
-	tk.MustExec("drop table if exists a,a,b")
+	tk.MustExec("drop table if exists unrelated,a,a,b")
+	tk.MustQuery("show tables like 'unrelated'").Check(testkit.Rows())
 	tk.MustQuery("show tables like 'a'").Check(testkit.Rows())
 	tk.MustQuery("show tables like 'b'").Check(testkit.Rows())
+}
+
+func TestCancelCreateTableWithForeignKeysInDeleteOnly(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tkCancel := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tkCancel.MustExec("use test")
+	tk.MustExec("create table parent (a int primary key)")
+
+	var cancelRows [][]any
+	var cancelRunErr error
+	intercepted := false
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionCreateTable && job.TableName == "child" && job.SchemaState == model.StateDeleteOnly && !intercepted {
+			intercepted = true
+			rs, err := tkCancel.Exec("admin cancel ddl jobs " + strconv.FormatInt(job.ID, 10))
+			cancelRunErr = err
+			if err == nil {
+				cancelRows = tkCancel.ResultSetToResult(rs, "").Rows()
+			}
+		}
+	})
+	tk.MustExec("create table child (a int, foreign key (a) references parent(a))")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+	require.True(t, intercepted)
+	require.NoError(t, cancelRunErr)
+	require.Len(t, cancelRows, 1)
+	require.Contains(t, cancelRows[0][1].(string), "[ddl:8226]")
+	require.Contains(t, cancelRows[0][1].(string), "can't be cancelled now")
+	tk.MustExec("insert into parent values (1)")
+	tk.MustExec("insert into child values (1)")
+	tk.MustExec("alter table child add column b int")
 }
 
 func TestForeignKeyDropConcurrentRename(t *testing.T) {

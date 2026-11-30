@@ -1737,8 +1737,6 @@ func BuildHiddenColumnInfo(ctx *metabuild.Context, indexPartSpecifications []*as
 	return hiddenCols, nil
 }
 
-// addIndexForForeignKey uses to auto create an index for the foreign key if the table doesn't have any index cover the
-// foreign key columns.
 func isIntCol(col *model.ColumnInfo) bool {
 	switch col.GetType() {
 	case mysql.TypeLong, mysql.TypeLonglong,

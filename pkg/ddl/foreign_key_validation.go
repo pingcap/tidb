@@ -62,7 +62,7 @@ func checkRecoverTableForeignKeys(is infoschema.InfoSchema, schema string, recov
 	tbInfo := recoverInfo.TableInfo
 	for _, fk := range tbInfo.ForeignKeys {
 		if fk.Version >= model.FKVersion1 {
-			if err := checkRecoverForeignKeyOrigin(recoverInfo, snapshotMeta); err != nil {
+			if err := checkRecoverForeignKeyOrigin(schema, recoverInfo, snapshotMeta); err != nil {
 				return err
 			}
 			break
@@ -86,7 +86,7 @@ func checkRecoverTableForeignKeys(is infoschema.InfoSchema, schema string, recov
 
 // checkRecoverForeignKeyOrigin validates historical identity before checking the
 // restored definition. Call only for a table with enforced foreign keys.
-func checkRecoverForeignKeyOrigin(recoverInfo *model.RecoverTableInfo, snapshotMeta meta.Reader) error {
+func checkRecoverForeignKeyOrigin(schema string, recoverInfo *model.RecoverTableInfo, snapshotMeta meta.Reader) error {
 	tbInfo := recoverInfo.TableInfo
 	// A legacy submitter may already have renamed the table in the job.
 	// Only the original metadata can distinguish a rewritten self-reference
@@ -95,7 +95,7 @@ func checkRecoverForeignKeyOrigin(recoverInfo *model.RecoverTableInfo, snapshotM
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 			"recover/flashback table without original table metadata")
 	}
-	if recoverInfo.OldTableName == tbInfo.Name.L {
+	if recoverInfo.OldSchemaName == schema && recoverInfo.OldTableName == tbInfo.Name.L {
 		return nil
 	}
 	originalTable, err := snapshotMeta.GetTable(recoverInfo.SchemaID, tbInfo.ID)
@@ -218,6 +218,42 @@ func checkForeignKeyChildren(ctx context.Context, is infoschema.InfoSchema, sche
 	return nil
 }
 
+func areForeignKeyColumnsCompatible(col, refCol *model.ColumnInfo) bool {
+	return col.GetType() == refCol.GetType() &&
+		mysql.HasUnsignedFlag(col.GetFlag()) == mysql.HasUnsignedFlag(refCol.GetFlag()) &&
+		col.GetCharset() == refCol.GetCharset() &&
+		col.GetCollate() == refCol.GetCollate()
+}
+
+func isPKHandleCoveringForeignKeyCols(tbInfo *model.TableInfo, cols []ast.CIStr) bool {
+	if !tbInfo.PKIsHandle || len(cols) != 1 {
+		return false
+	}
+	pkCol := tbInfo.GetPkColInfo()
+	return pkCol != nil && pkCol.Name.L == cols[0].L
+}
+
+func hasForeignKeySupportingIndex(
+	tbInfo *model.TableInfo, indices []*model.IndexInfo, cols []ast.CIStr,
+	publicOnly, allowWriteReorg bool,
+) bool {
+	if isPKHandleCoveringForeignKeyCols(tbInfo, cols) {
+		return true
+	}
+	for _, idx := range indices {
+		if publicOnly {
+			if idx.State != model.StatePublic &&
+				!(allowWriteReorg && idx.State == model.StateWriteReorganization && !idx.IsRemoving()) {
+				continue
+			}
+		}
+		if model.IsIndexPrefixCoveredForForeignKey(tbInfo, idx, cols...) {
+			return true
+		}
+	}
+	return false
+}
+
 func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.FKInfo) error {
 	if referTblInfo.TempTableType != model.TempTableNone || tblInfo.TempTableType != model.TempTableNone {
 		return infoschema.ErrCannotAddForeign
@@ -242,77 +278,126 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 		if col == nil {
 			return dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(fkInfo.Cols[i])
 		}
-		if col.GetType() != refCol.GetType() ||
-			mysql.HasUnsignedFlag(col.GetFlag()) != mysql.HasUnsignedFlag(refCol.GetFlag()) ||
-			col.GetCharset() != refCol.GetCharset() ||
-			col.GetCollate() != refCol.GetCollate() {
+		if !areForeignKeyColumnsCompatible(col, refCol) {
 			return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(col.Name, refCol.Name, fkInfo.Name)
-		}
-		if len(fkInfo.RefCols) == 1 && mysql.HasPriKeyFlag(refCol.GetFlag()) && referTblInfo.PKIsHandle {
-			return nil
 		}
 	}
 	// check refer columns should have index.
-	if model.FindIndexByColumnsForForeignKey(referTblInfo, referTblInfo.Indices, fkInfo.RefCols...) == nil {
+	if !hasForeignKeySupportingIndex(referTblInfo, referTblInfo.Indices, fkInfo.RefCols, referTblInfo != tblInfo, false) {
 		return infoschema.ErrForeignKeyNoIndexInParent.GenWithStackByArgs(fkInfo.Name, fkInfo.RefTable)
 	}
 	return nil
 }
 
 func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo) error {
-	if newCol.GetType() == originalCol.GetType() && newCol.GetFlen() == originalCol.GetFlen() && newCol.GetDecimal() == originalCol.GetDecimal() {
-		return nil
-	}
 	// WARN: is maybe nil.
-	if is == nil {
+	if !vardef.EnableForeignKey.Load() || is == nil {
 		return nil
 	}
+	typeLenChanged := newCol.GetType() != originalCol.GetType() ||
+		newCol.GetFlen() != originalCol.GetFlen() ||
+		newCol.GetDecimal() != originalCol.GetDecimal()
+	fkShapeChanged := typeLenChanged ||
+		mysql.HasUnsignedFlag(newCol.GetFlag()) != mysql.HasUnsignedFlag(originalCol.GetFlag()) ||
+		newCol.GetCharset() != originalCol.GetCharset() ||
+		newCol.GetCollate() != originalCol.GetCollate() ||
+		(!mysql.HasNotNullFlag(originalCol.GetFlag()) && mysql.HasNotNullFlag(newCol.GetFlag()))
+	if !fkShapeChanged {
+		return nil
+	}
+
 	for _, fkInfo := range tbInfo.ForeignKeys {
+		if fkInfo.Version < model.FKVersion1 {
+			continue
+		}
 		for i, col := range fkInfo.Cols {
-			if col.L == originalCol.Name.L {
+			if col.L != originalCol.Name.L {
+				continue
+			}
+			if mysql.HasNotNullFlag(newCol.GetFlag()) &&
+				(ast.ReferOptionType(fkInfo.OnDelete) == ast.ReferOptionSetNull ||
+					ast.ReferOptionType(fkInfo.OnUpdate) == ast.ReferOptionSetNull) {
+				return infoschema.ErrForeignKeyColumnNotNull.GenWithStackByArgs(newCol.Name.O, fkInfo.Name)
+			}
+			var referTblMeta *model.TableInfo
+			if fkInfo.RefSchema.L == dbName && fkInfo.RefTable.L == tbInfo.Name.L {
+				referTblMeta = tbInfo
+			} else {
 				referTable, err := is.TableByName(context.Background(), fkInfo.RefSchema, fkInfo.RefTable)
 				if err != nil {
 					return err
 				}
-				referCol := model.FindColumnInfo(referTable.Meta().Columns, fkInfo.RefCols[i].L)
-				if referCol == nil {
-					return infoschema.ErrColumnNotExists.GenWithStackByArgs(fkInfo.RefCols[i].L, referTable.Meta().Name.L)
-				}
-				if newCol.GetType() != referCol.GetType() {
-					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(newCol.Name, fkInfo.RefCols[i], fkInfo.Name)
-				}
-				if !isAcceptableForeignKeyColumnChange(newCol, originalCol, referCol) {
-					return dbterror.ErrForeignKeyColumnCannotChange.GenWithStackByArgs(originalCol.Name, fkInfo.Name)
-				}
+				referTblMeta = referTable.Meta()
+			}
+			referCol := model.FindColumnInfo(referTblMeta.Columns, fkInfo.RefCols[i].L)
+			if referTblMeta == tbInfo && fkInfo.RefCols[i].L == originalCol.Name.L {
+				referCol = newCol
+			}
+			if referCol == nil {
+				return infoschema.ErrColumnNotExists.GenWithStackByArgs(fkInfo.RefCols[i].L, referTblMeta.Name.L)
+			}
+			if !areForeignKeyColumnsCompatible(newCol, referCol) {
+				return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(newCol.Name, fkInfo.RefCols[i], fkInfo.Name)
+			}
+			if typeLenChanged && !isAcceptableForeignKeyColumnChange(newCol, originalCol, referCol) {
+				return dbterror.ErrForeignKeyColumnCannotChange.GenWithStackByArgs(originalCol.Name, fkInfo.Name)
 			}
 		}
 	}
 	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
 	for _, referredFK := range referredFKs {
 		for i, col := range referredFK.Cols {
-			if col.L == originalCol.Name.L {
+			if col.L != originalCol.Name.L {
+				continue
+			}
+			var childMeta *model.TableInfo
+			if referredFK.ChildSchema.L == dbName && referredFK.ChildTable.L == tbInfo.Name.L {
+				childMeta = tbInfo
+			} else {
 				if !is.TableExists(referredFK.ChildSchema, referredFK.ChildTable) {
 					continue
 				}
-				childTblInfo, err := is.TableByName(context.Background(), referredFK.ChildSchema, referredFK.ChildTable)
+				childTbl, err := is.TableByName(context.Background(), referredFK.ChildSchema, referredFK.ChildTable)
 				if err != nil {
 					return err
 				}
-				fk := model.FindFKInfoByName(childTblInfo.Meta().ForeignKeys, referredFK.ChildFKName.L)
-				childCol := model.FindColumnInfo(childTblInfo.Meta().Columns, fk.Cols[i].L)
-				if childCol == nil {
-					continue
-				}
-				if newCol.GetType() != childCol.GetType() {
-					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(childCol.Name, originalCol.Name, referredFK.ChildFKName)
-				}
-				if !isAcceptableForeignKeyColumnChange(newCol, originalCol, childCol) {
-					return dbterror.ErrForeignKeyColumnCannotChangeChild.GenWithStackByArgs(originalCol.Name, referredFK.ChildFKName, referredFK.ChildSchema.L+"."+referredFK.ChildTable.L)
-				}
+				childMeta = childTbl.Meta()
+			}
+			fk := model.FindFKInfoByName(childMeta.ForeignKeys, referredFK.ChildFKName.L)
+			if fk == nil || i >= len(fk.Cols) {
+				continue
+			}
+			childCol := model.FindColumnInfo(childMeta.Columns, fk.Cols[i].L)
+			if childMeta == tbInfo && fk.Cols[i].L == originalCol.Name.L {
+				childCol = newCol
+			}
+			if childCol == nil {
+				continue
+			}
+			if !areForeignKeyColumnsCompatible(childCol, newCol) {
+				return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(childCol.Name, originalCol.Name, referredFK.ChildFKName)
+			}
+			if typeLenChanged && !isAcceptableForeignKeyColumnChange(newCol, originalCol, childCol) {
+				return dbterror.ErrForeignKeyColumnCannotChangeChild.GenWithStackByArgs(originalCol.Name, referredFK.ChildFKName, referredFK.ChildSchema.L+"."+referredFK.ChildTable.L)
 			}
 		}
 	}
 
+	return nil
+}
+
+func checkModifyColumnWithForeignKeyConstraintInOwner(
+	infoCache *infoschema.InfoCache, job *model.Job, dbName string,
+	tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo,
+) error {
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	err := checkModifyColumnWithForeignKeyConstraint(infoCache.GetLatest(), dbName, tbInfo, originalCol, newCol)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return err
+	}
 	return nil
 }
 
@@ -343,11 +428,12 @@ func checkTableHasForeignKeyReferred(is infoschemactx.MetaOnlyInfoSchema, schema
 	if !fkCheck {
 		return nil
 	}
-	deps := loadForeignKeyDependencies(is, []ast.Ident{{Schema: ast.NewCIStr(schema), Name: ast.NewCIStr(tbl)}})
-	return deps.firstReferenceOutside(schemaAndTable{schema: schema, table: tbl}, foreignKeyTableSet(ignoreTables))
+	ident := ast.Ident{Schema: ast.NewCIStr(schema), Name: ast.NewCIStr(tbl)}
+	deps := loadForeignKeyDependencies(is, []ast.Ident{ident})
+	return deps.firstReferenceOutside(schemaAndTable{schema: ident.Schema.L, table: ident.Name.L}, foreignKeyTableSet(ignoreTables))
 }
 
-func checkDropTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, job *model.Job, args *model.DropTableArgs) error {
+func checkDropTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, job *model.Job, tblName ast.CIStr, args *model.DropTableArgs) error {
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
@@ -361,8 +447,8 @@ func checkDropTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache,
 	}
 	if referredFK != nil {
 		job.State = model.JobStateCancelled
-		msg := fmt.Sprintf("`%s`.`%s` CONSTRAINT `%s`", referredFK.ChildSchema, referredFK.ChildTable, referredFK.ChildFKName)
-		return errors.Trace(dbterror.ErrTruncateIllegalForeignKey.GenWithStackByArgs(msg))
+		return errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
+			tblName, referredFK.ChildFKName, referredFK.ChildTable))
 	}
 	return nil
 }
@@ -428,16 +514,8 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 		if !model.IsIndexPrefixCoveredForForeignKey(tbInfo, idxInfo, cols...) {
 			return nil
 		}
-		if tbInfo.PKIsHandle && len(cols) == 1 {
-			refColInfo := model.FindColumnInfo(tbInfo.Columns, cols[0].L)
-			if refColInfo != nil && mysql.HasPriKeyFlag(refColInfo.GetFlag()) {
-				return nil
-			}
-		}
-		for _, index := range remainIdxs {
-			if model.IsIndexPrefixCoveredForForeignKey(tbInfo, index, cols...) {
-				return nil
-			}
+		if hasForeignKeySupportingIndex(tbInfo, remainIdxs, cols, true, false) {
+			return nil
 		}
 		return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idxInfo.Name)
 	}
@@ -453,7 +531,9 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 }
 
 func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *model.Job, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
-	if !vardef.EnableForeignKey.Load() {
+	// Rollback of an ADD INDEX job must be able to remove its non-public index,
+	// and a DROP INDEX past StatePublic is non-rollbackable and must roll forward.
+	if !vardef.EnableForeignKey.Load() || job.IsRollingback() || idxInfo.State != model.StatePublic {
 		return nil
 	}
 	is := infoCache.GetLatest()
@@ -549,7 +629,7 @@ func checkAddForeignKeyValid(is infoschema.InfoSchema, schema string, tbInfo *mo
 	return nil
 }
 
-func checkAddForeignKeyValidInOwner(infoCache *infoschema.InfoCache, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
+func checkAddForeignKeyValidInOwner(infoCache *infoschema.InfoCache, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck, allowWriteReorg bool) error {
 	err := checkFKDupName(tbInfo, fk.Name)
 	if err != nil {
 		return err
@@ -563,13 +643,7 @@ func checkAddForeignKeyValidInOwner(infoCache *infoschema.InfoCache, schema stri
 		return errors.Trace(err)
 	}
 	// check foreign key columns should have index.
-	if len(fk.Cols) == 1 && tbInfo.PKIsHandle {
-		pkCol := tbInfo.GetPkColInfo()
-		if pkCol != nil && pkCol.Name.L == fk.Cols[0].L {
-			return nil
-		}
-	}
-	if model.FindIndexByColumnsForForeignKey(tbInfo, tbInfo.Indices, fk.Cols...) == nil {
+	if !hasForeignKeySupportingIndex(tbInfo, tbInfo.Indices, fk.Cols, true, allowWriteReorg) {
 		return errors.Errorf("Failed to add the foreign key constraint. Missing index for '%s' foreign key columns in the table '%s'", fk.Name, tbInfo.Name)
 	}
 	return nil
@@ -690,22 +764,17 @@ func GetColumnForeignKeyInfo(colName string, fkInfos []*model.FKInfo) *model.FKI
 	return nil
 }
 
+// addIndexForForeignKey auto-creates a supporting index when the table has no
+// eligible index covering the foreign key columns.
 func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) error {
 	if len(tbInfo.ForeignKeys) == 0 {
 		return nil
-	}
-	var handleCol *model.ColumnInfo
-	if tbInfo.PKIsHandle {
-		handleCol = tbInfo.GetPkColInfo()
 	}
 	for _, fk := range tbInfo.ForeignKeys {
 		if fk.Version < model.FKVersion1 {
 			continue
 		}
-		if handleCol != nil && len(fk.Cols) == 1 && handleCol.Name.L == fk.Cols[0].L {
-			continue
-		}
-		if model.FindIndexByColumnsForForeignKey(tbInfo, tbInfo.Indices, fk.Cols...) != nil {
+		if hasForeignKeySupportingIndex(tbInfo, tbInfo.Indices, fk.Cols, false, false) {
 			continue
 		}
 		idxName := fk.Name
@@ -748,9 +817,44 @@ func checkOperateDropIndexUseByForeignKey(info *model.MultiSchemaInfo, t table.T
 	}
 
 	for _, fk := range info.AddForeignKeys {
-		if droppingIdx := model.FindIndexByColumnsForForeignKey(tbInfo, droppingIndexes, fk.Cols...); droppingIdx != nil && model.FindIndexByColumnsForForeignKey(tbInfo, remainIndexes, fk.Cols...) == nil {
+		if droppingIdx := model.FindIndexByColumnsForForeignKey(tbInfo, droppingIndexes, fk.Cols...); droppingIdx != nil &&
+			!hasForeignKeySupportingIndex(tbInfo, remainIndexes, fk.Cols, true, false) {
 			return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(droppingIdx.Name)
 		}
+	}
+	return nil
+}
+
+func checkTablePartitioningForeignKeys(is infoschemactx.MetaOnlyInfoSchema, schema string, tbInfo *model.TableInfo) error {
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	for _, fk := range tbInfo.ForeignKeys {
+		if fk.Version >= model.FKVersion1 {
+			return infoschema.ErrForeignKeyOnPartitioned
+		}
+	}
+	if is != nil {
+		ident := ast.Ident{Schema: ast.NewCIStr(schema), Name: tbInfo.Name}
+		deps := loadForeignKeyDependencies(is, []ast.Ident{ident})
+		if len(deps[schemaAndTable{schema: ident.Schema.L, table: ident.Name.L}]) > 0 {
+			return infoschema.ErrForeignKeyOnPartitioned
+		}
+	}
+	return nil
+}
+
+func checkExchangePartitionForeignKeys(is infoschemactx.MetaOnlyInfoSchema, ntSchema string, nt *model.TableInfo) error {
+	if len(nt.ForeignKeys) > 0 {
+		return errors.Trace(dbterror.ErrPartitionExchangeForeignKey.GenWithStackByArgs(nt.Name))
+	}
+	if !vardef.EnableForeignKey.Load() || is == nil {
+		return nil
+	}
+	ident := ast.Ident{Schema: ast.NewCIStr(ntSchema), Name: nt.Name}
+	deps := loadForeignKeyDependencies(is, []ast.Ident{ident})
+	if len(deps[schemaAndTable{schema: ident.Schema.L, table: ident.Name.L}]) > 0 {
+		return errors.Trace(dbterror.ErrPartitionExchangeForeignKey.GenWithStackByArgs(nt.Name))
 	}
 	return nil
 }

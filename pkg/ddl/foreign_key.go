@@ -50,7 +50,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	}
 	switch job.SchemaState {
 	case model.StateNone:
-		err = checkAddForeignKeyValidInOwner(jobCtx.infoCache, job.SchemaName, tblInfo, fkInfo, fkCheck)
+		err = checkAddForeignKeyValidInOwner(jobCtx.infoCache, job.SchemaName, tblInfo, fkInfo, fkCheck, job.MultiSchemaInfo != nil)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, err
@@ -73,6 +73,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		failpoint.InjectCall("afterCheckForeignKeyConstrain")
 		if err = setForeignKeyState(tblInfo, fkInfo.Name, model.StateWriteReorganization); err != nil {
+			job.State = model.JobStateCancelled
 			return ver, err
 		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
@@ -82,6 +83,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		job.SchemaState = model.StateWriteReorganization
 	case model.StateWriteReorganization:
 		if err = setForeignKeyState(tblInfo, fkInfo.Name, model.StatePublic); err != nil {
+			job.State = model.JobStateCancelled
 			return ver, err
 		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
@@ -92,7 +94,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		job.SchemaState = model.StatePublic
 		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 	default:
-		return ver, dbterror.ErrInvalidDDLState.GenWithStack("foreign key", fkInfo.State)
+		return ver, dbterror.ErrInvalidDDLState.GenWithStack("foreign key", job.SchemaState)
 	}
 	return ver, nil
 }
@@ -124,14 +126,7 @@ func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 }
 
 func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
-	var fkInfo *model.FKInfo
-	for _, fk := range tblInfo.ForeignKeys {
-		if fk.Name.L == fkName.L {
-			fkInfo = fk
-			break
-		}
-	}
-	if fkInfo == nil {
+	if model.FindFKInfoByName(tblInfo.ForeignKeys, fkName.L) == nil {
 		job.State = model.JobStateCancelled
 		return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
 	}

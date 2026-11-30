@@ -186,8 +186,8 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
-	// Check index prefix length for the first time
-	if job.SchemaState == model.StateNone {
+	// Check index prefix length and foreign-key compatibility for the first time.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
 		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
@@ -195,6 +195,9 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
+		}
+		if err := checkModifyColumnWithForeignKeyConstraintInOwner(jobCtx.infoCache, job, dbInfo.Name.L, tblInfo, oldCol, args.Column); err != nil {
+			return ver, errors.Trace(err)
 		}
 	}
 
@@ -1305,8 +1308,15 @@ func (w *worker) doModifyColumnTypeWithData(
 		case model.AnalyzeStateDone, model.AnalyzeStateSkipped, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
 			failpoint.InjectCall("afterReorgWorkForModifyColumn")
 			oldIdxInfos := buildRelatedIndexInfos(tblInfo, oldCol.ID)
+			oldColBeforeRename := oldCol.Clone()
 			if tblInfo.TTLInfo != nil {
 				updateTTLInfoWhenModifyColumn(tblInfo, oldCol.Name, colName)
+			}
+			updateFKInfoWhenModifyColumn(tblInfo, oldCol.Name, colName)
+			childTableInfos, err := adjustForeignKeyChildTableInfoAfterModifyColumn(
+				jobCtx.infoCache, jobCtx.metaMut, job, tblInfo, targetCol, oldColBeforeRename)
+			if err != nil {
+				return ver, errors.Trace(err)
 			}
 			changingIdxInfos := buildRelatedIndexInfos(tblInfo, changingCol.ID)
 			intest.Assert(len(oldIdxInfos) == len(changingIdxInfos))
@@ -1324,7 +1334,7 @@ func (w *worker) doModifyColumnTypeWithData(
 			updateModifyingCols(oldCol, changingCol)
 
 			job.SchemaState = model.StatePublic
-			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, childTableInfos...)
 			if err != nil {
 				return ver, errors.Trace(err)
 			}
@@ -1518,6 +1528,7 @@ func (w *worker) doModifyColumnIndexReorg(
 		case model.AnalyzeStateDone, model.AnalyzeStateSkipped, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
 			failpoint.InjectCall("afterReorgWorkForModifyColumn")
 			reorderChangingIdx(oldIdxInfos, changingIdxInfos)
+			oldColBeforeRename := oldCol.Clone()
 			oldTp := oldCol.FieldType
 			oldName := oldCol.Name
 			oldID := oldCol.ID
@@ -1529,6 +1540,15 @@ func (w *worker) doModifyColumnIndexReorg(
 			tblInfo.Columns[oldCol.Offset].ID = oldID
 			tblInfo.Columns[oldCol.Offset].State = model.StatePublic
 			oldCol = tblInfo.Columns[oldCol.Offset]
+			if tblInfo.TTLInfo != nil {
+				updateTTLInfoWhenModifyColumn(tblInfo, oldName, colName)
+			}
+			updateFKInfoWhenModifyColumn(tblInfo, oldName, colName)
+			childTableInfos, err := adjustForeignKeyChildTableInfoAfterModifyColumn(
+				jobCtx.infoCache, jobCtx.metaMut, job, tblInfo, oldCol, oldColBeforeRename)
+			if err != nil {
+				return ver, errors.Trace(err)
+			}
 
 			updateObjectState(nil, oldIdxInfos, model.StateWriteOnly)
 			updateObjectState(nil, changingIdxInfos, model.StatePublic)
@@ -1548,7 +1568,7 @@ func (w *worker) doModifyColumnIndexReorg(
 				}
 			}
 			job.SchemaState = model.StatePublic
-			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, childTableInfos...)
 			if err != nil {
 				return ver, errors.Trace(err)
 			}
@@ -2158,10 +2178,6 @@ func GetModifiableColumnJob(
 		return nil, err
 	}
 
-	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
-		return nil, errors.Trace(err)
-	}
-
 	// Copy index related options to the new spec.
 	indexFlags := col.FieldType.GetFlag() & (mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag)
 	newCol.FieldType.AddFlag(indexFlags)
@@ -2171,6 +2187,10 @@ func GetModifiableColumnJob(
 	}
 
 	if err = ProcessModifyColumnOptions(sctx, newCol, specNewColumn.Options); err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
 		return nil, errors.Trace(err)
 	}
 

@@ -1879,3 +1879,184 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustExec("insert into parent_4 values (5, 'parent_55') on duplicate key update id =55")
 	tk.MustQuery("select * from child_update_set_null").Check(testkit.Rows("444 <nil>", "555 <nil>"))
 }
+
+func TestRenameTableCrossSchemaSameNameForeignKey(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("create database fk_rename_db")
+	tk.MustExec("use test")
+
+	tk.MustExec("create table parent (id int primary key, note varchar(16))")
+	tk.MustExec("insert into parent values (1, 'orig')")
+	tk.MustExec("create table child (id int primary key, pid int, index(pid), constraint fk_c foreign key (pid) references parent(id) on delete cascade)")
+	tk.MustExec("insert into child values (1, 1), (2, 1)")
+
+	// Single-table cross-schema rename keeping the same table name (#72714, #71514).
+	tk.MustExec("rename table parent to fk_rename_db.parent")
+	childInfo := getTableInfo(t, dom, "test", "child")
+	require.Equal(t, "fk_rename_db", childInfo.ForeignKeys[0].RefSchema.L)
+	require.Equal(t, "parent", childInfo.ForeignKeys[0].RefTable.L)
+	tk.MustGetDBError("insert into child values (3, 99)", plannererrors.ErrNoReferencedRow2)
+
+	// Recreating an unrelated table at the old name must not detach or mis-cascade child rows.
+	tk.MustExec("create table parent (id int primary key, note varchar(16))")
+	tk.MustExec("insert into parent values (1, 'unrelated')")
+	tk.MustExec("delete from parent where id = 1")
+	tk.MustQuery("select id, pid from child order by id").Check(testkit.Rows("1 1", "2 1"))
+
+	// Deleting from the real moved parent must cascade to child.
+	tk.MustExec("delete from fk_rename_db.parent where id = 1")
+	tk.MustQuery("select id, pid from child").Check(testkit.Rows())
+
+	// Self-referencing single-table cross-schema same-name rename.
+	tk.MustExec("create table self_same (id int primary key, pid int, foreign key (pid) references self_same(id))")
+	tk.MustExec("insert into self_same values (1, null), (2, 1)")
+	tk.MustExec("alter table self_same rename to fk_rename_db.self_same")
+	selfInfo := getTableInfo(t, dom, "fk_rename_db", "self_same")
+	require.Equal(t, "fk_rename_db", selfInfo.ForeignKeys[0].RefSchema.L)
+	tk.MustGetDBError("delete from fk_rename_db.self_same where id = 1", plannererrors.ErrRowIsReferenced2)
+	tk.MustGetDBError("insert into fk_rename_db.self_same values (3, 99)", plannererrors.ErrNoReferencedRow2)
+}
+
+func TestModifyColumnForeignKeyCompatibilityAndReorgRename(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	// Case 1 (#69652): SET NULL child column cannot become NOT NULL.
+	tk.MustExec("create table p_null (id int primary key)")
+	tk.MustExec("create table c_null (id int primary key, pid int, index(pid), constraint fk_null foreign key (pid) references p_null(id) on delete set null)")
+	tk.MustGetDBError("alter table c_null modify column pid int not null", infoschema.ErrForeignKeyColumnNotNull)
+
+	// Case 2 (#69652): Signed/unsigned and collation changes must match referenced/referencing columns.
+	tk.MustExec("create table p_sign (a int primary key, s varchar(10) collate utf8mb4_bin, index(s))")
+	tk.MustExec("create table c_sign (a int, s varchar(10) collate utf8mb4_bin, index(a), index(s), constraint fk_a foreign key (a) references p_sign(a), constraint fk_s foreign key (s) references p_sign(s))")
+	tk.MustGetDBError("alter table c_sign modify column a int unsigned", dbterror.ErrFKIncompatibleColumns)
+	tk.MustGetDBError("alter table p_sign modify column a int unsigned", dbterror.ErrFKIncompatibleColumns)
+	tk.MustGetDBError("alter table c_sign modify column s varchar(10) collate utf8mb4_general_ci", dbterror.ErrFKIncompatibleColumns)
+	tk.MustGetDBError("alter table p_sign modify column s varchar(10) collate utf8mb4_general_ci", dbterror.ErrFKIncompatibleColumns)
+
+	// Case 3: Reorg / IndexReorg CHANGE COLUMN widening CHAR(10) -> CHAR(20) while renaming must update FK cols.
+	tk.MustExec("create table p_char (id int primary key, code char(10), unique key uk_code(code))")
+	tk.MustExec("create table c_char (id int primary key, pcode char(10), key idx_pcode(pcode), constraint fk_code foreign key (pcode) references p_char(code))")
+	tk.MustExec("insert into p_char values (1, 'abc')")
+	tk.MustExec("insert into c_char values (10, 'abc')")
+
+	// Parent CHAR(10) -> CHAR(20) + rename first so child widening remains compatible.
+	tk.MustExec("alter table p_char change column code code_v2 char(20)")
+	cCharInfo := getTableInfo(t, dom, "test", "c_char")
+	require.Equal(t, "code_v2", cCharInfo.ForeignKeys[0].RefCols[0].L)
+	tk.MustExec("alter table c_char change column pcode pcode_v2 char(20)")
+	cCharInfo = getTableInfo(t, dom, "test", "c_char")
+	require.Equal(t, "pcode_v2", cCharInfo.ForeignKeys[0].Cols[0].L)
+	require.Equal(t, "code_v2", cCharInfo.ForeignKeys[0].RefCols[0].L)
+	tk.MustGetDBError("insert into c_char values (11, 'missing')", plannererrors.ErrNoReferencedRow2)
+	tk.MustGetDBError("delete from p_char where id = 1", plannererrors.ErrRowIsReferenced2)
+}
+
+func TestForeignKeySupportingIndexPKAndRollback(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+	tk2.MustExec("use test")
+
+	// Clustered single-column PK covers FK without creating a redundant secondary index,
+	// and allows dropping a redundant secondary index in the same ALTER TABLE.
+	tk.MustExec("create table pk_p (id int primary key)")
+	tk.MustExec("create table pk_c (id int primary key)")
+	tk.MustExec("alter table pk_c add constraint fk_pk foreign key (id) references pk_p(id)")
+	pkCInfo := getTableInfo(t, dom, "test", "pk_c")
+	require.Empty(t, pkCInfo.Indices)
+
+	tk.MustExec("create table pk_c2 (id int primary key, key idx_dup(id))")
+	tk.MustExec("alter table pk_c2 drop index idx_dup, add constraint fk_pk2 foreign key (id) references pk_p(id)")
+	pkC2Info := getTableInfo(t, dom, "test", "pk_c2")
+	require.Empty(t, pkC2Info.Indices)
+	require.Len(t, pkC2Info.ForeignKeys, 1)
+
+	// Non-public index must not count as FK coverage for DROP INDEX, and rolling back
+	// an ADD INDEX (standalone or multi-schema) when no other valid FK index exists must not loop (#66650).
+	tk.MustExec("create table rb_c (id int primary key, pid int, marker int, key idx_unsafe(pid) where marker is not null)")
+	// Simulate a legacy persisted FK whose only index was an unsafe partial index (#71405).
+	rbCInfo := getTableInfo(t, dom, "test", "rb_c")
+	ctx := tk.Session()
+	require.NoError(t, sessiontxn.NewTxn(context.Background(), ctx))
+	txn, err := ctx.Txn(true)
+	require.NoError(t, err)
+	dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	cloned := rbCInfo.Clone()
+	cloned.MaxForeignKeyID = 1
+	cloned.ForeignKeys = []*model.FKInfo{{
+		ID:        1,
+		Name:      ast.NewCIStr("fk_legacy"),
+		RefSchema: ast.NewCIStr("test"),
+		RefTable:  ast.NewCIStr("pk_p"),
+		RefCols:   []ast.CIStr{ast.NewCIStr("id")},
+		Cols:      []ast.CIStr{ast.NewCIStr("pid")},
+		State:     model.StatePublic,
+		Version:   model.FKVersion1,
+	}}
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.UpdateTable(dbInfo.ID, cloned))
+	ver, err := m.GenSchemaVersion()
+	require.NoError(t, err)
+	require.NoError(t, m.SetSchemaDiff(&model.SchemaDiff{
+		Version:  ver,
+		Type:     model.ActionAddForeignKey,
+		SchemaID: dbInfo.ID,
+		TableID:  cloned.ID,
+	}))
+	require.NoError(t, txn.Commit(context.Background()))
+	require.NoError(t, dom.Reload())
+
+	cancelled := false
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.TableName == "rb_c" && job.Type == model.ActionMultiSchemaChange && !cancelled {
+			for _, sub := range job.MultiSchemaInfo.SubJobs {
+				if sub.Type == model.ActionAddIndex && sub.SchemaState == model.StateDeleteOnly {
+					cancelled = true
+					_, _ = tk2.Exec(fmt.Sprintf("admin cancel ddl jobs %d", job.ID))
+					break
+				}
+			}
+		}
+	})
+	tk.MustGetDBError("alter table rb_c add index idx_good(pid), add column extra int", dbterror.ErrCancelledDDLJob)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+	require.True(t, cancelled)
+	rbCAfter := getTableInfo(t, dom, "test", "rb_c")
+	require.Len(t, rbCAfter.Indices, 1)
+	require.Equal(t, "idx_unsafe", rbCAfter.Indices[0].Name.L)
+}
+
+func TestPartitionAndExchangeForeignKeyChecks(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	tk.MustExec("create table part_p (id int primary key)")
+	tk.MustExec("create table part_c (id int primary key, foreign key (id) references part_p(id))")
+	tk.MustExec("insert into part_p values (1)")
+	tk.MustExec("insert into part_c values (1)")
+
+	// #71014: ALTER TABLE ... PARTITION BY must reject both parent and child FK tables.
+	tk.MustGetDBError("alter table part_p partition by hash(id) partitions 2", infoschema.ErrForeignKeyOnPartitioned)
+	tk.MustGetDBError("alter table part_c partition by hash(id) partitions 2", infoschema.ErrForeignKeyOnPartitioned)
+
+	// EXCHANGE PARTITION must also reject a non-partitioned table referenced as a parent by an FK.
+	tk.MustExec("create table part_target (id int primary key) partition by range (id) (partition p0 values less than (100))")
+	tk.MustGetDBError("alter table part_target exchange partition p0 with table part_p", dbterror.ErrPartitionExchangeForeignKey)
+	tk.MustGetDBError("alter table part_target exchange partition p0 with table part_c", dbterror.ErrPartitionExchangeForeignKey)
+	tk.MustQuery("select * from part_p").Check(testkit.Rows("1"))
+	tk.MustQuery("select * from part_c").Check(testkit.Rows("1"))
+}

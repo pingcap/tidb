@@ -3018,7 +3018,7 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 			job.State = model.JobStateCancelled
 			return ver, dbterror.ErrInvalidDDLState.GenWithStack("table %s is not in public, but %s", pt.Name, pt.State)
 		}
-		err = checkExchangePartition(pt, nt)
+		err = checkExchangePartition(jobCtx.infoCache.GetLatest(), ntDbInfo.Name.L, pt, nt)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
@@ -3542,6 +3542,11 @@ func applyReorganizePartitionExternalEffects(jobCtx *jobContext, job *model.Job,
 // validateReorganizePartition rechecks the current schema and normalizes the
 // requested definitions. The caller cancels validation failures.
 func (w *worker) validateReorganizePartition(job *model.Job, tblInfo *model.TableInfo, partNames []string, partInfo *model.PartitionInfo) error {
+	if job.Type == model.ActionAlterTablePartitioning {
+		if err := checkTablePartitioningForeignKeys(w.infoCache.GetLatest(), job.SchemaName, tblInfo); err != nil {
+			return err
+		}
+	}
 	if tblInfo.Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")
 	}

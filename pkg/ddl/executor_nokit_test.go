@@ -611,7 +611,8 @@ func TestForeignKeyDropOrderInvariants(t *testing.T) {
 			blocked = blocked || (selected[edge[1]] && !selected[edge[0]])
 		}
 		require.Equal(t, blocked, deps.checkDrop(removed) != nil, "seed=%d", seed)
-		ordered := deps.orderDropTables(objects)
+		ordered, err := deps.orderDropTables(objects)
+		require.NoError(t, err, "seed=%d", seed)
 		require.ElementsMatch(t, objects, ordered, "seed=%d", seed)
 		first, last := map[string]int{}, map[string]int{}
 		for i, o := range ordered {
@@ -624,6 +625,17 @@ func TestForeignKeyDropOrderInvariants(t *testing.T) {
 			require.Less(t, last[tables[edge[0]].Name.L], first[tables[edge[1]].Name.L], "seed=%d edge=%v", seed, edge)
 		}
 	}
+
+	cycleDeps := foreignKeyDependencies{
+		{schema: "test", table: "a"}: {{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("b"), ChildFKName: ast.NewCIStr("fk_b")}},
+		{schema: "test", table: "b"}: {{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("a"), ChildFKName: ast.NewCIStr("fk_a")}},
+	}
+	_, err := cycleDeps.orderDropTables([]*ast.TableName{
+		{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("unrelated")},
+		{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("a")},
+		{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("b")},
+	})
+	require.True(t, dbterror.ErrForeignKeyCannotDropParent.Equal(err))
 }
 
 func TestForeignKeyStateUsesConstraintIdentity(t *testing.T) {

@@ -31,6 +31,7 @@ import (
 
 type foreignKeyHelper struct {
 	loaded map[schemaAndTable]schemaIDAndTableInfo
+	dirty  map[int64]schemaIDAndTableInfo
 }
 
 type schemaAndTable struct {
@@ -39,7 +40,10 @@ type schemaAndTable struct {
 }
 
 func newForeignKeyHelper() foreignKeyHelper {
-	return foreignKeyHelper{loaded: make(map[schemaAndTable]schemaIDAndTableInfo)}
+	return foreignKeyHelper{
+		loaded: make(map[schemaAndTable]schemaIDAndTableInfo),
+		dirty:  make(map[int64]schemaIDAndTableInfo),
+	}
 }
 
 func (h *foreignKeyHelper) addLoadedTable(schemaName, tableName string, schemaID int64, tblInfo *model.TableInfo) {
@@ -48,8 +52,8 @@ func (h *foreignKeyHelper) addLoadedTable(schemaName, tableName string, schemaID
 }
 
 func (h *foreignKeyHelper) getLoadedTables() []schemaIDAndTableInfo {
-	tableList := make([]schemaIDAndTableInfo, 0, len(h.loaded))
-	for _, info := range h.loaded {
+	tableList := make([]schemaIDAndTableInfo, 0, len(h.dirty))
+	for _, info := range h.dirty {
 		tableList = append(tableList, info)
 	}
 	return tableList
@@ -81,25 +85,24 @@ func adjustForeignKeyChildTableInfoAfterRenameTable(
 	infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job,
 	fkh *foreignKeyHelper, tblInfo *model.TableInfo,
 	oldSchemaName, oldTableName, newTableName ast.CIStr, newSchemaID int64) error {
-	if !vardef.EnableForeignKey.Load() || newTableName.L == oldTableName.L {
+	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
-	is := infoCache.GetLatest()
-	newDB, ok := is.SchemaByID(newSchemaID)
-	if !ok {
+	renameArg := &model.RenameTableArgs{
+		OldSchemaID:   job.SchemaID,
+		OldSchemaName: oldSchemaName,
+		OldTableName:  oldTableName,
+		NewSchemaID:   newSchemaID,
+		NewTableName:  newTableName,
+		TableID:       tblInfo.ID,
+	}
+	byID := map[int64]*model.RenameTableArgs{tblInfo.ID: renameArg}
+	renamed := map[int64]schemaIDAndTableInfo{tblInfo.ID: {schemaID: newSchemaID, tblInfo: tblInfo}}
+	err := adjustForeignKeyChildTableInfoAfterRenameTables(infoCache.GetLatest(), t, fkh, byID, byID, renamed)
+	if infoschema.ErrDatabaseNotExists.Equal(err) {
 		job.State = model.JobStateCancelled
-		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", newSchemaID))
 	}
-	referredFKs := is.GetTableReferredForeignKeys(oldSchemaName.L, oldTableName.L)
-	if len(referredFKs) == 0 {
-		return nil
-	}
-	fkh.addLoadedTable(oldSchemaName.L, oldTableName.L, newDB.ID, tblInfo)
-	err := adjustReferredForeignKeysAfterRename(is, t, fkh, referredFKs, newDB.Name, newTableName)
-	if err != nil {
-		return err
-	}
-	return updateLoadedForeignKeyTables(t, fkh)
+	return err
 }
 
 func adjustForeignKeyChildTableInfoAfterRenameTables(
@@ -124,14 +127,17 @@ func adjustForeignKeyChildTableInfoAfterRenameTables(
 	}
 
 	for tableID, firstRename := range firstRenameByTableID {
-		referredFKs := is.GetTableReferredForeignKeys(firstRename.OldSchemaName.L, firstRename.OldTableName.L)
-		if len(referredFKs) == 0 {
-			continue
-		}
 		finalRename := finalRenameByTableID[tableID]
 		newDB, ok := is.SchemaByID(finalRename.NewSchemaID)
 		if !ok {
 			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", finalRename.NewSchemaID))
+		}
+		if firstRename.OldSchemaName.L == newDB.Name.L && firstRename.OldTableName.O == finalRename.NewTableName.O {
+			continue
+		}
+		referredFKs := is.GetTableReferredForeignKeys(firstRename.OldSchemaName.L, firstRename.OldTableName.L)
+		if len(referredFKs) == 0 {
+			continue
 		}
 		if err := adjustReferredForeignKeysAfterRename(
 			is, t, fkh, referredFKs, newDB.Name, finalRename.NewTableName); err != nil {
@@ -148,14 +154,18 @@ func adjustReferredForeignKeysAfterRename(
 	referredFKs []*model.ReferredFKInfo,
 	newSchemaName, newTableName ast.CIStr,
 ) error {
-	return fkh.updateReferences(is, t, referredFKs, func(fk *model.FKInfo) {
+	return fkh.updateReferences(is, t, referredFKs, func(fk *model.FKInfo) bool {
+		if fk.RefSchema.O == newSchemaName.O && fk.RefTable.O == newTableName.O {
+			return false
+		}
 		fk.RefSchema = newSchemaName
 		fk.RefTable = newTableName
+		return true
 	})
 }
 
 func updateLoadedForeignKeyTables(t *meta.Mutator, fkh *foreignKeyHelper) error {
-	for _, info := range fkh.loaded {
+	for _, info := range fkh.dirty {
 		err := updateTable(t, info.schemaID, info.tblInfo, false)
 		if err != nil {
 			return err
@@ -188,18 +198,21 @@ func adjustForeignKeyChildTableInfoAfterModifyColumn(infoCache *infoschema.InfoC
 	}
 	fkh := newForeignKeyHelper()
 	fkh.addLoadedTable(job.SchemaName, tblInfo.Name.L, job.SchemaID, tblInfo)
-	err := fkh.updateReferences(is, t, referredFKs, func(fk *model.FKInfo) {
+	err := fkh.updateReferences(is, t, referredFKs, func(fk *model.FKInfo) bool {
+		changed := false
 		for i, col := range fk.RefCols {
 			if col.L == oldCol.Name.L {
 				fk.RefCols[i] = newCol.Name
+				changed = true
 			}
 		}
+		return changed
 	})
 	if err != nil {
 		return nil, err
 	}
-	infoList := make([]schemaIDAndTableInfo, 0, len(fkh.loaded))
-	for _, info := range fkh.loaded {
+	infoList := make([]schemaIDAndTableInfo, 0, len(fkh.dirty))
+	for _, info := range fkh.dirty {
 		if info.tblInfo.ID == tblInfo.ID {
 			continue
 		}
@@ -211,7 +224,7 @@ func adjustForeignKeyChildTableInfoAfterModifyColumn(infoCache *infoschema.InfoC
 // updateReferences resolves child identities through the pre-change InfoSchema,
 // but edits TableInfo loaded from the DDL transaction. Registered renamed/self
 // tables take precedence, so updates affect their final objects, not reused names.
-func (h *foreignKeyHelper) updateReferences(is infoschema.InfoSchema, t *meta.Mutator, refs []*model.ReferredFKInfo, update func(*model.FKInfo)) error {
+func (h *foreignKeyHelper) updateReferences(is infoschema.InfoSchema, t *meta.Mutator, refs []*model.ReferredFKInfo, update func(*model.FKInfo) bool) error {
 	for _, ref := range refs {
 		child, err := h.getTableFromStorage(is, t, ref.ChildSchema, ref.ChildTable)
 		if err != nil {
@@ -221,7 +234,9 @@ func (h *foreignKeyHelper) updateReferences(is infoschema.InfoSchema, t *meta.Mu
 			return err
 		}
 		if fk := model.FindFKInfoByName(child.tblInfo.ForeignKeys, ref.ChildFKName.L); fk != nil {
-			update(fk)
+			if update(fk) {
+				h.dirty[child.tblInfo.ID] = child
+			}
 		}
 	}
 	return nil

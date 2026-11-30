@@ -153,7 +153,7 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
-			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, args)
+			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, tblInfo.Name, args)
 			if err != nil {
 				return ver, err
 			}
