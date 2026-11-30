@@ -131,10 +131,11 @@ pub struct MppStoreCnt {
     cnt: AtomicI32,
     last_update: AtomicI64,
     init_flag: AtomicI32,
-    /// Go failpoint `mppStoreCountSetLastUpdateTimeP2`: the last update
-    /// time another caller stores between this caller's read and its swap.
-    #[cfg(test)]
-    last_update_p2: std::sync::Mutex<Option<i64>>,
+}
+
+/// Go `strconv.ParseInt(value.(string), 10, 0)`, its error ignored.
+fn failpoint_last_update(value: tidb_failpoint::Value) -> i64 {
+    value.string().parse().unwrap_or(0)
 }
 
 impl MppStoreCnt {
@@ -147,6 +148,11 @@ impl MppStoreCnt {
         get_all_stores: impl FnOnce() -> Result<Vec<tikv_client::proto::metapb::Store>, String>,
         ttl: i64,
     ) -> Result<usize, String> {
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTime",
+            |value| self.last_update.store(failpoint_last_update(value), Ordering::SeqCst),
+        );
+
         let last_update = self.last_update.load(Ordering::SeqCst);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -158,10 +164,10 @@ impl MppStoreCnt {
             return cached();
         }
 
-        #[cfg(test)]
-        if let Some(value) = *self.last_update_p2.lock().unwrap() {
-            self.last_update.store(value, Ordering::SeqCst);
-        }
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTimeP2",
+            |value| self.last_update.store(failpoint_last_update(value), Ordering::SeqCst),
+        );
 
         // if has't initialized, always fetch latest mpp store info
         if self
@@ -174,7 +180,18 @@ impl MppStoreCnt {
         }
 
         // update mpp store cache
-        let stores = match get_all_stores() {
+        let mut stores = get_all_stores();
+
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountPDError",
+            |value| {
+                if value.bool() {
+                    stores = Err("failed to get mpp store count".to_owned());
+                }
+            },
+        );
+
+        let stores = match stores {
             Ok(stores) => stores,
             Err(error) => {
                 // always to update cache next time
@@ -182,10 +199,14 @@ impl MppStoreCnt {
                 return Err(error);
             }
         };
-        let cnt = stores
+        let mut cnt = stores
             .iter()
             .filter(|store| tikv_client::TiFlashLabelFilter::NoWriteNode.matches(&store.labels))
             .count();
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetMPPCnt",
+            |value| cnt = value.int() as usize,
+        );
 
         if !is_init || self.last_update.load(Ordering::SeqCst) == now {
             self.cnt.store(cnt as i32, Ordering::SeqCst);
@@ -1460,16 +1481,6 @@ mod mpp_store_cnt_tests {
         }
     }
 
-    /// Go failpoint `mppStoreCountSetMPPCnt`: PD answers `cnt` TiFlash stores.
-    fn tiflash(cnt: usize) -> Result<Vec<Store>, String> {
-        Ok(vec![store(&[("engine", "tiflash")]); cnt])
-    }
-
-    /// Go failpoint `mppStoreCountPDError`.
-    fn pd_error() -> Result<Vec<Store>, String> {
-        Err("failed to get mpp store count".to_owned())
-    }
-
     fn now() -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1477,37 +1488,60 @@ mod mpp_store_cnt_tests {
             .as_micros() as i64
     }
 
-    /// Go `TestMppStoreCntWithErrors`, with each failpoint's effect applied
-    /// where Go injects it.
+    /// Go `TestMppStoreCntWithErrors`.
     #[test]
     fn test_mpp_store_cnt_with_errors() {
+        // mock non-root tasks return error
+        let mpp_store_count_pd_error = "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountPDError";
+        let mpp_store_count_set_mpp_cnt =
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetMPPCnt";
+        let mpp_store_count_set_last_update_time =
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTime";
+        let mpp_store_count_set_last_update_time_p2 =
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTimeP2";
+        let enable = |name: &str, terms: &str| tidb_failpoint::enable(name, terms).unwrap();
+
+        // Go `withMockTiFlash(3)`: three TiFlash stores beside a TiKV store
+        // and a TiFlash write node, which the count leaves out.
         let cnt = MppStoreCnt::default();
-        let ttl = MPP_STORE_COUNT_TTL;
-        // Three mock TiFlash stores beside a TiKV store and a write node.
-        let stores = || {
-            let mut stores = tiflash(3).unwrap();
-            stores.push(store(&[]));
-            stores.push(store(&[("engine", "tiflash"), ("engine_role", "write")]));
-            Ok(stores)
+        let get_mpp_store_count = || {
+            cnt.get_mpp_store_count(
+                || {
+                    let mut stores = vec![store(&[("engine", "tiflash")]); 3];
+                    stores.push(store(&[]));
+                    stores.push(store(&[("engine", "tiflash"), ("engine_role", "write")]));
+                    Ok(stores)
+                },
+                MPP_STORE_COUNT_TTL,
+            )
         };
-        assert_eq!(cnt.get_mpp_store_count(stores, ttl), Ok(3));
+        assert_eq!(get_mpp_store_count(), Ok(3));
+        enable(mpp_store_count_set_mpp_cnt, "return(1000)");
         // meet cache
-        assert_eq!(cnt.get_mpp_store_count(|| tiflash(1000), ttl), Ok(3));
+        assert_eq!(get_mpp_store_count(), Ok(3));
+        enable(mpp_store_count_set_last_update_time, r#"return("0")"#);
         // update cache
-        cnt.last_update.store(0, Ordering::SeqCst);
-        assert_eq!(cnt.get_mpp_store_count(|| tiflash(1000), ttl), Ok(1000));
-        cnt.last_update.store(0, Ordering::SeqCst);
-        assert_eq!(
-            cnt.get_mpp_store_count(pd_error, ttl),
-            Err("failed to get mpp store count".to_owned())
+        assert_eq!(get_mpp_store_count(), Ok(1000));
+        enable(mpp_store_count_pd_error, "return(true)");
+        assert!(get_mpp_store_count().is_err());
+        tidb_failpoint::disable(mpp_store_count_pd_error);
+        enable(mpp_store_count_set_mpp_cnt, "return(2222)");
+        // set last update time to the latest
+        enable(
+            mpp_store_count_set_last_update_time,
+            &format!(r#"return("{}")"#, now()),
         );
-        // set last update time to the latest: still update cache
-        cnt.last_update.store(now(), Ordering::SeqCst);
-        assert_eq!(cnt.get_mpp_store_count(|| tiflash(2222), ttl), Ok(2222));
+        // still update cache
+        assert_eq!(get_mpp_store_count(), Ok(2222));
+        enable(mpp_store_count_set_last_update_time, r#"return("1")"#);
         // fail to get lock and old cache
-        cnt.last_update.store(1, Ordering::SeqCst);
-        *cnt.last_update_p2.lock().unwrap() = Some(2);
-        assert_eq!(cnt.get_mpp_store_count(pd_error, ttl), Ok(2222));
+        enable(mpp_store_count_set_last_update_time_p2, r#"return("2")"#);
+        enable(mpp_store_count_pd_error, "return(true)");
+        assert_eq!(get_mpp_store_count(), Ok(2222));
+        tidb_failpoint::disable(mpp_store_count_set_mpp_cnt);
+        tidb_failpoint::disable(mpp_store_count_set_last_update_time);
+        tidb_failpoint::disable(mpp_store_count_set_last_update_time_p2);
+        tidb_failpoint::disable(mpp_store_count_pd_error);
     }
 }
 
