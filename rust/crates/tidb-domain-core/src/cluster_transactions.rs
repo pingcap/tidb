@@ -492,13 +492,6 @@ pub trait OpenClusterTransaction: Send {
         self.snapshot_at(read_ts)
     }
 
-    /// Acquires pessimistic locks on one statement's written keys -- Go
-    /// `handlePessimisticDML`'s lock step -- and reports the session layer's
-    /// next move.
-    fn lock_staged_keys(&self, _keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, String> {
-        Err("only a pessimistic transaction locks statement keys".to_owned())
-    }
-
     /// Go `tryLockKeys(e, keys, shared=true)`: shared pessimistic locks on
     /// a foreign-key check's keys.
     fn lock_staged_keys_in_share_mode(
@@ -509,34 +502,14 @@ pub trait OpenClusterTransaction: Send {
         Err("a shared pessimistic lock requires a TiKV transaction".to_owned())
     }
 
-    /// [`Self::lock_staged_keys`] with the lazy INSERT assertions Go carries
-    /// from `MemBuffer` into `KVTxn.LockKeys`.
+    /// Acquires pessimistic locks on one statement's written keys -- Go
+    /// `handlePessimisticDML`'s lock step, with the lazy INSERT assertions Go
+    /// carries from `MemBuffer` into `KVTxn.LockKeys` -- and reports the
+    /// session layer's next move.
     fn lock_staged_keys_with_assertions(
         &self,
-        keys: Vec<Vec<u8>>,
+        _keys: Vec<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        _wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.lock_staged_keys(keys)
-    }
-
-    /// [`Self::lock_staged_keys`], asking TiKV to answer each newly locked
-    /// key's row WITH the lock and serving later reads of those keys from the
-    /// answers — Go's point-write fold (`InitReturnValues` /
-    /// `TxnCtx.SetPessimisticLockCache`, `pkg/executor/point_get.go:612-624`).
-    fn lock_staged_keys_with_values(
-        &self,
-        _keys: Vec<Vec<u8>>,
-        _wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        Err("only a pessimistic transaction locks statement keys".to_owned())
-    }
-
-    /// [`Self::lock_staged_keys_with_values`] locking only the keys that exist
-    /// (Go `LockCtx.LockOnlyIfExists`, read committed's `lockKeyIfExists`).
-    fn lock_staged_keys_with_values_if_exist(
-        &self,
-        _keys: Vec<Vec<u8>>,
         _wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         Err("only a pessimistic transaction locks statement keys".to_owned())
@@ -1303,10 +1276,6 @@ where
         SessionTransaction::snapshot_at_for(self, read_ts, locking).map_err(|e| e.to_string())
     }
 
-    fn lock_staged_keys(&self, keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys(self, keys).map_err(|error| error.to_string())
-    }
-
     fn lock_staged_keys_with_assertions(
         &self,
         keys: Vec<Vec<u8>>,
@@ -1329,24 +1298,6 @@ where
         wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         SessionTransaction::lock_keys_in_share_mode(self, keys, wait).map_err(|error| error.to_string())
-    }
-
-    fn lock_staged_keys_with_values(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys_with_values(self, keys, true, wait)
-            .map_err(|error| error.to_string())
-    }
-
-    fn lock_staged_keys_with_values_if_exist(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_key_if_exists(self, keys, wait)
-            .map_err(|error| error.to_string())
     }
 
     fn finish_pessimistic_statement(&self, successful: bool) -> Result<(), String> {

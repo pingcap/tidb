@@ -121,6 +121,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   it: the live path never recorded its retry count, so
   `StatementPessimisticRetryCount` was never observed; the adapter now
   records it where Go's `ExecStmt.Exec` observes `a.retryCount`.
+- [x] R2b-5 step 1b-1 (2026-12-01): the lock family's dead entry points
+  go: `OpenClusterTransaction::lock_staged_keys` / `_with_values` /
+  `_with_values_if_exist` (no caller: point-get's return values and read
+  committed's lock-if-exists lock inside execution, through the
+  snapshot, as Go's `PointGetExecutor.getAndLock` does) and
+  `SessionTransaction::lock_key_if_exists` / `lock_keys_with_values`. The
+  live surface is `lock_staged_keys_with_assertions` and
+  `lock_staged_keys_in_share_mode` (Go `LockKeys` with `InShareMode`).
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
@@ -149,7 +157,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `OpenClusterTransaction::lock_keys(lock_ctx, keys)`; (ii) the statement's
   `for_update_ts` moves to the txn provider (session), where Go's
   `GetStmtForUpdateTS` reads it; (iii) `StatementKvContext` splits into
-  ctx values (R3-5) and the session vars `newLockCtx` reads.
+  ctx values (R3-5) and the session vars `newLockCtx` reads. Found after
+  1b-1: (ii) comes first. The two live lock sites are the session's
+  statement lock (`lock_txn_keys`) and the executor's in-execution lock
+  (`TableStorage::lock_keys_for_read`, `access_path.rs`, Go
+  `PointGetExecutor.lockKeyIfNeeded`); the executor cannot build a
+  `LockCtx` until it can read the statement's `for_update_ts`, which today
+  only `TikvTxn` holds.
 - [x] R2c done (2026-11-30): client-rust marshals Go's `TxnInfo` struct;
   `SessionVars.last_txn_info` is a `LastTxnInfo` cell the hook shares;
   `SessionTransactionOptions.commit_hook` (Go `kv.CommitHook`) is set at

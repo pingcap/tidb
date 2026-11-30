@@ -702,25 +702,6 @@ impl OpenClusterTransaction for MockSessionTransaction {
         self.cluster.statement_lock_failure.lock().unwrap().take()
     }
 
-    fn lock_staged_keys_with_values(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        // This fixture serves rows from its in-memory snapshot, but must
-        // still exercise the same lock/retry outcome as its ordinary lock
-        // entry point when a point write asks for lock return values.
-        self.lock_staged_keys_with_assertions(keys, Default::default(), wait)
-    }
-
-    fn lock_staged_keys_with_values_if_exist(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.lock_staged_keys_with_values(keys, wait)
-    }
-
     /// A pessimistic locking read is a current read, at a fresh timestamp.
     fn advance_for_update_ts(&self) -> Result<u64, String> {
         Ok(self.cluster.timestamp())
@@ -759,7 +740,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
 
     fn lock_staged_keys_with_assertions(
         &self,
-        keys: Vec<Vec<u8>>,
+        _keys: Vec<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
         wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {

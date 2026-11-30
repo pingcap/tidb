@@ -1165,50 +1165,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         )
     }
 
-    /// Go `lockKeyIfExists` under read committed: locks only the keys that
-    /// exist, caching every key's returned value for the statement's reads.
-    pub fn lock_key_if_exists(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, StorageError> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let outcome = lock_pessimistic(
-            &mut state,
-            self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
-            self.timeout,
-            &keys,
-            &TableInfoCache::default(),
-            true,
-            true,
-            false,
-            wait,
-        );
-        match (outcome, &*state) {
-            (Some(outcome), _) => Ok(outcome),
-            (None, SessionTransactionState::Finished) => Err(invalid_txn()),
-            (None, _) => Ok(LockKeysOutcome::Locked {
-                for_update_ts: 0,
-            }),
-        }
-    }
-
-    /// [`Self::lock_keys`], asking TiKV to answer each newly locked key's row
-    /// WITH the lock and serving later reads of those keys from the answers —
-    /// Go's point-write fold (`InitReturnValues` /
-    /// `TxnCtx.SetPessimisticLockCache`, `pkg/executor/point_get.go:612-624`).
-    pub fn lock_keys_with_values(
-        &self,
-        keys: Vec<Vec<u8>>,
-        return_values: bool,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_with_assertions(keys, TableInfoCache::default(), return_values, wait)
-    }
-
     /// Acquires statement locks with the lazy INSERT assertions selected by
     /// Go's `getPessimisticLazyCheckMode`.
     pub fn lock_keys_with_assertions(

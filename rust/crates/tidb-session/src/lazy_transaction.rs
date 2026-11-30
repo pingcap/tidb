@@ -516,11 +516,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.lazy_snapshot(move |transaction| transaction.snapshot_at_for(read_ts, locking))
     }
 
-    fn lock_staged_keys(&self, keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, String> {
-        self.shared
-            .with_open(|transaction| transaction.lock_staged_keys(keys))
-    }
-
     fn lock_staged_keys_with_assertions(
         &self,
         keys: Vec<Vec<u8>>,
@@ -542,24 +537,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         self.shared.with_open(|transaction| transaction.lock_staged_keys_in_share_mode(keys, wait))
-    }
-
-    fn lock_staged_keys_with_values(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.shared
-            .with_open(|transaction| transaction.lock_staged_keys_with_values(keys, wait))
-    }
-
-    fn lock_staged_keys_with_values_if_exist(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.shared
-            .with_open(|transaction| transaction.lock_staged_keys_with_values_if_exist(keys, wait))
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
