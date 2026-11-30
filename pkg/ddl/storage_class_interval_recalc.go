@@ -137,6 +137,15 @@ type storageClassIntervalPendingJob struct {
 	done chan struct{}
 }
 
+// forgetPendingJobs drops all pending jobs when this node stops being the
+// owner. The new owner runs them, so their done channels are never closed here.
+func (r *storageClassIntervalRecalculator) forgetPendingJobs() {
+	for tableID, job := range r.pendingJobs {
+		r.executor.delJobDoneCh(job.jobID)
+		delete(r.pendingJobs, tableID)
+	}
+}
+
 // forgetFinishedJobs drops the pending jobs that have finished.
 func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
 	for tableID, job := range r.pendingJobs {
@@ -150,6 +159,7 @@ func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
 }
 
 func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
+	defer r.forgetPendingJobs()
 	var lastRound time.Time
 	timer := time.NewTimer(0)
 	defer timer.Stop()
