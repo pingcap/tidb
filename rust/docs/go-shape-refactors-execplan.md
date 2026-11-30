@@ -133,6 +133,19 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `from_terror`; `ErrWriteConflict` keeps its retry arguments); the outcome
   is built from the commit ts until R2c; (3) delete `deferred_duplicate_hint`
   and `commit_outcome_to_sql_error_with_hint` once no caller uses them.
+- [x] R2b-4 steps 1-2 (2026-11-30): `TikvTxn::go_commit` (Go
+  `tikvTxn.Commit`) with `idxNameCache` on the transaction (set from the
+  buffer's cache at commit) and `tikvTxn.extractKeyErr` /
+  `extractKeyExistsErr`; `commit_bound_buffer` converts once
+  (`commit_sql_error`: `handleAssertionFailure` then `ToSQLError`);
+  `deferred_duplicate_hint` deleted. `ErrRetryable` is Go's
+  `ErrTxnRetryable` terror (the `TransactionError::Retryable` variant went).
+  SQL-visible, as Go: latch conflicts are 8005, lock-not-found retries 8022,
+  unconverted errors 1105 with their own text (no `transaction failed: `).
+  client-rust `chain` walks into the first of `MultipleKeyErrors` /
+  `ExtractedErrors` (client-go returns `keyErrs[0]`). Step 3 waits for R2d:
+  `TikvTxn::commit` and `commit_outcome_to_sql_error[_with_hint]` still
+  serve meta_txn, autoid, the opener, domain and dxf.
 - [ ] R2b-4 `TikvTxn::commit(ctx) -> Result<(), error>`: `extractKeyErr`
   (`extractKeyExistsErr` over `CacheTableInfo` / `GetTableInfo`) then
   `ToTiDBErr`; old `commit()` a thin adapter while callers move;

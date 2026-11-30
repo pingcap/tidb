@@ -61,7 +61,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_hack::GoToLower;
@@ -71,7 +71,7 @@ use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
 use tidb_store_driver_error::pessimistic_lock_error::{
-    commit_outcome_to_sql_error_with_hint, duplicate_cause, duplicate_key_sql_error,
+    duplicate_cause, duplicate_key_sql_error, transaction_cause_to_sql_error,
     is_retryable_statement_failure, lock_failure_to_sql_error, locked_with_conflict_error,
     LockSqlError, PessimisticStatementRetry,
 };
@@ -1564,7 +1564,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             std::mem::replace(&mut *state, SessionTransactionState::Finished)
         };
         let call = transaction_end_call();
-        let outcome = match state {
+        let receipt = match state {
             SessionTransactionState::Optimistic(mut transaction) => {
                 if let Some(lease) = schema_lease {
                     transaction.set_schema_lease(lease);
@@ -1572,7 +1572,8 @@ impl<S: StoreClient> SessionTransaction<S> {
                 if let Some(check) = self.commit_ts_upper_bound_check.clone() {
                     transaction.set_commit_ts_upper_bound_check(check);
                 }
-                transaction.commit(mutations, &call)
+                transaction.set_idx_name_cache(buffer.table_info_cache());
+                transaction.go_commit(mutations, &call)
             }
             SessionTransactionState::Pessimistic {
                 mut transaction, ..
@@ -1583,7 +1584,8 @@ impl<S: StoreClient> SessionTransaction<S> {
                 if let Some(check) = self.commit_ts_upper_bound_check.clone() {
                     transaction.set_commit_ts_upper_bound_check(check);
                 }
-                transaction.commit(mutations, &call)
+                transaction.set_idx_name_cache(buffer.table_info_cache());
+                transaction.go_commit(mutations, &call)
             }
             SessionTransactionState::Finished => {
                 return Err(engine_sql_error(
@@ -1591,10 +1593,11 @@ impl<S: StoreClient> SessionTransaction<S> {
                 ));
             }
         }
-        .map_err(|error| engine_sql_error(error.to_string()))?;
-        let duplicate_hint = deferred_duplicate_hint(&outcome, buffer);
-        commit_outcome_to_sql_error_with_hint(&outcome, duplicate_hint.as_ref())?;
-        Ok(Some(outcome))
+        .map_err(|error| commit_sql_error(error.as_ref()))?;
+        // The commit's facts until the commit hook carries them (R2c).
+        Ok(Some(OptimisticCommitOutcome::Committed(
+            tidb_kv::transaction::CommittedTransaction { receipt, secondary_failures: Vec::new() },
+        )))
     }
 
     /// Ends the transaction without publishing anything.
@@ -2481,25 +2484,6 @@ fn classify(error: OptimisticCoordinatorError) -> StorageError {
     }
 }
 
-/// Finds the table/index text retained for client-go ErrKeyExist. Assertion
-/// failures remain consistency errors even when the same key has a hint.
-fn deferred_duplicate_hint(
-    outcome: &OptimisticCommitOutcome,
-    buffer: &MutationBuffer,
-) -> Option<DuplicateKeyHint> {
-    let key = match outcome {
-        OptimisticCommitOutcome::RolledBack(result) => &result.cause,
-        OptimisticCommitOutcome::CleanupFailed(result) => &result.cause,
-        _ => return None,
-    };
-    match key {
-        TransactionCause::AlreadyExists { key, value, .. } => {
-            Some(buffer.table_info_cache().extract_key_exists_err(key, value))
-        }
-        _ => None,
-    }
-}
-
 /// Go `SetOptionsBeforeCommit` (`base.go:585-596`): the physical table (or
 /// partition) IDs a commit writes, which is what the schema lease check is
 /// asked about. Go reads them off `TxnCtx.TableDeltaMap`, filled per DML
@@ -2538,6 +2522,46 @@ fn schema_lease_for_keys<'a>(
     })
 }
 
+/// Go session's commit error as the SQL error it reports:
+/// `handleAssertionFailure`, then `terror.ToSQLError`. A write conflict keeps
+/// its retry arguments.
+fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+    if let Some(crate::txn_error::TransactionError::WriteConflict { conflict: Some(conflict), redaction }) =
+        error.downcast_ref()
+    {
+        let args = crate::txn_error::new_write_conflict_args(conflict, *redaction);
+        return transaction_cause_to_sql_error(&TransactionCause::WriteConflict {
+            detail: args.detail(),
+            args: Some(Box::new(args)),
+        });
+    }
+    if let Some(error) = error.downcast_ref::<tidb_terror::TerrorError>() {
+        return LockSqlError::from(tidb_terror::MysqlError::from_terror(error));
+    }
+    if let Some(error) = error.downcast_ref::<OptimisticCoordinatorError>() {
+        return coordinator_sql_error(error.clone());
+    }
+    if let Some(schema) = tikv_client::error::chain(error)
+        .find_map(|e| e.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>())
+    {
+        return LockSqlError::from(tidb_terror::MysqlError::from_terror(&schema.error));
+    }
+    if let Some(failed) = tikv_client::error::chain(error)
+        .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+    {
+        let failed = &failed.assertion_failed;
+        return transaction_cause_to_sql_error(&TransactionCause::AssertionFailed {
+            key: failed.key.clone(),
+            assertion: failed.assertion,
+            start_ts: failed.start_ts,
+            existing_start_ts: failed.existing_start_ts,
+            existing_commit_ts: failed.existing_commit_ts,
+            detail: String::new(),
+        });
+    }
+    LockSqlError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+}
+
 fn storage_sql_error(error: StorageError) -> LockSqlError {
     match error {
         StorageError::Sql(error) => LockSqlError::from(error),
@@ -2548,6 +2572,40 @@ fn storage_sql_error(error: StorageError) -> LockSqlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Go `tikvTxn.Commit`'s error (`extractKeyErr`) through the session's
+    // `handleAssertionFailure` and `ToSQLError`.
+    #[test]
+    fn commit_errors_convert_as_go_session() {
+        use crate::txn_error::extract_key_err;
+        let sql = |error: tikv_client::Error| commit_sql_error(extract_key_err(Box::new(error)).as_ref());
+
+        let retryable = sql(tikv_client::Error::RetryableKey(tikv_client::error::RetryableError {
+            message: "txn lock not found".to_owned(),
+        }));
+        assert_eq!(retryable.code, 8022);
+        assert_eq!(retryable.message, "Error: KV error safe to retry txn lock not found  [try again later]");
+
+        let latch = sql(tikv_client::error::WriteConflictInLatchError { start_timestamp: 7 }.into());
+        assert_eq!((latch.code, latch.message.as_str()), (8005, "Write conflict, txnStartTS 7 is stale [try again later]"));
+
+        let conflict = sql(tikv_client::error::WriteConflictError {
+            conflict: tikv_client::proto::kvrpcpb::WriteConflict { start_ts: 3, conflict_ts: 4, ..Default::default() },
+        }
+        .into());
+        assert_eq!(conflict.code, 9007);
+        assert!(conflict.write_conflict.is_some());
+
+        let assertion = sql(tikv_client::error::AssertionFailedError {
+            assertion_failed: tikv_client::proto::kvrpcpb::AssertionFailed { start_ts: 5, ..Default::default() },
+        }
+        .into());
+        assert_eq!(assertion.code, 8141);
+
+        // Go `ToSQLError` on an error no terror stands for: 1105, its text.
+        let plain = sql(tikv_client::Error::StringError("boom".to_owned()));
+        assert_eq!((plain.code, plain.message.as_str()), (1105, "boom"));
+    }
 
     #[test]
     fn stats_ndv_batch_reinsert_does_not_lock_a_tombstone_as_absent() {

@@ -561,7 +561,7 @@ fn any_native_error(
 /// Go `errors.Is` / `errors.As`'s walk: the error, then each error it wraps,
 /// through `source()` and through the native wrappers whose cause Go's
 /// `Unwrap` reaches (`ErrConn`, an undetermined result's cause, a
-/// pessimistic-lock failure's inner error).
+/// pessimistic-lock failure's inner error, the first of several key errors).
 pub fn chain<'a>(
     error: &'a (dyn StdError + 'static),
 ) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
@@ -576,6 +576,12 @@ pub fn chain<'a>(
             ) => Some(source.as_ref() as &(dyn StdError + 'static)),
             Some(crate::Error::PessimisticLockError { inner, .. }) => {
                 Some(inner.as_ref() as &(dyn StdError + 'static))
+            }
+            // client-go returns the first key error a response carries
+            // (`extractKeyErr` on `keyErrs[0]`); the native client keeps them
+            // all, so the walk continues into that first one.
+            Some(crate::Error::MultipleKeyErrors(errors) | crate::Error::ExtractedErrors(errors)) => {
+                errors.first().map(|error| error as &(dyn StdError + 'static))
             }
             // A transparent variant's `source()` is its inner error's source;
             // Go's `errors.As` finds the inner error itself.
@@ -1006,6 +1012,24 @@ mod tests {
     use serial_test::serial;
 
     use super::*;
+
+    // client-go returns a response's first key error; the walk reaches it.
+    #[test]
+    fn chain_reaches_the_first_of_several_key_errors() {
+        let conflict = |start_ts| {
+            crate::Error::from(WriteConflictError {
+                conflict: kvrpcpb::WriteConflict { start_ts, ..Default::default() },
+            })
+        };
+        for error in [
+            crate::Error::MultipleKeyErrors(vec![conflict(1), conflict(2)]),
+            crate::Error::ExtractedErrors(vec![conflict(1), conflict(2)]),
+        ] {
+            let found = chain(&error).find_map(|e| e.downcast_ref::<WriteConflictError>());
+            assert_eq!(found.map(|e| e.conflict.start_ts), Some(1));
+        }
+        assert!(chain(&crate::Error::MultipleKeyErrors(Vec::new())).nth(1).is_none());
+    }
 
     struct DisableRedaction;
     impl Drop for DisableRedaction {

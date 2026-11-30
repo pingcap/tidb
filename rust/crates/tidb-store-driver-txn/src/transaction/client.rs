@@ -55,6 +55,10 @@ pub struct TikvTxn<S: PdClient> {
     /// `getSnapshotByTS`'s `GetSnapshotWithTS`), which the statement's
     /// readers at that timestamp share.
     ts_snapshot: Option<TikvSnapshot<S>>,
+    /// Go `tikvTxn.idxNameCache`: the tables the transaction wrote, which
+    /// `extractKeyExistsErr` names a duplicate from (the SQL buffer's cache,
+    /// shared).
+    idx_name_cache: crate::cluster_storage::TableInfoCache,
     snapshot_read_options: Option<tidb_kv::SnapshotReadOptions>,
     /// The commit hook's protocol, `pipelined` and `flush_wait_ms`.
     commit_mode: Arc<std::sync::Mutex<Option<(CommittedProtocol, bool, i64)>>>,
@@ -173,6 +177,7 @@ impl<S: PdClient> TikvTxn<S> {
         let mut txn = Self {
             snapshot,
             ts_snapshot: None,
+            idx_name_cache: Default::default(),
             kv_txn,
             pipelined_dml,
             read_only,
@@ -844,6 +849,60 @@ impl<S: PdClient> TikvTxn<S> {
             receipt.flush_wait_ms = flush_wait_ms;
         }
         Ok(outcome)
+    }
+    /// Go `tikvTxn.CacheTableInfo`'s cache: the SQL buffer's, which the
+    /// executors fill.
+    pub fn set_idx_name_cache(&mut self, cache: crate::cluster_storage::TableInfoCache) {
+        self.idx_name_cache = cache;
+    }
+    /// Go `tikvTxn.Commit(ctx)`: client-go's commit of the staged buffer, its
+    /// error through `tikvTxn.extractKeyErr`. The receipt is the commit's
+    /// facts the session reads afterwards (Go `CommitTS()` and the commit
+    /// hook's `TxnInfo`).
+    pub fn go_commit(
+        mut self,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+        call: &UnaryCallContext,
+    ) -> Result<OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>> {
+        self.finish_statement(true).map_err(Self::read_error)?;
+        self.stage_mutations(mutations)?;
+        self.calls.set(call);
+        self.apply_statement_kv_context();
+        let (mutation_count, primary_key) = self.staged_stats_with_primary();
+        let mut receipt = OptimisticTransactionReceipt::new(0, self.start_ts, primary_key, mutation_count);
+        let commit_ts = self.kv_commit().map_err(|error| self.extract_key_err(error))?;
+        receipt.commit_ts = commit_ts.unwrap_or_default();
+        receipt.authority_id = self.authority_id;
+        if let Some((mode, pipelined, flush_wait_ms)) = *self.commit_mode.lock().unwrap_or_else(|e| e.into_inner()) {
+            receipt.commit_protocol = mode;
+            receipt.pipelined = pipelined;
+            receipt.flush_wait_ms = flush_wait_ms;
+        }
+        Ok(receipt)
+    }
+    /// Go `tikvTxn.extractKeyErr`.
+    fn extract_key_err(&mut self, error: crate::TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {
+        let error = crate::driver::tikv_transaction::go_error(error);
+        let source: &(dyn std::error::Error + 'static) = error.as_ref();
+        if let Some(exists) = tikv_client::error::chain(source)
+            .find_map(|e| e.downcast_ref::<tikv_client::error::KeyExistsError>())
+        {
+            return Box::new(self.extract_key_exists_err(exists));
+        }
+        crate::txn_error::extract_key_err(error)
+    }
+    /// Go `tikvTxn.extractKeyExistsErr`: the duplicated key named from the
+    /// cached table info; the value is the error's for a pipelined
+    /// transaction, else the MemDB's (`SelectValueHistory`).
+    fn extract_key_exists_err(&mut self, exists: &tikv_client::error::KeyExistsError) -> tidb_terror::TerrorError {
+        let key = &exists.already_exist.key;
+        let value = if self.pipelined_dml {
+            exists.value.clone()
+        } else {
+            crate::cluster_storage::select_staged_value(self.kv_txn.get_mem_buffer(), key)
+        };
+        let hint = self.idx_name_cache.extract_key_exists_err(key, &value);
+        tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()])
     }
     /// Ends the transaction and releases client-owned locks without publishing writes.
     pub fn finish_without_writes(

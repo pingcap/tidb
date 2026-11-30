@@ -472,6 +472,30 @@ fn is_undetermined(error: &TikvTransactionError) -> bool {
     )
 }
 
+/// The Go error an engine failure is. client-go's backoffer returns the
+/// longest-slept config's sentinel; for a PD region lookup that is
+/// `ErrPDServerTimeout`, which the native client keeps inside its retry error.
+pub(crate) fn go_error(error: TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {
+    match error {
+        TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(retry))
+            if matches!(
+                retry.as_ref(),
+                tikv_client::retry::RetryError::Exhausted {
+                    terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
+                    ..
+                }
+            ) =>
+        {
+            Box::new(tikv_client::Error::PdServerTimeout(tikv_client::error::new_pd_server_timeout(
+                &retry.to_string(),
+            )))
+        }
+        TikvTransactionError::Client(error) => Box::new(error),
+        TikvTransactionError::Buffer(crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error)) => Box::new(error),
+        TikvTransactionError::Buffer(error) => Box::new(error),
+    }
+}
+
 /// Maps one engine failure onto the facade's cause vocabulary.
 pub(crate) fn classify_cause(error: &TikvTransactionError) -> tidb_kv::transaction::TransactionCause {
     use tidb_kv::transaction::TransactionCause;
@@ -997,6 +1021,20 @@ mod tests {
             },
         )));
 
+        let go = super::go_error(TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(Box::new(
+            tikv_client::retry::RetryError::Exhausted {
+                max_sleep_ms: 20_000,
+                terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
+                reason: "pd region lookup backoff exhausted".to_owned(),
+                recent_errors: Vec::new(),
+            },
+        ))));
+        let tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) =
+            tidb_store_driver_error::driver_error::to_tidb_err(go.as_ref())
+        else {
+            panic!("{go} stays unconverted");
+        };
+        assert!(converted.to_string().starts_with("[tikv:9001]"), "{converted}");
         let cause = classify_cause(&error);
         assert!(matches!(
             cause,

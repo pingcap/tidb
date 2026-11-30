@@ -43,8 +43,6 @@ pub enum TransactionError {
         /// Redaction policy used when rendering key diagnostics.
         redaction: Redaction,
     },
-    /// A retry-safe KV message, including lock-not-found diagnostics when present.
-    Retryable(String),
 }
 
 impl fmt::Display for TransactionError {
@@ -55,11 +53,6 @@ impl fmt::Display for TransactionError {
                 conflict: Some(conflict),
                 redaction,
             } => formatter.write_str(&format_write_conflict(conflict, *redaction)),
-            Self::Retryable(message) => write!(
-                formatter,
-                "[kv:8022]Error: KV error safe to retry {message} {} {TXN_RETRYABLE_MARK}",
-                pretty_lock_not_found_key(message)
-            ),
         }
     }
 }
@@ -254,7 +247,10 @@ pub fn extract_key_err_with_redaction(
     if let Some(retryable) = tikv_client::error::chain(source)
         .find_map(|e| e.downcast_ref::<tikv_client::error::RetryableError>())
     {
-        return Box::new(TransactionError::Retryable(retryable.message.clone()));
+        let not_found_detail = pretty_lock_not_found_key(&retryable.message);
+        return Box::new(tidb_kv::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[
+            format!("{} {not_found_detail}", retryable.message).as_str().into(),
+        ]));
     }
     match tidb_store_driver_error::driver_error::to_tidb_err(source) {
         ConvertedDriverError::Terror(converted) => Box::new(converted),
