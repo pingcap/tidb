@@ -207,9 +207,11 @@ var storageClassDateLiteralPattern = regexp.MustCompile(`^'?\d{4}[-/.]\d{1,2}[-/
 // cannot map a less_than time onto, or a date literal on an integer RANGE key,
 // which would be evaluated as arithmetic (2023-02-01 = 2020) and silently match
 // no partition. Only new CREATE/ALTER requests are checked; existing rules keep
-// their behavior when partitions are rebuilt or intervals are recalculated.
+// their behavior when partitions are rebuilt or intervals are recalculated. A
+// nonpartitioned table ignores partition selectors, as it does elsewhere, so
+// SHOW CREATE TABLE after REMOVE PARTITIONING can be replayed.
 func checkStorageClassLessThanPartitionKey(engineAttribute string, tbInfo *model.TableInfo) error {
-	if engineAttribute == "" || tbInfo == nil {
+	if engineAttribute == "" || tbInfo == nil || tbInfo.Partition == nil {
 		return nil
 	}
 	attr, err := model.ParseEngineAttributeFromString(engineAttribute)

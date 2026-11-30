@@ -215,6 +215,17 @@ Error 8271 (HY000): Invalid storage class: 'less_than' value '2023-02-01' is a d
 drop table if exists t;
 create table t (id int) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}' partition by range (id) (partition p0 values less than (100));
 Error 8271 (HY000): Invalid storage class: 'less_than' interval only supports RANGE COLUMNS(DATE/DATETIME), RANGE(TO_DAYS(col)), RANGE(TO_SECONDS(col)), RANGE(YEAR(col)) or RANGE(UNIX_TIMESTAMP(col)) partitions
+drop table if exists t;
+create table t (dt date) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}' partition by range columns (dt) (partition p2000 values less than ('2000-01-01'), partition pmax values less than (maxvalue));
+alter table t remove partitioning;
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `dt` date DEFAULT NULL
+) ENGINE=InnoDB ENGINE_ATTRIBUTE='{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}' DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t;
+create table t (dt date) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}';
+drop table t;
 select @@global.tidb_storage_class_interval_recalc_period;
 @@global.tidb_storage_class_interval_recalc_period
 24h0m0s

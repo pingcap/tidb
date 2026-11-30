@@ -121,7 +121,6 @@ func TestStorageClassIntervalSelector(t *testing.T) {
 		{"t", `{"tier": "IA", "less_than": "INTERVAL @n DAY"}`, "invalid 'less_than' interval"},
 		{"ints", `{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}`, "only supports RANGE COLUMNS"},
 		{"strs", `{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}`, "only supports RANGE COLUMNS"},
-		{"plain", `{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}`, "only supports RANGE COLUMNS"},
 	}
 	tiersBefore := storageClassPartitionTiers(t, tk, "t")
 	for _, c := range invalid {
@@ -130,8 +129,10 @@ func TestStorageClassIntervalSelector(t *testing.T) {
 		require.ErrorContains(t, err, c.msg, c.storageClass)
 	}
 	require.Equal(t, tiersBefore, storageClassPartitionTiers(t, tk, "t"))
-	err := tk.ExecToErr(`CREATE TABLE bad (dt DATE) ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'`)
-	require.ErrorContains(t, err, "only supports RANGE COLUMNS")
+	// A nonpartitioned table ignores partition selectors, so SHOW CREATE TABLE
+	// after REMOVE PARTITIONING can be replayed.
+	tk.MustExec(`ALTER TABLE plain ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'`)
+	tk.MustExec(`CREATE TABLE nonpartitioned (dt DATE) ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'`)
 	tk.MustExec(`ALTER TABLE days ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "739215"}}'`)
 
 	// CREATE TABLE ... LIKE copies the interval rule.

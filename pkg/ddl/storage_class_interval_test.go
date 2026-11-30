@@ -281,7 +281,8 @@ partition p0 values less than ('2023-02-01'))`)
 			`{"storage_class":[{"tier":"IA","names_in":["p0"]},{"tier":"IA","less_than":"2023-02-01"}]}`, tbInfo), "is a date")
 	}
 	require.NoError(t, checkStorageClassLessThanPartitionKey(attr("20230201"), rangeInt))
-	require.ErrorContains(t, checkStorageClassLessThanPartitionKey(attr("INTERVAL 3 YEAR"), nonPartitioned), "only supports")
+	// A nonpartitioned table ignores partition selectors, for example after REMOVE PARTITIONING.
+	require.NoError(t, checkStorageClassLessThanPartitionKey(attr("INTERVAL 3 YEAR"), nonPartitioned))
 	require.NoError(t, checkStorageClassLessThanPartitionKey(`{"storage_class":"IA"}`, nonPartitioned))
 	require.NoError(t, checkStorageClassLessThanPartitionKey("", toDays))
 }
