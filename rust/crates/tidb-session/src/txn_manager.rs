@@ -240,8 +240,9 @@ impl TxnContext for SessionTxnContext<'_> {
     fn locking_read(&self) -> bool {
         self.locking_read
     }
-    fn current_version(&self) -> Result<u64, SqlQueryError> {
-        self.transactions.fresh_timestamp().map_err(SqlQueryError::unknown)
+    fn new_oracle_future(&self) -> tidb_sessiontxn::OracleFuture {
+        let transactions = Arc::clone(self.transactions);
+        Arc::new(move || transactions.fresh_timestamp())
     }
 }
 

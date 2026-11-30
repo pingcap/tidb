@@ -155,9 +155,11 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     // The waiter's original for_update_ts predates the holder's commit, so
     // taking the key now must first advance to a statement timestamp that can
     // see the new version. This is the whole point of statement-level retry.
-    let statement_ts = waiter
-        .fetch_for_update_ts()
+    let statement_ts = store
+        .block_on(store.store().current_timestamp())
         .expect("a retried statement gets a newer timestamp");
+    let statement_ts = tikv_client::TimestampExt::version(&statement_ts);
+    waiter.set_for_update_ts(statement_ts).expect("the timestamp advances");
     assert!(statement_ts > commit_ts);
     let acquired = waiter
         .acquire_locks(

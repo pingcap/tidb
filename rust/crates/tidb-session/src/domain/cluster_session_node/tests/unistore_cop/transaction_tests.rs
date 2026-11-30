@@ -1929,6 +1929,49 @@ fn pessimistic_point_writes_keep_the_for_update_ts_as_go_advises() {
     }
 }
 
+/// Go RR `getForUpdateTs` under `optimizeForNotFetchingLatestTS`: an
+/// INSERT without SELECT keeps the transaction's current for-update
+/// timestamp -- the one an earlier statement fetched, not the start one --
+/// so its duplicate check sees a row a peer committed before that fetch,
+/// and INSERT IGNORE skips it with a warning.
+#[test]
+fn a_kept_for_update_ts_is_the_latest_fetched_one() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack
+        .factory
+        .open_session(session_context(111))
+        .expect("session opens");
+    let mut peer = stack
+        .factory
+        .open_session(session_context(112))
+        .expect("peer opens");
+    rows(&mut session, "CREATE TABLE test.keep (a int primary key, b int)");
+    rows(&mut session, "INSERT INTO test.keep VALUES (1, 1), (2, 2)");
+    session
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin");
+    // Activates the transaction: its start timestamp precedes the peer's
+    // commit.
+    rows(&mut session, "SELECT b FROM test.keep WHERE a = 2");
+    rows(&mut peer, "INSERT INTO test.keep VALUES (3, 30)");
+    // Fetches the for-update timestamp the INSERT keeps.
+    rows(&mut session, "UPDATE test.keep SET b = 20 WHERE b = 2");
+    rows(&mut session, "INSERT IGNORE INTO test.keep VALUES (3, 300)");
+    assert_eq!(
+        displayed(rows(&mut session, "SHOW WARNINGS")),
+        [["Warning", "1062", "Duplicate entry '3' for key 'keep.PRIMARY'"]]
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT b FROM test.keep WHERE a = 3 FOR UPDATE")),
+        [["30"]]
+    );
+    session
+        .node_conn()
+        .control_transaction("ROLLBACK")
+        .expect("rollback");
+}
+
 /// Go's locking point reads lock inside `Next` exactly the keys their
 /// isolation names (`PointGetExecutor.Next` / `getAndLock`,
 /// `BatchPointGetExec.initialize`): repeatable read locks a unique index key

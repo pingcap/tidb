@@ -394,7 +394,7 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
     txn.set_fair_locking(true);
     txn.acquire_locks(&[b"stale".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
-    txn.fetch_for_update_ts().unwrap();
+    update_for_update_ts(&store, &mut txn);
     txn.acquire_locks(&[b"wanted".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
     txn.finish_statement(true).unwrap();
@@ -607,6 +607,18 @@ fn resource_group(context: Option<&kvrpcpb::Context>) -> Option<String> {
 }
 
 /// Go `onTxnActiveFunc`: the session's transaction in pessimistic mode.
+/// Go's provider moving a statement to a fresh for-update timestamp
+/// (`updateForUpdateTS`, then `OnStmtRetry`'s `RetryFairLocking`).
+fn update_for_update_ts(
+    store: &Store,
+    txn: &mut tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>,
+) -> u64 {
+    let timestamp = store.timestamp();
+    txn.retry_fair_locking().unwrap();
+    txn.set_for_update_ts(timestamp).unwrap();
+    timestamp
+}
+
 fn pessimistic(store: &Store) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
     let mut transaction = store.facade();
     transaction.set_pessimistic(true);
@@ -825,7 +837,7 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     )
     .unwrap();
     let lock_for_update_ts = sent.lock().unwrap().locks[0].for_update_ts;
-    let statement_ts = txn.fetch_for_update_ts().unwrap();
+    let statement_ts = update_for_update_ts(&store, &mut txn);
     assert!(statement_ts > lock_for_update_ts);
     let outcome_start_ts = txn.start_ts();
     let outcome = txn
@@ -1081,7 +1093,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
         .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*failure)), "{failure}");
-    txn.fetch_for_update_ts().unwrap();
+    update_for_update_ts(&store, &mut txn);
     let acquired = txn
         .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();
@@ -1134,7 +1146,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     let (mut first, result) = waiter.join().unwrap();
     let woken = result.unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*woken)), "{woken}");
-    first.fetch_for_update_ts().unwrap();
+    update_for_update_ts(&store, &mut first);
     first
         .acquire_locks(&[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap();

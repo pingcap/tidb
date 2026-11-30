@@ -989,20 +989,6 @@ impl<S: PdClient> TikvTxn<S> {
         self.for_update_ts = timestamp;
         Ok(())
     }
-    /// Go `getForUpdateTs` done at the driver for the deferred snapshot's
-    /// first read and `fresh_statement_snapshot` (until the provider owns
-    /// that fetch too, ExecPlan R2b-5 step (ii)(c)): a fresh TSO set as the
-    /// for-update timestamp, retrying fair locking.
-    pub fn fetch_for_update_ts(&mut self) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let store = &self.store;
-        let timestamp = store
-            .block_on(store.store().current_timestamp())
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?
-            .version();
-        self.retry_fair_locking()?;
-        self.set_for_update_ts(timestamp)?;
-        Ok(timestamp)
-    }
     /// Go `KVTxn.RetryFairLocking`, which the provider's `OnStmtRetry` calls
     /// in fair-locking mode.
     pub fn retry_fair_locking(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

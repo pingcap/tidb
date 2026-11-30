@@ -377,17 +377,17 @@ impl PlannerWarningAppender {
 
 /// Go `TxnAdvisable.AdviseOptimizeWithPlan` as the statement's transaction
 /// provider answers it for the executor builder (Go passes the plan as
-/// `any`): `Some(check_ts)` when the plan keeps the transaction's current
-/// for-update timestamp instead of fetching a fresh one
-/// (`optimizeForNotFetchingLatestTS`), read under `RCCheckTS` when
-/// `check_ts`.
+/// `any`). The provider records its advice itself (repeatable read's
+/// `optimizeForNotFetchingLatestTS`, read committed's constant statement
+/// timestamp); the answer is read committed's `checkTSInWriteStmt`, which
+/// the statement's snapshot reads under as `RCCheckTS`.
 pub trait TxnPlanAdvisor: Send + Sync + std::fmt::Debug {
     /// The advice for `plan` (a `PhysicalPlan`).
     fn advise_optimize_with_plan(
         &self,
         plan: &dyn std::any::Any,
         insert_replace_or_on_duplicate: bool,
-    ) -> Option<bool>;
+    ) -> bool;
 
     /// Go `OptimisticTxnContextProvider.optimizeWithMaxTS`: the plan made
     /// the statement read at `math.MaxUint64`.

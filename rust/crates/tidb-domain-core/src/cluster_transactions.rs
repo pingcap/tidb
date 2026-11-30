@@ -56,6 +56,7 @@
 //!
 //! `LOCK IN SHARE MODE` is Go's own documented no-op and stays one.
 
+pub use tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -458,18 +459,12 @@ pub trait OpenClusterTransaction: Send {
         Ok(())
     }
 
-    /// Starts a current-read statement without changing the transaction's
-    /// repeatable-read snapshot.
-    fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-        Err("only a pessimistic transaction opens a current locking snapshot".to_owned())
-    }
-
     /// A pessimistic statement handle whose for-update timestamp its first
-    /// act decides (Go `optimizeForNotFetchingLatestTS`): a locking point
-    /// read keeps the current one, any other read advances it.
+    /// read or lock asks `source` for (the provider's `getForUpdateTs`).
     fn deferred_statement_snapshot(
         &self,
         _locking: bool,
+        _source: ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
         Err("only a pessimistic transaction reads at a statement timestamp".to_owned())
     }
@@ -1256,15 +1251,12 @@ where
         SessionTransaction::retry_fair_locking(self).map_err(|error| error.to_string())
     }
 
-    fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-        SessionTransaction::fresh_locking_snapshot(self).map_err(|error| error.to_string())
-    }
-
     fn deferred_statement_snapshot(
         &self,
         locking: bool,
+        source: ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        SessionTransaction::deferred_statement_snapshot(self, locking)
+        SessionTransaction::deferred_statement_snapshot(self, locking, source)
             .map_err(|error| error.to_string())
     }
 

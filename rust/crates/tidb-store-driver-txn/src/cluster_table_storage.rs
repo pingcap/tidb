@@ -667,6 +667,12 @@ where
     bound_buffer: Arc<Mutex<Option<MutationBuffer>>>,
 }
 
+/// Go's provider `getForUpdateTs` as a deferred statement snapshot asks it
+/// at its first read: `Some(ts)`, a fresh timestamp the transaction takes as
+/// its for-update one (`TxnCtx.SetForUpdateTS`, `kv.SnapshotTS`); `None`,
+/// keep the current one (`optimizeForNotFetchingLatestTS`).
+pub type ForUpdateTsSource = Arc<dyn Fn() -> Result<Option<u64>, String> + Send + Sync>;
+
 /// Go TxnCtx's transaction cache and CurrentStmtPessimisticLockCache.
 #[derive(Default)]
 struct PessimisticLockCache {
@@ -827,40 +833,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// `tidb_session_transaction_statement_num` observation input).
     pub fn note_statement(&self) {
         self.statement_count.set(self.statement_count.get() + 1);
-    }
-
-    /// Opens a locking statement at a fresh for-update timestamp, as Go's
-    /// pessimistic repeatable-read provider does for non-point locking reads.
-    pub fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.fresh_statement_snapshot(true)
-    }
-
-    /// Opens one statement at a fresh timestamp that also becomes the
-    /// for-update timestamp: Go `PessimisticRCTxnContextProvider.getStmtTS`,
-    /// whose oracle future calls `SetForUpdateTS` with the new TSO, for reads
-    /// and locks alike.
-    pub fn fresh_statement_snapshot(
-        &self,
-        locking: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        let read_ts = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            arm_fair_locking(&mut state, self.fair_locking.load(std::sync::atomic::Ordering::Acquire));
-            match &mut *state {
-                SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                    .fetch_for_update_ts()
-                    .map_err(|error| StorageError::Backend(error.to_string()))?,
-                _ => {
-                    return Err(StorageError::Backend(
-                        "only a pessimistic transaction advances its locking snapshot".to_owned(),
-                    ))
-                }
-            }
-        };
-        self.snapshot_at_for(read_ts, locking)
     }
 
     /// Changes the resource group stamped on subsequent reads, locks, prewrite,
@@ -1283,32 +1255,30 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Go's `e.lock`, which is what admits the pessimistic lock cache
     /// (`pkg/executor/point_get.go:677`).
     pub fn snapshot_for(&self, locking: bool) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        Ok(Box::new(self.session_snapshot(None, locking, false)))
+        Ok(Box::new(self.session_snapshot(None, locking, None)))
     }
 
     /// One pessimistic statement's handle whose for-update timestamp is
     /// resolved lazily, Go's statement timestamp future: the first read or
-    /// lock fetches a fresh one (`GetStmtForUpdateTS`) and reads there,
-    /// unless the plan advised keeping the latest one
-    /// ([`ClusterSnapshot::advise_keep_for_update_ts`], Go
-    /// `AdviseOptimizeWithPlan`).
+    /// lock asks `source` (the provider's `getForUpdateTs`) and reads there.
     pub fn deferred_statement_snapshot(
         &self,
         locking: bool,
+        source: ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         if !self.pessimistic {
             return Err(StorageError::Backend(
                 "only a pessimistic transaction advances its locking snapshot".to_owned(),
             ));
         }
-        Ok(Box::new(self.session_snapshot(None, locking, true)))
+        Ok(Box::new(self.session_snapshot(None, locking, Some(source))))
     }
 
     fn session_snapshot(
         &self,
         read_ts: Option<u64>,
         locking: bool,
-        advance_on_first_read: bool,
+        for_update_ts_source: Option<ForUpdateTsSource>,
     ) -> SessionSnapshot<S> {
         SessionSnapshot {
             state: Arc::clone(&self.state),
@@ -1317,7 +1287,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             timeout: self.timeout,
             read_ts,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            advance_on_first_read: std::sync::atomic::AtomicBool::new(advance_on_first_read),
+            for_update_ts_source: Mutex::new(for_update_ts_source),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(locking),
             fair_locking: Arc::clone(&self.fair_locking),
@@ -1360,7 +1330,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Box::new(self.session_snapshot(
             Some(read_ts),
             locking,
-            false,
+            None,
         )))
     }
 
@@ -1633,8 +1603,8 @@ struct SessionSnapshot<S: StoreClient> {
     /// read; zero until then (see
     /// [`SessionTransaction::deferred_statement_snapshot`]).
     deferred_read_ts: std::sync::atomic::AtomicU64,
-    /// Whether the first read still decides the read timestamp.
-    advance_on_first_read: std::sync::atomic::AtomicBool,
+    /// Go's provider `getForUpdateTs`, asked once at the first read.
+    for_update_ts_source: Mutex<Option<ForUpdateTsSource>>,
     /// Whether this statement may use rows returned with pessimistic locks.
     locking: std::sync::atomic::AtomicBool,
     /// The statement's snapshot settings (Go `SetOption` on the snapshot,
@@ -1754,31 +1724,43 @@ impl<S: StoreClient> SessionSnapshot<S> {
     }
 
     /// The timestamp this statement reads at. A deferred handle's first read
-    /// advances the for-update timestamp (Go `GetStmtForUpdateTS`) unless a
-    /// locking point read came first.
+    /// asks the provider (Go `getForUpdateTs`) and the transaction takes the
+    /// answer as its for-update timestamp.
     fn statement_read_ts(&self) -> Result<u64, StorageError> {
         use std::sync::atomic::Ordering;
         if let Some(read_ts) = self.read_ts {
             return Ok(read_ts);
         }
-        if self.advance_on_first_read.swap(false, Ordering::AcqRel) {
+        // Held across the ask, so a concurrent first read waits for the
+        // statement's timestamp instead of reading at the start one.
+        let mut pending = self
+            .for_update_ts_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(source) = pending.take() {
+            let fetched = source().map_err(StorageError::Backend)?;
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             arm_fair_locking(&mut state, self.fair_locking.load(std::sync::atomic::Ordering::Acquire));
-            let advanced = match &mut *state {
-                SessionTransactionState::Pessimistic { transaction, .. } => transaction
-                    .fetch_for_update_ts()
-                    .map_err(|error| StorageError::Backend(error.to_string()))?,
-                _ => {
-                    return Err(StorageError::Backend(
-                        "only a pessimistic transaction advances its locking snapshot".to_owned(),
-                    ))
-                }
+            let SessionTransactionState::Pessimistic { transaction, .. } = &mut *state else {
+                return Err(StorageError::Backend(
+                    "only a pessimistic transaction advances its locking snapshot".to_owned(),
+                ));
             };
-            self.deferred_read_ts.store(advanced, Ordering::Release);
+            let read_ts = match fetched {
+                Some(timestamp) => {
+                    transaction
+                        .set_for_update_ts(timestamp)
+                        .map_err(|error| StorageError::Backend(error.to_string()))?;
+                    timestamp
+                }
+                None => transaction.for_update_ts(),
+            };
+            self.deferred_read_ts.store(read_ts, Ordering::Release);
         }
+        drop(pending);
         match self.deferred_read_ts.load(Ordering::Acquire) {
             0 => Ok(self.start_ts),
             advanced => Ok(advanced),
@@ -1806,28 +1788,9 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         settings.read_options.rc_check_ts |= settings.check_ts_in_write_stmt;
     }
 
-    fn advise_keep_for_update_ts(&self, check_ts: bool) {
-        use std::sync::atomic::Ordering;
-        // Go `getForUpdateTs` under `optimizeForNotFetchingLatestTS`: the
-        // statement keeps the transaction's current for-update timestamp
-        // (`TxnCtx.GetForUpdateTS`) instead of fetching a fresh one -- which,
-        // once an earlier statement advanced it, is not the start timestamp.
-        // Only a handle whose timestamp is still unresolved has one to keep.
-        if self.deferred_read_ts.load(Ordering::Acquire) == 0
-            && self.advance_on_first_read.swap(false, Ordering::AcqRel)
-        {
-            let kept = match &*self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-            {
-                SessionTransactionState::Pessimistic { transaction, .. } => {
-                    transaction.for_update_ts()
-                }
-                _ => 0,
-            };
-            self.deferred_read_ts.store(kept, Ordering::Release);
-        }
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        // Go's `optimizeForNotFetchingLatestTS` is the provider's (its plan
+        // advisor tells the `getForUpdateTs` this handle asks).
         let mut settings = self.settings();
         settings.check_ts_in_write_stmt = check_ts;
         settings.read_options.rc_check_ts |= check_ts;
@@ -2229,7 +2192,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            advance_on_first_read: std::sync::atomic::AtomicBool::new(false),
+            for_update_ts_source: Mutex::new(None),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2360,7 +2323,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            advance_on_first_read: std::sync::atomic::AtomicBool::new(false),
+            for_update_ts_source: Mutex::new(None),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2380,7 +2343,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             read_ts: Some(200),
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
-            advance_on_first_read: std::sync::atomic::AtomicBool::new(false),
+            for_update_ts_source: Mutex::new(None),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -715,26 +715,20 @@ impl OpenClusterTransaction for MockSessionTransaction {
         }
     }
 
-    fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-        if !self.pessimistic {
-            return Err(
-                "only a pessimistic transaction opens a current locking snapshot".to_owned(),
-            );
-        }
-        self.snapshot_at(self.cluster.timestamp())
-    }
-
     /// The fixture's snapshot takes no locks during execution, so every
-    /// statement reads at a fresh timestamp and its keys are locked by the
-    /// statement's lock step.
+    /// statement reads at the timestamp its provider answers (a kept one is
+    /// still a fresh one here: the fixture tracks no for-update timestamp)
+    /// and its keys are locked by the statement's lock step.
     fn deferred_statement_snapshot(
         &self,
         _locking: bool,
+        source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
         if !self.pessimistic {
             return Err("only a pessimistic transaction reads at a statement timestamp".to_owned());
         }
-        self.snapshot_at(self.cluster.timestamp())
+        let read_ts = source()?.unwrap_or_else(|| self.cluster.timestamp());
+        self.snapshot_at(read_ts)
     }
 
     fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, String> {

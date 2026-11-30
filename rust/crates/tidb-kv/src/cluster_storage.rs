@@ -43,14 +43,11 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// ...)`, as `meta.NewReader` labels a metadata snapshot.
     fn set_request_source(&self, _source: &crate::RequestSource) {}
 
-    /// Go `AdviseOptimizeWithPlan`'s answer for a pessimistic statement whose
-    /// plan needs no fresh for-update timestamp: the statement keeps the
-    /// transaction's latest one (repeatable read's
-    /// `optimizeForNotFetchingLatestTS`, read committed's
-    /// `ConstantFuture(latestOracleTS)`), and with `check_ts` reads it under
-    /// `RCCheckTS` isolation (read committed's `checkTSInWriteStmt`). Every
-    /// other snapshot ignores the advice.
-    fn advise_keep_for_update_ts(&self, _check_ts: bool) {}
+    /// Go read committed's `checkTSInWriteStmt`, which
+    /// `AdviseOptimizeWithPlan` sets for a write whose plan keeps the last
+    /// oracle timestamp: the statement reads under `RCCheckTS` isolation
+    /// (`GetSnapshotWithStmtForUpdateTS`). Every other snapshot ignores it.
+    fn set_check_ts_in_write_stmt(&self, _check_ts: bool) {}
 
     /// Go `TxnManager.GetStmtForUpdateTS`: the statement's for-update
     /// timestamp, fetched on the first call for a pessimistic statement

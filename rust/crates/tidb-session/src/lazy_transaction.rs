@@ -490,15 +490,12 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
-    fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-        self.lazy_snapshot(|transaction| transaction.fresh_locking_snapshot())
-    }
-
     fn deferred_statement_snapshot(
         &self,
         locking: bool,
+        source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking))
+        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking, source))
     }
 
     fn take_statement_lock_failure(

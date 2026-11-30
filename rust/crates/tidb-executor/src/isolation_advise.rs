@@ -29,8 +29,8 @@ pub(crate) fn advise_optimize_with_plan(
     let Some(advisor) = ctx.txn_plan_advisor() else {
         return;
     };
-    if let Some(check_ts) = advisor.advise_optimize_with_plan(plan, insert_replace_or_on_duplicate) {
-        crate::statement_store(ctx).advise_keep_for_update_ts(check_ts);
+    if advisor.advise_optimize_with_plan(plan, insert_replace_or_on_duplicate) {
+        crate::statement_store(ctx).set_check_ts_in_write_stmt(true);
     }
     if advisor.optimize_with_max_ts() {
         ctx.set_priority_high_if_no_priority();

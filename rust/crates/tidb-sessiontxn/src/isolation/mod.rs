@@ -36,6 +36,25 @@ pub trait ProviderSessionVars {
     fn disable_txn_auto_retry(&self) -> bool;
 }
 
+/// The deferred statement snapshot's question to its provider at its first
+/// read: Go repeatable read's `getForUpdateTs` and read committed's
+/// `getStmtTS`. With `keep` (`optimizeForNotFetchingLatestTS`, or read
+/// committed's constant future of the last oracle timestamp) the statement
+/// keeps the transaction's for-update timestamp; otherwise a fresh one
+/// becomes it.
+pub(crate) fn for_update_ts_source(
+    keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    oracle: crate::OracleFuture,
+) -> tidb_domain_core::cluster_transactions::ForUpdateTsSource {
+    std::sync::Arc::new(move || {
+        if keep.load(std::sync::atomic::Ordering::Acquire) {
+            Ok(None)
+        } else {
+            oracle().map(Some)
+        }
+    })
+}
+
 /// Go `baseTxnContextProvider.getTxnStartTS`: activates the transaction.
 pub(crate) fn txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, SqlQueryError> {
     txn.activate().map_err(SqlQueryError::unknown)?;

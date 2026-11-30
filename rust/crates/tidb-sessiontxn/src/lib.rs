@@ -155,10 +155,16 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     /// Whether the statement is a locking read (`SELECT ... FOR UPDATE`):
     /// the snapshot handle takes it to route reads that lock in execution.
     fn locking_read(&self) -> bool;
-    /// Go `sctx.GetStore().CurrentVersion(txnScope)`: a fresh TSO, which
-    /// `updateForUpdateTS` makes the statement's for-update timestamp.
-    fn current_version(&self) -> Result<u64, SqlQueryError>;
+    /// Go `newOracleFuture(ctx, sctx, txnScope)`: fresh TSOs
+    /// (`sctx.GetStore().CurrentVersion`), which `updateForUpdateTS` and
+    /// `getForUpdateTs` make the statement's for-update timestamp.
+    fn new_oracle_future(&self) -> OracleFuture;
 }
+
+/// Go `newOracleFuture`: each call waits for a fresh TSO. It outlives the
+/// provider call that made it, as the deferred snapshot asks it at its first
+/// read.
+pub type OracleFuture = std::sync::Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 
 /// The provider's pending transaction future, held weakly by its advisor:
 /// the statement context that carries the advisor outlives the transaction
@@ -204,8 +210,8 @@ impl tidb_sessionctx::TxnPlanAdvisor for BaseTxnAdvisor {
         &self,
         _plan: &dyn std::any::Any,
         _insert_replace_or_on_duplicate: bool,
-    ) -> Option<bool> {
-        None
+    ) -> bool {
+        false
     }
 
     fn advise_warmup(&self) {

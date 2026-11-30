@@ -21,6 +21,8 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Go `PessimisticRCTxnContextProvider`: every statement reads at its own
 /// timestamp (`getStmtTS`), a future its first read or lock resolves --
@@ -35,13 +37,17 @@ pub struct PessimisticRCTxnContextProvider {
     /// What `updateForUpdateTS` fetched after a lock error, promoted by
     /// `OnStmtRetry`.
     latest_for_update_ts: Option<u64>,
+    /// Go `checkTSInWriteStmt`: the plan advisor made the statement's
+    /// timestamp the last oracle one (`ConstantFuture(latestOracleTS)`),
+    /// which the deferred snapshot's `getStmtTS` keeps.
+    check_ts_in_write_stmt: Arc<AtomicBool>,
 }
 
 impl PessimisticRCTxnContextProvider {
     /// The provider of a pessimistic READ-COMMITTED transaction.
     #[must_use]
     pub fn new(txn: Box<dyn OpenClusterTransaction>) -> Self {
-        Self { txn, retry_ts: None, latest_for_update_ts: None }
+        Self { txn, retry_ts: None, latest_for_update_ts: None, check_ts_in_write_stmt: Arc::default() }
     }
 
     /// Go `GetSnapshotWithStmtReadTS` and `GetSnapshotWithStmtForUpdateTS`
@@ -53,7 +59,11 @@ impl PessimisticRCTxnContextProvider {
         } else if cx.rc_check_ts() {
             self.txn.snapshot_at_for(self.txn.for_update_ts(), locking)
         } else {
-            self.txn.deferred_statement_snapshot(locking)
+            let source = super::for_update_ts_source(
+                Arc::clone(&self.check_ts_in_write_stmt),
+                cx.new_oracle_future(),
+            );
+            self.txn.deferred_statement_snapshot(locking, source)
         }
         .map_err(SqlQueryError::unknown)
     }
@@ -118,7 +128,11 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         _auto_commit_txn: bool,
     ) -> Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>> {
         (!retrying).then(|| {
-            std::sync::Arc::new(RCPlanAdvisor { rc_write_check_ts, future: crate::txn_future(&*self.txn) }) as _
+            Arc::new(RCPlanAdvisor {
+                rc_write_check_ts,
+                future: crate::txn_future(&*self.txn),
+                check_ts_in_write_stmt: Arc::clone(&self.check_ts_in_write_stmt),
+            }) as _
         })
     }
 
@@ -132,6 +146,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         }
         self.retry_ts = None;
         self.latest_for_update_ts = None;
+        self.check_ts_in_write_stmt.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -143,6 +158,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
             super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
         }
         self.retry_ts = self.latest_for_update_ts.take();
+        self.check_ts_in_write_stmt.store(false, Ordering::Release);
         self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
     }
 
@@ -183,6 +199,7 @@ pub struct RCPlanAdvisor {
     /// Go `SessionVars.RcWriteCheckTS`.
     pub rc_write_check_ts: bool,
     future: Option<crate::WeakTxnFuture>,
+    check_ts_in_write_stmt: Arc<AtomicBool>,
 }
 
 impl tidb_sessionctx::TxnPlanAdvisor for RCPlanAdvisor {
@@ -190,10 +207,14 @@ impl tidb_sessionctx::TxnPlanAdvisor for RCPlanAdvisor {
         &self,
         plan: &dyn std::any::Any,
         insert_replace_or_on_duplicate: bool,
-    ) -> Option<bool> {
-        let plan = plan.downcast_ref::<PhysicalPlan>()?;
-        plan_skip_get_tso_from_pd(plan, self.rc_write_check_ts, insert_replace_or_on_duplicate, false)
-            .then_some(true)
+    ) -> bool {
+        let use_last_oracle_ts = plan.downcast_ref::<PhysicalPlan>().is_some_and(|plan| {
+            plan_skip_get_tso_from_pd(plan, self.rc_write_check_ts, insert_replace_or_on_duplicate, false)
+        });
+        if use_last_oracle_ts {
+            self.check_ts_in_write_stmt.store(true, Ordering::Release);
+        }
+        use_last_oracle_ts
     }
 
     fn advise_warmup(&self) {

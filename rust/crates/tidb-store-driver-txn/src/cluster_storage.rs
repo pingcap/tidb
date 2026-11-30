@@ -1130,9 +1130,9 @@ impl ClusterSnapshot for SwappableSnapshot {
         }
     }
 
-    fn advise_keep_for_update_ts(&self, check_ts: bool) {
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
         if let Some(snapshot) = self.bound() {
-            snapshot.advise_keep_for_update_ts(check_ts);
+            snapshot.set_check_ts_in_write_stmt(check_ts);
         }
     }
 
@@ -1230,8 +1230,8 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
         self.inner().set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&self, check_ts: bool) {
-        self.inner().advise_keep_for_update_ts(check_ts);
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        self.inner().set_check_ts_in_write_stmt(check_ts);
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
@@ -1332,8 +1332,8 @@ impl ClusterSnapshot for CacheTableSnapshot {
         self.snapshot.set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&self, check_ts: bool) {
-        self.snapshot.advise_keep_for_update_ts(check_ts);
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        self.snapshot.set_check_ts_in_write_stmt(check_ts);
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
@@ -1564,10 +1564,10 @@ impl TableStorage for ClusterTableStorage {
             .set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&self, check_ts: bool) {
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
         self.snapshot
 
-            .advise_keep_for_update_ts(check_ts);
+            .set_check_ts_in_write_stmt(check_ts);
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
