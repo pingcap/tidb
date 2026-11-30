@@ -81,10 +81,19 @@ Affinity groups follow two rules:
   `transitOneJobStep`. `DROP TABLE` (including materialized views and logs),
   `DROP DATABASE`, `TRUNCATE TABLE`, `TRUNCATE PARTITION`, and materialized view
   out-of-place cutover defer deletion until `GCWorker.doGCAffinityGroups` runs
-  after the GC safe point (reconstructing retired group IDs from the finished
-  job's table/partition metadata or querying PD for `DROP DATABASE`), while
-  falling back to post-commit deletion in `transitOneJobStep` during rolling
-  upgrades until all TiDB servers advertise `gc_affinity_groups`.
+  after the GC safe point. Single-table jobs rebuild group IDs from the finished
+  job's table and partition metadata. `DROP DATABASE` keeps every dropped
+  physical ID in `AllDroppedTableIDs` and resolves groups by querying PD for the
+  current keyspace; it does not store a separate affinity flag. An older owner
+  that re-encodes the finished history job keeps those IDs (V1 as a one-element
+  array, V2 as `all_dropped_table_ids` only), so a newer GC worker can still
+  delete the table-level and partition-level groups. During a rolling upgrade,
+  `transitOneJobStep` falls back to post-commit deletion until every TiDB server
+  advertises `gc_affinity_groups`. While the delete-range rows are still pending,
+  a newer GC worker deletes the groups itself. Leftover groups depend on the
+  still-open reconcile in [pingcap/tidb#73928](https://github.com/pingcap/tidb/pull/73928)
+  only when an older GC leader consumes those rows first. That window is handover
+  to an older DDL owner, or the new owner's fallback cleanup timing out.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

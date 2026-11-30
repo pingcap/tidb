@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"sync"
@@ -39,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/gcworker"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -73,6 +75,8 @@ type truncateAffinityPDClient struct {
 	legacyPD          atomic.Bool
 	attemptedGroups   sync.Map
 	deleteCalls       atomic.Int64
+	failAffinityAPI   atomic.Bool
+	getAllTimeouts    atomic.Int64
 	nilDeleteContext  atomic.Bool
 	deleteHasDeadline atomic.Bool
 	afterCreate       func(context.Context) error
@@ -208,8 +212,18 @@ func (c *truncateAffinityPDClient) createPartially(ctx context.Context, groups m
 	return c.manager.GetAffinityGroups(ctx, committedIDs)
 }
 
+func (c *truncateAffinityPDClient) affinityAPIError() error {
+	if !c.failAffinityAPI.Load() {
+		return nil
+	}
+	return fmt.Errorf("request pd http api failed: %w", context.DeadlineExceeded)
+}
+
 func (c *truncateAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context, ids []string, _ bool) error {
 	c.deleteCalls.Add(1)
+	if err := c.affinityAPIError(); err != nil {
+		return err
+	}
 	// Match the real HTTP client's context validation; the mock manager ignores it.
 	if _, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://pd/affinity-groups", nil); err != nil {
 		c.nilDeleteContext.Store(ctx == nil)
@@ -233,10 +247,17 @@ func (c *truncateAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context
 }
 
 func (c *truncateAffinityPDClient) GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
+	if err := c.affinityAPIError(); err != nil {
+		return nil, err
+	}
 	return c.manager.GetAffinityGroups(ctx, ids)
 }
 
 func (c *truncateAffinityPDClient) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+	if err := c.affinityAPIError(); err != nil {
+		c.getAllTimeouts.Add(1)
+		return nil, err
+	}
 	return c.manager.GetAllAffinityGroups(ctx)
 }
 
@@ -1960,7 +1981,7 @@ func TestAffinityDropDatabase(t *testing.T) {
 	dropDBJob := latestHistoryJobByType(t, tk, model.ActionDropSchema)
 	dropDBArgs, err := model.GetFinishedDropSchemaArgs(dropDBJob)
 	require.NoError(t, err)
-	require.True(t, dropDBArgs.HasAffinityTables)
+	require.NotEmpty(t, dropDBArgs.AllDroppedTableIDs)
 	resolvedDropDB, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, codec, dropDBJob)
 	require.NoError(t, err)
 	require.Equal(t, groupIDs, resolvedDropDB)
@@ -2181,7 +2202,6 @@ func TestAffinityDropDatabaseBoundedJobPayload(t *testing.T) {
 	dropDBArgs, err := model.GetFinishedDropSchemaArgs(dropDBJob)
 	require.NoError(t, err)
 	require.Len(t, dropDBArgs.AllDroppedTableIDs, tableCount)
-	require.True(t, dropDBArgs.HasAffinityTables)
 
 	// Every single retired group (all 700 of 700) is reconstructed and deleted by GC.
 	kv.TxnEntrySizeLimit.Store(origLimit)
@@ -2328,6 +2348,42 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	groups, err = affinity.GetGroups(ctx, []string{dbGroup})
 	require.NoError(t, err)
 	require.Empty(t, groups, "mixed cluster must delete dropped schema groups post-commit")
+
+	// PD keeps timing out. Cleanup logs the error and the job still reaches
+	// synced with its delete-range rows. After PD recovers, GC deletes the groups.
+	s.tk.MustExec("create database db_mix_timeout")
+	s.tk.MustExec("create table db_mix_timeout.t_tbl(a int) affinity='table'")
+	s.tk.MustExec("create table db_mix_timeout.t_part(a int) affinity='partition' partition by hash(a) partitions 2")
+	timeoutTbl, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix_timeout"), ast.NewCIStr("t_tbl"))
+	require.NoError(t, err)
+	timeoutPart, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix_timeout"), ast.NewCIStr("t_part"))
+	require.NoError(t, err)
+	timeoutGroups := []string{ddl.GetTableAffinityGroupID(codec, timeoutTbl.Meta().ID)}
+	for _, def := range timeoutPart.Meta().Partition.Definitions {
+		timeoutGroups = append(timeoutGroups, ddl.GetPartitionAffinityGroupID(codec, timeoutPart.Meta().ID, def.ID))
+	}
+	timeoutsBefore := s.cli.getAllTimeouts.Load()
+	s.cli.failAffinityAPI.Store(true)
+	s.tk.MustExec("drop database db_mix_timeout")
+	s.cli.failAffinityAPI.Store(false)
+	require.Greater(t, s.cli.getAllTimeouts.Load(), timeoutsBefore, "DROP DATABASE must observe the injected GetAllAffinityGroups timeout")
+	timeoutJob := latestHistoryJobByType(t, s.tk, model.ActionDropSchema)
+	require.Equal(t, model.JobStateSynced, timeoutJob.State)
+	s.tk.MustQuery("select count(*) > 0 from mysql.gc_delete_range where job_id = ?", timeoutJob.ID).Check(testkit.Rows("1"))
+	groups, err = affinity.GetGroups(ctx, timeoutGroups)
+	require.NoError(t, err)
+	require.Len(t, groups, len(timeoutGroups), "timed-out cleanup must leave retired groups for GC")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed", "return")
+	gcWorker, err := gcworker.NewMockGCWorker(s.store)
+	require.NoError(t, err)
+	require.NoError(t, gcWorker.DeleteRanges(ctx, math.MaxUint64))
+	groups, err = affinity.GetGroups(ctx, timeoutGroups)
+	require.NoError(t, err)
+	require.Empty(t, groups, "recovered PD must let the GC worker delete the retired groups")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
 
 	s.tk.MustExec("set tidb_mview_enable = on")
 	s.tk.MustExec("create table mv_mix_src (a int not null)")

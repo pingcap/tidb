@@ -271,7 +271,7 @@ func jobMayHaveRetiredAffinityGroups(job *model.Job) (bool, error) {
 		if err != nil {
 			return false, errors.Trace(err)
 		}
-		return args.HasAffinityTables && len(args.AllDroppedTableIDs) > 0, nil
+		return len(args.AllDroppedTableIDs) > 0, nil
 	default:
 		return false, nil
 	}
@@ -331,7 +331,7 @@ func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		if !args.HasAffinityTables || len(args.AllDroppedTableIDs) == 0 {
+		if len(args.AllDroppedTableIDs) == 0 {
 			return nil, nil
 		}
 		pdGroups, err := affinity.GetAllGroups(ctx)

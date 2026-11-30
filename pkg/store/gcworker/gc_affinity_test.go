@@ -16,6 +16,7 @@ package gcworker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -231,7 +232,6 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		j := &model.Job{Version: model.JobVersion2, ID: 103, Type: model.ActionDropSchema, State: model.JobStateDone}
 		j.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: droppedTableIDs,
-			HasAffinityTables:  true,
 		})
 		currentJob = encodeDecodeJob(t, j)
 
@@ -455,6 +455,83 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		require.Equal(t, callsBeforeCancel, cli.deleteCalls)
 		cli.mu.Unlock()
 		require.True(t, cli.has(oldMVGroup))
+	})
+
+	t.Run("old owner re-encodes drop schema history and GC still deletes every retired group", func(t *testing.T) {
+		const (
+			tableID = int64(101)
+			partTbl = int64(202)
+			partID  = int64(203)
+		)
+		tableGroup := ddl.GetTableAffinityGroupID(codec, tableID)
+		partGroup := ddl.GetPartitionAffinityGroupID(codec, partTbl, partID)
+		unrelated := ddl.GetTableAffinityGroupID(codec, 999001)
+		droppedIDs := []int64{tableID, partTbl, partID}
+		want := []string{partGroup, tableGroup}
+		slices.Sort(want)
+
+		for _, tc := range []struct {
+			name  string
+			jobID int64
+			ver   model.JobVersion
+			raw   string
+		}{
+			{name: "v1", jobID: 121, ver: model.JobVersion1, raw: `[[101,202,203]]`},
+			{name: "v2", jobID: 122, ver: model.JobVersion2, raw: `{"all_dropped_table_ids":[101,202,203]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				newOwner := &model.Job{
+					Version: tc.ver,
+					ID:      tc.jobID,
+					Type:    model.ActionDropSchema,
+					State:   model.JobStateDone,
+				}
+				newOwner.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: droppedIDs})
+				doneBytes, err := newOwner.Encode(true)
+				require.NoError(t, err)
+				var decoded model.Job
+				require.NoError(t, decoded.Decode(doneBytes))
+				require.Equal(t, model.JobStateDone, decoded.State)
+				decodedArgs, err := model.GetFinishedDropSchemaArgs(&decoded)
+				require.NoError(t, err)
+				require.Equal(t, droppedIDs, decodedArgs.AllDroppedTableIDs)
+
+				history := &model.Job{
+					Version: tc.ver,
+					ID:      tc.jobID,
+					Type:    model.ActionDropSchema,
+					State:   model.JobStateSynced,
+				}
+				history.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: slices.Clone(decodedArgs.AllDroppedTableIDs)})
+				archived, err := history.Encode(true)
+				require.NoError(t, err)
+				require.Equal(t, tc.raw, string(history.RawArgs))
+				if tc.ver == model.JobVersion1 {
+					var slots []json.RawMessage
+					require.NoError(t, json.Unmarshal(history.RawArgs, &slots))
+					require.Len(t, slots, 1)
+				}
+				var stored model.Job
+				require.NoError(t, stored.Decode(archived))
+				require.Equal(t, model.JobStateSynced, stored.State)
+				storedArgs, err := model.GetFinishedDropSchemaArgs(&stored)
+				require.NoError(t, err)
+				require.Equal(t, droppedIDs, storedArgs.AllDroppedTableIDs)
+
+				cli.seed(tableGroup, partGroup, unrelated)
+				resolved, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), codec, &stored)
+				require.NoError(t, err)
+				require.Equal(t, want, resolved)
+				require.NotContains(t, resolved, unrelated)
+
+				currentJob = &stored
+				var cache sync.Map
+				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.jobID, ElementID: 1}, &cache))
+				require.False(t, cli.has(tableGroup))
+				require.False(t, cli.has(partGroup))
+				require.True(t, cli.has(unrelated))
+			})
+		}
 	})
 }
 

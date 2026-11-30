@@ -130,7 +130,6 @@ func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 		}
 		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
-			HasAffinityTables:  true,
 		})
 
 		encoded, err := job.Encode(true)
@@ -142,7 +141,6 @@ func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 		decodedArgs, err := model.GetFinishedDropSchemaArgs(&decoded)
 		require.NoError(t, err)
 		require.Len(t, decodedArgs.AllDroppedTableIDs, totalIDs)
-		require.True(t, decodedArgs.HasAffinityTables)
 
 		resolved, err := ResolveRetiredAffinityGroupIDs(context.Background(), codec, &decoded)
 		require.NoError(t, err)
