@@ -52,10 +52,6 @@
 //!   `UpdateSelfVersionHistogram` / `OwnerHandleSyncerHistogram`: this tier
 //!   has no metrics registry yet, so the observations are dropped. Control
 //!   flow never reads them.
-//! * Go failpoints (`mockCompaction`, `ErrorMockSessionDone`,
-//!   `PutKVToEtcdError`, `mockUpdateMDLToETCDError`,
-//!   `mockOwnerCheckAllVersionSlow`): test hooks only; where a test needs the
-//!   effect, an explicit `#[cfg(test)]` helper reproduces it.
 //! * `pkg/ddl/util/util.go`'s PUT helpers are ported into
 //!   [`etcd_syncer`] as free functions over the [`etcd_syncer::EtcdWatchOps`]
 //!   seam, because they are the exact retry/CAS loops the syncer's contract

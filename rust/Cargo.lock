@@ -9987,6 +9987,7 @@ dependencies = [
  "tidb-ddl-logutil",
  "tidb-ddl-util",
  "tidb-domain-serverinfo",
+ "tidb-failpoint",
  "tidb-go-strconv",
  "tidb-hack",
  "tidb-jemalloc",

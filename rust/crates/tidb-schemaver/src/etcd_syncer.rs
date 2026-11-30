@@ -159,11 +159,20 @@ pub(crate) fn put_kv_to_etcd(
     value: &str,
     lease: Option<i64>,
 ) -> Result<(), String> {
-    let mut last = String::new();
+    let mut last = None;
     for i in 0..retry_cnt {
         if let Err(error) = ctx.err() {
             return Err(error.to_string());
         }
+
+        // Mock error for test
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/util/PutKVToEtcdError")
+            .is_some_and(|val| val.bool())
+            && key.contains("all_schema_versions")
+        {
+            continue;
+        }
+
         let outcome = match lease {
             Some(lease) => etcd.put_with_lease(key, value.as_bytes(), lease),
             None => etcd.put(key, value.as_bytes()),
@@ -172,12 +181,13 @@ pub(crate) fn put_kv_to_etcd(
             Ok(()) => return Ok(()),
             Err(error) => {
                 log_put_kv_failed(key, value, &error, i);
-                last = error;
+                last = Some(error);
                 std::thread::sleep(KEY_OP_RETRY_INTERVAL);
             }
         }
     }
-    Err(last)
+    // Go `errors.Trace(err)`: nil when every round was skipped.
+    last.map_or(Ok(()), Err)
 }
 
 /// Go `util.PutKVToEtcdMono`: PUT monotonously, via read-modify-CAS on the
@@ -367,6 +377,9 @@ impl NodeVersions {
 pub(crate) struct Session {
     lease: i64,
     done: DoneCh,
+    etcd: Arc<dyn EtcdWatchOps>,
+    /// Go `concurrency.Session.cancel`: ends the keepalive, closing `done`.
+    closed: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -390,15 +403,19 @@ impl Session {
         let keep_alive = Duration::from_secs(SESSION_TTL_SECONDS as u64 / 3);
         const STEP: Duration = Duration::from_millis(20);
         let session_ctx = ctx.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let keepalive_closed = Arc::clone(&closed);
+        let keepalive_etcd = Arc::clone(&etcd);
         std::thread::Builder::new()
             .name("ddl-syncer-keepalive".to_owned())
             .spawn(move || {
+                let etcd = keepalive_etcd;
                 // Owned so its drop IS the close of `done`.
                 let _keep_sender = sender;
                 let mut slept = Duration::ZERO;
                 let mut failing_for = Duration::ZERO;
                 loop {
-                    if session_ctx.err().is_err() {
+                    if session_ctx.err().is_err() || keepalive_closed.load(Ordering::Acquire) {
                         return;
                     }
                     if slept >= keep_alive {
@@ -424,7 +441,16 @@ impl Session {
         Ok(Self {
             lease,
             done: SharedRecv::new(receiver),
+            etcd,
+            closed,
         })
+    }
+
+    /// Go `concurrency.Session.Close`: end the keepalive (closing `done`)
+    /// and revoke the lease.
+    pub(crate) fn close(&self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        self.etcd.lease_revoke(self.lease)
     }
 
     pub(crate) fn lease(&self) -> i64 {
@@ -683,6 +709,14 @@ impl Syncer for EtcdSyncer {
 
     /// Go `Done`.
     fn done(&self) -> DoneCh {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/ErrorMockSessionDone", |val| {
+            if val.bool() {
+                let closed = self.load_session().map_or(Ok(()), |session| session.close());
+                // Go `zap.Error(nil)` adds no field.
+                let fields: Vec<Field> = closed.err().map(zap_error).into_iter().collect();
+                ddl_logger().error("close session failed", &fields);
+            }
+        });
         match self.load_session() {
             Some(session) => session.done(),
             None => never_channel(),
@@ -984,6 +1018,16 @@ impl EtcdSyncer {
             }
             match stream.events.recv_timeout(Duration::from_millis(50)) {
                 crate::Recv::Item(Ok(event)) => {
+                    // Go sets the response's CompactRevision, so wresp.Err()
+                    // is clientv3's ErrCompacted.
+                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction").is_some() {
+                        ddl_logger().warn(
+                            "watch job version failed",
+                            &[zap_error("etcdserver: mvcc: required revision has been compacted")],
+                        );
+                        stream.stop_watching();
+                        return;
+                    }
                     self.handle_job_schema_ver_kv(&event.key, &event.value, event.deleted);
                 }
                 crate::Recv::Item(Err(error)) => {
@@ -1237,8 +1281,6 @@ mod tests {
         /// read-modify-write windows genuinely overlap, like they do against
         /// real etcd.
         read_delay_micros: AtomicU64,
-        /// Go `mockCompaction`: fail this many newly-created watch streams.
-        watch_failures: AtomicU64,
         /// Counts authoritative job-prefix reads. WaitVersionSynced must not
         /// perform these; only the background mirror owns that operation.
         prefix_reads: AtomicUsize,
@@ -1527,19 +1569,6 @@ mod tests {
                 .spawn(move || {
                     let mut next_revision = start_revision;
                     loop {
-                        if state
-                            .watch_failures
-                            .try_update(
-                                AtomicOrdering::AcqRel,
-                                AtomicOrdering::Acquire,
-                                |remaining| remaining.checked_sub(1),
-                            )
-                            .is_ok()
-                        {
-                            let _ =
-                                sender.send(Err("required revision has been compacted".to_owned()));
-                            return;
-                        }
                         let events: Vec<(i64, WatchEvent)> = state
                             .events
                             .lock()
@@ -1792,12 +1821,30 @@ mod tests {
             }
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/aa"));
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/bb"));
+            // The watch applies both deletes before job 3's injected
+            // compaction, so it is job 3's own event the failpoint fails.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while syncer
+                .job_node_versions
+                .lock()
+                .unwrap()
+                .get(&2)
+                .is_some_and(|item| item.len() != 0)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "job 2's deletes must reach the syncer"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
-        // job 3 is matched after the watch restarts from Go's injected
-        // compaction error.
+        // job 3 is matched after restart from a compaction error
         {
-            etcd.state.watch_failures.store(1, AtomicOrdering::Release);
+            let _compaction = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction",
+                "1*return(true)",
+            );
             let (notify_tx, notify_rx) = mpsc::channel::<()>();
             let item = syncer.job_schema_ver_match_or_set(
                 3,

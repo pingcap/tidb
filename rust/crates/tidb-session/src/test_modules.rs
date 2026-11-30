@@ -49,6 +49,7 @@ mod tests_compiler_plan_cacheable_checker;
 mod tests_core;
 mod tests_datetime_year_compare;
 mod tests_ddl_go_checks;
+mod tests_ddl_metadatalock_mdl;
 mod tests_ddl_preprocess;
 mod tests_ddl_service;
 mod tests_deadlock_history;
