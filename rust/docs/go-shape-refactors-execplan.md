@@ -32,6 +32,15 @@ that a Go call site ports as written: callers hold client-go's types
     `source()`, as `Cause` unwraps `WithStack`. The carrier
     (`Box<dyn Error + Send + Sync>`; a newtype could not implement
     `std::error::Error`) lands with its first user in R2b.
+  - Order after the step-2 census (bottom-up, so each layer hands Go values
+    to the next): R2b-2 `ToTiDBErr` takes `tikv_client::Error` (client-go's
+    `tikverr`) and `StorageDriverError` goes; R2b-3 `KvError` becomes a
+    `TerrorError` of `ClassKV` as Go's kv errors are; R2b-4 `Commit(ctx)`
+    returns the Go error; then R2c-R2e; `StorageError`'s text variants carry
+    the error value instead of its text last (largest: 641 references).
+  - [x] R2b step 1 (62cde5b2262): `TikvTransactionDriver` folded into
+    `TikvTxn` (`kv_txn` = Go's embedded `*tikv.KVTxn`;
+    `TikvTxn::new_tikv_txn` = Go `NewTiKVTxn`).
   - [ ] R2b One driver layer: `TikvTxn` + `TikvTransaction` collapse into Go's
     `tikvTxn`; `Commit(ctx) -> Result<(), Error>` = `extractKeyErr`
     (`extractKeyExistsErr` over `CacheTableInfo` / `GetTableInfo`) then
@@ -63,6 +72,18 @@ that a Go call site ports as written: callers hold client-go's types
 
 ## Surprises & Discoveries
 
+- R2b step 2 recon: Go has one error interface; the Rust kv / txn path has
+  eleven vocabularies (references / files): `StorageError` (tidb-kv, carries
+  text in `Backend(String)` / `Retryable(String)`) 641/84, `KvError` 208/22
+  (Go's kv errors are terrors, `ClassKV`; Rust's is its own struct, so
+  `error_equal` does not see it as one), `TransactionCause` 130/24,
+  `OptimisticCoordinatorError` 127/14, `StorageDriverError` (a stand-in for
+  client-go's `tikverr`, duplicating `tikv_client::Error`) 123/15,
+  `LockSqlError` 120/16, `PessimisticLockFailure` 72/9,
+  `ConvertedDriverError` 47/10, `TikvTransactionError` 45/4,
+  `DuplicateKeyHint` 23/6, `ExtractedKeyError` 6/1. Go `ToTiDBErr` exists
+  (`to_tidb_driver_error`) but takes the `StorageDriverError` stand-in. A Go
+  context port exists (`tidb-gocontext`), relevant to R3.
 - R2b recon: a session's transaction is four layers where Go has two.
   `cluster_table_storage::SessionTransaction` (state behind a Mutex) ->
   `transaction/client.rs::TikvTxn` -> `driver/tikv_transaction.rs::
