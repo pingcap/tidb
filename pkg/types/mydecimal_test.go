@@ -838,6 +838,26 @@ func TestMulMyDecimal(t *testing.T) {
 		require.True(t, reused.IsZero())
 		require.False(t, reused.IsNegative())
 		require.Equal(t, 0, reused.Compare(&zeroMyDecimal))
+
+		// Operands whose fractional digit counts sum to >= 128 must cap resultFrac/digitsFrac
+		// without int8 wraparound or negative slice bounds.
+		var tiny64a, tiny64b, tiny64Prod MyDecimal
+		require.NoError(t, tiny64a.FromString([]byte("-0."+strings.Repeat("0", 63)+"1")))
+		require.NoError(t, tiny64b.FromString([]byte("0."+strings.Repeat("0", 63)+"1")))
+		require.Equal(t, ErrTruncated, DecimalMul(&tiny64a, &tiny64b, &tiny64Prod))
+		require.True(t, tiny64Prod.IsZero())
+		require.False(t, tiny64Prod.IsNegative())
+		require.Equal(t, expectedStr, tiny64Prod.String())
+
+		var half64a, half64b, half64Prod MyDecimal
+		require.NoError(t, half64a.FromString([]byte("-0.5"+strings.Repeat("0", 63))))
+		require.NoError(t, half64b.FromString([]byte("0.5"+strings.Repeat("0", 63))))
+		require.Equal(t, ErrTruncated, DecimalMul(&half64a, &half64b, &half64Prod))
+		require.Equal(t, "-0.25"+strings.Repeat("0", 28), half64Prod.String())
+
+		var divQuot MyDecimal
+		require.Equal(t, ErrTruncated, DecimalDiv(&half64b, NewDecFromInt(2), &divQuot, 64))
+		require.Equal(t, "0.25"+strings.Repeat("0", 28), divQuot.String())
 	})
 }
 

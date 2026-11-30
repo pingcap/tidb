@@ -2070,10 +2070,10 @@ func DecimalMul(from1, from2, to *MyDecimal) error {
 		tmp1        = wordsIntTo
 		tmp2        = wordsFracTo
 	)
-	to.resultFrac = min(from1.resultFrac+from2.resultFrac, mysql.MaxDecimalScale)
+	to.resultFrac = int8(min(int(from1.resultFrac)+int(from2.resultFrac), mysql.MaxDecimalScale))
 	wordsIntTo, wordsFracTo, err = fixWordCntError(wordsIntTo, wordsFracTo)
 	to.negative = from1.negative != from2.negative
-	to.digitsFrac = min(from1.digitsFrac+from2.digitsFrac, notFixedDec)
+	to.digitsFrac = int8(min(int(from1.digitsFrac)+int(from2.digitsFrac), notFixedDec))
 	to.digitsInt = int8(wordsIntTo * digitsPerWord)
 	if err == ErrOverflow {
 		return err
@@ -2145,10 +2145,12 @@ func DecimalMul(from1, from2, to *MyDecimal) error {
 		to.digitsInt -= digitsPerWord
 		dToMove--
 	}
-	if idxTo > 0 {
+	if idxTo > 0 && dToMove > 0 {
 		copy(to.wordBuf[:dToMove], to.wordBuf[idxTo:idxTo+dToMove])
 	}
-	clear(to.wordBuf[dToMove:])
+	if dToMove >= 0 && dToMove < len(to.wordBuf) {
+		clear(to.wordBuf[dToMove:])
+	}
 	/* Now we have to check for -0.000 case */
 	if to.negative && to.IsZero() {
 		*to = zeroMyDecimalWithFrac(to.resultFrac)
@@ -2164,7 +2166,7 @@ func DecimalMul(from1, from2, to *MyDecimal) error {
 // fracIncr - increment of fraction
 func DecimalDiv(from1, from2, to *MyDecimal, fracIncr int) error {
 	from1, from2, to = validateArgs(from1, from2, to)
-	to.resultFrac = min(from1.resultFrac+int8(fracIncr), mysql.MaxDecimalScale)
+	to.resultFrac = int8(min(max(int(from1.resultFrac)+fracIncr, 0), mysql.MaxDecimalScale))
 	return doDivMod(from1, from2, to, nil, fracIncr)
 }
 
@@ -2440,7 +2442,7 @@ func doDivMod(from1, from2, to, mod *MyDecimal, fracIncr int) error {
 	}
 	idxTo, digitsIntTo = to.removeLeadingZeros()
 	to.digitsInt = int8(digitsIntTo)
-	if idxTo != 0 {
+	if idxTo > 0 && idxTo <= len(to.wordBuf) {
 		copy(to.wordBuf[:], to.wordBuf[idxTo:])
 		clear(to.wordBuf[len(to.wordBuf)-idxTo:])
 	}
