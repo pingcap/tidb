@@ -474,6 +474,10 @@ func checkStorageClassPartitionScope(tbInfo *model.TableInfo, partitions []model
 				return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'less_than' only supports single-column RANGE partitions")
 			}
 		}
+		// Parse the value even if no partition reaches this rule, such as when names_in names every partition.
+		if err := checkStorageClassLessThanValue(tbInfo, *def.LessThan); err != nil {
+			return err
+		}
 	}
 	if len(def.ValuesIn) > 0 {
 		if tbInfo.Partition.Type != ast.PartitionTypeList {
@@ -488,6 +492,23 @@ func checkStorageClassPartitionScope(tbInfo *model.TableInfo, partitions []model
 		}
 	}
 	return nil
+}
+
+// checkStorageClassLessThanValue checks that a 'less_than' value can be compared
+// with the RANGE partition key of tbInfo.
+func checkStorageClassLessThanValue(tbInfo *model.TableInfo, lessThan string) error {
+	// Compare lessThan with 0 on an integer key, or with itself on a RANGE COLUMNS
+	// key quoted the way matching quotes it, so that a parse error can only come
+	// from lessThan.
+	left := "0"
+	if len(tbInfo.Partition.Columns) > 0 {
+		left = lessThan
+		if !isSingleQuotedPartitionValue(left) && !strings.EqualFold(left, partitionMaxValue) {
+			left = driver.WrapInSingleQuotes(left)
+		}
+	}
+	_, err := compareRangePartitionValues(tbInfo, left, lessThan)
+	return err
 }
 
 func isPartitionMatchNamesIn(part *model.PartitionDefinition, namesIn []string) bool {
