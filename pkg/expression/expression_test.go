@@ -46,6 +46,94 @@ func TestSharedExpressionRewrite(t *testing.T) {
 		require.Equal(t, original.IsExplicitCharset(), rewritten.IsExplicitCharset())
 	}
 
+	t.Run("unchanged folding keeps shared nodes", func(t *testing.T) {
+		col := newColumn(1)
+		plus, err := NewFunctionBase(ctx, ast.Plus, col.RetType, col, NewOne())
+		require.NoError(t, err)
+		caseWhen, err := NewFunctionBase(ctx, ast.Case, col.RetType, col, NewOne(), NewZero())
+		require.NoError(t, err)
+		ifNull, err := NewFunctionBase(ctx, ast.Ifnull, col.RetType, col, NewOne())
+		require.NoError(t, err)
+		for _, expr := range []Expression{col, NewOne(), plus, caseWhen, ifNull} {
+			shared.Mark(expr)
+			require.Same(t, expr, FoldConstant(protected, expr), "%T", expr)
+		}
+	})
+	t.Run("folded IFNULL preserves shared input collation", func(t *testing.T) {
+		unused, second := NewStrConst("unused"), NewStrConst("value")
+		unused.RetType.SetCollate("utf8mb4_bin")
+		second.RetType.SetCollate("utf8mb4_general_ci")
+		// Keep IF unfolded so IFNULL initially infers its collation from both arguments.
+		first, err := NewFunctionBase(ctx, ast.If, unused.RetType, NewOne(), NewNull(), unused)
+		require.NoError(t, err)
+		parent, err := NewFunctionBase(ctx, ast.Ifnull, second.RetType, first, second)
+		require.NoError(t, err)
+		originalType := parent.GetType(ctx).Clone()
+		require.NotEqual(t, originalType.GetCollate(), second.RetType.GetCollate())
+		shared.Mark(parent)
+		folded := FoldConstant(protected, parent)
+		require.True(t, originalType.Equals(parent.GetType(ctx)))
+		require.NotSame(t, second, folded)
+		require.Equal(t, second.RetType.GetCharset(), folded.GetType(ctx).GetCharset())
+		require.Equal(t, second.RetType.GetCollate(), folded.GetType(ctx).GetCollate())
+
+		outer, err := NewFunctionBase(ctx, ast.Ifnull, parent.GetType(ctx), first, parent)
+		require.NoError(t, err)
+		outerType := outer.GetType(ctx).Clone()
+		shared.Mark(outer)
+		folded = FoldConstant(protected, outer)
+		require.True(t, originalType.Equals(parent.GetType(ctx)))
+		require.True(t, outerType.Equals(outer.GetType(ctx)))
+		require.Equal(t, second.RetType.GetCollate(), folded.GetType(ctx).GetCollate())
+	})
+	t.Run("folded constants only copy shared types", func(t *testing.T) {
+		ctx := createContext(t)
+		plain := exprctx.WithNullRejectCheck(ctx.GetExprCtx())
+		protected := shared.WithContext(plain)
+		check := func(name string, expr Expression, retType *types.FieldType) {
+			t.Run(name, func(t *testing.T) {
+				for _, foldCtx := range []BuildContext{plain, protected} {
+					folded := FoldConstant(foldCtx, expr)
+					require.IsType(t, &Constant{}, folded)
+					require.Same(t, retType, folded.(*Constant).RetType)
+				}
+				shared.Mark(expr)
+				originalType := retType.Clone()
+				folded := FoldConstant(protected, expr)
+				require.IsType(t, &Constant{}, folded)
+				foldedType := folded.(*Constant).RetType
+				require.NotSame(t, retType, foldedType)
+				require.Equal(t, originalType, foldedType)
+				foldedType.SetDecimal(originalType.GetDecimal() + 1)
+				require.Equal(t, originalType, retType)
+			})
+		}
+		for _, deferred := range []bool{false, true} {
+			name := "ISNULL"
+			arg := NewOne()
+			if deferred {
+				name += " deferred"
+				arg.DeferredExpr = NewOne()
+			}
+			parent, err := NewFunctionBase(ctx, ast.IsNull, types.NewFieldType(mysql.TypeLonglong), arg)
+			require.NoError(t, err)
+			check(name, parent, parent.GetType(ctx))
+		}
+		for _, name := range []string{ast.Plus, ast.Field} {
+			// Replacing the column with 1 yields NULL for PLUS and 0 for FIELD.
+			parent, err := NewFunctionBase(ctx, name, types.NewFieldType(mysql.TypeLonglong), newColumn(1), NewNull())
+			require.NoError(t, err)
+			check(name, parent, parent.GetType(ctx))
+		}
+		param := NewOne()
+		param.ParamMarker = &ParamMarker{order: 0}
+		ctx.GetSessionVars().PlanCacheParams.Append(types.NewIntDatum(1))
+		check("parameter", param, param.RetType)
+		deferred := NewOne()
+		deferred.DeferredExpr = NewOne()
+		check("deferred", deferred, deferred.RetType)
+	})
+
 	t.Run("hybrid control function", func(t *testing.T) {
 		enumTp := types.NewFieldType(mysql.TypeEnum)
 		enumTp.SetElems([]string{"one", "two"})

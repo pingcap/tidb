@@ -88,24 +88,38 @@ func (s SharedExpressions) WithContext(ctx BuildContext) BuildContext {
 	}
 }
 
-// cloneIfShared isolates the node, its arguments and its type before mutation.
-// Children stay shared and must themselves be isolated if a rewrite changes them.
-func cloneIfShared(ctx EvalContext, expr Expression) Expression {
+func isSharedExpression(ctx EvalContext, expr Expression) bool {
 	if ctx == nil || !ctx.MayHaveSharedExpressions() {
-		return expr
+		return false
 	}
 	for {
 		if sharedCtx, ok := ctx.(*sharedExpressionsEvalContext); ok {
-			if _, shared := sharedCtx.shared[expr]; !shared {
-				return expr
-			}
-			break
+			_, shared := sharedCtx.shared[expr]
+			return shared
 		}
 		wrapped, ok := ctx.(interface{ Unwrap() EvalContext })
 		if !ok {
-			return expr
+			return false
 		}
 		ctx = wrapped.Unwrap()
+	}
+}
+
+// cloneTypeIfShared isolates the stored type when a rewrite creates a new node.
+// The new node is not in SharedExpressions, so later cloneIfShared calls cannot
+// detect that its type still belongs to a shared input.
+func cloneTypeIfShared(ctx EvalContext, expr Expression, retType *types.FieldType) *types.FieldType {
+	if isSharedExpression(ctx, expr) {
+		return retType.Clone()
+	}
+	return retType
+}
+
+// cloneIfShared isolates the node, its arguments and its type before mutation.
+// Children stay shared and must themselves be isolated if a rewrite changes them.
+func cloneIfShared(ctx EvalContext, expr Expression) Expression {
+	if !isSharedExpression(ctx, expr) {
+		return expr
 	}
 	if sf, ok := expr.(*ScalarFunction); ok {
 		cloned := sf.CloneWithArgs(sf.GetArgs()).(*ScalarFunction)
