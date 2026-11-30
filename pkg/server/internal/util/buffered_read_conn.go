@@ -42,13 +42,15 @@ type BufferedReadConn struct {
 }
 
 type connReadLoop struct {
-	deadline  time.Time
-	err       error // Written before chunks closes; read only after it closes.
-	chunks    chan []byte
-	done      chan struct{}
-	pending   []byte // Only the packet handler reads from the loop.
-	closeOnce sync.Once
-	alive     atomic.Bool
+	deadline       time.Time
+	err            error // Written before chunks closes; read only after it closes.
+	chunks         chan []byte
+	done           chan struct{}
+	reusableChunks chan []byte
+	pending        []byte // Only the packet handler reads from the loop.
+	pendingOffset  int
+	closeOnce      sync.Once
+	alive          atomic.Bool
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
@@ -75,8 +77,13 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 		return conn.rb.Read(b)
 	}
 	if len(loop.pending) > 0 {
-		n = copy(b, loop.pending)
-		loop.pending = loop.pending[n:]
+		n = copy(b, loop.pending[loop.pendingOffset:])
+		loop.pendingOffset += n
+		if loop.pendingOffset == len(loop.pending) {
+			loop.reusableChunks <- loop.pending[:cap(loop.pending)]
+			loop.pending = nil
+			loop.pendingOffset = 0
+		}
 		return n, nil
 	}
 	var timer *time.Timer
@@ -102,7 +109,12 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 			return 0, err
 		}
 		n = copy(b, chunk)
-		loop.pending = chunk[n:]
+		if n < len(chunk) {
+			loop.pending = chunk
+			loop.pendingOffset = n
+		} else {
+			loop.reusableChunks <- chunk[:cap(chunk)]
+		}
 		return n, nil
 	case <-timeout:
 		return 0, os.ErrDeadlineExceeded
@@ -130,13 +142,15 @@ func (conn *BufferedReadConn) StartReadLoop() {
 		return
 	}
 	loop := &connReadLoop{
-		chunks: make(chan []byte, 4),
-		done:   make(chan struct{}),
+		chunks:         make(chan []byte, 4),
+		done:           make(chan struct{}),
+		reusableChunks: make(chan []byte, 4),
 	}
 	loop.alive.Store(true)
 	conn.readLoop.Store(loop)
 	conn.readLoopWG.Run(func() {
 		defer close(loop.chunks)
+		allocatedChunks := 0
 		for {
 			// Peek waits for data without allocating a second 16 KiB buffer
 			// for every idle connection. This goroutine alone accesses rb.
@@ -145,7 +159,21 @@ func (conn *BufferedReadConn) StartReadLoop() {
 				loop.alive.Store(false)
 				return
 			}
-			buf := make([]byte, conn.rb.Buffered())
+			var buf []byte
+			select {
+			case buf = <-loop.reusableChunks:
+			default:
+				if allocatedChunks < cap(loop.reusableChunks) {
+					buf = make([]byte, DefaultReaderSize)
+					allocatedChunks++
+				} else {
+					select {
+					case buf = <-loop.reusableChunks:
+					case <-loop.done:
+						return
+					}
+				}
+			}
 			n, err := conn.rb.Read(buf)
 			if err != nil {
 				loop.err = err
@@ -157,6 +185,8 @@ func (conn *BufferedReadConn) StartReadLoop() {
 				case <-loop.done:
 					return
 				}
+			} else {
+				loop.reusableChunks <- buf
 			}
 			if err != nil {
 				return

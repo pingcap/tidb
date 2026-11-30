@@ -1156,7 +1156,8 @@ func TestKillConnectionReadCannotBeReset(t *testing.T) {
 	srv := CreateMockServer(t, store)
 	defer srv.Close()
 
-	conn := CreateMockConn(t, srv).(*mockConn)
+	conn, ok := CreateMockConn(t, srv).(*mockConn)
+	require.True(t, ok)
 	client, server := net.Pipe()
 	defer client.Close()
 	conn.bufReadConn = serverutil.NewBufferedReadConn(server)

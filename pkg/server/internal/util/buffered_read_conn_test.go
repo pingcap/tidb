@@ -57,12 +57,12 @@ func newTCPConnPair(t *testing.T) (client, server net.Conn) {
 
 func TestBufferedReadConnFieldAlignment(t *testing.T) {
 	// Keep each connection in the 80-byte allocation class and stop scanning
-	// connReadLoop for pointers after its first 64 bytes.
+	// connReadLoop for pointers after its first 72 bytes.
 	t.Run("connection size", func(t *testing.T) {
 		require.Equal(t, uintptr(80), unsafe.Sizeof(BufferedReadConn{}))
 	})
 	t.Run("read loop pointer data", func(t *testing.T) {
-		require.Equal(t, uintptr(64), unsafe.Offsetof(connReadLoop{}.pending)+unsafe.Sizeof(uintptr(0)))
+		require.Equal(t, uintptr(72), unsafe.Offsetof(connReadLoop{}.pending)+unsafe.Sizeof(uintptr(0)))
 	})
 }
 
@@ -329,5 +329,77 @@ func TestBufferedReadConnStartReadLoopAfterClose(t *testing.T) {
 	conn.StartReadLoop()
 	if conn.readLoop.Load() != nil {
 		t.Fatal("a closed connection must not start a network reader")
+	}
+}
+
+func TestBufferedReadConnBulkReadReusesBuffers(t *testing.T) {
+	const uploadSize = 4 << 20
+	payload := make([]byte, uploadSize)
+	for i := range payload {
+		payload[i] = byte(i >> 14)
+	}
+	dst := make([]byte, 1<<10)
+	allocs := testing.AllocsPerRun(3, func() {
+		client, server := net.Pipe()
+		conn := NewBufferedReadConn(server)
+		conn.StartReadLoop()
+		defer client.Close()
+		defer conn.Close()
+
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := client.Write(payload)
+			writeDone <- err
+		}()
+		for offset := 0; offset < uploadSize; offset += len(dst) {
+			if _, err := io.ReadFull(conn, dst); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(dst, payload[offset:offset+len(dst)]) {
+				t.Fatal("bulk read returned data out of order")
+			}
+		}
+		if err := <-writeDone; err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Less(t, allocs, float64(64), "a bulk read should reuse its bounded chunk buffers")
+}
+
+func BenchmarkBufferedReadConnBulkUpload(b *testing.B) {
+	const uploadSize = 64 << 20
+	payload := bytes.Repeat([]byte("x"), uploadSize)
+	dst := make([]byte, 1<<20)
+	for _, startReadLoop := range []bool{false, true} {
+		name := "direct"
+		if startReadLoop {
+			name = "read_loop"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(uploadSize)
+			b.ReportAllocs()
+			for range b.N {
+				client, server := net.Pipe()
+				conn := NewBufferedReadConn(server)
+				if startReadLoop {
+					conn.StartReadLoop()
+				}
+				writeDone := make(chan error, 1)
+				go func() {
+					_, err := client.Write(payload)
+					writeDone <- err
+				}()
+				for offset := 0; offset < uploadSize; offset += len(dst) {
+					if _, err := io.ReadFull(conn, dst); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := <-writeDone; err != nil {
+					b.Fatal(err)
+				}
+				_ = client.Close()
+				_ = conn.Close()
+			}
+		})
 	}
 }
