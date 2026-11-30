@@ -16,11 +16,14 @@ package executor
 
 import (
 	"context"
+	"math"
 	"strconv"
+	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/distsql"
-	"github.com/pingcap/tidb/pkg/executor/importer"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -119,7 +122,7 @@ func (e *ChecksumTableExec) buildTasks(ctx context.Context) ([]*checksumTask, er
 		// Only an affinity table without an explicit @@tikv_client_read_timeout
 		// needs the derived deadline, so the PD lookup is skipped otherwise.
 		if t.tableInfo.Affinity != nil && e.Ctx().GetSessionVars().GetTiKVClientReadTimeout() == 0 {
-			affinityDeadlineMs = importer.AffinityChecksumReadTimeoutMs(ctx)
+			affinityDeadlineMs = AffinityChecksumReadTimeoutMs(ctx)
 			break
 		}
 	}
@@ -362,4 +365,100 @@ func checksumTiKVClientReadTimeout(sessVars *variable.SessionVars, tableInfo *mo
 		return 0
 	}
 	return affinityDeadlineMs
+}
+
+const (
+	// defaultMaxAffinityMergeRegionSizeMiB mirrors PD's
+	// schedule.max-affinity-merge-region-size default. It is the fallback when
+	// the live PD configuration cannot be fetched.
+	defaultMaxAffinityMergeRegionSizeMiB = 256
+	// maxAffinityMergeRegionSizeMiBUpperBound caps absurd PD values so the
+	// derived-deadline arithmetic and time.Duration conversion cannot overflow.
+	maxAffinityMergeRegionSizeMiBUpperBound = 1 << 32
+	// affinityRegionAutoSplitFactor is how many times
+	// schedule.max-affinity-merge-region-size an affinity region may grow
+	// before TiKV is allowed to split it. PD's split gate is
+	// (config MiB + affinityRegionSizeBufferMB) * factor
+	// (pkg/schedule/affinity/split.go), and passing the gate only makes the
+	// split allowed, so a region can reach just below that bound.
+	affinityRegionAutoSplitFactor = 4
+	// affinityRegionSizeBufferMB mirrors PD's split-gate buffer (MiB).
+	affinityRegionSizeBufferMB = 10
+	// affinityChecksumScanRateMiBPerSec is a conservative lower bound on the
+	// effective scan rate of one checksum coprocessor request. The reported
+	// livelock case scanned at tens of MB/s, so this leaves an order of
+	// magnitude of headroom for slow disks and load.
+	affinityChecksumScanRateMiBPerSec = 4
+)
+
+// maxAffinityMergeRegionSizeFromAny parses PD's
+// schedule.max-affinity-merge-region-size (MiB), clamping values above
+// maxAffinityMergeRegionSizeMiBUpperBound. Live PD HTTP responses decode JSON
+// numbers as float64; in-memory mock schedule configs in tests may store Go
+// integer types.
+func maxAffinityMergeRegionSizeFromAny(raw any) (uint64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v == math.Trunc(v) {
+			if v >= maxAffinityMergeRegionSizeMiBUpperBound {
+				return maxAffinityMergeRegionSizeMiBUpperBound, true
+			}
+			return uint64(v), true
+		}
+	case int:
+		if v >= 0 {
+			return min(uint64(v), maxAffinityMergeRegionSizeMiBUpperBound), true
+		}
+	case int64:
+		if v >= 0 {
+			return min(uint64(v), maxAffinityMergeRegionSizeMiBUpperBound), true
+		}
+	case uint64:
+		return min(v, maxAffinityMergeRegionSizeMiBUpperBound), true
+	}
+	return 0, false
+}
+
+// AffinityChecksumReadTimeoutMs derives a per-request coprocessor read
+// deadline (ms) for checksum requests on affinity tables, as a budget
+// estimate. Checksum requests cannot page, so one region is one RPC: the
+// budget must cover scanning the largest region affinity keeps — the PD
+// split gate is (max-affinity-merge-region-size + 10) * 4 MiB — at a
+// conservative scan rate, or the request is cancelled and rebuilt forever.
+// It never goes below the global copr-req-timeout. Both the ADMIN CHECKSUM
+// executor and the NextGen IMPORT INTO checksum manager use it.
+func AffinityChecksumReadTimeoutMs(ctx context.Context) uint64 {
+	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	cfg, err := infosync.GetPDScheduleConfig(fetchCtx)
+	cancel()
+	return affinityChecksumReadTimeoutMsFromPDSchedule(ctx, cfg, err)
+}
+
+func affinityChecksumReadTimeoutMsFromPDSchedule(ctx context.Context, cfg map[string]any, err error) uint64 {
+	var (
+		sizeMiB uint64
+		ok      bool
+	)
+	if err == nil {
+		sizeMiB, ok = maxAffinityMergeRegionSizeFromAny(cfg["max-affinity-merge-region-size"])
+	}
+	switch {
+	case !ok:
+		logutil.Logger(ctx).Warn(
+			"cannot read PD schedule.max-affinity-merge-region-size, use the default for the checksum read deadline",
+			zap.Uint64("maxAffinityMergeRegionSizeMiB", defaultMaxAffinityMergeRegionSizeMiB))
+		sizeMiB = defaultMaxAffinityMergeRegionSizeMiB
+	case sizeMiB == 0:
+		logutil.Logger(ctx).Info(
+			"PD schedule.max-affinity-merge-region-size is 0, use the default for the checksum read deadline",
+			zap.Uint64("maxAffinityMergeRegionSizeMiB", defaultMaxAffinityMergeRegionSizeMiB))
+		sizeMiB = defaultMaxAffinityMergeRegionSizeMiB
+	}
+	// MiB at 4 MiB/s: one MiB costs 1/4s, so seconds == sizeMiB * factor / rate.
+	seconds := (sizeMiB + affinityRegionSizeBufferMB) * affinityRegionAutoSplitFactor / affinityChecksumScanRateMiBPerSec
+	ms := seconds * 1000
+	if d := config.GetGlobalConfig().TiKVClient.CoprReqTimeout; d > 0 {
+		ms = max(ms, uint64(d/time.Millisecond))
+	}
+	return ms
 }

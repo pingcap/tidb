@@ -2022,40 +2022,58 @@ func (c *checksumReadTimeoutRecorder) SendRequest(
 }
 
 func testChecksumCopRebuildKeepsReadTimeout(t *testing.T) {
-	mockClient, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
-	require.NoError(t, err)
-	testutils.BootstrapWithMultiRegions(cluster, []byte("m"))
-	recorder := &checksumReadTimeoutRecorder{Client: mockClient, failFirstCop: true}
-	tikvStore, err := tikv.NewTestTiKVStore(recorder, pdClient, nil, nil, 0)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, tikvStore.Close()) })
-	copStore, err := NewStore(tikvStore, nil)
-	require.NoError(t, err)
-	t.Cleanup(copStore.Close)
-
-	ctx := context.Background()
-	req := &kv.Request{
-		Tp:                    kv.ReqTypeChecksum,
-		StoreType:             kv.TiKV,
-		KeyRanges:             kv.NewNonPartitionedKeyRanges(BuildKeyRanges("a", "z")),
-		TiKVClientReadTimeout: 256000,
-	}
-	resp := (&CopClient{store: copStore}).Send(ctx, req, kv.NewVariables(nil), &kv.ClientSendOption{})
-
-	// Drain the iterator: the first checksum RPC is answered with a region
-	// error, so the rebuilt attempt must send a second RPC. Every attempt,
-	// initial and rebuilt, must carry the per-request read timeout; falling
-	// back to the default CoprReqTimeout here re-arms the 60s livelock on
-	// regions larger than one default-budget scan.
-	for {
-		result, err := resp.Next(ctx)
+	sendWithRegionErrRebuild := func(t *testing.T, tp int64, readTimeoutMs uint64) []time.Duration {
+		mockClient, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
 		require.NoError(t, err)
-		if result == nil {
-			break
+		testutils.BootstrapWithMultiRegions(cluster, []byte("m"))
+		recorder := &checksumReadTimeoutRecorder{Client: mockClient, failFirstCop: true}
+		tikvStore, err := tikv.NewTestTiKVStore(recorder, pdClient, nil, nil, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, tikvStore.Close()) })
+		copStore, err := NewStore(tikvStore, nil)
+		require.NoError(t, err)
+		t.Cleanup(copStore.Close)
+
+		ctx := context.Background()
+		req := &kv.Request{
+			Tp:                    tp,
+			StoreType:             kv.TiKV,
+			KeyRanges:             kv.NewNonPartitionedKeyRanges(BuildKeyRanges("a", "z")),
+			TiKVClientReadTimeout: readTimeoutMs,
 		}
+		resp := (&CopClient{store: copStore}).Send(ctx, req, kv.NewVariables(nil), &kv.ClientSendOption{})
+		defer func() { require.NoError(t, resp.Close()) }()
+
+		for {
+			result, err := resp.Next(ctx)
+			require.NoError(t, err)
+			if result == nil {
+				break
+			}
+		}
+		return recorder.copTimeouts
 	}
-	require.GreaterOrEqual(t, len(recorder.copTimeouts), 2)
-	for _, timeout := range recorder.copTimeouts {
+
+	coprReqTimeout := config.GetGlobalConfig().TiKVClient.CoprReqTimeout
+
+	// A checksum request carrying a deadline above CoprReqTimeout must keep
+	// that deadline across region-error rebuilds instead of re-arming the 60s
+	// livelock.
+	timeouts := sendWithRegionErrRebuild(t, kv.ReqTypeChecksum, 256000)
+	require.GreaterOrEqual(t, len(timeouts), 2)
+	for _, timeout := range timeouts {
 		require.Equal(t, 256000*time.Millisecond, timeout)
 	}
+
+	// Short hedging timeouts (<= CoprReqTimeout) and non-checksum requests
+	// keep falling back to CoprReqTimeout on rebuild.
+	shortChecksumTimeouts := sendWithRegionErrRebuild(t, kv.ReqTypeChecksum, 500)
+	require.GreaterOrEqual(t, len(shortChecksumTimeouts), 2)
+	require.Equal(t, 500*time.Millisecond, shortChecksumTimeouts[0])
+	require.Equal(t, coprReqTimeout, shortChecksumTimeouts[1])
+
+	dagTimeouts := sendWithRegionErrRebuild(t, kv.ReqTypeDAG, 256000)
+	require.GreaterOrEqual(t, len(dagTimeouts), 2)
+	require.Equal(t, 256000*time.Millisecond, dagTimeouts[0])
+	require.Equal(t, coprReqTimeout, dagTimeouts[1])
 }

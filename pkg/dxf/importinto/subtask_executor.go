@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dumpformat/parquetfile"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -156,13 +157,11 @@ func (p *postProcessStepExecutor) postProcess(ctx context.Context, subtaskMeta *
 		// must be applied explicitly; 0 for non-affinity tables keeps the
 		// global copr-req-timeout default. Derive it inside the callback so a
 		// turned-off checksum does not pay the PD lookup.
-		var checksumReadTimeoutMs uint64
 		return importer.VerifyChecksum(ctx, plan, finalChecksum, logger,
 			func() (*ingestctrl.RemoteChecksum, error) {
 				ctxWithLogger := logutil.WithLogger(ctx, logger)
-				if checksumReadTimeoutMs == 0 && plan.TableInfo.Affinity != nil {
-					checksumReadTimeoutMs = importer.AffinityChecksumReadTimeoutMs(ctxWithLogger)
-					mgr.SetTiKVClientReadTimeout(checksumReadTimeoutMs)
+				if plan.TableInfo.Affinity != nil {
+					mgr.SetTiKVClientReadTimeout(executor.AffinityChecksumReadTimeoutMs(ctxWithLogger))
 				}
 				return mgr.Checksum(ctxWithLogger, &importdef.TableInfo{
 					DB:   plan.DBName,

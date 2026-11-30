@@ -386,15 +386,18 @@ type buildCopTaskOpt struct {
 	exceedsBoundRetry int
 }
 
-// rebuildIgnoreReadTimeout reports whether rebuilt cop tasks should keep
-// ignoring kv.Request.TiKVClientReadTimeout and fall back to the default
-// CoprReqTimeout budget. Checksum requests are the exception: they cannot
-// page, so a rebuilt task with the default budget re-arms the livelock on
-// regions larger than one default-budget scan (e.g. affinity regions). Other
-// request types keep the existing behavior, where rebuilt ranges retry with
-// the default budget.
+// rebuildIgnoreReadTimeout reports whether rebuilt cop tasks should drop
+// kv.Request.TiKVClientReadTimeout and fall back to the default CoprReqTimeout
+// budget. Checksum requests carrying a budget longer than CoprReqTimeout are
+// the exception: they cannot page, so dropping back to CoprReqTimeout on
+// rebuild re-arms the livelock on large affinity regions. Short hedging
+// timeouts (<= CoprReqTimeout) and other request types keep falling back to
+// CoprReqTimeout on rebuild.
 func rebuildIgnoreReadTimeout(req *kv.Request) bool {
-	return req.Tp != kv.ReqTypeChecksum
+	if req.Tp != kv.ReqTypeChecksum {
+		return true
+	}
+	return time.Duration(req.TiKVClientReadTimeout)*time.Millisecond <= config.GetGlobalConfig().TiKVClient.CoprReqTimeout
 }
 
 const (

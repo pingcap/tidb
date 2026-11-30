@@ -3,7 +3,6 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "importer",
     srcs = [
-        "checksum_timeout.go",
         "chunk_process.go",
         "engine_process.go",
         "import.go",
@@ -23,7 +22,6 @@ go_library(
         "//pkg/config/deploymode",
         "//pkg/config/kerneltype",
         "//pkg/ddl/util",
-        "//pkg/domain/infosync",
         "//pkg/dumpformat/parquetfile",
         "//pkg/dumpformat/parsedef",
         "//pkg/dxf/framework/handle",
@@ -113,7 +111,6 @@ go_test(
     name = "importer_test",
     timeout = "short",
     srcs = [
-        "checksum_timeout_internal_test.go",
         "chunk_process_testkit_test.go",
         "import_test.go",
         "importer_testkit_test.go",
