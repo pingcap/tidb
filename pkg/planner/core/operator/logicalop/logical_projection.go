@@ -194,7 +194,9 @@ func (p *LogicalProjection) PushDownTopN(topNLogicalPlan base.LogicalPlan) base.
 		substitutedExprs := make([]expression.Expression, 0, len(topN.ByItems))
 		for _, by := range topN.ByItems {
 			substituted := expression.FoldConstant(exprCtx, expression.ColumnSubstitute(exprCtx, by.Expr, p.Schema(), p.Exprs))
-			if !expression.IsImmutableFunc(substituted) {
+			// IsMutableEffectsExpr also covers the deferred expression of a constant,
+			// such as RANDOM_BYTES() in a cached plan, which IsImmutableFunc doesn't.
+			if !expression.IsImmutableFunc(substituted) || expression.IsMutableEffectsExpr(substituted) {
 				// after substituting, if the order-by expression is un-deterministic like 'order by rand()', stop pushing down.
 				return p.BaseLogicalPlan.PushDownTopN(topN)
 			}
