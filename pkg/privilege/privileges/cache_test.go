@@ -768,6 +768,10 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 		// Pause the lazy load right after it finishes reading Select_priv='Y' from KV, before merge.
 		lazyReadDone := make(chan struct{})
 		releaseLazyMerge := make(chan struct{})
+		var releaseLazyOnce sync.Once
+		unblockLazy1 := func() {
+			releaseLazyOnce.Do(func() { close(releaseLazyMerge) })
+		}
 		var putOnce sync.Once
 		lazyPool.setOnPut(func() {
 			putOnce.Do(func() {
@@ -776,11 +780,16 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 			})
 		})
 
-		var lazyWg sync.WaitGroup
-		lazyWg.Add(1)
+		var lazyWg1 sync.WaitGroup
+		t.Cleanup(func() {
+			lazyPool.setOnPut(nil)
+			unblockLazy1()
+			lazyWg1.Wait()
+		})
+		lazyWg1.Add(1)
 		var lazyAllowed bool
 		go func() {
-			defer lazyWg.Done()
+			defer lazyWg1.Done()
 			lazyAllowed = up.RequestVerificationWithUser(
 				context.Background(), "test", "", "", mysql.SelectPriv,
 				&auth.UserIdentity{Username: "lazy_revoke_u1", Hostname: "%"},
@@ -794,6 +803,10 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 
 		refreshEntered := make(chan struct{})
 		releaseRefresh := make(chan struct{})
+		var releaseRefreshOnce sync.Once
+		unblockRefresh := func() {
+			releaseRefreshOnce.Do(func() { close(releaseRefresh) })
+		}
 		var refreshOnce sync.Once
 		lazyPool.setOnGet(func() {
 			refreshOnce.Do(func() {
@@ -803,6 +816,12 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 		})
 
 		var refreshWg sync.WaitGroup
+		t.Cleanup(func() {
+			lazyAfterStart.Store(nil)
+			lazyPool.setOnGet(nil)
+			unblockRefresh()
+			refreshWg.Wait()
+		})
 		refreshWg.Add(1)
 		go func() {
 			defer refreshWg.Done()
@@ -825,25 +844,29 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 		<-coalescedStarted
 		lazyAfterStart.Store(nil)
 		lazyPool.setOnGet(nil)
-		close(releaseRefresh)
+		unblockRefresh()
 		refreshWg.Wait()
 
 		require.False(t, lazyHandle.Get().RequestVerification(nil, "lazy_revoke_u1", "%", "test", "", "", mysql.SelectPriv))
 
 		// Resume the stale lazy load; it must not overwrite the post-revoke snapshot.
-		close(releaseLazyMerge)
-		lazyWg.Wait()
+		unblockLazy1()
+		lazyWg1.Wait()
 		require.False(t, lazyAllowed)
 		require.False(t, lazyHandle.Get().RequestVerification(nil, "lazy_revoke_u1", "%", "test", "", "", mysql.SelectPriv))
 
 		// Also verify partial refresh mode (fullData == false): Update bumps refreshGen even if user
 		// was not yet in activeUsers, forcing the in-flight lazy load to reload fresh revoked state.
-		tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv) VALUES ("%", "lazy_revoke_u2", "Y")`)
+		tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv, Insert_priv) VALUES ("%", "lazy_revoke_u2", "Y", "Y")`)
 		require.NoError(t, lazyHandle.Update([]string{"non_existent_user"}))
 		lazyHandle.CheckFullData(t, false)
 
 		lazyReadDone2 := make(chan struct{})
 		releaseLazyMerge2 := make(chan struct{})
+		var releaseLazyOnce2 sync.Once
+		unblockLazy2 := func() {
+			releaseLazyOnce2.Do(func() { close(releaseLazyMerge2) })
+		}
 		var putOnce2 sync.Once
 		lazyPool.setOnPut(func() {
 			putOnce2.Do(func() {
@@ -852,10 +875,16 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 			})
 		})
 
-		lazyWg.Add(1)
+		var lazyWg2 sync.WaitGroup
+		t.Cleanup(func() {
+			lazyPool.setOnPut(nil)
+			unblockLazy2()
+			lazyWg2.Wait()
+		})
+		lazyWg2.Add(1)
 		var lazyAllowed2 bool
 		go func() {
-			defer lazyWg.Done()
+			defer lazyWg2.Done()
 			lazyAllowed2 = up.RequestVerificationWithUser(
 				context.Background(), "test", "", "", mysql.SelectPriv,
 				&auth.UserIdentity{Username: "lazy_revoke_u2", Hostname: "%"},
@@ -867,9 +896,10 @@ func TestHandleUpdateCoalesce(t *testing.T) {
 		tk.MustExec(`UPDATE mysql.user SET Select_priv = 'N' WHERE User = 'lazy_revoke_u2'`)
 		require.NoError(t, lazyHandle.Update([]string{"lazy_revoke_u2"}))
 
-		close(releaseLazyMerge2)
-		lazyWg.Wait()
+		unblockLazy2()
+		lazyWg2.Wait()
 		require.False(t, lazyAllowed2)
 		require.False(t, lazyHandle.Get().RequestVerification(nil, "lazy_revoke_u2", "%", "test", "", "", mysql.SelectPriv))
+		require.True(t, lazyHandle.Get().RequestVerification(nil, "lazy_revoke_u2", "%", "test", "", "", mysql.InsertPriv))
 	})
 }
