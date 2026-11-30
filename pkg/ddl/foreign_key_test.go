@@ -456,3 +456,18 @@ func TestFix59705(t *testing.T) {
 	tk.MustQuery("select * from information_schema.key_column_usage;")
 	tk.MustQuery("show create table child").Check(testkit.Rows("child CREATE TABLE `child` (\n  `id` int(11) DEFAULT NULL,\n  `pid` int(11) DEFAULT NULL,\n  KEY `fk_1` (`pid`),\n  CONSTRAINT `fk_1` FOREIGN KEY (`pid`) REFERENCES `parent` (`pid`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
 }
+
+func TestDropForeignKeyDuplicateObjects(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, objects := range []string{"p, p, c", "p, c, c", "p, c, p, c", "P, p, C", "p, missing, p, c"} {
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int primary key, pid int, foreign key(pid) references p(id))")
+		tk.MustExec("insert into p values (1)")
+		tk.MustExec("insert into c values (1,1)")
+		tk.MustExec("drop table if exists " + objects)
+		tk.MustQuery("show tables like 'p'").Check(testkit.Rows())
+		tk.MustQuery("show tables like 'c'").Check(testkit.Rows())
+	}
+}

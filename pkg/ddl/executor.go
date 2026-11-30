@@ -4931,13 +4931,10 @@ func (e *executor) dropTableObject(
 		if tableObjectType == tableObject {
 			jobType = model.ActionDropTable
 			fkCheck = ctx.GetSessionVars().ForeignKeyChecks
-			for _, tn := range objects {
-				if referredFK := checkTableHasForeignKeyReferred(is, tn.Schema.L, tn.Name.L, objectIdents, fkCheck); referredFK != nil {
-					return errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(tn.Name, referredFK.ChildFKName, referredFK.ChildTable))
-				}
-			}
-			if fkCheck {
-				objects = orderDropTableObjectsByForeignKey(is, objects)
+			var err error
+			objects, err = prepareDropTablesWithForeignKeys(is, objects, objectIdents, fkCheck)
+			if err != nil {
+				return err
 			}
 		}
 		switch tableObjectType {
@@ -5078,74 +5075,6 @@ func (e *executor) dropTableObject(
 		}
 	}
 	return nil
-}
-
-// orderDropTableObjectsByForeignKey orders children before their referenced
-// parents. Each table is dropped by an independent DDL job, so this prevents a
-// referring child from being renamed between an earlier parent job and its own
-// later job. Cycles retain their input order and are rejected by the owner-side
-// foreign-key check unless foreign_key_checks is disabled.
-func orderDropTableObjectsByForeignKey(is infoschema.InfoSchema, objects []*ast.TableName) []*ast.TableName {
-	objectIndex := make(map[schemaAndTable]int, len(objects))
-	for i, object := range objects {
-		objectIndex[schemaAndTable{schema: object.Schema.L, table: object.Name.L}] = i
-	}
-
-	children := make([][]int, len(objects))
-	indegree := make([]int, len(objects))
-	edges := make(map[[2]int]struct{})
-	for childIdx, child := range objects {
-		childTable, err := is.TableByName(context.Background(), child.Schema, child.Name)
-		if err != nil {
-			continue
-		}
-		for _, fk := range childTable.Meta().ForeignKeys {
-			if fk.Version < model.FKVersion1 {
-				continue
-			}
-			parentSchema := fk.RefSchema.L
-			if parentSchema == "" {
-				parentSchema = child.Schema.L
-			}
-			parentIdx, ok := objectIndex[schemaAndTable{schema: parentSchema, table: fk.RefTable.L}]
-			if !ok || childIdx == parentIdx {
-				continue
-			}
-			edge := [2]int{childIdx, parentIdx}
-			if _, ok := edges[edge]; ok {
-				continue
-			}
-			edges[edge] = struct{}{}
-			children[childIdx] = append(children[childIdx], parentIdx)
-			indegree[parentIdx]++
-		}
-	}
-
-	ordered := make([]*ast.TableName, 0, len(objects))
-	processed := make([]bool, len(objects))
-	for len(ordered) < len(objects) {
-		selected := -1
-		for i := range objects {
-			if !processed[i] && indegree[i] == 0 {
-				selected = i
-				break
-			}
-		}
-		if selected < 0 {
-			for i, object := range objects {
-				if !processed[i] {
-					ordered = append(ordered, object)
-				}
-			}
-			break
-		}
-		processed[selected] = true
-		ordered = append(ordered, objects[selected])
-		for _, parentIdx := range children[selected] {
-			indegree[parentIdx]--
-		}
-	}
-	return ordered
 }
 
 func buildDropTableInvolvingSchemaInfo(
