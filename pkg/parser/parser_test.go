@@ -9003,24 +9003,65 @@ func TestTableAffinityPolicy(t *testing.T) {
 		{"alter table t partition p0 AFFINITY_POLICY = 'auto'", true, "ALTER TABLE `t` PARTITION `p0` AFFINITY_POLICY = 'auto'"},
 		{"alter table t partition `p 1` affinity_policy 'Fixed'", true, "ALTER TABLE `t` PARTITION `p 1` AFFINITY_POLICY = 'Fixed'"},
 		{"alter table t algorithm=default affinity_policy='fixed'", true, "ALTER TABLE `t` ALGORITHM = DEFAULT AFFINITY_POLICY = 'fixed'"},
-		{"alter table t lock=none partition p0 affinity_policy='auto'", true, "ALTER TABLE `t` LOCK = NONE PARTITION `p0` AFFINITY_POLICY = 'auto'"},
-		// AFFINITY_POLICY is not a reserved word.
+		{"alter table t algorithm=default partition p0 affinity_policy='auto'", true, "ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p0` AFFINITY_POLICY = 'auto'"},
+		// AFFINITY_POLICY remains an ordinary identifier outside the policy clause.
 		{"create table affinity_policy (affinity_policy int)", true, "CREATE TABLE `affinity_policy` (`affinity_policy` INT)"},
+		{"call affinity_policy()", true, "CALL `affinity_policy`()"},
+		{"call affinity_policy", true, "CALL `affinity_policy`()"},
+		{"select affinity_policy()", true, "SELECT AFFINITY_POLICY()"},
 
 		// The value is a string.
 		{"alter table t AFFINITY_POLICY = DEFAULT", false, ""},
 		{"alter table t AFFINITY_POLICY = fixed", false, ""},
 		{"alter table t AFFINITY_POLICY = 1", false, ""},
 		{"alter table t AFFINITY_POLICY", false, ""},
-		// It is only for ALTER TABLE, one table or partition at a time, and the last spec.
+		// A policy is the only action, with an optional leading ALGORITHM.
 		{"create table t (a int) AFFINITY_POLICY = 'fixed'", false, ""},
 		{"create table t (a int) partition by hash(a) (partition p0 AFFINITY_POLICY = 'fixed')", false, ""},
+		{"alter table t `affinity_policy` = 'fixed'", false, ""},
+		{"alter table t partition p0 unknown_option = 'fixed'", false, ""},
 		{"alter table t partition p0, p1 AFFINITY_POLICY = 'fixed'", false, ""},
 		{"alter table t AFFINITY_POLICY = 'fixed', AFFINITY_POLICY = 'auto'", false, ""},
 		{"alter table t AFFINITY_POLICY = 'fixed', add column c int", false, ""},
+		{"alter table t add column c int AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t lock=none partition p0 AFFINITY_POLICY = 'auto'", false, ""},
+		{"alter table t read write AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t algorithm=default, read write partition p0 AFFINITY_POLICY = 'auto'", false, ""},
 	}
 
-	RunTest(t, table, false, false)
+	for _, tc := range table {
+		t.Run(tc.src, func(t *testing.T) {
+			RunTest(t, []testCase{tc}, false, false)
+		})
+	}
+
+	for _, tc := range []struct {
+		name        string
+		mode        mysql.SQLMode
+		escapeFlag  RestoreFlags
+		literal     string
+		restoredLit string
+	}{
+		{"default mode", mysql.ModeNone, 0, `'fi\\xed'`, `'fi\\xed'`},
+		{"explicit escaping", mysql.ModeNone, RestoreStringEscapeBackslash, `'fi\\xed'`, `'fi\\xed'`},
+		{"no backslash escapes", mysql.ModeNoBackslashEscapes, 0, `'fi\xed'`, `'fi\xed'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := parser.New()
+			p.SetSQLMode(tc.mode)
+			stmt, err := p.ParseOneStmt("alter table t affinity_policy="+tc.literal, "", "")
+			require.NoError(t, err)
+			spec := stmt.(*ast.AlterTableStmt).Specs[0]
+			require.Equal(t, `fi\xed`, spec.AffinityPolicy)
+
+			var sql strings.Builder
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags|tc.escapeFlag, &sql)))
+			reparsed, err := p.ParseOneStmt(sql.String(), "", "")
+			require.NoError(t, err)
+			require.Equal(t, spec.AffinityPolicy, reparsed.(*ast.AlterTableStmt).Specs[0].AffinityPolicy)
+			require.Equal(t, "ALTER TABLE `t` AFFINITY_POLICY = "+tc.restoredLit, sql.String())
+		})
+	}
 }
 
 func TestSplitPartition(t *testing.T) {
