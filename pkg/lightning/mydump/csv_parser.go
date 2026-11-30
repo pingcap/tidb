@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/lightning/worker"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 )
 
@@ -82,13 +83,23 @@ type CSVParser struct {
 
 	lastRecord []field
 
-	escFlavor escapeFlavor
+	escapedNull string
+	escFlavor   escapeFlavor
 	// if set to true, csv parser will treat the first non-empty line as header line
 	shouldParseHeader bool
 	// in LOAD DATA, empty line should be treated as a valid record
-	allowEmptyLine   bool
-	quotedNullIsText bool
-	unescapedQuote   bool
+	allowEmptyLine    bool
+	quotedNullIsText  bool
+	unescapedQuote    bool
+	reuseRecordBuffer bool
+}
+
+// SetReuseRecordBuffer controls whether ReadRow returns string datums backed
+// directly by the parser's internal recordBuffer without allocating a copy.
+// When enabled, callers must consume or copy all values from LastRow() before
+// the next ReadRow() call.
+func (parser *CSVParser) SetReuseRecordBuffer(reuse bool) {
+	parser.reuseRecordBuffer = reuse
 }
 
 type field struct {
@@ -142,6 +153,7 @@ func NewCSVParser(
 	}
 
 	escFlavor := escapeFlavorNone
+	var escapedNull string
 	if len(cfg.FieldsEscapedBy) > 0 {
 		escFlavor = escapeFlavorMySQL
 		quoteStopSet = append(quoteStopSet, cfg.FieldsEscapedBy[0])
@@ -149,6 +161,7 @@ func NewCSVParser(
 		// we need special treatment of the NULL value \N, used by MySQL.
 		if !cfg.NotNull && slices.Contains(cfg.FieldNullDefinedBy, cfg.FieldsEscapedBy+`N`) {
 			escFlavor = escapeFlavorMySQLWithNull
+			escapedNull = cfg.FieldsEscapedBy + `N`
 		}
 	}
 	metrics, _ := metric.FromContext(ctx)
@@ -164,6 +177,7 @@ func NewCSVParser(
 		newLine:           []byte(lineTerminator),
 		startingBy:        []byte(cfg.LinesStartingBy),
 		escapedBy:         cfg.FieldsEscapedBy,
+		escapedNull:       escapedNull,
 		escFlavor:         escFlavor,
 		quoteByteSet:      makeByteSet(quoteStopSet),
 		unquoteByteSet:    makeByteSet(unquoteStopSet),
@@ -201,7 +215,7 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 	if unescaped, err = parser.charsetConvertor.Decode(input.content); err != nil {
 		return
 	}
-	if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+	if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedNull {
 		return input.content, true, nil
 	}
 	if len(parser.escapedBy) > 0 {
@@ -213,7 +227,7 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 		isNull = !parser.cfg.NotNull &&
 			slices.Contains(parser.cfg.FieldNullDefinedBy, unescaped)
 		// avoid \\N becomes NULL
-		if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+		if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedNull {
 			isNull = false
 		}
 	}
@@ -415,7 +429,7 @@ func (parser *CSVParser) readUntil(chars *byteSet) ([]byte, byte, error) {
 	}
 }
 
-func (parser *CSVParser) readRecord(dst []field) ([]field, error) {
+func (parser *CSVParser) readRecord(dst []field, copyRecord bool) ([]field, error) {
 	parser.recordBuffer = parser.recordBuffer[:0]
 	parser.fieldIndexes = parser.fieldIndexes[:0]
 	parser.fieldIsQuoted = parser.fieldIsQuoted[:0]
@@ -535,8 +549,14 @@ outside:
 		isEmptyLine = false
 	}
 	// Create a single string and create slices out of it.
-	// This pins the memory of the fields together, but allocates once.
-	str := string(parser.recordBuffer) // Convert to string once to batch allocations
+	// When copyRecord is false, callers opt into zero-copy views backed by
+	// parser.recordBuffer and must consume the row before the next ReadRow.
+	var str string
+	if copyRecord {
+		str = string(parser.recordBuffer) // Convert to string once to batch allocations
+	} else {
+		str = string(hack.String(parser.recordBuffer))
+	}
 	dst = dst[:0]
 	if cap(dst) < len(parser.fieldIndexes) {
 		dst = make([]field, len(parser.fieldIndexes))
@@ -641,7 +661,7 @@ func (parser *CSVParser) ReadRow() error {
 	parser.beginRowLenCheck()
 	defer parser.endRowLenCheck()
 
-	fields, err := parser.readRecord(parser.lastRecord)
+	fields, err := parser.readRecord(parser.lastRecord, !parser.reuseRecordBuffer)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -680,7 +700,7 @@ func (parser *CSVParser) ReadRow() error {
 func (parser *CSVParser) ReadColumns() error {
 	parser.beginRowLenCheck()
 	defer parser.endRowLenCheck()
-	columns, err := parser.readRecord(nil)
+	columns, err := parser.readRecord(nil, true)
 	if err != nil {
 		return errors.Trace(err)
 	}

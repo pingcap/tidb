@@ -441,6 +441,11 @@ func NewFileChunkProcessor(
 	groupChecksum *verify.KVGroupChecksum,
 	collector execute.Collector,
 ) ChunkProcessor {
+	if csvParser, ok := parser.(*mydump.CSVParser); ok {
+		// chunkEncoder encodes each row synchronously into MemBuf and recycles it
+		// before reading the next row, so CSVParser can reuse recordBuffer safely.
+		csvParser.SetReuseRecordBuffer(true)
+	}
 	chunkLogger := logger.With(
 		zap.String("key", chunk.GetKey()),
 		zap.Int64("chunkSize", chunk.GetSize()),

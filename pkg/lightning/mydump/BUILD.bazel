@@ -38,6 +38,7 @@ go_library(
         "//pkg/types",
         "//pkg/util",
         "//pkg/util/filter",
+        "//pkg/util/hack",
         "//pkg/util/logutil",
         "//pkg/util/mathutil",
         "//pkg/util/regexpr-router",
