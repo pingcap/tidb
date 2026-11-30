@@ -4871,8 +4871,13 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/pd/client",
+<<<<<<< HEAD
         sum = "h1:xGxkRUJ892NqvMqDGljnArHBdIhBCUGDKO1F2Y5y8Oo=",
         version = "v0.0.0-20261111082856-0157174063fa",
+=======
+        sum = "h1:EYWlpG8ZCxBgtKp/6F9QEysMn93uNmUXc0hW2GJOhq0=",
+        version = "v0.0.0-20261127111241-9de8977ba632",
+>>>>>>> c720fd7b6b6 (*: update PD client to remove closed TSO stream metrics (#73898))
     )
     go_repository(
         name = "com_github_timakin_bodyclose",
