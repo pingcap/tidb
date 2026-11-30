@@ -31,7 +31,7 @@ use tikv_client::transaction::Transaction;
 use tikv_client::PdClient;
 use tikv_client::TransactionOptions;
 
-use tidb_store_driver_txn::TikvTransactionDriver;
+use tidb_store_driver_txn::transaction::client::TikvTxn;
 use tidb_txnkv::{FlagsOp, Key};
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
@@ -74,9 +74,26 @@ fn begin(
 fn driver(
     pd: &Arc<MockPdClient>,
     runtime: &Arc<tokio::runtime::Runtime>,
-) -> TikvTransactionDriver<MockPdClient> {
-    TikvTransactionDriver::new(begin(pd, runtime), runtime.clone())
+) -> TikvTxn<MockPdClient> {
+    txn_on(pd, runtime, begin(pd, runtime))
 }
+
+/// Go `NewTiKVTxn` over a client transaction on `pd`'s store.
+fn txn_on(
+    pd: &Arc<MockPdClient>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    transaction: Transaction<MockPdClient>,
+) -> TikvTxn<MockPdClient> {
+    let store = runtime
+        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd.clone(),
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .expect("a store over the mock PD");
+    TikvTxn::new_tikv_txn(&tidb_txnkv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
+}
+
 
 fn k(value: &str) -> Key {
     Key::from(value.as_bytes().to_vec())
@@ -91,7 +108,7 @@ fn staged_statements_commit_through_client_go_two_phase_commit() {
     let mut seed = driver(&pd, &runtime);
     seed.set(k("seeded"), b"old".to_vec()).unwrap();
     seed.set(k("victim"), b"doomed".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     let mut txn = driver(&pd, &runtime);
 
@@ -111,7 +128,7 @@ fn staged_statements_commit_through_client_go_two_phase_commit() {
     // A tombstone deletes committed data at commit.
     txn.delete(k("victim")).unwrap();
 
-    let commit_ts = txn.commit().expect("2PC commits the staged buffer");
+    let commit_ts = txn.kv_commit().expect("2PC commits the staged buffer");
     assert!(commit_ts.is_some());
 
     // A fresh transaction observes exactly the surviving statements.
@@ -120,7 +137,7 @@ fn staged_statements_commit_through_client_go_two_phase_commit() {
     assert_eq!(reader.get(&k("seeded")).unwrap(), Some(b"new".to_vec()));
     assert_eq!(reader.get(&k("aborted")).unwrap(), None);
     assert_eq!(reader.get(&k("victim")).unwrap(), None);
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 #[test]
@@ -130,7 +147,7 @@ fn union_reads_overlay_the_buffer_on_the_transaction_snapshot() {
 
     let mut seed = driver(&pd, &runtime);
     seed.set(k("base"), b"committed".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     let mut txn = driver(&pd, &runtime);
 
@@ -146,7 +163,7 @@ fn union_reads_overlay_the_buffer_on_the_transaction_snapshot() {
     txn.delete(k("base")).unwrap();
     assert_eq!(txn.get(&k("base")).unwrap(), None);
 
-    txn.rollback().unwrap();
+    txn.kv_rollback().unwrap();
 }
 
 #[test]
@@ -156,7 +173,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
 
     let mut seed = driver(&pd, &runtime);
     seed.set(k("occupied"), b"existing".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     // Inserting over an existing key must fail, exactly like Go's lazy
     // existence check turning PresumeKeyNotExists into Op_Insert.
@@ -168,7 +185,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
             &[FlagsOp::SetPresumeKeyNotExists],
         )
         .unwrap();
-    let conflict = conflicting.commit();
+    let conflict = conflicting.kv_commit();
     assert!(
         conflict.is_err(),
         "insert over an existing key must fail, got {conflict:?}"
@@ -183,7 +200,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
             &[FlagsOp::SetPresumeKeyNotExists],
         )
         .unwrap();
-    inserting.commit().expect("insert on a free key commits");
+    inserting.kv_commit().expect("insert on a free key commits");
 
     let mut reader = driver(&pd, &runtime);
     assert_eq!(
@@ -191,7 +208,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
         Some(b"existing".to_vec())
     );
     assert_eq!(reader.get(&k("free")).unwrap(), Some(b"inserted".to_vec()));
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 #[test]
@@ -214,12 +231,12 @@ fn the_staged_buffer_is_the_buffer_commit_reads() {
     assert!(txn.get_flags(&k("c")).unwrap().has_need_locked());
     assert_eq!(txn.len(), 3);
 
-    txn.commit().expect("the staged keys commit");
+    txn.kv_commit().expect("the staged keys commit");
 
     let mut reader = driver(&pd, &runtime);
     assert_eq!(reader.get(&k("a")).unwrap(), Some(b"1".to_vec()));
     assert_eq!(reader.get(&k("c")).unwrap(), Some(b"3".to_vec()));
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 #[test]
@@ -229,7 +246,7 @@ fn pessimistic_locks_are_acquired_at_statement_time() {
 
     let mut seed = driver(&pd, &runtime);
     seed.set(k("row"), b"v1".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     let timestamp = runtime.block_on(pd.clone().get_timestamp()).unwrap();
     let pessimistic = Transaction::new(
@@ -238,16 +255,16 @@ fn pessimistic_locks_are_acquired_at_statement_time() {
         TransactionOptions::new_pessimistic(),
         Keyspace::Disable,
     );
-    let mut txn = TikvTransactionDriver::new(pessimistic, runtime.clone());
+    let mut txn = txn_on(&pd, &runtime, pessimistic);
 
     // Statement-time lock acquisition, then a write under that lock.
     txn.lock_keys(&[k("row")]).unwrap();
     txn.set(k("row"), b"v2".to_vec()).unwrap();
-    txn.commit().expect("pessimistic commit succeeds");
+    txn.kv_commit().expect("pessimistic commit succeeds");
 
     let mut reader = driver(&pd, &runtime);
     assert_eq!(reader.get(&k("row")).unwrap(), Some(b"v2".to_vec()));
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 /// Source SQL operations set flags on MemDB; the client alone lowers wire mutations.
@@ -349,7 +366,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
         AssertionState::NotExists,
         "first assertion wins across statements"
     );
-    txn.rollback().unwrap();
+    txn.kv_rollback().unwrap();
 }
 
 #[test]
@@ -359,7 +376,7 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
     let pd = mock_store();
     let mut seed = driver(&pd, &runtime);
     seed.set(k("existing"), b"original".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
     let mut txn = driver(&pd, &runtime);
     txn.stage_mutation(
         &BufferMutation::set_with_flags(
@@ -387,7 +404,7 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
         read.get(&k("existing")).unwrap(),
         Some(b"original".to_vec())
     );
-    read.rollback().unwrap();
+    read.kv_rollback().unwrap();
 }
 
 #[test]
@@ -401,15 +418,14 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
     let mut seed = driver(&pd, &runtime);
     let seed_start_ts = seed.start_ts();
     seed.set(k("existing"), b"old".to_vec()).unwrap();
-    let seed_commit_ts = seed.commit().unwrap().unwrap();
+    let seed_commit_ts = seed.kv_commit().unwrap().unwrap();
 
     for (key, operation, assertion) in [
         ("existing", AssertionOp::AssertNotExist, Assertion::NotExist),
         ("missing", AssertionOp::AssertExist, Assertion::Exist),
     ] {
         let mut txn = driver(&pd, &runtime);
-        txn.transaction_mut()
-            .inner_mut()
+        txn.kv_txn.inner_mut()
             .set_assertion_level(AssertionLevel::Strict);
         let start_ts = txn.start_ts();
         txn.set(k(key), b"new".to_vec()).unwrap();
@@ -441,7 +457,7 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
     let mut reader = driver(&pd, &runtime);
     assert_eq!(reader.get(&k("existing")).unwrap(), Some(b"old".to_vec()));
     assert_eq!(reader.get(&k("missing")).unwrap(), None);
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 /// Go `zzprobe/o15_named_txn.TestNamedKeyspaceDuplicateKey`: lazy uniqueness
@@ -453,19 +469,16 @@ fn test_named_keyspace_duplicate_key() {
     let pd = mock_store();
     let begin_named = || {
         let timestamp = runtime.block_on(pd.clone().get_timestamp()).unwrap();
-        TikvTransactionDriver::new(
-            Transaction::new(
+        txn_on(&pd, &runtime, Transaction::new(
                 timestamp,
                 pd.clone(),
                 TransactionOptions::new_optimistic(),
                 Keyspace::try_enable(7).unwrap(),
-            ),
-            runtime.clone(),
-        )
+            ))
     };
     let mut seed = begin_named();
     seed.set(k("occupied"), b"existing".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
     let mut txn = begin_named();
     txn.set_with_flags(
         k("occupied"),

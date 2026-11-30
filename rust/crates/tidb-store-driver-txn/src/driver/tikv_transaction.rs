@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! TiDB transaction driver over the vendored client-rust transaction engine.
+//! Go `tikvTxn`'s buffer, locking and commit methods over its embedded
+//! `*tikv.KVTxn` ([`TikvTxn::kv_txn`]).
 //!
 //! This is the Rust counterpart of Go's `pkg/store/driver/txn.tikvTxn`: TiDB
 //! keeps its typed transaction-buffer contract — staging scopes for statement
@@ -34,7 +35,8 @@
 
 use std::sync::Arc;
 
-use tikv_client::transaction::{MutationAssertion, MutationOptions, SyncTransaction, Transaction};
+use tikv_client::transaction::{MutationAssertion, MutationOptions, Transaction};
+use crate::transaction::TikvTxn;
 use tikv_client::PdClient;
 use tikv_client::TimestampExt;
 
@@ -102,82 +104,31 @@ pub fn mutation_options_from_flags(flags: KeyFlags) -> MutationOptions {
         .need_constraint_check_in_prewrite(flags.has_need_constraint_check_in_prewrite())
 }
 
-/// TiDB-facing transaction over the client-rust engine.
-pub struct TikvTransactionDriver<PdC: PdClient> {
-    transaction: SyncTransaction<PdC>,
-    start_ts: u64,
-    pipelined_dml: bool,
-    read_only: bool,
-    /// Go `ctx.Value(util.CommitDetailCtxKey)` of the statement that
-    /// commits.
-    commit_details: Option<tikv_client::util::SharedCommitDetails>,
+/// Runs one call on a client transaction under the calling thread's span
+/// (Go's `ctx`), as [`TikvTxn::run`] does.
+pub(crate) fn run_kv_txn<'a, PdC: PdClient, F, T>(
+    kv_txn: &'a mut tikv_client::transaction::SyncTransaction<PdC>,
+    operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
+) -> tikv_client::Result<T>
+where
+    F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
+{
+    let span = tidb_tracing::current_span();
+    kv_txn.block_on(move |transaction| tidb_txnkv::rpc::trace::with_span_ctx(span, operation(transaction)))
 }
 
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
-    /// Wraps one begun writable client transaction.
-    #[must_use]
-    pub fn new(transaction: Transaction<PdC>, runtime: Arc<tokio::runtime::Runtime>) -> Self {
-        Self::with_mode(transaction, runtime, false)
-    }
-
-    /// Wraps one begun read-only client transaction.
-    ///
-    /// The mode has to be supplied by whoever built the transaction options:
-    /// the engine's own `is_read_only` answers the *dynamic* question client-go
-    /// `KVTxn.IsReadOnly` answers — "has this written anything yet" — which is
-    /// true of every freshly opened writable transaction too.
-    #[must_use]
-    pub fn new_read_only(
-        transaction: Transaction<PdC>,
-        runtime: Arc<tokio::runtime::Runtime>,
-    ) -> Self {
-        Self::with_mode(transaction, runtime, true)
-    }
-
-    fn with_mode(
-        transaction: Transaction<PdC>,
-        runtime: Arc<tokio::runtime::Runtime>,
-        read_only: bool,
-    ) -> Self {
-        // The start timestamp is captured here because the source exposes it
-        // on the async transaction, while every later call goes through the
-        // blocking wrapper.
-        let start_ts = transaction.start_timestamp().version();
-        let pipelined_dml = transaction.is_pipelined();
-        let mut driver = Self {
-            transaction: SyncTransaction::new(transaction, runtime),
-            start_ts,
-            pipelined_dml,
-            read_only,
-            commit_details: None,
-        };
-        driver.set_size_limits(tidb_txnkv::txn_entry_size_limit(), tidb_txnkv::txn_total_size_limit());
-        driver
-    }
-
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// The transaction's staged buffer under TiDB's typed contract: staging
     /// scopes, flags, assertions, tombstones, and ordered iteration.
     ///
     /// This borrows the *same* buffer the engine commits out of, so a caller
     /// holding this view is staging directly into the transaction, exactly
     /// like Go's `txn.GetMemBuffer()`.
-    pub fn mem_buffer(&mut self) -> MemBufferDriver<TikvMemBufferBackend<'_>> {
+    pub fn mem_buffer_driver(&mut self) -> MemBufferDriver<TikvMemBufferBackend<'_>> {
         MemBufferDriver::new(
-            TikvMemBufferBackend::new(self.transaction.get_mem_buffer()),
+            TikvMemBufferBackend::new(self.kv_txn.get_mem_buffer()),
             self.pipelined_dml,
         )
-    }
-
-    /// The wrapped client transaction, for engine options TiDB sets directly
-    /// (priorities, resource groups, schema hooks).
-    pub fn transaction(&self) -> &SyncTransaction<PdC> {
-        &self.transaction
-    }
-
-    /// The wrapped client transaction, for engine options TiDB sets directly
-    /// (priorities, resource groups, schema hooks).
-    pub fn transaction_mut(&mut self) -> &mut SyncTransaction<PdC> {
-        &mut self.transaction
     }
 
     /// Runs one client transaction call to completion with Go's `ctx`: the
@@ -191,21 +142,12 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     where
         F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
     {
-        let span = tidb_tracing::current_span();
-        self.transaction.block_on(move |transaction| {
-            tidb_txnkv::rpc::trace::with_span_ctx(span, operation(transaction))
-        })
-    }
-
-    /// The transaction's start timestamp, as Go `KVTxn.StartTS`.
-    #[must_use]
-    pub const fn start_ts(&self) -> u64 {
-        self.start_ts
+        run_kv_txn(&mut self.kv_txn, operation)
     }
 
     /// Number of keys staged in the transaction buffer.
     pub fn len(&mut self) -> usize {
-        self.transaction.get_mem_buffer().len()
+        self.kv_txn.get_mem_buffer().len()
     }
 
     /// Whether the transaction has staged no keys.
@@ -215,7 +157,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Approximate staged size in bytes, as Go `KVTxn.Size`.
     pub fn size(&mut self) -> usize {
-        self.transaction.get_mem_buffer().size()
+        self.kv_txn.get_mem_buffer().size()
     }
 
     /// Union read: the staged buffer overlays the transaction snapshot, and a
@@ -227,7 +169,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     /// empty value.
     pub fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, TikvTransactionError> {
         match self
-            .mem_buffer()
+            .mem_buffer_driver()
             .backend_mut()
             .get(key, GetOptions::default())
         {
@@ -260,7 +202,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Stages one value into the transaction buffer.
     pub fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), TikvTransactionError> {
-        self.mem_buffer().backend_mut().set(key, value)?;
+        self.mem_buffer_driver().backend_mut().set(key, value)?;
         Ok(())
     }
 
@@ -271,7 +213,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
         value: Vec<u8>,
         operations: &[FlagsOp],
     ) -> Result<(), TikvTransactionError> {
-        self.mem_buffer()
+        self.mem_buffer_driver()
             .backend_mut()
             .set_with_flags(key, value, operations)?;
         Ok(())
@@ -279,35 +221,35 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Stages one deletion tombstone.
     pub fn delete(&mut self, key: Key) -> Result<(), TikvTransactionError> {
-        self.mem_buffer().backend_mut().delete(key)?;
+        self.mem_buffer_driver().backend_mut().delete(key)?;
         Ok(())
     }
 
     /// Applies one assertion to a staged key, as Go's mutation assertions.
     pub fn update_assertion_flags(&mut self, key: &Key, operation: AssertionOp) {
-        self.mem_buffer()
+        self.mem_buffer_driver()
             .backend_mut()
             .update_assertion_flags(key, operation);
     }
 
     /// Returns the typed flags currently carried by one staged key.
     pub fn get_flags(&mut self, key: &Key) -> Result<KeyFlags, TikvTransactionError> {
-        Ok(self.mem_buffer().backend_mut().get_flags(key)?)
+        Ok(self.mem_buffer_driver().backend_mut().get_flags(key)?)
     }
 
     /// Starts a statement staging scope (Go `StmtCommit`/`StmtRollback`).
     pub fn staging(&mut self) -> StagingHandle {
-        self.mem_buffer().staging()
+        self.mem_buffer_driver().staging()
     }
 
     /// Rolls one staging scope back.
     pub fn cleanup(&mut self, handle: StagingHandle) {
-        self.mem_buffer().cleanup(handle);
+        self.mem_buffer_driver().cleanup(handle);
     }
 
     /// Commits one staging scope into its parent.
     pub fn release(&mut self, handle: StagingHandle) {
-        self.mem_buffer().release(handle);
+        self.mem_buffer_driver().release(handle);
     }
 
     /// Acquires pessimistic locks at statement time, as Go `KVTxn.LockKeys`
@@ -321,7 +263,8 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Runs client-go two-phase commit over the staged buffer. Returns the
     /// commit timestamp for a transaction that wrote anything.
-    pub fn commit(&mut self) -> Result<Option<u64>, TikvTransactionError> {
+    /// Go `txn.KVTxn.Commit(ctx)`.
+    pub fn kv_commit(&mut self) -> Result<Option<u64>, TikvTransactionError> {
         let commit_details = self.commit_details.clone();
         Ok(self
             .run(move |transaction| async move {
@@ -344,19 +287,13 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
             .map(|timestamp| timestamp.version()))
     }
 
-    /// Sets the statement's `CommitDetailCtxKey` slot a commit publishes
-    /// into.
-    pub fn set_commit_details(&mut self, slot: Option<tikv_client::util::SharedCommitDetails>) {
-        self.commit_details = slot;
-    }
-
     /// Rolls the transaction back; staged entries never reach the store.
     ///
     /// Only a writable transaction can be rolled back: a read-only one never
     /// took a lock or prewrote anything, so the engine rejects the call the
     /// way client-go does. Callers that do not know which they hold should use
-    /// [`Self::finish_without_writes`].
-    pub fn rollback(&mut self) -> Result<(), TikvTransactionError> {
+    /// [`Self::kv_finish_without_writes`].
+    pub fn kv_rollback(&mut self) -> Result<(), TikvTransactionError> {
         self.run(|transaction| transaction.rollback())?;
         Ok(())
     }
@@ -384,11 +321,11 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     /// statement path can make without tracking which kind it opened — and the
     /// engine's drop check requires making it, since dropping a still-active
     /// transaction is a bug it refuses to ignore.
-    pub fn finish_without_writes(&mut self) -> Result<(), TikvTransactionError> {
+    pub fn kv_finish_without_writes(&mut self) -> Result<(), TikvTransactionError> {
         if self.read_only {
             return Ok(());
         }
-        self.rollback()
+        self.kv_rollback()
     }
 }
 
@@ -397,7 +334,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 /// This is the seam consumers branch on: every caller of the previous
 /// coordinator matched on [`OptimisticCommitOutcome`], so the engine's simpler
 /// result is mapped back onto exactly those four terminal states.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Stages one source mutation set and runs two-phase commit, reporting the
     /// terminal outcome in the coordinator facade's vocabulary.
     ///
@@ -434,7 +371,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
         let key = Key::from(mutation.key().to_vec());
         match mutation.kind() {
             BufferMutationOp::Set => {
-                if mutation.presume_not_exists() && self.staged_value(&key).is_none() {
+                if mutation.presume_not_exists() && self.staged_value(key.as_bytes()).is_none() {
                     self.set_with_flags(
                         key.clone(),
                         mutation.value().to_vec(),
@@ -446,7 +383,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
             }
             BufferMutationOp::Delete => self.delete(key.clone())?,
             BufferMutationOp::Lock => self
-                .mem_buffer()
+                .mem_buffer_driver()
                 .backend_mut()
                 .update_flags(&key, &[FlagsOp::SetNeedLocked]),
         }
@@ -487,7 +424,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
         let mut receipt =
             OptimisticTransactionReceipt::new(0, self.start_ts, primary_key, mutation_count);
 
-        match self.commit() {
+        match self.kv_commit() {
             Ok(commit_ts) => {
                 receipt.commit_ts = commit_ts.unwrap_or_default();
                 OptimisticCommitOutcome::Committed(CommittedTransaction {
@@ -516,7 +453,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
                 if let TransactionCause::AlreadyExists { key, value, .. } = &mut cause {
                     if value.is_empty() {
                         *value = crate::cluster_storage::select_staged_value(
-                            self.transaction.get_mem_buffer(),
+                            self.kv_txn.get_mem_buffer(),
                             key,
                         );
                     }
@@ -682,7 +619,7 @@ pub(crate) fn classify_client_cause(
 /// A pessimistic transaction takes its locks while statements run and then
 /// finishes through the same two-phase commit; these are the calls the
 /// statement layer makes between those two points.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Reads one key under a statement-time pessimistic lock, as Go
     /// `KVTxn.LockKeys` followed by the read for `SELECT ... FOR UPDATE`.
     pub fn get_for_update(&mut self, key: &Key) -> Result<Option<Vec<u8>>, TikvTransactionError> {
@@ -711,8 +648,8 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     /// `HasNeedLocked` ("this key must be locked"), which is a different fact.
     /// So this reads the engine's flags directly rather than TiDB's typed
     /// projection of them.
-    pub fn locked_keys(&mut self) -> Vec<Key> {
-        let memdb = self.transaction.get_mem_buffer();
+    pub fn locked_keys(&mut self) -> Vec<Vec<u8>> {
+        let memdb = self.kv_txn.get_mem_buffer();
         let mut keys = Vec::new();
         let mut iterator = memdb.iter_with_flags(None, None);
         while iterator.valid() {
@@ -728,7 +665,6 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
                     .get_flags_readonly(key)
                     .is_ok_and(|flags| flags.has_locked() || flags.has_locked_in_share_mode())
             })
-            .map(Key::from)
             .collect()
     }
 }
@@ -742,15 +678,15 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 /// transaction. These are the calls the previous facade spelled
 /// `advance_for_update_ts`, `release_statement_locks`, and
 /// `pessimistic_rollback`.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Opens a statement lock scope.
     pub fn start_statement_locking(&mut self) {
-        self.transaction.inner_mut().start_aggressive_locking();
+        self.kv_txn.inner_mut().start_aggressive_locking();
     }
 
     /// Whether a statement lock scope is open.
     pub fn is_statement_locking(&mut self) -> bool {
-        self.transaction.inner_mut().is_in_aggressive_locking_mode()
+        self.kv_txn.inner_mut().is_in_aggressive_locking_mode()
     }
 
     /// Retries the statement at a fresh `for_update_ts`, keeping the locks it
@@ -775,10 +711,10 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     }
 }
 
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Bounds the staged buffer, as TiDB's transaction entry/total size limits.
     pub fn set_size_limits(&mut self, entry_limit: u64, buffer_limit: u64) {
-        self.transaction
+        self.kv_txn
             .get_mem_buffer()
             .set_entry_size_limit(entry_limit, buffer_limit);
     }
@@ -789,21 +725,21 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 /// Go's `UnionScanExec` builds its overlay from the `MemBuffer` entries in the
 /// scanned range, and `tikvTxn.Get` answers a staged key from the buffer
 /// before consulting the snapshot. Both read the same buffer these do.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// This transaction's own staged value for one key, without consulting the
     /// snapshot. `None` means the transaction has not written the key; an
     /// empty value is its deletion tombstone.
-    pub fn staged_value(&self, key: &Key) -> Option<Vec<u8>> {
-        self.transaction
+    pub fn staged_value(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.kv_txn
             .inner()
             .get_mem_buffer_readonly()
-            .get_readonly(key.as_bytes())
+            .get_readonly(key)
             .ok()
     }
 
     /// Returns staged mutation count and encoded bytes without cloning values.
     pub fn staged_stats(&self) -> (usize, usize) {
-        let memdb = self.transaction.inner().get_mem_buffer_readonly();
+        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut iterator = memdb.iter(None, None);
@@ -820,7 +756,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Returns staged count and smallest key without cloning row values.
     pub fn staged_stats_with_primary(&self) -> (usize, Vec<u8>) {
-        let memdb = self.transaction.inner().get_mem_buffer_readonly();
+        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
         let mut count = 0usize;
         let mut primary = Vec::new();
         let mut iterator = memdb.iter(None, None);
@@ -839,7 +775,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     /// Every key this transaction has staged, with its value, in key order.
     /// An empty value is a deletion tombstone.
     pub fn staged_entries(&self) -> Vec<(Key, Vec<u8>)> {
-        let memdb = self.transaction.inner().get_mem_buffer_readonly();
+        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
         let mut entries = Vec::new();
         let mut iterator = memdb.iter(None, None);
         while iterator.valid() {
@@ -870,7 +806,7 @@ pub struct AcquiredStatementLocks {
     pub max_locked_with_conflict_ts: u64,
 }
 
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Acquires this statement's pessimistic locks at its read timestamp.
     ///
     /// Go passes `TxnCtx.GetForUpdateTS()` through `LockCtx.ForUpdateTS`. Zero

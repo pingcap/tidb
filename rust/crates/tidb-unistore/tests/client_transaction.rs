@@ -23,7 +23,6 @@ use std::sync::{
 };
 use std::time::Duration;
 use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_store_driver_txn::TikvTransactionDriver;
 use tidb_txnkv::{Key, UnaryCallContext};
 use tidb_unistore::mock::StorePdClient;
 use tikv_client::proto::kvrpcpb;
@@ -56,7 +55,7 @@ impl Store {
         }
     }
     /// Go `store.Begin()`: a transaction at a fresh oracle timestamp.
-    fn begin(&self, pessimistic: bool) -> TikvTransactionDriver<StorePdClient> {
+    fn begin(&self, pessimistic: bool) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
         let options = if pessimistic {
             tikv_client::TransactionOptions::new_pessimistic()
         } else {
@@ -66,7 +65,7 @@ impl Store {
             .tikv_store
             .block_on(self.tikv_store.store().begin_with_options(options))
             .unwrap();
-        TikvTransactionDriver::new(transaction, self.runtime.clone())
+        tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(&self.tikv_store, transaction)
     }
     fn facade(&self) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
         tidb_store_driver_txn::transaction::client::TikvTxn::new_opened(
@@ -137,11 +136,11 @@ fn shared_engine_commits_and_rolls_back_staged_statements() {
     txn.cleanup(stage);
     assert_eq!(txn.get(&key).unwrap(), Some(b"old".to_vec()));
     assert_eq!(store.get(b"a"), None);
-    txn.commit().unwrap();
+    txn.kv_commit().unwrap();
     assert_eq!(store.get(b"a"), Some(b"old".to_vec()));
     let mut txn = store.begin(false);
     txn.delete(key).unwrap();
-    txn.rollback().unwrap();
+    txn.kv_rollback().unwrap();
     assert_eq!(store.get(b"a"), Some(b"old".to_vec()));
 }
 
@@ -156,7 +155,7 @@ fn shared_engine_detects_first_committer_wins() {
     second
         .set(Key::from(b"a".to_vec()), b"second".to_vec())
         .unwrap();
-    second.commit().unwrap();
+    second.kv_commit().unwrap();
     let result = first.commit_staged();
     assert!(
         matches!(
@@ -175,14 +174,14 @@ fn shared_engine_owns_pessimistic_locks_until_transaction_end() {
     let mut writer = store.begin(true);
     writer.lock_keys(&[key.clone()]).unwrap();
     writer.set(key.clone(), b"committed".to_vec()).unwrap();
-    writer.commit().unwrap();
+    writer.kv_commit().unwrap();
     assert_eq!(store.get(b"a"), Some(b"committed".to_vec()));
     let mut writer = store.begin(true);
     writer.lock_keys(&[key.clone()]).unwrap();
-    writer.rollback().unwrap();
+    writer.kv_rollback().unwrap();
     let mut next = store.begin(true);
     next.lock_keys(&[key]).unwrap();
-    next.rollback().unwrap();
+    next.kv_rollback().unwrap();
 }
 
 #[test]
@@ -191,7 +190,7 @@ fn shared_engine_reads_ordered_snapshot_without_staged_writes() {
     let mut txn = store.begin(false);
     txn.set(Key::from(b"a".to_vec()), b"one".to_vec()).unwrap();
     txn.set(Key::from(b"b".to_vec()), b"two".to_vec()).unwrap();
-    txn.commit().unwrap();
+    txn.kv_commit().unwrap();
     let mut reader = store.begin(false);
     let pairs = reader
         .scan(&Key::from(b"a".to_vec()), &Key::from(b"z".to_vec()), 10)
@@ -213,7 +212,7 @@ fn shared_engine_never_rolls_back_an_ambiguous_primary() {
     let mut txn = store.begin(false);
     let rollbacks = Arc::new(AtomicU64::new(0));
     let observed = rollbacks.clone();
-    txn.transaction_mut()
+    txn.kv_txn
         .set_rpc_interceptor(tikv_client::new_rpc_interceptor(
             "lose-primary-response",
             move |_, request, next| {
@@ -286,13 +285,13 @@ fn shared_engine_fast_commit_permissions_preserve_results() {
         .enumerate()
     {
         let mut txn = store.begin(false);
-        txn.transaction_mut().inner_mut().set_enable_one_pc(one_pc);
-        txn.transaction_mut()
+        txn.kv_txn.inner_mut().set_enable_one_pc(one_pc);
+        txn.kv_txn
             .inner_mut()
             .set_enable_async_commit(async_commit);
         let key = format!("key{i}").into_bytes();
         txn.set(Key::from(key.clone()), b"value".to_vec()).unwrap();
-        txn.commit().unwrap();
+        txn.kv_commit().unwrap();
         assert_eq!(store.get(&key), Some(b"value".to_vec()));
     }
 }
@@ -308,8 +307,8 @@ fn shared_engine_statement_cleanup_retains_ordinary_pessimistic_locks() {
     let stage = txn.staging();
     txn.set(key.clone(), b"discarded".to_vec()).unwrap();
     txn.cleanup(stage);
-    assert_eq!(txn.locked_keys(), vec![key]);
-    txn.rollback().unwrap();
+    assert_eq!(txn.locked_keys(), vec![key.as_bytes().to_vec()]);
+    txn.kv_rollback().unwrap();
     assert_eq!(store.get(b"a"), None);
 }
 
@@ -324,8 +323,8 @@ fn shared_engine_fair_statement_cancel_keeps_prior_locks() {
     txn.lock_statement_keys(&[current], false, txn.start_ts(), -1, None)
         .unwrap();
     txn.cancel_statement_locking().unwrap();
-    assert_eq!(txn.locked_keys(), vec![prior]);
-    txn.rollback().unwrap();
+    assert_eq!(txn.locked_keys(), vec![prior.as_bytes().to_vec()]);
+    txn.kv_rollback().unwrap();
 }
 
 #[test]
@@ -461,7 +460,7 @@ fn store_facade_scan_regions_uses_actual_serving_responses() {
     writer
         .set(Key::from(b"b".to_vec()), b"two".to_vec())
         .unwrap();
-    writer.commit().unwrap();
+    writer.kv_commit().unwrap();
     let mut txn = store.facade();
     let regions = txn.snapshot_scan_regions(b"a", b"z", &call).unwrap();
     assert_eq!(regions.len(), 1);
@@ -543,7 +542,7 @@ fn shared_engine_scan_retries_a_split_its_cache_has_not_seen() {
     for key in [b"a", b"n", b"z"] {
         txn.set(Key::from(key.to_vec()), b"v".to_vec()).unwrap();
     }
-    txn.commit().unwrap();
+    txn.kv_commit().unwrap();
     let scan = |store: &Store| {
         let mut reader = store.begin(false);
         let keys = reader

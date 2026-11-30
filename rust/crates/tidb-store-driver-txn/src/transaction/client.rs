@@ -20,7 +20,6 @@ use tidb_txnkv::transaction::*;
 use tidb_txnkv::driver::tikv_store::TikvStore;
 use tidb_txnkv::gc_state::VisibilityError;
 use tidb_txnkv::rpc::UnaryCallContext;
-use crate::TikvTransactionDriver;
 use std::sync::Arc;
 use std::time::Duration;
 use tikv_client::{PdClient, Timestamp, TimestampExt, TransactionOptions};
@@ -31,14 +30,22 @@ use tikv_client::{PdClient, Timestamp, TimestampExt, TransactionOptions};
 /// is an option on it, as Go's `SetOption(kv.Pessimistic)` is
 /// (`KVTxn.SetPessimistic`), not another type.
 pub struct TikvTxn<S: PdClient> {
-    pub(super) engine: TikvTransactionDriver<S>,
+    /// Go's embedded `*tikv.KVTxn`.
+    pub kv_txn: tikv_client::transaction::SyncTransaction<S>,
+    /// Whether the transaction is pipelined (client-go `KVTxn.IsPipelined`).
+    pub(crate) pipelined_dml: bool,
+    /// Opened read-only (Go `GetSnapshot`-only use); the client's own
+    /// `is_read_only` is client-go `IsReadOnly`, "nothing staged yet".
+    pub(crate) read_only: bool,
+    /// Go `ctx.Value(util.CommitDetailCtxKey)` of the statement that commits.
+    pub(crate) commit_details: Option<tikv_client::util::SharedCommitDetails>,
     store: TikvStore<S>,
     /// Go's `ctx` for this transaction's RPCs.
     calls: CallSlot,
 
     sql_staging: bool,
     check_existence: bool,
-    start_ts: u64,
+    pub(crate) start_ts: u64,
     _start_ts_guard: tidb_txnkv::inner_txn::StartTsGuard,
     authority_id: u64,
     /// Go `tikvSnapshot` over this transaction's union store: its reads,
@@ -75,7 +82,7 @@ use tidb_txnkv::kv_storage::SnapshotScanRegion;
 
 impl<S: PdClient> tidb_txnkv::new_txn::TxnResourceGroup for TikvTxn<S> {
     fn set_resource_group_name(&mut self, name: &str) {
-        self.engine.transaction_mut().set_resource_group_name(name);
+        self.kv_txn.set_resource_group_name(name);
         self.snapshot_read_options = None;
         self.snapshot.state().rpc_interceptor = None;
     }
@@ -107,7 +114,27 @@ impl<S: PdClient> TikvTxn<S> {
             ));
         }
         let calls = CallSlot::default();
-        let mut transaction = Self::begin_on(store, start_ts, read_only, pipelined, &calls)?;
+        let transaction = Self::begin_on(store, start_ts, read_only, pipelined, &calls)?;
+        Ok(Self::from_kv_txn(store, transaction, read_only, authority_id, calls))
+    }
+
+    /// Go `NewTiKVTxn(txn *tikv.KVTxn)`: TiDB's transaction over a begun
+    /// client transaction, with Go `newTiKVTxn`'s `SetKVFilter(TiDBKVFilter{})`.
+    pub fn new_tikv_txn(store: &TikvStore<S>, mut transaction: tikv_client::Transaction<S>) -> Self {
+        let calls = CallSlot::default();
+        transaction.add_rpc_interceptor(calls.interceptor());
+        transaction.set_kv_filter(Arc::new(TidbKvFilter));
+        Self::from_kv_txn(store, transaction, false, 0, calls)
+    }
+
+    fn from_kv_txn(
+        store: &TikvStore<S>,
+        mut transaction: tikv_client::Transaction<S>,
+        read_only: bool,
+        authority_id: u64,
+        calls: CallSlot,
+    ) -> Self {
+        let start_ts = transaction.start_timestamp().version();
         let snapshot_stats = Arc::new(tikv_client::SnapshotRuntimeStats::default());
         transaction.set_snapshot_runtime_stats(Some(snapshot_stats.clone()));
         let commit_mode = Arc::new(std::sync::Mutex::new(None));
@@ -130,20 +157,21 @@ impl<S: PdClient> TikvTxn<S> {
                 });
             }
         });
-        let engine = if read_only {
-            TikvTransactionDriver::new_read_only(transaction, Arc::clone(store.runtime()))
-        } else {
-            TikvTransactionDriver::new(transaction, Arc::clone(store.runtime()))
-        };
+        let pipelined_dml = transaction.is_pipelined();
+        let kv_txn =
+            tikv_client::transaction::SyncTransaction::new(transaction, Arc::clone(store.runtime()));
         let snapshot = TikvSnapshot::new(
-            engine.transaction().get_union_store(),
+            kv_txn.get_union_store(),
             calls.clone(),
             start_ts,
             snapshot_stats,
         );
-        Ok(Self {
+        let mut txn = Self {
             snapshot,
-            engine,
+            kv_txn,
+            pipelined_dml,
+            read_only,
+            commit_details: None,
             store: store.clone(),
             calls,
             sql_staging: false,
@@ -160,7 +188,9 @@ impl<S: PdClient> TikvTxn<S> {
             lock_expired: Default::default(),
             statement_stage: None,
             applied_kv_context: Default::default(),
-        })
+        };
+        txn.set_size_limits(tidb_txnkv::txn_entry_size_limit(), tidb_txnkv::txn_total_size_limit());
+        txn
     }
 
     /// The store's transaction at `start_ts`, its RPCs bound to `calls`.
@@ -229,8 +259,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// `KVTxn.AddRPCInterceptor`: `interceptor` wraps every request this
     /// transaction sends on the caller's behalf.
     pub fn add_rpc_interceptor(&mut self, interceptor: tikv_client::RpcInterceptorHandle) {
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .add_rpc_interceptor(interceptor);
     }
@@ -255,11 +284,11 @@ impl<S: PdClient> TikvTxn<S> {
         };
         // Go `util.SetSessionID(ctx, ConnectionID)`.
         if let Some(session_id) = context.session_id {
-            self.engine.transaction_mut().inner_mut().set_context_session_id(session_id);
+            self.kv_txn.inner_mut().set_context_session_id(session_id);
         }
         // The ctx Go passes the transaction's calls, with its interceptor.
         if let Some(caller) = &context.caller_context {
-            self.engine.transaction_mut().inner_mut().set_caller_context(caller.clone());
+            self.kv_txn.inner_mut().set_caller_context(caller.clone());
         }
         if let Some(ru_details) = &context.ru_details {
             let applied = self
@@ -268,8 +297,7 @@ impl<S: PdClient> TikvTxn<S> {
                 .as_ref()
                 .is_some_and(|applied| Arc::ptr_eq(applied, ru_details));
             if !applied {
-                self.engine
-                    .transaction_mut()
+                self.kv_txn
                     .set_ru_details(Arc::clone(ru_details));
             }
         }
@@ -280,24 +308,22 @@ impl<S: PdClient> TikvTxn<S> {
                 .as_ref()
                 .is_some_and(|applied| Arc::ptr_eq(applied, exec_details));
             if !applied {
-                self.engine
-                    .transaction_mut()
+                self.kv_txn
                     .set_exec_details(Arc::clone(exec_details));
             }
         }
         // The slot is per statement; a statement without one commits without
         // publishing details.
-        self.engine.set_commit_details(context.commit_details.clone());
+        self.commit_details = context.commit_details.clone();
         if let Some(tagger) = &context.resource_group_tagger {
             let applied = self.applied_kv_context.resource_group_tagger.as_ref();
             // Go: a pipelined transaction may already flush in the
             // background, so its tagger is not touched once it is set.
             let pipelined =
-                applied.is_some() && self.engine.transaction_mut().inner_mut().is_pipelined();
+                applied.is_some() && self.kv_txn.inner_mut().is_pipelined();
             if !pipelined && !applied.is_some_and(|applied| Arc::ptr_eq(applied, tagger)) {
                 let tagger = Arc::clone(tagger);
-                self.engine
-                    .transaction_mut()
+                self.kv_txn
                     .inner_mut()
                     .set_resource_group_tagger(Some(Arc::new(
                         move |request: &mut dyn tikv_client::tikv::Request| {
@@ -310,8 +336,7 @@ impl<S: PdClient> TikvTxn<S> {
         // (`setRequestSource`, `prepareTxn`).
         if let Some(source_type) = &context.request_source_type {
             if self.applied_kv_context.request_source_type.as_ref() != Some(source_type) {
-                self.engine
-                    .transaction_mut()
+                self.kv_txn
                     .inner_mut()
                     .set_request_source_type(source_type.clone());
             }
@@ -332,26 +357,26 @@ impl<S: PdClient> TikvTxn<S> {
     }
     /// Go `KVTxn.SetRequestSourceInternal`.
     pub fn set_request_source_internal(&mut self, internal: bool) {
-        self.engine.transaction_mut().inner_mut().set_request_source_internal(internal);
+        self.kv_txn.inner_mut().set_request_source_internal(internal);
     }
     /// Go `KVTxn.SetRequestSourceType`.
     pub fn set_request_source_type(&mut self, source_type: String) {
-        self.engine.transaction_mut().inner_mut().set_request_source_type(source_type);
+        self.kv_txn.inner_mut().set_request_source_type(source_type);
     }
     /// Go `KVTxn.SetExplicitRequestSourceType`.
     pub fn set_explicit_request_source_type(&mut self, source_type: String) {
-        self.engine.transaction_mut().inner_mut().set_explicit_request_source_type(source_type);
+        self.kv_txn.inner_mut().set_explicit_request_source_type(source_type);
     }
     /// Sets the protocols the client may choose for this transaction.
     pub fn set_commit_protocol(&mut self, protocol: CommitProtocol) {
-        let transaction = self.engine.transaction_mut().inner_mut();
+        let transaction = self.kv_txn.inner_mut();
         transaction.set_enable_async_commit(protocol.async_commit);
         transaction.set_enable_one_pc(protocol.one_pc);
     }
     /// Go `txn.SetOption(kv.SizeLimits, kv.TxnSizeLimits{Entry: limit, Total:
     /// kv.TxnTotalSizeLimit.Load()})`: the session's one-entry limit.
     pub fn set_entry_size_limit(&mut self, limit: u64) {
-        self.engine.set_size_limits(limit, tidb_txnkv::txn_total_size_limit());
+        self.set_size_limits(limit, tidb_txnkv::txn_total_size_limit());
     }
     /// Sets Go's assertion level at transaction activation, before SQL staging.
     pub fn set_assertion_level(&mut self, level: tidb_proto::KvrpcAssertionLevel) {
@@ -362,15 +387,13 @@ impl<S: PdClient> TikvTxn<S> {
             tidb_proto::KvrpcAssertionLevel::Fast => AssertionLevel::Fast,
             tidb_proto::KvrpcAssertionLevel::Strict => AssertionLevel::Strict,
         };
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_assertion_level(level);
     }
     /// Go `KVTxn.SetBackgroundGoroutineLifecycleHooks`.
     pub fn set_background_goroutine_lifecycle_hooks(&mut self, hooks: tikv_client::transaction::LifecycleHooks) {
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_background_task_lifecycle_hooks(hooks);
     }
@@ -392,23 +415,20 @@ impl<S: PdClient> TikvTxn<S> {
             variables.killed = Arc::clone(&kill_signal.killed);
             variables.kill_signal_handler = Some(Arc::clone(&kill_signal.handler));
         }
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_variables(std::sync::Arc::new(variables));
     }
     /// Go `KVTxn.SetCausalConsistency`.
     pub fn set_causal_consistency(&mut self, causal: bool) {
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_causal_consistency(causal);
     }
     /// Go `KVTxn.SetKVFilter`: the commit leaves out every buffered pair the
     /// filter calls unnecessary (Go's driver installs `TiDBKVFilter`).
     pub fn set_kv_filter(&mut self, filter: Arc<dyn tikv_client::KvFilter>) {
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_kv_filter(filter);
     }
@@ -420,7 +440,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `ctx.Value(util.CommitDetailCtxKey)` for this transaction's
     /// commit: the details it publishes land in `slot`.
     pub fn set_commit_details(&mut self, slot: tikv_client::util::SharedCommitDetails) {
-        self.engine.set_commit_details(Some(slot));
+        self.commit_details = Some(slot);
     }
     /// Go `KVSnapshot.SetRuntimeStats` (`kv.CollectRuntimeStats`): a point
     /// reader's own statistics collect the snapshot's RPCs; `None` returns
@@ -430,8 +450,7 @@ impl<S: PdClient> TikvTxn<S> {
         stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
     ) {
         if let Some(active) = self.snapshot.set_reader_stats(stats) {
-            self.engine
-                .transaction_mut()
+            self.kv_txn
                 .inner_mut()
                 .set_snapshot_runtime_stats(Some(active));
         }
@@ -486,7 +505,7 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(context) = &options.kv_context {
             self.set_statement_kv_context(context.clone());
         }
-        Self::apply_snapshot_read_options(self.engine.transaction_mut().inner_mut(), options);
+        Self::apply_snapshot_read_options(self.kv_txn.inner_mut(), options);
         self.set_snapshot_runtime_stats(
             options
                 .runtime_stats
@@ -630,7 +649,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<TikvTransactionDriver<S>, OptimisticCoordinatorError> {
+    ) -> Result<tikv_client::transaction::SyncTransaction<S>, OptimisticCoordinatorError> {
         let scan_call = UnaryCallContext::with_optional_deadline(None, call.cancellation().clone())
             .with_rpc_interceptor(
                 self.snapshot_read_options
@@ -662,7 +681,7 @@ impl<S: PdClient> TikvTxn<S> {
                 },
             )));
         }
-        Ok(TikvTransactionDriver::new_read_only(
+        Ok(tikv_client::transaction::SyncTransaction::new(
             transaction,
             Arc::clone(self.store.runtime()),
         ))
@@ -688,8 +707,7 @@ impl<S: PdClient> TikvTxn<S> {
                 Excluded(end.to_vec())
             },
         );
-        let values = committed
-            .run(|transaction| {
+        let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| {
                 transaction.scan(
                     range,
                     limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32,
@@ -710,8 +728,7 @@ impl<S: PdClient> TikvTxn<S> {
         call: &UnaryCallContext,
     ) -> Result<Option<Vec<u8>>, OptimisticCoordinatorError> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
-        committed
-            .run(|transaction| transaction.get(key.to_vec()))
+        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.to_vec()))
             .map_err(Self::client_read_error)
     }
 
@@ -724,8 +741,7 @@ impl<S: PdClient> TikvTxn<S> {
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
-        let values = committed
-            .run(|transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
+        let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
             .map_err(Self::client_read_error)?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))
@@ -737,54 +753,43 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         check: crate::session_commit_protocol::CommitTsUpperBoundCheck,
     ) {
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_commit_timestamp_upper_bound_check(move |commit_ts| (check.0)(commit_ts));
     }
 
     /// Attaches the SQL schema validity check to the native commit lifecycle.
     pub fn set_schema_lease(&mut self, lease: SchemaLease) {
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_schema_version(Arc::new(DriverSchemaVersion));
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_schema_lease_checker(Arc::new(DriverSchemaChecker { lease }));
     }
     /// Go `GetMemDB().SelectValueHistory(key, len(value) != 0)` on this
     /// transaction's buffer, empty without a non-delete value.
     pub fn select_staged_value(&mut self, key: &[u8]) -> Vec<u8> {
-        crate::cluster_storage::select_staged_value(self.engine.transaction_mut().get_mem_buffer(), key)
+        crate::cluster_storage::select_staged_value(self.kv_txn.get_mem_buffer(), key)
     }
     /// TiDB's SQL staging handle borrows the exact buffer committed by the client.
     pub fn mem_buffer(&mut self) -> &std::sync::Arc<tikv_client::transaction::unionstore::MemDb> {
         self.sql_staging = true;
-        self.engine.transaction_mut().get_mem_buffer()
-    }
-    /// Copies staged values and tombstones for SQL planning and diagnostics.
-    pub fn staged_entries(&self) -> Vec<(tidb_txnkv::Key, Vec<u8>)> {
-        self.engine.staged_entries()
-    }
-    /// Returns a staged value, including an empty deletion tombstone.
-    pub fn staged_value(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.engine.staged_value(&tidb_txnkv::Key::from(key.to_vec()))
+        self.kv_txn.get_mem_buffer()
     }
     /// Applies a statement plan atomically to the native staging buffer.
     pub fn stage_mutations(
         &mut self,
         mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
     ) -> Result<(), OptimisticCoordinatorError> {
-        let stage = self.engine.staging();
+        let stage = self.staging();
         for mutation in mutations {
-            if let Err(error) = self.engine.stage_mutation(&mutation) {
-                self.engine.cleanup(stage);
+            if let Err(error) = self.stage_mutation(&mutation) {
+                self.cleanup(stage);
                 return Err(Self::transaction_error(error));
             }
         }
-        self.engine.release(stage);
+        self.release(stage);
         Ok(())
     }
     /// Commits the authoritative buffer through the client protocol engine.
@@ -797,9 +802,7 @@ impl<S: PdClient> TikvTxn<S> {
         self.stage_mutations(mutations)?;
         self.calls.set(call);
         self.apply_statement_kv_context();
-        let mut outcome = self
-            .engine
-            .commit_staged()
+        let mut outcome = self.commit_staged()
             .map_err(Self::transaction_error)?;
         let receipt = match &mut outcome {
             OptimisticCommitOutcome::Committed(value) => &mut value.receipt,
@@ -820,8 +823,7 @@ impl<S: PdClient> TikvTxn<S> {
         mut self,
     ) -> Result<ReadOnlyTransaction, OptimisticCoordinatorError> {
         self.apply_statement_kv_context();
-        self.engine
-            .finish_without_writes()
+        self.kv_finish_without_writes()
             .map_err(Self::transaction_error)?;
         Ok(ReadOnlyTransaction {
             authority_id: self.authority_id,
@@ -919,8 +921,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `KVTxn.SetPessimistic` (`SetOption(kv.Pessimistic)`): locks taken
     /// from now on are pessimistic locks, and commit prewrites them as such.
     pub fn set_pessimistic(&mut self, pessimistic: bool) {
-        self.engine
-            .transaction_mut()
+        self.kv_txn
             .inner_mut()
             .set_pessimistic(pessimistic);
         self.pessimistic = pessimistic;
@@ -949,14 +950,6 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn max_locked_with_conflict_ts(&self) -> u64 {
         self.max_conflict_ts
     }
-    /// Returns the native buffer keys carrying acquired-lock flags.
-    pub fn locked_keys(&mut self) -> Vec<Vec<u8>> {
-        self.engine
-            .locked_keys()
-            .into_iter()
-            .map(|k| k.as_bytes().to_vec())
-            .collect()
-    }
     /// Reads at the current pessimistic statement timestamp.
     pub fn for_update_get(
         &mut self,
@@ -969,10 +962,10 @@ impl<S: PdClient> TikvTxn<S> {
     /// Opens the client statement scope, reusing the SQL staging owner when bound.
     pub fn start_statement(&mut self) {
         if !self.sql_staging && self.statement_stage.is_none() {
-            self.statement_stage = Some(self.engine.staging());
+            self.statement_stage = Some(self.staging());
         }
-        if self.fair_locking && !self.engine.is_statement_locking() {
-            self.engine.start_statement_locking();
+        if self.fair_locking && !self.is_statement_locking() {
+            self.start_statement_locking();
         }
     }
     /// Completes or cancels the native statement scope while retaining ordinary locks.
@@ -980,19 +973,19 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         successful: bool,
     ) -> Result<(), tidb_txnkv::transaction::PessimisticLockFailure> {
-        if self.engine.is_statement_locking() {
+        if self.is_statement_locking() {
             if successful {
-                self.engine.done_statement_locking()
+                self.done_statement_locking()
             } else {
-                self.engine.cancel_statement_locking()
+                self.cancel_statement_locking()
             }
             .map_err(lock_error)?;
         }
         if let Some(stage) = self.statement_stage.take() {
             if successful {
-                self.engine.release(stage);
+                self.release(stage);
             } else {
-                self.engine.cleanup(stage);
+                self.cleanup(stage);
             }
         }
         Ok(())
@@ -1015,12 +1008,12 @@ impl<S: PdClient> TikvTxn<S> {
                 },
             ));
         }
-        if self.engine.is_statement_locking() {
-            self.engine.retry_statement_locking().map_err(lock_error)?;
+        if self.is_statement_locking() {
+            self.retry_statement_locking().map_err(lock_error)?;
         }
         if let Some(stage) = self.statement_stage.take() {
-            self.engine.cleanup(stage);
-            self.statement_stage = Some(self.engine.staging());
+            self.cleanup(stage);
+            self.statement_stage = Some(self.staging());
         }
         self.for_update_ts = timestamp;
         Ok(timestamp)
@@ -1134,16 +1127,13 @@ impl<S: PdClient> TikvTxn<S> {
             .iter()
             .filter(|key| {
                 !before.contains(*key)
-                    && !self
-                        .engine
-                        .transaction_mut()
+                    && !self.kv_txn
                         .inner_mut()
                         .is_in_aggressive_locking_stage((*key).clone())
             })
             .cloned()
             .collect();
-        self.engine
-            .run(|transaction| {
+        self.run(|transaction| {
                 let context = &mut context;
                 async move {
                     transaction
@@ -1251,11 +1241,11 @@ fn lock_error(error: crate::TikvTransactionError) -> tidb_txnkv::transaction::Pe
 
 impl<S: PdClient> Drop for TikvTxn<S> {
     fn drop(&mut self) {
-        if self.engine.transaction_mut().inner_mut().is_valid() {
-            if self.engine.is_statement_locking() {
-                let _ = self.engine.cancel_statement_locking();
+        if self.kv_txn.inner_mut().is_valid() {
+            if self.is_statement_locking() {
+                let _ = self.cancel_statement_locking();
             }
-            let _ = self.engine.finish_without_writes();
+            let _ = self.kv_finish_without_writes();
         }
     }
 }

@@ -2006,7 +2006,7 @@ struct SessionSnapshot<S: StoreClient> {
 
 /// Go `KVTxn.GetSnapshot().Iter` over a committed reader.
 fn scan_committed<S: StoreClient>(
-    mut committed: crate::TikvTransactionDriver<S>,
+    mut committed: tikv_client::transaction::SyncTransaction<S>,
     start: &[u8],
     end: &[u8],
     limit: Option<usize>,
@@ -2016,8 +2016,7 @@ fn scan_committed<S: StoreClient>(
         Included(start.to_vec()),
         if end.is_empty() { Unbounded } else { Excluded(end.to_vec()) },
     );
-    Ok(committed
-        .run(|transaction| {
+    Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| {
             transaction.scan(range, limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32)
         })
         .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
@@ -2091,7 +2090,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
         &self,
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<crate::TikvTransactionDriver<S>, StorageError> {
+    ) -> Result<tikv_client::transaction::SyncTransaction<S>, StorageError> {
         let options = self.settings().read_options.clone();
         let mut state = self
             .state
@@ -2315,8 +2314,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             self.cancellation.clone(),
         );
         let mut committed = self.committed_reader(read_ts, &call)?;
-        committed
-            .run(|transaction| transaction.get(key.as_bytes().to_vec()))
+        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.as_bytes().to_vec()))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))
     }
 
@@ -2328,8 +2326,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             self.cancellation.clone(),
         );
         let mut committed = self.committed_reader(read_ts, &call)?;
-        Ok(committed
-            .run(|transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
+        Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))

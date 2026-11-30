@@ -17,7 +17,8 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 use std::sync::Arc;
-use tidb_store_driver_txn::{TikvTransactionDriver, TikvTransactionError};
+use tidb_store_driver_txn::TikvTransactionError;
+use tidb_store_driver_txn::transaction::client::TikvTxn;
 use tidb_txnkv::Key;
 use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferError;
 use tikv_client::{PdClient, Transaction, TransactionOptions};
@@ -33,15 +34,12 @@ fn driver_captures_configured_byte_limits_at_begin() {
     let total = tidb_txnkv::txn_total_size_limit();
     tidb_txnkv::set_txn_entry_size_limit(12);
     tidb_txnkv::set_txn_total_size_limit(20);
-    let mut txn = TikvTransactionDriver::new(
-        Transaction::new(
+    let mut txn = txn_on(&pd, &runtime, Transaction::new(
             ts,
-            pd,
+            pd.clone(),
             TransactionOptions::new_optimistic(),
             tikv_client::request::Keyspace::Disable,
-        ),
-        runtime,
-    );
+        ));
     tidb_txnkv::set_txn_entry_size_limit(entry);
     tidb_txnkv::set_txn_total_size_limit(total);
     let error = txn
@@ -58,5 +56,21 @@ fn driver_captures_configured_byte_limits_at_begin() {
         matches!(error, TikvTransactionError::Buffer(TikvMemBufferError::Kv(ref e))
         if e.mysql_code() == tidb_txnkv::MysqlErrorCode::TxnTooLarge)
     );
-    txn.rollback().unwrap();
+    txn.kv_rollback().unwrap();
+}
+
+/// Go `NewTiKVTxn` over a client transaction on `pd`'s store.
+fn txn_on<S: PdClient>(
+    pd: &Arc<S>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    transaction: Transaction<S>,
+) -> TikvTxn<S> {
+    let store = runtime
+        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd.clone(),
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .expect("a store over the mock PD");
+    TikvTxn::new_tikv_txn(&tidb_txnkv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
 }
