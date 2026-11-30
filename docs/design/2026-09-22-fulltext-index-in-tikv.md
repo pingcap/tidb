@@ -65,7 +65,11 @@ SELECT id FROM articles WHERE MATCH(body) AGAINST('分布式数据库' IN BOOLEA
   column uses the index. The index authorises the `MATCH` on its own;
   `tidb_enable_local_match_against` remains the switch for evaluating a
   `MATCH` on a column that has no index.
-- The analyzer settings in force at `CREATE` time are frozen in the index
+- Words are equal when the column's collation says so, as in InnoDB: a
+  `_bin` column searches case-sensitively, a `0900_ai_ci` column ignores
+  case and accents.
+- The analyzer settings in force at `CREATE` time, including the column's
+  collation and `collation_server` (stopwords), are frozen in the index
   metadata. Later `SET GLOBAL innodb_ft_*` changes what a new index is built
   with, never how an existing one is read. A `MATCH` that TiDB evaluates
   itself (the residual above an index read, or a `MATCH` on a path that does
@@ -135,7 +139,7 @@ One KV entry per distinct term per row, written through the ordinary index
 machinery.
 
 ```
-key   = t{tableID}_i{indexID} + memcomparable(key column values...) + memcomparable(term bytes) + handle
+key   = t{tableID}_i{indexID} + memcomparable(key column values...) + memcomparable(term sort key) + handle
 value = 0x00                      TailLen = 0 (extensible v0 index-value layout)
         0x02                      payload kind: document length and positions
         uvarint(dl)               document length in tokens, the same in every entry of the row
@@ -178,6 +182,72 @@ positions list proportional to occurrences, roughly 1.5 bytes per bigram
 occurrence in total. That is well inside the 6 MB entry and 100 MB transaction
 limits, and is charged to the statement's memory quota like any other index.
 
+### Terms and collations
+
+Which words are equal is decided by the tokenized column's collation, as in
+InnoDB, whose auxiliary index tables store each word and compare words under
+the column's collation. MySQL documents a case-sensitive or binary collation
+as the way to get a case-sensitive full-text search. A `MATCH` evaluated in
+TiDB already does this (the Local FTS analyzer taken from
+`feature/release-8.5-fts`, #71839): a query term matches a document token when
+`collator.Compare` says they are equal, and a prefix `word*` matches through
+the collation's `LIKE 'word%'` pattern. Lowercasing, which earlier drafts used,
+gives a different answer whenever the collation is not plain case folding:
+`utf8mb4_bin` must not match `MySQL` to `mysql`, and `utf8mb4_0900_ai_ci` must
+match `café` to `cafe`. Lowercasing would also make the index disagree with the
+residual `MATCH` above it, which can only remove rows, never add the rows the
+index missed.
+
+So the term in each entry is the collation sort key of the token
+(`collator.Key`), not its text:
+
+- **Exact terms.** Two tokens compare equal exactly when their sort keys are
+  equal, the property a unique index on a `_ci` column already relies on.
+  The tokens of one row that compare equal (`MySQL`, `mysql`) share one
+  entry, with their positions merged. A query term is looked up by its sort
+  key.
+- **Prefixes.** Every TiDB collation builds the sort key one character at a
+  time, concatenating each character's weights, with no contractions. When
+  a token matches `prefix%` under the collation's pattern, its first
+  characters therefore have the same weights as the prefix's, and its sort
+  key starts with the prefix's. A prefix search reads the contiguous range
+  `[Key(prefix), PrefixNext(Key(prefix)))`. The range can hold more than the
+  pattern matches: under `utf8mb4_unicode_ci` and `utf8mb4_0900_ai_ci` an
+  expansion (`ß` weighs as `ss`) or an ignorable character lets a token's key
+  start with the prefix's key without the token starting with the prefix
+  character by character. Those extra rows are removed by the residual
+  `MATCH`, so the index never misses a row, and the extra reads are confined
+  to tokens that differ only in such characters. A randomized check over
+  the utf8mb4, GBK and GB18030 collations found no token that the pattern
+  matches outside the range, and no pair of tokens on which `Compare` and
+  sort-key equality disagree.
+- **Stopwords** are compared under `collation_server`, as MySQL does,
+  independently of the column. Both collations change which entries a
+  document writes, so both are frozen in the index metadata with the other
+  analyzer settings. `SET GLOBAL collation_server` changes the stopwords of
+  a new index only.
+- **Phrases and stopwords inside them.** A required stopword is kept as a
+  term that has no postings, as InnoDB keeps it, so `+word +stopword`
+  matches nothing. A phrase is read through its indexed words (the anchor);
+  the residual `MATCH` then checks the phrase against the row's text,
+  including the stopwords and too-short words the index does not hold. This
+  is InnoDB's order of work: a candidate lookup in the index, then a check
+  against the document.
+- **Cost.** A sort key is usually longer than the text: 2 bytes per
+  character under `utf8mb4_general_ci` and 2 or more per character under
+  the UCA collations, against 1 byte for ASCII in UTF-8. Terms are short
+  (at most `innodb_ft_max_token_size` characters, `ngram_token_size` for
+  NGRAM) and appear once per row, so this is a small share of an entry
+  next to the handle and positions.
+- **Old collation framework.** With `new_collations_enabled_on_first_bootstrap`
+  off, every collation is binary and the sort key is the text with trailing
+  spaces removed (a token has none). The index then matches case-sensitively,
+  as every other comparison in such a cluster does.
+
+The sort key cannot be turned back into text, and does not need to be:
+nothing reads a term other than to compare it, and the residual `MATCH`, which
+needs the text, reads it from the row.
+
 ### Metadata and DDL
 
 This is an implementation for the classic TiKV storage layer only, selected
@@ -199,6 +269,10 @@ type TiKVFullTextIndexInfo struct {
     MaxTokenSize   int  `json:"max_token_size"`
     EnableStopword bool `json:"enable_stopword"`
     NgramTokenSize int  `json:"ngram_token_size,omitempty"`
+    // Collation of the tokenized column, which decides which tokens are
+    // equal, and collation_server, which decides which are stopwords.
+    Collation         string `json:"collation"`
+    StopwordCollation string `json:"stopword_collation"`
     // Version of the analyzer; metadata written without one reads as 1.
     Version        int  `json:"version,omitempty"`
 }
@@ -246,7 +320,10 @@ DDL flow on the classic kernel:
 - Refused: more than one column in the column list, partial `WHERE`,
   `GLOBAL`, prefix length, `DESC`, a binary or non-string tokenized column,
   an expression key part, a column named twice, `MULTILINGUAL` parser,
-  and a local temporary table, whose rows never reach TiKV, where the index
+  a tokenized column whose collation has no sort key
+  (`utf8mb4_zh_pinyin_tidb_as_cs`), `MODIFY COLUMN` that changes the
+  tokenized column's collation (drop and re-create the index instead; key
+  columns follow the ordinary rules), and a local temporary table, whose rows never reach TiKV, where the index
   is read (error 1796, as MySQL refuses one on an InnoDB temporary table).
   Every `FULLTEXT` index over one column must be built with the same parser
   and analyzer settings, so a `MATCH` compiles its search string the same
@@ -285,8 +362,8 @@ Consistency checks:
 
 - The mutation checker decodes every index key and compares it to the row
   datum; for this shape it compares the key columns in their encoded form
-  and checks the term by membership: it must be one the row's document
-  analyzes to.
+  and checks the term by membership: it must be the sort key of a token the
+  row's document analyzes to.
 - `ADMIN CHECK TABLE` and `ADMIN CHECK INDEX` use the record-to-index path
   already used for MV indexes (`admin.CheckRecordAndIndex` → `index.Exist`
   per term) and never issue an index lookup against it. A column the row
@@ -309,7 +386,10 @@ table lookup, which handles partitions, batching, memory tracking and limits.
    analyzer frozen in the index (`fulltext.CompileBooleanQuery`), and
    `Query.OpenPostings` builds a tree of streams mirroring the query tree:
    terms read posting lists, phrases align positions, groups intersect,
-   union and subtract, prefixes collect every term under them.
+   union and subtract, prefixes collect every term under them. Terms and
+   prefixes are looked up by their sort keys under the frozen collation; a
+   required stopword is a stream with no postings, and a phrase holding a
+   stopword reads its indexed words (see "Terms and collations").
    Intersections leapfrog: in an AND, a phrase or a `-term`, the stream with
    the fewest postings sets the pace and the others seek to the handles it
    proposes, so `+rare +common` reads about as many entries of the common
@@ -318,8 +398,9 @@ table lookup, which handles partitions, batching, memory tracking and limits.
    `[prefix+keyvalues+term, next)` at the statement's read TS, decoding the
    handle from the key and positions from the value; the key-column values
    the plan pinned are encoded once and prefix every term. A prefix term
-   scans from the prefix and stops at the first term outside it; terms are
-   stored in byte order under the key values, so the range is contiguous. The snapshot comes from the executor builder like
+   scans from the prefix's sort key and stops at the first term outside it;
+   terms are stored in sort-key order under the key values, so the range is
+   contiguous. The snapshot comes from the executor builder like
    point get's, so isolation, stale read and replica read behave normally.
    A seek reads forward only within the batch of `PostingScanBatch` (256)
    entries the client-go scanner has already fetched. Once that batch is used
@@ -549,6 +630,8 @@ structure and is what MySQL's InnoDB FTS does too.
 | Entries under DML, backfill, partitions, admin check both directions, recover | `TestFullTextIndexBuiltInTiKVEntries` (`pkg/ddl`) |
 | Admin check of rows written before an instant `ADD COLUMN` | `TestFullTextIndexAdminCheckAddedColumn` (`pkg/ddl`) |
 | Value layout inert to existing decoders | `TestTiKVFullTextIndexValueIsInertToOtherDecoders` (`pkg/tablecodec`) |
+| Terms are sort keys: `_bin` case-sensitive, `_ci`/`_ai_ci` equal tokens share an entry, prefix ranges hold every pattern match, collation refusals | `TestFullTextIndexKVGeneration`, `TestFullTextIndexBuiltInTiKVRefusals`, `TestFullTextIndexMatchAgainst*` under several collations |
+| Prefix sort-key range contains every token the collation's pattern matches; `Compare` agrees with sort-key equality (randomized, every collation with a sort key) | new test in `pkg/expression/fulltext` |
 | Generator and mutation-checker membership | `TestFullTextIndexKVGeneration`, `TestFullTextIndexMutationCheck` (`pkg/table/tables`) |
 | Engine equals per-document matcher over random corpora and queries, with and without seekable cursors | `TestOpenPostingsAgreesWithScan` and siblings (`pkg/expression/fulltext`) |
 | Seeks bound the entries read; prefix memory charged and released | `TestOpenPostingsSeeksPastCommonTerms`, `TestOpenPostingsChargesPrefixMemory` (`pkg/expression/fulltext`) |
@@ -667,6 +750,17 @@ structure and is what MySQL's InnoDB FTS does too.
   tokenized columns. **Key columns by type** (string columns tokenized, the
   rest key columns) was rejected too: a string tenant identifier would be
   tokenized.
+- **Terms as text instead of sort keys.**
+  - Lowercased text, as earlier drafts stored: wrong for every collation
+    that is not plain case folding. A `_bin` column would match across case,
+    and an accent-insensitive one would miss `café` for `cafe`. The residual
+    `MATCH` corrects the first (extra rows) but not the second (missed rows).
+  - The text as written, with the query expanded into every spelling the
+    collation calls equal: the set of spellings is unbounded under the UCA
+    collations.
+  - The text as written, compared under the collation by a scan of the
+    term range: every lookup becomes a scan of all terms. Rejected.
+  - Sort keys lose the text, which nothing on the read path needs.
 - **Document length for scoring kept elsewhere than in every entry.**
   - One extra posting list per index under a reserved term, holding one
     entry per row with its length, read in handle order alongside the term
