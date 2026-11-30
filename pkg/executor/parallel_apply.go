@@ -57,6 +57,20 @@ type applyOuterChunk struct {
 	memTracker *memory.Tracker
 }
 
+func newApplyOuterChunk(chk *chunk.Chunk, memTracker *memory.Tracker) *applyOuterChunk {
+	c := &applyOuterChunk{memUsage: chk.MemoryUsage(), memTracker: memTracker}
+	c.refs.Store(1) // The producer owns the initial reference.
+	return c
+}
+
+func (c *applyOuterChunk) chargeMemory() {
+	c.memTracker.Consume(c.memUsage)
+}
+
+func (c *applyOuterChunk) retain() {
+	c.refs.Add(1)
+}
+
 func (c *applyOuterChunk) release() {
 	if c.refs.Add(-1) == 0 {
 		c.memTracker.Consume(-c.memUsage)
@@ -345,11 +359,10 @@ func (e *ParallelNestedLoopApplyExec) outerWorker(ctx context.Context) {
 			close(e.outerRowCh)
 			return
 		}
-		chunkRef = &applyOuterChunk{memUsage: chk.MemoryUsage(), memTracker: e.outerMemTracker}
-		// Keep the producer's reference until all rows are dispatched. Install
-		// cleanup before Consume, which can panic when the memory quota is hit.
-		chunkRef.refs.Store(1)
-		e.outerMemTracker.Consume(chunkRef.memUsage)
+		chunkRef = newApplyOuterChunk(chk, e.outerMemTracker)
+		// The producer's reference is now visible to deferred cleanup. Charge
+		// after assignment because Consume can panic when the quota is hit.
+		chunkRef.chargeMemory()
 		outerIter := chunk.NewIterator4Chunk(chk)
 		selected, err = expression.VectorizedFilter(e.Ctx().GetExprCtx().GetEvalCtx(), e.Ctx().GetSessionVars().EnableVectorizedExpression, e.outerFilter, outerIter, selected)
 		if err != nil {
@@ -370,7 +383,7 @@ func (e *ParallelNestedLoopApplyExec) outerWorker(ctx context.Context) {
 			row := chk.GetRow(i)
 			or := outerRow{row: row, selected: selected[i], seq: seq, chunkRef: chunkRef}
 			seq++
-			chunkRef.refs.Add(1)
+			chunkRef.retain()
 			select {
 			case e.outerRowCh <- or:
 			case <-e.exit:
