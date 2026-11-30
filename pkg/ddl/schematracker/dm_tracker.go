@@ -1182,7 +1182,7 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 				case ast.TableOptionAffinity:
 					affinity, affinityErr := model.NewTableAffinityInfoWithLevel(opt.StrValue)
 					if affinityErr != nil {
-						return dbterror.ErrInvalidTableAffinity.GenWithStackByArgs("level")
+						return dbterror.ErrInvalidTableAffinity.GenWithStackByArgs("'" + opt.StrValue + "'")
 					}
 					tblInfo, err = d.TableClonedByName(ident.Schema, ident.Name)
 					if err != nil {

@@ -652,6 +652,17 @@ func TestImmutableTableInfo(t *testing.T) {
 		require.Equal(t, want, assigned.Affinity)
 		require.Nil(t, original.Affinity)
 
+		beforeRejected := assigned.Clone()
+		stmt, err := parser.New().ParseOneStmt(
+			"ALTER TABLE test.affinity_test ADD COLUMN discarded INT, AFFINITY = 'none', AFFINITY = 'TaBlE-ish'", "", "",
+		)
+		require.NoError(t, err)
+		err = tracker.AlterTable(context.Background(), mock.NewContext(), stmt.(*ast.AlterTableStmt))
+		require.ErrorIs(t, err, dbterror.ErrInvalidTableAffinity)
+		require.Equal(t, beforeRejected, mustTableByName(t, tracker, "test", "affinity_test"))
+		require.Equal(t, beforeRejected, assigned)
+		require.ErrorContains(t, err, "Invalid AFFINITY 'TaBlE-ish'")
+
 		execAlter(t, tracker, "ALTER TABLE test.affinity_test AFFINITY = 'none'")
 		cleared := mustTableByName(t, tracker, "test", "affinity_test")
 		require.Nil(t, cleared.Affinity)
