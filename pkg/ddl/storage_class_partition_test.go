@@ -344,4 +344,20 @@ partition p0 values in (1, 2), partition p1 values in (3, 4))`)
 	require.Equal(t, map[string]string{"p0": std, "p1": ia}, tiers(listTable,
 		&model.StorageClassDef{Tier: ia, ValuesIn: []string{"2", "4"}},
 		&model.StorageClassDef{Tier: std, NamesIn: []string{"p0"}}))
+
+	// An invalid less_than is rejected even when no partition reaches its rule.
+	invalid := "abc"
+	oneRange := buildStorageClassTableInfo(t, ctx, `create table t (id int) partition by range (id) (partition p0 values less than (100))`)
+	err := BuildStorageClassForPartitions(oneRange.Partition.Definitions, oneRange, &model.StorageClassSettings{Defs: []*model.StorageClassDef{
+		{Tier: ia, LessThan: &invalid}, {Tier: std, NamesIn: []string{"p0"}}}})
+	require.ErrorContains(t, err, "invalid 'less_than' value")
+	dateTable := buildStorageClassTableInfo(t, ctx, `create table t (d date) partition by range columns (d) (partition p0 values less than ('2020-01-01'))`)
+	err = BuildStorageClassForPartitions(dateTable.Partition.Definitions, dateTable, &model.StorageClassSettings{Defs: []*model.StorageClassDef{
+		{Tier: std, NamesIn: []string{"p0"}}, {Tier: ia, LessThan: &invalid}}})
+	require.ErrorContains(t, err, "invalid 'less_than' value")
+	// DEFAULT is a plain string on a string RANGE COLUMNS key.
+	defaultValue := "DEFAULT"
+	stringTable := buildStorageClassTableInfo(t, ctx, `create table t (c varchar(20)) partition by range columns (c) (
+partition p0 values less than ('A'), partition p1 values less than ('Z'))`)
+	require.Equal(t, map[string]string{"p0": ia, "p1": std}, tiers(stringTable, &model.StorageClassDef{Tier: ia, LessThan: &defaultValue}))
 }

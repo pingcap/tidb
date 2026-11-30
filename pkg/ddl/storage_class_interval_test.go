@@ -329,6 +329,13 @@ partition p3 values less than ('2026-03-01'))`)
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Now())
 	require.NoError(t, err)
 	require.False(t, changes.hasInterval)
+
+	// A rule an older version stored with an invalid value that no partition
+	// reaches does not fail the recalculation; DDL rejects it.
+	tbInfo.EngineAttribute = `{"storage_class":[{"tier":"STANDARD","names_in":["p1","p2","p3"]},{"tier":"IA","less_than":"abc"},{"tier":"IA","less_than":"INTERVAL 1 MONTH"}]}`
+	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Now())
+	require.NoError(t, err)
+	require.True(t, changes.hasInterval)
 }
 
 func mustStorageClassSettings(t *testing.T, storageClass string) *model.StorageClassSettings {

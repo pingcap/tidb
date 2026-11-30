@@ -1021,13 +1021,14 @@ var defaultSysVars = []*SysVar{
 			if original, err := time.ParseDuration(originalValue); err == nil && original < 0 {
 				return normalizedValue, ErrWrongValueForVar.GenWithStackByArgs(vardef.TiDBStorageClassIntervalRecalcPeriod, originalValue)
 			}
+			const minPeriod = 10 * time.Minute
 			period, err := time.ParseDuration(normalizedValue)
 			if err != nil {
 				return normalizedValue, err
 			}
-			if period > 0 && period < 10*time.Minute {
+			if period > 0 && period < minPeriod {
 				vars.StmtCtx.AppendWarning(ErrTruncatedWrongValue.FastGenByArgs(vardef.TiDBStorageClassIntervalRecalcPeriod, originalValue))
-				return (10 * time.Minute).String(), nil
+				return minPeriod.String(), nil
 			}
 			return normalizedValue, nil
 		},

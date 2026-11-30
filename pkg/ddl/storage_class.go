@@ -400,6 +400,20 @@ func BuildStorageClassForPartitions(
 	if err != nil {
 		return err
 	}
+	// Parse every literal less_than, even one that no partition reaches, such as
+	// when names_in names every partition. Only DDL checks this: background
+	// recalculation must not start failing on a rule an older version stored.
+	for _, def := range settings.Defs {
+		if def.LessThan == nil {
+			continue
+		}
+		if _, isInterval, _ := parseStorageClassInterval(*def.LessThan); isInterval {
+			continue
+		}
+		if err := checkStorageClassLessThanValue(tbInfo, *def.LessThan); err != nil {
+			return err
+		}
+	}
 	for i := range partitions {
 		part := &partitions[i]
 		def, err := evaluator.matchingDef(part)
@@ -536,6 +550,23 @@ func checkStorageClassPartitionScope(tbInfo *model.TableInfo, partitions []model
 		}
 	}
 	return nil
+}
+
+// checkStorageClassLessThanValue checks that a 'less_than' value can be compared
+// with the RANGE partition key of tbInfo.
+func checkStorageClassLessThanValue(tbInfo *model.TableInfo, lessThan string) error {
+	// Compare lessThan with 0 on an integer key, or with itself on a RANGE COLUMNS
+	// key quoted the way matching quotes it, so that a parse error can only come
+	// from lessThan.
+	left := "0"
+	if len(tbInfo.Partition.Columns) > 0 {
+		left = lessThan
+		if !isSingleQuotedPartitionValue(left) && !strings.EqualFold(left, partitionMaxValue) {
+			left = driver.WrapInSingleQuotes(left)
+		}
+	}
+	_, err := compareRangePartitionValues(tbInfo, left, lessThan)
+	return err
 }
 
 func isPartitionMatchNamesIn(part *model.PartitionDefinition, namesIn []string) bool {
