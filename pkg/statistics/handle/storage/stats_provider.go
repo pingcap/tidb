@@ -23,22 +23,16 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics"
+	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"go.uber.org/zap"
 )
 
-// OnDemandStatsProvider loads physical table statistics on demand from
-// mysql.stats_* system tables and memoizes them for the lifetime of a single
-// SQL compilation or single-shot query execution.
-//
-// Missing statistics and storage load errors are permanently memoized as
-// PseudoTable entries without invalidation or retry, so do not reuse one
-// provider across long-lived or multi-query background loops that expect to
-// observe newly analyzed statistics or recover from transient storage errors.
-type OnDemandStatsProvider struct {
+// onDemandStatsProvider loads physical table stats on demand from mysql.stats_*
+// and caches them (including pseudo fallbacks) for a single-shot scope.
+type onDemandStatsProvider struct {
 	ctx      context.Context
 	sessPool util.DestroyableSessionPool
 
@@ -46,26 +40,21 @@ type OnDemandStatsProvider struct {
 	cache map[int64]*statistics.Table
 }
 
-// NewOnDemandStatsProvider creates a scoped on-demand stats provider backed by
-// sessPool and bound to ctx for cancellation propagation.
+// NewOnDemandStatsProvider returns a scoped on-demand stats provider.
 func NewOnDemandStatsProvider(
 	ctx context.Context,
 	sessPool util.DestroyableSessionPool,
-) *OnDemandStatsProvider {
-	return &OnDemandStatsProvider{
+) statstypes.PhysicalTableStatsGetter {
+	return &onDemandStatsProvider{
 		ctx:      ctx,
 		sessPool: sessPool,
 		cache:    make(map[int64]*statistics.Table),
 	}
 }
 
-// GetPhysicalTableStats returns cached statistics for physicalTableID, loading
-// them on demand from mysql.stats_* on a miss and falling back to pseudo stats
-// when unavailable, canceled, or on error. Missing and failed loads are
-// memoized as pseudo stats for the provider's lifetime.
-func (p *OnDemandStatsProvider) GetPhysicalTableStats(physicalTableID int64, tblInfo *model.TableInfo) *statistics.Table {
-	// Never query mysql.stats_* for reserved/system tables to avoid recursive
-	// stats lookups when loading mysql.stats_* itself.
+// GetPhysicalTableStats implements statstypes.PhysicalTableStatsGetter.
+func (p *onDemandStatsProvider) GetPhysicalTableStats(physicalTableID int64, tblInfo *model.TableInfo) *statistics.Table {
+	// Skip system/reserved tables to avoid recursive stats queries.
 	if metadef.IsReservedID(physicalTableID) || p.ctx.Err() != nil {
 		return newPseudoPhysicalTable(physicalTableID, tblInfo)
 	}
@@ -97,7 +86,7 @@ func newPseudoPhysicalTable(physicalTableID int64, tblInfo *model.TableInfo) *st
 	return tbl
 }
 
-func (p *OnDemandStatsProvider) loadFromStorage(
+func (p *onDemandStatsProvider) loadFromStorage(
 	physicalTableID int64,
 	tblInfo *model.TableInfo,
 ) (_ *statistics.Table, err error) {
@@ -106,28 +95,21 @@ func (p *OnDemandStatsProvider) loadFromStorage(
 		return nil, err
 	}
 	auxSCtx := res.(sessionctx.Context)
-	execCtx := kv.WithInternalSourceType(p.ctx, kv.InternalTxnStatsForegroundPriority)
-	stop := context.AfterFunc(p.ctx, func() {
-		auxSCtx.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
-	})
-	completed := false
 	defer func() {
-		stop()
 		auxSCtx.RollbackTxn(statsutil.StatsCtx)
-		if !completed || err != nil || p.ctx.Err() != nil {
+		if err == nil {
+			p.sessPool.Put(res)
+		} else {
 			p.sessPool.Destroy(res)
-			return
 		}
-		p.sessPool.Put(res)
 	}()
 
+	execCtx := kv.WithInternalSourceType(p.ctx, kv.InternalTxnStatsForegroundPriority)
 	if _, _, err = statsutil.ExecRowsWithCtx(execCtx, auxSCtx, "BEGIN"); err != nil {
 		return nil, err
 	}
 
-	// Read version and snapshot inside the same snapshot transaction so tables
-	// analyzed under PREDICATE column mode without column/index histograms still
-	// report IsAnalyzed() == true (matching StatsCache.Update).
+	// Fetch version/snapshot in the same txn so tables without histograms still report IsAnalyzed().
 	metaRows, _, err := statsutil.ExecRowsWithCtx(
 		execCtx, auxSCtx,
 		"select version, snapshot from mysql.stats_meta where table_id = %?",
@@ -137,20 +119,14 @@ func (p *OnDemandStatsProvider) loadFromStorage(
 		return nil, err
 	}
 	if len(metaRows) == 0 {
-		completed = true
 		return nil, nil
 	}
 	version := metaRows[0].GetUint64(0)
 	snapshot := metaRows[0].GetUint64(1)
 
-	// loadAll=false with lease=0 loads full column/index histograms, TopN, and
-	// CMSketch in one shot while skipping mysql.stats_fm_sketch (which is only
-	// needed when merging partition stats during ANALYZE).
+	// loadAll=false with lease=0 loads histograms/TopN/CMSketch while skipping stats_fm_sketch.
 	tbl, err := TableStatsFromStorage(auxSCtx, 0, tblInfo, physicalTableID, false, 0, nil)
 	if err != nil {
-		return nil, err
-	}
-	if err = p.ctx.Err(); err != nil {
 		return nil, err
 	}
 	if tbl != nil {
@@ -159,6 +135,5 @@ func (p *OnDemandStatsProvider) loadFromStorage(
 			tbl.LastAnalyzeVersion = snapshot
 		}
 	}
-	completed = true
 	return tbl, nil
 }

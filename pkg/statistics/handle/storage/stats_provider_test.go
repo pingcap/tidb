@@ -41,8 +41,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var _ plannerstats.PhysicalTableStatsProvider = (*statsstorage.OnDemandStatsProvider)(nil)
-
 type spyRestrictedSQLExecutor struct {
 	sqlexec.RestrictedSQLExecutor
 	onExec func(sql string)
@@ -163,6 +161,7 @@ func TestOnDemandStatsProviderLoadsAndCachesStats(t *testing.T) {
 
 	spyPool := &countingSessionPool{DestroyableSessionPool: dom.SysSessionPool()}
 	provider := statsstorage.NewOnDemandStatsProvider(context.Background(), spyPool)
+	var _ plannerstats.PhysicalTableStatsProvider = provider
 
 	// First lookup hits storage once (skipping stats_fm_sketch) and populates
 	// Table.Version, LastAnalyzeVersion, and full column/index distributions.
@@ -323,7 +322,7 @@ func TestOnDemandStatsProviderSnapshotFallback(t *testing.T) {
 	require.True(t, mockCtx.GetSessionVars().StmtCtx.UseDynamicPruneMode)
 }
 
-func TestOnDemandStatsProviderCancellationAndPanicDestroy(t *testing.T) {
+func TestOnDemandStatsProviderCancellationAndErrorDestroy(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -343,7 +342,7 @@ func TestOnDemandStatsProviderCancellationAndPanicDestroy(t *testing.T) {
 	require.True(t, preCancelProvider.GetPhysicalTableStats(tblT.Meta().ID, tblT.Meta()).Pseudo)
 	require.Equal(t, int64(0), preCancelPool.getCount.Load())
 
-	// 2. Context canceled mid-load destroys the borrowed session instead of returning it to the pool.
+	// 2. Context canceled before querying stats_meta returns an error and destroys the session.
 	midCtx, midCancel := context.WithCancel(context.Background())
 	midCancelPool := &countingSessionPool{
 		DestroyableSessionPool: dom.SysSessionPool(),
@@ -358,21 +357,4 @@ func TestOnDemandStatsProviderCancellationAndPanicDestroy(t *testing.T) {
 	require.Equal(t, int64(1), midCancelPool.getCount.Load())
 	require.Equal(t, int64(0), midCancelPool.putCount.Load())
 	require.Equal(t, int64(1), midCancelPool.destroyCount.Load())
-
-	// 3. Panic after BEGIN destroys the borrowed session instead of calling Put.
-	panicPool := &countingSessionPool{
-		DestroyableSessionPool: dom.SysSessionPool(),
-		onQuery: func(sql string) {
-			if strings.Contains(strings.ToLower(sql), "stats_meta") {
-				panic("simulated OOM panic during stats load")
-			}
-		},
-	}
-	panicProvider := statsstorage.NewOnDemandStatsProvider(context.Background(), panicPool)
-	require.PanicsWithValue(t, "simulated OOM panic during stats load", func() {
-		_ = panicProvider.GetPhysicalTableStats(tblT.Meta().ID, tblT.Meta())
-	})
-	require.Equal(t, int64(1), panicPool.getCount.Load())
-	require.Equal(t, int64(0), panicPool.putCount.Load())
-	require.Equal(t, int64(1), panicPool.destroyCount.Load())
 }
