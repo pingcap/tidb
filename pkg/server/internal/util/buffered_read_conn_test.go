@@ -26,6 +26,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +53,17 @@ func newTCPConnPair(t *testing.T) (client, server net.Conn) {
 		_ = server.Close()
 	})
 	return client, server
+}
+
+func TestBufferedReadConnFieldAlignment(t *testing.T) {
+	// Keep each connection in the 80-byte allocation class and stop scanning
+	// connReadLoop for pointers after its first 64 bytes.
+	t.Run("connection size", func(t *testing.T) {
+		require.Equal(t, uintptr(80), unsafe.Sizeof(BufferedReadConn{}))
+	})
+	t.Run("read loop pointer data", func(t *testing.T) {
+		require.Equal(t, uintptr(64), unsafe.Offsetof(connReadLoop{}.pending)+unsafe.Sizeof(uintptr(0)))
+	})
 }
 
 func TestBufferedReadConnIsAlive(t *testing.T) {

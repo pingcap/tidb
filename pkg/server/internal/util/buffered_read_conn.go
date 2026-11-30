@@ -34,21 +34,21 @@ type BufferedReadConn struct {
 	net.Conn
 	rb              *bufio.Reader
 	readLoop        atomic.Pointer[connReadLoop]
-	readLoopMu      sync.Mutex // Protects read-loop startup against Close.
-	readLoopWG      tidbutil.WaitGroupWrapper
-	closed          bool // Protected by readLoopMu.
 	readInterruptCh chan struct{}
+	readLoopWG      tidbutil.WaitGroupWrapper
 	interruptOnce   sync.Once
+	readLoopMu      sync.Mutex // Protects read-loop startup against Close.
+	closed          bool       // Protected by readLoopMu.
 }
 
 type connReadLoop struct {
+	deadline  time.Time
+	err       error // Written before chunks closes; read only after it closes.
 	chunks    chan []byte
-	pending   []byte // Only the packet handler reads from the loop.
 	done      chan struct{}
+	pending   []byte // Only the packet handler reads from the loop.
 	closeOnce sync.Once
 	alive     atomic.Bool
-	err       error // Written before chunks closes; read only after it closes.
-	deadline  time.Time
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
