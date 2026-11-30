@@ -177,7 +177,7 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 
   Nothing blocks the syntax during a rolling upgrade, because the feature is announced only after the upgrade finishes. **Users should only use it after all TiDB nodes are upgraded.**
 - **Downgrade.** An older version cannot evaluate interval rules when it runs partition DDL. Before downgrade:
-  1. Set the period to zero.
+  1. Set the period to zero, and do not change it again until the downgrade finishes. If it was changed in the last five minutes, wait five minutes first: other TiDB nodes apply a global variable change through the sysvar cache, normally within seconds and at most after its 30-second rebuild, so the owner then acts on the value you see.
   2. Wait until, on the current DDL owner, the latest of the lines `storage class interval recalculation round started` and `storage class interval recalculation disabled` is the disabled one. Every round logs its start and then reads the period again, doing nothing if it is zero, and the owner checks the period every minute and logs `disabled` when it sees zero, after any running round finishes; a new owner logs it when it starts. So this state means no round is running and none will start while the period stays zero.
   3. Wait until all submitted jobs finish, as `ADMIN SHOW DDL JOBS` shows.
   4. Replace interval rules with literal rules that keep the wanted tiers. Do not remove the whole storage class setting from `ENGINE_ATTRIBUTE` instead; that moves partitions back to Standard.
