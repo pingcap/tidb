@@ -77,8 +77,13 @@ Rolling back the DDL transaction does not undo changes a step has made in PD.
 Affinity groups follow two rules:
 
 - Groups that the new metadata replaces stay until the job commits as done.
-  TRUNCATE TABLE and ALTER TABLE ... AFFINITY delete the old groups in the
-  done-job branch of `transitOneJobStep`.
+  `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
+  `transitOneJobStep`. `DROP TABLE` (including materialized views and logs),
+  `DROP DATABASE`, `TRUNCATE TABLE`, `TRUNCATE PARTITION`, and materialized view
+  out-of-place cutover record retired group IDs in `OldAffinityGroupIDs` on the
+  finished job arguments (bounded by job entry size) so they survive the GC
+  window, and `GCWorker.doGCAffinityGroups` deletes persisted IDs in PD after
+  the GC safe point.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It
