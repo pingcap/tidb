@@ -1,7 +1,7 @@
 # Interval Selectors for Partition Storage Classes
 
 - Author(s): [Weiyang Huang](https://github.com/hhwyt)
-- Discussion PR: https://github.com/pingcap/tidb/pull/XXX
+- Discussion PR: https://github.com/pingcap/tidb/pull/73918
 - Tracking Issue: https://github.com/pingcap/tidb/issues/69625
 - Implementation PR: https://github.com/pingcap/tidb/pull/73235
 
