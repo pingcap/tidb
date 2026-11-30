@@ -98,53 +98,25 @@ func TestCreateAffinityGroupsIfNotExistsUseSkipExistCheck(t *testing.T) {
 	client.AssertNotCalled(t, "GetAffinityGroups", mock.Anything, mock.Anything)
 }
 
-func testCreateGroupsIfNotExistsRechecksSingleGroupConflict(t *testing.T) {
-	ctx := context.Background()
+func TestCreateGroupsIfNotExistsReturnsConflictWithoutRetry(t *testing.T) {
+	ctx := t.Context()
+	client := &mockPDClient{}
+	prevManager, prevClient := manager, pdClient
+	InitManager(client)
+	t.Cleanup(func() {
+		manager, pdClient = prevManager, prevClient
+	})
+
 	conflict := pdStatusErr(http.StatusConflict)
 	groups := map[string][]pdhttp.AffinityGroupKeyRange{
 		"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
 	}
-	for _, tc := range []struct {
-		name       string
-		rangeCount int
-		attempts   int
-	}{
-		{"positive range count", 1, 1},
-		{"zero range count", 0, maxRetryTimes + 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &mockPDClient{}
-			InitManager(client)
-			t.Cleanup(func() { InitManager(nil) })
-			state := affinityGroupState("g1")
-			state.RangeCount = tc.rangeCount
-			states := map[string]*pdhttp.AffinityGroupState{"g1": state}
-			ids := []string{"g1"}
-			var calls []*mock.Call
-			for range tc.attempts {
-				calls = append(calls,
-					client.On("CreateAffinityGroups", ctx, groups, 1).Return(nil, conflict).Once(),
-					client.On("GetAffinityGroups", ctx, ids).Return(states, nil).Once(),
-				)
-				if tc.rangeCount > 0 {
-					continue
-				}
-				calls = append(calls,
-					client.On("CreateAffinityGroups", ctx, groups, 0).Return(nil, conflict).Once(),
-					client.On("GetAffinityGroups", ctx, ids).Return(states, nil).Once(),
-				)
-			}
-			mock.InOrder(calls...)
+	// PD skips existing groups, so a conflict from this request is returned as-is.
+	client.On("CreateAffinityGroups", ctx, groups, 1).Return(nil, conflict).Once()
 
-			err := CreateGroupsIfNotExists(ctx, groups)
-			if tc.rangeCount > 0 {
-				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, conflict)
-			}
-			client.AssertExpectations(t)
-		})
-	}
+	require.ErrorIs(t, CreateGroupsIfNotExists(ctx, groups), conflict)
+	client.AssertExpectations(t)
+	client.AssertNotCalled(t, "GetAffinityGroups", mock.Anything, mock.Anything)
 }
 
 func TestCreateAffinityGroupsIfNotExistsReturnsPDRequestErrors(t *testing.T) {
