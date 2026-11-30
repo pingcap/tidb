@@ -198,6 +198,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - R1 keeps the externally driven wait (`prepare_backoff` /
   `finish_backoff`) until R3 gives the backoffer the statement's ctx.
 
+- 2026-11-30: B2.3 waits for R3. `TikvStore`'s runtime is process-global
+  (`store_runtime()`, the stand-in for Go's scheduler), so the move is mostly
+  placement (54 files) and touches the same copr / txn callers R3 rewrites;
+  C fixes behavior (commit error codes and texts) and goes first.
+
 ## Outcomes & Retrospective
 
 (at completion)
