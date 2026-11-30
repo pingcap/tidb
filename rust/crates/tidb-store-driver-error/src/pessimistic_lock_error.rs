@@ -139,19 +139,18 @@ impl PessimisticStatementRetry {
     }
 }
 
-/// What the session does with a lock error (`tikvTxn.LockKeys`' error,
+/// What the statement does with a lock error (`tikvTxn.LockKeys`' error,
 /// `extractKeyErr` applied): Go `handlePessimisticLockError` and the
-/// provider's `handleAfterPessimisticLockError` retry the statement for a
-/// write conflict or a retryable deadlock; the Rust session also ends the
-/// transaction for an error that is not one of the statement-scoped ones.
+/// provider's `handleAfterPessimisticLockError` retry it for a write conflict
+/// or a retryable deadlock; any other error fails it. Whether the
+/// transaction also rolls back is the session's (`shouldRollbackTxnOnError`),
+/// from the statement's final error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockErrorAction {
     /// Retry the statement under a newer `for_update_ts`.
     RetryStatement,
-    /// Fail the statement; the transaction stays.
+    /// Fail the statement.
     StatementError,
-    /// Fail the statement and end the transaction.
-    TransactionError,
 }
 
 /// The deadlock along a lock error's chain (Go
@@ -164,28 +163,11 @@ pub fn lock_error_deadlock<'a>(error: &'a (dyn std::error::Error + 'static)) -> 
 /// [`LockErrorAction`] of a lock error.
 #[must_use]
 pub fn lock_error_action(error: &(dyn std::error::Error + 'static)) -> LockErrorAction {
-    if let Some(deadlock) = lock_error_deadlock(error) {
-        return if deadlock.is_retryable {
-            LockErrorAction::RetryStatement
-        } else {
-            LockErrorAction::StatementError
-        };
-    }
-    if tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error)) {
-        return LockErrorAction::RetryStatement;
-    }
-    let statement_scoped = [
-        &*tidb_kv::ERR_KEY_EXISTS,
-        &*tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET,
-        &*tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT,
-    ]
-    .iter()
-    .any(|scoped| scoped.equal(Some(error)))
-        || crate::driver_error::is_killed_error(error);
-    if statement_scoped {
-        LockErrorAction::StatementError
+    let retryable_deadlock = lock_error_deadlock(error).is_some_and(|deadlock| deadlock.is_retryable);
+    if retryable_deadlock || tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error)) {
+        LockErrorAction::RetryStatement
     } else {
-        LockErrorAction::TransactionError
+        LockErrorAction::StatementError
     }
 }
 
@@ -325,9 +307,8 @@ mod tests {
     }
 
     /// Go `handlePessimisticLockError` / `handleAfterPessimisticLockError`:
-    /// a write conflict and a retryable deadlock retry the statement; a
-    /// non-retryable deadlock, a duplicate, the lock-wait errors and a killed
-    /// query fail only the statement; anything else ends the transaction.
+    /// a write conflict and a retryable deadlock retry the statement; any
+    /// other error fails it.
     #[test]
     fn lock_errors_take_gos_action() {
         use super::{lock_error_action, lock_error_to_sql_error, LockErrorAction};
@@ -354,13 +335,14 @@ mod tests {
             panic!("a killer signal converts");
         };
         assert_eq!(action(&killed), LockErrorAction::StatementError);
+        // Anything else fails the statement.
         let region = tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE.clone();
-        assert_eq!(action(&region), LockErrorAction::TransactionError);
+        assert_eq!(action(&region), LockErrorAction::StatementError);
     }
 
     /// Go `session.handleAssertionFailure`'s `ErrAssertionFailed`, the
     /// commit's and the lock path's alike, whatever the direction; on the
-    /// lock path it ends the transaction.
+    /// lock path it fails the statement only.
     #[test]
     fn assertion_failure_keeps_its_sql_identity_in_every_direction() {
         for (assertion, direction) in [(0, "None"), (1, "Exist"), (2, "NotExist"), (99, "99")] {
@@ -384,12 +366,12 @@ mod tests {
                 assertion_failed: failed,
             });
             assert_eq!(lock_error_to_sql_error(&lock).message, expected);
-            assert_eq!(lock_error_action(&lock), LockErrorAction::TransactionError);
+            assert_eq!(lock_error_action(&lock), LockErrorAction::StatementError);
         }
     }
 
-    /// Go `extractKeyErr`'s `ErrSharedLockLost` keeps `tikv:9015` and ends
-    /// the transaction; an untyped failure is 1105 with its own text.
+    /// Go `extractKeyErr`'s `ErrSharedLockLost` keeps `tikv:9015`; an untyped
+    /// failure is 1105 with its own text.
     #[test]
     fn transaction_ending_lock_errors_keep_their_identity() {
         let lost = tidb_kv::ERR_SHARED_LOCK_LOST.fast_gen_by_args(&[101_u64.into(), "6B6579".into()]);
@@ -400,7 +382,7 @@ mod tests {
             error.message,
             "Shared lock was lost during lock upgrade; transaction cannot continue, txnStartTS=101, key=6B6579"
         );
-        assert_eq!(lock_error_action(&lost), LockErrorAction::TransactionError);
+        assert_eq!(lock_error_action(&lost), LockErrorAction::StatementError);
 
         let region = go_error_to_sql_error(&tikv_client::Error::StringError("epoch not match".to_owned()));
         assert_eq!(region.code, 1105);

@@ -257,10 +257,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   publish, mysql_bootstrap jobs, cluster_table_storage (2), meta_txn,
   autoid (1), sequence (3), conflictedkv deleter; mocks in tidb-kv tests,
   ddl-session tests, conflictedkv tests, tidb-autoid's scripted store.
-- [ ] Held (from R2g-1): Go's `handlePessimisticLockError` only fails the
-  statement for a non-retryable lock error; Rust ends the transaction for
-  one outside the statement-scoped set. Check Go's session for each such
-  error (shared lock lost, assertion, region / PD) before changing it.
+- [x] (2026-11-30) The held lock-error difference, settled from Go: a
+  lock error only retries or fails the statement
+  (`handlePessimisticLockError`); the transaction rolls back after the
+  statement, from its final error, for `ErrSharedLockLost` or a
+  pessimistic transaction's `ErrDeadlock` (`autoCommitAfterStmt`'s
+  `shouldRollbackTxnOnError`, `pkg/session/tidb.go`), in
+  `with_bound_statement` beside the lazy-uniqueness rollback. Before, Rust
+  ended the transaction for assertion / region / PD lock errors (Go fails
+  only the statement) and kept it after a deadlock (Go rolls it back).
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations.

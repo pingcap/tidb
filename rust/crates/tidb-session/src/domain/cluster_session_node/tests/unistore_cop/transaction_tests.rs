@@ -5599,3 +5599,43 @@ fn test_unchanged_replace_locks_the_physical_row() {
         }
     }
 }
+
+/// Go `autoCommitAfterStmt`'s `shouldRollbackTxnOnError`: a deadlock in a
+/// pessimistic transaction rolls the whole transaction back, so the victim's
+/// earlier write and lock go and the other transaction proceeds.
+#[test]
+fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
+    let (stack, _users) = cop_backed_stack();
+    let factory = &stack.factory;
+    let mut victim = factory.open_session(session_context(1301)).expect("session opens");
+    rows(&mut victim, "CREATE TABLE test.deadlock_rb (id INT PRIMARY KEY, v INT)");
+    rows(&mut victim, "INSERT INTO test.deadlock_rb VALUES (1, 0), (2, 0)");
+    let survivor_result = std::thread::scope(|scope| {
+        let mut survivor = factory.open_session(session_context(1302)).expect("session opens");
+        survivor.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+        rows(&mut survivor, "UPDATE test.deadlock_rb SET v = 1 WHERE id = 1");
+        victim.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+        rows(&mut victim, "UPDATE test.deadlock_rb SET v = 2 WHERE id = 2");
+        let survivor = scope.spawn(move || {
+            // Waits on the victim's lock of row 2.
+            let result = survivor.node_conn().execute_write("UPDATE test.deadlock_rb SET v = 1 WHERE id = 2");
+            let commit = survivor.node_conn().control_transaction("COMMIT");
+            (result.map(|_| ()), commit.map(|_| ()))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Closes the cycle: row 1 is the survivor's.
+        let error = victim
+            .node_conn()
+            .execute_write("UPDATE test.deadlock_rb SET v = 2 WHERE id = 1")
+            .expect_err("the cycle is a deadlock");
+        assert_eq!(error.code, 1213, "{error:?}");
+        assert!(!victim.in_transaction(), "the deadlock rolled the transaction back");
+        survivor.join().unwrap()
+    });
+    survivor_result.0.expect("the survivor's update proceeds once the victim rolled back");
+    survivor_result.1.expect("the survivor commits");
+    assert_eq!(
+        displayed(rows(&mut victim, "SELECT id, v FROM test.deadlock_rb ORDER BY id")),
+        vec![vec!["1", "1"], vec!["2", "1"]]
+    );
+}

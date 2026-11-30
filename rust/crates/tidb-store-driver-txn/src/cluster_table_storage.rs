@@ -286,7 +286,6 @@ fn acquire_statement_locks<S: StoreClient>(
                     LockKeysOutcome::RetryStatement { lock_error: sql_error, newly_locked: Vec::new() }
                 }
                 LockErrorAction::StatementError => LockKeysOutcome::StatementError(sql_error),
-                LockErrorAction::TransactionError => LockKeysOutcome::TransactionError(sql_error),
             }
         }
     }

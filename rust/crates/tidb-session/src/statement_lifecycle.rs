@@ -377,6 +377,20 @@ impl StatementLifecycle<'_> {
                 ))
             });
         }
+        // Go `autoCommitAfterStmt`: inside a transaction,
+        // `shouldRollbackTxnOnError` rolls it back for a lost shared lock or a
+        // pessimistic transaction's deadlock (`RollbackTxn`: the session half,
+        // then the store's).
+        if let Err(error) = &outcome {
+            let pessimistic = self.txn.explicit().is_some_and(|txn| txn.is_pessimistic());
+            if self.txn.explicit().is_some()
+                && self.session.in_transaction()
+                && should_rollback_txn_on_error(error, pessimistic)
+            {
+                self.session.leave_txn_ctx_for_rollback();
+                let _ = self.discard_explicit();
+            }
+        }
         outcome
     }
 
@@ -1157,5 +1171,36 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
             // statement checkpoint cannot outlive that owner.
             self.txn.buffer().reset();
         }
+    }
+}
+
+/// Go `shouldRollbackTxnOnError` (`pkg/session/tidb.go`): `ErrSharedLockLost`,
+/// or `exeerrors.ErrDeadlock` in a pessimistic transaction.
+fn should_rollback_txn_on_error(error: &SqlQueryError, pessimistic: bool) -> bool {
+    error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity())
+        || (pessimistic && error.identity == Some(tidb_exeerrors::ERR_DEADLOCK.identity()))
+}
+
+#[cfg(test)]
+mod should_rollback_txn_on_error_tests {
+    use super::should_rollback_txn_on_error;
+    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+
+    fn error(terror: &tidb_terror::TerrorError) -> SqlQueryError {
+        SqlQueryError::from(tidb_terror::MysqlError::from_terror(terror))
+    }
+
+    /// Go `shouldRollbackTxnOnError`: `ErrSharedLockLost` always;
+    /// `ErrDeadlock` only in a pessimistic transaction; nothing else.
+    #[test]
+    fn rolls_back_for_a_lost_shared_lock_or_a_pessimistic_deadlock() {
+        let lost = error(&tidb_kv::ERR_SHARED_LOCK_LOST.fast_gen_by_args(&[1_u64.into(), "k".into()]));
+        assert!(should_rollback_txn_on_error(&lost, false));
+        assert!(should_rollback_txn_on_error(&lost, true));
+        let deadlock = error(&tidb_exeerrors::ERR_DEADLOCK.gen_with_stack_by_args(&[]));
+        assert!(should_rollback_txn_on_error(&deadlock, true));
+        assert!(!should_rollback_txn_on_error(&deadlock, false));
+        let region = error(&tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE);
+        assert!(!should_rollback_txn_on_error(&region, true));
     }
 }
