@@ -369,6 +369,21 @@ pub fn key_range_slice_mem_usage(ranges: &[KeyRange], capacity: usize) -> i64 {
     i64::try_from(allocation.saturating_add(key_bytes)).unwrap_or(i64::MAX)
 }
 
+
+/// The exclusive end of a prefix scan: the prefix with its last byte below
+/// `0xFF` incremented. An all-`0xFF` prefix has no finite end.
+#[must_use]
+pub fn prefix_scan_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last != 0xFF {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Key, KeyRange};

@@ -34,7 +34,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-use tidb_txnkv::{
+use crate::{
     GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever,
 };
 
@@ -102,11 +102,11 @@ impl fmt::Display for StorageError {
 }
 
 
-impl From<tidb_txnkv::MemStorageError> for StorageError {
-    fn from(error: tidb_txnkv::MemStorageError) -> Self {
+impl From<crate::MemStorageError> for StorageError {
+    fn from(error: crate::MemStorageError) -> Self {
         match error {
-            tidb_txnkv::MemStorageError::NotFound => StorageError::NotFound,
-            tidb_txnkv::MemStorageError::InvalidIterator => StorageError::InvalidIterator,
+            crate::MemStorageError::NotFound => StorageError::NotFound,
+            crate::MemStorageError::InvalidIterator => StorageError::InvalidIterator,
         }
     }
 }
@@ -204,7 +204,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     }
 
     /// Installs immutable statement policy on the native snapshot, where available.
-    fn set_snapshot_read_options(&self, _options: tidb_txnkv::SnapshotReadOptions) {}
+    fn set_snapshot_read_options(&self, _options: crate::SnapshotReadOptions) {}
 
     /// See `ClusterSnapshot::advise_keep_for_update_ts`.
     fn advise_keep_for_update_ts(&self, _check_ts: bool) {}
@@ -298,7 +298,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         &mut self,
         key: Key,
         value: Vec<u8>,
-        _assertion: tidb_txnkv::AssertionOp,
+        _assertion: crate::AssertionOp,
     ) -> Result<(), StorageError> {
         self.set(key, value)
     }
@@ -313,8 +313,8 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         &mut self,
         key: Key,
         value: Vec<u8>,
-        flags: &[tidb_txnkv::FlagsOp],
-        assertion: tidb_txnkv::AssertionOp,
+        flags: &[crate::FlagsOp],
+        assertion: crate::AssertionOp,
     ) -> Result<(), StorageError> {
         let _ = flags;
         self.set_with_assertion(key, value, assertion)
@@ -328,7 +328,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     fn delete_with_assertion(
         &mut self,
         key: Key,
-        _assertion: tidb_txnkv::AssertionOp,
+        _assertion: crate::AssertionOp,
     ) -> Result<(), StorageError> {
         self.delete(key)
     }
@@ -406,7 +406,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     fn lock_keys_for_read(
         &mut self,
         _keys: &[Key],
-        _wait: tidb_txnkv::transaction::LockWaitTime,
+        _wait: crate::transaction::LockWaitTime,
         _only_if_exists: bool,
     ) -> Result<(), StorageError> {
         Ok(())
@@ -427,7 +427,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     fn do_lock_keys(
         &mut self,
         _keys: &[Key],
-        _wait: tidb_txnkv::transaction::LockWaitTime,
+        _wait: crate::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         Ok(())
     }
@@ -466,7 +466,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// Go `kv.Storage.GetClient()`: the coprocessor client this backend's
     /// requests are sent through. `None` for a backend with no coprocessor,
     /// which is the in-process engine.
-    fn client(&self) -> Option<std::sync::Arc<dyn tidb_txnkv::Client>> {
+    fn client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
         None
     }
 
@@ -488,7 +488,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
 
     /// Go `kv.Storage.GetMPPClient()`: the client a TiFlash read's MPP
     /// tasks are dispatched through. `None` for a backend with no TiFlash.
-    fn mpp_client(&self) -> Option<std::sync::Arc<dyn tidb_txnkv::MppClient>> {
+    fn mpp_client(&self) -> Option<std::sync::Arc<dyn crate::MppClient>> {
         None
     }
 
@@ -532,7 +532,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     fn inspect_stage(
         &self,
         _handle: StagingHandle,
-        _inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8]),
+        _inspect: &mut dyn FnMut(&Key, crate::KeyFlags, &[u8]),
     ) {
     }
 
@@ -679,7 +679,7 @@ impl TableStorage for MemTableStorage {
     fn inspect_stage(
         &self,
         handle: StagingHandle,
-        inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8]),
+        inspect: &mut dyn FnMut(&Key, crate::KeyFlags, &[u8]),
     ) {
         if handle.0 == 0 || self.stages.len() < handle.0 {
             return;
@@ -694,7 +694,7 @@ impl TableStorage for MemTableStorage {
             let value = Getter::get(&mut inner, key, GetOptions::default())
                 .map(|entry| entry.value)
                 .unwrap_or_default();
-            inspect(key, tidb_txnkv::KeyFlags::default(), &value);
+            inspect(key, crate::KeyFlags::default(), &value);
         }
     }
 

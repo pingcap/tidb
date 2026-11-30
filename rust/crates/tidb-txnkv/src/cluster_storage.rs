@@ -21,7 +21,7 @@
 
 use std::fmt;
 
-use tidb_txnkv::Key;
+use crate::Key;
 
 use crate::storage::StorageError;
 
@@ -37,11 +37,11 @@ pub type SnapshotPairs = Vec<(Vec<u8>, Vec<u8>)>;
 /// [`StorageError::Retryable`]; anything else is [`StorageError::Backend`].
 pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// Installs immutable statement policy on the native snapshot, where available.
-    fn set_snapshot_read_options(&self, _options: tidb_txnkv::SnapshotReadOptions) {}
+    fn set_snapshot_read_options(&self, _options: crate::SnapshotReadOptions) {}
 
     /// Go `snapshot.SetOption(kv.RequestSourceInternal / RequestSourceType,
     /// ...)`, as `meta.NewReader` labels a metadata snapshot.
-    fn set_request_source(&self, _source: &tidb_txnkv::RequestSource) {}
+    fn set_request_source(&self, _source: &crate::RequestSource) {}
 
     /// Go `AdviseOptimizeWithPlan`'s answer for a pessimistic statement whose
     /// plan needs no fresh for-update timestamp: the statement keeps the
@@ -66,7 +66,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
 
     /// Binds the session's statement ctx values (Go `RUDetails` and
     /// resource-group taggers) to every read this snapshot serves.
-    fn set_statement_kv_context(&self, _context: &tidb_txnkv::StatementKvContextCell) {}
+    fn set_statement_kv_context(&self, _context: &crate::StatementKvContextCell) {}
 
     /// Go `SnapshotRuntimeStats.GetCmdRPCCount` for point and batch-point
     /// commands issued by this snapshot so far.
@@ -80,7 +80,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     fn lock_keys_for_read(
         &self,
         _keys: &[Key],
-        _wait: tidb_txnkv::transaction::LockWaitTime,
+        _wait: crate::transaction::LockWaitTime,
         _only_if_exists: bool,
     ) -> Result<(), StorageError> {
         Ok(())
@@ -91,7 +91,7 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     fn do_lock_keys(
         &self,
         _keys: &[Key],
-        _wait: tidb_txnkv::transaction::LockWaitTime,
+        _wait: crate::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         Ok(())
     }

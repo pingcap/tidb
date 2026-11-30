@@ -20,18 +20,7 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
-pub mod tikv_region_store;
-pub mod lock_waits;
-pub mod tiflash_system_table;
-pub mod kv_errors;
-pub mod key;
-pub mod region_map;
-pub mod mvcc_json;
-pub mod storage;
-pub mod store_type;
-pub mod mpp_query;
-pub mod staged_writes;
-pub mod keys_read;
-pub mod mem_buffer;
-pub mod cluster_storage;
 
+// Go `pkg/kv` now lives in `tidb-txnkv`, which takes this crate's name next
+// (ExecPlan B2); until then these paths re-export it.
+pub use tidb_txnkv::{tikv_region_store, lock_waits, tiflash_system_table, kv_errors, region_map, mvcc_json, storage, store_type, mpp_query, staged_writes, keys_read, mem_buffer, cluster_storage, key};

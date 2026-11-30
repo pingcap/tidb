@@ -33,7 +33,7 @@ use tikv_client::tikv::KvStore;
 use tikv_client::transaction::range_task::{RangeTaskHandler, Runner, TaskStat};
 
 use crate::region_map::{RegionMeta, RegionStore};
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use crate::driver::tikv_store::TikvStore;
 
 /// Go `helper.MaxBackoffTimeoutForMvccGet`.
 const MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET: u64 = 5000;

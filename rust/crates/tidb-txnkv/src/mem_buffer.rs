@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use tidb_txnkv::Key;
+use crate::Key;
 
 /// Go `kv.MemBuffer.SnapshotGetter()` / `SnapshotIter` as `UnionScanExec`
 /// reads them: the transaction's buffered entries of the scanned tables as
