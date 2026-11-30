@@ -218,11 +218,16 @@ partition pmax values less than maxvalue)`,
 		require.Equal(t, c.expected, evalStorageClassTiers(t, tbInfo, rule, now), c.create)
 	}
 
-	// names_in and a literal less_than keep their position in the rule order.
+	// names_in wins over an interval rule wherever it is listed; a literal
+	// less_than keeps its position in the rule order.
 	tbInfo := buildStorageClassTableInfo(t, ctx, cases[0].create)
-	tiers := evalStorageClassTiers(t, tbInfo,
-		`[{"tier":"STANDARD","names_in":["p202310"]},{"tier":"IA","less_than":"INTERVAL 3 YEAR"},{"tier":"IA","less_than":"maxvalue"}]`, now)
-	require.Equal(t, map[string]string{"p202310": std, "p20231031": ia, "p202311": ia, "pmax": ia}, tiers)
+	for _, rule := range []string{
+		`[{"tier":"STANDARD","names_in":["p202310"]},{"tier":"IA","less_than":"INTERVAL 3 YEAR"},{"tier":"IA","less_than":"maxvalue"}]`,
+		`[{"tier":"IA","less_than":"INTERVAL 3 YEAR"},{"tier":"IA","less_than":"maxvalue"},{"tier":"STANDARD","names_in":["p202310"]}]`,
+	} {
+		tiers := evalStorageClassTiers(t, tbInfo, rule, now)
+		require.Equal(t, map[string]string{"p202310": std, "p20231031": ia, "p202311": ia, "pmax": ia}, tiers, rule)
+	}
 }
 
 func TestCheckStorageClassIntervalDef(t *testing.T) {
