@@ -541,9 +541,7 @@ outside:
 		prevToken = firstToken
 		isEmptyLine = false
 	}
-	// Create a single string and create slices out of it.
-	// When reuseRecordBuffer is enabled, callers opt into zero-copy views backed by
-	// parser.recordBuffer and must consume the row before the next ReadRow.
+	// Create a single string (zero-copy when reuseRecordBuffer is set) and slice fields out of it.
 	var str string
 	if parser.reuseRecordBuffer {
 		str = string(hack.String(parser.recordBuffer))
@@ -706,7 +704,7 @@ func (parser *CSVParser) ReadColumns() error {
 		if err != nil {
 			return errors.Trace(err)
 		}
-		// Clone so lowercase header names do not alias parser.recordBuffer when reuseRecordBuffer is enabled.
+		// Clone to detach lowercase header names from recordBuffer.
 		parser.columns = append(parser.columns, strings.Clone(strings.ToLower(colNameStr)))
 	}
 	return nil

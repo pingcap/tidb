@@ -1174,8 +1174,7 @@ func generateCSVConfig(
 		csvConfig.QuotedNullIsText = !nullValueOptEnclosed
 		csvConfig.UnescapedQuote = true
 	} else {
-		// IMPORT INTO encodes and recycles each row before reading the next row,
-		// so CSVParser can reuse recordBuffer safely across ReadRow calls.
+		// for import into; each row is consumed before the next ReadRow
 		csvConfig.ReuseRecordBuffer = true
 	}
 	return csvConfig
