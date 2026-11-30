@@ -83,6 +83,10 @@ type StaticInfo struct {
 	// SchemaReadOnly advertises that this node preserves and enforces DBInfo.ReadOnly.
 	// Older nodes omit it and must prevent activation during a rolling upgrade.
 	SchemaReadOnly bool `json:"schema_read_only,omitempty"`
+	// GCAffinityGroups advertises that this node's GC worker deletes retired PD
+	// affinity groups during delete-range GC. Older nodes omit it, so DDL keeps
+	// post-commit deletion active until every TiDB node advertises support.
+	GCAffinityGroups bool `json:"gc_affinity_groups,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.

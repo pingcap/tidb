@@ -94,6 +94,17 @@ func (c *gcAffinityMockPDClient) GetAffinityGroups(_ context.Context, ids []stri
 	return res, nil
 }
 
+func (c *gcAffinityMockPDClient) GetAllAffinityGroups(_ context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	res := make(map[string]*pdhttp.AffinityGroupState, len(c.groups))
+	for id, st := range c.groups {
+		copied := *st
+		res[id] = &copied
+	}
+	return res, nil
+}
+
 func (c *gcAffinityMockPDClient) seed(ids ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -157,8 +168,13 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob"))
 	})
 
+	codec := s.store.GetCodec()
+	tableAff := &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+	partAff := &model.TableAffinityInfo{Level: ast.TableAffinityLevelPartition}
+
 	t.Run("non-affinity table makes zero PD calls", func(t *testing.T) {
-		j := &model.Job{Version: model.JobVersion2, ID: 101, Type: model.ActionDropTable, TableID: 10}
+		j := &model.Job{Version: model.JobVersion2, ID: 101, Type: model.ActionDropTable, TableID: 10, BinlogInfo: &model.HistoryInfo{}}
+		j.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{ID: 10})
 		j.FillFinishedArgs(&model.DropTableArgs{OldPartitionIDs: []int64{11}})
 		currentJob = encodeDecodeJob(t, j)
 
@@ -170,12 +186,12 @@ func TestDoGCAffinityGroups(t *testing.T) {
 	})
 
 	t.Run("drop table and concurrent dedup by jobID", func(t *testing.T) {
-		cli.seed("_tidb_pt_20_p21", "_tidb_pt_20_p22")
-		j := &model.Job{Version: model.JobVersion2, ID: 102, Type: model.ActionDropTable, TableID: 20}
-		j.FillFinishedArgs(&model.DropTableArgs{
-			OldPartitionIDs:     []int64{21, 22},
-			OldAffinityGroupIDs: []string{"_tidb_pt_20_p21", "_tidb_pt_20_p22"},
-		})
+		g1 := ddl.GetPartitionAffinityGroupID(codec, 20, 21)
+		g2 := ddl.GetPartitionAffinityGroupID(codec, 20, 22)
+		cli.seed(g1, g2)
+		j := &model.Job{Version: model.JobVersion2, ID: 102, Type: model.ActionDropTable, TableID: 20, BinlogInfo: &model.HistoryInfo{}}
+		j.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{ID: 20, Affinity: partAff})
+		j.FillFinishedArgs(&model.DropTableArgs{OldPartitionIDs: []int64{21, 22}})
 		currentJob = encodeDecodeJob(t, j)
 
 		var cache sync.Map
@@ -198,19 +214,25 @@ func TestDoGCAffinityGroups(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.Equal(t, beforeCalls+1, cli.deleteCalls)
-		require.False(t, cli.has("_tidb_pt_20_p21"))
-		require.False(t, cli.has("_tidb_pt_20_p22"))
+		require.False(t, cli.has(g1))
+		require.False(t, cli.has(g2))
 	})
 
 	t.Run("drop schema batches over 100 groups", func(t *testing.T) {
 		ids := make([]string, 0, 125)
+		droppedTableIDs := make([]int64, 0, 125)
 		for i := 1; i <= 125; i++ {
-			id := fmt.Sprintf("_tidb_t_%d", 5000+i)
+			tid := int64(5000 + i)
+			id := ddl.GetTableAffinityGroupID(codec, tid)
 			ids = append(ids, id)
+			droppedTableIDs = append(droppedTableIDs, tid)
 			cli.seed(id)
 		}
-		j := &model.Job{Version: model.JobVersion2, ID: 103, Type: model.ActionDropSchema}
-		j.FillFinishedArgs(&model.DropSchemaArgs{OldAffinityGroupIDs: ids})
+		j := &model.Job{Version: model.JobVersion2, ID: 103, Type: model.ActionDropSchema, State: model.JobStateDone}
+		j.FillFinishedArgs(&model.DropSchemaArgs{
+			AllDroppedTableIDs: droppedTableIDs,
+			HasAffinityTables:  true,
+		})
 		currentJob = encodeDecodeJob(t, j)
 
 		beforeCalls := cli.deleteCalls
@@ -218,7 +240,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		var cache sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 103, ElementID: 1}, &cache))
 		require.Equal(t, beforeCalls+2, cli.deleteCalls)
-		require.Len(t, cli.deletedBatches[beforeBatches], maxGCAffinityGroupBatchSize)
+		require.Len(t, cli.deletedBatches[beforeBatches], 100)
 		require.Len(t, cli.deletedBatches[beforeBatches+1], 25)
 		for _, id := range ids {
 			require.False(t, cli.has(id))
@@ -226,6 +248,9 @@ func TestDoGCAffinityGroups(t *testing.T) {
 	})
 
 	t.Run("truncate table, truncate partition, and mview cutover", func(t *testing.T) {
+		gTrunc := ddl.GetTableAffinityGroupID(codec, 30)
+		gTruncPart := ddl.GetPartitionAffinityGroupID(codec, 31, 32)
+		gMV := ddl.GetTableAffinityGroupID(codec, 33)
 		cases := []struct {
 			jobID int64
 			job   *model.Job
@@ -233,32 +258,34 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		}{
 			{
 				jobID: 104,
-				id:    "_tidb_t_30",
+				id:    gTrunc,
 				job: func() *model.Job {
-					j := &model.Job{Version: model.JobVersion2, ID: 104, Type: model.ActionTruncateTable, TableID: 30}
-					j.FillFinishedArgs(&model.TruncateTableArgs{OldAffinityGroupIDs: []string{"_tidb_t_30"}})
+					j := &model.Job{Version: model.JobVersion2, ID: 104, Type: model.ActionTruncateTable, TableID: 30, BinlogInfo: &model.HistoryInfo{}}
+					j.FinishTableJob(model.JobStateDone, model.StatePublic, 1, &model.TableInfo{ID: 300, Affinity: tableAff})
+					j.FillFinishedArgs(&model.TruncateTableArgs{})
 					return j
 				}(),
 			},
 			{
 				jobID: 105,
-				id:    "_tidb_pt_31_p32",
+				id:    gTruncPart,
 				job: func() *model.Job {
-					j := &model.Job{Version: model.JobVersion2, ID: 105, Type: model.ActionTruncateTablePartition, TableID: 31}
-					j.FillFinishedArgs(&model.TruncateTableArgs{OldPartitionIDs: []int64{32}, OldAffinityGroupIDs: []string{"_tidb_pt_31_p32"}})
+					j := &model.Job{Version: model.JobVersion2, ID: 105, Type: model.ActionTruncateTablePartition, TableID: 31, BinlogInfo: &model.HistoryInfo{}}
+					j.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{ID: 31, Affinity: partAff})
+					j.FillFinishedArgs(&model.TruncateTableArgs{OldPartitionIDs: []int64{32}})
 					return j
 				}(),
 			},
 			{
 				jobID: 106,
-				id:    "_tidb_t_33",
+				id:    gMV,
 				job: func() *model.Job {
-					j := &model.Job{Version: model.JobVersion2, ID: 106, Type: model.ActionMViewRefreshOutOfPlaceCutover, TableID: 33}
+					j := &model.Job{Version: model.JobVersion2, ID: 106, Type: model.ActionMViewRefreshOutOfPlaceCutover, TableID: 33, State: model.JobStateDone}
 					j.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
 						OldMViewID:          33,
 						ShadowTableID:       34,
 						BuildReadTSO:        1,
-						OldAffinityGroupIDs: []string{"_tidb_t_33"},
+						OldMViewHasAffinity: true,
 					})
 					return j
 				}(),
@@ -274,9 +301,11 @@ func TestDoGCAffinityGroups(t *testing.T) {
 	})
 
 	t.Run("transient PD error deduplicates within round and retries next round", func(t *testing.T) {
-		cli.seed("_tidb_t_40")
-		j := &model.Job{Version: model.JobVersion2, ID: 107, Type: model.ActionDropTable, TableID: 40}
-		j.FillFinishedArgs(&model.DropTableArgs{OldAffinityGroupIDs: []string{"_tidb_t_40"}})
+		g40 := ddl.GetTableAffinityGroupID(codec, 40)
+		cli.seed(g40)
+		j := &model.Job{Version: model.JobVersion2, ID: 107, Type: model.ActionDropTable, TableID: 40, BinlogInfo: &model.HistoryInfo{}}
+		j.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{ID: 40, Affinity: tableAff})
+		j.FillFinishedArgs(&model.DropTableArgs{})
 		currentJob = encodeDecodeJob(t, j)
 
 		cli.mu.Lock()
@@ -290,7 +319,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		require.True(t, loaded)
 		require.True(t, v.(*gcAffinityJobState).tried)
 		require.Error(t, v.(*gcAffinityJobState).err)
-		require.True(t, cli.has("_tidb_t_40"))
+		require.True(t, cli.has(g40))
 
 		// Second range of the same JobID in the same deleteRanges round must reuse
 		// the cached failure without issuing another PD call.
@@ -310,13 +339,15 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		require.True(t, loaded)
 		require.True(t, v.(*gcAffinityJobState).tried)
 		require.NoError(t, v.(*gcAffinityJobState).err)
-		require.False(t, cli.has("_tidb_t_40"))
+		require.False(t, cli.has(g40))
 	})
 
 	t.Run("unsupported old PD 404 returns nil and does not block GC", func(t *testing.T) {
-		cli.seed("_tidb_t_41")
-		j := &model.Job{Version: model.JobVersion2, ID: 108, Type: model.ActionDropTable, TableID: 41}
-		j.FillFinishedArgs(&model.DropTableArgs{OldAffinityGroupIDs: []string{"_tidb_t_41"}})
+		g41 := ddl.GetTableAffinityGroupID(codec, 41)
+		cli.seed(g41)
+		j := &model.Job{Version: model.JobVersion2, ID: 108, Type: model.ActionDropTable, TableID: 41, BinlogInfo: &model.HistoryInfo{}}
+		j.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{ID: 41, Affinity: tableAff})
+		j.FillFinishedArgs(&model.DropTableArgs{})
 		currentJob = encodeDecodeJob(t, j)
 
 		cli.mu.Lock()

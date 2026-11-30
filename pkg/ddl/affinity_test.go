@@ -242,6 +242,9 @@ func (c *truncateAffinityPDClient) UpdateAffinityGroupPolicies(ctx context.Conte
 	return c.manager.GetAffinityGroups(ctx, ids)
 }
 
+func (c *truncateAffinityPDClient) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+	return c.manager.GetAllAffinityGroups(ctx)
+}
 type affinityDDLTest struct {
 	store    kv.Storage
 	dom      *domain.Domain
@@ -345,12 +348,14 @@ func TestAffinityMViewOutOfPlaceCutoverCleanup(t *testing.T) {
 			cutoverArgs, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(cutoverJob)
 			require.NoError(t, err)
 			require.Equal(t, tc.oldAffinity, cutoverArgs.OldMViewHasAffinity)
+			resolvedGroups, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), s.store.GetCodec(), cutoverJob)
+			require.NoError(t, err)
 			if tc.oldAffinity {
 				expectedGroupID := ddl.GetTableAffinityGroupID(s.store.GetCodec(), oldMV.ID)
-				require.Equal(t, []string{expectedGroupID}, cutoverArgs.OldAffinityGroupIDs)
+				require.Equal(t, []string{expectedGroupID}, resolvedGroups)
 				requireAffinityGroupsWithLabelRules(t, s.cli, s.groupsOf(t, oldMV), true, "retired MV's group must stay until delete-range GC")
 			} else {
-				require.Empty(t, cutoverArgs.OldAffinityGroupIDs)
+				require.Empty(t, resolvedGroups)
 			}
 			if tc.shadowAffinity {
 				requireAffinityGroupsWithLabelRules(t, s.cli, s.groupsOf(t, shadow), true, "cutover must preserve the replacement MV's group")
@@ -1844,9 +1849,9 @@ func TestAffinityPDInteraction(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, groups, t1GroupID, "affinity groups should remain until GC after dropping table")
 	dropJob := latestHistoryJobByType(t, tk, model.ActionDropTable)
-	dropArgs, err := model.GetFinishedDropTableArgs(dropJob)
+	resolvedDrop, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, dom.Store().GetCodec(), dropJob)
 	require.NoError(t, err)
-	require.Equal(t, []string{t1GroupID}, dropArgs.OldAffinityGroupIDs)
+	require.Equal(t, []string{t1GroupID}, resolvedDrop)
 
 	// Recovering the table within the GC window keeps its original affinity group intact.
 	tk.MustExec("recover table t1")
@@ -1867,9 +1872,9 @@ func TestAffinityPDInteraction(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, groups, oldTableGroupID, "old table's affinity groups should remain until GC after truncate")
 	truncJob := latestHistoryJobByType(t, tk, model.ActionTruncateTable)
-	truncArgs, err := model.GetFinishedTruncateTableArgs(truncJob)
+	resolvedTrunc, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, dom.Store().GetCodec(), truncJob)
 	require.NoError(t, err)
-	require.Equal(t, []string{oldTableGroupID}, truncArgs.OldAffinityGroupIDs)
+	require.Equal(t, []string{oldTableGroupID}, resolvedTrunc)
 
 	// Test 7: TRUNCATE PARTITION creates new partition group and defers deleting old group to GC.
 	tk.MustExec("create table tp2(a int) affinity = 'partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))")
@@ -1886,9 +1891,9 @@ func TestAffinityPDInteraction(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, groups, oldPartGroupID, "old partition's affinity group should remain until GC after truncate partition")
 	truncPartJob := latestHistoryJobByType(t, tk, model.ActionTruncateTablePartition)
-	truncPartArgs, err := model.GetFinishedTruncateTableArgs(truncPartJob)
+	resolvedTruncPart, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, dom.Store().GetCodec(), truncPartJob)
 	require.NoError(t, err)
-	require.Equal(t, []string{oldPartGroupID}, truncPartArgs.OldAffinityGroupIDs)
+	require.Equal(t, []string{oldPartGroupID}, resolvedTruncPart)
 
 	// Test 8: ALTER TABLE AFFINITY idempotency - partition -> partition
 	tk.MustExec("create table tp3(a int) affinity = 'partition' partition by hash(a) partitions 3")
@@ -1956,7 +1961,10 @@ func TestAffinityDropDatabase(t *testing.T) {
 	dropDBJob := latestHistoryJobByType(t, tk, model.ActionDropSchema)
 	dropDBArgs, err := model.GetFinishedDropSchemaArgs(dropDBJob)
 	require.NoError(t, err)
-	require.Equal(t, groupIDs, dropDBArgs.OldAffinityGroupIDs)
+	require.True(t, dropDBArgs.HasAffinityTables)
+	resolvedDropDB, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, codec, dropDBJob)
+	require.NoError(t, err)
+	require.Equal(t, groupIDs, resolvedDropDB)
 
 	// Recovering the database within the GC window keeps all original affinity groups intact.
 	tk.MustExec("flashback database test_affinity_db")
@@ -2490,13 +2498,205 @@ func TestAffinityDropDatabaseBoundedJobPayload(t *testing.T) {
 	dropDBArgs, err := model.GetFinishedDropSchemaArgs(dropDBJob)
 	require.NoError(t, err)
 	require.Len(t, dropDBArgs.AllDroppedTableIDs, tableCount)
-	require.NotEmpty(t, dropDBArgs.OldAffinityGroupIDs)
-	require.Less(t, len(dropDBArgs.OldAffinityGroupIDs), tableCount, "OldAffinityGroupIDs must be bounded under 11,000-byte entry limit")
+	require.True(t, dropDBArgs.HasAffinityTables)
 
-	// Recorded subset is deleted cleanly by GC's DeleteGroups call.
+	// Every single retired group (all 700 of 700) is reconstructed and deleted by GC.
 	kv.TxnEntrySizeLimit.Store(origLimit)
-	require.NoError(t, affinity.DeleteGroups(context.Background(), dropDBArgs.OldAffinityGroupIDs))
-	remaining, err := affinity.GetGroups(context.Background(), dropDBArgs.OldAffinityGroupIDs)
+	resolvedIDs, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), codec, dropDBJob)
 	require.NoError(t, err)
-	require.Empty(t, remaining)
+	require.ElementsMatch(t, allGroupIDs, resolvedIDs)
+	require.NoError(t, affinity.DeleteGroups(context.Background(), resolvedIDs))
+	remaining, err := affinity.GetGroups(context.Background(), allGroupIDs)
+	require.NoError(t, err)
+	require.Empty(t, remaining, "all 700 dropped affinity groups must be removed")
+}
+
+func TestParseAffinityGroupID(t *testing.T) {
+	ks42, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
+	})
+	require.NoError(t, err)
+	ks43, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 43},
+	})
+	require.NoError(t, err)
+
+	var validCodec tikv.Codec = &mockCodec{}
+	if kerneltype.IsNextGen() {
+		validCodec = ks42
+	}
+
+	const maxID int64 = 1<<63 - 1
+	tableID := int64(123)
+	partID := int64(456)
+	tblGroup := ddl.GetTableAffinityGroupID(validCodec, tableID)
+	partGroup := ddl.GetPartitionAffinityGroupID(validCodec, tableID, partID)
+	maxPartGroup := ddl.GetPartitionAffinityGroupID(validCodec, maxID, maxID)
+
+	gotTID, gotPID, isPart, ok := ddl.ParseAffinityGroupID(validCodec, tblGroup)
+	require.True(t, ok)
+	require.False(t, isPart)
+	require.Equal(t, tableID, gotTID)
+	require.Zero(t, gotPID)
+
+	gotTID, gotPID, isPart, ok = ddl.ParseAffinityGroupID(validCodec, partGroup)
+	require.True(t, ok)
+	require.True(t, isPart)
+	require.Equal(t, tableID, gotTID)
+	require.Equal(t, partID, gotPID)
+
+	gotTID, gotPID, isPart, ok = ddl.ParseAffinityGroupID(validCodec, maxPartGroup)
+	require.True(t, ok)
+	require.True(t, isPart)
+	require.Equal(t, maxID, gotTID)
+	require.Equal(t, maxID, gotPID)
+
+	invalidIDs := []string{
+		"",
+		"_tidb_",
+		"_tidb_t_",
+		"_tidb_t_0",
+		"_tidb_t_-1",
+		"_tidb_t_+1",
+		"_tidb_t_01",
+		"_tidb_t_1_extra",
+		"_tidb_t_9223372036854775808",
+		"_tidb_pt_1",
+		"_tidb_pt_1_p0",
+		"_tidb_pt_0_p1",
+		"_tidb_pt_01_p2",
+		"_tidb_pt_1_p02",
+		"_tidb_pt_1_p2_p3",
+		"_tidb_pt_1_p-2",
+		"custom_group_1",
+		"user_t_123",
+	}
+	if kerneltype.IsNextGen() {
+		invalidIDs = append(invalidIDs,
+			"_tidb_t_123",
+			"_tidb_pt_123_p456",
+			ddl.GetTableAffinityGroupID(ks43, tableID),
+			ddl.GetPartitionAffinityGroupID(ks43, tableID, partID),
+			"_tidb_ks042_t_123",
+			"_tidb_ks42_t_0",
+			"_tidb_ks42_t_01",
+			"_tidb_ks42_pt_123_p0",
+			"_tidb_ks42_pt_0123_p456",
+		)
+	} else {
+		invalidIDs = append(invalidIDs,
+			"_tidb_ks42_t_123",
+			"_tidb_ks42_pt_123_p456",
+		)
+	}
+	for _, id := range invalidIDs {
+		tid, pid, isP, valid := ddl.ParseAffinityGroupID(validCodec, id)
+		require.False(t, valid, "group ID %q must be rejected", id)
+		require.Zero(t, tid)
+		require.Zero(t, pid)
+		require.False(t, isP)
+	}
+}
+
+func TestAffinityMixedVersionClusterFallback(t *testing.T) {
+	ddlutil.EmulatorGCDisable()
+	t.Cleanup(ddlutil.EmulatorGCEnable)
+
+	s := newAffinityDDLTest(t)
+	codec := s.store.GetCodec()
+	ctx := context.Background()
+
+	// Phase 1: Simulate a mixed-version rolling upgrade where an older TiDB node
+	// without gc_affinity_groups can still hold GC leadership. Retired affinity
+	// groups must be deleted post-commit while active replacement groups remain.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
+
+	s.tk.MustExec("create table t_mix_drop(a int) affinity='table'")
+	dropGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_mix_drop").ID)
+	s.tk.MustExec("drop table t_mix_drop")
+	groups, err := affinity.GetGroups(ctx, []string{dropGroup})
+	require.NoError(t, err)
+	require.Empty(t, groups, "mixed cluster must delete dropped table group post-commit")
+
+	s.tk.MustExec("create table t_mix_trunc(a int) affinity='table'")
+	oldTruncGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_mix_trunc").ID)
+	s.tk.MustExec("truncate table t_mix_trunc")
+	groups, err = affinity.GetGroups(ctx, []string{oldTruncGroup})
+	require.NoError(t, err)
+	require.Empty(t, groups, "mixed cluster must delete old truncated table group post-commit")
+	checkAffinityGroupsInPD(t, s.dom, "test", "t_mix_trunc", true)
+
+	s.tk.MustExec("create table tp_mix(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	tpBefore := s.tableInfo(t, "tp_mix")
+	oldPartGroup := ddl.GetPartitionAffinityGroupID(codec, tpBefore.ID, tpBefore.Partition.Definitions[0].ID)
+	s.tk.MustExec("alter table tp_mix truncate partition p0")
+	groups, err = affinity.GetGroups(ctx, []string{oldPartGroup})
+	require.NoError(t, err)
+	require.Empty(t, groups, "mixed cluster must delete old truncated partition group post-commit")
+	checkAffinityGroupsInPD(t, s.dom, "test", "tp_mix", true)
+
+	s.tk.MustExec("create database db_mix")
+	s.tk.MustExec("create table db_mix.t1(a int) affinity='table'")
+	dbTbl, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix"), ast.NewCIStr("t1"))
+	require.NoError(t, err)
+	dbGroup := ddl.GetTableAffinityGroupID(codec, dbTbl.Meta().ID)
+	s.tk.MustExec("drop database db_mix")
+	groups, err = affinity.GetGroups(ctx, []string{dbGroup})
+	require.NoError(t, err)
+	require.Empty(t, groups, "mixed cluster must delete dropped schema groups post-commit")
+
+	s.tk.MustExec("set tidb_mview_enable = on")
+	s.tk.MustExec("create table mv_mix_src (a int not null)")
+	s.tk.MustExec("create materialized view log on mv_mix_src (a)")
+	s.tk.MustExec("create materialized view mv_mix (a, cnt) as select a, count(*) from mv_mix_src group by a")
+	oldMV := s.tableInfo(t, "mv_mix")
+	oldMV.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+	require.NoError(t, kv.RunInNewTxn(ctx, s.store, true, func(_ context.Context, txn kv.Transaction) error {
+		return meta.NewMutator(txn).UpdateTable(s.schemaID, oldMV)
+	}))
+	require.NoError(t, affinity.CreateGroupsIfNotExists(ctx, s.groupsOf(t, oldMV)))
+	require.NoError(t, s.dom.Reload())
+	shadowName := ast.NewCIStr("__mv_shadow_mix")
+	shadow, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowName}, oldMV, &ast.CreateTableStmt{})
+	require.NoError(t, err)
+	shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: oldMV.ID}
+	shadow.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+	require.NoError(t, s.dom.DDLExecutor().CreateMaterializedViewShadowTable(s.tk.Session(), s.schemaID, ast.NewCIStr("test"), shadow))
+	shadow = s.tableInfo(t, shadowName.O)
+	mvSrc := s.tableInfo(t, "mv_mix_src")
+	s.tk.MustExec("update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = ?", oldMV.ID)
+	s.tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW mv_mix COMPLETE OUT OF PLACE")
+	require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
+		s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
+		123456789, []model.MViewRefreshSource{{TableID: mvSrc.ID, MLogID: mvSrc.MaterializedViewBase.MLogID}},
+		nil, 0, true, nil, false,
+	))
+	oldMVGroup := ddl.GetTableAffinityGroupID(codec, oldMV.ID)
+	groups, err = affinity.GetGroups(ctx, []string{oldMVGroup})
+	require.NoError(t, err)
+	require.Empty(t, groups, "mixed cluster must delete retired MV group post-commit")
+	checkAffinityGroupsInPD(t, s.dom, "test", "mv_mix", true)
+
+	// Empty server info also fails safe to post-commit deletion.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("{}")`)
+	s.tk.MustExec("create table t_empty_srv(a int) affinity='table'")
+	emptySrvGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_empty_srv").ID)
+	s.tk.MustExec("drop table t_empty_srv")
+	groups, err = affinity.GetGroups(ctx, []string{emptySrvGroup})
+	require.NoError(t, err)
+	require.Empty(t, groups, "unknown server topology must fail safe to post-commit deletion")
+
+	// Phase 2: Once every eligible serving TiDB node advertises gc_affinity_groups
+	// (even when standalone BR disable_rpc or cross-keyspace assumed entries omit it),
+	// DDL defers deletion to GC so RECOVER/FLASHBACK retain affinity.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"n1\":{\"gc_affinity_groups\":true},\"n2\":{\"gc_affinity_groups\":true},\"br\":{\"disable_rpc\":true},\"assumed\":{\"assumed_keyspace\":\"SYSTEM\"}}`)")
+
+	s.tk.MustExec("create table t_upgraded(a int) affinity='table'")
+	upgradedGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_upgraded").ID)
+	s.tk.MustExec("drop table t_upgraded")
+	groups, err = affinity.GetGroups(ctx, []string{upgradedGroup})
+	require.NoError(t, err)
+	require.Contains(t, groups, upgradedGroup, "upgraded cluster must defer deletion to GC")
 }
