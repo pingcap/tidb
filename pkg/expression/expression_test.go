@@ -131,6 +131,22 @@ func TestSharedExpressionRewrite(t *testing.T) {
 			require.NotSame(t, expr, cloneIfShared(override.GetEvalCtx(), expr))
 		}
 	})
+	for _, constantIndex := range []int{0, 1} {
+		t.Run("year comparison", func(t *testing.T) {
+			original := NewInt64Const(99)
+			col := &Column{RetType: types.NewFieldType(mysql.TypeYear), UniqueID: 1}
+			args := []Expression{col, col}
+			args[constantIndex] = original
+			shared.Mark(original)
+			cmp, err := newFunctionForTest(protected, ast.EQ, args...)
+			require.NoError(t, err)
+			rewritten := cmp.(*ScalarFunction).GetArgs()[constantIndex].(*Constant)
+			require.NotSame(t, original, rewritten)
+			require.Equal(t, int64(99), original.Value.GetInt64())
+			require.Equal(t, int64(1999), rewritten.Value.GetInt64())
+			require.Same(t, col, cmp.(*ScalarFunction).GetArgs()[1-constantIndex])
+		})
+	}
 }
 
 func TestNewValuesFunc(t *testing.T) {

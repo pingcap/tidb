@@ -315,6 +315,23 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 			require.NotSame(t, expr1, expr2)
 		})
 	}
+	for _, benchmarkFirst := range []bool{false, true} {
+		name := "normal first"
+		first, second := "abs(1)", "benchmark(2, abs(1))"
+		if benchmarkFirst {
+			name = "benchmark first"
+			first, second = second, first
+		}
+		t.Run("fold scope/"+name, func(t *testing.T) {
+			_, normal, benchmark := rewritePair(true, first, second)
+			if benchmarkFirst {
+				normal, benchmark = benchmark, normal
+			}
+			// Neither scope may consume expressions rewritten in the other scope.
+			require.IsType(t, &expression.Constant{}, normal)
+			require.IsType(t, &expression.ScalarFunction{}, expression.GetFuncArg(benchmark, 1))
+		})
+	}
 }
 
 func TestInsertOnDuplicateUpdateExpressionReuseComplexityGate(t *testing.T) {
@@ -407,6 +424,12 @@ func TestOnDuplicateExprMemoBuildKeyUsesNormalizedText(t *testing.T) {
 		{"hex(_utf8mb4 x'78')", "HEX(_UTF8MB4 x'78')"},
 		{"hex(_utf8mb4 b'1')", "HEX(_UTF8MB4 b'00000001')"},
 		{"cast(c1 as char charset utf8mb4)", "CAST(`c1` AS CHAR CHARSET UTF8MB4)"},
+		{"cast(c1 as binary(5))", "CAST(`c1` AS BINARY(5))"},
+		{"cast(c1 as char(5) binary)", "CAST(`c1` AS CHAR(5) BINARY)"},
+		{"cast(c1 as char(5) charset binary)", "CAST(`c1` AS CHAR(5) CHARSET BINARY)"},
+		{"cast(c1 as binary)", "CAST(`c1` AS CHAR BINARY)"},
+		{"cast(c1 as vector(3))", "CAST(`c1` AS VECTOR(3))"},
+		{"cast(c1 as vector(4))", "CAST(`c1` AS VECTOR(4))"},
 		{" if (c1>1,'x',_utf8mb4'x') ", "IF(`c1` > 1, 'x', _UTF8MB4'x')"},
 		{"IF(`c1` > 1, 'x', _UTF8MB4'x')", "IF(`c1` > 1, 'x', _UTF8MB4'x')"},
 	} {
@@ -469,7 +492,6 @@ func TestOnDuplicateExprMemoBuildKeyKeepsSemantics(t *testing.T) {
 		{"function name", "abs(c1)", "floor(c1)"},
 		{"column boundaries", "abs(`d1.t`.`c`)", "abs(`d1`.`t.c`)"},
 		{"values column", "abs(values(c1))", "abs(values(c2))"},
-		{"default column", "ifnull(default(c1), 0)", "ifnull(default(c2), 0)"},
 		{"binary operator", "c1 + c2", "c1 - c2"},
 		{"unary operator", "-c1", "~c1"},
 		{"tree shape", "(c1 + c2) * c3", "c1 + (c2 * c3)"},
@@ -477,6 +499,10 @@ func TestOnDuplicateExprMemoBuildKeyKeepsSemantics(t *testing.T) {
 		{"cast unsigned", "cast(c1 as signed)", "cast(c1 as unsigned)"},
 		{"cast charset", "cast(c1 as char character set utf8mb4)", "cast(c1 as char character set latin1)"},
 		{"cast explicit default charset", "cast(c1 as char)", "cast(c1 as char charset utf8mb4)"},
+		{"cast binary padding", "cast(c1 as binary(5))", "cast(c1 as char(5) binary)"},
+		{"cast explicit binary charset", "cast(c1 as char(5) binary)", "cast(c1 as char(5) charset binary)"},
+		{"cast vector dimensions", "cast(c1 as vector(3))", "cast(c1 as vector(4))"},
+		{"cast unspecified vector dimensions", "cast(c1 as vector)", "cast(c1 as vector(3))"},
 		{"case value", "case when c1 then c2 else c3 end", "case c1 when c2 then c3 end"},
 		{"case else", "case when c1 then c2 end", "case when c1 then c2 else null end"},
 		{"between negation", "c1 between 1 and 2", "c1 not between 1 and 2"},
@@ -507,6 +533,7 @@ func TestOnDuplicateExprMemoBuildKeyRejectsUnsupportedNodes(t *testing.T) {
 	memo := newOnDuplicateExprMemo()
 	for _, exprSQL := range []string{
 		"abs(?)", "abs(@a)", "abs((select 1))", "abs(sum(c1))", "abs(row_number() over ())",
+		"default(c1)", "default(c1) + 0 + 0", "ifnull(default(c1), 0)",
 	} {
 		t.Run(exprSQL, func(t *testing.T) {
 			stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "", "")

@@ -513,7 +513,7 @@ func (m *onDuplicateExprMemo) buildKey(node ast.Node) (string, bool) {
 		}
 	}
 	const unsafeFlags = ast.FlagHasSubquery | ast.FlagHasAggregateFunc | ast.FlagHasWindowFunc |
-		ast.FlagHasVariable | ast.FlagHasParamMarker
+		ast.FlagHasVariable | ast.FlagHasParamMarker | ast.FlagHasDefault
 	if exprNode.GetFlag()&unsafeFlags != 0 {
 		return "", false
 	}
@@ -672,7 +672,8 @@ func (er *expressionRewriter) requirePlanCtx(inNode ast.Node, detail string) (ct
 func (er *expressionRewriter) Enter(inNode ast.Node) (ast.Node, bool) {
 	if er.onDuplicateMemo != nil {
 		frame := onDuplicateMemoFrame{stackLen: er.ctxStackLen()}
-		if _, ok := inNode.(*ast.SetCollationExpr); ok {
+		switch node := inNode.(type) {
+		case *ast.SetCollationExpr:
 			// SetCollationExpr is produced by expressions like `expr COLLATE utf8mb4_bin`.
 			// Its Leave mutates or wraps the rewritten child expression with explicit collation and
 			// coercibility. If assignments such as `(if(...) COLLATE utf8mb4_bin)` and
@@ -680,6 +681,13 @@ func (er *expressionRewriter) Enter(inNode ast.Node) (ast.Node, bool) {
 			// assignment could overwrite the other's FieldType collation. Disable memo for the
 			// whole COLLATE subtree so those side effects stay local to each assignment.
 			frame.disableMemo = true
+		case *ast.FuncCallExpr:
+			// Children must be rewritten with this scope's folding rules.
+			_, frame.disableMemo = expression.DisableFoldFunctions[node.FnName.L]
+		case *ast.CaseExpr:
+			_, frame.disableMemo = expression.DisableFoldFunctions[ast.Case]
+		}
+		if frame.disableMemo {
 			er.onDuplicateMemoDisableDepth++
 		}
 		if er.onDuplicateMemoDisableDepth == 0 {

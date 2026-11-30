@@ -97,11 +97,27 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions(t *tes
 	tk.MustExec("use test")
 	tk.MustExec("create table shared_enum(id int primary key, e enum('one','two'), n int, s varchar(100))")
 	tk.MustExec("create table shared_decimal(id int primary key, d decimal(9,8), r double, s varchar(100))")
+	tk.MustExec("create table shared_year(id int primary key, y year, a int, b int)")
 
 	for _, reuse := range []string{"off", "on"} {
 		for _, reverse := range []bool{false, true} {
 			name := fmt.Sprintf("reuse_%s/reverse_%t", reuse, reverse)
 			t.Run(name, func(t *testing.T) {
+				for _, cmp := range []string{"y = (0 + 99)", "(0 + 99) = y"} {
+					t.Run(cmp, func(t *testing.T) {
+						tk := testkit.NewTestKit(t, store)
+						tk.MustExec("use test")
+						tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+						tk.MustExec("delete from shared_year")
+						tk.MustExec("insert into shared_year values (1, 1999, 0, 0)")
+						assignments := []string{"a = 0 + 99", "b = (" + cmp + ") + 0 + 0 + 0 + 0 + 0"}
+						if reverse {
+							assignments[0], assignments[1] = assignments[1], assignments[0]
+						}
+						tk.MustExec("insert into shared_year values (1, 1999, 0, 0) on duplicate key update " + strings.Join(assignments, ", "))
+						tk.MustQuery("select a, b from shared_year").Check(testkit.Rows("99 1"))
+					})
+				}
 				for _, expr := range []string{
 					"if(id > 0, e, 'one')",
 					"case when id > 0 then e else 'one' end",
@@ -178,6 +194,88 @@ func TestInsertOnDuplicateUpdateExpressionReuseLiteralTypes(t *testing.T) {
 					tk.MustQuery("select a, b from t_collation").Check(testkit.Rows(tc.expected))
 				})
 			}
+		}
+	}
+}
+
+func TestInsertOnDuplicateUpdateExpressionReusePreservesCastTypes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_cast(id int primary key, s varchar(30), a varchar(30), b varchar(30), filler int)")
+	for _, tc := range []struct {
+		name, value, a, b, expected, expectedErr string
+	}{
+		{"binary padding", "'a'", "a = hex(cast(s as binary(5)))", "b = hex(cast(s as char(5) binary))", "6100000000 61", ""},
+		{"vector dimensions", "'[1,2,3]'", "a = vec_dims(cast(s as vector(3)))", "b = vec_dims(cast(s as vector(4)))", "", "vector has 3 dimensions, does not fit VECTOR(4)"},
+	} {
+		for _, reuse := range []string{"off", "on"} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/reuse_%s/reverse_%t", tc.name, reuse, reverse), func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+					tk.MustExec("delete from t_cast")
+					insert := "insert into t_cast values (1, " + tc.value + ", '', '', 0)"
+					tk.MustExec(insert)
+					assignments := []string{tc.a, tc.b}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					// Four ABS calls bring the total function count to the reuse threshold.
+					err := tk.ExecToErr(insert + " on duplicate key update " + strings.Join(assignments, ", ") + ", filler = abs(abs(abs(abs(0))))")
+					if tc.expectedErr != "" {
+						require.EqualError(t, err, tc.expectedErr)
+						return
+					}
+					require.NoError(t, err)
+					tk.MustQuery("select a, b from t_cast").Check(testkit.Rows(tc.expected))
+				})
+			}
+		}
+	}
+}
+
+func TestInsertOnDuplicateUpdateExpressionReusePreservesDefaultExpressions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, reuse := range []string{"off", "on"} {
+		t.Run("reuse_"+reuse, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("create sequence seq_" + reuse)
+			tableName := "t_default_" + reuse
+			tk.MustExec("create table " + tableName + "(id int primary key, a bigint default next value for seq_" + reuse + ", b bigint)")
+			// Explicit initial values avoid consuming the sequence before the UPDATE.
+			insert := "insert into " + tableName + " values (1, 0, 0)"
+			tk.MustExec(insert)
+			tk.MustExec(insert + " on duplicate key update a = default(a) + 0 + 0 + 0 + 0, b = default(a) + 0 + 0 + 0 + 0")
+			tk.MustQuery("select a, b from " + tableName).Check(testkit.Rows("1 2"))
+		})
+	}
+}
+
+func TestInsertOnDuplicateUpdateExpressionReusePreservesFoldScope(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_fold(id int primary key, a double, b int, c int)")
+	for _, reuse := range []string{"off", "on"} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("reuse_%s/reverse_%t", reuse, reverse), func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO'")
+				tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+				tk.MustExec("delete from t_fold")
+				tk.MustExec("insert into t_fold values (1, 0, 0, 0)")
+				assignments := []string{"a = 1 / 0", "b = benchmark(2, 1 / 0)"}
+				if reverse {
+					assignments[0], assignments[1] = assignments[1], assignments[0]
+				}
+				tk.MustExec("insert into t_fold values (1, 0, 0, 0) on duplicate key update " + strings.Join(assignments, ", ") + ", c = abs(abs(abs(abs(abs(0)))))")
+				tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1365 Division by 0", "Warning 1365 Division by 0", "Warning 1365 Division by 0"))
+			})
 		}
 	}
 }
