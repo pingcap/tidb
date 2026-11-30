@@ -15,7 +15,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"strconv"
@@ -30,7 +29,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
-	"github.com/pingcap/tidb/pkg/parser/format"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
@@ -390,15 +388,13 @@ type expressionRewriter struct {
 
 // onDuplicateExprMemo caches rewritten expression subtrees across ON DUPLICATE KEY UPDATE assignments.
 type onDuplicateExprMemo struct {
-	// cache maps a restored AST subtree key to the expression produced by the expression rewriter.
+	// cache maps an AST subtree key to the expression produced by the expression rewriter.
 	cache map[string]expression.Expression
 	// shared includes cached nodes and their children, including implicit casts.
 	shared expression.SharedExpressions
 	// frames mirrors the AST visitor stack and carries memo state from Enter to Leave.
-	frames []onDuplicateMemoFrame
-	// restoreBuf and restoreCtx are reused to build memo keys without per-node RestoreCtx allocations.
-	restoreBuf bytes.Buffer
-	restoreCtx *format.RestoreCtx
+	frames     []onDuplicateMemoFrame
+	keyBuilder onDuplicateExprKeyBuilder
 
 	// keyableNodes contains subtrees that are worth building keys for in the current assignment.
 	keyableNodes map[ast.Node]struct{}
@@ -515,20 +511,7 @@ func (m *onDuplicateExprMemo) buildKey(node ast.Node) (string, bool) {
 	if exprNode.GetFlag()&unsafeFlags != 0 {
 		return "", false
 	}
-	m.restoreBuf.Reset()
-	const restoreFlags = format.DefaultRestoreFlags
-	if m.restoreCtx == nil {
-		m.restoreCtx = format.NewRestoreCtx(restoreFlags, &m.restoreBuf)
-	} else {
-		m.restoreCtx.Flags = restoreFlags
-		m.restoreCtx.In = &m.restoreBuf
-		m.restoreCtx.DefaultDB = ""
-		m.restoreCtx.CTERestorer = format.CTERestorer{}
-	}
-	if err := node.Restore(m.restoreCtx); err != nil {
-		return "", false
-	}
-	return m.restoreBuf.String(), true
+	return m.keyBuilder.build(node)
 }
 
 func (er *expressionRewriter) ctxStackLen() int {

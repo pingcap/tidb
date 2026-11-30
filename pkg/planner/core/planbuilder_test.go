@@ -382,6 +382,152 @@ func TestOnDuplicateExprMemoBuildKeyKeepsSchemaName(t *testing.T) {
 	require.NotEqual(t, key1, key2)
 }
 
+func TestOnDuplicateExprMemoBuildKeyUsesNormalizedText(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	for _, tc := range []struct {
+		expr, expected string
+	}{
+		{"collation('x')", "COLLATION('x')"},
+		{"collation(_utf8mb4'x')", "COLLATION(_UTF8MB4'x')"},
+		{"abs(1)", "ABS(1)"},
+		{"abs(1.)", "ABS(1.)"},
+		{"abs(1.0)", "ABS(1.0)"},
+		{"abs(1e0)", "ABS(1e+00)"},
+		{"length(b'1')", "LENGTH(b'00000001')"},
+		{"hex(_utf8mb4 x'78')", "HEX(_UTF8MB4 x'78')"},
+		{"hex(_utf8mb4 b'1')", "HEX(_UTF8MB4 b'00000001')"},
+		{"cast(c1 as char charset utf8mb4)", "CAST(`c1` AS CHAR CHARSET UTF8MB4)"},
+		{" if (c1>1,'x',_utf8mb4'x') ", "IF(`c1` > 1, 'x', _UTF8MB4'x')"},
+		{"IF(`c1` > 1, 'x', _UTF8MB4'x')", "IF(`c1` > 1, 'x', _UTF8MB4'x')"},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			// The generated text is stable after parsing it again in the same session context.
+			for _, exprSQL := range []string{tc.expr, tc.expected} {
+				stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "utf8mb4", "utf8mb4_general_ci")
+				require.NoError(t, err)
+				expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+				memo.resetPerAssignmentState()
+				memo.prepareAssignment(expr)
+				key, ok := memo.buildKey(expr)
+				require.True(t, ok)
+				require.Equal(t, tc.expected, key)
+			}
+		})
+	}
+}
+
+func TestOnDuplicateExprMemoBuildKeyKeepsSemantics(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	buildKey := func(t *testing.T, exprSQL, collation string) string {
+		t.Helper()
+		stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "utf8mb4", collation)
+		require.NoError(t, err)
+		expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+		memo.resetPerAssignmentState()
+		memo.prepareAssignment(expr)
+		key, ok := memo.buildKey(expr)
+		require.True(t, ok)
+		return key
+	}
+	for _, tc := range []struct {
+		name, left, right, leftCollation, rightCollation string
+	}{
+		{"introducer", "collation('x')", "collation(_utf8mb4'x')", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+		{"introducer flag", "collation('x')", "collation(_utf8mb4'x')", "utf8mb4_bin", "utf8mb4_bin"},
+		{"literal order", "concat('x', _utf8mb4'x')", "concat(_utf8mb4'x', 'x')", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+		{"nested literal", "abs(if('a' = 'A', 1, 0))", "abs(if(_utf8mb4'a' = 'A', 1, 0))", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+		{"numeric type", "abs(1)", "abs(1.)", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := buildKey(t, tc.left, tc.leftCollation)
+			right := buildKey(t, tc.right, tc.rightCollation)
+			require.NotEqual(t, left, right)
+			require.Equal(t, left, buildKey(t, tc.left, tc.leftCollation))
+			require.Equal(t, right, buildKey(t, tc.right, tc.rightCollation))
+		})
+	}
+	for _, tc := range []struct {
+		name, left, right string
+	}{
+		{"raw string bytes", "hex('a')", "hex('A')"},
+		{"binary literal bytes", "hex(x'010000000000000001')", "hex(x'020000000000000001')"},
+		{"bit literal width", "length(b'0000000000000001')", "length(b'1')"},
+		{"hex introducer", "collation(_utf8mb4 x'78')", "collation(x'78')"},
+		{"bit introducer", "collation(_utf8mb4 b'1')", "collation(b'1')"},
+		{"argument boundaries", "concat('ab', 'c')", "concat('a', 'bc')"},
+		{"argument count", "concat('a', 'b')", "concat('a', 'b', '')"},
+		{"function name", "abs(c1)", "floor(c1)"},
+		{"function schema", "d1.f(c1)", "d2.f(c1)"},
+		{"column boundaries", "abs(`d1.t`.`c`)", "abs(`d1`.`t.c`)"},
+		{"values column", "abs(values(c1))", "abs(values(c2))"},
+		{"default column", "ifnull(default(c1), 0)", "ifnull(default(c2), 0)"},
+		{"binary operator", "c1 + c2", "c1 - c2"},
+		{"unary operator", "-c1", "~c1"},
+		{"tree shape", "(c1 + c2) * c3", "c1 + (c2 * c3)"},
+		{"cast scale", "cast(c1 as decimal(10, 2))", "cast(c1 as decimal(10, 3))"},
+		{"cast unsigned", "cast(c1 as signed)", "cast(c1 as unsigned)"},
+		{"cast charset", "cast(c1 as char character set utf8mb4)", "cast(c1 as char character set latin1)"},
+		{"cast explicit default charset", "cast(c1 as char)", "cast(c1 as char charset utf8mb4)"},
+		{"case value", "case when c1 then c2 else c3 end", "case c1 when c2 then c3 end"},
+		{"case else", "case when c1 then c2 end", "case when c1 then c2 else null end"},
+		{"between negation", "c1 between 1 and 2", "c1 not between 1 and 2"},
+		{"null negation", "c1 is null", "c1 is not null"},
+		{"truth value", "c1 is true", "c1 is false"},
+		{"truth negation", "c1 is true", "c1 is not true"},
+		{"in negation", "c1 in (1, 2)", "c1 not in (1, 2)"},
+		{"like negation", "c1 like 'a%'", "c1 not like 'a%'"},
+		{"like kind", "c1 like 'a%'", "c1 ilike 'a%'"},
+		{"like escape", "c1 like 'a%' escape '!'", "c1 like 'a%' escape '~'"},
+		{"regexp negation", "c1 regexp 'a'", "c1 not regexp 'a'"},
+		{"row order", "row(c1, c2)", "row(c2, c1)"},
+		{"trim direction", "trim(leading 'x' from c1)", "trim(trailing 'x' from c1)"},
+		{"time unit", "extract(day from c1)", "extract(month from c1)"},
+		{"format selector", "get_format(date, 'USA')", "get_format(time, 'USA')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := buildKey(t, tc.left, "utf8mb4_general_ci")
+			right := buildKey(t, tc.right, "utf8mb4_general_ci")
+			require.NotEqual(t, left, right)
+			require.Equal(t, left, buildKey(t, tc.left, "utf8mb4_general_ci"))
+			require.Equal(t, right, buildKey(t, tc.right, "utf8mb4_general_ci"))
+		})
+	}
+}
+
+func TestOnDuplicateExprMemoBuildKeyRejectsUnsupportedNodes(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	for _, exprSQL := range []string{
+		"abs(?)", "abs(@a)", "abs((select 1))", "abs(sum(c1))", "abs(row_number() over ())",
+	} {
+		t.Run(exprSQL, func(t *testing.T) {
+			stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "", "")
+			require.NoError(t, err)
+			expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+			memo.resetPerAssignmentState()
+			memo.prepareAssignment(expr)
+			_, ok := memo.buildKey(expr)
+			require.False(t, ok)
+		})
+	}
+
+	// A literal that cannot be restored must also prevent caching its parent.
+	stmt, err := parser.New().ParseOneStmt("select c1 + 1", "", "")
+	require.NoError(t, err)
+	expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.BinaryOperationExpr)
+	originalRight := expr.R
+	expr.R = ast.NewValueExpr(types.CreateBinaryJSON(int64(1)), "", "")
+	memo.resetPerAssignmentState()
+	memo.prepareAssignment(expr)
+	_, ok := memo.buildKey(expr)
+	require.False(t, ok)
+
+	expr.R = originalRight
+	memo.resetPerAssignmentState()
+	memo.prepareAssignment(expr)
+	_, ok = memo.buildKey(expr)
+	require.True(t, ok)
+}
+
 func TestOnDuplicateExprMemoBuildKeySkipsDeepNodes(t *testing.T) {
 	exprSQL := "c1"
 	for range maxOnDuplicateExprReuseKeyDepth {

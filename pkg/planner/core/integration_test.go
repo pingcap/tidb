@@ -145,6 +145,43 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions(t *tes
 	}
 }
 
+func TestInsertOnDuplicateUpdateExpressionReuseLiteralTypes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_collation(id int primary key, a varchar(64), b varchar(64), c int)")
+	for _, tc := range []struct {
+		name, a, b, expected string
+	}{
+		{"collation", "a = collation('x')", "b = collation(_utf8mb4'x')", "utf8mb4_general_ci utf8mb4_bin"},
+		{"comparison", "a = if('a' = 'A', 'yes', 'no')", "b = if(_utf8mb4'a' = 'A', 'yes', 'no')", "yes no"},
+		{"numeric type", "a = json_type(cast(abs(1) as json))", "b = json_type(cast(abs(1.) as json))", "INTEGER DOUBLE"},
+		{"bit width", "a = length(b'0000000000000001')", "b = length(b'1')", "2 1"},
+		{"binary introducer", "a = collation(_utf8mb4 x'78')", "b = collation(x'78')", "utf8mb4_bin binary"},
+	} {
+		for _, reuse := range []string{"off", "on"} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/reuse_%s/reverse_%t", tc.name, reuse, reverse), func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set names utf8mb4 collate utf8mb4_general_ci")
+					tk.MustExec("set default_collation_for_utf8mb4 = 'utf8mb4_bin'")
+					tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+					tk.MustExec("delete from t_collation")
+					tk.MustExec("insert into t_collation values(1, '', '', 0)")
+					assignments := []string{tc.a, tc.b}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					// The ABS calls bring the total function count to the reuse threshold.
+					tk.MustExec("insert into t_collation values(1, '', '', 0) on duplicate key update " + strings.Join(assignments, ", ") + ", c = abs(abs(abs(abs(abs(abs(0))))))")
+					tk.MustQuery("select a, b from t_collation").Check(testkit.Rows(tc.expected))
+				})
+			}
+		}
+	}
+}
+
 func TestAggPushDownEngine(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

@@ -651,7 +651,7 @@ func (ft *FieldType) RestoreAsCastType(ctx *format.RestoreCtx, explicitCharset b
 		if !skipWriteBinary && ft.flag&mysql.BinaryFlag != 0 {
 			ctx.WriteKeyWord(" BINARY")
 		}
-		if ft.charset != charset.CharsetBin && ft.charset != mysql.DefaultCharset {
+		if ft.charset != charset.CharsetBin && (ft.charset != mysql.DefaultCharset || ctx.Flags.HasRestoreForExpressionKey()) {
 			ctx.WriteKeyWord(" CHARSET ")
 			ctx.WriteKeyWord(ft.charset)
 		}
