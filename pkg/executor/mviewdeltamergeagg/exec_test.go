@@ -457,10 +457,7 @@ func TestAvgFinalizesFromUpdatedSumAndCounts(t *testing.T) {
 			{AggFunc: avgDesc, ColID: []int{7}, DependencyColID: []int{4, 5, 6}},
 		},
 		DeltaAggColCount: 3,
-		TargetInfo: &model.TableInfo{MaterializedView: &model.MaterializedViewInfo{
-			DefinitionDivPrecisionIncrement: 4,
-		}},
-		WorkerCnt: 2,
+		WorkerCnt:        2,
 	}
 	writer := &collectWriter{}
 	mergeExec.Writer = writer
@@ -569,10 +566,7 @@ func TestAvgFinalizesFromUpdatedRealSumAndCounts(t *testing.T) {
 			{AggFunc: avgDesc, ColID: []int{7}, DependencyColID: []int{4, 5, 6}},
 		},
 		DeltaAggColCount: 3,
-		TargetInfo: &model.TableInfo{MaterializedView: &model.MaterializedViewInfo{
-			DefinitionDivPrecisionIncrement: 4,
-		}},
-		WorkerCnt: 2,
+		WorkerCnt:        2,
 	}
 	writer := &collectWriter{}
 	mergeExec.Writer = writer

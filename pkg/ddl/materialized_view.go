@@ -359,8 +359,6 @@ func InitMViewSession(
 		}
 		originalVars[assignment.name] = oldValue
 	}
-	// The definition stores an effective precision. SET 0 maps to the default.
-	sessVars.DivPrecisionIncrement = mviewInfo.DefinitionDivPrecisionIncrement
 	sessVars.CurrentDB = currentDB
 	if resourceGroup != "" {
 		sessVars.ResourceGroupName = resourceGroup

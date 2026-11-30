@@ -26,9 +26,6 @@ func (e *Exec) buildAvgMerger(
 	colID2ComputedIdx map[int]int,
 	childTypes []*types.FieldType,
 ) (aggMerger, error) {
-	if e.TargetInfo == nil || e.TargetInfo.MaterializedView == nil {
-		return nil, errors.New("AVG merge requires materialized view metadata")
-	}
 	if len(mapping.ColID) != 1 {
 		return nil, errors.Errorf("AVG mapping expects exactly 1 output column, got %d", len(mapping.ColID))
 	}
@@ -75,7 +72,7 @@ func (e *Exec) buildAvgMerger(
 		countExprRef:          refs[1],
 		countStarRef:          refs[2],
 		retTp:                 retTp,
-		divPrecisionIncrement: e.TargetInfo.MaterializedView.DefinitionDivPrecisionIncrement,
+		divPrecisionIncrement: e.Ctx().GetSessionVars().GetDivPrecisionIncrement(),
 	}, nil
 }
 
@@ -91,10 +88,6 @@ type avgMerger struct {
 func (m *avgMerger) outputColIDs() []int { return m.outputCols }
 
 func (m *avgMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*chunk.Column, outputCols []*chunk.Column, _ *mergeWorkerData) error {
-	_, err := resolveSingleOutputOldColumn("avg", input, outputCols, m.outputCols)
-	if err != nil {
-		return err
-	}
 	// AVG is finalized from the updated SUM/COUNT state, never from the old AVG value.
 	sumCol, err := getDepColumn(input, computedByOrder, m.sumRef)
 	if err != nil {

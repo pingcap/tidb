@@ -17,6 +17,7 @@ package mview
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -1123,6 +1124,9 @@ func mapAvgDependencies(
 	aggCols []aggColInfo,
 	argNotNullByOffset map[int]bool,
 ) (map[int][3]int, error) {
+	if !slices.ContainsFunc(aggCols, func(ac aggColInfo) bool { return ac.info.Kind == AggAvg }) {
+		return nil, nil
+	}
 	type avgArgDependencies struct {
 		sumIdx   int
 		countIdx int
@@ -1130,27 +1134,32 @@ func mapAvgDependencies(
 	dependenciesByArg := make(map[string]avgArgDependencies)
 	countStarIdx := -1
 	for i, ac := range aggCols {
-		if ac.info.Kind == AggCountStar {
+		switch ac.info.Kind {
+		case AggCountStar:
 			if countStarIdx < 0 {
 				countStarIdx = i
 			}
 			continue
+		case AggSum, AggCount:
+		default:
+			continue
 		}
-		deps, exists := dependenciesByArg[ac.info.ArgColName]
+		argName := ac.info.ArgColName
+		if argName == "" {
+			continue
+		}
+		deps, exists := dependenciesByArg[argName]
 		if !exists {
 			deps = avgArgDependencies{sumIdx: -1, countIdx: -1}
 		}
-		switch ac.info.Kind {
-		case AggSum:
+		if ac.info.Kind == AggSum {
 			if deps.sumIdx < 0 {
 				deps.sumIdx = i
 			}
-		case AggCount:
-			if deps.countIdx < 0 {
-				deps.countIdx = i
-			}
+		} else if deps.countIdx < 0 {
+			deps.countIdx = i
 		}
-		dependenciesByArg[ac.info.ArgColName] = deps
+		dependenciesByArg[argName] = deps
 	}
 
 	avgDeps := make(map[int][3]int)
@@ -1158,17 +1167,17 @@ func mapAvgDependencies(
 		if ac.info.Kind != AggAvg {
 			continue
 		}
-		deps := dependenciesByArg[ac.info.ArgColName]
-		sumIdx, countIdx := deps.sumIdx, deps.countIdx
-		if countIdx < 0 && argNotNullByOffset[ac.info.MVOffset] {
-			countIdx = countStarIdx
-		}
-		if sumIdx < 0 {
+		deps, exists := dependenciesByArg[ac.info.ArgColName]
+		if !exists || deps.sumIdx < 0 {
 			return nil, errors.Errorf(
 				"AVG expression %s at mv offset %d requires matching SUM(expr)",
 				restoreExpr(ac.argExpr),
 				ac.info.MVOffset,
 			)
+		}
+		countIdx := deps.countIdx
+		if countIdx < 0 && argNotNullByOffset[ac.info.MVOffset] {
+			countIdx = countStarIdx
 		}
 		if countIdx < 0 {
 			return nil, errors.Errorf(
@@ -1177,7 +1186,7 @@ func mapAvgDependencies(
 				ac.info.MVOffset,
 			)
 		}
-		avgDeps[i] = [3]int{sumIdx, countIdx, countStarIdx}
+		avgDeps[i] = [3]int{deps.sumIdx, countIdx, countStarIdx}
 	}
 	return avgDeps, nil
 }

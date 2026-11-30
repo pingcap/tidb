@@ -556,11 +556,13 @@ func TestInitMViewSession(t *testing.T) {
 	definition := &model.MaterializedViewInfo{DefinitionTimeZone: model.TimeZoneLocation{Name: "UTC"}}
 	restore, err = InitMViewSession(sessVars, definition, "mv_db", "mv_group")
 	require.NoError(t, err)
-	require.Zero(t, sessVars.DivPrecisionIncrement)
+	require.Equal(t, vardef.DefDivPrecisionIncrement, sessVars.DivPrecisionIncrement)
 	value, keep, err := sessVars.GetSessionStatesSystemVar(vardef.DivPrecisionIncrement)
 	require.NoError(t, err)
 	require.True(t, keep)
 	require.Equal(t, "0", value)
+	require.NoError(t, workerVars.SetSystemVar(vardef.DivPrecisionIncrement, value))
+	require.Equal(t, sessVars.DivPrecisionIncrement, workerVars.DivPrecisionIncrement)
 	restore()
 	require.Equal(t, 2, sessVars.DivPrecisionIncrement)
 
