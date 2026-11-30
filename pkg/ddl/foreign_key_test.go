@@ -471,3 +471,25 @@ func TestDropForeignKeyDuplicateObjects(t *testing.T) {
 		tk.MustQuery("show tables like 'c'").Check(testkit.Rows())
 	}
 }
+
+func TestForeignKeyDropOrderBoundaries(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database fk_other")
+	tk.MustExec("use test")
+	tk.MustExec("create table p(id int primary key)")
+	tk.MustExec("create table fk_other.p(id int primary key, pid int, foreign key(pid) references test.p(id))")
+	tk.MustExec("drop table test.p, fk_other.p")
+	tk.MustExec("create table self_ref(id int primary key, pid int, foreign key(pid) references self_ref(id))")
+	tk.MustExec("drop table if exists self_ref,self_ref")
+	tk.MustExec("create table a(id int primary key, pid int)")
+	tk.MustExec("create table b(id int primary key, pid int, foreign key(pid) references a(id))")
+	tk.MustExec("alter table a add foreign key(pid) references b(id)")
+	require.Error(t, tk.ExecToErr("drop table if exists a,a,b"))
+	tk.MustQuery("show tables like 'a'").Check(testkit.Rows("a"))
+	tk.MustQuery("show tables like 'b'").Check(testkit.Rows("b"))
+	tk.MustExec("set foreign_key_checks=0")
+	tk.MustExec("drop table if exists a,a,b")
+	tk.MustQuery("show tables like 'a'").Check(testkit.Rows())
+	tk.MustQuery("show tables like 'b'").Check(testkit.Rows())
+}

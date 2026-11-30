@@ -17,6 +17,7 @@ package ddl
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"slices"
 	"strings"
 	"testing"
@@ -567,5 +568,40 @@ func TestMaterializedViewShadowTableExpiration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.expired, isMaterializedViewShadowTableExpired(tc.name, now))
 		})
+	}
+}
+
+func TestForeignKeyDropOrderInvariants(t *testing.T) {
+	for seed := int64(0); seed < 1000; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		n := 2 + rng.Intn(30)
+		tables := make([]*model.TableInfo, n)
+		var edges [][2]int
+		var objects []*ast.TableName
+		for i := range tables {
+			tables[i] = &model.TableInfo{ID: int64(i + 1), Name: ast.NewCIStr(fmt.Sprintf("t%d", i))}
+			for j := 0; j < i; j++ {
+				if rng.Intn(4) == 0 {
+					edges = append(edges, [2]int{i, j})
+					tables[i].ForeignKeys = append(tables[i].ForeignKeys, &model.FKInfo{Version: model.FKVersion1, RefSchema: ast.NewCIStr("test"), RefTable: tables[j].Name})
+				}
+			}
+			for k := 0; k < 1+rng.Intn(4); k++ {
+				objects = append(objects, &ast.TableName{Schema: ast.NewCIStr("test"), Name: tables[i].Name})
+			}
+		}
+		rng.Shuffle(len(objects), func(i, j int) { objects[i], objects[j] = objects[j], objects[i] })
+		ordered := orderDropTableObjectsByForeignKey(infoschema.MockInfoSchema(tables), objects)
+		require.ElementsMatch(t, objects, ordered, "seed=%d", seed)
+		first, last := map[string]int{}, map[string]int{}
+		for i, o := range ordered {
+			if _, ok := first[o.Name.L]; !ok {
+				first[o.Name.L] = i
+			}
+			last[o.Name.L] = i
+		}
+		for _, edge := range edges {
+			require.Less(t, last[tables[edge[0]].Name.L], first[tables[edge[1]].Name.L], "seed=%d edge=%v", seed, edge)
+		}
 	}
 }
