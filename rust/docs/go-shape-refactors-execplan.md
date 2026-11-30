@@ -84,8 +84,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   wraps it. Rust's `TikvStore` (54 files, 17 crates) is used as client-go's
   `KVStore` plus a runtime. So B2.3 is a layer removal (like R1): copr and
   txn take client-go's `KvStore`, and only Go's `tikvStore` moves to
-  `tidb-store-driver`, with `gc_state` and `tikv_region_store`. Original B2
-  scope:
+  `tidb-store-driver`, with `gc_state` and `tikv_region_store`.
+  Recon: `TikvStore` = client-go's `KVStore` (`store`, `pd_http_client` =
+  Go `KVStore.pdHttpClient`) + Go `tikvStore`'s `meta_service_info` + a
+  Rust tokio `runtime`. Copr and txn use `.store()`, `block_on`/`runtime`,
+  `check_visibility` and `cluster_id`: client-go `KVStore` calls and the
+  sync-over-async glue. Step 1: copr and txn hold client-go's `KvStore`
+  (which already owns its `StoreRuntime`); step 2 (with R3): the runtime glue.
+  Original B2 scope:
 - [ ] B2 One crate for Go `pkg/kv` (`tidb-kv`): move `tidb-txnkv`'s
   `pkg/kv` modules (`key`, `key_flags`, `kv_request`, `kv_response`,
   `kv_storage`, `option`, `mpp`, `handle`, `checker`, `cache_db`, `iteration`,
