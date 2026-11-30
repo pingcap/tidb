@@ -824,21 +824,21 @@ fn a_failed_commit_files_its_error_in_the_warning_buffer() {
 /// it selected, file the row.
 #[test]
 fn a_failed_locking_read_files_its_error_in_the_warning_buffer() {
-    use tidb_kv::transaction::PessimisticLockFailure;
+    use tikv_client::error::StaticError;
     for (sql, failure, code) in [
         (
             "SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT",
-            PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockAcquireFailedNoWait),
             3572,
         ),
         (
             "SELECT v FROM t WHERE id = 1 FOR UPDATE",
-            PessimisticLockFailure::LockWaitTimeout { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockWaitTimeout),
             1205,
         ),
         (
             "SELECT v FROM t WHERE id >= 1 FOR UPDATE",
-            PessimisticLockFailure::LockWaitTimeout { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockWaitTimeout),
             1205,
         ),
     ] {
@@ -1583,15 +1583,15 @@ fn transaction_observation_batch_text_prepared_and_failed_commit_share_history()
 /// try restarting transaction`.
 #[test]
 fn a_failed_locking_read_records_its_go_class_in_last_query_info() {
-    use tidb_kv::transaction::PessimisticLockFailure;
+    use tikv_client::error::StaticError;
     for (failure, expected) in [
         (
-            PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockAcquireFailedNoWait),
             "[tikv:3572]Statement aborted because lock(s) could not be acquired immediately \
              and NOWAIT is set.",
         ),
         (
-            PessimisticLockFailure::LockWaitTimeout { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockWaitTimeout),
             "[tikv:1205]Lock wait timeout exceeded; try restarting transaction",
         ),
     ] {

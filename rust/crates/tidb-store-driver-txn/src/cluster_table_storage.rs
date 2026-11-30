@@ -66,13 +66,13 @@ use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_hack::GoToLower;
 use tidb_kv::rpc::{UnaryCallContext, UnaryCancellation};
-use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticCoordinatorError, PessimisticLockFailure, SchemaLease, SchemaLeaseChecker, TransactionCause};
+use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticCoordinatorError, SchemaLease, SchemaLeaseChecker};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
 use tidb_store_driver_error::pessimistic_lock_error::{
     go_error_to_sql_error, lock_error_action, lock_error_deadlock, lock_error_to_sql_error,
-    locked_with_conflict_error, transaction_cause_to_sql_error, LockErrorAction, LockSqlError,
+    locked_with_conflict_error, write_conflict_sql_error, LockErrorAction, LockSqlError,
     PessimisticStatementRetry,
 };
 
@@ -2509,11 +2509,7 @@ fn schema_lease_for_keys<'a>(
 /// its retry arguments.
 pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
     if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
-        let args = crate::txn_error::new_write_conflict_args(conflict, *redaction);
-        return transaction_cause_to_sql_error(&TransactionCause::WriteConflict {
-            detail: args.detail(),
-            args: Some(Box::new(args)),
-        });
+        return write_conflict_sql_error(crate::txn_error::new_write_conflict_args(conflict, *redaction));
     }
     if let Some(error) = error.downcast_ref::<OptimisticCoordinatorError>() {
         return coordinator_sql_error(error.clone());

@@ -457,11 +457,9 @@ impl<S: PdClient> TikvTxn<S> {
                 error,
             ));
         }
-        match crate::driver::tikv_transaction::classify_client_cause(&error) {
-            TransactionCause::BackoffExhausted { terminal, detail } => {
-                OptimisticCoordinatorError::SnapshotBackoff { terminal, detail }
-            }
-            _ => Self::read_error(error),
+        match crate::driver::tikv_transaction::exhausted_backoff(&error) {
+            Some((terminal, detail)) => OptimisticCoordinatorError::SnapshotBackoff { terminal, detail },
+            None => Self::read_error(error),
         }
     }
     /// Replace the statement's snapshot settings without changing transaction state.

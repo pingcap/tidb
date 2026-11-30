@@ -700,14 +700,13 @@ impl MutationBuffer {
             }
             // Go `extractKeyErr` -> `newWriteConflictError`.
             Err(tikv_client::transaction::unionstore::PipelinedError::Client(error)) => {
-                match crate::driver::tikv_transaction::classify_client_cause(&error) {
-                    tidb_kv::transaction::TransactionCause::WriteConflict { detail, .. } => {
-                        Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
-                            &tidb_kv::kv_errors::ERR_WRITE_CONFLICT
-                                .gen_with_stack(format!("Write conflict, {detail} [try again later]")),
-                        )))
+                let text = error.to_string();
+                let error = crate::txn_error::extract_key_err(Box::new(error));
+                match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+                    Some(conflict) if tidb_kv::ERR_WRITE_CONFLICT.equal(Some(conflict)) => {
+                        Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(conflict)))
                     }
-                    _ => Err(StorageError::Backend(error.to_string())),
+                    _ => Err(StorageError::Backend(text)),
                 }
             }
             Err(error) => Err(StorageError::Backend(error.to_string())),

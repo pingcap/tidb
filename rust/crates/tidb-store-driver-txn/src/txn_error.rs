@@ -224,12 +224,20 @@ pub fn extract_key_err_with_redaction(
     redaction: Redaction,
 ) -> Box<dyn std::error::Error + Send + Sync> {
     let source: &(dyn std::error::Error + 'static) = error.as_ref();
-    if let Some(lost) = tikv_client::error::chain(source)
-        .find_map(|e| e.downcast_ref::<tikv_client::error::SharedLockLostError>())
-    {
+    // client-go's `ExtractKeyErr` decodes a key error's `SharedLockLost`; a
+    // client-rust path that returns the raw key error is decoded here.
+    let lost = tikv_client::error::chain(source).find_map(|e| {
+        e.downcast_ref::<tikv_client::error::SharedLockLostError>()
+            .map(|lost| &lost.shared_lock_lost)
+            .or_else(|| match e.downcast_ref::<tikv_client::Error>() {
+                Some(tikv_client::Error::KeyError(key_error)) => key_error.shared_lock_lost.as_ref(),
+                _ => None,
+            })
+    });
+    if let Some(lost) = lost {
         return Box::new(tidb_kv::ERR_SHARED_LOCK_LOST.gen_with_stack_by_args(&[
-            lost.shared_lock_lost.start_ts.into(),
-            tikv_client::redact::key(&lost.shared_lock_lost.key).as_str().into(),
+            lost.start_ts.into(),
+            tikv_client::redact::key(&lost.key).as_str().into(),
         ]));
     }
     if let Some(conflict) = tikv_client::error::chain(source)

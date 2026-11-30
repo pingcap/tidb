@@ -1944,7 +1944,6 @@ fn zap_error(error: impl fmt::Display) -> tidb_log::Field {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_kv::transaction::TransactionCause;
 
     #[test]
     fn committed_action_retry_matches_go_classification_and_budget() {

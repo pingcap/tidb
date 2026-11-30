@@ -25,8 +25,8 @@ pub use coordinator_error::OptimisticCoordinatorError;
 pub use mutation::{BufferMutation, BufferMutationOp, MutationSetError};
 pub use mutation_plan::MutationPlan;
 pub use pessimistic::{
-    AcquiredLocks, LockWaitTime, PessimisticLockFailure,
+    AcquiredLocks, LockWaitTime,
 };
 pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
-pub use state::{OptimisticTransactionReceipt, OptimisticTransactionState, ReadOnlyTransaction, TransactionCause};
+pub use state::{OptimisticTransactionReceipt, OptimisticTransactionState, ReadOnlyTransaction};
 

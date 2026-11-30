@@ -16,9 +16,9 @@
 
 use std::fmt;
 
-use tidb_kv::transaction::{OptimisticCoordinatorError, TransactionCause};
+use tidb_kv::transaction::OptimisticCoordinatorError;
 
-use crate::pessimistic_lock_error::{transaction_cause_to_sql_error, LockSqlError};
+use crate::pessimistic_lock_error::{backoff_exhausted_to_sql_error, LockSqlError};
 
 /// Preserve registered snapshot failures; other failures before a commit
 /// verdict retain the existing generic transaction diagnostic.
@@ -29,7 +29,7 @@ pub fn coordinator_sql_error(error: OptimisticCoordinatorError) -> LockSqlError 
             LockSqlError::from(tidb_terror::MysqlError::from_terror(&error))
         }
         OptimisticCoordinatorError::SnapshotBackoff { terminal, detail } => {
-            transaction_cause_to_sql_error(&TransactionCause::BackoffExhausted { terminal, detail })
+            backoff_exhausted_to_sql_error(terminal, &detail)
         }
         // Go `ToTiDBErr`: client-go's `ErrTxnAbortedByGC` becomes TiDB's
         // `ErrTxnAbortedByGC` (9006) and `ErrPDServerTimeout` keeps its own.

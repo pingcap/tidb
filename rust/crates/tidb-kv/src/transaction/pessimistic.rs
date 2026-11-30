@@ -13,9 +13,7 @@
 // limitations under the License.
 
 //! TiDB lock errors and statement contracts over client-rust.
-use super::TransactionCause;
 use std::collections::BTreeMap;
-use std::fmt;
 use std::time::Duration;
 
 /// Wait budget for one locking statement, in client-go's exact encoding.
@@ -34,71 +32,6 @@ impl Default for LockWaitTime {
         Self::Timeout(Duration::from_secs(
             tidb_vardef::defaults::DEF_INNODB_LOCK_WAIT_TIMEOUT as u64,
         ))
-    }
-}
-
-/// Why one locking statement failed.
-///
-/// The first four variants are statement-scoped in TiDB: the transaction stays
-/// usable and the SQL layer decides whether to retry the statement under a
-/// newer `for_update_ts`. [`Self::Transaction`] is not — it ends the
-/// transaction, exactly like the optimistic path's causes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PessimisticLockFailure {
-    /// TiKV's deadlock detector proved a cycle. The statement must be aborted;
-    /// retrying it would recreate the same cycle.
-    Deadlock(tikv_client::DeadlockError),
-    /// A newer version of a key was committed after this statement's
-    /// `for_update_ts`. Retry the statement under a fresh one.
-    WriteConflict {
-        /// TiKV conflict diagnostic.
-        detail: String,
-    },
-    /// `NOWAIT` was requested and the key is locked by a live transaction.
-    LockAcquireFailAndNoWaitSet {
-        /// Exact encoded key that is locked.
-        key: Vec<u8>,
-    },
-    /// The statement's lock-wait budget elapsed while a live owner held the key.
-    LockWaitTimeout {
-        /// Exact encoded key that is locked.
-        key: Vec<u8>,
-    },
-    /// Go `ToTiDBErr`: a SQL killer signal fails this statement.
-    Interrupted(tidb_terror::TerrorError),
-    /// Anything that ends the transaction rather than the statement.
-    Transaction(TransactionCause),
-}
-
-impl fmt::Display for PessimisticLockFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Deadlock(detail) => write!(
-                formatter,
-                "deadlock detected on txn {} over key {:?}",
-                detail.deadlock.lock_ts, detail.deadlock.lock_key
-            ),
-            Self::WriteConflict { detail } => {
-                write!(formatter, "pessimistic write conflict: {detail}")
-            }
-            Self::LockAcquireFailAndNoWaitSet { .. } => {
-                formatter.write_str("lock acquisition failed and NOWAIT is set")
-            }
-            Self::LockWaitTimeout { .. } => formatter.write_str("lock wait timeout exceeded"),
-            Self::Interrupted(error) => error.fmt(formatter),
-            Self::Transaction(cause) => cause.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for PessimisticLockFailure {}
-
-impl PessimisticLockFailure {
-    /// Whether the transaction survives this failure and the SQL layer may
-    /// retry only the statement under a newer `for_update_ts`.
-    #[must_use]
-    pub const fn is_statement_scoped(&self) -> bool {
-        !matches!(self, Self::Transaction(_))
     }
 }
 

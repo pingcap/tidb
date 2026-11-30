@@ -46,7 +46,7 @@ fn commit_error(error: Box<dyn std::error::Error + Send + Sync>) -> SqlQueryErro
     let error = tidb_store_driver_txn::txn_error::extract_key_err(error);
     sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
 }
-use tidb_kv::cluster_storage::{DuplicateKeyHint, SnapshotPairs};
+use tidb_kv::cluster_storage::SnapshotPairs;
 use tidb_kv::storage::StorageError;
 use tidb_kv::Key;
 
@@ -97,7 +97,9 @@ pub(super) struct MockCluster {
     /// One-shot statement-scoped failure for the next pessimistic lock
     /// attempt: the 3572 NOWAIT refusal or the 1205 timeout TiKV answers
     /// when another transaction holds the key.
-    pub(super) fail_next_lock: Mutex<Option<tidb_kv::transaction::PessimisticLockFailure>>,
+    /// client-go's error the next statement lock fails with (Go
+    /// `tikvTxn.LockKeys` applies `extractKeyErr` to it).
+    pub(super) fail_next_lock: Mutex<Option<tikv_client::Error>>,
     /// The outcome of a lock the running statement took during execution
     /// (`SelectLockExec`'s `doLockKeys`) and failed on, for the statement
     /// owner to take back.
@@ -338,7 +340,9 @@ impl ClusterSnapshot for MockSnapshot {
         self.cluster.lock_waits.lock().unwrap().push(wait);
         let failure = if let Some(failure) = self.cluster.fail_next_lock.lock().unwrap().take() {
             StatementLockFailure::Statement(
-                tidb_store_driver_error::pessimistic_lock_error::lock_failure_to_sql_error(&failure),
+                tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
+                    &*tidb_store_driver_txn::txn_error::extract_key_err(Box::new(failure)),
+                ),
             )
         } else if self
             .cluster
@@ -765,7 +769,9 @@ impl OpenClusterTransaction for MockSessionTransaction {
         }
         if let Some(failure) = self.cluster.fail_next_lock.lock().unwrap().take() {
             return Ok(LockKeysOutcome::StatementError(
-                tidb_store_driver_error::pessimistic_lock_error::lock_failure_to_sql_error(&failure),
+                tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
+                    &*tidb_store_driver_txn::txn_error::extract_key_err(Box::new(failure)),
+                ),
             ));
         }
         if self

@@ -391,135 +391,27 @@ pub(crate) fn go_error(error: TikvTransactionError) -> Box<dyn std::error::Error
     }
 }
 
-/// Maps one engine failure onto the facade's cause vocabulary.
-pub(crate) fn classify_cause(error: &TikvTransactionError) -> tidb_kv::transaction::TransactionCause {
-    use tidb_kv::transaction::TransactionCause;
-
-    let TikvTransactionError::Client(client_error) = error else {
-        return TransactionCause::Transport {
-            detail: error.to_string(),
-        };
-    };
-    classify_client_cause(client_error)
-}
-
-/// Go `newWriteConflictError`'s arguments for TiKV's `WriteConflict`.
-fn write_conflict_args(
-    conflict: &tikv_client::proto::kvrpcpb::WriteConflict,
-) -> tidb_kv::driver::transaction_error::WriteConflictArgs {
-    use tidb_kv::driver::transaction_error::Redaction;
-    crate::txn_error::new_write_conflict_args(
-        &crate::txn_error::write_conflict_from_proto(conflict),
-        Redaction::current(),
-    )
-}
-
-pub(crate) fn classify_client_cause(
-    client_error: &tikv_client::Error,
-) -> tidb_kv::transaction::TransactionCause {
-    use tidb_kv::transaction::TransactionCause;
-    use tikv_client::Error as ClientError;
-    if let Some(terminal) = tidb_store_driver_error::backoff::client_backoff_terminal(client_error) {
-        return TransactionCause::BackoffExhausted {
-            terminal,
-            detail: client_error.to_string(),
-        };
+/// client-go's backoffer ran out: the longest-slept config's sentinel
+/// (`longestSleepCfg.err`), and the text it reports, if `error` is one --
+/// directly, inside a pessimistic-lock wrapper, as the first of several key
+/// errors, or as a PD region lookup's exhausted retry.
+pub(crate) fn exhausted_backoff(error: &tikv_client::Error) -> Option<(tikv_client::retry::RetryTerminal, String)> {
+    if let Some(terminal) = tidb_store_driver_error::backoff::client_backoff_terminal(error) {
+        return Some((terminal, error.to_string()));
     }
-    match client_error {
-        ClientError::PessimisticLockError { inner, .. } => classify_client_cause(inner),
-        ClientError::ExtractedErrors(errors) | ClientError::MultipleKeyErrors(errors)
-            if !errors.is_empty() =>
-        {
-            classify_client_cause(&errors[0])
+    match error {
+        tikv_client::Error::PessimisticLockError { inner, .. } => exhausted_backoff(inner),
+        tikv_client::Error::ExtractedErrors(errors) | tikv_client::Error::MultipleKeyErrors(errors) => {
+            errors.first().and_then(exhausted_backoff)
         }
-        ClientError::SharedLockLost(lost) => TransactionCause::SharedLockLost {
-            start_ts: lost.shared_lock_lost.start_ts,
-            key: tikv_client::redact::key(&lost.shared_lock_lost.key),
-        },
-        ClientError::KeyExists(exists) => TransactionCause::AlreadyExists {
-            key: exists.already_exist.key.clone(),
-            value: exists.value.clone(),
-            detail: client_error.to_string(),
-        },
-        ClientError::AssertionFailed(failed) => TransactionCause::AssertionFailed {
-            key: failed.assertion_failed.key.clone(),
-            assertion: failed.assertion_failed.assertion,
-            start_ts: failed.assertion_failed.start_ts,
-            existing_start_ts: failed.assertion_failed.existing_start_ts,
-            existing_commit_ts: failed.assertion_failed.existing_commit_ts,
-            detail: client_error.to_string(),
-        },
-        // Go `extractKeyErr` -> `newWriteConflictError`: TiKV's conflict
-        // fields rendered into `ErrWriteConflict`, keys redacted under the
-        // process redaction mode as terror's `RedactArgPos` redacts them.
-        ClientError::WriteConflict(conflict) => {
-            let args = write_conflict_args(&conflict.conflict);
-            TransactionCause::WriteConflict {
-                detail: args.detail(),
-                args: Some(Box::new(args)),
-            }
-        }
-        ClientError::WriteConflictInLatch(_) => TransactionCause::WriteConflict {
-            detail: client_error.to_string(),
-            args: None,
-        },
-        ClientError::ResolveLockError(locks) => TransactionCause::Lock {
-            key: locks
-                .first()
-                .map(|lock| lock.key.clone())
-                .unwrap_or_default(),
-            detail: client_error.to_string(),
-        },
-        // Go: `pkg/store/driver/txn/error.go`'s `extractKeyErr` special-cases
-        // `*tikverr.ErrSharedLockLost` before falling through to a generic
-        // mapping. The client's own `KeyError` doesn't decode this into a
-        // dedicated variant, so it surfaces here as the generic `KeyError`
-        // fallback instead.
-        ClientError::KeyError(key_error) if key_error.shared_lock_lost.is_some() => {
-            let lost = key_error.shared_lock_lost.as_ref().unwrap();
-            TransactionCause::SharedLockLost {
-                start_ts: lost.start_ts,
-                key: tikv_client::redact::key(&lost.key),
-            }
-        }
-        // Go: `pkg/store/driver/error/error.go`'s `ToTiDBErr` special-cases
-        // `*tikverr.ErrPDServerTimeout` distinctly from a generic transport
-        // failure. client-go's own `Backoffer.BackoffWithCfgAndMaxSleep`
-        // picks the config with the longest accumulated sleep and returns
-        // *that* config's sentinel error once the overall budget is
-        // exhausted; `retry.BoPDRPC`'s sentinel is exactly `ErrPDServerTimeout`
-        // (`config/retry/config.go`). The vendored client models the same
-        // "longest sleep wins" selection in `RetryError::Exhausted { terminal, .. }`.
-        ClientError::RegionLookupRetry(retry_error) => match retry_error.as_ref() {
+        tikv_client::Error::RegionLookupRetry(retry) => match retry.as_ref() {
             tikv_client::retry::RetryError::Exhausted {
                 terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
                 ..
-            } => TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::RetryTerminal::PdServerTimeout,
-                detail: retry_error.to_string(),
-            },
-            _ => TransactionCause::Region {
-                detail: retry_error.to_string(),
-            },
+            } => Some((tikv_client::retry::RetryTerminal::PdServerTimeout, retry.to_string())),
+            _ => None,
         },
-        ClientError::RegionError(error) => TransactionCause::Region {
-            detail: format!("{error:?}"),
-        },
-        ClientError::StringError(detail) => TransactionCause::InvalidResponse {
-            detail: detail.clone(),
-        },
-        // Go `checkSchemaValid` returns the checker's own error.
-        ClientError::External(error)
-            if let Some(schema) =
-                error.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>() =>
-        {
-            TransactionCause::SchemaLease {
-                error: schema.error.clone(),
-            }
-        }
-        _ => TransactionCause::Transport {
-            detail: client_error.to_string(),
-        },
+        _ => None,
     }
 }
 
@@ -789,32 +681,25 @@ mod tests {
 
     use tikv_client::proto::kvrpcpb::{KeyError, SharedLockLost};
 
-    use super::{classify_cause, TikvTransactionError};
-    use tidb_kv::transaction::TransactionCause;
+    use super::TikvTransactionError;
+
+    /// Go `extractKeyErr` of a commit's client-go error.
+    fn go(error: tikv_client::Error) -> Box<dyn std::error::Error + Send + Sync> {
+        crate::txn_error::extract_key_err(super::go_error(TikvTransactionError::Client(error)))
+    }
 
     // Go: `pkg/store/driver/txn/driver_test.go`'s
-    // `TestSharedLockLostErrorMapping` proves the same classification for
-    // `*tikverr.ErrSharedLockLost`.
+    // `TestSharedLockLostErrorMapping`: `*tikverr.ErrSharedLockLost` is
+    // `ErrSharedLockLost` with the redacted key.
     #[test]
-    fn a_shared_lock_lost_key_error_classifies_as_shared_lock_lost() {
-        let error =
-            TikvTransactionError::Client(tikv_client::Error::KeyError(Box::new(KeyError {
-                shared_lock_lost: Some(SharedLockLost {
-                    key: b"primary".to_vec(),
-                    start_ts: 42,
-                }),
-                ..KeyError::default()
-            })));
-
-        let cause = classify_cause(&error);
-        assert!(matches!(
-            cause,
-            TransactionCause::SharedLockLost { start_ts: 42, .. }
-        ));
-        let TransactionCause::SharedLockLost { key, .. } = cause else {
-            unreachable!()
-        };
-        assert_eq!(key, tikv_client::redact::key(b"primary"));
+    fn a_shared_lock_lost_key_error_is_err_shared_lock_lost() {
+        let error = go(tikv_client::Error::KeyError(Box::new(KeyError {
+            shared_lock_lost: Some(SharedLockLost { key: b"primary".to_vec(), start_ts: 42 }),
+            ..KeyError::default()
+        })));
+        assert!(tidb_kv::ERR_SHARED_LOCK_LOST.equal(Some(&*error)), "{error}");
+        assert!(error.to_string().contains(&tikv_client::redact::key(b"primary")), "{error}");
+        assert!(error.to_string().contains("txnStartTS=42"), "{error}");
     }
 
     // Go: `extractKeyErr` -> `newWriteConflictError` renders TiKV's
@@ -822,48 +707,46 @@ mod tests {
     // `ErrWriteConflict`; the protobuf text of the client error never
     // reaches the message.
     #[test]
-    fn a_write_conflict_classifies_with_go_s_write_conflict_detail() {
+    fn a_write_conflict_is_go_s_new_write_conflict_error() {
         use tikv_client::proto::kvrpcpb::{write_conflict::Reason, WriteConflict};
 
         // Table 28, handle 20.
         let key = b"t\x80\x00\x00\x00\x00\x00\x00\x1c_r\x80\x00\x00\x00\x00\x00\x00\x14".to_vec();
-        let error = TikvTransactionError::Client(tikv_client::Error::WriteConflict(
-            tikv_client::error::WriteConflictError {
-                conflict: WriteConflict {
-                    start_ts: 10,
-                    conflict_ts: 11,
-                    conflict_commit_ts: 12,
-                    key: key.clone(),
-                    primary: key,
-                    reason: Reason::Optimistic as i32,
-                    ..WriteConflict::default()
-                },
+        let error = go(tikv_client::Error::WriteConflict(tikv_client::error::WriteConflictError {
+            conflict: WriteConflict {
+                start_ts: 10,
+                conflict_ts: 11,
+                conflict_commit_ts: 12,
+                key: key.clone(),
+                primary: key,
+                reason: Reason::Optimistic as i32,
+                ..WriteConflict::default()
             },
-        ));
-
-        let TransactionCause::WriteConflict { detail, args } = classify_cause(&error) else {
-            panic!("write conflict identity lost");
+        }));
+        let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() else {
+            panic!("write conflict identity lost: {error}");
         };
+        let args = crate::txn_error::new_write_conflict_args(conflict, *redaction);
         assert_eq!(
-            detail,
+            args.detail(),
             "txnStartTS=10, conflictStartTS=11, conflictCommitTS=12, \
              key={tableID=28, handle=20}, originalKey=74800000000000001c5f728000000000000014, \
              primary={tableID=28, handle=20}, originalPrimaryKey=74800000000000001c5f728000000000000014, \
              reason=Optimistic"
         );
-        // The arguments travel with the cause, split where Go splits them,
-        // so the session can name the table in `args[3]`/`args[5]`.
-        let args = args.expect("TiKV supplied the conflict fields");
+        // The arguments split where Go splits them, so the session can name
+        // the table in `args[3]`/`args[5]`.
         assert_eq!(
             args.key_table_id,
             tidb_kv::driver::transaction_error::RedactArg::Str("{tableID=28".to_owned())
         );
         assert_eq!(args.primary_table_id, args.key_table_id);
-        assert_eq!(args.detail(), detail);
     }
 
+    // Go `errors.As(err, &tikverr.ErrAssertionFailed)` reaches the failure
+    // through the client's key-error wrappers with every wire field.
     #[test]
-    fn assertion_classification_retains_the_complete_wire_failure() {
+    fn an_assertion_failure_keeps_the_complete_wire_failure() {
         use tikv_client::proto::kvrpcpb::AssertionFailed;
 
         for assertion in [0, 1, 2, 99] {
@@ -877,84 +760,49 @@ mod tests {
                 }),
                 ..Default::default()
             });
-            let error = TikvTransactionError::Client(tikv_client::Error::ExtractedErrors(vec![
-                tikv_client::Error::MultipleKeyErrors(vec![error]),
-            ]));
-            let TransactionCause::AssertionFailed {
-                key,
-                assertion: actual_assertion,
-                start_ts,
-                existing_start_ts,
-                existing_commit_ts,
-                ..
-            } = classify_cause(&error)
-            else {
-                panic!("assertion identity lost: {error:?}");
-            };
-            assert_eq!(key, [0xab, 0xcd]);
-            assert_eq!(actual_assertion, assertion);
-            assert_eq!(
-                (start_ts, existing_start_ts, existing_commit_ts),
-                (42, 7, 11)
-            );
+            let error = go(tikv_client::Error::ExtractedErrors(vec![tikv_client::Error::MultipleKeyErrors(vec![error])]));
+            let failed = tikv_client::error::chain(&*error)
+                .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+                .unwrap_or_else(|| panic!("assertion identity lost: {error}"));
+            let failed = &failed.assertion_failed;
+            assert_eq!(failed.key, [0xab, 0xcd]);
+            assert_eq!(failed.assertion, assertion);
+            assert_eq!((failed.start_ts, failed.existing_start_ts, failed.existing_commit_ts), (42, 7, 11));
         }
     }
 
-    // Go: `pkg/store/driver/error/error.go`'s `ToTiDBErr` maps
-    // `*tikverr.ErrPDServerTimeout` distinctly from a generic transport
-    // error; `retry.BoPDRPC` is the config whose sentinel is exactly that
-    // error, so a PD region-lookup backoff exhaustion selecting it as the
-    // longest-slept config must classify the same way.
+    // Go: `ToTiDBErr` maps `*tikverr.ErrPDServerTimeout`; `retry.BoPDRPC`'s
+    // sentinel is exactly that error, so a PD region lookup whose backoff
+    // ran out under it is `ErrPDServerTimeout` (9001).
     #[test]
-    fn a_pd_rpc_backoff_exhaustion_classifies_as_pd_server_timeout() {
-        let error = TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(Box::new(
-            tikv_client::retry::RetryError::Exhausted {
+    fn a_pd_rpc_backoff_exhaustion_is_pd_server_timeout() {
+        let exhausted = || {
+            tikv_client::Error::RegionLookupRetry(Box::new(tikv_client::retry::RetryError::Exhausted {
                 max_sleep_ms: 20_000,
                 terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
                 reason: "pd region lookup backoff exhausted".to_owned(),
                 recent_errors: Vec::new(),
-            },
-        )));
-
-        let go = super::go_error(TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(Box::new(
-            tikv_client::retry::RetryError::Exhausted {
-                max_sleep_ms: 20_000,
-                terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
-                reason: "pd region lookup backoff exhausted".to_owned(),
-                recent_errors: Vec::new(),
-            },
-        ))));
-        let tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) =
-            tidb_store_driver_error::driver_error::to_tidb_err(go.as_ref())
-        else {
-            panic!("{go} stays unconverted");
+            }))
         };
-        assert!(converted.to_string().starts_with("[tikv:9001]"), "{converted}");
-        let cause = classify_cause(&error);
+        let error = go(exhausted());
+        assert!(error.to_string().starts_with("[tikv:9001]"), "{error}");
         assert!(matches!(
-            cause,
-            TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::RetryTerminal::PdServerTimeout,
-                ..
-            }
+            super::exhausted_backoff(&exhausted()),
+            Some((tikv_client::retry::RetryTerminal::PdServerTimeout, _))
         ));
     }
 
-    // A `RegionLookupRetry` that is NOT a PD-timeout-terminal exhaustion
-    // (cancellation, a cluster mismatch, or exhaustion under a different
-    // terminal) has no Go sentinel to match; `Region` is the closest honest
-    // classification, distinct from swallowing it into generic `Transport`.
+    // A `RegionLookupRetry` that is not a PD-timeout exhaustion has no Go
+    // sentinel: `ToTiDBErr` leaves it as it is.
     #[test]
-    fn a_cancelled_region_lookup_retry_classifies_as_region_not_backoff_exhausted() {
-        let error = TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(Box::new(
-            tikv_client::retry::RetryError::Cancelled {
+    fn a_cancelled_region_lookup_retry_stays_unconverted() {
+        let cancelled = || {
+            tikv_client::Error::RegionLookupRetry(Box::new(tikv_client::retry::RetryError::Cancelled {
                 reason: "context cancelled".to_owned(),
-            },
-        )));
-
-        assert!(matches!(
-            classify_cause(&error),
-            TransactionCause::Region { .. }
-        ));
+            }))
+        };
+        let error = go(cancelled());
+        assert!(tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>().is_none(), "{error}");
+        assert!(super::exhausted_backoff(&cancelled()).is_none());
     }
 }
