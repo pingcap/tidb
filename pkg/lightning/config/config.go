@@ -847,7 +847,7 @@ type CSVConfig struct {
 	// This means we will meet unescaped quote in a unquoted field
 	// > The "BIG" boss      -> The "BIG" boss
 	UnescapedQuote bool `toml:"-" json:"-"`
-	// ReuseRecordBuffer returns zero-copy strings backed by recordBuffer; consume LastRow before next ReadRow.
+	// ReuseRecordBuffer returns zero-copy strings backed by recordBuffer; clone retained strings before next ReadRow/ReadColumns.
 	ReuseRecordBuffer bool `toml:"-" json:"-"`
 }
 

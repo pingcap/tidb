@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/compressedio"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/israce"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -1599,7 +1600,7 @@ func newBenchCSVParserSuite(b *testing.B) *benchCSVParserSuite {
 	return &s
 }
 
-func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
+func benchmarkReadRowUsingMydumpCSVParser(b *testing.B, reuseRecordBuffer bool) {
 	s := newBenchCSVParserSuite(b)
 
 	file, err := os.Open(s.csvPath)
@@ -1608,7 +1609,10 @@ func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
 		require.NoError(b, file.Close())
 	}()
 
-	cfg := config.CSVConfig{FieldsTerminatedBy: ","}
+	cfg := config.CSVConfig{
+		FieldsTerminatedBy: ",",
+		ReuseRecordBuffer:  reuseRecordBuffer,
+	}
 	parser, err := mydump.NewCSVParser(context.Background(), &cfg, file, 65536, ioWorkersForCSV, false, nil)
 	require.NoError(b, err)
 	parser.SetLogger(log.Logger{Logger: zap.NewNop()})
@@ -1627,6 +1631,14 @@ func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
 		b.Fatal(err)
 	}
 	require.Equal(b, b.N, rowsCount)
+}
+
+func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
+	benchmarkReadRowUsingMydumpCSVParser(b, false)
+}
+
+func BenchmarkReadRowUsingMydumpCSVParserReuseBuffer(b *testing.B) {
+	benchmarkReadRowUsingMydumpCSVParser(b, true)
 }
 
 func BenchmarkReadRowUsingEncodingCSV(b *testing.B) {
@@ -1786,58 +1798,31 @@ func TestCSVParserReuseRecordBuffer(t *testing.T) {
 	require.ErrorIs(t, errors.Cause(reuseParser.ReadRow()), io.EOF)
 	require.Equal(t, []string{"id", "name", "note"}, reuseParser.Columns())
 
-	// Verify steady-state ReadRow + RecycleRow does not allocate per row when reusing recordBuffer.
-	line := "12345,abcdefg,987654321,hello_world\n"
-	repeated := strings.Repeat(line, 200)
-	benchCfg := config.CSVConfig{
-		FieldsTerminatedBy: ",",
-		FieldsEnclosedBy:   `"`,
-		FieldsEscapedBy:    `\`,
-		FieldNullDefinedBy: []string{`\N`},
-		ReuseRecordBuffer:  true,
-	}
-	allocParser, err := mydump.NewCSVParser(context.Background(), &benchCfg, mydump.NewStringReader(repeated), int64(config.ReadBlockSize), nil, false, nil)
-	require.NoError(t, err)
-	// Warm up buffers and rowPool.
-	for range 5 {
-		require.NoError(t, allocParser.ReadRow())
-		allocParser.RecycleRow(allocParser.LastRow())
-	}
-	allocs := testing.AllocsPerRun(100, func() {
-		if err := allocParser.ReadRow(); err != nil {
-			t.Fatal(err)
+	// Skip strict allocation assertion under -race because zeropool/sync.Pool
+	// randomly drops pooled datum slices during race instrumentation.
+	if !israce.RaceEnabled {
+		line := "12345,abcdefg,987654321,hello_world\n"
+		repeated := strings.Repeat(line, 200)
+		benchCfg := config.CSVConfig{
+			FieldsTerminatedBy: ",",
+			FieldsEnclosedBy:   `"`,
+			FieldsEscapedBy:    `\`,
+			FieldNullDefinedBy: []string{`\N`},
+			ReuseRecordBuffer:  true,
 		}
-		allocParser.RecycleRow(allocParser.LastRow())
-	})
-	require.Equal(t, float64(0), allocs)
-}
-
-func BenchmarkReadRowUsingMydumpCSVParserReuseBuffer(b *testing.B) {
-	s := newBenchCSVParserSuite(b)
-
-	file, err := os.Open(s.csvPath)
-	require.NoError(b, err)
-	defer func() {
-		require.NoError(b, file.Close())
-	}()
-
-	cfg := config.CSVConfig{FieldsTerminatedBy: ",", ReuseRecordBuffer: true}
-	parser, err := mydump.NewCSVParser(context.Background(), &cfg, file, 65536, ioWorkersForCSV, false, nil)
-	require.NoError(b, err)
-	parser.SetLogger(log.Logger{Logger: zap.NewNop()})
-
-	rowsCount := 0
-	for {
-		err := parser.ReadRow()
-		if err == nil {
-			parser.RecycleRow(parser.LastRow())
-			rowsCount++
-			continue
+		allocParser, err := mydump.NewCSVParser(context.Background(), &benchCfg, mydump.NewStringReader(repeated), int64(config.ReadBlockSize), nil, false, nil)
+		require.NoError(t, err)
+		// Warm up buffers and rowPool.
+		for range 5 {
+			require.NoError(t, allocParser.ReadRow())
+			allocParser.RecycleRow(allocParser.LastRow())
 		}
-		if errors.Cause(err) == io.EOF {
-			break
-		}
-		b.Fatal(err)
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := allocParser.ReadRow(); err != nil {
+				t.Fatal(err)
+			}
+			allocParser.RecycleRow(allocParser.LastRow())
+		})
+		require.Equal(t, float64(0), allocs)
 	}
-	require.Equal(b, b.N, rowsCount)
 }
