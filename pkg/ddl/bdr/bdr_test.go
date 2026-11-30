@@ -192,7 +192,7 @@ func TestIsDenied(t *testing.T) {
 		{ast.BDRRoleNone, model.ActionCreateTable, false},
 
 		// Roles for affinity actions
-		{ast.BDRRolePrimary, model.ActionAlterTableAffinity, true},
+		{ast.BDRRolePrimary, model.ActionAlterTableAffinity, false},
 		{ast.BDRRoleSecondary, model.ActionAlterTableAffinity, true},
 		{ast.BDRRoleNone, model.ActionAlterTableAffinity, false},
 		{ast.BDRRolePrimary, model.ActionAlterTableAffinityPolicy, true},

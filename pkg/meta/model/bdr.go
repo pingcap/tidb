@@ -60,6 +60,7 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionAlterTTLRemove,
 		ActionCreateView,
 		ActionDropView,
+		ActionAlterTableAffinity,
 	},
 	UnsafeDDL: {
 		ActionDropSchema,
@@ -96,7 +97,6 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionAlterCheckConstraint,
 		ActionRenameTables,
 		ActionAlterTableAttributes,
-		ActionAlterTableAffinity,
 		ActionAlterTableAffinityPolicy,
 		ActionAlterTablePartitionAttributes,
 		ActionAlterTablePartitionPlacement,

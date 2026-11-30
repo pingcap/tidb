@@ -21,10 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFlashbackUnsupportedAffinityActions(t *testing.T) {
+func TestFlashbackSupportedAffinityActions(t *testing.T) {
 	for _, action := range []model.ActionType{model.ActionAlterTableAffinity, model.ActionAlterTableAffinityPolicy} {
 		t.Run(action.String(), func(t *testing.T) {
-			require.False(t, isFlashbackSupportedDDLAction(action))
+			require.True(t, isFlashbackSupportedDDLAction(action))
 		})
 	}
 }

@@ -713,11 +713,12 @@ func TestAffinityPolicyKeepsTableInfo(t *testing.T) {
 	tracker := schematracker.NewSchemaTracker(2)
 	tracker.CreateTestDB(nil)
 	execCreate(t, tracker, "create table test.t (a int) affinity = 'partition' partition by hash(a) partitions 2")
-	before := mustTableByName(t, tracker, "test", "t")
+	before := mustTableByName(t, tracker, "test", "t").Clone()
 
 	execAlter(t, tracker, "alter table test.t affinity_policy = 'fixed'")
+	require.Equal(t, before, mustTableByName(t, tracker, "test", "t").Clone())
 	execAlter(t, tracker, "alter table test.t partition p0 affinity_policy = 'auto'")
-	require.Equal(t, before, mustTableByName(t, tracker, "test", "t"))
+	require.Equal(t, before, mustTableByName(t, tracker, "test", "t").Clone())
 }
 
 func TestCreateMaterializedViewLogScheduleExprTypeCheck(t *testing.T) {
