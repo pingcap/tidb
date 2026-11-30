@@ -2050,6 +2050,7 @@ fn local_ddl_owner(owner_id: String, authority_id: u64) -> tidb_owner::MockManag
 
 #[cfg(test)]
 mod schema_sync_tests {
+    use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
 
     /// A pooled session on the test's store (Go `testkit.CreateSession` /
@@ -2402,7 +2403,7 @@ mod schema_sync_tests {
                 .unwrap(),
             );
         }
-                    tx.commit(
+                    tx.commit_mutations(
                 mutations,
                 &tidb_kv::UnaryCallContext::with_timeout(timeout)
             )
@@ -2484,7 +2485,7 @@ mod schema_sync_tests {
         .unwrap();
         let mut mutations = Vec::new();
         insert_job_row(&opener, timeout, &mut job, false, "601", "0", false);
-        tx.commit(
+        tx.commit_mutations(
             mutations,
             &tidb_kv::UnaryCallContext::with_timeout(timeout),
         )
@@ -3084,7 +3085,7 @@ mod schema_sync_tests {
             ..Default::default()
         };
         let tx = opener.begin().unwrap();
-                    tx.commit(
+                    tx.commit_mutations(
                 vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
@@ -3171,7 +3172,7 @@ mod schema_sync_tests {
         // must produce exactly the same worker outcome and SQL history error.
         set_limit(5);
         let tx = opener.begin().unwrap();
-                    tx.commit(
+                    tx.commit_mutations(
                 vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
@@ -3227,7 +3228,7 @@ mod schema_sync_tests {
             .get();
         set_limit(0);
         let tx = opener.begin().unwrap();
-                    tx.commit(
+                    tx.commit_mutations(
                 vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),

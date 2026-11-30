@@ -453,12 +453,18 @@ where
         self.snapshot_scan_regions(start, end, call)
     }
 
+    fn stage(
+        &mut self,
+        mutation: tidb_kv::transaction::BufferMutation,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.stage_mutations(vec![mutation]).map_err(|error| Box::new(error) as _)
+    }
+
     fn commit(
         self: Box<Self>,
-        mutations: Vec<tidb_kv::transaction::BufferMutation>,
         call: &tidb_kv::UnaryCallContext,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        TikvTxn::commit(*self, mutations, call).map(|receipt| receipt.commit_ts)
+        TikvTxn::commit(*self, call).map(|receipt| receipt.commit_ts)
     }
 
     fn finish_without_writes(

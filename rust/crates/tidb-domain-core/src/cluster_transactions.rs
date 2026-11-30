@@ -1190,12 +1190,14 @@ where
             .begin_at(read_ts)
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
         options.apply(&mut transaction);
-        transaction
-            .commit(mutations, &UnaryCallContext::with_timeout(self.timeout))
-            .map(|_| ())
-            .map_err(|error| {
-                sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
-            })
+        // The statement's writes go into the MemBuffer, then Go `Commit`.
+        let committed = match transaction.stage_mutations(mutations) {
+            Ok(()) => transaction.commit(&UnaryCallContext::with_timeout(self.timeout)),
+            Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+        };
+        committed.map(|_| ()).map_err(|error| {
+            sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
+        })
     }
 
     fn begin(

@@ -21,6 +21,7 @@
 //! that what this node writes carries the same values, because a Go server
 //! must be able to load and serve it.
 
+use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use std::collections::BTreeMap;
 
 use tidb_datatype::Datum;
@@ -470,7 +471,7 @@ fn test_manager() {
     let store = bootstrapped();
     let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
     let txn = opener.begin().unwrap();
-    txn.commit(
+    txn.commit_mutations(
         store.pairs.iter().map(|(key, value)| BufferMutation::set(key.clone(), value.clone()).unwrap()).collect(),
         &tidb_kv::rpc::UnaryCallContext::with_timeout(Duration::from_secs(20)),
     ).unwrap();

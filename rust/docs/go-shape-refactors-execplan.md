@@ -241,7 +241,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `exhausted_backoff`; the pipelined flush's write conflict goes through
   `extractKeyErr`; the session tests' mock lock fails with client-go's
   error.
-- [ ] R2e-1 (recon 2026-11-30): `kv_storage::Transaction` gains Go
+- [x] R2e-1 done (2026-11-30): `kv_storage::Transaction` has `stage`
+  (a `BufferMutation` with its flags and assertion) and Go's `set` /
+  `delete`; `commit(self, call)` and `TikvTxn::commit(self, call)` take no
+  mutations. Autoid, sequence and the conflictedkv deleter write with
+  `set` / `delete` (Go `HSet` / `txn.Delete`); meta, bootstrap, the
+  autocommit restricted commit and `SessionTransaction::commit_with` stage
+  their mutations, then commit. Tests stage through
+  `cluster_storage_test_util::CommitMutations`.
+- [ ] R2e-1 (recon 2026-11-30, kept for reference): `kv_storage::Transaction` gains Go
   `kv.Mutator`'s `Set` / `Delete` (and the flag/assertion setters the
   `BufferMutation` callers need: `SetWithFlags`, `SetAssertion`), and
   `commit(self, call)` takes no mutations. Callers that hand mutations to

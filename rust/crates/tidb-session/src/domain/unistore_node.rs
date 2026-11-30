@@ -83,6 +83,7 @@ impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
 
 #[cfg(test)]
 mod transaction_buffer_tests {
+    use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
     use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
@@ -124,7 +125,7 @@ mod transaction_buffer_tests {
         let call = UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT);
         let key = Key::from_bytes(b"existing".to_vec());
         let seed = opener.begin().unwrap();
-        seed.commit(
+        seed.commit_mutations(
             vec![BufferMutation::set(key.as_bytes(), b"original").unwrap()],
             &call,
         )

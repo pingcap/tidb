@@ -85,3 +85,26 @@ pub(crate) fn timestamp(store: &TikvStore) -> u64 {
         .wait()
         .expect("allocate a fixture timestamp")
 }
+
+/// Go's commit of `mutations`: they go into the transaction's MemBuffer,
+/// then `Commit(ctx)`.
+pub(crate) trait CommitMutations {
+    fn commit_mutations(
+        self,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+        call: &tidb_kv::UnaryCallContext,
+    ) -> Result<tidb_kv::transaction::OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+impl<S: tidb_store_driver_txn::transaction::StoreClient> CommitMutations
+    for tidb_store_driver_txn::transaction::client::TikvTxn<S>
+{
+    fn commit_mutations(
+        mut self,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+        call: &tidb_kv::UnaryCallContext,
+    ) -> Result<tidb_kv::transaction::OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>> {
+        self.stage_mutations(mutations)?;
+        self.commit(call)
+    }
+}

@@ -288,7 +288,7 @@ where
     }
 
     fn commit(&mut self) -> Result<(), MetaTxnError> {
-        let transaction = self
+        let mut transaction = self
             .transaction
             .take()
             .ok_or_else(|| MetaTxnError::terminal("the transaction has already finished"))?;
@@ -309,9 +309,12 @@ where
             mutations.push(mutation);
         }
         let call = self.call();
+        transaction
+            .stage_mutations(mutations)
+            .map_err(|error| MetaTxnError::terminal(error.to_string()))?;
         // Go `RunInNewTxn` retries the commit's error when
         // `kv.IsTxnRetryableError`.
-        match transaction.commit(mutations, &call) {
+        match transaction.commit(&call) {
             Ok(_) => Ok(()),
             Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {
                 Err(MetaTxnError::write_conflict(error.to_string()))

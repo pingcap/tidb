@@ -13,7 +13,6 @@ use tidb_gocontext::Context;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::TableCommon;
 use tidb_kv::kv_storage::Storage;
-use tidb_kv::transaction::BufferMutation;
 
 use crate::handler::{is_retryable, store_call, store_error, BaseHandler, ConflictKVHandler, EncodedRowHandler, StoreError};
 use crate::handler::{LazyRefreshedSnapshot, PairReceiver, TrafficRecorder};
@@ -148,14 +147,13 @@ fn delete_buffered_keys(store: &dyn Storage, traffic: Option<&dyn TrafficRecorde
     if let Some(rec) = traffic {
         rec.inc_cluster_write_bytes(keys.iter().map(|k| k.len() as u64).sum());
     }
-    let txn = store.begin().map_err(store_error)?;
-    let mutations = keys
-        .iter()
-        .map(|k| BufferMutation::delete(k.clone()).map_err(|e| other(format!("{e:?}"))))
-        .collect::<Result<Vec<_>>>()?;
+    let mut txn = store.begin().map_err(store_error)?;
+    for key in keys {
+        txn.delete(key.clone()).map_err(|e| other(format!("{e:?}")))?;
+    }
     // Go `deleteKeysWithRetry`'s rule for the commit's error:
     // `kv.IsTxnRetryableError(err) || common.IsRetryableError(err)`.
-    txn.commit(mutations, &store_call()).map(|_| ()).map_err(|error| {
+    txn.commit(&store_call()).map(|_| ()).map_err(|error| {
         let retryable =
             tidb_kv::is_txn_retryable_error(Some(&*error)) || tidb_lightning_common::is_retryable_error(&*error);
         Arc::new(StoreError { message: error.to_string(), retryable }) as crate::Error

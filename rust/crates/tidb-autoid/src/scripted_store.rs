@@ -104,7 +104,10 @@ impl Transaction for Txn {
     ) -> Result<Vec<SnapshotScanRegion>, OptimisticCoordinatorError> {
         Err(unsupported())
     }
-    fn commit(self: Box<Self>, _: Vec<BufferMutation>, _: &tidb_kv::UnaryCallContext) -> Result<u64, CommitError> {
+    fn stage(&mut self, _: BufferMutation) -> Result<(), CommitError> {
+        Ok(())
+    }
+    fn commit(self: Box<Self>, _: &tidb_kv::UnaryCallContext) -> Result<u64, CommitError> {
         let next = self.store.commits.lock().unwrap().pop_front().expect("a scripted commit");
         next.map(|()| self.start_ts + 1)
     }

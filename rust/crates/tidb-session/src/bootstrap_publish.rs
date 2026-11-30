@@ -159,15 +159,16 @@ fn publish<S: StoreClient>(
     let _ = transaction.rollback(&UnaryCallContext::with_timeout(timeout));
     let (write, bootstrap_pool) = crate::mysql_bootstrap::jobs::execute_on(opener, timeout, &environment, layout(), domain)
         .map_err(|error| error.to_string())?;
-    let transaction = opener.begin().map_err(|error| error.to_string())?;
+    let mut transaction = opener.begin().map_err(|error| error.to_string())?;
     let schema_version = write.schema_version;
     let splits = write.splits.clone();
     // The DML commit starts after all DDL jobs have completed.
     let call = UnaryCallContext::with_timeout(timeout);
     let resource_group_update = write.resource_group_update.clone();
     // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.
+    transaction.stage_mutations(write.mutations).map_err(|error| error.to_string())?;
     let commit_ts = transaction
-        .commit(write.mutations, &call)
+        .commit(&call)
         .map_err(|error| tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message)?
         .commit_ts;
     // Go `bootstrap(s)`'s `doDMLWorks(s)` on the bootstrap domain the DDL ran

@@ -21,6 +21,7 @@
 //! PD + TiKV playground and read the committed rows back at the derived commit
 //! timestamp, which is the only way to show the derivation was correct.
 
+use crate::realtikv_fixture::CommitMutations;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -96,7 +97,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
     ));
 
     let outcome = transaction
-        .commit(
+        .commit_mutations(
             vec![
                 BufferMutation::set_with_flags(
                     ASYNC_PRIMARY_KEY.to_vec(),
@@ -178,7 +179,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     let labels = record_rpc_labels(&mut transaction);
 
     let outcome = transaction
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 ONE_PC_KEY.to_vec(),
                 b"one-pc-v1".to_vec(),

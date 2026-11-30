@@ -292,3 +292,24 @@ impl tidb_kv::Client for UnistoreCoprocessor {
         true
     }
 }
+
+/// Go's commit of `mutations` for a test: they go into the transaction's
+/// MemBuffer, then `Commit(ctx)`.
+pub trait CommitMutations {
+    fn commit_mutations(
+        self,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+        call: &tidb_kv::UnaryCallContext,
+    ) -> Result<tidb_kv::transaction::OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+impl<S: crate::transaction::StoreClient> CommitMutations for crate::transaction::client::TikvTxn<S> {
+    fn commit_mutations(
+        mut self,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+        call: &tidb_kv::UnaryCallContext,
+    ) -> Result<tidb_kv::transaction::OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>> {
+        self.stage_mutations(mutations)?;
+        self.commit(call)
+    }
+}

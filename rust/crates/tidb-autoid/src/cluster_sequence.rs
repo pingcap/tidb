@@ -45,7 +45,6 @@ use crate::sequence::{
 use tidb_tablecodec::table_key::encode_meta_key;
 use tidb_meta::{key, value};
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::BufferMutation;
 use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::cluster_auto_id::MAX_RESERVE_RETRIES;
@@ -122,23 +121,21 @@ impl ClusterSequenceCounter {
     fn commit_end_and_round(
         &self,
         call: UnaryCallContext,
-        transaction: CounterTransaction,
+        mut transaction: CounterTransaction,
         new_end: i64,
         round: i64,
         round_changed: bool,
     ) -> Result<(), CommitFailure> {
-        let mut mutations =
-            vec![
-                BufferMutation::set(self.value_key.clone(), value::encode_int_value(new_end))
-                    .map_err(|error| CommitFailure::Failed(error.to_string()))?,
-            ];
+        // Go `HSet`s the batch end, and the round when it changed.
+        transaction
+            .set(self.value_key.clone(), value::encode_int_value(new_end))
+            .map_err(|error| CommitFailure::Failed(error.to_string()))?;
         if round_changed {
-            mutations.push(
-                BufferMutation::set(self.cycle_key.clone(), value::encode_int_value(round))
-                    .map_err(|error| CommitFailure::Failed(error.to_string()))?,
-            );
+            transaction
+                .set(self.cycle_key.clone(), value::encode_int_value(round))
+                .map_err(|error| CommitFailure::Failed(error.to_string()))?;
         }
-        match transaction.commit(mutations, &call) {
+        match transaction.commit(&call) {
             Ok(_) => Ok(()),
             // A peer reserved from this same key first. Go's `RunInNewTxn`
             // re-reads and tries again on a retryable error, which is the
@@ -275,10 +272,10 @@ impl SequenceCounter for ClusterSequenceCounter {
                     .map_err(|error| SequenceError::Store(error.to_string()))?;
                 return Ok((0, true));
             }
-            let mutation =
-                BufferMutation::set(self.value_key.clone(), value::encode_int_value(required))
-                    .map_err(|error| SequenceError::Store(error.to_string()))?;
-            match transaction.commit(vec![mutation], &call) {
+            transaction
+                .set(self.value_key.clone(), value::encode_int_value(required))
+                .map_err(|error| SequenceError::Store(error.to_string()))?;
+            match transaction.commit(&call) {
                 Ok(_) => return Ok((required, false)),
                 // A peer moved the counter first; Go's `RunInNewTxn` re-reads
                 // on a retryable error.
@@ -299,11 +296,9 @@ impl SequenceCounter for ClusterSequenceCounter {
         // holds should that change. Go returns a failure to the statement and
         // logs nothing; this contract has no error to return.
         let call = UnaryCallContext::with_timeout(self.timeout);
-        if let Ok(transaction) = self.opener.begin() {
-            if let Ok(mutation) =
-                BufferMutation::set(self.value_key.clone(), value::encode_int_value(stored))
-            {
-                let _ = transaction.commit(vec![mutation], &call);
+        if let Ok(mut transaction) = self.opener.begin() {
+            if transaction.set(self.value_key.clone(), value::encode_int_value(stored)).is_ok() {
+                let _ = transaction.commit(&call);
             }
         }
     }

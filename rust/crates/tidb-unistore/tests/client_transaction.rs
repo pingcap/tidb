@@ -23,6 +23,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use tidb_kv::{Key, UnaryCallContext};
 use tidb_unistore::mock::StorePdClient;
 use tikv_client::proto::kvrpcpb;
@@ -156,7 +157,7 @@ fn shared_engine_detects_first_committer_wins() {
         .set(Key::from(b"a".to_vec()), b"second".to_vec())
         .unwrap();
     second.kv_commit().unwrap();
-    let error = first.commit(Vec::new(), &UnaryCallContext::with_timeout(Duration::from_secs(5))).unwrap_err();
+    let error = first.commit_mutations(Vec::new(), &UnaryCallContext::with_timeout(Duration::from_secs(5))).unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*error)), "{error}");
     assert_eq!(store.get(b"a"), Some(b"second".to_vec()));
 }
@@ -230,7 +231,7 @@ fn shared_engine_never_rolls_back_an_ambiguous_primary() {
     txn.set(Key::from(b"a".to_vec()), b"committed".to_vec())
         .unwrap();
     // Go `ToTiDBErr`'s `ErrResultUndetermined`.
-    let error = txn.commit(Vec::new(), &UnaryCallContext::with_timeout(Duration::from_secs(5))).unwrap_err();
+    let error = txn.commit_mutations(Vec::new(), &UnaryCallContext::with_timeout(Duration::from_secs(5))).unwrap_err();
     assert!(tidb_terror::ERR_RESULT_UNDETERMINED.equal(Some(&*error)), "{error}");
     assert_eq!(store.get(b"a"), Some(b"committed".to_vec()));
     assert_eq!(rollbacks.load(Ordering::SeqCst), 0);
@@ -246,7 +247,7 @@ fn store_facade_cancellation_before_dispatch_does_not_publish() {
     // Go's committer fails the prewrite on the cancelled context: a
     // determinate rollback that published nothing.
     let error = txn
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"cancelled".to_vec()).unwrap()],
             &call,
         )
@@ -316,7 +317,7 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
     let writer = store.facade();
     let start_ts = writer.start_ts();
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"value".to_vec()).unwrap()],
             &call,
         )
@@ -353,7 +354,7 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
         related_physical_table_ids: vec![42],
     });
     let outcome = txn
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"invalid".to_vec()).unwrap()],
             &UnaryCallContext::with_timeout(Duration::from_secs(2)),
         )
@@ -616,7 +617,7 @@ fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
         .unwrap();
     txn.snapshot_scan(b"d", b"z", None, &call).unwrap();
     let outcome = txn
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"value".to_vec()).unwrap()],
             &call,
         )
@@ -651,7 +652,7 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
     assert_eq!(loser.snapshot_get(b"a", &call).unwrap().value, None);
     let winner = store.facade();
     let won = winner
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"winner".to_vec()).unwrap()],
             &call,
         )
@@ -660,7 +661,7 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
     // The loser's read still answers at its start_ts.
     assert_eq!(loser.snapshot_get(b"a", &call).unwrap().value, None);
     let lost = loser
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"loser".to_vec()).unwrap()],
             &call,
         )
@@ -680,14 +681,14 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
     assert_eq!(first.snapshot_get(b"a", &call).unwrap().value, None);
     let other = store.facade();
     let other = other
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"b".to_vec(), b"other".to_vec()).unwrap()],
             &call,
         )
         .unwrap();
     assert!(other.commit_ts > other.start_ts, "{other:?}");
     let outcome = first
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"first".to_vec()).unwrap()],
             &call,
         )
@@ -710,7 +711,7 @@ fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
     txn.add_rpc_interceptor(recorder);
     txn.set_resource_group_name("analytics");
     let outcome = txn
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"value".to_vec()).unwrap()],
             &call,
         )
@@ -809,7 +810,7 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     let statement_ts = txn.advance_for_update_ts().unwrap();
     assert!(statement_ts > lock_for_update_ts);
     let outcome = txn
-        .commit(
+        .commit_mutations(
             vec![
                 BufferMutation::set(b"locked".to_vec(), b"row".to_vec()).unwrap(),
                 BufferMutation::set(b"unlocked".to_vec(), b"index".to_vec()).unwrap(),
@@ -858,7 +859,7 @@ fn a_returning_value_lock_carries_the_rows_answer() {
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     store
         .facade()
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"row".to_vec(), b"row-value".to_vec()).unwrap()],
             &call,
         )
@@ -1052,7 +1053,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
     let mut txn = pessimistic(&store);
     store
         .facade()
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set(b"k".to_vec(), b"newer".to_vec()).unwrap()],
             &call,
         )
@@ -1161,7 +1162,7 @@ fn store_facade_requests_carry_the_transactions_request_source() {
             });
         }
         writer
-            .commit(vec![BufferMutation::set(key.to_vec(), b"v".to_vec()).unwrap()], &call)
+            .commit_mutations(vec![BufferMutation::set(key.to_vec(), b"v".to_vec()).unwrap()], &call)
             .unwrap();
         let sources = sources.lock().unwrap().clone();
         assert!(!sources.is_empty(), "the commit prewrote");
@@ -1206,8 +1207,9 @@ fn store_facade_requests_carry_the_published_resource_group() {
         ..tidb_kv::StatementKvContext::default()
     });
     writer
-        .commit(vec![BufferMutation::set(b"rg".to_vec(), b"v".to_vec()).unwrap()], &call)
+        .commit_mutations(vec![BufferMutation::set(b"rg".to_vec(), b"v".to_vec()).unwrap()], &call)
         .unwrap();
     let groups = groups.lock().unwrap().clone();
     assert!(!groups.is_empty() && groups.iter().all(|group| group.as_deref() == Some("rg_ddl")), "{groups:?}");
 }
+

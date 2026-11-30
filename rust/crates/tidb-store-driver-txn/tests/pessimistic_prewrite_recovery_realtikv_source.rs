@@ -20,6 +20,7 @@
 //! Run with `scripts/run-realtikv-pessimistic-prewrite-recovery.sh`, or provide
 //! `PESSIMISTIC_PREWRITE_RECOVERY_PD_ADDR` for an existing test cluster.
 
+use crate::realtikv_fixture::CommitMutations;
 use std::time::Duration;
 
 use tidb_proto::{
@@ -212,7 +213,7 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
     assert!(writer.start_ts() > lock_start_ts);
     let writer_start_ts = writer.start_ts();
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 key.clone(),
                 b"resolved-writer".to_vec(),
@@ -264,7 +265,7 @@ fn a_live_pessimistic_lock_survives_the_prewrite_and_still_commits() {
     let wait_started = std::time::Instant::now();
     let writer_call = UnaryCallContext::with_timeout(Duration::from_secs(5));
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 key.clone(),
                 b"must-not-win".to_vec(),
@@ -412,7 +413,7 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
         .expect("allocate a writer newer than the orphaned lock");
     assert!(writer.start_ts() > orphan_start_ts);
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 secondary.clone(),
                 b"after-orphan-recovery".to_vec(),

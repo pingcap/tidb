@@ -64,7 +64,6 @@ use crate::AutoIdCall as UnaryCallContext;
 use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
 use tidb_meta::{key, value};
 use tidb_model::table_info::TableInfo;
-use tidb_kv::transaction::BufferMutation;
 use tidb_kv::kv_storage::Storage;
 
 
@@ -712,12 +711,11 @@ impl ClusterAutoIdStore {
                     .map_err(|error| store_error("finish", &error))?;
                 return Ok(outcome);
             };
-            let mutation = BufferMutation::set(
-                self.counter_key.clone(),
-                value::encode_int_value(new_value as i64),
-            )
-            .map_err(|error| store_error("encode", &error))?;
-            match transaction.commit(vec![mutation], &call) {
+            // Go `HSet` of the counter field.
+            transaction
+                .set(self.counter_key.clone(), value::encode_int_value(new_value as i64))
+                .map_err(|error| store_error("encode", &error))?;
+            match transaction.commit(&call) {
                 Ok(_) => return Ok(outcome),
                 // A peer reserved from this same key first. Go's
                 // `RunInNewTxn` re-reads and tries again on a retryable

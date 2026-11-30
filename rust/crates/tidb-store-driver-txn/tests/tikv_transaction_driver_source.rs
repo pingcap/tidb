@@ -399,7 +399,7 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
         .unwrap()
         .has_presume_key_not_exists());
     // Go `tikvTxn.Commit`'s `extractKeyExistsErr`.
-    let error = txn.commit(Vec::new(), &call()).unwrap_err();
+    let error = txn.commit(&call()).unwrap_err();
     assert!(tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error)), "{error}");
     let mut read = driver(&pd, &runtime);
     assert_eq!(
@@ -432,7 +432,7 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
         txn.set(k(key), b"new".to_vec()).unwrap();
         txn.update_assertion_flags(&k(key), operation);
         let error = txn
-            .commit(Vec::new(), &call())
+            .commit(&call())
             .expect_err("an invalid assertion must refuse the commit");
         // Go `errors.As(err, &tikverr.ErrAssertionFailed)`.
         let failed = tikv_client::error::chain(&*error)
@@ -484,7 +484,7 @@ fn test_named_keyspace_duplicate_key() {
     .unwrap();
     // Go `extractKeyExistsErr` names the logical key (no keyspace prefix):
     // `genKeyExistsError` of a key outside the table space.
-    let error = txn.commit(Vec::new(), &call()).unwrap_err();
+    let error = txn.commit(&call()).unwrap_err();
     assert!(tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error)), "{error}");
     assert_eq!(error.to_string(), "[kv:1062]Duplicate entry '6f63637570696564' for key 'UNKNOWN'");
 }

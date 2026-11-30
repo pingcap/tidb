@@ -41,6 +41,8 @@ struct MemTxn {
     store: Arc<MemStore>,
     snapshot: BTreeMap<Vec<u8>, Vec<u8>>,
     start_ts: u64,
+    /// The MemBuffer: writes staged for the commit.
+    staged: Vec<BufferMutation>,
 }
 
 #[derive(Clone)]
@@ -52,6 +54,7 @@ impl SharedStore {
             store: Arc::clone(&self.0),
             snapshot: self.0.data.lock().unwrap().clone(),
             start_ts: self.0.ts.fetch_add(1, Ordering::SeqCst) + 1,
+            staged: Vec::new(),
         }
     }
 }
@@ -96,13 +99,16 @@ impl Transaction for MemTxn {
     ) -> TxnResult<Vec<tidb_kv::kv_storage::SnapshotScanRegion>> {
         Err(unsupported())
     }
+    fn stage(&mut self, mutation: BufferMutation) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.staged.push(mutation);
+        Ok(())
+    }
     fn commit(
         self: Box<Self>,
-        mutations: Vec<BufferMutation>,
         _: &tidb_kv::UnaryCallContext,
     ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let mut data = self.store.data.lock().unwrap();
-        for m in mutations {
+        for m in self.staged {
             match m.kind() {
                 BufferMutationOp::Delete => {
                     data.remove(m.key());

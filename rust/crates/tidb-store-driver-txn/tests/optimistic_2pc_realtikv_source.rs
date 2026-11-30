@@ -14,6 +14,7 @@
 
 //! Real multi-region normal optimistic 2PC and rollback proof.
 
+use crate::realtikv_fixture::CommitMutations;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -183,7 +184,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         .unwrap(),
     ];
     let committed = transaction
-        .commit(mutations, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .commit_mutations(mutations, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
         .expect("run normal optimistic 2PC");
     assert!(committed.commit_ts > committed.start_ts);
 
@@ -230,7 +231,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let conflict = opener.begin().expect("allocate conflict transaction");
     let rollback_start_ts = conflict.start_ts();
     let error = conflict
-        .commit(
+        .commit_mutations(
             vec![
                 BufferMutation::set_with_flags(
                     rollback_key.to_vec(),
@@ -269,7 +270,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
 
     let post_cleanup = opener.begin().expect("allocate post-cleanup write");
     let post_cleanup = post_cleanup
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 rollback_key.to_vec(),
                 b"post-cleanup".to_vec(),
@@ -285,7 +286,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let missing_update_key = b"c28-stage-b-missing".to_vec();
     let missing_update = opener.begin().expect("allocate missing UPDATE transaction");
     let missing_update = missing_update
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::put_existing(
                 missing_update_key.clone(),
                 b"must-not-appear".to_vec(),
@@ -311,7 +312,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         Some(b"low-v1".as_slice())
     );
     let update = update
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::put_existing(LOW_KEY.to_vec(), b"low-v2".to_vec()).unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
@@ -347,7 +348,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     assert!(older_lock_writer.start_ts() > older_lock_start_ts);
     let older_lock_wait_started = Instant::now();
     let older_lock_outcome = older_lock_writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 OLDER_LOCK_KEY.to_vec(),
                 b"resolved-writer".to_vec(),
@@ -379,7 +380,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         20_000,
     );
     let newer_conflict_outcome = newer_conflict
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 NEWER_LOCK_KEY.to_vec(),
                 b"must-not-win".to_vec(),

@@ -426,8 +426,9 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
     let write = plan_with_executor(&mut current, start_ts, environment, layout, false, true,
         &mut |overlay, _, last, sql, view| {
             if !started {
-                let txn = opener.begin().map_err(|e| error(e.to_string()))?;
-                txn.commit(overlay.net_mutations()?, &UnaryCallContext::with_timeout(timeout))
+                let mut txn = opener.begin().map_err(|e| error(e.to_string()))?;
+                txn.stage_mutations(overlay.net_mutations()?).map_err(|e| error(e.to_string()))?;
+                txn.commit(&UnaryCallContext::with_timeout(timeout))
                     .map_err(|e| error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*e).message))?;
                 overlay.writes.clear();
                 if domain.is_none() {

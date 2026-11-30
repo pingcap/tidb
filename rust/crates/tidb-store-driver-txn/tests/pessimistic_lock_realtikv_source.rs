@@ -19,6 +19,7 @@
 //! contended key from a second transaction until the first releases it, and
 //! that the released key is then immediately lockable.
 
+use crate::realtikv_fixture::CommitMutations;
 use std::time::Duration;
 
 use tidb_kv::rpc::UnaryCallContext;
@@ -134,7 +135,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     // The holder commits through the shared two-phase engine, which releases
     // the pessimistic lock by turning it into a committed version.
     let outcome = holder
-        .commit(
+        .commit_mutations(
             // The playground starts empty, so the locked row is genuinely new
             // and carries the not-exists assertion an INSERT would.
             vec![BufferMutation::set_with_flags(
@@ -214,7 +215,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         .begin()
         .expect("open the writing optimistic transaction");
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 FAIR_LOCK_KEY.to_vec(),
                 b"newer".to_vec(),

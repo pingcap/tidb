@@ -92,14 +92,25 @@ pub trait Transaction: Send {
         call: &UnaryCallContext,
     ) -> Result<Vec<SnapshotScanRegion>, OptimisticCoordinatorError>;
 
-    /// Go `Commit(ctx)` of `mutations`, then `CommitTS()`. The error is
-    /// Go's: callers test it with [`crate::is_txn_retryable_error`] and the
-    /// other `pkg/kv` predicates, as Go's do.
-    fn commit(
-        self: Box<Self>,
-        mutations: Vec<BufferMutation>,
-        call: &UnaryCallContext,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
+    /// A write into the transaction's MemBuffer with its flags and
+    /// assertion (Go `GetMemBuffer().SetWithFlags` / `SetAssertion`, as the
+    /// table layer writes).
+    fn stage(&mut self, mutation: BufferMutation) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Go `kv.Mutator.Set`.
+    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.stage(BufferMutation::set(key, value)?)
+    }
+
+    /// Go `kv.Mutator.Delete`.
+    fn delete(&mut self, key: Vec<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.stage(BufferMutation::delete(key)?)
+    }
+
+    /// Go `Commit(ctx)` of what the MemBuffer holds, then `CommitTS()`. The
+    /// error is Go's: callers test it with [`crate::is_txn_retryable_error`]
+    /// and the other `pkg/kv` predicates, as Go's do.
+    fn commit(self: Box<Self>, call: &UnaryCallContext) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Go `Rollback` of a transaction that wrote nothing.
     fn finish_without_writes(

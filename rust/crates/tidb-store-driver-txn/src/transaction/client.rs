@@ -795,11 +795,9 @@ impl<S: PdClient> TikvTxn<S> {
     /// hook's `TxnInfo`).
     pub fn commit(
         mut self,
-        mutations: Vec<tidb_kv::transaction::BufferMutation>,
         call: &UnaryCallContext,
     ) -> Result<OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>> {
         self.finish_statement(true).map_err(Self::read_error)?;
-        self.stage_mutations(mutations)?;
         self.calls.set(call);
         self.apply_statement_kv_context();
         let (mutation_count, primary_key) = self.staged_stats_with_primary();

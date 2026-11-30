@@ -1558,7 +1558,11 @@ impl<S: StoreClient> SessionTransaction<S> {
                     transaction.set_commit_ts_upper_bound_check(check);
                 }
                 transaction.set_idx_name_cache(buffer.table_info_cache());
-                transaction.commit(mutations, &call)
+                // The extra writes go into the same MemBuffer, then Go `Commit`.
+                match transaction.stage_mutations(mutations) {
+                    Ok(()) => transaction.commit(&call),
+                    Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                }
             }
             SessionTransactionState::Pessimistic {
                 mut transaction, ..
@@ -1570,7 +1574,11 @@ impl<S: StoreClient> SessionTransaction<S> {
                     transaction.set_commit_ts_upper_bound_check(check);
                 }
                 transaction.set_idx_name_cache(buffer.table_info_cache());
-                transaction.commit(mutations, &call)
+                // The extra writes go into the same MemBuffer, then Go `Commit`.
+                match transaction.stage_mutations(mutations) {
+                    Ok(()) => transaction.commit(&call),
+                    Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                }
             }
             SessionTransactionState::Finished => {
                 return Err(engine_sql_error(
