@@ -1757,11 +1757,11 @@ func TestStorageClassMultiSchemaRollbackPanicAdvances(t *testing.T) {
 	tk.MustExec("ALTER TABLE t STORAGE_CLASS IA")
 
 	var (
-		mu              sync.Mutex
-		jobID           int64
-		armedPanic      bool
-		armOnRunStep    atomic.Bool
-		sawCancelledSub atomic.Bool
+		mu               sync.Mutex
+		jobID            int64
+		armedPanic       bool
+		armOnRunStep     atomic.Bool
+		sawRolledBackSub atomic.Bool
 	)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 		if job.Type != model.ActionMultiSchemaChange {
@@ -1774,11 +1774,11 @@ func TestStorageClassMultiSchemaRollbackPanicAdvances(t *testing.T) {
 			return
 		}
 		if len(job.MultiSchemaInfo.SubJobs) == 3 &&
-			job.MultiSchemaInfo.SubJobs[2].State == model.JobStateCancelled {
-			sawCancelledSub.Store(true)
+			job.MultiSchemaInfo.SubJobs[2].State == model.JobStateRollbackDone {
+			sawRolledBackSub.Store(true)
 			return
 		}
-		if !armedPanic && !job.MultiSchemaInfo.SubJobs[2].IsFinished() {
+		if !armedPanic && job.MultiSchemaInfo.SubJobs[2].State == model.JobStateRollingback {
 			armedPanic = true
 			armOnRunStep.Store(true)
 		}
@@ -1795,7 +1795,7 @@ func TestStorageClassMultiSchemaRollbackPanicAdvances(t *testing.T) {
 	err := tk.ExecToErr("ALTER TABLE t ADD COLUMN c2 INT, STORAGE_CLASS STANDARD, ADD UNIQUE INDEX idx(c1)")
 	require.Error(t, err)
 	require.True(t, armedPanic)
-	require.True(t, sawCancelledSub.Load())
+	require.True(t, sawRolledBackSub.Load())
 
 	historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID)
 	require.NoError(t, histErr)
@@ -1807,6 +1807,7 @@ func TestStorageClassMultiSchemaRollbackPanicAdvances(t *testing.T) {
 		context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, tblErr)
 	require.Len(t, tbl.Meta().Columns, 2)
+	require.Empty(t, tbl.Meta().Indices)
 	require.Equal(t, model.StorageClassTierIA, tbl.Meta().StorageClassTier)
 	tk.MustQuery(`SELECT direction, state FROM mysql.tidb_storage_class_transition_history
 		WHERE table_schema = 'test' AND table_name = 't' ORDER BY start_ts`).Check(testkit.Rows("TO_IA RUNNING"))

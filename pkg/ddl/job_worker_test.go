@@ -862,16 +862,13 @@ func TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes(t *testing.T) {
 	tk.MustExec("CREATE TABLE t (id INT, c1 INT)")
 	tk.MustExec("INSERT INTO t VALUES (1, 1), (2, 1)")
 
-	// Trigger panics inside rollback sub-jobs:
-	// - Rollingback sub-job[1] transitions to Cancelled so rollback advances.
-	// - Cancelling sub-job[0] stays eligible for rollback so a transient panic
-	//   still converts to drop-column rollback and removes non-public c2 cleanly.
+	// A transient panic must leave both an active rollback and a pending
+	// rollback conversion eligible to finish cleanup.
 	var (
 		mu               sync.Mutex
 		jobID            int64
 		panicStage       int
 		armOnRunStep     atomic.Bool
-		sawSub1Cancel    atomic.Bool
 		sawSub0Panic     atomic.Bool
 		sawSub0Cancelled atomic.Bool
 	)
@@ -887,9 +884,6 @@ func TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes(t *testing.T) {
 		}
 		sub0 := job.MultiSchemaInfo.SubJobs[0]
 		sub1 := job.MultiSchemaInfo.SubJobs[1]
-		if sub1.State == model.JobStateCancelled {
-			sawSub1Cancel.Store(true)
-		}
 		if sub0.State == model.JobStateCancelled {
 			sawSub0Cancelled.Store(true)
 		}
@@ -919,18 +913,8 @@ func TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes(t *testing.T) {
 	err := tk.ExecToErr("ALTER TABLE t ADD COLUMN c2 INT, ADD UNIQUE INDEX idx(c1)")
 	require.Error(t, err)
 	require.Equal(t, 2, panicStage)
-	require.True(t, sawSub1Cancel.Load())
 	require.True(t, sawSub0Panic.Load())
 	require.False(t, sawSub0Cancelled.Load(), "transient panic in Cancelling must not skip rollback")
-
-	historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID)
-	require.NoError(t, histErr)
-	require.NotNil(t, historyJob)
-	require.Equal(t, model.JobStateRollbackDone, historyJob.State)
-	require.NotNil(t, historyJob.Error)
-	require.Len(t, historyJob.MultiSchemaInfo.SubJobs, 2)
-	require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[0].State)
-	require.Equal(t, model.JobStateCancelled, historyJob.MultiSchemaInfo.SubJobs[1].State)
 
 	// Verify durable TableInfo contains no residual c2 column, including non-public columns.
 	is := domain.GetDomain(tk.Session()).InfoSchema()
@@ -946,15 +930,24 @@ func TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes(t *testing.T) {
 			require.NotEqual(t, "c2", col.Name.L, "unexpected column %s in state %s", col.Name.O, col.State)
 		}
 		require.Len(t, durableTbl.Columns, 2)
-		// Sub-job[1] panicked while already JobStateRollingback, so countForPanic cancels it in non-public StateDeleteOnly.
-		for _, idx := range durableTbl.Indices {
-			require.NotEqual(t, model.StatePublic, idx.State)
-		}
+		require.Empty(t, durableTbl.Indices, "rollback must remove the non-public unique index")
 		return nil
 	}))
+
+	historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, histErr)
+	require.NotNil(t, historyJob)
+	require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+	require.NotNil(t, historyJob.Error)
+	require.Len(t, historyJob.MultiSchemaInfo.SubJobs, 2)
+	require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[0].State)
+	require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[1].State)
 	tk.MustExec("ADMIN CHECK TABLE t")
-	// Confirm DDL execution on the table is unblocked afterwards.
-	tk.MustExec("ALTER TABLE t ADD COLUMN c3 INT")
+	// A subsequent ADD INDEX must build its own definition with the reused name.
+	tk.MustExec("ALTER TABLE t ADD INDEX idx(id)")
+	tk.MustQuery("SELECT column_name, non_unique FROM information_schema.statistics " +
+		"WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'idx'").
+		Check(testkit.Rows("id 1"))
 }
 
 func TestMultiSchemaPanicErrorLimitTerminates(t *testing.T) {

@@ -124,22 +124,14 @@ func handleMultiSchemaRollbackPanic(
 	proxyJob *model.Job,
 	runErr error,
 ) error {
-	panickedSubState := proxyJob.State
-	if panickedSubState == model.JobStateRollingback {
-		panickedSubState = model.JobStateCancelled
-	} else if panickedSubState == model.JobStateCancelling {
-		// Keep Cancelling eligible so convertJob2RollbackJob + rollback
-		// runs on retry unless parent failures exceed the configured limit.
-		if _, exceeded := panicErrorLimitExceeded(job.ErrorCount + 1); exceeded {
-			panickedSubState = model.JobStateCancelled
-		}
-	}
 	err := resolvePanickedSubJobErr(runErr, proxyJob.Error, job.Error)
+	_, exceeded := panicErrorLimitExceeded(job.ErrorCount + 1)
 	jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
-		if restored.MultiSchemaInfo == nil || subIdx >= len(restored.MultiSchemaInfo.SubJobs) {
-			return
+		// Retry from the restored state while the parent has error budget.
+		// Skipping a rollback step can leave a non-public index or column.
+		if exceeded && restored.MultiSchemaInfo != nil && subIdx < len(restored.MultiSchemaInfo.SubJobs) {
+			restored.MultiSchemaInfo.SubJobs[subIdx].State = model.JobStateCancelled
 		}
-		restored.MultiSchemaInfo.SubJobs[subIdx].State = panickedSubState
 	})
 	return err
 }
