@@ -47,7 +47,7 @@ tidb-log = { path = "../tidb-log" }
 tidb-model = { path = "../tidb-model" }
 tidb-placement = { path = "../tidb-placement" }
 tidb-variable = { path = "../tidb-variable" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -672,7 +672,7 @@ fn test_materialized_view_out_of_place_cutover_failure_keeps_old_affinity_group(
         .meta_store
         .get()
         .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_txnkv::INTERNAL_TXN_DDL, true, &mut |txn| {
+        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
             tidb_meta::transaction::Mutator::new(txn).update_table(schema_id, &mut old_info.clone_like_go())?;
             Ok(())
         })

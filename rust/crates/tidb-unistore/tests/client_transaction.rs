@@ -22,8 +22,8 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::{Key, UnaryCallContext};
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::{Key, UnaryCallContext};
 use tidb_unistore::mock::StorePdClient;
 use tikv_client::proto::kvrpcpb;
 use tikv_client::TimestampExt;
@@ -160,7 +160,7 @@ fn shared_engine_detects_first_committer_wins() {
     assert!(
         matches!(
             result,
-            Ok(tidb_txnkv::transaction::OptimisticCommitOutcome::RolledBack(_))
+            Ok(tidb_kv::transaction::OptimisticCommitOutcome::RolledBack(_))
         ),
         "{result:?}"
     );
@@ -239,7 +239,7 @@ fn shared_engine_never_rolls_back_an_ambiguous_primary() {
     assert!(
         matches!(
             result,
-            tidb_txnkv::transaction::OptimisticCommitOutcome::Undetermined(_)
+            tidb_kv::transaction::OptimisticCommitOutcome::Undetermined(_)
         ),
         "{result:?}"
     );
@@ -249,7 +249,7 @@ fn shared_engine_never_rolls_back_an_ambiguous_primary() {
 
 #[test]
 fn store_facade_cancellation_before_dispatch_does_not_publish() {
-    use tidb_txnkv::transaction::BufferMutation;
+    use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(1));
     call.cancellation().cancel();
@@ -262,13 +262,13 @@ fn store_facade_cancellation_before_dispatch_does_not_publish() {
             &call,
         )
         .unwrap();
-    let tidb_txnkv::transaction::OptimisticCommitOutcome::RolledBack(rolled_back) = outcome else {
+    let tidb_kv::transaction::OptimisticCommitOutcome::RolledBack(rolled_back) = outcome else {
         panic!("a cancelled commit must roll back: {outcome:?}");
     };
     assert!(
         matches!(
             &rolled_back.cause,
-            tidb_txnkv::transaction::TransactionCause::Transport { detail }
+            tidb_kv::transaction::TransactionCause::Transport { detail }
                 if detail == "context canceled"
         ),
         "{:?}",
@@ -329,7 +329,7 @@ fn shared_engine_fair_statement_cancel_keeps_prior_locks() {
 
 #[test]
 fn store_facade_preserves_snapshot_and_commit_timestamps() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let old = store.facade();
@@ -355,7 +355,7 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
 
 #[test]
 fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, SchemaLease, SchemaLeaseChecker, SchemaLeaseError, TransactionCause};
+    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, SchemaLease, SchemaLeaseChecker, SchemaLeaseError, TransactionCause};
     struct Changed;
     impl SchemaLeaseChecker for Changed {
         fn check_by_schema_ver(
@@ -392,7 +392,7 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
 
 #[test]
 fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let mut txn = pessimistic(&store);
@@ -425,7 +425,7 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
 
 #[test]
 fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let mut txn = pessimistic(&store);
@@ -626,7 +626,7 @@ fn pessimistic(store: &Store) -> tidb_store_driver_txn::transaction::client::Tik
 /// `2pc.go` sends the same `start_ts` as the prewrite's `start_version`.
 #[test]
 fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -669,7 +669,7 @@ fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
 /// read-then-write race reports. A fresh write timestamp would hide it.
 #[test]
 fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let loser = store.facade();
@@ -708,7 +708,7 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
 /// transaction writes are checked against its `start_ts`.
 #[test]
 fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let first = store.facade();
@@ -742,8 +742,8 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
 /// transaction sends, prewrite and commit included.
 #[test]
 fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
-    use tidb_txnkv::TxnResourceGroup;
+    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::TxnResourceGroup;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -775,8 +775,8 @@ fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
 /// The same label rides the pessimistic lock request.
 #[test]
 fn txn_resource_group_is_attached_to_pessimistic_lock_rpc_context() {
-    use tidb_txnkv::transaction::LockWaitTime;
-    use tidb_txnkv::TxnResourceGroup;
+    use tidb_kv::transaction::LockWaitTime;
+    use tidb_kv::TxnResourceGroup;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -803,7 +803,7 @@ fn txn_resource_group_is_attached_to_pessimistic_lock_rpc_context() {
 /// assertion; the others carry none.
 #[test]
 fn a_presumed_absent_key_carries_the_not_exists_assertion() {
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -837,7 +837,7 @@ fn a_presumed_absent_key_carries_the_not_exists_assertion() {
 /// it, and only a lock request advances the committer's `for_update_ts`.
 #[test]
 fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
-    use tidb_txnkv::transaction::{BufferMutation, LockWaitTime, OptimisticTransactionState};
+    use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticTransactionState};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -897,7 +897,7 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
 /// an existing key, `None` for an absent one.
 #[test]
 fn a_returning_value_lock_carries_the_rows_answer() {
-    use tidb_txnkv::transaction::{BufferMutation, LockWaitTime};
+    use tidb_kv::transaction::{BufferMutation, LockWaitTime};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     store
@@ -939,7 +939,7 @@ fn a_returning_value_lock_carries_the_rows_answer() {
 /// A plain lock does not ask TiKV for values.
 #[test]
 fn a_plain_lock_still_omits_return_values() {
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -968,7 +968,7 @@ fn snapshot_read_options_reach_native_requests_and_reset() {
     // Distinct keys per round: the snapshot caches what it read (client-go
     // `KVSnapshot.mu.cached`), and a cached key sends nothing.
     for (round, group) in [Some("read-group"), None].into_iter().enumerate() {
-        txn.set_snapshot_read_options(&tidb_txnkv::SnapshotReadOptions {
+        txn.set_snapshot_read_options(&tidb_kv::SnapshotReadOptions {
             resource_group_name: group.map(str::to_owned),
             ..Default::default()
         });
@@ -1009,8 +1009,8 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let mut txn = store.facade();
     let stats = Arc::new(tikv_client::SnapshotRuntimeStats::default());
-    txn.set_snapshot_read_options(&tidb_txnkv::SnapshotReadOptions {
-        runtime_stats: Some(tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
+    txn.set_snapshot_read_options(&tidb_kv::SnapshotReadOptions {
+        runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
         ..Default::default()
     });
     txn.snapshot_get(b"stats-a", &call).unwrap();
@@ -1026,7 +1026,7 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     assert!(text.contains("BatchGet:{num_rpc:1, total_time:"), "{text}");
     assert_eq!(txn.snapshot_point_rpc_counts(), (1, 1));
 
-    txn.set_snapshot_read_options(&tidb_txnkv::SnapshotReadOptions::default());
+    txn.set_snapshot_read_options(&tidb_kv::SnapshotReadOptions::default());
     assert_eq!(txn.snapshot_point_rpc_counts(), (0, 0));
     txn.snapshot_get(b"stats-d", &call).unwrap();
     assert_eq!(txn.snapshot_point_rpc_counts(), (1, 0));
@@ -1038,7 +1038,7 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
 /// owner.
 #[test]
 fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
-    use tidb_txnkv::transaction::{LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::{LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
     let mut owner = pessimistic(&store);
@@ -1063,7 +1063,7 @@ fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
 /// owner is still alive.
 #[test]
 fn an_exhausted_lock_wait_budget_reports_a_timeout() {
-    use tidb_txnkv::transaction::{LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::{LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
     let mut owner = pessimistic(&store);
@@ -1091,7 +1091,7 @@ fn an_exhausted_lock_wait_budget_reports_a_timeout() {
 /// locks the key and reads the newer row.
 #[test]
 fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
-    use tidb_txnkv::transaction::{BufferMutation, LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::{BufferMutation, LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
     let mut txn = pessimistic(&store);
@@ -1126,7 +1126,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
 /// `KvPessimisticLock`) and locks on the statement's retry.
 #[test]
 fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
-    use tidb_txnkv::transaction::{LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::{LockWaitTime, PessimisticLockFailure};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(10));
     let mut first = pessimistic(&store);
@@ -1178,7 +1178,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
 #[test]
 fn store_facade_requests_carry_the_transactions_request_source() {
     use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
-    use tidb_txnkv::transaction::BufferMutation;
+    use tidb_kv::transaction::BufferMutation;
     use tikv_client::proto::kvrpcpb::PrewriteRequest;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
@@ -1195,19 +1195,19 @@ fn store_facade_requests_carry_the_transactions_request_source() {
             }
             Box::pin(async move { next().await })
         }));
-        let kv_context = tidb_txnkv::StatementKvContextCell::default();
+        let kv_context = tidb_kv::StatementKvContextCell::default();
         SessionTransactionOptions::from(bootstrap_commit_protocol())
-            .with_request_source(tidb_txnkv::RequestSource {
+            .with_request_source(tidb_kv::RequestSource {
                 internal: true,
-                source_type: tidb_txnkv::INTERNAL_TXN_DDL.to_owned(),
+                source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
                 explicit_source_type: String::new(),
             })
             .with_statement_kv_context(kv_context.clone())
             .apply(&mut writer);
         if let Some(statement_type) = statement_type {
-            kv_context.publish(tidb_txnkv::StatementKvContext {
+            kv_context.publish(tidb_kv::StatementKvContext {
                 request_source_type: Some(statement_type.to_owned()),
-                ..tidb_txnkv::StatementKvContext::default()
+                ..tidb_kv::StatementKvContext::default()
             });
         }
         writer
@@ -1228,7 +1228,7 @@ fn store_facade_requests_carry_the_transactions_request_source() {
 #[test]
 fn store_facade_requests_carry_the_published_resource_group() {
     use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
-    use tidb_txnkv::transaction::BufferMutation;
+    use tidb_kv::transaction::BufferMutation;
     use tikv_client::proto::kvrpcpb::PrewriteRequest;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
@@ -1247,13 +1247,13 @@ fn store_facade_requests_carry_the_published_resource_group() {
         }
         Box::pin(async move { next().await })
     }));
-    let kv_context = tidb_txnkv::StatementKvContextCell::default();
+    let kv_context = tidb_kv::StatementKvContextCell::default();
     SessionTransactionOptions::from(bootstrap_commit_protocol())
         .with_statement_kv_context(kv_context.clone())
         .apply(&mut writer);
-    kv_context.publish(tidb_txnkv::StatementKvContext {
+    kv_context.publish(tidb_kv::StatementKvContext {
         resource_group_name: Some("rg_ddl".to_owned()),
-        ..tidb_txnkv::StatementKvContext::default()
+        ..tidb_kv::StatementKvContext::default()
     });
     writer
         .commit(vec![BufferMutation::set(b"rg".to_vec(), b"v".to_vec()).unwrap()], &call)

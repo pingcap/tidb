@@ -10,7 +10,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_build::session_pool::DdlSessionPool;
 use tidb_infoschema::cluster_catalog::{MetaPairs, MetaSnapshot};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-use tidb_txnkv::transaction::BufferMutation;
+use tidb_kv::transaction::BufferMutation;
 
 /// Go `testkit.CreateMockStore`: a recorded planner fixture's store and real
 /// DDL sessions. The caller still controls when to apply the returned writes.

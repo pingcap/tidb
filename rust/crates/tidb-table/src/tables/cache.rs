@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::{TableCommon, KvTableError};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 const CACHE_TABLE_SIZE_LIMIT: usize = 64 * (1 << 20);
 

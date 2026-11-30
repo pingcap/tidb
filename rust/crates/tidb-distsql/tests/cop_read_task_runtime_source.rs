@@ -23,12 +23,12 @@ use tidb_copr::copr_cache::CoprCacheConfig;
 use tidb_copr::copr_cache::CoprCacheResponseOutcome;
 use tidb_copr::cop_paging::ReadEngineGeneration;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
 use tidb_copr::response_channel::ResponseChannelEvent;
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::StoreType;
-use tidb_txnkv::RequestType;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::StoreType;
+use tidb_kv::RequestType;
 use tidb_proto::{
     CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorResponse, CoprocessorScanDetailV2,
 };

@@ -360,7 +360,7 @@ impl Session {
         Some(Arc::new(move |resource_group_name: &str, plan_digest: &str| {
             manager
                 .derive_checker(resource_group_name, &original_sql, &sql_digest, plan_digest, start_time)
-                .map(|checker| checker as Arc<dyn tidb_txnkv::RunawayChecker>)
+                .map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>)
         }))
     }
 
@@ -571,7 +571,7 @@ impl Session {
         let lock_plan_digest = plan_digest.clone();
         let lock_sql_digest = sql_digest.clone();
         self.statement_kv_context
-            .publish(tidb_txnkv::StatementKvContext {
+            .publish(tidb_kv::StatementKvContext {
                 caller_context: Some(tikv_client::trace::current_trace_context()),
                 session_id: self.vars.connection_id,
                 killed: Some(Arc::clone(&self.sql_killer().signal)),
@@ -582,7 +582,7 @@ impl Session {
                 exec_details: Some(Arc::clone(exec_details)),
                 txn_start_ts: None,
                 resource_group_tagger: Some(Arc::new(move || {
-                    let mut tagger = tidb_txnkv::ResourceGroupTagBuilder::new(keyspace_name);
+                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
                     tagger.set_plan_digest(&plan_digest());
                     if let Some(sql_digest) = &sql_digest {
                         tagger.set_sql_digest(sql_digest);
@@ -593,7 +593,7 @@ impl Session {
                     let Some(sql_digest) = &lock_sql_digest else {
                         return Vec::new();
                     };
-                    let mut tagger = tidb_txnkv::ResourceGroupTagBuilder::new(keyspace_name);
+                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
                     tagger
                         .set_plan_digest(&lock_plan_digest())
                         .set_sql_digest(sql_digest);
@@ -681,9 +681,9 @@ impl Session {
     }
 
     /// The session's statement ctx values, shared with the transactions and
-    /// snapshots its statements use; see [`tidb_txnkv::StatementKvContextCell`].
+    /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
     #[must_use]
-    pub fn statement_kv_context_cell(&self) -> tidb_txnkv::StatementKvContextCell {
+    pub fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
         self.statement_kv_context.clone()
     }
 

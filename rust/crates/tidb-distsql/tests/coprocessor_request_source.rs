@@ -17,8 +17,8 @@
 use prost::Message;
 use tidb_copr::coprocessor_request::CoprocessorRequestEnvelope;
 use tidb_distsql::KvRequestBuilder;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::RequestType;
+use tidb_kv::KeyRange;
+use tidb_kv::RequestType;
 use tidb_proto::{CoprocessorRequest, KvrpcContext};
 
 #[test]

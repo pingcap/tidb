@@ -26,7 +26,7 @@ use crate::Key;
 use crate::storage::StorageError;
 
 /// Key/value pairs one snapshot scan returned, in key order. The same shape
-/// `tidb-txnkv` names `SnapshotScanPairs`, spelled here so the seam does not
+/// `tidb-kv` names `SnapshotScanPairs`, spelled here so the seam does not
 /// depend on the transport crate's alias.
 pub type SnapshotPairs = Vec<(Vec<u8>, Vec<u8>)>;
 

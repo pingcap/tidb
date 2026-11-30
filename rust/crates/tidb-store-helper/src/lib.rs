@@ -55,7 +55,7 @@ where
     F: std::future::Future<Output = Result<T, tikv_client::Error>> + Send,
     T: Send,
 {
-    tidb_txnkv::driver::tikv_store::block_on_store_runtime(request)?
+    tidb_kv::driver::tikv_store::block_on_store_runtime(request)?
         .map_err(|error| error.to_string())
 }
 
@@ -67,7 +67,7 @@ fn region_key_codec() -> tikv_client::request::ApiV1Codec {
 
 /// Go `kv.Key.PrefixNext`.
 fn prefix_next(key: &[u8]) -> Vec<u8> {
-    tidb_txnkv::Key::from(key.to_vec())
+    tidb_kv::Key::from(key.to_vec())
         .prefix_next()
         .as_bytes()
         .to_vec()

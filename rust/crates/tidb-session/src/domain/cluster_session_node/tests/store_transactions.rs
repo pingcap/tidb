@@ -24,7 +24,7 @@ use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use tidb_domain_core::cluster_transactions::*;
 
@@ -189,7 +189,7 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
                 Key::from_bytes(b"absent"),
                 Some(b"value".to_vec()),
                 false,
-                tidb_txnkv::AssertionOp::AssertExist,
+                tidb_kv::AssertionOp::AssertExist,
             )])
             .unwrap();
         let error = transaction

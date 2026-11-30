@@ -21,8 +21,8 @@
 
 use std::time::Duration;
 
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, LockWaitTime, OptimisticTransactionState, PessimisticLockFailure};
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticTransactionState, PessimisticLockFailure};
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -144,7 +144,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
                 CONTENDED_KEY.to_vec(),
                 b"held".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),
@@ -227,7 +227,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
                 FAIR_LOCK_KEY.to_vec(),
                 b"newer".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),

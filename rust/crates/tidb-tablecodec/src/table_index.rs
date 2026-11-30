@@ -21,7 +21,7 @@ use std::fmt;
 use tidb_datatype::{
     is_bin_collation, Datum, FieldType, FieldTypeCode, SessionTimeZone, StringDatum, UNSPECIFIED_LENGTH,
 };
-use tidb_txnkv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
 
 use crate::table_row::{decode_column_value, TableRowError};
 use crate::table_key::{append_index_key_prefix, encode_index_seek_key};

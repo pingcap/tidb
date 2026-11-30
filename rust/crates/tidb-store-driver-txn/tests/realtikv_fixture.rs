@@ -19,7 +19,7 @@
 
 use std::time::Duration;
 
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tikv_client::proto::kvrpcpb;
 
 /// The node's store over the playground's PD.

@@ -49,7 +49,6 @@ tidb-model = { path = "../tidb-model" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 flate2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

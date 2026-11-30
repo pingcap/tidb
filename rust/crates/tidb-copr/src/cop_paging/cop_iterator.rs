@@ -20,15 +20,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Wake, Waker};
 
-use tidb_txnkv::rpc::{
+use tidb_kv::rpc::{
     go_max_procs, query_worker_runtime, wait_with_call, CompletionError, UnaryCallContext,
 };
 
-use tidb_txnkv::Response;
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::QueryResultSubset;
+use tidb_kv::Response;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
 
-pub(crate) trait CopTaskSource: tidb_txnkv::Response {
+pub(crate) trait CopTaskSource: tidb_kv::Response {
     fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError>;
     fn task_count(&self) -> usize;
     fn has_remaining_work(&self) -> bool;
@@ -47,7 +47,7 @@ pub(crate) trait CopWorkerSource: CopTaskSource + Sized {
 }
 
 pub(crate) type ConcurrentStart<R> =
-    fn(R, bool, Option<Arc<RateLimitAction>>) -> Box<dyn tidb_txnkv::Response + Send>;
+    fn(R, bool, Option<Arc<RateLimitAction>>) -> Box<dyn tidb_kv::Response + Send>;
 
 /// Go `rateLimitAction`: an OOM action on the session tracker that, while
 /// enabled, answers an exceeded quota by destroying one send token -- the
@@ -173,26 +173,26 @@ impl tidb_memory::ActionOnExceed for RateLimitAction {
 
 enum Driver<R> {
     Inline(R),
-    Concurrent(Box<dyn tidb_txnkv::Response + Send>),
+    Concurrent(Box<dyn tidb_kv::Response + Send>),
     Closed,
 }
 
 /// Raw coprocessor iterator. A single-task read may borrow its statement's
 /// lite slot; continuations and other readers run independently of consumption.
-pub struct CopIterator<R: tidb_txnkv::Response> {
+pub struct CopIterator<R: tidb_kv::Response> {
     driver: Driver<R>,
     start: Option<ConcurrentStart<R>>,
     lite: Option<Arc<AtomicBool>>,
-    limiter_wait: tidb_txnkv::LimiterWaitStats,
-    info: Option<tidb_txnkv::CopInfo>,
+    limiter_wait: tidb_kv::LimiterWaitStats,
+    info: Option<tidb_kv::CopInfo>,
     /// Go `copIterator.storeBatchedNum` / `storeBatchedFallbackNum`, read at
     /// close (`GetStoreBatchInfo`).
-    store_batch: Option<Arc<tidb_txnkv::StoreBatchCounts>>,
+    store_batch: Option<Arc<tidb_kv::StoreBatchCounts>>,
     /// Go `copIterator.actionOnExceed`.
     action_on_exceed: Option<Arc<RateLimitAction>>,
 }
 
-impl<R: tidb_txnkv::Response> CopIterator<R> {
+impl<R: tidb_kv::Response> CopIterator<R> {
     pub(crate) fn new(
         mut source: R,
         start: Option<ConcurrentStart<R>>,
@@ -242,7 +242,7 @@ impl<R: tidb_txnkv::Response> CopIterator<R> {
             driver,
             start,
             lite,
-            limiter_wait: tidb_txnkv::LimiterWaitStats::default(),
+            limiter_wait: tidb_kv::LimiterWaitStats::default(),
             info,
             store_batch,
             action_on_exceed,
@@ -250,7 +250,7 @@ impl<R: tidb_txnkv::Response> CopIterator<R> {
     }
 }
 
-impl<R: tidb_txnkv::Response> CopIterator<R> {
+impl<R: tidb_kv::Response> CopIterator<R> {
     fn release_lite(&mut self) {
         if let Some(token) = self.lite.take() {
             token.store(false, Ordering::Release);
@@ -276,7 +276,7 @@ impl<R: tidb_txnkv::Response> CopIterator<R> {
     }
 }
 
-impl<R: CopTaskSource> tidb_txnkv::Response for CopIterator<R> {
+impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         let result = match &mut self.driver {
             Driver::Inline(source) => recover(|| source.next()),
@@ -312,7 +312,7 @@ impl<R: CopTaskSource> tidb_txnkv::Response for CopIterator<R> {
         Ok(())
     }
 
-    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
+    fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         self.info.map(|mut info| {
             if let Some(counts) = &self.store_batch {
                 info.store_batched_num = counts.batched.load(Ordering::Relaxed);
@@ -322,7 +322,7 @@ impl<R: CopTaskSource> tidb_txnkv::Response for CopIterator<R> {
         })
     }
 
-    fn limiter_wait_stats(&self) -> tidb_txnkv::LimiterWaitStats {
+    fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
         let mut stats = self.limiter_wait;
         match &self.driver {
             Driver::Inline(source) => stats.merge(source.limiter_wait_stats()),
@@ -334,7 +334,7 @@ impl<R: CopTaskSource> tidb_txnkv::Response for CopIterator<R> {
 }
 
 
-impl<R: tidb_txnkv::Response> Drop for CopIterator<R> {
+impl<R: tidb_kv::Response> Drop for CopIterator<R> {
     fn drop(&mut self) {
         self.close_inner();
     }
@@ -372,7 +372,7 @@ struct State<R> {
     /// send window shrinks by each.
     destroyed: usize,
     live_workers: usize,
-    limiter_wait: tidb_txnkv::LimiterWaitStats,
+    limiter_wait: tidb_kv::LimiterWaitStats,
 }
 
 /// Go's task sender, per-task ordered channels and unordered rendezvous.
@@ -705,7 +705,7 @@ struct ConcurrentResponse<R: CopTaskSource + Send + 'static> {
     group: Arc<WorkerGroup<R>>,
 }
 
-impl<R: CopTaskSource + Send + 'static> tidb_txnkv::Response for ConcurrentResponse<R> {
+impl<R: CopTaskSource + Send + 'static> tidb_kv::Response for ConcurrentResponse<R> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         let result = (|| loop {
             if let Some(result) = self.group.receive() {
@@ -728,7 +728,7 @@ impl<R: CopTaskSource + Send + 'static> tidb_txnkv::Response for ConcurrentRespo
         Ok(())
     }
 
-    fn limiter_wait_stats(&self) -> tidb_txnkv::LimiterWaitStats {
+    fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
         self.group
             .state
             .lock()
@@ -748,7 +748,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     source: R,
     lite_fallback: bool,
     action_on_exceed: Option<Arc<RateLimitAction>>,
-) -> Box<dyn tidb_txnkv::Response + Send> {
+) -> Box<dyn tidb_kv::Response + Send> {
     let call = source.call();
     let limiter_wait = source.limiter_wait_stats();
     let ordered = source.keep_order();
@@ -880,7 +880,7 @@ mod tests {
         ready_after: u32,
     }
 
-    impl tidb_txnkv::Response for PendingSource {
+    impl tidb_kv::Response for PendingSource {
         fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
             self.try_next()
         }

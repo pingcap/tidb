@@ -31,7 +31,7 @@ tidb-proto = { path = "../tidb-proto" }
 prost.workspace = true
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 # Go's unistore implements client-go's `tikv.Client` and `pd.Client`; this
 # crate implements client-rust's.
 tikv-client.workspace = true

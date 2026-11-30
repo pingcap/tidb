@@ -16,7 +16,7 @@
 
 use prost::Message;
 use tidb_proto::{KvrpcCheckTxnStatusRequest, KvrpcContext, KvrpcResolveLockRequest, KvrpcTxnInfo};
-use tidb_txnkv::{UnaryCallContext, UnaryCancellation};
+use tidb_kv::{UnaryCallContext, UnaryCancellation};
 
 #[test]
 fn pinned_transaction_commands_preserve_exact_fields() {

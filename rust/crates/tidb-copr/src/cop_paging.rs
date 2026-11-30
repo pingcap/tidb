@@ -40,7 +40,7 @@ use crate::key_ranges::KeyRanges;
 
 use tidb_paging::grow_paging_size;
 use crate::copr_cache::CoprCache;
-use tidb_txnkv::KvRequestMetadata;
+use tidb_kv::KvRequestMetadata;
 use crate::read_bytes_ema::ReadBytesEma;
 use crate::region_task::RegionTaskEnvelope;
 use crate::region_task::RegionTaskTopology;
@@ -208,7 +208,7 @@ pub struct CopPagingState {
     batched_children: Vec<(
         prost::bytes::Bytes,
         Option<Box<tidb_proto::kvrpcpb::ExecDetailsV2>>,
-        Option<tidb_txnkv::ResponseRuntimeStats>,
+        Option<tidb_kv::ResponseRuntimeStats>,
     )>,
     /// Go `copIterator.memTracker` (the request's `MemTracker`).
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
@@ -351,7 +351,7 @@ impl CopPagingState {
     pub fn accept_response_with_runtime(
         &mut self,
         response: &CoprocessorResponse,
-        runtime: Option<tidb_txnkv::ResponseRuntimeStats>,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
         now: Duration,
     ) -> Result<CopPagingOutcome, CopPagingError> {
         if self.complete {
@@ -409,7 +409,7 @@ impl CopPagingState {
         &mut self,
         data: prost::bytes::Bytes,
         exec_details_v2: Option<Box<tidb_proto::kvrpcpb::ExecDetailsV2>>,
-        runtime: Option<tidb_txnkv::ResponseRuntimeStats>,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
     ) {
         self.batched_children.push((data, exec_details_v2, runtime));
     }
@@ -419,7 +419,7 @@ impl CopPagingState {
         &mut self,
         data: prost::bytes::Bytes,
         exec_details_v2: Option<Box<tidb_proto::kvrpcpb::ExecDetailsV2>>,
-        runtime: Option<tidb_txnkv::ResponseRuntimeStats>,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
     ) -> Result<(), CopPagingError> {
         if self.queued_responses >= self.response_capacity {
             return Err(CopPagingError::Backpressure {
@@ -550,7 +550,7 @@ impl BatchBucketVersionUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_txnkv::KeyRange;
+    use tidb_kv::KeyRange;
 
     #[test]
     fn paging_keeps_the_requested_half_of_already_split_ranges() {
@@ -607,7 +607,7 @@ mod tests {
             ..CoprocessorResponse::default()
         };
         paging
-            .accept_response_with_runtime(&response, Some(tidb_txnkv::ResponseRuntimeStats::default()), Duration::ZERO)
+            .accept_response_with_runtime(&response, Some(tidb_kv::ResponseRuntimeStats::default()), Duration::ZERO)
             .unwrap();
         // The task's start key (4), `sizeofExecDetails` and the protobuf.
         let mem_size = 4 + 160 + prost::Message::encoded_len(&response) as i64;

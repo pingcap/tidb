@@ -21,7 +21,7 @@ pub static RESIGN_OWNER_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::ato
 /// Go `BackendCtxBuilder`.
 pub struct BackendCtxBuilder<S: tikv_client::PdClient> {
     ctx: Context,
-    store: tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: tidb_kv::driver::tikv_store::TikvStore<S>,
     job: Job,
     import_ts: u64,
     physical_id: i64,
@@ -33,7 +33,7 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
     /// Go `NewBackendCtxBuilder`.
     pub fn new(
         ctx: Context,
-        store: tidb_txnkv::driver::tikv_store::TikvStore<S>,
+        store: tidb_kv::driver::tikv_store::TikvStore<S>,
         job: Job,
     ) -> Self {
         Self {
@@ -150,7 +150,7 @@ pub fn gen_job_sort_path(job_id: i64, check_dup: bool) -> Result<std::path::Path
 /// Go `CreateLocalBackend`. The caller supplies `ReorgMeta.GetConcurrency`
 /// resolved against the process defaults, as the owner already does.
 pub fn create_local_backend<S: tikv_client::PdClient>(
-    store: tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: tidb_kv::driver::tikv_store::TikvStore<S>,
     job: &Job,
     has_unique: bool,
     check_dup: bool,

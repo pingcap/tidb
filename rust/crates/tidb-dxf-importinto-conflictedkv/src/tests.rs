@@ -23,8 +23,8 @@ use tidb_lightning_backend_encode::EncodingConfig;
 use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_txnkv::kv_storage::{Storage, Transaction};
-use tidb_txnkv::transaction::{
+use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::transaction::{
     BufferMutation, BufferMutationOp, CommittedTransaction, OptimisticCommitOutcome, OptimisticCoordinatorError,
     OptimisticTransactionReceipt, ReadOnlyTransaction,
 };
@@ -76,10 +76,10 @@ impl Transaction for MemTxn {
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
-    fn set_request_source(&mut self, _: &tidb_txnkv::RequestSource) {}
-    fn set_snapshot_runtime_stats(&mut self, _: tidb_txnkv::SnapshotRuntimeStatsHandle) {}
+    fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
+    fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
     fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
-    fn get(&mut self, key: &[u8], _: &tidb_txnkv::UnaryCallContext) -> TxnResult<Option<Vec<u8>>> {
+    fn get(&mut self, key: &[u8], _: &tidb_kv::UnaryCallContext) -> TxnResult<Option<Vec<u8>>> {
         Ok(self.snapshot.get(key).cloned())
     }
     fn scan(
@@ -87,7 +87,7 @@ impl Transaction for MemTxn {
         _: &[u8],
         _: &[u8],
         _: Option<usize>,
-        _: &tidb_txnkv::UnaryCallContext,
+        _: &tidb_kv::UnaryCallContext,
     ) -> TxnResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Err(unsupported())
     }
@@ -95,14 +95,14 @@ impl Transaction for MemTxn {
         &mut self,
         _: &[u8],
         _: &[u8],
-        _: &tidb_txnkv::UnaryCallContext,
-    ) -> TxnResult<Vec<tidb_txnkv::kv_storage::SnapshotScanRegion>> {
+        _: &tidb_kv::UnaryCallContext,
+    ) -> TxnResult<Vec<tidb_kv::kv_storage::SnapshotScanRegion>> {
         Err(unsupported())
     }
     fn commit(
         self: Box<Self>,
         mutations: Vec<BufferMutation>,
-        _: &tidb_txnkv::UnaryCallContext,
+        _: &tidb_kv::UnaryCallContext,
     ) -> TxnResult<OptimisticCommitOutcome> {
         let mut data = self.store.data.lock().unwrap();
         let count = mutations.len();
@@ -249,9 +249,9 @@ fn key_filter() {
 fn bounded_key_set() {
     // A partition handle's row key is under its partition.
     let p = |pid| {
-        tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(
+        tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(
             pid,
-            Some(tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(1))),
+            Some(tidb_kv::Handle::Int(tidb_kv::IntHandle::new(1))),
         ))
     };
     let (k1, k2) = (handler::encode_data_row_key(100, &p(101)), handler::encode_data_row_key(100, &p(102)));

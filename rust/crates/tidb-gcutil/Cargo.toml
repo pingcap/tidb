@@ -14,7 +14,7 @@ tikv-client.workspace = true
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-datatype = { path = "../tidb-datatype" }
 
 [dev-dependencies]

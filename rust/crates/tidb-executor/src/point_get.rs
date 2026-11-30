@@ -304,7 +304,7 @@ impl PointGetExecutor {
         };
         let tbl = self.table.meta().read().clone();
         let idx = index.read().clone();
-        let handle_encode = |_: &tidb_txnkv::Handle| record_key.clone();
+        let handle_encode = |_: &tidb_kv::Handle| record_key.clone();
         let index_encode = |_: &tidb_logutil_consistency::RecordData| idx_key.clone();
         let reporter = tidb_logutil_consistency::Reporter {
             handle_encode: &handle_encode,

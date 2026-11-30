@@ -39,7 +39,7 @@ use tidb_ddl_systable::{Manager, SystemTableManager, SystemTableManagerError};
 use tidb_ddl_build::table_info_build::{build_table_info, build_table_info_from_ast};
 use tidb_meta::{key, value};
 use tidb_model::{ActionType, DBInfo, GoAnyView, GoShared, Job, JobState, JobVersion, SchemaState};
-use tidb_txnkv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 /// The fixture store under a SQL session (Go `testkit.CreateMockStore` +
 /// `CreateSession`): the DDL tables are read and written through Go's
@@ -473,7 +473,7 @@ fn test_manager() {
     let txn = opener.begin().unwrap();
     let outcome = txn.commit(
         store.pairs.iter().map(|(key, value)| BufferMutation::set(key.clone(), value.clone()).unwrap()).collect(),
-        &tidb_txnkv::rpc::UnaryCallContext::with_timeout(Duration::from_secs(20)),
+        &tidb_kv::rpc::UnaryCallContext::with_timeout(Duration::from_secs(20)),
     ).unwrap();
     tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome).unwrap();
     let pool = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
@@ -748,7 +748,7 @@ fn a_worker_step_runs_under_the_jobs_sql_digest() {
     tidb_topsql_state::enable_top_sql();
     // Go `prepareTxn` also tags the step's transaction with the job's SQL
     // (`txn.SetOption(kv.ResourceGroupTagger, ...)`).
-    let step_kv_context = tidb_txnkv::StatementKvContextCell::default();
+    let step_kv_context = tidb_kv::StatementKvContextCell::default();
     let configure = |state: &mut DdlJobSchemaState| state.step_kv_context = Some(step_kv_context.clone());
     plan_persisted_ddl_job_step(
         &mut store,
@@ -1249,7 +1249,7 @@ fn persisted_errors_keep_the_same_codes_as_direct_ddl() {
             -1,
         ),
         (
-            DdlPlanError::Mutations(tidb_txnkv::transaction::MutationSetError::EmptyKey),
+            DdlPlanError::Mutations(tidb_kv::transaction::MutationSetError::EmptyKey),
             -1,
         ),
         (DdlPlanError::GlobalIdExhausted { wanted: i64::MAX }, -1),

@@ -24,7 +24,7 @@ use tidb_distsql::RequestBuilder;
 use tidb_gocontext::Context;
 use tidb_model::{IndexInfo, SchemaState, TableInfo};
 use tidb_proto::tipb;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::TransportRequest;
 
 use crate::errors::{self, Result};
 use crate::utils::backoff::new_checksum_backoff_strategy;
@@ -43,7 +43,7 @@ pub struct ExecutorBuilder<'a> {
     old_keyspace: Vec<u8>,
     new_keyspace: Vec<u8>,
     resource_group_name: String,
-    request_source: tidb_txnkv::RequestSource,
+    request_source: tidb_kv::RequestSource,
 }
 
 impl<'a> ExecutorBuilder<'a> {
@@ -59,7 +59,7 @@ impl<'a> ExecutorBuilder<'a> {
             old_keyspace: Vec::new(),
             new_keyspace: Vec::new(),
             resource_group_name: String::new(),
-            request_source: tidb_txnkv::RequestSource::default(),
+            request_source: tidb_kv::RequestSource::default(),
         }
     }
 
@@ -211,7 +211,7 @@ impl<'a> ExecutorBuilder<'a> {
             tidb_ranger::points::full_int_range(false)
         };
         let mut builder = RequestBuilder::new();
-        builder.set_priority(tidb_txnkv::Priority::Low);
+        builder.set_priority(tidb_kv::Priority::Low);
         builder.set_handle_ranges(None, table_id, self.table.is_common_handle, &ranges);
         self.finish(builder, &checksum)
     }
@@ -247,7 +247,7 @@ impl<'a> ExecutorBuilder<'a> {
             ..tipb::ChecksumRequest::default()
         };
         let mut builder = RequestBuilder::new();
-        builder.set_priority(tidb_txnkv::Priority::Low);
+        builder.set_priority(tidb_kv::Priority::Low);
         builder.set_index_ranges(None, table_id, index.id, &tidb_ranger::points::full_range());
         self.finish(builder, &checksum)
     }
@@ -269,7 +269,7 @@ impl<'a> ExecutorBuilder<'a> {
             .set_resource_group_name(self.resource_group_name.clone())
             .set_request_source(self.request_source.clone());
         builder
-            .build_transport_request(Arc::new(tidb_txnkv::CancelHandle::default()))
+            .build_transport_request(Arc::new(tidb_kv::CancelHandle::default()))
             .map_err(|e| errors::errorf(format!("checksum request: {e:?}")))
     }
 }
@@ -309,7 +309,7 @@ pub fn update_checksum_response(
 
 /// Go `sendChecksumRequest`.
 fn send_checksum_request(
-    client: &dyn tidb_txnkv::Client,
+    client: &dyn tidb_kv::Client,
     req: &TransportRequest,
 ) -> Result<tipb::ChecksumResponse> {
     let mut res = tidb_distsql::checksum(client, req).map_err(errors::errorf)?;
@@ -363,7 +363,7 @@ impl Executor {
     pub fn execute(
         &self,
         ctx: &Context,
-        client: &dyn tidb_txnkv::Client,
+        client: &dyn tidb_kv::Client,
         mut update: impl FnMut(),
     ) -> Result<tipb::ChecksumResponse> {
         let _ = self.backoff_weight;

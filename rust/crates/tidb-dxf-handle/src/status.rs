@@ -31,7 +31,7 @@ pub fn get_schedule_status(
     info_syncer: &tidb_domain_serverinfo::serverinfo_syncer::Syncer,
 ) -> Result<tidb_dxf::schstatus::Status> {
     use tidb_dxf::schstatus::{NodeGroup, Status, TaskQueue, VERSION1};
-    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let ctx = &ctx;
     let manager = get_task_manager()?;
     let tasks = manager.get_task_bases_in_states(ctx, &[tidb_dxf::TASK_STATE_RUNNING, tidb_dxf::TASK_STATE_MODIFYING])?;
@@ -85,7 +85,7 @@ pub fn get_busy_nodes(
 /// # Errors
 /// No task manager is set, or the query failed.
 pub fn get_active_task_summary(ctx: &tidb_gocontext::Context) -> Result<ActiveTaskSummary> {
-    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     Ok(get_task_manager()?.get_active_task_counts_by_keyspace(&ctx)?)
 }
 
@@ -96,7 +96,7 @@ pub fn get_active_task_summary(ctx: &tidb_gocontext::Context) -> Result<ActiveTa
 /// No task manager is set, the page size is out of bounds, or the query
 /// failed.
 pub fn list_history_tasks(ctx: &tidb_gocontext::Context, page_size: isize, page_token: i64, keyspace: &str) -> Result<HistoryTaskPage> {
-    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     Ok(get_dxf_svc_task_mgr()?.list_history_tasks(&ctx, page_size, page_token, keyspace)?)
 }
 
@@ -184,7 +184,7 @@ pub fn get_schedule_flags(ctx: &tidb_gocontext::Context, manager: &TaskManager) 
 
 /// Go `getPauseScaleInFlag`: the stored flag, reset once expired.
 fn get_pause_scale_in_flag(ctx: &tidb_gocontext::Context, manager: &TaskManager) -> Result<TtlFlag> {
-    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let rs = manager.execute_sql_with_new_session(&ctx,
         "SELECT VARIABLE_VALUE from mysql.tidb WHERE VARIABLE_NAME = %?",
         &[tidb_sqlescape::SqlArg::String(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes())],
@@ -284,11 +284,11 @@ mod tests {
 
 /// Go `GetScheduleTuneFactors`.
 pub fn get_schedule_tune_factors(ctx: &tidb_gocontext::Context, keyspace: &str) -> Result<tidb_dxf::schstatus::TuneFactors> {
-    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let manager = get_dxf_svc_task_mgr()?;
     let mut factors = None;
     manager.with_new_session(&mut |session| {
-        session.get_store().run_in_new_txn(&ctx, tidb_txnkv::INTERNAL_DIST_TASK, true, &mut |txn| {
+        session.get_store().run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
             factors = tidb_meta::transaction::Mutator::new(txn).get_dxf_schedule_tune_factors(keyspace)?;
             Ok(())
         }).map_err(tidb_dxf_storage::StorageError::Other)

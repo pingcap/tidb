@@ -94,7 +94,7 @@ struct TiDbStoreTarget {
 /// privilege checks.
 pub struct TiDbStoreReader {
     /// Go `dctx.Client`.
-    pub client: Arc<dyn tidb_txnkv::Client>,
+    pub client: Arc<dyn tidb_kv::Client>,
     /// Go `SessionVars.User`'s `Username` / `Hostname`.
     pub user: Option<tipb::UserIdentity>,
     /// Go `tableReaderExecutorContext.getDDLOwner`'s server ID
@@ -110,7 +110,7 @@ fn table_handle_ranges_to_kv_ranges(
     tid: i64,
     is_common_handle: bool,
     ranges: &[tidb_ranger::types::Range],
-) -> Result<Vec<tidb_txnkv::KeyRange>, ExecError> {
+) -> Result<Vec<tidb_kv::KeyRange>, ExecError> {
     let ranges = if is_common_handle {
         tidb_distsql::common_handle_ranges_to_kv_ranges(Some(time_zone), tid, ranges)
     } else {
@@ -130,7 +130,7 @@ pub struct TableReaderExecutor {
     /// adjuster's estimate.
     net_data_size: f64,
     /// Go `dctx.Client`.
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     /// The `kv.TiDB` store's half of Go `buildKVReq` and `buildTableReader`:
     /// the login user on the DAG and, for a table on the DDL owner, that
     /// server (`SetTiDBServerID`).
@@ -176,7 +176,7 @@ pub struct TableReaderExecutor {
     /// The result being read.
     cur: usize,
     /// Go `kvRanges`.
-    kv_ranges: Option<Arc<tidb_txnkv::PartitionedKeyRanges>>,
+    kv_ranges: Option<Arc<tidb_kv::PartitionedKeyRanges>>,
     /// Go `paging` (the session's `EnablePaging`; never for a reader built
     /// from handles).
     paging: bool,
@@ -233,7 +233,7 @@ pub(crate) struct TableReaderForHandles<'a> {
     /// The reader's shape: the lookup's schema under its table plans' root.
     pub meta: ExecutorMeta,
     pub ctx: &'a crate::StmtContext,
-    pub client: Arc<dyn tidb_txnkv::Client>,
+    pub client: Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`' root.
     pub table_plan: &'a PhysicalPlan,
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
@@ -259,7 +259,7 @@ impl TableReaderExecutor {
     /// The request could not be sent.
     pub(crate) fn build_table_reader_from_handles(
         e: TableReaderForHandles<'_>,
-        handles: &mut [tidb_txnkv::Handle],
+        handles: &mut [tidb_kv::Handle],
     ) -> Result<Self, ExecError> {
         handles.sort_by(|a, b| a.compare(b).unwrap_or(std::cmp::Ordering::Equal));
         let (kv_ranges, hints) = tidb_distsql::table_handles_to_kv_ranges(e.physical_table_id, handles);
@@ -451,7 +451,7 @@ impl TableReaderExecutor {
         table_plan: &PhysicalPlan,
         store_type: tidb_kv::store_type::StoreType,
         batch_cop: bool,
-        client: Option<Arc<dyn tidb_txnkv::Client>>,
+        client: Option<Arc<dyn tidb_kv::Client>>,
     ) -> Result<Self, ExecError> {
         let mut table_scans = Vec::new();
         crate::mpp_gather::get_table_scans(table_plan, &mut table_scans);
@@ -577,7 +577,7 @@ impl TableReaderExecutor {
     /// The request could not be built or sent.
     pub(crate) fn build_table_reader_base(
         &mut self,
-        kv_ranges: Vec<tidb_txnkv::KeyRange>,
+        kv_ranges: Vec<tidb_kv::KeyRange>,
         key_range_hints: Vec<usize>,
     ) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
@@ -640,10 +640,10 @@ impl TableReaderExecutor {
 
     /// Go `kvRanges`.
     #[must_use]
-    pub fn kv_ranges(&self) -> &[tidb_txnkv::KeyRange] {
+    pub fn kv_ranges(&self) -> &[tidb_kv::KeyRange] {
         self.kv_ranges
             .as_deref()
-            .map_or(&[], tidb_txnkv::PartitionedKeyRanges::first_partition_ranges)
+            .map_or(&[], tidb_kv::PartitionedKeyRanges::first_partition_ranges)
     }
 
     /// Go `SelectResult` over one request.
@@ -661,9 +661,9 @@ impl TableReaderExecutor {
         // Keep hints aligned with their ranges when building the envelope.
         let key_ranges = Arc::new(
             if !key_range_hints.is_empty() && key_range_hints.len() == key_ranges.len() {
-                tidb_txnkv::PartitionedKeyRanges::new_non_partitioned_with_hints(key_ranges, key_range_hints)
+                tidb_kv::PartitionedKeyRanges::new_non_partitioned_with_hints(key_ranges, key_range_hints)
             } else {
-                tidb_txnkv::PartitionedKeyRanges::new_non_partitioned(key_ranges)
+                tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges)
             },
         );
         if retain_ranges {
@@ -759,7 +759,7 @@ impl TableReaderExecutor {
         }
 
         let sorted = sort_and_get_kv_ranges_from_reqs(&mut requests);
-        self.kv_ranges = Some(tidb_txnkv::PartitionedKeyRanges::new_non_partitioned(sorted).into());
+        self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(sorted).into());
         requests
             .into_iter()
             .map(|request| {
@@ -820,7 +820,7 @@ impl TableReaderExecutor {
         let mut partition_id_and_ranges = Vec::with_capacity(pids.len());
         for &pid in &pids {
             let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
-            partition_id_and_ranges.push(tidb_txnkv::PartitionIdAndRanges { id: pid, key_ranges });
+            partition_id_and_ranges.push(tidb_kv::PartitionIdAndRanges { id: pid, key_ranges });
         }
         let mut dag = dag.clone();
         update_executor_table_id(&mut dag, &pids)?;
@@ -848,14 +848,14 @@ impl TableReaderExecutor {
 /// `SetTableHandles`' hints), or a batch request's partitions.
 struct KvReq {
     dag: tipb::DagRequest,
-    key_ranges: Vec<tidb_txnkv::KeyRange>,
+    key_ranges: Vec<tidb_kv::KeyRange>,
     key_range_hints: Vec<usize>,
-    partition_id_and_ranges: Vec<tidb_txnkv::PartitionIdAndRanges>,
+    partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
 }
 
 /// Go `sortAndGetKVRangesFromReqs`: each request's ranges sorted in place,
 /// then all of them, sorted.
-fn sort_and_get_kv_ranges_from_reqs(kv_reqs: &mut [KvReq]) -> Vec<tidb_txnkv::KeyRange> {
+fn sort_and_get_kv_ranges_from_reqs(kv_reqs: &mut [KvReq]) -> Vec<tidb_kv::KeyRange> {
     let mut kv_ranges = Vec::new();
     for kv_req in kv_reqs {
         kv_req.key_ranges.sort_by(compare_range_start);
@@ -869,7 +869,7 @@ fn sort_and_get_kv_ranges_from_reqs(kv_reqs: &mut [KvReq]) -> Vec<tidb_txnkv::Ke
     kv_ranges
 }
 
-fn compare_range_start(a: &tidb_txnkv::KeyRange, b: &tidb_txnkv::KeyRange) -> std::cmp::Ordering {
+fn compare_range_start(a: &tidb_kv::KeyRange, b: &tidb_kv::KeyRange) -> std::cmp::Ordering {
     a.start_key.cmp(&b.start_key)
 }
 
@@ -994,7 +994,7 @@ impl Executor for TableReaderExecutor {
                 let kv_req = self.build_kv_req(&statement, &dag, ranges)?;
                 kv_ranges.extend(kv_req.key_ranges);
             }
-            self.kv_ranges = Some(tidb_txnkv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
+            self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
             return Ok(());
         }
         // Go `buildRespForGroupedRanges` assigns `e.kvRanges` on each call,

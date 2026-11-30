@@ -13,7 +13,7 @@
 
 //! Turning a TiKV pessimistic-lock failure into the error a SQL client sees.
 //!
-//! `tidb-txnkv` reports why a locking statement failed in TiKV's own terms.
+//! `tidb-kv` reports why a locking statement failed in TiKV's own terms.
 //! Go converts those in two places: `pkg/store/driver/error.ToTiDBErr` maps
 //! the client-go NOWAIT and lock-wait-timeout errors to `ClassTiKV`'s 3572 and
 //! 1205, and `pkg/executor/adapter.go`'s deferred `errors.Cause(err).(*
@@ -32,8 +32,8 @@
 
 use tidb_terror::ERR_RESULT_UNDETERMINED;
 use tidb_kv::cluster_storage::DuplicateKeyHint;
-use tidb_txnkv::driver::transaction_error::WriteConflictArgs;
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, PessimisticLockFailure, TransactionCause};
+use tidb_kv::driver::transaction_error::WriteConflictArgs;
+use tidb_kv::transaction::{OptimisticCommitOutcome, PessimisticLockFailure, TransactionCause};
 use crate::driver_error::to_tidb_err;
 use crate::driver_error::ConvertedDriverError;
 
@@ -172,13 +172,13 @@ pub fn lock_failure_to_sql_error(failure: &PessimisticLockFailure) -> LockSqlErr
         }
         PessimisticLockFailure::LockAcquireFailAndNoWaitSet { .. } => {
             LockSqlError::from(tidb_terror::MysqlError::from_terror(
-                &tidb_txnkv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET
+                &tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET
                     .gen_with_stack_by_args(&[]),
             ))
         }
         PessimisticLockFailure::LockWaitTimeout { .. } => {
             LockSqlError::from(tidb_terror::MysqlError::from_terror(
-                &tidb_txnkv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.gen_with_stack_by_args(&[]),
+                &tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.gen_with_stack_by_args(&[]),
             ))
         }
         // Go `ToTiDBErr` of the killer's signal, converted where it was raised.
@@ -309,7 +309,7 @@ pub fn transaction_cause_to_sql_error(cause: &TransactionCause) -> LockSqlError 
                 |_| assertion.to_string(),
                 |value| value.as_str_name().to_owned(),
             );
-            let prototype = &tidb_txnkv::ERR_ASSERTION_FAILED;
+            let prototype = &tidb_kv::ERR_ASSERTION_FAILED;
             let error = tidb_mysql::errors::SqlError::new_f(
                 prototype.mysql_code().as_u16(),
                 prototype.message_template(),
@@ -341,7 +341,7 @@ pub fn transaction_cause_to_sql_error(cause: &TransactionCause) -> LockSqlError 
 }
 
 /// The identity a registered `pkg/kv` / `ClassTiKV` error carries.
-fn txnkv_identity(error: &tidb_txnkv::KvError) -> tidb_terror::TerrorIdentity {
+fn txnkv_identity(error: &tidb_kv::KvError) -> tidb_terror::TerrorIdentity {
     tidb_terror::TerrorIdentity::new(
         tidb_terror::TerrorClass::from_value(isize::from(error.class().as_u8())),
         tidb_terror::TerrorCode::new(error.mysql_code().as_u16() as isize),
@@ -356,7 +356,7 @@ pub fn duplicate_cause(cause: &TransactionCause) -> bool {
 
 fn shared_lock_lost_to_sql_error(start_ts: u64, key: &str) -> LockSqlError {
     // Go `extractKeyErr`'s `ErrSharedLockLost`.
-    let error = tidb_txnkv::gen_shared_lock_lost_err(start_ts, key);
+    let error = tidb_kv::gen_shared_lock_lost_err(start_ts, key);
     LockSqlError {
         code: error.mysql_code().as_u16(),
         state: DEFAULT_SQL_STATE,
@@ -441,7 +441,7 @@ mod tests {
     use tidb_kv::cluster_storage::DuplicateKeyHint;
     use tikv_client::proto::{deadlock::WaitForEntry, kvrpcpb};
     use tikv_client::DeadlockError;
-    use tidb_txnkv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, PessimisticLockFailure, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
+    use tidb_kv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, PessimisticLockFailure, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
 
     fn receipt() -> OptimisticTransactionReceipt {
         OptimisticTransactionReceipt::new(1, 2, b"k".to_vec(), 1)
@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn assertion_failure_is_not_a_deferred_duplicate() {
-        use tidb_txnkv::transaction::CleanupFailedTransaction;
+        use tidb_kv::transaction::CleanupFailedTransaction;
 
         let hint = DuplicateKeyHint {
             value: "1".to_owned(),
@@ -798,7 +798,7 @@ mod tests {
     /// for the session's table-name rewrite, and its message is `GetMsg()`.
     #[test]
     fn a_commit_write_conflict_carries_its_arguments_without_the_kv_prefix() {
-        use tidb_txnkv::driver::transaction_error::{Redaction, WriteConflict};
+        use tidb_kv::driver::transaction_error::{Redaction, WriteConflict};
 
         // Table 28, handle 20.
         let key = b"t\x80\x00\x00\x00\x00\x00\x00\x1c_r\x80\x00\x00\x00\x00\x00\x00\x14".to_vec();

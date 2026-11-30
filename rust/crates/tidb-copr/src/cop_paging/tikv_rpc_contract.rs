@@ -19,14 +19,14 @@ use tidb_proto::{
     CoprocessorRequest, CoprocessorResponse, KvrpcContext, KvrpcPeer, KvrpcRegionEpoch,
     KvrpcRequestOrigin, KvrpcResourceControlContext,
 };
-use tidb_txnkv::{
+use tidb_kv::{
     endpoint_type, inject_source_stmt, map_replica_read_type, ClientReplicaReadType, EndpointType,
     TraceInfo,
 };
 
 use super::{CopReadTaskResponse, PreparedCopReadTask};
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::RequestSource;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::RequestSource;
 
 /// Native unary coprocessor request plus wrapper-owned send metadata.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,7 +121,7 @@ pub(super) fn build_tikv_unary_context(
     // By calling variable.EnableGlobalResourceControlFunc() and setting global variables,
     // tikv/client-go can sense whether the rg function is enabled
     // But for tiflash, it check if rgName is empty to decide if resource control is enabled or not.
-    let rg_name = if metadata.store_type == tidb_txnkv::StoreType::TiFlash
+    let rg_name = if metadata.store_type == tidb_kv::StoreType::TiFlash
         && !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed)
     {
         String::new()

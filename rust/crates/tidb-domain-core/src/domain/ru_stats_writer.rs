@@ -35,7 +35,7 @@ use tidb_domain::ru_stats::{
 use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_meta::transaction::Mutator;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
-use tidb_txnkv::{
+use tidb_kv::{
     run_in_new_txn, NewTxnStorage, NewTxnTransaction, RequestSource, RunInNewTxnContext,
     INTERNAL_TXN_OTHERS,
 };
@@ -50,7 +50,7 @@ struct InternalTxnOthers;
 pub(super) struct ClusterRuStatsDeps<S: StoreClient> {
     /// The store whose PD client reads the resource manager, within the
     /// store's keyspace (Go `store.GetPDClient()`).
-    pd: tidb_txnkv::driver::tikv_store::TikvStore,
+    pd: tidb_kv::driver::tikv_store::TikvStore,
     opener: Arc<RealOptimisticTransactionOpener<S>>,
     pool: Arc<crate::sys_session::DomainSysSessionPool>,
     timeout: Duration,
@@ -61,7 +61,7 @@ where
     S: StoreClient,
 {
     pub(super) fn new(
-        pd: tidb_txnkv::driver::tikv_store::TikvStore,
+        pd: tidb_kv::driver::tikv_store::TikvStore,
         opener: Arc<RealOptimisticTransactionOpener<S>>,
         pool: Arc<crate::sys_session::DomainSysSessionPool>,
         timeout: Duration,

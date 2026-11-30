@@ -101,7 +101,7 @@ pub fn check_bootstrapped(
 pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, bool), String> {
     let context = super::open_pool_session(domain, 0)?;
     // Go `getTableValue`: `kv.InternalTxnSysVar` unless the caller set one.
-    cluster_stats_session(&*context).state.adopt_request_source_type(tidb_txnkv::INTERNAL_TXN_SYS_VAR);
+    cluster_stats_session(&*context).state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_SYS_VAR);
     let get_table_value = |var_name: &str| -> Result<String, String> {
         let sql = tidb_sqlexec::sql_with_params(
             "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?",
@@ -171,7 +171,7 @@ fn bootstrap_session<'a>(
 ) -> Result<BootstrapSession<'a>, String> {
     let context = super::open_pool_session(domain, 0)?;
     // Go's bootstrap and upgrade run under `kv.InternalTxnBootstrap`.
-    cluster_stats_session(&*context).state.adopt_request_source_type(tidb_txnkv::INTERNAL_TXN_BOOTSTRAP);
+    cluster_stats_session(&*context).state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_BOOTSTRAP);
     // For the bootstrap SQLs, the following variables should be compatible with old TiDB versions.
     cluster_stats_session(&*context).set_var(
         tidb_vardef::tidb_vars::TIDB_ENABLE_CLUSTERED_INDEX,

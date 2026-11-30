@@ -230,7 +230,7 @@ pub fn fetch_table_values(
 ) -> Result<HashMap<String, String>, SysVarCacheError> {
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_SYS_VAR,
+        tidb_kv::INTERNAL_TXN_SYS_VAR,
     );
     let (rows, _) = exec
         .exec_restricted_sql(&ctx, &[], SYSVAR_TABLE_QUERY, &[])

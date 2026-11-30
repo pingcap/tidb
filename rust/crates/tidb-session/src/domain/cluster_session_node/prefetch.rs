@@ -85,7 +85,7 @@ impl ClusterServerSession<'_> {
         let transaction = self.node.txn.explicit().expect("checked above");
         let mut snapshot = transaction.snapshot().map_err(SqlQueryError::unknown)?;
         set_resource_group_tagger_for_multi_stmt_prefetch(snapshot.as_mut(), sqls);
-        let to_keys = |keys: &[Vec<u8>]| keys.iter().cloned().map(tidb_txnkv::Key::from_bytes).collect::<Vec<_>>();
+        let to_keys = |keys: &[Vec<u8>]| keys.iter().cloned().map(tidb_kv::Key::from_bytes).collect::<Vec<_>>();
         let idx_vals = snapshot
             .batch_get(&to_keys(&idx_keys))
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
@@ -101,7 +101,7 @@ impl ClusterServerSession<'_> {
         if pessimistic {
             let mut all_keys = row_keys;
             all_keys.extend(idx_keys);
-            let wait = tidb_txnkv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout());
+            let wait = tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout());
             if let Err(error) = snapshot.do_lock_keys(&to_keys(&all_keys), wait) {
                 if matches!(&error, tidb_kv::storage::StorageError::Sql(error) if error.code == tidb_errno::errcode::ErrQueryInterrupted)
                 {
@@ -136,14 +136,14 @@ fn set_resource_group_tagger_for_multi_stmt_prefetch(snapshot: &mut dyn ClusterS
     }
     let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
     let sql_digest = digest.as_bytes().to_vec();
-    let context = tidb_txnkv::StatementKvContextCell::default();
-    context.publish(tidb_txnkv::StatementKvContext {
+    let context = tidb_kv::StatementKvContextCell::default();
+    context.publish(tidb_kv::StatementKvContext {
         resource_group_tagger: Some(std::sync::Arc::new(move || {
-            let mut tagger = tidb_txnkv::ResourceGroupTagBuilder::new(keyspace_name);
+            let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
             tagger.set_sql_digest(&sql_digest);
             tagger
         })),
-        ..tidb_txnkv::StatementKvContext::default()
+        ..tidb_kv::StatementKvContext::default()
     });
     snapshot.set_statement_kv_context(&context);
 }

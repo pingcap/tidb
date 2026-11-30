@@ -36,7 +36,7 @@ use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{MutationBuffer, SwappableSnapshot};
 use tidb_model::{ActionType, Job};
 use tidb_store_driver_txn::transaction::StoreClient;
-use tidb_txnkv::transaction::OptimisticCoordinatorError;
+use tidb_kv::transaction::OptimisticCoordinatorError;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
@@ -1284,9 +1284,9 @@ where
             // treats the retryable error by starting the attempt over in a
             // new transaction (the statement's staged state is discarded
             // with it).
-            LockKeysOutcome::RetryStatement { .. } if attempt + 1 < tidb_txnkv::MAX_RETRY_COUNT => {
+            LockKeysOutcome::RetryStatement { .. } if attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
                 let _ = transaction.rollback();
-                std::thread::sleep(tidb_txnkv::retry_backoff_delay(attempt));
+                std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
                 attempt += 1;
                 continue;
             }
@@ -1340,9 +1340,9 @@ where
             Err(error) => {
                 let cause = classify_session_ddl_commit_error(0, error);
                 if matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
-                    && attempt + 1 < tidb_txnkv::MAX_RETRY_COUNT
+                    && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
                 {
-                    std::thread::sleep(tidb_txnkv::retry_backoff_delay(attempt));
+                    std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
                     attempt += 1;
                     continue;
                 }
@@ -1496,7 +1496,7 @@ impl<S: StoreClient> crate::cluster_ddl::SnapshotMetaAt for StoreSnapshotMeta<S>
     }
 
     fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, DdlPlanError> {
-        use tidb_txnkv::kv_storage::Storage as _;
+        use tidb_kv::kv_storage::Storage as _;
         self.opener
             .mvcc_commit_ts(&tidb_meta::key::schema_diff_kv_key(version), start_ts)
             .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))
@@ -1593,7 +1593,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", &mut job_w);
     // Go `prepareTxn`: the step's transaction carries the job's resource
     // group tagger, published once the step has loaded the job.
-    let step_kv_context = tidb_txnkv::StatementKvContextCell::default();
+    let step_kv_context = tidb_kv::StatementKvContextCell::default();
     let transaction = SessionTransaction::begin(
         Arc::clone(&opener),
         timeout,
@@ -1603,9 +1603,9 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
         .with_statement_kv_context(step_kv_context.clone())
         // Go's scheduler context: `kv.WithInternalSourceType(ctx,
         // kv.InternalTxnDDL)` (`ddl.Start`).
-        .with_request_source(tidb_txnkv::RequestSource {
+        .with_request_source(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_txnkv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
             explicit_source_type: String::new(),
         }),
     )?;
@@ -1944,7 +1944,7 @@ fn zap_error(error: impl fmt::Display) -> tidb_log::Field {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
+    use tidb_kv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
 
     #[test]
     fn committed_action_retry_matches_go_classification_and_budget() {

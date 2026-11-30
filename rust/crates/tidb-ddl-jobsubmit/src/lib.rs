@@ -40,7 +40,7 @@ use tidb_model::PartitionInfo;
 use tidb_model::TableInfo;
 use tidb_model::TraceInfo;
 use tidb_goruntime::go_runtime::GoSharedSlice;
-use tidb_txnkv::transaction::BufferMutation;
+use tidb_kv::transaction::BufferMutation;
 
 use tidb_infoschema::cluster_catalog::MetaSnapshot;
 
@@ -477,7 +477,7 @@ pub enum JobSubmitError {
     /// A stored value could not be decoded or encoded.
     Encode(String),
     /// A mutation could not be built.
-    Mutations(tidb_txnkv::transaction::MutationSetError),
+    Mutations(tidb_kv::transaction::MutationSetError),
     /// Go `GenGlobalIDs`' own limit: the user ID space is exhausted.
     GlobalIdExhausted {
         /// The ID the allocation would have reached.
@@ -493,8 +493,8 @@ impl From<tidb_infoschema::cluster_catalog::ClusterCatalogError> for JobSubmitEr
     }
 }
 
-impl From<tidb_txnkv::transaction::MutationSetError> for JobSubmitError {
-    fn from(error: tidb_txnkv::transaction::MutationSetError) -> Self {
+impl From<tidb_kv::transaction::MutationSetError> for JobSubmitError {
+    fn from(error: tidb_kv::transaction::MutationSetError) -> Self {
         Self::Mutations(error)
     }
 }

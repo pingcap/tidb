@@ -15,7 +15,7 @@
 //! Source-shaped request and DistSQL context fields.
 
 use crate::{ExecutionState, ReplicaRead, Warning, WarningCollector};
-use tidb_txnkv::ReplicaReadType;
+use tidb_kv::ReplicaReadType;
 use tidb_paging::{MIN_ALLOWED_MAX_PAGING_SIZE, MIN_PAGING_SIZE};
 
 /// TiDB's default `tidb_distsql_scan_concurrency` used by the Go test helper.
@@ -128,9 +128,9 @@ pub struct DistSQLContext {
     pub max_keys_read: u64,
     /// Query-scoped per-store coprocessor limiter, when enabled by the
     /// session's `tidb_query_cop_store_limit` value.
-    pub query_cop_store_limiter: Option<std::sync::Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+    pub query_cop_store_limiter: Option<std::sync::Arc<tidb_kv::QueryCopStoreLimiter>>,
     /// Go `DistSQLContext.RunawayChecker`: the statement's runaway checker.
-    pub runaway_checker: Option<std::sync::Arc<dyn tidb_txnkv::RunawayChecker>>,
+    pub runaway_checker: Option<std::sync::Arc<dyn tidb_kv::RunawayChecker>>,
 }
 
 impl Default for DistSQLContext {

@@ -11,7 +11,7 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_datatype::Datum;
 use tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error;
 use tidb_ddl::real_tikv_ddl::classify_session_ddl_commit_error;
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
+use tidb_kv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
 
 
 

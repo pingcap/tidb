@@ -29,7 +29,7 @@ tidb-redact = { path = "../tidb-redact" }
 tidb-tls = { path = "../tidb-tls" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-pd-client = { path = "../tidb-pd-client" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }

@@ -1653,7 +1653,7 @@ impl SnapClient {
         &self,
         ctx: &Context,
         tbl: &CreatedTable<metautil::Table>,
-        kv_client: &dyn tidb_txnkv::Client,
+        kv_client: &dyn tidb_kv::Client,
         concurrency: usize,
     ) -> Result<()> {
         let old = tbl

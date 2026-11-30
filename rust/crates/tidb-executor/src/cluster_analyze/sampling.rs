@@ -493,7 +493,7 @@ impl SamplingSchema {
         &self,
         row: &mut Vec<tidb_datatype::Datum>,
         timezone: &tidb_datatype::SessionTimeZone,
-    ) -> Result<tidb_txnkv::Handle, crate::analyze::AnalyzeError> {
+    ) -> Result<tidb_kv::Handle, crate::analyze::AnalyzeError> {
         use tidb_datatype::Datum;
         use crate::analyze::AnalyzeError as Error;
         if row.len() != self.columns.len() {
@@ -516,8 +516,8 @@ impl SamplingSchema {
         }
         if !self.common_handle {
             return match row[self.handle_positions[0]] {
-                Datum::Int(value) => Ok(tidb_txnkv::IntHandle::new(value).into()),
-                Datum::UInt(value) => Ok(tidb_txnkv::IntHandle::new(value as i64).into()),
+                Datum::Int(value) => Ok(tidb_kv::IntHandle::new(value).into()),
+                Datum::UInt(value) => Ok(tidb_kv::IntHandle::new(value as i64).into()),
                 _ => Err(Error::Unsupported(
                     "ANALYZE integer handle is not an integer".to_owned(),
                 )),
@@ -556,7 +556,7 @@ impl SamplingSchema {
             values.push(value);
         }
         let bytes = tidb_codec::encode_key(&values).map_err(|e| Error::Encode(e.to_string()))?;
-        tidb_txnkv::CommonHandle::new(bytes)
+        tidb_kv::CommonHandle::new(bytes)
             .map(Into::into)
             .map_err(|e| Error::Encode(e.to_string()))
     }
@@ -749,7 +749,7 @@ pub(crate) struct SamplingCancellation {
 impl SamplingCancellation {
     pub(crate) fn start(
         killer: &tidb_sqlkiller::SqlKiller,
-        cancellation: std::sync::Arc<tidb_txnkv::CancelHandle>,
+        cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     ) -> Result<Self, AnalyzeError> {
         let killed = killer.get_kill_event_chan();
         let (done, finished) = crossbeam_channel::bounded(1);
@@ -796,7 +796,7 @@ pub(crate) fn analyze_table<S>(
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
 {
-    let cancellation = std::sync::Arc::new(tidb_txnkv::CancelHandle::default());
+    let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = SamplingCancellation::start(killer, cancellation.clone())?;
     let plan = super::cluster_analyze_plan(table, selected_columns, statement.enable_ddl_analyze_exec_opt)?
         .with_time_zone(statement.eval_context.session_zone());
@@ -898,7 +898,7 @@ fn handle_ndv_for_special_indexes<S>(
     snapshot: u64,
     concurrency: u64,
     timeout: std::time::Duration,
-    cancellation: std::sync::Arc<tidb_txnkv::CancelHandle>,
+    cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
     ndv_jobs: Option<(&dyn crate::real_tikv_analyze::AnalyzeJobLifecycle, &crate::real_tikv_analyze::AnalyzeJobSpec)>,
 ) -> Result<Vec<(usize, i64, tidb_stats::FmSketch)>, AnalyzeError>
@@ -1056,11 +1056,11 @@ pub(super) fn index_requires_ndv_scan(
         })
 }
 
-pub(crate) fn read_policy(snapshot_enabled: bool, snapshot: u64) -> (u64, tidb_txnkv::IsolationLevel) {
+pub(crate) fn read_policy(snapshot_enabled: bool, snapshot: u64) -> (u64, tidb_kv::IsolationLevel) {
     if snapshot_enabled {
-        (snapshot, tidb_txnkv::IsolationLevel::Snapshot)
+        (snapshot, tidb_kv::IsolationLevel::Snapshot)
     } else {
-        (u64::MAX, tidb_txnkv::IsolationLevel::ReadCommitted)
+        (u64::MAX, tidb_kv::IsolationLevel::ReadCommitted)
     }
 }
 
@@ -1092,7 +1092,7 @@ pub(super) fn collect_regions<S>(
     concurrency: u64,
     store_batch_size: i64,
     timeout: std::time::Duration,
-    cancellation: std::sync::Arc<tidb_txnkv::CancelHandle>,
+    cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
     mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
@@ -1462,8 +1462,8 @@ mod tests {
         for (size, enabled) in [(4, true), (0, false)] {
             let mut builder = tidb_distsql::RequestBuilder::new();
             builder
-                .set_analyze_request(Vec::new(), tidb_txnkv::IsolationLevel::ReadCommitted)
-                .set_non_partitioned_key_ranges(vec![tidb_txnkv::KeyRange {
+                .set_analyze_request(Vec::new(), tidb_kv::IsolationLevel::ReadCommitted)
+                .set_non_partitioned_key_ranges(vec![tidb_kv::KeyRange {
                     start_key: b"a".to_vec().into(),
                     end_key: b"b".to_vec().into(),
                 }]);
@@ -1496,7 +1496,7 @@ mod tests {
     #[test]
     fn kill_cancels_sampling_and_completed_guard_does_not_wait_for_kill() {
         let killer = tidb_sqlkiller::SqlKiller::default();
-        let cancellation = std::sync::Arc::new(tidb_txnkv::CancelHandle::default());
+        let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
         let guard = super::SamplingCancellation::start(&killer, cancellation.clone()).unwrap();
         killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
         for _ in 0..100 {
@@ -1508,7 +1508,7 @@ mod tests {
         assert!(cancellation.is_cancelled());
         drop(guard);
         killer.reset();
-        let cancellation = std::sync::Arc::new(tidb_txnkv::CancelHandle::default());
+        let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
         drop(super::SamplingCancellation::start(&killer, cancellation.clone()).unwrap());
         assert!(!cancellation.is_cancelled());
     }
@@ -1517,11 +1517,11 @@ mod tests {
     fn analyze_snapshot_controls_both_timestamp_and_isolation() {
         assert_eq!(
             super::read_policy(false, 123),
-            (u64::MAX, tidb_txnkv::IsolationLevel::ReadCommitted)
+            (u64::MAX, tidb_kv::IsolationLevel::ReadCommitted)
         );
         assert_eq!(
             super::read_policy(true, 123),
-            (123, tidb_txnkv::IsolationLevel::Snapshot)
+            (123, tidb_kv::IsolationLevel::Snapshot)
         );
     }
 
@@ -1541,7 +1541,7 @@ mod tests {
         let handle = schema
             .decode_handle(&mut row, &tidb_datatype::SessionTimeZone::utc())
             .unwrap();
-        assert_eq!(handle.encoded(), tidb_txnkv::IntHandle::new(-1).encoded());
+        assert_eq!(handle.encoded(), tidb_kv::IntHandle::new(-1).encoded());
         assert_eq!(row, vec![Datum::UInt(u64::MAX)]);
     }
 

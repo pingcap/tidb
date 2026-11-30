@@ -237,14 +237,14 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
 /// the reader's plan ids bound for runtime statistics. The client binds the
 /// request and owns its cancellation, as Go's `CopClient.Send` does.
 pub fn select_with_runtime_stats_over_client(
-    client: &dyn tidb_txnkv::Client,
+    client: &dyn tidb_kv::Client,
     request: &TransportRequest,
     mut input: SelectInput,
     result_context: QueryResultContext,
     cop_plan_ids: Vec<isize>,
     root_plan_id: isize,
     collector_enabled: bool,
-) -> Result<QuerySelectResult<Box<dyn tidb_txnkv::Response + Send>>, QueryRuntimeError> {
+) -> Result<QuerySelectResult<Box<dyn tidb_kv::Response + Send>>, QueryRuntimeError> {
     let _region = tidb_tracing::start_thread_region_ex("distsql.Select");
     input.row_len = result_context.final_field_types.len();
     let metadata = select_with_runtime_stats(
@@ -306,9 +306,9 @@ impl QueryDispatch {
 /// region responses are read from with `NextRaw`. An `Err` is the client's
 /// rendered failure.
 pub fn checksum(
-    client: &dyn tidb_txnkv::Client,
+    client: &dyn tidb_kv::Client,
     request: &TransportRequest,
-) -> Result<QuerySelectResult<Box<dyn tidb_txnkv::Response + Send>>, String> {
+) -> Result<QuerySelectResult<Box<dyn tidb_kv::Response + Send>>, String> {
     let response = client.send(request);
     let context = QueryResultContext::new(Vec::new(), WarningCollector::new());
     Ok(QuerySelectResult::new(

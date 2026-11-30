@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use tidb_txnkv::{get_int64, inc_int64, CounterError, CounterStorage, Key};
+use tidb_kv::{get_int64, inc_int64, CounterError, CounterStorage, Key};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct StorageError;

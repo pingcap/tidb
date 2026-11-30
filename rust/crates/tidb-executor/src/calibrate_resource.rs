@@ -236,7 +236,7 @@ fn static_calibrate_tpch10(cluster_info: &[ClusterServer], ru_cfg: &RUConfig) ->
 /// Go `getTiDBTotalCPUQuota`: `GOMAXPROCS` of this node for every TiDB.
 #[must_use]
 pub fn get_tidb_total_cpu_quota(cluster_info: &[ClusterServer]) -> f64 {
-    let cpu_quota = tidb_txnkv::rpc::go_max_procs();
+    let cpu_quota = tidb_kv::rpc::go_max_procs();
     #[cfg(any(test, feature = "test-util"))]
     let cpu_quota = mock::gomaxprocs().unwrap_or(cpu_quota);
     let instance_num = count(cluster_info, SERVER_TYPE_TIDB);

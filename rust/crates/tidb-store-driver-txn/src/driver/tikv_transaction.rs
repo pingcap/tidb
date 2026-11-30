@@ -40,12 +40,12 @@ use crate::transaction::TikvTxn;
 use tikv_client::PdClient;
 use tikv_client::TimestampExt;
 
-use tidb_txnkv::batch_getter::GetOptions;
+use tidb_kv::batch_getter::GetOptions;
 use crate::driver::mem_buffer::MemBufferDriver;
-use tidb_txnkv::StagingHandle;
+use tidb_kv::StagingHandle;
 use crate::driver::tikv_mem_buffer::{TikvMemBufferBackend, TikvMemBufferError};
-use tidb_txnkv::key_flags::AssertionState;
-use tidb_txnkv::{AssertionOp, FlagsOp, Key, KeyFlags};
+use tidb_kv::key_flags::AssertionState;
+use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 use crate::driver::mem_buffer::MemBufferBackend;
 
 /// Error surface of the transaction driver: a buffer-level failure or a
@@ -114,7 +114,7 @@ where
     F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
 {
     let span = tidb_tracing::current_span();
-    kv_txn.block_on(move |transaction| tidb_txnkv::rpc::trace::with_span_ctx(span, operation(transaction)))
+    kv_txn.block_on(move |transaction| tidb_kv::rpc::trace::with_span_ctx(span, operation(transaction)))
 }
 
 impl<PdC: PdClient> TikvTxn<PdC> {
@@ -134,7 +134,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// Runs one client transaction call to completion with Go's `ctx`: the
     /// calling thread's span, under which a traced statement's client spans
     /// (`tikvSnapshot.get`, `tikvTxn.Commit`, ...) report
-    /// ([`tidb_txnkv::rpc::trace::with_span_ctx`]).
+    /// ([`tidb_kv::rpc::trace::with_span_ctx`]).
     pub fn run<'a, F, T>(
         &'a mut self,
         operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
@@ -345,8 +345,8 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// mutation an `Op_Insert`, and the assertion rides along per key.
     pub fn commit_mutations(
         &mut self,
-        mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
-    ) -> Result<tidb_txnkv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+    ) -> Result<tidb_kv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
         let mutation_count = mutations.len();
         let primary_key = mutations
             .iter()
@@ -365,9 +365,9 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// `initKeysAndMutations` reads them back off the memdb at commit.
     pub fn stage_mutation(
         &mut self,
-        mutation: &tidb_txnkv::transaction::BufferMutation,
+        mutation: &tidb_kv::transaction::BufferMutation,
     ) -> Result<(), TikvTransactionError> {
-        use tidb_txnkv::transaction::BufferMutationOp;
+        use tidb_kv::transaction::BufferMutationOp;
         let key = Key::from(mutation.key().to_vec());
         match mutation.kind() {
             BufferMutationOp::Set => {
@@ -402,7 +402,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// primary the engine pins.
     pub fn commit_staged(
         &mut self,
-    ) -> Result<tidb_txnkv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
+    ) -> Result<tidb_kv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
         let (mutation_count, primary_key) = self.staged_stats_with_primary();
         Ok(self.finish_commit(primary_key, mutation_count))
     }
@@ -411,8 +411,8 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         &mut self,
         primary_key: Vec<u8>,
         mutation_count: usize,
-    ) -> tidb_txnkv::transaction::OptimisticCommitOutcome {
-        use tidb_txnkv::transaction::{
+    ) -> tidb_kv::transaction::OptimisticCommitOutcome {
+        use tidb_kv::transaction::{
             CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt,
             RolledBackTransaction, TransactionCause, UndeterminedTransaction,
         };
@@ -473,8 +473,8 @@ fn is_undetermined(error: &TikvTransactionError) -> bool {
 }
 
 /// Maps one engine failure onto the facade's cause vocabulary.
-pub(crate) fn classify_cause(error: &TikvTransactionError) -> tidb_txnkv::transaction::TransactionCause {
-    use tidb_txnkv::transaction::TransactionCause;
+pub(crate) fn classify_cause(error: &TikvTransactionError) -> tidb_kv::transaction::TransactionCause {
+    use tidb_kv::transaction::TransactionCause;
 
     let TikvTransactionError::Client(client_error) = error else {
         return TransactionCause::Transport {
@@ -487,8 +487,8 @@ pub(crate) fn classify_cause(error: &TikvTransactionError) -> tidb_txnkv::transa
 /// Go `newWriteConflictError`'s arguments for TiKV's `WriteConflict`.
 fn write_conflict_args(
     conflict: &tikv_client::proto::kvrpcpb::WriteConflict,
-) -> tidb_txnkv::driver::transaction_error::WriteConflictArgs {
-    use tidb_txnkv::driver::transaction_error::Redaction;
+) -> tidb_kv::driver::transaction_error::WriteConflictArgs {
+    use tidb_kv::driver::transaction_error::Redaction;
     crate::txn_error::new_write_conflict_args(
         &crate::txn_error::write_conflict_from_proto(conflict),
         Redaction::current(),
@@ -497,8 +497,8 @@ fn write_conflict_args(
 
 pub(crate) fn classify_client_cause(
     client_error: &tikv_client::Error,
-) -> tidb_txnkv::transaction::TransactionCause {
-    use tidb_txnkv::transaction::TransactionCause;
+) -> tidb_kv::transaction::TransactionCause {
+    use tidb_kv::transaction::TransactionCause;
     use tikv_client::Error as ClientError;
     if let Some(terminal) = tidb_store_driver_error::backoff::client_backoff_terminal(client_error) {
         return TransactionCause::BackoffExhausted {
@@ -592,7 +592,7 @@ pub(crate) fn classify_client_cause(
         // Go `checkSchemaValid` returns the checker's own error.
         ClientError::External(error)
             if let Some(schema) =
-                error.downcast_ref::<tidb_txnkv::transaction::SchemaLeaseError>() =>
+                error.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>() =>
         {
             TransactionCause::SchemaLease {
                 error: schema.error.clone(),
@@ -853,7 +853,7 @@ mod tests {
     /// `errors.Cause` unwraps it to the checker's own error.
     #[test]
     fn a_hook_error_is_the_commit_errors_cause() {
-        let schema = tidb_txnkv::transaction::SchemaLeaseError {
+        let schema = tidb_kv::transaction::SchemaLeaseError {
             error: tidb_terror::TerrorError::synthesize(
                 tidb_terror::TerrorClass::Domain,
                 tidb_terror::TerrorCode::new(8028),
@@ -862,7 +862,7 @@ mod tests {
         };
         let error = tikv_client::Error::External(Box::new(schema.clone()));
         assert_eq!(
-            tidb_terror::root_cause(&error).downcast_ref::<tidb_txnkv::transaction::SchemaLeaseError>(),
+            tidb_terror::root_cause(&error).downcast_ref::<tidb_kv::transaction::SchemaLeaseError>(),
             Some(&schema)
         );
         assert!(tidb_terror::error_equal(Some(&error), Some(&schema)));
@@ -871,7 +871,7 @@ mod tests {
     use tikv_client::proto::kvrpcpb::{KeyError, SharedLockLost};
 
     use super::{classify_cause, TikvTransactionError};
-    use tidb_txnkv::transaction::TransactionCause;
+    use tidb_kv::transaction::TransactionCause;
 
     // Go: `pkg/store/driver/txn/driver_test.go`'s
     // `TestSharedLockLostErrorMapping` proves the same classification for
@@ -937,7 +937,7 @@ mod tests {
         let args = args.expect("TiKV supplied the conflict fields");
         assert_eq!(
             args.key_table_id,
-            tidb_txnkv::driver::transaction_error::RedactArg::Str("{tableID=28".to_owned())
+            tidb_kv::driver::transaction_error::RedactArg::Str("{tableID=28".to_owned())
         );
         assert_eq!(args.primary_table_id, args.key_table_id);
         assert_eq!(args.detail(), detail);

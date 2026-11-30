@@ -690,7 +690,7 @@ mod tests {
                         Ok(self.0.clone())
                     }
                 }
-                let mut tag = tidb_txnkv::ResourceGroupTagBuilder::new(None);
+                let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                 tag.set_sql_digest(&[0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x44]);
                 session.set_data_lock_waits_provider(Arc::new(Waits(vec![
                     tidb_kv::lock_waits::DataLockWait {
@@ -987,7 +987,7 @@ mod tests {
                 digests
                     .iter()
                     .map(|digest| {
-                        let mut tag = tidb_txnkv::ResourceGroupTagBuilder::new(None);
+                        let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                         tag.set_sql_digest(digest);
                         tidb_kv::lock_waits::DataLockWait {
                             resource_group_tag: tag.encode_tag_with_key(&[]),

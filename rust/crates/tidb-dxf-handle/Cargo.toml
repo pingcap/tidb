@@ -17,7 +17,7 @@ failpoints = ["tidb-failpoint/failpoints"]
 [dependencies]
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-meta = { path = "../tidb-meta" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-owner = { path = "../tidb-owner" }
 chrono.workspace = true

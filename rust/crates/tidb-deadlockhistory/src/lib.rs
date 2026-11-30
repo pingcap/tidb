@@ -252,7 +252,7 @@ mod tests {
 use tidb_charset::Collation;
     use tikv_client::proto::{deadlock::WaitForEntry, kvrpcpb};
     use tikv_client::DeadlockError;
-    use tidb_txnkv::ResourceGroupTagBuilder;
+    use tidb_kv::ResourceGroupTagBuilder;
 
     use super::{err_deadlock_to_deadlock_record, DeadlockHistory, DeadlockRecord, WaitChainItem};
 

@@ -605,7 +605,7 @@ fn recover_schema_materialized_view_infos(
     let read_ctx = sessions.sess_pool.restricted_sql_executor();
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     );
     let read_opts = [tidb_sqlexec::exec_option_with_snapshot(snapshot_ts)];
     for (table_name, id_column, columns, ids) in [

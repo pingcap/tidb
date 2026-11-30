@@ -1058,7 +1058,7 @@ fn ddl_visit_batch_summary_keeps_both_rename_tables_and_like_source() {
 }
 
 /// One RPC to `target` through the statement's interceptor (a no-op send).
-fn send_to(interceptor: &tidb_txnkv::RpcInterceptorOption, target: &str) {
+fn send_to(interceptor: &tidb_kv::RpcInterceptorOption, target: &str) {
     let interceptor = interceptor.handle().expect("the statement binds its interceptor");
     let request = tikv_client::proto::kvrpcpb::GetRequest::default();
     let next: tikv_client::RpcNext<'_> = std::sync::Arc::new(|| {

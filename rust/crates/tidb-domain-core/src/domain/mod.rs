@@ -446,7 +446,7 @@ pub(crate) fn exact_physical_row_count(
     physical_id: i64,
 ) -> Result<i64, String> {
     const PAGE_SIZE: usize = 1_024;
-    let prefix = tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::gen_table_record_prefix(
+    let prefix = tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::gen_table_record_prefix(
         physical_id,
     ));
     let end = prefix.prefix_next();
@@ -461,7 +461,7 @@ pub(crate) fn exact_physical_row_count(
         if page.len() < PAGE_SIZE {
             return Ok(count);
         }
-        cursor = tidb_txnkv::Key::from_bytes(page.last().expect("full page is nonempty").0.clone())
+        cursor = tidb_kv::Key::from_bytes(page.last().expect("full page is nonempty").0.clone())
             .next();
     }
 }
@@ -683,11 +683,11 @@ pub struct Domain {
     pub processes: ProcessRegistry,
     /// Go `kv.Storage.GetMPPClient()`: the TiFlash MPP client this node's
     /// sessions serve columnar reads with, when the node has one.
-    pub mpp_client: Option<Arc<dyn tidb_txnkv::MppClient>>,
+    pub mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     /// Go `kv.Storage.GetClient()`: the coprocessor client this node's
     /// sessions send built requests through, when it was given one. `None`
     /// keeps every scan on the raw key/value path.
-    pub kv_client: Option<Arc<dyn tidb_txnkv::Client>>,
+    pub kv_client: Option<Arc<dyn tidb_kv::Client>>,
     /// This node's server-info syncer, which
     /// `information_schema.TIDB_SERVERS_INFO` reads. `None` leaves that
     /// table empty, which is the honest answer for a node that never
@@ -1083,7 +1083,7 @@ impl Domain {
                     .or_else(|| value.parse::<u64>().ok()).ok_or_else(|| "invalid schema cache size".to_owned())?;
                 let key = tidb_structure::encode_string_data_key(tidb_tablecodec::table_key::META_PREFIX, tidb_meta::key::SCHEMA_CACHE_SIZE);
                 crate::cluster_transactions::ClusterKvStorage(transactions.clone()).run_in_new_write_txn(
-                    tidb_txnkv::INTERNAL_TXN_DDL, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
+                    tidb_kv::INTERNAL_TXN_DDL, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
                 ).map_err(|error| error.to_string())?;
                 if bytes > 0 { data.set_cache_capacity(bytes); }
                 Ok(())
@@ -1591,7 +1591,7 @@ impl Domain {
     /// over the store's PD client.
     pub fn start_ru_stats_writer<S>(
         self: &Arc<Self>,
-        pd: tidb_txnkv::driver::tikv_store::TikvStore,
+        pd: tidb_kv::driver::tikv_store::TikvStore,
         opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>>,
         timeout: Duration,
     ) where
@@ -1982,7 +1982,7 @@ impl Domain {
     /// Gives this node's sessions the store's TiFlash MPP client (Go
     /// `kv.Storage.GetMPPClient()`), which serves their TiFlash reads.
     #[must_use]
-    pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_txnkv::MppClient>) -> Self {
+    pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
         self.mpp_client = Some(mpp);
         self
     }
@@ -1996,7 +1996,7 @@ impl Domain {
     /// merged client-side and re-tested by the same predicate (see
     /// the executor's `remote_scan`).
     #[must_use]
-    pub fn with_kv_client(mut self, client: Arc<dyn tidb_txnkv::Client>) -> Self {
+    pub fn with_kv_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
         self.kv_client = Some(client);
         self
     }
@@ -2799,8 +2799,8 @@ impl GlobalIdGenerator for ClusterGlobalIds {
         let mut attempt = 0;
         loop {
             match allocate_once() {
-                Err(error) if error.code == 9007 && attempt + 1 < tidb_txnkv::MAX_RETRY_COUNT => {
-                    std::thread::sleep(tidb_txnkv::retry_backoff_delay(attempt));
+                Err(error) if error.code == 9007 && attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
+                    std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
                     attempt += 1;
                 }
                 result => {
@@ -3335,7 +3335,7 @@ impl TiDBTableValues {
             .map_err(|error| error.to_string())
             .and_then(|sql| {
                 // Go `GetTiDBTableValue`'s `kv.InternalTxnSysVar`.
-                self.with_session(|session| crate::sys_session::exec_sql(session, tidb_txnkv::INTERNAL_TXN_SYS_VAR, &sql, &[]))
+                self.with_session(|session| crate::sys_session::exec_sql(session, tidb_kv::INTERNAL_TXN_SYS_VAR, &sql, &[]))
             })
             .ok()
             .and_then(|rows| rows.into_iter().next())
@@ -3368,7 +3368,7 @@ impl TiDBTableValues {
         // `kv.InternalTxnSysVar`.
         let ctx = tikv_client::util::with_internal_source_type(
             &tikv_client::trace::TraceContext::new(),
-            tidb_txnkv::INTERNAL_TXN_SYS_VAR,
+            tidb_kv::INTERNAL_TXN_SYS_VAR,
         );
         self.with_session(|session| {
             session

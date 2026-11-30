@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use tidb_txnkv::driver::tikv_store::{store_runtime, TikvStore};
+use tidb_kv::driver::tikv_store::{store_runtime, TikvStore};
 use tikv_client::proto::keyspacepb::KeyspaceMeta;
 
 use crate::cluster::Cluster;

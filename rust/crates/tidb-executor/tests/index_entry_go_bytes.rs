@@ -37,7 +37,7 @@ use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
 use tidb_ranger::types::Range;
 use tidb_table::tables::Index;
 use tidb_table::tables::TableCommon;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/index_entries.hex");

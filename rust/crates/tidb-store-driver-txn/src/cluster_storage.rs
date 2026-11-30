@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use tidb_model::{GoShared, TableInfo};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
 use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorage};
@@ -101,8 +101,8 @@ impl Default for NativeMemBuffer {
     fn default() -> Self {
         let local = Arc::new(tikv_client::transaction::unionstore::MemDb::new());
         local.set_entry_size_limit(
-            tidb_txnkv::txn_entry_size_limit(),
-            tidb_txnkv::txn_total_size_limit(),
+            tidb_kv::txn_entry_size_limit(),
+            tidb_kv::txn_total_size_limit(),
         );
         Self { local, bound: None, pending_hook: None }
     }
@@ -307,12 +307,12 @@ impl BufferState {
             key,
             value,
             false,
-            tidb_txnkv::AssertionOp::AssertNone,
+            tidb_kv::AssertionOp::AssertNone,
         )))
     }
     fn stage_batch(
         &self,
-        writes: impl IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_txnkv::AssertionOp)>,
+        writes: impl IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_kv::AssertionOp)>,
     ) -> Result<(), StorageError> {
         // One native transaction borrow covers the entire statement batch.
         self.memdb.write(|buffer| {
@@ -342,7 +342,7 @@ impl BufferState {
         key: &Key,
         value: Option<&[u8]>,
         flags: &[tikv_client::kv::FlagsOp],
-        assertion: tidb_txnkv::AssertionOp,
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         match value {
             Some(value) => buffer.set_with_flags(key.as_bytes(), value, flags),
@@ -353,7 +353,7 @@ impl BufferState {
             .get_flags_readonly(key.as_bytes())
             .unwrap_or_default();
         if !native_flags.has_assertion_flags() {
-            use tidb_txnkv::AssertionOp;
+            use tidb_kv::AssertionOp;
             use tikv_client::kv::FlagsOp;
             let flag = match assertion {
                 AssertionOp::AssertExist => Some(FlagsOp::SetAssertExist),
@@ -372,7 +372,7 @@ impl BufferState {
         key: &Key,
         value: Option<&[u8]>,
         flags: &[tikv_client::kv::FlagsOp],
-        assertion: tidb_txnkv::AssertionOp,
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.memdb
             .write(|buffer| Self::set_with_flags_in(buffer, key, value, flags, assertion))
@@ -521,7 +521,7 @@ impl MutationBuffer {
     /// section matches Go's single-threaded MemBuffer staging path.
     pub fn stage_owned_batch<I>(&self, writes: I) -> Result<(), StorageError>
     where
-        I: IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_txnkv::AssertionOp)>,
+        I: IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_kv::AssertionOp)>,
     {
         self.state().stage_batch(writes)
     }
@@ -546,7 +546,7 @@ impl MutationBuffer {
         key: &Key,
         value: Option<&[u8]>,
         flags: &[tikv_client::kv::FlagsOp],
-        assertion: tidb_txnkv::AssertionOp,
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.state().set_with_flags(key, value, flags, assertion)
     }
@@ -638,7 +638,7 @@ impl MutationBuffer {
     }
 
     /// Go `MemBuffer.InspectStage(h, f)`.
-    pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8])) {
+    pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
         self.state().memdb.read(|buffer| {
             buffer.inspect_stage(handle, |key, flags, value| {
                 inspect(
@@ -704,7 +704,7 @@ impl MutationBuffer {
             // Go `extractKeyErr` -> `newWriteConflictError`.
             Err(tikv_client::transaction::unionstore::PipelinedError::Client(error)) => {
                 match crate::driver::tikv_transaction::classify_client_cause(&error) {
-                    tidb_txnkv::transaction::TransactionCause::WriteConflict { detail, .. } => {
+                    tidb_kv::transaction::TransactionCause::WriteConflict { detail, .. } => {
                         Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
                             &tidb_kv::kv_errors::ERR_WRITE_CONFLICT
                                 .gen_with_stack(format!("Write conflict, {detail} [try again later]")),
@@ -1128,7 +1128,7 @@ impl SwappableSnapshot {
 }
 
 impl ClusterSnapshot for SwappableSnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         if let Some(snapshot) = self.bound() {
             snapshot.set_snapshot_read_options(options);
         }
@@ -1144,7 +1144,7 @@ impl ClusterSnapshot for SwappableSnapshot {
         self.snapshot()?.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         if let Some(snapshot) = self.bound() {
             snapshot.set_statement_kv_context(context);
         }
@@ -1158,7 +1158,7 @@ impl ClusterSnapshot for SwappableSnapshot {
     fn lock_keys_for_read(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         only_if_exists: bool,
     ) -> Result<(), StorageError> {
         self.snapshot()?
@@ -1168,7 +1168,7 @@ impl ClusterSnapshot for SwappableSnapshot {
     fn do_lock_keys(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.snapshot()?.do_lock_keys(keys, wait)
     }
@@ -1230,7 +1230,7 @@ impl CommittedOnlySnapshot {
 }
 
 impl ClusterSnapshot for CommittedOnlySnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.inner().set_snapshot_read_options(options);
     }
 
@@ -1242,7 +1242,7 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
         self.inner().stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.inner().set_statement_kv_context(context);
     }
 
@@ -1253,7 +1253,7 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
     fn lock_keys_for_read(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         only_if_exists: bool,
     ) -> Result<(), StorageError> {
         self.inner().lock_keys_for_read(keys, wait, only_if_exists)
@@ -1262,7 +1262,7 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
     fn do_lock_keys(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.inner().do_lock_keys(keys, wait)
     }
@@ -1332,7 +1332,7 @@ impl CacheTableSnapshot {
 }
 
 impl ClusterSnapshot for CacheTableSnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snapshot.set_snapshot_read_options(options);
     }
 
@@ -1344,7 +1344,7 @@ impl ClusterSnapshot for CacheTableSnapshot {
         self.snapshot.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.snapshot.set_statement_kv_context(context);
     }
 
@@ -1355,7 +1355,7 @@ impl ClusterSnapshot for CacheTableSnapshot {
     fn lock_keys_for_read(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         only_if_exists: bool,
     ) -> Result<(), StorageError> {
         self.snapshot.lock_keys_for_read(keys, wait, only_if_exists)
@@ -1364,7 +1364,7 @@ impl ClusterSnapshot for CacheTableSnapshot {
     fn do_lock_keys(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.snapshot.do_lock_keys(keys, wait)
     }
@@ -1432,10 +1432,10 @@ pub struct ClusterTableStorage {
     /// Go `kv.Storage.GetMPPClient()`: the node's TiFlash MPP client, when it
     /// has one. A read named TiFlash without it is refused rather than
     /// answered from row storage.
-    mpp_client: Option<Arc<dyn tidb_txnkv::MppClient>>,
+    mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     /// Go `kv.Storage.GetClient()`: the node's coprocessor client, when it
     /// was given one. `None` keeps every scan on the byte-level merge below.
-    client: Option<Arc<dyn tidb_txnkv::Client>>,
+    client: Option<Arc<dyn tidb_kv::Client>>,
     /// Go `sctx.GetStore()`: the node's storage new transactions begin on.
     kv_storage: Option<Arc<dyn tidb_kv::storage::KvStorage>>,
     /// The session's read-timestamp slot (Go `GetSnapshotWithStmtReadTS`),
@@ -1495,7 +1495,7 @@ impl ClusterTableStorage {
     /// `kv.Storage.GetMPPClient()`), which serves the reads a plan names
     /// TiFlash for.
     #[must_use]
-    pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_txnkv::MppClient>) -> Self {
+    pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
         self.mpp_client = Some(mpp);
         self
     }
@@ -1508,7 +1508,7 @@ impl ClusterTableStorage {
     /// The staged buffer is untouched by it: see
     /// the executor's remote scan for how the two are merged.
     #[must_use]
-    pub fn with_client(mut self, client: Arc<dyn tidb_txnkv::Client>) -> Self {
+    pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
         self.client = Some(client);
         self
     }
@@ -1562,7 +1562,7 @@ impl TableStorage for ClusterTableStorage {
         self.buffer.staged_bytes() as u64
     }
 
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snapshot
 
             .set_snapshot_read_options(options);
@@ -1603,7 +1603,7 @@ impl TableStorage for ClusterTableStorage {
     fn inspect_stage(
         &self,
         handle: StagingHandle,
-        inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8]),
+        inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8]),
     ) {
         if handle.0 != 0 {
             self.buffer.inspect_stage(handle.0, inspect);
@@ -1623,7 +1623,7 @@ impl TableStorage for ClusterTableStorage {
     fn lock_keys_for_read(
         &mut self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         only_if_exists: bool,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
@@ -1634,7 +1634,7 @@ impl TableStorage for ClusterTableStorage {
     fn do_lock_keys(
         &mut self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         self.snapshot
@@ -1737,7 +1737,7 @@ impl TableStorage for ClusterTableStorage {
         &mut self,
         key: Key,
         value: Vec<u8>,
-        assertion: tidb_txnkv::AssertionOp,
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         self.buffer
@@ -1748,8 +1748,8 @@ impl TableStorage for ClusterTableStorage {
         &mut self,
         key: Key,
         value: Vec<u8>,
-        flags: &[tidb_txnkv::FlagsOp],
-        assertion: tidb_txnkv::AssertionOp,
+        flags: &[tidb_kv::FlagsOp],
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         let flags = crate::driver::tikv_mem_buffer::to_tikv_flags_ops(flags);
@@ -1759,7 +1759,7 @@ impl TableStorage for ClusterTableStorage {
     fn delete_with_assertion(
         &mut self,
         key: Key,
-        assertion: tidb_txnkv::AssertionOp,
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         self.buffer
@@ -1866,11 +1866,11 @@ impl TableStorage for ClusterTableStorage {
 
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
-    fn client(&self) -> Option<Arc<dyn tidb_txnkv::Client>> {
+    fn client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
         self.client.clone().filter(|_| !self.truncated)
     }
 
-    fn mpp_client(&self) -> Option<Arc<dyn tidb_txnkv::MppClient>> {
+    fn mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
         self.mpp_client.clone()
     }
 
@@ -2193,14 +2193,14 @@ mod tests {
             .write(|native| native.set_entry_size_limit(10, 16));
         let oversized = buffer.set(key(b"123456"), b"12345".to_vec()).unwrap_err();
         assert!(matches!(oversized, StorageError::Sql(ref error)
-            if error.code == tidb_txnkv::MysqlErrorCode::EntryTooLarge.as_u16()));
+            if error.code == tidb_kv::MysqlErrorCode::EntryTooLarge.as_u16()));
         assert!(buffer.is_empty());
         buffer.set(key(b"a"), b"1234567".to_vec()).unwrap();
         let checkpoint = buffer.checkpoint();
         buffer.set(key(b"b"), b"1234567".to_vec()).unwrap();
         let oversized = buffer.set(key(b"c"), b"1".to_vec()).unwrap_err();
         assert!(matches!(oversized, StorageError::Sql(ref error)
-            if error.code == tidb_txnkv::MysqlErrorCode::TxnTooLarge.as_u16()));
+            if error.code == tidb_kv::MysqlErrorCode::TxnTooLarge.as_u16()));
         buffer.restore(checkpoint);
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.get(&key(b"a")), Some(Some(b"1234567".to_vec())));
@@ -2251,9 +2251,9 @@ mod tests {
                     key(b"a"),
                     Some(b"value".to_vec()),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 ),
-                (key(b"b"), None, false, tidb_txnkv::AssertionOp::AssertNone),
+                (key(b"b"), None, false, tidb_kv::AssertionOp::AssertNone),
             ])
             .unwrap();
         assert_eq!(buffer.write_details(), (7, 2));
@@ -2410,7 +2410,7 @@ mod tests {
         let second = key(b"k2");
         let presume = |key: &Key| {
             buffer
-                .set_with_flags(key, Some(b"v"), &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists], tidb_txnkv::AssertionOp::AssertNone)
+                .set_with_flags(key, Some(b"v"), &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists], tidb_kv::AssertionOp::AssertNone)
                 .unwrap();
         };
         presume(&first);
@@ -2569,9 +2569,9 @@ mod tests {
                     key(b"a"),
                     Some(b"insert".to_vec()),
                     true,
-                    tidb_txnkv::AssertionOp::AssertUnknown,
+                    tidb_kv::AssertionOp::AssertUnknown,
                 ),
-                (key(b"a"), None, false, tidb_txnkv::AssertionOp::AssertNone),
+                (key(b"a"), None, false, tidb_kv::AssertionOp::AssertNone),
             ])
             .unwrap();
         assert_eq!(buffer.get(&key(b"b")), Some(Some(b"value".to_vec())));

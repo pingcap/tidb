@@ -29,7 +29,7 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::{PhysicalIndexLookUpReader, PhysicalPlan, PushedDownLimit};
-use tidb_txnkv::Handle;
+use tidb_kv::Handle;
 
 /// Go `size.SizeOfInterface` (a `kv.Handle`), `unsafe.Sizeof(chunk.Row{})`
 /// and `size.SizeOfInt`.
@@ -64,7 +64,7 @@ enum GetHandleType {
 /// What both workers read of the executor (Go reads its fields through `w.idxLookup`).
 struct Shared {
     ctx: crate::StmtContext,
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`.
     table_plans: Vec<PhysicalPlan>,
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
@@ -240,7 +240,7 @@ pub struct IndexLookUpExecutor {
     /// Go `StmtCtx.MemTracker`, which `memTracker` attaches to on `Open`.
     stmt_mem_tracker: Arc<tidb_memory::Tracker>,
     /// Go `groupedKVRanges` (`buildTableKeyRanges`).
-    kv_ranges: Vec<Vec<tidb_txnkv::KeyRange>>,
+    kv_ranges: Vec<Vec<tidb_kv::KeyRange>>,
     /// Go `resultCh`, `resultCurr` and its cursor.
     result_ch: Option<Receiver<TaskDone>>,
     result_curr: Option<ResultTask>,
@@ -621,7 +621,7 @@ impl IndexLookUpExecutor {
     ///
     /// # Errors
     /// As [`Executor::open`].
-    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_txnkv::KeyRange>) -> Result<(), ExecError> {
+    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_kv::KeyRange>) -> Result<(), ExecError> {
         self.kv_ranges = vec![kv_ranges];
         self.open_inner()
     }
@@ -658,7 +658,7 @@ impl IndexLookUpExecutor {
     /// `groupedKVRanges` with each group's physical table, and `columns`.
     pub(crate) fn grouped_kv_ranges_and_columns(
         &self,
-    ) -> (Vec<(i64, &[tidb_txnkv::KeyRange])>, &[tidb_model::GoShared<tidb_model::ColumnInfo>]) {
+    ) -> (Vec<(i64, &[tidb_kv::KeyRange])>, &[tidb_model::GoShared<tidb_model::ColumnInfo>]) {
         let groups = self
             .kv_ranges
             .iter()
@@ -687,7 +687,7 @@ impl IndexLookUpExecutor {
 
     /// Go `buildTableKeyRanges`: one key-range group a range group and
     /// physical table.
-    fn build_table_key_ranges(&self) -> Result<Vec<Vec<tidb_txnkv::KeyRange>>, ExecError> {
+    fn build_table_key_ranges(&self) -> Result<Vec<Vec<tidb_kv::KeyRange>>, ExecError> {
         // Go `corColInAccess`: the ranges rebuilt over the outer row, and
         // `groupedRanges` with them when the scan groups them.
         let (ranges, grouped_ranges) = match &self.range_rebuild {
@@ -1008,7 +1008,7 @@ struct IndexWorker {
     meta: ExecutorMeta,
     statement: tidb_distsql::remote_scan::PushdownStatementContext,
     dag: tidb_proto::tipb::DagRequest,
-    kv_ranges: Vec<Vec<tidb_txnkv::KeyRange>>,
+    kv_ranges: Vec<Vec<tidb_kv::KeyRange>>,
     table_ids: Vec<i64>,
     index_types: Vec<FieldType>,
     by_items: Vec<tidb_expression_aggregation::ByItems>,
@@ -1149,7 +1149,7 @@ impl IndexWorker {
     fn select_result(
         &self,
         range_idx: usize,
-        mut kv_range: Vec<tidb_txnkv::KeyRange>,
+        mut kv_range: Vec<tidb_kv::KeyRange>,
         total_ranges: usize,
     ) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
         let mut dag = self.dag.clone();
@@ -1171,7 +1171,7 @@ impl IndexWorker {
             crate::cop_reader::TableRead {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 dag,
-                key_ranges: tidb_txnkv::PartitionedKeyRanges::new_non_partitioned(kv_range).into(),
+                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_range).into(),
                 partition_id_and_ranges: Vec::new(),
                 batch_cop: false,
                 schema_version: 0,
@@ -1291,7 +1291,7 @@ impl IndexWorker {
     /// the rows are completed tasks, the handles table tasks.
     fn run_push_down(
         &mut self,
-        ranges: Vec<Vec<tidb_txnkv::KeyRange>>,
+        ranges: Vec<Vec<tidb_kv::KeyRange>>,
         result_tx: &SyncSender<TaskDone>,
         work_tx: &SyncSender<LookupTask>,
     ) -> Result<(), ExecError> {
@@ -1664,11 +1664,11 @@ fn get_handle(
         let encoded = tidb_codec::encode_key_in_timezone(&zone, &datums)
             .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         Handle::Common(
-            tidb_txnkv::CommonHandle::new(encoded).map_err(|error| ExecError::Internal(error.to_string().into()))?,
+            tidb_kv::CommonHandle::new(encoded).map_err(|error| ExecError::Internal(error.to_string().into()))?,
         )
     } else {
         let idx = handle_idx.first().copied().unwrap_or(0);
-        Handle::Int(tidb_txnkv::IntHandle::new(row.get_int64(idx)))
+        Handle::Int(tidb_kv::IntHandle::new(row.get_int64(idx)))
     };
     let partition_handle = match tp {
         GetHandleType::FromIndex => shared.partition_handle_from_index,
@@ -1676,7 +1676,7 @@ fn get_handle(
     };
     if partition_handle {
         let pid = row.get_int64(row.len() - 1);
-        handle = Handle::Partition(tidb_txnkv::PartitionHandle::new(pid, Some(handle)));
+        handle = Handle::Partition(tidb_kv::PartitionHandle::new(pid, Some(handle)));
     }
     Ok(handle)
 }
@@ -1694,8 +1694,8 @@ fn execute_table_task(
     // position, and the later positions of a repeated one, taken in the
     // index's order before the table reader sorts the handles.
     let check_index_order = shared.check_index_value.as_ref().map(|_| {
-        let mut index_order = tidb_txnkv::HandleMap::new();
-        let mut duplicated_index_order = tidb_txnkv::HandleMap::new();
+        let mut index_order = tidb_kv::HandleMap::new();
+        let mut duplicated_index_order = tidb_kv::HandleMap::new();
         for (i, handle) in handles.iter().enumerate() {
             if index_order.get(handle).is_some() {
                 duplicated_index_order.set(handle.clone(), i);
@@ -1708,8 +1708,8 @@ fn execute_table_task(
     // Go `execTableTask`: the task's tracker under `memTracker`.
     let mem_tracker = tidb_memory::Tracker::new(id, -1);
     mem_tracker.attach_to(&shared.mem_tracker);
-    let index_order: Option<tidb_txnkv::HandleMap<usize>> = shared.keep_order.then(|| {
-        let mut order = tidb_txnkv::HandleMap::new();
+    let index_order: Option<tidb_kv::HandleMap<usize>> = shared.keep_order.then(|| {
+        let mut order = tidb_kv::HandleMap::new();
         for (i, handle) in handles.iter().enumerate() {
             order.set(handle.clone(), i);
         }
@@ -1754,7 +1754,7 @@ fn execute_table_task(
     let mut mem_usage = (handles_cap * SIZEOF_INTERFACE) as i64
         + reader.mem_usage()
         + handles.iter().map(Handle::mem_usage).sum::<u64>() as i64
-        + index_order.as_ref().map_or(0, tidb_txnkv::HandleMap::mem_usage);
+        + index_order.as_ref().map_or(0, tidb_kv::HandleMap::mem_usage);
     mem_tracker.consume(mem_usage)?;
     let mut chunks = Vec::new();
     let mut order = Vec::new();
@@ -1793,7 +1793,7 @@ fn execute_table_task(
     // inconsistency (`consistency.Reporter.ReportLookupInconsistent`).
     let handle_cnt = handles.len();
     if handle_cnt != order.len() && !shared.ctx.weak_consistency() && shared.table_plans.len() == 1 {
-        let mut obtained_handles_map = tidb_txnkv::HandleMap::new();
+        let mut obtained_handles_map = tidb_kv::HandleMap::new();
         for &(chunk, row) in &order {
             let handle = get_handle(shared, chunks[chunk].get_row(row), &shared.handle_idx, GetHandleType::FromTable)?;
             obtained_handles_map.set(handle, true);
@@ -1836,8 +1836,8 @@ fn compare_data(
     shared: &Shared,
     check: &CheckIndexValue,
     reader: &mut crate::table_reader::TableReaderExecutor,
-    mut index_order: tidb_txnkv::HandleMap<usize>,
-    duplicated_index_order: &tidb_txnkv::HandleMap<usize>,
+    mut index_order: tidb_kv::HandleMap<usize>,
+    duplicated_index_order: &tidb_kv::HandleMap<usize>,
     idx_rows: Option<&Chunk>,
 ) -> Result<(), ExecError> {
     let idx_row_values = |offset: usize| -> Vec<Datum> {

@@ -24,16 +24,16 @@ use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_distsql::RegionTaskRequest;
 use tidb_copr::region_task::RegionTaskPeer;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::TransportRequest;
-use tidb_txnkv::StoreType;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::TransportRequest;
+use tidb_kv::StoreType;
 
 fn transport_request(metadata: KvRequestMetadata) -> TransportRequest {
     TransportRequest::new(
         metadata,
-        std::sync::Arc::new(tidb_txnkv::CancelHandle::default()),
+        std::sync::Arc::new(tidb_kv::CancelHandle::default()),
     )
 }
 use tidb_proto::StoreBatchTask;

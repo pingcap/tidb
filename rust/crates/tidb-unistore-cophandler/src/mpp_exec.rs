@@ -46,7 +46,7 @@ use tidb_proto::coprocessor;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_txnkv::{CommonHandle, Handle, IntHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle};
 use tidb_unistore_dbreader::{
     DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
 };

@@ -448,7 +448,7 @@ fn refresh_mdl_check_table_info_on(
     let session = sessions.open_sql_session().map_err(|error| error.to_string())?;
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_META,
+        tidb_kv::INTERNAL_TXN_META,
     );
     let mut execute = |sql: &str| {
         tidb_sqlexec::execute_sql(&ctx, session.session().get_sql_executor(), sql, &[])

@@ -734,7 +734,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         // JSON's `ssl_type` for this clause (captured: `REQUIRE SSL` for an
         // account created with it, `REQUIRE NONE` for one without).
         let require_rows = self.exec_restricted_sql(
-            tidb_txnkv::INTERNAL_TXN_PRIVILEGE,
+            tidb_kv::INTERNAL_TXN_PRIVILEGE,
             &format!(
                 "SELECT Priv FROM mysql.global_priv WHERE User={} AND Host={}",
                 super::account_tables::sql_str(&user),
@@ -777,7 +777,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             super::account_tables::sql_str(&host.go_to_lower()),
         );
         // Go `fetchShowCreateUser`'s `kv.InternalTxnPrivilege`.
-        let rows = self.exec_restricted_sql(tidb_txnkv::INTERNAL_TXN_PRIVILEGE, &sql)?;
+        let rows = self.exec_restricted_sql(tidb_kv::INTERNAL_TXN_PRIVILEGE, &sql)?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };

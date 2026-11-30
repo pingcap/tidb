@@ -665,7 +665,7 @@ fn after_create_tables<S: StoreClient>(
             tidb_meta::MetaStore::run_in_new_txn(
                 &store,
                 &tidb_gocontext::Context::background(),
-                tidb_txnkv::INTERNAL_TXN_DDL,
+                tidb_kv::INTERNAL_TXN_DDL,
                 true,
                 &mut |txn| {
                     let meta = tidb_meta::transaction::Mutator::new(txn);

@@ -35,7 +35,7 @@ use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
-use tidb_txnkv::Handle;
+use tidb_kv::Handle;
 use tikv_client::proto::kvrpcpb;
 
 /// Go `ErrAdminCheckInconsistent` returns for data inconsistency for admin

@@ -342,7 +342,7 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
     };
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     );
     let opts = [tidb_sqlexec::exec_option_with_snapshot(snapshot_ts)];
     for (table_name, id_column, object_type) in [
@@ -390,14 +390,14 @@ fn add_to_slice(schema: &str, table_name: &str, table_id: i64, flashback_ids: &m
 
 /// Go `getTableDataKeyRanges`: every table data key range but those of
 /// `non_flashback_table_ids`.
-fn get_table_data_key_ranges(mut non_flashback_table_ids: Vec<i64>) -> Vec<tidb_txnkv::KeyRange> {
+fn get_table_data_key_ranges(mut non_flashback_table_ids: Vec<i64>) -> Vec<tidb_kv::KeyRange> {
     non_flashback_table_ids.push(-1);
     non_flashback_table_ids.sort_unstable();
 
-    let mut key_ranges: Vec<tidb_txnkv::KeyRange> = non_flashback_table_ids
+    let mut key_ranges: Vec<tidb_kv::KeyRange> = non_flashback_table_ids
         .windows(2)
         .map(|ids| {
-            tidb_txnkv::KeyRange::new(
+            tidb_kv::KeyRange::new(
                 tidb_tablecodec::table_key::encode_table_prefix(ids[0] + 1).into(),
                 tidb_tablecodec::table_key::encode_table_prefix(ids[1]).into(),
             )
@@ -406,7 +406,7 @@ fn get_table_data_key_ranges(mut non_flashback_table_ids: Vec<i64>) -> Vec<tidb_
 
     // Add all other key ranges.
     let last = non_flashback_table_ids[non_flashback_table_ids.len() - 1];
-    key_ranges.push(tidb_txnkv::KeyRange::new(
+    key_ranges.push(tidb_kv::KeyRange::new(
         tidb_tablecodec::table_key::encode_table_prefix(last + 1).into(),
         tidb_tablecodec::table_key::encode_table_prefix(tidb_metadef::MAX_USER_GLOBAL_ID).into(),
     ));
@@ -420,7 +420,7 @@ fn get_flashback_key_ranges(
     catalog: &SessionExtendedInfoSchema,
     store: &dyn SnapshotMetaAt,
     flashback_ts: u64,
-) -> Result<Vec<tidb_txnkv::KeyRange>, DdlPlanError> {
+) -> Result<Vec<tidb_kv::KeyRange>, DdlPlanError> {
     let schemas: Vec<_> = catalog
         .database_names()
         .iter()
@@ -449,7 +449,7 @@ fn get_flashback_key_ranges(
     }
 
     let schema_key_range = |schema_id: i64, exclude: bool| KeyRangeMayExclude {
-        range: tidb_txnkv::KeyRange::new(
+        range: tidb_kv::KeyRange::new(
             tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(schema_id)).into(),
             tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(schema_id + 1)).into(),
         ),
@@ -464,9 +464,9 @@ fn get_flashback_key_ranges(
 
     let mut key_ranges = merge_continuous_key_ranges(&schema_key_ranges);
 
-    let start_key: tidb_txnkv::Key = tidb_tablecodec::table_key::encode_meta_key_prefix(b"DBs").into();
+    let start_key: tidb_kv::Key = tidb_tablecodec::table_key::encode_meta_key_prefix(b"DBs").into();
     let end_key = start_key.prefix_next();
-    key_ranges.push(tidb_txnkv::KeyRange::new(start_key, end_key));
+    key_ranges.push(tidb_kv::KeyRange::new(start_key, end_key));
 
     let mut non_flashback_table_ids = Vec::new();
     for (_, schema) in &schemas {

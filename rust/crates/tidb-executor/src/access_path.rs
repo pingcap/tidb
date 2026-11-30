@@ -65,7 +65,7 @@ use tidb_ranger::types::Range;
 #[derive(Clone, Debug)]
 pub(crate) struct PointLock {
     /// How long the lock request waits on a held key.
-    pub(crate) wait: tidb_txnkv::transaction::LockWaitTime,
+    pub(crate) wait: tidb_kv::transaction::LockWaitTime,
     /// Go `IsPessimisticReadConsistency`: lock only existing keys, after
     /// (batch) or while (`lockKeyIfExists`) reading them; repeatable read
     /// locks every named key before reading it.
@@ -81,7 +81,7 @@ impl PointLock {
     pub(crate) fn lock(
         &self,
         store: &mut dyn tidb_kv::storage::TableStorage,
-        keys: &[tidb_txnkv::Key],
+        keys: &[tidb_kv::Key],
         only_if_exists: bool,
     ) -> Result<(), ExecError> {
         // Go `doLockKeys`: "Skip the temporary table keys."

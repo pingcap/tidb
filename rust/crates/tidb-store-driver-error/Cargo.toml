@@ -20,7 +20,6 @@ tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-config = { path = "../tidb-config" }
 tidb-proto = { path = "../tidb-proto" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tikv-client.workspace = true
 

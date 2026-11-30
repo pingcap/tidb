@@ -35,7 +35,7 @@ use tidb_tablecodec::{
     temp_index_key_to_index_key, TempIndexValueElem,
 };
 use tidb_kv::storage::TableStorage;
-use tidb_txnkv::{AssertionOp, Key};
+use tidb_kv::{AssertionOp, Key};
 
 use tidb_kv::storage::StorageError;
 
@@ -94,10 +94,10 @@ fn encode_temp_value(
     Ok(output)
 }
 
-fn txn_handle(handle: &TableHandle) -> Result<tidb_txnkv::Handle, KvTableError> {
+fn txn_handle(handle: &TableHandle) -> Result<tidb_kv::Handle, KvTableError> {
     Ok(match handle {
-        TableHandle::Int(value) => tidb_txnkv::IntHandle::new(*value).into(),
-        TableHandle::Common(bytes) => tidb_txnkv::CommonHandle::new(bytes.clone())
+        TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
+        TableHandle::Common(bytes) => tidb_kv::CommonHandle::new(bytes.clone())
             .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
             .into(),
     })
@@ -375,8 +375,8 @@ impl TableCommon {
             // Go `fullHandle`: a global index's delete names the row's
             // partition too.
             let global = kv_index.read().global;
-            let full_handle: tidb_txnkv::Handle = if global {
-                tidb_txnkv::PartitionHandle::new(physical_id, Some(deleted_handle.clone())).into()
+            let full_handle: tidb_kv::Handle = if global {
+                tidb_kv::PartitionHandle::new(physical_id, Some(deleted_handle.clone())).into()
             } else {
                 deleted_handle.clone()
             };

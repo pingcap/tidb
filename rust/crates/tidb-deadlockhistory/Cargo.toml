@@ -20,4 +20,4 @@ workspace = true
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }

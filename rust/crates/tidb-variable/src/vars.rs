@@ -378,7 +378,7 @@ pub struct SessionVars {
     bulk_dml_enabled: bool,
     /// Go's typed replica-read selection, maintained by the
     /// `tidb_replica_read` SetSession hook.
-    replica_read: tidb_txnkv::ReplicaReadType,
+    replica_read: tidb_kv::ReplicaReadType,
     /// Go's typed `SessionVars.AnalyzeStoreBatchSize`, maintained by the
     /// `tidb_analyze_store_batch_size` SetSession hook. Zero disables
     /// Analyze store batching.
@@ -1012,7 +1012,7 @@ impl Default for SessionVars {
             ti_flash_query_spill_ratio: tidb_vardef::defaults::DEF_TIFLASH_QUERY_SPILL_RATIO,
             pessimistic_transaction_fair_locking: false,
             bulk_dml_enabled: false,
-            replica_read: tidb_txnkv::ReplicaReadType::Leader,
+            replica_read: tidb_kv::ReplicaReadType::Leader,
             analyze_store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             query_cop_store_limit: tidb_vardef::defaults::DEF_TIDB_QUERY_COP_STORE_LIMIT,
             generation: 0,
@@ -1275,28 +1275,28 @@ impl SessionVars {
 
 
 
-    fn replica_read_from_value(value: Option<&str>) -> tidb_txnkv::ReplicaReadType {
+    fn replica_read_from_value(value: Option<&str>) -> tidb_kv::ReplicaReadType {
         match value
         {
             Some(value) if value.eq_ignore_ascii_case("follower") => {
-                tidb_txnkv::ReplicaReadType::Follower
+                tidb_kv::ReplicaReadType::Follower
             }
             Some(value) if value.eq_ignore_ascii_case("leader-and-follower") => {
-                tidb_txnkv::ReplicaReadType::Mixed
+                tidb_kv::ReplicaReadType::Mixed
             }
             Some(value) if value.eq_ignore_ascii_case("closest-replicas") => {
-                tidb_txnkv::ReplicaReadType::Closest
+                tidb_kv::ReplicaReadType::Closest
             }
             Some(value) if value.eq_ignore_ascii_case("closest-adaptive") => {
-                tidb_txnkv::ReplicaReadType::ClosestAdaptive
+                tidb_kv::ReplicaReadType::ClosestAdaptive
             }
             Some(value) if value.eq_ignore_ascii_case("learner") => {
-                tidb_txnkv::ReplicaReadType::Learner
+                tidb_kv::ReplicaReadType::Learner
             }
             Some(value) if value.eq_ignore_ascii_case("prefer-leader") => {
-                tidb_txnkv::ReplicaReadType::PreferLeader
+                tidb_kv::ReplicaReadType::PreferLeader
             }
-            _ => tidb_txnkv::ReplicaReadType::Leader,
+            _ => tidb_kv::ReplicaReadType::Leader,
         }
     }
 
@@ -1625,7 +1625,7 @@ impl SessionVars {
 
     /// Go `SessionVars.GetReplicaRead`, the typed KV replica-read mode.
     #[must_use]
-    pub const fn replica_read(&self) -> tidb_txnkv::ReplicaReadType {
+    pub const fn replica_read(&self) -> tidb_kv::ReplicaReadType {
         self.replica_read
     }
 

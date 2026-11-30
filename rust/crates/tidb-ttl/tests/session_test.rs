@@ -180,7 +180,7 @@ impl tidb_sqlexec::SqlExecutor for MockContext {
     ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
         let ctx = context.as_any().downcast_ref::<tidb_gocontext::Context>().expect("ExecuteSQL passes its ctx");
         // Go `ExecuteSQL`'s `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.
-        let source = tidb_txnkv::trace_context(ctx)
+        let source = tidb_kv::trace_context(ctx)
             .and_then(tikv_client::util::request_source_value)
             .expect("ExecuteSQL names its source");
         assert_eq!(source.source_type, "TTL");

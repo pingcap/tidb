@@ -25,7 +25,7 @@
 //!
 //! The node's validator is `tidb-exec`'s port; the checker's retry loop is
 //! `tidb-domain`'s. This module is the adapter between the two and the
-//! `tidb-txnkv` trait the coordinator calls.
+//! `tidb-kv` trait the coordinator calls.
 
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ use tidb_domain::schema_checker::{
     SchemaValidator as DomainSchemaValidator,
 };
 use tidb_infoschema_isvalidator::{Result as ValidatorResult, SchemaValidator, Validator};
-use tidb_txnkv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
+use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
 
 /// One transaction's checker: Go `domain.NewSchemaChecker(validator,
 /// schemaVer, physicalTableIDs, needCheckSchemaByDelta)`, with the table IDs

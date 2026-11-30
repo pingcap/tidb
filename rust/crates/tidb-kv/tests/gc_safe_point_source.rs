@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use tidb_terror::TerrorClass;
 use tidb_errno as tidb;
-use tidb_txnkv::transaction::OptimisticCoordinatorError;
-use tidb_txnkv::VisibilityError;
+use tidb_kv::transaction::OptimisticCoordinatorError;
+use tidb_kv::VisibilityError;
 use tidb_store_driver_error::driver_error::to_tidb_err;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
 use tikv_client::tikv::{TxnSafePointCache, GC_CPU_TIME_INACCURACY_BOUND, GC_STATE_CACHE_INTERVAL};

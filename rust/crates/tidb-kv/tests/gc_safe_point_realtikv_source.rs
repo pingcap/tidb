@@ -19,7 +19,7 @@
 //!
 //! ```text
 //! GC_SAFE_POINT_PD_ADDR=127.0.0.1:2379 \
-//!   cargo test -p tidb-txnkv --test all -- --ignored \
+//!   cargo test -p tidb-kv --test all -- --ignored \
 //!   gc_safe_point_realtikv_source
 //! ```
 //!
@@ -29,8 +29,8 @@
 //! about a `start_ts` just below it, which takes the *same* classification
 //! path a real overtaken read would take.
 
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::VisibilityError;
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::VisibilityError;
 use tikv_client::PdClient as _;
 
 #[test]

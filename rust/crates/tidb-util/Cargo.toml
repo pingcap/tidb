@@ -23,7 +23,7 @@ tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-hack = { path = "../tidb-hack" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-metrics = { path = "../tidb-metrics" }
 nix = { workspace = true, features = ["net"] }
 prost.workspace = true

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use prost::Message;
 use tidb_datatype::Datum;
 use tidb_proto::tipb::{self, DagRequest, ExecType, Executor, Expr, ExprType};
-use tidb_txnkv::{QueryResponseError, QueryResultSubset, TransportRequest};
+use tidb_kv::{QueryResponseError, QueryResultSubset, TransportRequest};
 
 /// One request a [`TestRegion`] was sent, decoded.
 #[derive(Clone, Debug)]
@@ -79,7 +79,7 @@ impl SentRequest {
             let (mut low, mut high) = (0_u64, 1_u64 << 48);
             while low < high {
                 let middle = low + (high - low).div_ceil(2);
-                let mut probe = tidb_txnkv::Request::clone(metadata);
+                let mut probe = tidb_kv::Request::clone(metadata);
                 if adjuster.adjust(&mut probe, middle as usize) {
                     low = middle;
                 } else {
@@ -385,7 +385,7 @@ impl Subsets {
     }
 }
 
-impl tidb_txnkv::Response for Subsets {
+impl tidb_kv::Response for Subsets {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         self.subsets.next().transpose()
     }

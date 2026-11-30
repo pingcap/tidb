@@ -23,7 +23,7 @@ chrono.workspace = true
 chrono-tz.workspace = true
 tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

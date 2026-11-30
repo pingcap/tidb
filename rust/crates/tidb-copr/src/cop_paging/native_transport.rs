@@ -44,18 +44,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 
 use crate::query_transport::{QueryOperation, QueryTransport};
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::QueryResultSubset;
-use tidb_txnkv::CancelHandle;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
+use tidb_kv::CancelHandle;
 use crate::copr_cache::CoprCache;
 use crate::region_task::RegionTaskEpoch;
 use crate::region_task::RegionTaskPeer;
 use crate::region_task::RegionTaskTopology;
 use crate::response_channel::ResponseChannelEvent;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::TransportRequest;
 use crate::cop_store::{CopBackoffer, NativeCopSend, NativeCopStore};
-use tidb_txnkv::lock::SnapshotLockSet;
-use tidb_txnkv::UnaryCallContext;
+use tidb_kv::lock::SnapshotLockSet;
+use tidb_kv::UnaryCallContext;
 
 use super::tikv_rpc_contract::{build_tikv_unary_context, classify_tikv_unary_response};
 use super::{
@@ -70,7 +70,7 @@ enum NativeCopError {
     Task(CopReadTaskError),
     Client(tikv_client::Error),
     /// Go `copIterator.Next`'s `CheckVisibility` failure.
-    Visibility(tidb_txnkv::VisibilityError),
+    Visibility(tidb_kv::VisibilityError),
     /// A TiDB error raised on the request path (the runaway checker's).
     Terror(tidb_terror::TerrorError),
     Other(String),
@@ -174,8 +174,8 @@ const MAX_EXCEEDS_BOUND_RETRIES: u32 = 3;
 /// topology.
 fn locate<'a, S: NativeCopStore + ?Sized>(
     store: &S,
-    ranges: impl Iterator<Item = &'a tidb_txnkv::KeyRange> + Send,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    ranges: impl Iterator<Item = &'a tidb_kv::KeyRange> + Send,
+    kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<Vec<RegionTaskTopology>, tikv_client::Error> {
     let mut bounds = ranges.map(|range| (range.start_key.as_slice(), range.end_key.as_slice()));
     Ok(store
@@ -281,10 +281,10 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let metadata = request.metadata_for_send().map_err(|e| format!("{e:?}"))?;
         let supported = match operation {
             QueryOperation::Select | QueryOperation::SelectWithRuntimeStats => {
-                metadata.request_type == tidb_txnkv::RequestType::Dag
+                metadata.request_type == tidb_kv::RequestType::Dag
             }
-            QueryOperation::Analyze => metadata.request_type == tidb_txnkv::RequestType::Analyze,
-            QueryOperation::Checksum => metadata.request_type == tidb_txnkv::RequestType::Checksum,
+            QueryOperation::Analyze => metadata.request_type == tidb_kv::RequestType::Analyze,
+            QueryOperation::Checksum => metadata.request_type == tidb_kv::RequestType::Checksum,
         };
         if !supported {
             return Err(format!(
@@ -378,7 +378,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             build_task_elapsed,
         };
         // Go's `copIteratorWorker`s run on the query worker runtime.
-        tidb_txnkv::rpc::query_worker_runtime()?;
+        tidb_kv::rpc::query_worker_runtime()?;
         Ok(Some(super::CopIterator::new(
             source,
             Some(super::cop_iterator::start_concurrent::<NativeCopResponse<S>>),
@@ -390,7 +390,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
 
 /// The request's key ranges, one partition (Go's coprocessor does not
 /// accept partitioned ranges on this path either).
-fn request_ranges(metadata: &tidb_txnkv::KvRequestMetadata) -> Result<&[tidb_txnkv::KeyRange], String> {
+fn request_ranges(metadata: &tidb_kv::KvRequestMetadata) -> Result<&[tidb_kv::KeyRange], String> {
     let ranges = metadata
         .key_ranges
         .as_ref()
@@ -414,7 +414,7 @@ struct RequestLockHints {
 pub struct NativeCopResponse<S: ?Sized> {
     store: Arc<S>,
     cluster_id: u64,
-    trace: Option<tidb_txnkv::TraceInfo>,
+    trace: Option<tidb_kv::TraceInfo>,
     /// A traced statement's `distsql.Select` span: Go's copr workers run
     /// with its ctx, and each task's backoffer takes it as its `bo.ctx`, so
     /// the client spans of the request's sends report under it.
@@ -422,13 +422,13 @@ pub struct NativeCopResponse<S: ?Sized> {
     event_callback: Option<tidb_trxevents::EventCallback>,
     cancellation: Arc<CancelHandle>,
     call: UnaryCallContext,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go `bo.GetCtx()`'s statement values: the `RUDetails` and
     /// `ExecDetails` charged for every send and lock resolution of the read.
-    kv_context: tidb_txnkv::StatementKvContext,
+    kv_context: tidb_kv::StatementKvContext,
     variables: Option<Arc<tikv_client::Variables>>,
     timeout: Duration,
-    metadata: Arc<tidb_txnkv::KvRequestMetadata>,
+    metadata: Arc<tidb_kv::KvRequestMetadata>,
     runtime: CopReadTaskRuntime,
     logical_order: Vec<u64>,
     active_attempts: BTreeMap<u64, u64>,
@@ -462,7 +462,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             Err(error) => {
                 self.closed = true;
                 Err(
-                    NativeCopError::Visibility(tidb_txnkv::VisibilityError::from_client_error(
+                    NativeCopError::Visibility(tidb_kv::VisibilityError::from_client_error(
                         error,
                     ))
                     .into(),
@@ -504,7 +504,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // the statement ctx, whose `ExecDetails` its sleeps charge and
             // whose `TxnStartKey` its `retry later` lines report.
             let backoffer =
-                tidb_txnkv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
+                tidb_kv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
                     crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
                     .with_rpc_interceptor(interceptors)
                 });
@@ -681,7 +681,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let mut collect_cop_runtime_stats = response.collect_cop_runtime_stats(&address);
         collect_cop_runtime_stats.resp_time = cost_time;
         collect_cop_runtime_stats.request_rpc_stats_present = req_stats.rpc_type_count() > 0;
-        collect_cop_runtime_stats.req_stats = Some(tidb_txnkv::RequestStatsSample(req_stats));
+        collect_cop_runtime_stats.req_stats = Some(tidb_kv::RequestStatsSample(req_stats));
         // Go `collectKVClientRuntimeStats`: the task's backoffs, when it made
         // any.
         {
@@ -978,7 +978,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     }
 }
 
-impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
+impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         loop {
             if self.closed {
@@ -1044,7 +1044,7 @@ impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
     /// Go `copClient.Send`'s concurrency: the request's, capped by the task
     /// count and by the tasks that are not small, with the extra workers the
     /// small tasks get (`smallTaskConcurrency`).
-    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
+    fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         let tasks = self.logical_order.len();
         let use_row_hints = opt_row_hint(self.metadata.request_source.internal);
         let small = if use_row_hints {
@@ -1054,7 +1054,7 @@ impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
         };
         let mut extra = crate::region_task::RegionTaskEnvelope::small_concurrency(
             small,
-            tidb_txnkv::rpc::go_max_procs(),
+            tidb_kv::rpc::go_max_procs(),
         );
         let mut concurrency = usize::try_from(self.metadata.concurrency)
             .unwrap_or(1)
@@ -1071,15 +1071,15 @@ impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
         if self.metadata.keep_order {
             extra = extra.min(20);
         }
-        Some(tidb_txnkv::CopInfo {
+        Some(tidb_kv::CopInfo {
             concurrency,
             extra_concurrency: extra,
             build_task_elapsed: self.build_task_elapsed,
-            ..tidb_txnkv::CopInfo::default()
+            ..tidb_kv::CopInfo::default()
         })
     }
 
-    fn store_batch_counts(&self) -> Option<Arc<tidb_txnkv::StoreBatchCounts>> {
+    fn store_batch_counts(&self) -> Option<Arc<tidb_kv::StoreBatchCounts>> {
         Some(self.runtime.store_batch_counts())
     }
 }
@@ -1097,7 +1097,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
 
 impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCopResponse<S> {
     fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-        tidb_txnkv::Response::next(self)
+        tidb_kv::Response::next(self)
     }
 
     fn task_count(&self) -> usize {
@@ -1196,7 +1196,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
 #[cfg(test)]
 mod tests {
     use super::NativeCopError;
-    use tidb_txnkv::QueryResponseError;
+    use tidb_kv::QueryResponseError;
 
     /// Go `ToTiDBErr`: a read whose region-miss budget ran out fails with
     /// `ErrRegionUnavailable` (9005), and the task state machine's
@@ -1226,7 +1226,7 @@ mod tests {
     /// text, a stale safe-point cache `ErrPDServerTimeout` (9001).
     #[test]
     fn visibility_failures_keep_gos_codes() {
-        let aborted = tidb_txnkv::VisibilityError::TxnAbortedByGc {
+        let aborted = tidb_kv::VisibilityError::TxnAbortedByGc {
             txn_start_ts: 449,
             txn_safe_point: 450,
         };
@@ -1240,7 +1240,7 @@ mod tests {
             "{converted:?}"
         );
         let stale = QueryResponseError::from(NativeCopError::Visibility(
-            tidb_txnkv::VisibilityError::StaleGcStateCache,
+            tidb_kv::VisibilityError::StaleGcStateCache,
         ));
         assert!(
             matches!(stale, QueryResponseError::Sql { code: 9001, .. }),
@@ -1258,12 +1258,12 @@ mod checksum_variables_tests {
         let mut variables = tikv_client::Variables::default();
         variables.backoff_weight = 30;
         let variables = std::sync::Arc::new(variables);
-        let request = tidb_txnkv::TransportRequest::new(
+        let request = tidb_kv::TransportRequest::new(
             Default::default(),
-            std::sync::Arc::new(tidb_txnkv::CancelHandle::default()),
+            std::sync::Arc::new(tidb_kv::CancelHandle::default()),
         )
         .with_variables(variables.clone());
-        let request = request.bind(tidb_txnkv::TransportBinding::new()).unwrap();
+        let request = request.bind(tidb_kv::TransportBinding::new()).unwrap();
         let backoffer = crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, request.variables());
         assert!(std::sync::Arc::ptr_eq(backoffer.variables(), &variables));
         assert_eq!(backoffer.variables().backoff_weight, 30);
@@ -1294,8 +1294,8 @@ mod lock_hint_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tidb_proto::{CoprocessorRequest, CoprocessorResponse, KvrpcLockInfo, StoreBatchTaskResponse};
-    use tidb_txnkv::lock::LockRecoveryResult;
-    use tidb_txnkv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
+    use tidb_kv::lock::LockRecoveryResult;
+    use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
 
     /// Go `ignoredLockHintCopClient` plus client-go's lock resolver.
     struct IgnoredLockHintCopStore {
@@ -1317,7 +1317,7 @@ mod lock_hint_tests {
         fn locate<'a>(
             &self,
             _ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
-            _kv_context: &tidb_txnkv::StatementKvContext,
+            _kv_context: &tidb_kv::StatementKvContext,
         ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
             unreachable!("the worker's tasks are built from a fixed topology")
         }
@@ -1328,7 +1328,7 @@ mod lock_hint_tests {
             request: CoprocessorRequest,
             _region: (u64, u64, u64),
             _timeout: Duration,
-            _kv_context: &tidb_txnkv::StatementKvContext,
+            _kv_context: &tidb_kv::StatementKvContext,
             _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
         ) -> Result<NativeCopSend, tikv_client::Error> {
             let response = CoprocessorResponse {
@@ -1356,7 +1356,7 @@ mod lock_hint_tests {
             locks: Vec<KvrpcLockInfo>,
             lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
             _caller_start_ts: u64,
-            _kv_context: &tidb_txnkv::StatementKvContext,
+            _kv_context: &tidb_kv::StatementKvContext,
         ) -> Result<LockRecoveryResult, tikv_client::Error> {
             // client-go `backoffOnLockHintsInRequest` (`ForRead`).
             if locks.iter().any(|lock| {
@@ -1481,7 +1481,7 @@ mod lock_hint_tests {
             cancellation,
             call,
             rpc_interceptor: Default::default(),
-            kv_context: tidb_txnkv::StatementKvContext::default(),
+            kv_context: tidb_kv::StatementKvContext::default(),
             variables: None,
             timeout: Duration::from_secs(60),
             metadata: Arc::new(runtime.request_metadata().clone()),

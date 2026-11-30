@@ -301,14 +301,14 @@ pub trait PlanReplayerExec: PlanReplayerSession {
 
     /// Go `PlanReplayerExec.registerCaptureTask`.
     fn register_capture_task(&mut self, sql_digest: &str, plan_digest: &str) -> Result<(), DriverError> {
-        let exists = self.exec_restricted_sql(tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY, &replayer::check_plan_replayer_task_exists_sql(sql_digest, plan_digest))?;
+        let exists = self.exec_restricted_sql(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY, &replayer::check_plan_replayer_task_exists_sql(sql_digest, plan_digest))?;
         if !exists.is_empty() {
             return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(
                 "plan replayer capture task already exists",
             )));
         }
         self.exec_restricted_sql(
-            tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
             &tidb_sqlescape::must_escape_sql_text(
                 "insert into mysql.plan_replayer_task (sql_digest, plan_digest) values (%?,%?)",
                 &[
@@ -323,7 +323,7 @@ pub trait PlanReplayerExec: PlanReplayerSession {
     /// Go `PlanReplayerExec.removeCaptureTask`.
     fn remove_capture_task(&mut self, sql_digest: &str, plan_digest: &str) -> Result<(), DriverError> {
         self.exec_restricted_sql(
-            tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
             &tidb_sqlescape::must_escape_sql_text(
                 "delete from mysql.plan_replayer_task where sql_digest = %? and plan_digest = %?",
                 &[

@@ -44,7 +44,7 @@ fn index() -> IndexInfo {
 }
 
 fn int_handle(value: i64) -> Handle {
-    Handle::Int(tidb_txnkv::IntHandle::new(value))
+    Handle::Int(tidb_kv::IntHandle::new(value))
 }
 
 fn reporter<'a>(

@@ -125,7 +125,7 @@ pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
 }
 /// Go `importClientFactory`, over the connected store's PD client and runtime.
 pub struct RemoteImportClient<S: tikv_client::PdClient> {
-    store: tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: tidb_kv::driver::tikv_store::TikvStore<S>,
     security: tidb_pd_client::ClusterSecurity,
     support_multi_ingest: std::sync::OnceLock<bool>,
     clients:
@@ -134,7 +134,7 @@ pub struct RemoteImportClient<S: tikv_client::PdClient> {
 impl<S: tikv_client::PdClient> RemoteImportClient<S> {
     /// Go `newImportClientFactory`.
     pub fn new(
-        store: tidb_txnkv::driver::tikv_store::TikvStore<S>,
+        store: tidb_kv::driver::tikv_store::TikvStore<S>,
         security: tidb_pd_client::ClusterSecurity,
     ) -> Self {
         Self {

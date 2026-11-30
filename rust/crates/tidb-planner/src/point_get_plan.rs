@@ -1176,7 +1176,7 @@ pub fn try_batch_point_get_stmt(
                                 "common handle encode failed: {e:?}"
                             )))
                         })?;
-                    let handle = tidb_txnkv::CommonHandle::new(encoded).map_err(|e| {
+                    let handle = tidb_kv::CommonHandle::new(encoded).map_err(|e| {
                         DriverError::from(tidb_util::misc::syntax_error(format!(
                             "common handle build failed: {e:?}"
                         )))

@@ -68,7 +68,7 @@
 use std::borrow::Cow;
 
 use tidb_datatype::Datum;
-use tidb_txnkv::Handle;
+use tidb_kv::Handle;
 use tidb_fastrand as fastrand;
 
 use crate::cmsketch::hash_bytes;

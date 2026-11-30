@@ -2700,7 +2700,7 @@ impl PhysicalExchangeSender {
 
 /// Go `*kv.MPPTask` as the fragments hold it: a task whose `Meta` is any
 /// `kv.MPPTaskMeta` (a store's task, or the coordinator's address).
-pub type MppTask = std::sync::Arc<tidb_txnkv::MppTask<std::sync::Arc<dyn tidb_txnkv::MppTaskLocation>>>;
+pub type MppTask = std::sync::Arc<tidb_kv::MppTask<std::sync::Arc<dyn tidb_kv::MppTaskLocation>>>;
 
 /// Go `physicalop.PhysicalExchangeReceiver` (`physical_exchange_receiver.go`):
 /// the passive side of an MPP exchange. Its sender is the sole physical child;
@@ -2876,7 +2876,7 @@ impl PhysicalTableReader {
     /// prefixes the pushed-down explain id with the session's
     /// `ChooseMppVersion()`, `mpp_version`.
     #[must_use]
-    pub fn explain_info(&self, ignore_suffix: bool, mpp_version: tidb_txnkv::MppVersion) -> String {
+    pub fn explain_info(&self, ignore_suffix: bool, mpp_version: tidb_kv::MppVersion) -> String {
         let data = format!(
             "data:{}",
             self.table_plan_explain(ignore_suffix).unwrap_or_default()

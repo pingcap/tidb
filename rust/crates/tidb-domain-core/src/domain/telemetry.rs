@@ -54,7 +54,7 @@ impl tidb_telemetry::Session for TelemetrySession {
     }
 
     fn exec_restricted_sql(&self, sql: &str) -> Result<Vec<Vec<Datum>>, String> {
-        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_TXN_TELEMETRY, sql, &[]))
+        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_TELEMETRY, sql, &[]))
     }
 
     fn refresh_txn_ctx(&mut self) -> Result<(), String> {
@@ -62,7 +62,7 @@ impl tidb_telemetry::Session for TelemetrySession {
         // `sessiontxn.NewTxn` (pessimistic for an internal session).
         self.with_context(|context| {
             context.commit_txn()?;
-            context.new_txn(tidb_txnkv::INTERNAL_TXN_TELEMETRY, true)
+            context.new_txn(tidb_kv::INTERNAL_TXN_TELEMETRY, true)
         })
     }
 

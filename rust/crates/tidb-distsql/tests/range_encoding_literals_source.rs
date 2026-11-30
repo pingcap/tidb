@@ -26,12 +26,12 @@
 
 use tidb_ranger::types::Range;
 use tidb_distsql::{index_ranges_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, RequestBuilder, RequestEnvelope};
-use tidb_txnkv::Priority;
-use tidb_txnkv::RequestType;
-use tidb_txnkv::ReplicaReadType;
+use tidb_kv::Priority;
+use tidb_kv::RequestType;
+use tidb_kv::ReplicaReadType;
 use tidb_paging::MIN_PAGING_SIZE;
 use tidb_paging::MIN_ALLOWED_MAX_PAGING_SIZE;
-use tidb_txnkv::IsolationLevel;
+use tidb_kv::IsolationLevel;
 
 fn datum(value: i64) -> tidb_datatype::Datum {
     tidb_datatype::Datum::Int(value)

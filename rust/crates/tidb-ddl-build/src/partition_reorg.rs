@@ -20,7 +20,7 @@
 
 use tidb_datatype::Datum;
 use tidb_table::tables::{TableCommon, KvTableError, RowDecodeContext, TableHandle};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use crate::backfilling::ReorgBatch;
 

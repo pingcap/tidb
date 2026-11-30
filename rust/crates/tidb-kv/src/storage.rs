@@ -622,7 +622,7 @@ impl StorageIterator for MaterializedStorageIterator {
     }
 }
 
-/// The in-process backend: a `tidb-txnkv` [`MemStorage`] behind
+/// The in-process backend: a `tidb-kv` [`MemStorage`] behind
 /// [`TableStorage`].
 ///
 /// NOT MODELLED (documented): MVCC versions, timestamps, locks, regions and

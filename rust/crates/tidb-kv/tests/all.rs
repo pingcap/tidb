@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! All topology-independent `tidb-txnkv` integration tests in one process.
+//! All topology-independent `tidb-kv` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
 

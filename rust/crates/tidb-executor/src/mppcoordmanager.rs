@@ -24,7 +24,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_proto::mpp::{Error as MppError, ReportTaskStatusRequest, ReportTaskStatusResponse};
-use tidb_txnkv::MppQueryId;
+use tidb_kv::MppQueryId;
 
 /// Go `InstanceMPPCoordinatorManager`: the global MPP coordinator manager.
 pub static INSTANCE_MPP_COORDINATOR_MANAGER: LazyLock<MppCoordinatorManager> =

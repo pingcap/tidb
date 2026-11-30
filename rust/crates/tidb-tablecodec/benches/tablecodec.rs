@@ -26,7 +26,7 @@ use tidb_tablecodec::{
     decode_handle_in_index_value, encode_handle_in_unique_index_value, encode_table_value,
     is_record_key, COMMON_HANDLE_FLAG, INDEX_VERSION_FLAG,
 };
-use tidb_txnkv::{IntHandle, Key};
+use tidb_kv::{IntHandle, Key};
 
 const ITERATIONS: usize = 10_000;
 

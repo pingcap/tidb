@@ -17,7 +17,7 @@
 
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_location::RegionTaskLocation;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 
 fn kr(start: &str, end: &str) -> KeyRange {
     KeyRange {

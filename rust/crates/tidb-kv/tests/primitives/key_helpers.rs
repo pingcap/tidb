@@ -20,7 +20,7 @@
 
 use std::cmp::Ordering;
 
-use tidb_txnkv::{Key, KeyRange};
+use tidb_kv::{Key, KeyRange};
 
 #[test]
 fn key_helpers_preserve_bytes_and_order() {

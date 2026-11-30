@@ -39,7 +39,7 @@ fn retryable_storage_errors_keep_their_transaction_identity() {
         kv_write_error(retryable()),
     ] {
         assert!(
-            error.equal(&tidb_txnkv::tikv_errors::ERR_REGION_UNAVAILABLE),
+            error.equal(&tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE),
             "retryable storage failure lost its transaction identity"
         );
     }

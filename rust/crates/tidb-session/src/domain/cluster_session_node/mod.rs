@@ -195,7 +195,7 @@ use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer
 use tidb_planner::transaction_control::{
     classify_transaction_control, classify_transaction_control_stmt, TransactionControl,
 };
-use tidb_txnkv::transaction::SchemaLeaseChecker;
+use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_stats_handle_cache::StatsTableRowCache;
 
@@ -679,7 +679,7 @@ impl CommitHooks for NodeCommitHooks {
             .catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let redaction = tidb_txnkv::driver::transaction_error::Redaction::current();
+        let redaction = tidb_kv::driver::transaction_error::Redaction::current();
         transactions::try_replace_write_conflict_error(error, redaction, |table_id| {
             catalog
                 .table_names_by_id(table_id)
@@ -2954,7 +2954,7 @@ impl crate::stored_state_service::AccountService for ClusterAccountService {
             .open_system_session()
             .map_err(sql_query_error_to_driver)?;
         // Go's privilege SQL runs under `kv.InternalTxnPrivilege`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_PRIVILEGE);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_PRIVILEGE);
         Ok(Box::new(AccountSystemSession(session)))
     }
 
@@ -3547,7 +3547,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
             .map_err(sql_query_error_to_driver)?;
         // Go `AlterDDLJobExec.Open` releases its system session under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_DDL);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
         let sess = crate::ddl_session_pool::ddl_session(session, domain.global_vars.clone());
         tidb_executor::operate_ddl_jobs::process_alter_ddl_job_config(
             &sess,
@@ -3571,7 +3571,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
             .map_err(sql_query_error_to_driver)?;
         // Go `CommandDDLJobsExec`'s system session runs under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_DDL);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
         let sess = crate::ddl_session_pool::ddl_session(session, domain.global_vars.clone());
         let process: job_control::JobCommand = match kind {
             tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,

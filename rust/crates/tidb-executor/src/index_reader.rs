@@ -71,7 +71,7 @@ pub struct IndexReaderExecutor {
     meta: ExecutorMeta,
     ctx: crate::StmtContext,
     /// Go `dctx.Client`.
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     /// Go `plans` (`v.IndexPlans`), the index scan first.
     index_plan: PhysicalPlan,
     /// Go `getPhysicalPlanIDs(e.plans)`.
@@ -93,7 +93,7 @@ pub struct IndexReaderExecutor {
     range_rebuild: Option<crate::access_path::RangeRebuilder>,
     /// Go `open(ctx, kvRanges)`'s key ranges, which its caller built
     /// (`buildIndexReaderForIndexJoin`).
-    fixed_kv_ranges: Option<Vec<tidb_txnkv::KeyRange>>,
+    fixed_kv_ranges: Option<Vec<tidb_kv::KeyRange>>,
     keep_order: bool,
     desc: bool,
     /// Go `byItems`.
@@ -115,7 +115,7 @@ pub struct IndexReaderExecutor {
     /// Go `partRangeMap`: an index join task's ranges of each partition.
     part_range_map: Option<std::collections::HashMap<i64, Vec<tidb_ranger::types::Range>>>,
     /// Go `kvRanges`.
-    kv_ranges: Vec<tidb_txnkv::KeyRange>,
+    kv_ranges: Vec<tidb_kv::KeyRange>,
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's entries over (`setDummy`).
     dummy: bool,
@@ -286,7 +286,7 @@ impl IndexReaderExecutor {
     ///
     /// # Errors
     /// As [`Executor::open`].
-    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_txnkv::KeyRange>) -> Result<(), ExecError> {
+    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_kv::KeyRange>) -> Result<(), ExecError> {
         self.fixed_kv_ranges = Some(kv_ranges);
         self.open()
     }
@@ -297,7 +297,7 @@ impl IndexReaderExecutor {
     }
 
     /// Go `kvRanges` and `outputColumns`' indices (`buildMemIndexReader`).
-    pub(crate) fn kv_ranges_and_output_offsets(&self) -> (&[tidb_txnkv::KeyRange], &[u32]) {
+    pub(crate) fn kv_ranges_and_output_offsets(&self) -> (&[tidb_kv::KeyRange], &[u32]) {
         (&self.kv_ranges, &self.output_offsets)
     }
 
@@ -316,7 +316,7 @@ impl IndexReaderExecutor {
     /// the key ranges an index join's caller built.
     fn build_kv_ranges(
         &self,
-    ) -> Result<(Vec<tidb_txnkv::KeyRange>, Option<Vec<tidb_ranger::types::Range>>), ExecError> {
+    ) -> Result<(Vec<tidb_kv::KeyRange>, Option<Vec<tidb_ranger::types::Range>>), ExecError> {
         if let Some(fixed) = &self.fixed_kv_ranges {
             return Ok((fixed.clone(), None));
         }
@@ -407,7 +407,7 @@ impl IndexReaderExecutor {
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
         dag: crate::cop_reader::TableReadDag<'_>,
-        kv_ranges: Vec<tidb_txnkv::KeyRange>,
+        kv_ranges: Vec<tidb_kv::KeyRange>,
     ) -> Result<SelectResponseIter, ExecError> {
         crate::cop_reader::open_table_read(
             self.client.as_ref(),
@@ -415,7 +415,7 @@ impl IndexReaderExecutor {
             crate::cop_reader::TableRead {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 dag,
-                key_ranges: tidb_txnkv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into(),
+                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into(),
                 partition_id_and_ranges: Vec::new(),
                 batch_cop: false,
                 schema_version: 0,

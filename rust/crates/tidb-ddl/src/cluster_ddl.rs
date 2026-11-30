@@ -63,7 +63,7 @@ use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_model::{get_job_ver_in_use, AddCheckConstraintArgs, CheckConstraintArgs, GoField, GoShared, GoSharedPointerSlice, HistoryInfo, Job, JobArgsValue, JobState, TraceInfo};
 use tidb_goruntime::go_runtime::GoSharedSlice;
-use tidb_txnkv::transaction::BufferMutation;
+use tidb_kv::transaction::BufferMutation;
 
 use crate::job_txn::{job_meta_error, JobMeta, JobTxn};
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
@@ -2541,7 +2541,7 @@ pub struct DdlJobSchemaState {
     /// The statement kv context of the step's transaction, which Go's
     /// `prepareTxn` tags with the job's SQL (`kv.ResourceGroupTagger`).
     /// `None` for a run without a transaction of its own.
-    pub step_kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    pub step_kv_context: Option<tidb_kv::StatementKvContextCell>,
     /// Go `jobContext.infoCache`: the schema a step reads beside its job's
     /// own schemas, which it reads from meta (`jobCtx.metaMut`). `None` reads
     /// the whole schema from the snapshot.
@@ -3161,7 +3161,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         // Go `prepareTxn`: `setDDLSourceForDiagnosis`, then the
         // transaction's `kv.RequestSourceType` and `kv.ResourceGroupTagger`.
         let source_type = crate::job_ctx::set_ddl_source_for_diagnosis(active.job.id, active.job.type_);
-        step_kv_context.publish(tidb_txnkv::StatementKvContext {
+        step_kv_context.publish(tidb_kv::StatementKvContext {
             resource_group_tagger: crate::job_ctx::get_resource_group_tagger_for_top_sql(active.job.id),
             request_source_type: Some(source_type),
             resource_group_name: Some(crate::job_ctx::job_resource_group_name(
@@ -3173,7 +3173,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                     .map(|meta| meta.read().resource_group_name.to_utf8_lossy_go())
                     .as_deref(),
             )),
-            ..tidb_txnkv::StatementKvContext::default()
+            ..tidb_kv::StatementKvContext::default()
         });
     }
     if matches!(

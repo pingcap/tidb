@@ -39,7 +39,7 @@ use tidb_tablecodec::{
     index_kv_is_unique, IndexColumn as CodecIndexColumn, IndexInfo as CodecIndexInfo,
     IndexValueHandle, TableColumn as CodecTableColumn, TableIndexError, TableInfo as CodecTableInfo,
 };
-use tidb_txnkv::{AssertionOp, CommonHandle, Key};
+use tidb_kv::{AssertionOp, CommonHandle, Key};
 
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_kv::storage::{StorageError, TableStorage};
@@ -114,8 +114,8 @@ impl UniquePointRead {
 pub(crate) fn deferred_check_flags(
     presume: bool,
     check_in_prewrite: bool,
-) -> &'static [tidb_txnkv::FlagsOp] {
-    use tidb_txnkv::FlagsOp;
+) -> &'static [tidb_kv::FlagsOp] {
+    use tidb_kv::FlagsOp;
     match (presume, check_in_prewrite) {
         (false, _) => &[],
         (true, false) => &[FlagsOp::SetPresumeKeyNotExists],
@@ -210,11 +210,11 @@ impl TableCommon {
         old_key: &[u8],
         new_key: Vec<u8>,
     ) -> Result<(), KvTableError> {
-        let old_key = tidb_txnkv::Key::from_bytes(old_key.to_vec());
+        let old_key = tidb_kv::Key::from_bytes(old_key.to_vec());
         let value = store.get(&old_key).map_err(KvTableError::from)?;
         store.delete(old_key).map_err(KvTableError::from)?;
         store
-            .set(tidb_txnkv::Key::from_bytes(new_key), value)
+            .set(tidb_kv::Key::from_bytes(new_key), value)
             .map_err(KvTableError::from)
     }
 
@@ -338,8 +338,8 @@ impl TableCommon {
         left: &[u8],
         right: &[u8],
     ) -> Result<(), KvTableError> {
-        let left_key = tidb_txnkv::Key::from_bytes(left.to_vec());
-        let right_key = tidb_txnkv::Key::from_bytes(right.to_vec());
+        let left_key = tidb_kv::Key::from_bytes(left.to_vec());
+        let right_key = tidb_kv::Key::from_bytes(right.to_vec());
         let left_value = store.get(&left_key).map_err(KvTableError::from)?;
         let right_value = store.get(&right_key).map_err(KvTableError::from)?;
         store
@@ -670,15 +670,15 @@ impl TableCommon {
         prefixes_applied: bool,
     ) -> Result<(Vec<u8>, bool), KvTableError> {
         let info = index.read();
-        let handle = handle.map(|handle| -> Result<tidb_txnkv::Handle, KvTableError> {
+        let handle = handle.map(|handle| -> Result<tidb_kv::Handle, KvTableError> {
             let handle = match handle {
-                TableHandle::Int(value) => tidb_txnkv::IntHandle::new(*value).into(),
-                TableHandle::Common(bytes) => tidb_txnkv::CommonHandle::new(bytes.clone())
+                TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
+                TableHandle::Common(bytes) => tidb_kv::CommonHandle::new(bytes.clone())
                     .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
                     .into(),
             };
             if info.global && info.global_index_version >= 1 {
-                return Ok(tidb_txnkv::PartitionHandle::new(physical_id, Some(handle)).into());
+                return Ok(tidb_kv::PartitionHandle::new(physical_id, Some(handle)).into());
             }
             Ok(handle)
         }).transpose()?;
@@ -1153,7 +1153,7 @@ impl TableCommon {
                     let old_partition = match decode_handle_in_index_value(&existing)
                         .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
                     {
-                        Some(tidb_txnkv::Handle::Partition(partition)) => Some(partition.partition_id()),
+                        Some(tidb_kv::Handle::Partition(partition)) => Some(partition.partition_id()),
                         _ => None,
                     };
                     if !old_partition.is_some_and(|pid| ignored.contains(&pid)) {
@@ -1756,14 +1756,14 @@ fn trailing_spaces(value: &Datum) -> usize {
 /// A distinct entry keeps the handle in its value; a non-distinct entry keeps
 /// it appended to its key, which is the same split Go's index reader makes.
 /// The partition a global index entry's value records for its row.
-fn global_partition_id(handle: &tidb_txnkv::Handle) -> Option<i64> {
+fn global_partition_id(handle: &tidb_kv::Handle) -> Option<i64> {
     match handle {
-        tidb_txnkv::Handle::Partition(partition) => Some(partition.partition_id()),
+        tidb_kv::Handle::Partition(partition) => Some(partition.partition_id()),
         _ => None,
     }
 }
 
-pub fn convert_handle(handle: &tidb_txnkv::Handle) -> TableHandle {
+pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {
     match handle.int_value() {
         Some(value) => TableHandle::Int(value),
         None => TableHandle::Common(handle.clone().encoded()),
@@ -1800,7 +1800,7 @@ pub fn index_entry_handle(
     // is where the reader takes the row's partition from.
     let mut handle = tidb_tablecodec::decode_handle_in_index_key(rest)
         .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
-    while let tidb_txnkv::Handle::Partition(partition) = handle {
+    while let tidb_kv::Handle::Partition(partition) = handle {
         handle = partition.inner().clone();
     }
     match handle.int_value() {
@@ -1835,7 +1835,7 @@ fn duplicate_value_text_parts(values: impl Iterator<Item = impl Borrow<Datum>>) 
 #[must_use]
 pub fn index_key_bounds(table_id: i64, index_id: i64) -> (Vec<u8>, Vec<u8>) {
     let low = tidb_tablecodec::table_key::encode_index_seek_key(table_id, index_id, &[]);
-    let high = tidb_txnkv::Key::from_bytes(low.clone())
+    let high = tidb_kv::Key::from_bytes(low.clone())
         .prefix_next()
         .as_bytes()
         .to_vec();

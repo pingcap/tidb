@@ -20,7 +20,7 @@ fn test_v2_basic_domain_loader() {
     assert!(old.schema_commit_ts() > 0);
     assert!(old.schema_commit_ts() <= old.schema_ts());
     assert!(
-        tidb_txnkv::kv_storage::Storage::oldest_schema_version(&stack.opener)
+        tidb_kv::kv_storage::Storage::oldest_schema_version(&stack.opener)
             .unwrap()
             .is_some()
     );

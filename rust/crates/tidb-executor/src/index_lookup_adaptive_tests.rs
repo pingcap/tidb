@@ -29,7 +29,7 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::PushedDownLimit;
-use tidb_txnkv::{Handle, IntHandle};
+use tidb_kv::{Handle, IntHandle};
 
 use super::{IndexWorker, LookupTask, Shared, TaskDone};
 
@@ -37,8 +37,8 @@ use super::{IndexWorker, LookupTask, Shared, TaskDone};
 #[derive(Debug)]
 struct NoClient;
 
-impl tidb_txnkv::Client for NoClient {
-    fn send(&self, _request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+impl tidb_kv::Client for NoClient {
+    fn send(&self, _request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         unreachable!("an extraction test sends no request")
     }
 

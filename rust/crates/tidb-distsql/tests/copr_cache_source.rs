@@ -26,7 +26,7 @@ use tidb_copr::copr_cache::CoprCacheResponseContext;
 use tidb_copr::copr_cache::CoprCacheResponseOutcome;
 use tidb_copr::copr_cache::CoprCacheValue;
 use tidb_copr::coprocessor_request::CoprocessorRequestEnvelope;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 
 const MILLISECOND: i64 = 1_000_000;

@@ -283,7 +283,7 @@ pub struct QueryResult<'a> {
 /// this result after execution.
 pub struct CursorMaterializationAuthority {
     pub current_tso: Option<tidb_exprctx::CurrentTso>,
-    pub start_ts_guard: Option<Arc<tidb_txnkv::StartTsGuard>>,
+    pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
     pub field_types: Vec<tidb_datatype::FieldType>,
     pub init_chunk_size: usize,
     pub max_chunk_size: usize,

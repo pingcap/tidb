@@ -82,7 +82,7 @@ pub struct ClusterStack {
     /// the resource-group controller, while nothing still writes under them.
     pub leases: Vec<Box<dyn std::any::Any>>,
     resource_groups: Option<(
-        tidb_txnkv::driver::tikv_store::TikvStore,
+        tidb_kv::driver::tikv_store::TikvStore,
         Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
     )>,
 }
@@ -108,13 +108,13 @@ pub fn cluster_session_stack(
 ) -> Result<(ClusterStack, ProductionReadProcessAuthority), RunConfiguredNodeError> {
     // Go `tikv.NewKVStore` in `driver.TiKVDriver.Open`: the node's one
     // client-rust store, which loads the txn safe point before serving.
-    let mut store_config = tidb_txnkv::driver::tikv_store::cluster_security(&config.cluster_security);
+    let mut store_config = tidb_kv::driver::tikv_store::cluster_security(&config.cluster_security);
     // Go `TiKVDriver.OpenWithOptions`: an empty name selects API V1; a
     // nonempty name resolves PD metadata and selects the API V2 codec.
     if !config.global_config.keyspace_name.is_empty() {
         store_config = store_config.with_keyspace(&config.global_config.keyspace_name);
     }
-    let tikv_store = tidb_txnkv::driver::tikv_store::TikvStore::connect(
+    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::connect(
         config.pd_endpoints.clone(),
         store_config,
     )
@@ -291,7 +291,7 @@ pub fn cluster_session_stack(
         let info_cache = InfoCacheMinTs(Arc::clone(&factory.catalog));
         runner
             .start_min_start_ts_reporter(move || {
-                let active = tidb_txnkv::ACTIVE_START_TS.snapshot();
+                let active = tidb_kv::ACTIVE_START_TS.snapshot();
                 let pl = tidb_sessmgr::processinfo::SessionManager::show_process_list(&processes);
                 let internal = processes.internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
                 // Go `ReportMinStartTS`: `store.CurrentVersion(kv.GlobalTxnScope)`.
@@ -308,7 +308,7 @@ pub fn cluster_session_stack(
                     version,
                     max_wait,
                     &info_cache,
-                    &tidb_txnkv::GLOBAL_INNER_TXN_START_TS,
+                    &tidb_kv::GLOBAL_INNER_TXN_START_TS,
                 ))
             })
             .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
@@ -486,7 +486,7 @@ impl ClusterDomain {
     /// domain (its DDL breaks its owner campaign loop; the process's owner
     /// manager keeps its session), the resource-group controller, then the
     /// server-ID, server-info and schema-version leases.
-    fn close(self, store: &tidb_txnkv::driver::tikv_store::TikvStore) {
+    fn close(self, store: &tidb_kv::driver::tikv_store::TikvStore) {
         let Self {
             factory,
             server_info_runner,
@@ -834,7 +834,7 @@ fn new_cluster_domain(
     //
     // TiFlash discovery and range lookup retain the node's existing PD and
     // canonical region-cache capabilities (Go MPPClient.ConstructMPPTasks).
-    let mpp_client: Arc<dyn tidb_txnkv::MppClient> = {
+    let mpp_client: Arc<dyn tidb_kv::MppClient> = {
         let catalog = Arc::clone(&catalog);
         Arc::new(build_mpp_client(
             &authority,
@@ -1221,7 +1221,7 @@ impl Drop for OwnerManagerGuard {
 /// endpoints, namespaced by the store's keyspace; `None` without endpoints.
 fn new_etcd_cli(
     config: &NodeConfig,
-    store: &tidb_txnkv::driver::tikv_store::TikvStore,
+    store: &tidb_kv::driver::tikv_store::TikvStore,
 ) -> Result<Option<tidb_pd_client::EtcdClient>, String> {
     if config.pd_endpoints.is_empty() {
         return Ok(None);
@@ -1253,7 +1253,7 @@ pub fn render_skipped(skipped: &[SkippedTable]) -> String {
 /// Go `store.GetPDClient().UpdateOption` for the TSO and follower sysvars.
 struct ProcessPdRegionPolicy(
     Arc<tikv_client::pd_options::Options>,
-    tidb_txnkv::driver::tikv_store::TikvStore,
+    tidb_kv::driver::tikv_store::TikvStore,
 );
 impl std::fmt::Debug for ProcessPdRegionPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1289,7 +1289,7 @@ impl tidb_variable::vars::PdRegionPolicy for ProcessPdRegionPolicy {
 /// PD's `ResourceManagerClient` through the store's PD client, for the
 /// keyspace the store serves.
 struct PdResourceManagerClient {
-    store: tidb_txnkv::driver::tikv_store::TikvStore,
+    store: tidb_kv::driver::tikv_store::TikvStore,
 }
 
 impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient for PdResourceManagerClient {

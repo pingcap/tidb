@@ -426,7 +426,7 @@ impl DataLockWaitsProvider for MockDataLockWaits {
 /// and a valid resource tag yields the lowercase SQL digest.
 #[test]
 fn data_lock_waits_reads_the_storage_provider_with_go_privilege_and_encoding() {
-    let mut tag = tidb_txnkv::ResourceGroupTagBuilder::new(None);
+    let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
     tag.set_sql_digest(&[0xab, 0xcd]);
     let provider = std::sync::Arc::new(MockDataLockWaits(vec![DataLockWait {
         txn: 1,

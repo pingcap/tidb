@@ -83,7 +83,7 @@ impl ResourceGroupProvider for PolicyProvider {
 /// Observe the actual controller's selected RU version, not just a codec getter.
 #[test]
 fn test_resource_groups_controller_keyspace() {
-    use tidb_txnkv::driver::tikv_store::{TikvStore, store_runtime};
+    use tidb_kv::driver::tikv_store::{TikvStore, store_runtime};
     let runtime = store_runtime().unwrap();
     for (name, id, expected_version) in [("", u32::MAX, 1), ("tenant", 42, 2)] {
         let pd = Arc::new(tikv_client::mock::MockPdClient::default());

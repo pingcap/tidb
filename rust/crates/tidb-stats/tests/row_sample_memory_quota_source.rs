@@ -37,7 +37,7 @@ use tidb_stats::row_sample_collector::{
     SamplePolicy, SampledRow, ScannedRow, SlotStats, SlotValue,
 };
 use tidb_stats::FmSketchProto;
-use tidb_txnkv::{Handle, IntHandle};
+use tidb_kv::{Handle, IntHandle};
 
 #[derive(Default)]
 struct WordRng {

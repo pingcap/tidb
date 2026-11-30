@@ -30,9 +30,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_copr::cop_store::NativeCopStore;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
-use tidb_txnkv::{StatementKvContext, StatementKvContextCell, UnaryCallContext, UnaryCancellation};
+use tidb_kv::{StatementKvContext, StatementKvContextCell, UnaryCallContext, UnaryCancellation};
 
 fn unistore_store() -> TikvStore<tidb_unistore::mock::StorePdClient> {
     let (rpc, pd, cluster) = tidb_unistore::mock::new(Vec::new()).unwrap();
@@ -76,7 +76,7 @@ fn transaction_reads_charge_the_statement_exec_details() {
 fn cop_backoffers_built_in_the_statement_ctx_charge_its_backoff() {
     let exec_details = Arc::new(tikv_client::util::ExecDetails::default());
     let kv_context = statement_context(&exec_details).with_txn_start_ts(42);
-    let backoffer = tidb_txnkv::rpc::trace::build_in_ctx(None, kv_context.trace_context(), || {
+    let backoffer = tidb_kv::rpc::trace::build_in_ctx(None, kv_context.trace_context(), || {
         tikv_client::tikv::Backoffer::new(tikv_client::async_util::Cancellation::default(), 20_000)
     });
     assert_eq!(backoffer.txn_start_ts(), Some(42));

@@ -17,7 +17,7 @@
 
 use std::collections::VecDeque;
 
-use tidb_txnkv::{QueryResponseError, QueryResultSubset};
+use tidb_kv::{QueryResponseError, QueryResultSubset};
 
 use crate::StatementMemory;
 

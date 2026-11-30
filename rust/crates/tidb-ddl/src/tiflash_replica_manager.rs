@@ -683,7 +683,7 @@ mod tests {
 
     /// The PD HTTP client over a fake PD at `address` (`host:port`).
     fn pd_http_client(address: &str) -> pd_http::Client {
-        tidb_txnkv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+        tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
             "test",
             &[format!("http://{address}")],
             Vec::new(),

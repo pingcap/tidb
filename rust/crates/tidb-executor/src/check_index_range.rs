@@ -40,7 +40,7 @@ pub(crate) struct CheckIndexRangeExec {
     meta: ExecutorMeta,
     ctx: crate::StmtContext,
     /// Go `dctx.Client`.
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     /// Go `table`.
     table: TableInfo,
     /// Go `index`.
@@ -62,7 +62,7 @@ impl CheckIndexRangeExec {
     pub(crate) fn new(
         meta: ExecutorMeta,
         ctx: crate::StmtContext,
-        client: Arc<dyn tidb_txnkv::Client>,
+        client: Arc<dyn tidb_kv::Client>,
         table: TableInfo,
         index: IndexInfo,
         handle_ranges: Vec<tidb_ast::AdminCheckHandleRange>,
@@ -254,7 +254,7 @@ impl Executor for CheckIndexRangeExec {
             crate::cop_reader::TableRead {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 dag: TableReadDag::Prepared(&dag),
-                key_ranges: tidb_txnkv::PartitionedKeyRanges::new_non_partitioned(key_ranges).into(),
+                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges).into(),
                 partition_id_and_ranges: Vec::new(),
                 batch_cop: false,
                 schema_version: 0,

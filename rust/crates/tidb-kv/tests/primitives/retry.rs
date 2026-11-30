@@ -18,13 +18,13 @@
 //! therefore claims only its exact capped exponential upper bound; retry
 //! orchestration remains a session/storage responsibility.
 
-use tidb_txnkv::{
+use tidb_kv::{
     retry_backoff_upper_bound_ms, should_retry_after_failure, RETRY_BACKOFF_BASE_MS,
     RETRY_BACKOFF_CAP_MS,
 };
 
 /// Directly translates the bounds asserted by `pkg/kv/txn_test.go:28-37
-/// TestBackOff` while keeping the random sleep outside `tidb-txnkv`.
+/// TestBackOff` while keeping the random sleep outside `tidb-kv`.
 #[test]
 fn test_backoff_upper_bound() {
     assert_eq!(RETRY_BACKOFF_BASE_MS, 1);

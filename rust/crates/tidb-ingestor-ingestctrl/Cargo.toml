@@ -28,7 +28,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-mysql = { path = "../tidb-mysql" }
 flate2.workspace = true
 tikv-client.workspace = true
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-extsort = { path = "../tidb-extsort" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-proto = { path = "../tidb-proto" }

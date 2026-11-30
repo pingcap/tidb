@@ -112,7 +112,7 @@ fn build_compare_materialized_view_select_sql(schema: &str, table: &str, visible
 
 /// Go master `resolveCompareMaterializedViewOutputWriterBatchBytes`.
 fn resolve_compare_materialized_view_output_writer_batch_bytes() -> usize {
-    let limit = (tidb_txnkv::txn_total_size_limit() / 4).min(OUTPUT_WRITER_BATCH_BYTES_CAP);
+    let limit = (tidb_kv::txn_total_size_limit() / 4).min(OUTPUT_WRITER_BATCH_BYTES_CAP);
     usize::try_from(limit).unwrap_or(usize::MAX).max(1)
 }
 

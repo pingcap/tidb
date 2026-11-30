@@ -22,7 +22,7 @@ tidb-pd-client = { path = "../tidb-pd-client" }
 tikv-client.workspace = true
 tonic.workspace = true
 tokio = { workspace = true }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 
 [lints]

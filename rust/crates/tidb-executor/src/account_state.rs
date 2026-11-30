@@ -191,7 +191,7 @@ impl AccountState {
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         let rows = crate::memtable_reader::exec_restricted_sql_over(
             self.restricted_sql.as_deref(),
-            tidb_txnkv::INTERNAL_TXN_PRIVILEGE,
+            tidb_kv::INTERNAL_TXN_PRIVILEGE,
             "SELECT User, Host, JSON_UNQUOTE(JSON_EXTRACT(User_attributes, '$.metadata')) \
              FROM mysql.user",
             &[],

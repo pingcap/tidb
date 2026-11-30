@@ -1714,14 +1714,14 @@ fn test_compare_materialized_view_output_writer_batches_by_txn_size() {
         "create materialized view mv_compare_output_batch (a, mx, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, max(c), count(1) from t_compare_output_batch group by a",
     ]);
     assert!(exec_refresh_internal(&mut root, "delete from mv_compare_output_batch").starts_with("OK"));
-    let original = tidb_txnkv::txn_total_size_limit();
-    tidb_txnkv::set_txn_total_size_limit(1024 * 1024);
+    let original = tidb_kv::txn_total_size_limit();
+    tidb_kv::set_txn_total_size_limit(1024 * 1024);
     let compare = format!(
         "compare materialized view test.mv_compare_output_batch as of timestamp '{}' output into table test.mv_compare_output_batch_diff",
         next_compare_timestamp(&mut root)
     );
     let compared = answer(&mut root, &compare);
-    tidb_txnkv::set_txn_total_size_limit(original);
+    tidb_kv::set_txn_total_size_limit(original);
     assert_eq!(compared.get(..2), Some("OK"), "{compared}");
     assert_eq!(answer(&mut root, "select count(*) from test.mv_compare_output_batch_diff"), r#"RS:[["900"]]"#);
 }
@@ -2502,7 +2502,7 @@ fn refresh_schema_version_scenario(scenario: &'static str) {
             .meta_store
             .get()
             .unwrap()
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_txnkv::INTERNAL_TXN_DDL, false, &mut |txn| {
+            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
                 tidb_meta::transaction::Mutator::new(txn).gen_schema_versions(2)?;
                 Ok(())
             })

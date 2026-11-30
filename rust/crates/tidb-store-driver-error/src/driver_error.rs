@@ -21,7 +21,7 @@ use std::fmt;
 use tidb_errno as tidb;
 use tidb_mysql::errors::{ErrMessage, FormatArg};
 use tidb_terror::{TerrorClass, TerrorCode, TerrorError, ERR_RESULT_UNDETERMINED};
-use tidb_txnkv::{
+use tidb_kv::{
     gen_entry_too_large_err, gen_key_too_large_err, gen_txn_too_large_err,
     gen_write_conflict_in_tidb_err, KvError, ERR_CANNOT_SET_NIL_VALUE, ERR_INVALID_TXN,
     ERR_NOT_EXIST,

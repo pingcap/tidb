@@ -146,7 +146,7 @@ fn statement_hints_use_the_canonical_parse_result() {
     assert_eq!(session.stmt_hints.replica_read, 1);
     assert_eq!(
         session.statement_context(false).replica_read(),
-        tidb_txnkv::ReplicaReadType::Follower,
+        tidb_kv::ReplicaReadType::Follower,
     );
 
     // Statement-local fields are not part of the generation-cached session
@@ -156,7 +156,7 @@ fn statement_hints_use_the_canonical_parse_result() {
     let ctx = session.statement_context(false);
     assert!(ctx.get_enable_index_merge());
     assert!(ctx.allow_in_subq_to_join_and_agg());
-    assert_eq!(ctx.replica_read(), tidb_txnkv::ReplicaReadType::Leader,);
+    assert_eq!(ctx.replica_read(), tidb_kv::ReplicaReadType::Leader,);
     assert_eq!(
         ctx.statement_memory().quota(),
         session
@@ -179,14 +179,14 @@ fn replica_read_sysvar_reaches_statement_snapshot() {
     session.run("SET tidb_replica_read = 'follower'").unwrap();
     assert_eq!(
         session.statement_context(false).replica_read(),
-        tidb_txnkv::ReplicaReadType::Follower,
+        tidb_kv::ReplicaReadType::Follower,
     );
     session
         .run("SET tidb_replica_read = 'leader-and-follower'")
         .unwrap();
     assert_eq!(
         session.statement_context(false).replica_read(),
-        tidb_txnkv::ReplicaReadType::Mixed,
+        tidb_kv::ReplicaReadType::Mixed,
     );
 }
 

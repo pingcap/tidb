@@ -28,12 +28,12 @@ use tidb_tablecodec::table_key::encode_index_seek_key;
 use tidb_codec::encode_key;
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
-use tidb_txnkv::{Handle, Key, ResourceGroupTagBuilder};
+use tidb_kv::{Handle, Key, ResourceGroupTagBuilder};
 
 use crate::{DistSqlContext, IsolationLevel, KvRequestMetadata, PartitionIdAndRanges, ReadRequestBuilder, ReplicaReadType, RequestEnvelope, RequestSource, RequestType, StoreLabel, StoreType, TransportRequest, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY, GLOBAL_REPLICA_SCOPE};
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
-use tidb_txnkv::Priority;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
+use tidb_kv::Priority;
 
 /// Index metadata required by [`build_table_ranges`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -514,7 +514,7 @@ impl RequestBuilder {
     /// Attach Go's request adjuster; it runs after region tasks are built.
     pub fn set_closest_replica_read_adjuster(
         &mut self,
-        adjuster: Option<Arc<dyn tidb_txnkv::CoprocessorRequestAdjuster>>,
+        adjuster: Option<Arc<dyn tidb_kv::CoprocessorRequestAdjuster>>,
     ) -> &mut Self {
         self.request.closest_replica_read_adjuster = adjuster;
         self
@@ -976,10 +976,10 @@ mod tests {
         assert_eq!(data.as_ptr(), address);
         assert_eq!(data.len(), 256 * 1024);
 
-        let bound = request.bind(tidb_txnkv::TransportBinding::new()).unwrap();
+        let bound = request.bind(tidb_kv::TransportBinding::new()).unwrap();
         let analyze = request
             .bind_with_request_source(
-                tidb_txnkv::TransportBinding::new(),
+                tidb_kv::TransportBinding::new(),
                 RequestSource {
                     source_type: "stats".into(),
                     ..Default::default()

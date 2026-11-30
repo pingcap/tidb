@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 #[cfg(test)]
 use tidb_unistore_tikv::kv_handler::KvHandler;
 #[cfg(test)]
@@ -75,8 +75,8 @@ impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
 
     fn send_batch(
         &self,
-        request: &tidb_txnkv::TransportRequest,
-    ) -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        request: &tidb_kv::TransportRequest,
+    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
     }
 }
@@ -86,7 +86,7 @@ mod transaction_buffer_tests {
     use super::*;
     use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-    use tidb_txnkv::{transaction::BufferMutation, AssertionOp, Key, UnaryCallContext};
+    use tidb_kv::{transaction::BufferMutation, AssertionOp, Key, UnaryCallContext};
 
     /// Go `mockstore`'s `tikv.NewKVStore` over unistore: the embedded node's
     /// store loads its txn safe point from the mock PD (nothing GCed yet, so
@@ -111,7 +111,7 @@ mod transaction_buffer_tests {
         assert_eq!(visibility(500), Ok(()));
         assert_eq!(
             visibility(499),
-            Err(tidb_txnkv::VisibilityError::TxnAbortedByGc {
+            Err(tidb_kv::VisibilityError::TxnAbortedByGc {
                 txn_start_ts: 499,
                 txn_safe_point: 500,
             })
@@ -165,7 +165,7 @@ mod transaction_buffer_tests {
 
     #[test]
     fn bound_session_commit_checks_tables_from_appended_mutations() {
-        use tidb_txnkv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
+        use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
         #[derive(Default)]
         struct CheckedTables(std::sync::Mutex<Vec<Vec<i64>>>);
         impl SchemaLeaseChecker for CheckedTables {
@@ -682,7 +682,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     );
     // Go mockstore's `GetMPPClient`: copr's `MPPClient` over the embedded
     // store's RPC client.
-    let mpp_client: Arc<dyn tidb_txnkv::MppClient> = {
+    let mpp_client: Arc<dyn tidb_kv::MppClient> = {
         let catalog = Arc::clone(&catalog);
         Arc::new(tidb_copr::mpp_client::MPPClient::new(
             (*tikv_store).clone(),
@@ -710,7 +710,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         Some(&format!("embedded-authority-{}", opener.authority_id())),
         crate::domain::cluster_session_node::STATS_OWNER_KEY,
     ));
-    let kv_client: Arc<dyn tidb_txnkv::Client> = Arc::new(
+    let kv_client: Arc<dyn tidb_kv::Client> = Arc::new(
         tidb_copr::cop_client::CopClient::new(transport_factory),
     );
     let binding_owner_id = server_info.get_local_server_info().static_info.id.clone();
@@ -960,7 +960,7 @@ mod meta_txn_tests {
     use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
     use tidb_meta::transaction::Mutator;
     use tidb_structure::transaction::RawTransaction;
-    use tidb_txnkv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
+    use tidb_kv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
 
     /// The embedded stack: the PD oracle and the opener over the store.
     struct Stack {

@@ -1696,7 +1696,7 @@ fn test_with_new_txn_rollback_on_canceled_ctx() {
 
     let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_dxf_storage::with_internal_source_type(
         &tidb_gocontext::Context::background(),
-        tidb_txnkv::INTERNAL_DIST_TASK,
+        tidb_kv::INTERNAL_DIST_TASK,
     ));
     let err = gm.with_new_txn(&ctx, &mut |se| {
         let cancel = cancel.clone();
@@ -1716,7 +1716,7 @@ fn test_with_new_txn_rollback_on_canceled_ctx() {
 
     let verify_ctx = tidb_dxf_storage::with_internal_source_type(
         &tidb_gocontext::Context::background(),
-        tidb_txnkv::INTERNAL_DIST_TASK,
+        tidb_kv::INTERNAL_DIST_TASK,
     );
     gm.with_new_txn(&verify_ctx, &mut |se| tidb_dxf_storage::exec_sql(&verify_ctx, se, "select 1", &[]).map(drop))
         .unwrap();
@@ -2318,12 +2318,12 @@ fn test_get_schedule_tune_factors() {
         tune_factors: schstatus::TuneFactors { amplify_factor: 1.5 },
     };
     let store = stack.factory.meta_store.get().unwrap();
-    store.run_in_new_txn(&ctx, tidb_txnkv::INTERNAL_DIST_TASK, true, &mut |txn| {
+    store.run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
         tidb_meta::transaction::Mutator::new(txn).set_dxf_schedule_tune_factors(keyspace, &factors)
     }).unwrap();
     assert_eq!(tidb_dxf_handle::get_schedule_tune_factors(&ctx, keyspace).unwrap(), factors.tune_factors);
     factors.ttl_info.expire_time = (chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset();
-    store.run_in_new_txn(&ctx, tidb_txnkv::INTERNAL_DIST_TASK, true, &mut |txn| {
+    store.run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
         tidb_meta::transaction::Mutator::new(txn).set_dxf_schedule_tune_factors(keyspace, &factors)
     }).unwrap();
     assert_eq!(tidb_dxf_handle::get_schedule_tune_factors(&ctx, keyspace).unwrap(), schstatus::get_default_tune_factors());

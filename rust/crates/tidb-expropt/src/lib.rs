@@ -42,7 +42,7 @@
 //!   method every reader in this package calls. The crate-local `exprctx`
 //!   module is still a seed without the umbrella interfaces.
 //! - `// boundary:` Go `pkg/kv.Storage` — modeled as the opaque [`KvStorage`]
-//!   marker trait. The ported storage client (`tidb-txnkv`) is an async,
+//!   marker trait. The ported storage client (`tidb-kv`) is an async,
 //!   tonic/tokio-backed stack, and depending on it from this expression crate
 //!   would invert the workspace layering; expropt only stores the value and
 //!   hands it back.

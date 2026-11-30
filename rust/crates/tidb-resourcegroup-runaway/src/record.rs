@@ -462,7 +462,7 @@ impl Manager {
 fn others_ctx() -> tikv_client::trace::TraceContext {
     tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_OTHERS,
+        tidb_kv::INTERNAL_TXN_OTHERS,
     )
 }
 

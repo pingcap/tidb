@@ -144,7 +144,7 @@ impl TableRegionSampler {
         let mut ranges = Vec::with_capacity(self.physical_ids.len());
         for (table, physical_id) in self.physical_ids.iter().enumerate() {
             let start = tidb_tablecodec::table_key::gen_table_record_prefix(*physical_id);
-            let end = tidb_txnkv::Key::from_bytes(start.clone()).prefix_next();
+            let end = tidb_kv::Key::from_bytes(start.clone()).prefix_next();
             ranges.extend(
                 split_into_multi_ranges(&*self.region_store, &start, end.as_bytes())?
                     .into_iter()

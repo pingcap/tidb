@@ -70,6 +70,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
     `classify_cause` handled commits).
   - Crates whose modules cite more than one Go package.
   Output: a ranked register; the daily review task reads it.
+- [x] B2.1 (42a869eaede) Direction reversed after a dependency check:
+  `tidb-kv`'s dependencies never reach `tidb-txnkv`, so `tidb-kv`'s 13
+  modules folded into `tidb-txnkv` (no cycle); moving the other way would
+  have made one.
+- [x] B2.2 (2026-11-30) The merged crate is `tidb-kv` (Go `pkg/kv`); the old
+  name is gone from manifests, sources, scripts and `gate.sh`.
+- [ ] B2.3 Store-driver modules out of `tidb-kv`: `driver/tikv_store`,
+  `gc_state`, `tikv_errors` to the store-driver crates; the Rust facade
+  (`transaction/*`) stays until R2 deletes it. Original B2 scope:
 - [ ] B2 One crate for Go `pkg/kv` (`tidb-kv`): move `tidb-txnkv`'s
   `pkg/kv` modules (`key`, `key_flags`, `kv_request`, `kv_response`,
   `kv_storage`, `option`, `mpp`, `handle`, `checker`, `cache_db`, `iteration`,

@@ -28,7 +28,7 @@ impl TestSessionManager {
     }
 }
 impl Runtime<C> for TestSessionManager {
-    fn store(&self) -> std::sync::Arc<dyn tidb_txnkv::kv_storage::Storage> {
+    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
         panic!("unexpected Go mock Store call")
     }
     fn alter_table_mode(

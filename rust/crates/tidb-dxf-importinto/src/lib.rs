@@ -103,7 +103,7 @@ pub trait ImportStore: Send + Sync {
     }
     /// Go `kv.Storage`'s `Begin` and `GetSnapshot`, which the conflict
     /// steps read and delete rows through. `None` for a store without TiKV.
-    fn kv_storage(&self) -> Option<Arc<dyn tidb_txnkv::kv_storage::Storage>> {
+    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
         None
     }
 }

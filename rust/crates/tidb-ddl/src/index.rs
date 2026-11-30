@@ -210,7 +210,7 @@ pub fn modify_task_param_loop(
 /// `information_schema.tables`, else [`estimate_row_size_from_region`]; 0
 /// (logged) when neither answers.
 pub fn estimate_table_row_size<S: tikv_client::PdClient>(
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     exec: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     table_id: i64,
 ) -> i64 {
@@ -251,7 +251,7 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
 /// Go `estimateRowSizeFromRegion`: PD's approximate size per key of the
 /// table's second record region (the first and last may hold neighbours).
 fn estimate_row_size_from_region<S: tikv_client::PdClient>(
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     table_id: i64,
 ) -> Result<i64, String> {
     let pd_cli = store

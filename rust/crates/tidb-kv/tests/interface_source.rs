@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tidb_txnkv::*;
+use tidb_kv::*;
 use tidb_tiflash::ReplicaRead;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -449,12 +449,12 @@ impl Response for MockResponse {
 struct MockClient;
 
 impl Client for MockClient {
-    fn send(&self, _: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+    fn send(&self, _: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         Ok(Box::new(MockResponse))
     })()
-        .unwrap_or_else(|error| tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(error)))
+        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
     }
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
         RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
@@ -465,7 +465,7 @@ impl Client for MockClient {
 struct MockMppClient;
 
 impl MppClient for MockMppClient {
-    fn cancel_mpp_tasks(&self, _: tidb_txnkv::CancelMppTasksParam) {}
+    fn cancel_mpp_tasks(&self, _: tidb_kv::CancelMppTasksParam) {}
 
     fn get_mpp_store_count(&self) -> Result<usize, String> {
         Ok(0)
@@ -489,9 +489,9 @@ impl MppClient for MockMppClient {
         _: &tidb_proto::mpp::TaskMeta,
         _: &[u8],
         _: &StatementKvContext,
-        _: &tidb_txnkv::RpcInterceptorOption,
+        _: &tidb_kv::RpcInterceptorOption,
         _: &mut tikv_client::tikv::Backoffer,
-    ) -> Result<tidb_proto::mpp::DispatchTaskResponse, tidb_txnkv::MppRpcError> {
+    ) -> Result<tidb_proto::mpp::DispatchTaskResponse, tidb_kv::MppRpcError> {
         Ok(tidb_proto::mpp::DispatchTaskResponse::default())
     }
     fn establish_mpp_conns(
@@ -501,10 +501,10 @@ impl MppClient for MockMppClient {
         _: &tidb_proto::mpp::TaskMeta,
         _: &tidb_proto::mpp::TaskMeta,
         _: &StatementKvContext,
-        _: &tidb_txnkv::RpcInterceptorOption,
+        _: &tidb_kv::RpcInterceptorOption,
         _: &mut tikv_client::tikv::Backoffer,
-    ) -> Result<Box<dyn MppStreamResponse>, tidb_txnkv::MppRpcError> {
-        Err(tidb_txnkv::MppRpcError {
+    ) -> Result<Box<dyn MppStreamResponse>, tidb_kv::MppRpcError> {
+        Err(tidb_kv::MppRpcError {
             retry: false,
             err: MppError::Other("no store".to_owned()),
         })

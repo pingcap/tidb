@@ -347,7 +347,7 @@ use tidb_table::table_from_meta::kv_index;
     use tidb_model::db::DBInfo;
     use tidb_model::index::{IndexColumn, IndexInfo};
     use tidb_table::table_from_meta::LocalTableAutoIds;
-    use tidb_txnkv::Key;
+    use tidb_kv::Key;
 
     /// A snapshot with fixed contents: the cluster as this test's statements
     /// see it. Nothing a statement writes may appear in here, because a staged
@@ -977,7 +977,7 @@ use tidb_table::table_from_meta::kv_index;
             let key = |id: i64, physical: i64| {
                 tidb_tablecodec::table_key::encode_row_key(
                     physical,
-                    &tidb_txnkv::Handle::from(tidb_txnkv::IntHandle::new(id)).encoded(),
+                    &tidb_kv::Handle::from(tidb_kv::IntHandle::new(id)).encoded(),
                 )
             };
             assert!(
@@ -1250,15 +1250,15 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
             .transactions
             .open_snapshot_at(ts, "default")
             .map_err(ClusterCatalogError::Snapshot)?;
-        snapshot.set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
+        snapshot.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
             read_timeout_ms: 3000,
             ..Default::default()
         });
         // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
-        snapshot.set_request_source(&tidb_txnkv::RequestSource {
+        snapshot.set_request_source(&tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_txnkv::INTERNAL_TXN_META.to_owned(),
-            ..tidb_txnkv::RequestSource::default()
+            source_type: tidb_kv::INTERNAL_TXN_META.to_owned(),
+            ..tidb_kv::RequestSource::default()
         });
         let mut snapshot =
             tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot::new(snapshot);
@@ -1321,15 +1321,15 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
             .transactions
             .open_snapshot_at(ts, "default")
             .map_err(ClusterCatalogError::Snapshot)?;
-        snapshot.set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
+        snapshot.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
             read_timeout_ms: 3000,
             ..Default::default()
         });
         // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
-        snapshot.set_request_source(&tidb_txnkv::RequestSource {
+        snapshot.set_request_source(&tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_txnkv::INTERNAL_TXN_META.to_owned(),
-            ..tidb_txnkv::RequestSource::default()
+            source_type: tidb_kv::INTERNAL_TXN_META.to_owned(),
+            ..tidb_kv::RequestSource::default()
         });
         let mut snapshot =
             tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot::new(snapshot);

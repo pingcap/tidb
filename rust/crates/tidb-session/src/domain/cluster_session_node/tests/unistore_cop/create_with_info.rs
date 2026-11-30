@@ -58,7 +58,7 @@ fn test_create_table_with_info() {
         .unwrap()
         .run_in_new_txn(
             &tidb_gocontext::Context::background(),
-            tidb_txnkv::INTERNAL_TXN_OTHERS,
+            tidb_kv::INTERNAL_TXN_OTHERS,
             true,
             &mut |txn| {
                 id = tidb_meta::transaction::Mutator::new(txn).gen_global_id()?;

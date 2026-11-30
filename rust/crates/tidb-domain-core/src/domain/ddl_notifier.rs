@@ -60,13 +60,13 @@ impl ClusterNotifierSession {
         // Go `sess.Execute(ctx, sql, "ddl_notifier")`, then
         // `GetSessionVars().StmtCtx.AffectedRows()`.
         self.with_context(|context| {
-            crate::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_DDL_NOTIFIER, sql, &[])
+            crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, &[])
                 .map(|_| tidb_stats_handle_util::StatsSessionContext::affected_rows(context))
         })
     }
 
     fn query(&self, sql: &str) -> Result<Vec<Vec<Datum>>, NotifierError> {
-        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_DDL_NOTIFIER, sql, &[]))
+        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, &[]))
     }
 
 }
@@ -77,7 +77,7 @@ impl NotifierSession for ClusterNotifierSession {
     }
 
     fn begin_pessimistic(&mut self) -> Result<(), NotifierError> {
-        self.with_context(|context| context.new_txn(tidb_txnkv::INTERNAL_DDL_NOTIFIER, true))
+        self.with_context(|context| context.new_txn(tidb_kv::INTERNAL_DDL_NOTIFIER, true))
     }
 
     fn commit(&mut self) -> Result<(), NotifierError> {

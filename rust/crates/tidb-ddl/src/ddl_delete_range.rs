@@ -615,7 +615,7 @@ const DELETE_DONE_RECORD_SQL: &str =
 fn internal_ddl_context() -> impl tidb_sqlexec::ExecutionContext {
     tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     )
 }
 

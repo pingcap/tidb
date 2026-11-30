@@ -53,7 +53,7 @@
 //! * [`tidb_store_driver_txn::union_iter::UnionIter`] IS Go
 //!   `pkg/store/driver/txn.NewUnionIter`, including its own tombstone
 //!   skipping and its dirty-wins-on-equal-key rule.
-//! * [`tidb_txnkv::iteration::KvIterator`] is Go `kv.Iterator`; [`ScanIter`]
+//! * [`tidb_kv::iteration::KvIterator`] is Go `kv.Iterator`; [`ScanIter`]
 //!   is only its object-safe form (one fixed error type) so a range cursor
 //!   can be boxed.
 //! * [`MemTableDecoder`] is Go `memTableReader.decodeRecordKeyValue`
@@ -120,7 +120,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_store_driver_txn::union_iter::UnionIter;
-use tidb_txnkv::{Handle as KvHandle, Key, KvIterator};
+use tidb_kv::{Handle as KvHandle, Key, KvIterator};
 
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
@@ -150,7 +150,7 @@ impl From<ExecError> for MemReaderError {
 
 /// Go `kv.Iterator`, in the object-safe form a boxed range cursor needs.
 ///
-/// [`tidb_txnkv::iteration::KvIterator`] has an associated error type, so a
+/// [`tidb_kv::iteration::KvIterator`] has an associated error type, so a
 /// `dyn KvIterator` cannot be unified across sources. This trait fixes the
 /// error to [`MemReaderError`] and is otherwise the same contract; the blanket
 /// [`KvIterator`] impl below is what lets a `Box<dyn ScanIter>` be fed
@@ -195,7 +195,7 @@ impl KvIterator for Box<dyn ScanIter> {
 /// A cursor over an already materialized entry list.
 ///
 /// Go's buffer iterators are views over a live rbtree; a snapshot copy is what
-/// [`tidb_txnkv::mem_storage::MemIterator`] does too, and it is the shape a
+/// [`tidb_kv::mem_storage::MemIterator`] does too, and it is the shape a
 /// [`MemBufferSource`] implementation can always produce.
 pub struct VecScanIter {
     entries: Vec<(Key, Vec<u8>)>,
@@ -691,7 +691,7 @@ impl MemTableDecoder {
         let decode = |error: String| MemReaderError::Decode(error);
         let common = match handle {
             TableHandle::Common(encoded) => Some(
-                tidb_txnkv::CommonHandle::new(encoded.clone()).map_err(|error| decode(format!("{error:?}")))?,
+                tidb_kv::CommonHandle::new(encoded.clone()).map_err(|error| decode(format!("{error:?}")))?,
             ),
             TableHandle::Int(_) => None,
         };
@@ -1538,7 +1538,7 @@ fn decode_table_id(key: &[u8]) -> Result<i64, MemReaderError> {
     Ok(table_id)
 }
 
-/// Bridges [`tidb_txnkv::Handle`] (what tablecodec decodes) to this crate's
+/// Bridges [`tidb_kv::Handle`] (what tablecodec decodes) to this crate's
 /// [`TableHandle`] plus Go's `kv.PartitionHandle` partition id.
 fn convert_handle(handle: &KvHandle) -> Result<MemHandle, MemReaderError> {
     match handle {

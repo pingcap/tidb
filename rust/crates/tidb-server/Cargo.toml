@@ -191,7 +191,6 @@ tidb-sysutil = { path = "../tidb-sysutil" }
 tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-stats-handle-initstats = { path = "../tidb-stats-handle-initstats" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tikv-client.workspace = true
 async-trait.workspace = true
 tidb-vardef = { path = "../tidb-vardef" }

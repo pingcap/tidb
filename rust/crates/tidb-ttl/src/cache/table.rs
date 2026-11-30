@@ -64,7 +64,7 @@ use tidb_expr::eval_expression_once;
 use tidb_exprctx::ZonedNoColumns;
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, PartitionDefinition, SchemaState, TableInfo};
 use tidb_tablecodec::table_key;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use super::{error, Result};
 

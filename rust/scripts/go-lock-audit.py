@@ -25,7 +25,7 @@ import collections, json, os, re, sys
 ARGS = [a for a in sys.argv[1:] if a != '--check']
 CHECK = '--check' in sys.argv[1:]
 GO = ARGS[0] if ARGS else os.path.expanduser('~/projects/tidb-wt/gomaster/pkg')
-CRATES = ARGS[1:] or sorted(d for d in os.listdir('.') if d.startswith(('tidb-executor', 'tidb-chunk', 'tidb-memory', 'tidb-expr', 'tidb-table', 'tidb-store-driver-txn', 'tidb-kv', 'tidb-txnkv', 'tidb-sessionctx', 'tidb-variable', 'tidb-distsql', 'tidb-copr', 'tidb-unistore', 'tidb-cteutil', 'tidb-sqlkiller', 'tidb-execdetails', 'tidb-tblctx', 'tidb-session')))
+CRATES = ARGS[1:] or sorted(d for d in os.listdir('.') if d.startswith(('tidb-executor', 'tidb-chunk', 'tidb-memory', 'tidb-expr', 'tidb-table', 'tidb-store-driver-txn', 'tidb-kv', 'tidb-kv', 'tidb-sessionctx', 'tidb-variable', 'tidb-distsql', 'tidb-copr', 'tidb-unistore', 'tidb-cteutil', 'tidb-sqlkiller', 'tidb-execdetails', 'tidb-tblctx', 'tidb-session')))
 rows=[]
 rows=[]
 for c in CRATES:

@@ -22,7 +22,7 @@ mod tests {
     use tidb_ddl::real_tikv_ddl::ClusterDdlError;
     use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
     use tidb_store_driver_error::sql_query_error::lock_sql_error;
-    use tidb_txnkv::transaction::TransactionCause;
+    use tidb_kv::transaction::TransactionCause;
 
     #[derive(Default)]
     struct RecordingPacketOutput(Vec<Vec<u8>>);

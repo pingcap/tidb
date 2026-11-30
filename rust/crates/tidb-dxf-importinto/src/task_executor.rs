@@ -1034,7 +1034,7 @@ impl PostProcessStepExecutor {
         if meta.too_many_conflicts_from_index {
             return Ok(());
         }
-        let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+        let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
         let mut failure: Option<Error> = None;
         let result = self.task_table.with_new_session(&mut |se| {
             let session = SessionChecksum { ctx: &ctx, se };

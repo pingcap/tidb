@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 
 use tidb_kv::storage::{MemTableStorage, StagingHandle, StorageError, StorageIterator, TableStorage};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 /// The session's [`TemporaryTableData`] (Go `SessionVars.TemporaryTableData`),
 /// shared with the snapshot interceptor and the table write path that read it.

@@ -1812,7 +1812,7 @@ fn test_mpp_bcj_model_one_tiflash() {
 #[test]
 fn test_mpp_version_error() {
     let (_stack, mut session) = dispatch_retry_table(2195);
-    let newest = tidb_txnkv::MppVersion::NEWEST.as_i64();
+    let newest = tidb_kv::MppVersion::NEWEST.as_i64();
     tidb_failpoint::enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError", &format!("return({})", newest + 1)).unwrap();
     query_error(&mut session, "select count(*) from t group by b");
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError");

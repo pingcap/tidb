@@ -30,9 +30,9 @@ use std::sync::Arc;
 use prost::bytes::Bytes;
 use tidb_proto::CoprocessorKeyRange;
 
-use tidb_txnkv::Key;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
+use tidb_kv::Key;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
 
 #[derive(Clone, Debug)]
 enum RangeStorage {

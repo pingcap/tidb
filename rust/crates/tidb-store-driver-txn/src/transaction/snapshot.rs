@@ -19,8 +19,8 @@
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::OptimisticCoordinatorError;
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::OptimisticCoordinatorError;
 use tikv_client::PdClient;
 
 use super::call_interceptor::CallSlot;
@@ -33,9 +33,9 @@ use super::SnapshotGetResult;
 pub(crate) struct SnapshotState {
     /// Go's statement ctx on the reads: the session's current statement
     /// `RUDetails`, taggers and caller ctx, read when a read is made.
-    pub(crate) kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    pub(crate) kv_context: Option<tidb_kv::StatementKvContextCell>,
     /// The statement's RPC interceptor (Go `kv.RPCInterceptor`).
-    pub(crate) rpc_interceptor: Option<tidb_txnkv::RpcInterceptorOption>,
+    pub(crate) rpc_interceptor: Option<tidb_kv::RpcInterceptorOption>,
     /// Go `kv.CollectRuntimeStats`: a point reader's own stats, collecting
     /// the snapshot's RPCs instead of the transaction's while set.
     pub(crate) reader_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
@@ -180,7 +180,7 @@ impl<S: PdClient> TikvSnapshot<S> {
     {
         let span = tidb_tracing::current_span();
         self.union
-            .block_on(move |store| tidb_txnkv::rpc::trace::with_span_ctx(span, operation(store)))
+            .block_on(move |store| tidb_kv::rpc::trace::with_span_ctx(span, operation(store)))
     }
 
     /// Prepares one read: Go passes the read the statement ctx (its deadline
@@ -210,7 +210,7 @@ impl<S: PdClient> TikvSnapshot<S> {
                 let tagger = Arc::clone(tagger);
                 snapshot.set_resource_group_tagger(Some(Arc::new(
                     move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger().build(Some(&mut tidb_txnkv::ClientRequest(request)));
+                        tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
                     },
                 )));
             }

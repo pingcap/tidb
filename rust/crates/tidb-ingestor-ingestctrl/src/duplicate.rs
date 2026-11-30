@@ -288,7 +288,7 @@ fn decoder_session() -> tidb_lightning_backend_kv::Session {
 fn handle_string(handle: &tidb_table::tables::TableHandle) -> String {
     match handle {
         tidb_table::tables::TableHandle::Int(h) => h.to_string(),
-        tidb_table::tables::TableHandle::Common(encoded) => tidb_txnkv::CommonHandle::new(encoded.clone())
+        tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded.clone())
             .map_or_else(|error| format!("{error:?}"), |h| h.to_string()),
     }
 }

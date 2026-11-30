@@ -23,7 +23,7 @@ use tidb_exprctx::{
 };
 
 /// boundary: Go `pkg/kv.Storage` — the cluster storage handle. The ported
-/// client (`tidb-txnkv`) is an async tonic/tokio stack whose direction of
+/// client (`tidb-kv`) is an async tonic/tokio stack whose direction of
 /// dependency runs the other way from this expression crate, and expropt only
 /// stores the handle and hands it back, so an opaque marker trait suffices.
 pub trait KvStorage: Any + Send + Sync {

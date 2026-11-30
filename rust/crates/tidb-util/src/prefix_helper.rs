@@ -17,7 +17,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use tidb_txnkv::{Getter, Key, KvIterator, Retriever, RetrieverMutator};
+use tidb_kv::{Getter, Key, KvIterator, Retriever, RetrieverMutator};
 
 /// Go `ScanMetaWithPrefix`: scans `retriever` over exactly the supplied key
 /// prefix.
@@ -74,7 +74,7 @@ where
 
 /// Go `RowKeyPrefixFilter`: keys inside the captured prefix return `false`,
 /// while the first key outside it returns `true`. The result composes
-/// directly with [`tidb_txnkv::next_until`].
+/// directly with [`tidb_kv::next_until`].
 pub fn row_key_prefix_filter(row_key_prefix: Key) -> impl Fn(&Key) -> bool {
     move |current_key| !current_key.has_prefix(&row_key_prefix)
 }

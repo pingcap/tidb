@@ -25,8 +25,8 @@ use tidb_proto::{CoprocessorKeyRange, CoprocessorRequest, KvrpcContext, StoreBat
 use tikv_client::request::{ApiV2Codec, KeyMode, Keyspace};
 
 use crate::key_ranges::KeyRanges;
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::KeyRange;
 
 /// A dependency-closed coprocessor request envelope.
 ///

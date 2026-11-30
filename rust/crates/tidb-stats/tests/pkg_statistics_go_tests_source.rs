@@ -25,7 +25,7 @@ use tidb_stats::row_sample_collector::{
     RowSampleCollector, RowSampleRng, SamplePolicy, ScannedRow, SlotValue,
 };
 use tidb_stats::topn_decoded_string;
-use tidb_txnkv::{Handle, IntHandle};
+use tidb_kv::{Handle, IntHandle};
 
 // ---------------------------------------------------------------------------
 // Shared fixtures

@@ -21,23 +21,23 @@ use tidb_copr::cop_paging::{
     build_tikv_unary_request, decode_tikv_unary_response, CopReadTaskRuntime,
 };
 use tidb_copr::cop_paging::CopPagingState;
-use tidb_txnkv::Priority;
+use tidb_kv::Priority;
 use tidb_copr::cop_paging::ReadEngineGeneration;
 use tidb_copr::region_task::RegionTaskEpoch;
 use tidb_copr::region_task::RegionTaskPeer;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::StoreType;
-use tidb_txnkv::RequestType;
-use tidb_txnkv::RequestSource;
-use tidb_txnkv::ReplicaReadType;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::StoreType;
+use tidb_kv::RequestType;
+use tidb_kv::RequestSource;
+use tidb_kv::ReplicaReadType;
 use tidb_proto::{
     CoprocessorResponse, KvrpcLockInfo, KvrpcRequestOrigin, RegionError,
     StoreBatchTaskResponse,
 };
-use tidb_txnkv::{ClientReplicaReadType, EndpointType, TraceInfo};
+use tidb_kv::{ClientReplicaReadType, EndpointType, TraceInfo};
 
 fn range(start: &str, end: &str) -> KeyRange {
     KeyRange {

@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 
 use tidb_codec::{decode_int, decode_one, encode_key};
 use tidb_datatype::{Datum, Decimal};
-use tidb_txnkv::{CommonHandle, Handle, HandleMap, IntHandle, PartitionHandle};
+use tidb_kv::{CommonHandle, Handle, HandleMap, IntHandle, PartitionHandle};
 
 const FIXTURE: &str = include_str!("../../../../difftests/transaction-tests/fixtures/handles.hex");
 

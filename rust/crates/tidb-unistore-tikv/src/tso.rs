@@ -109,7 +109,7 @@ impl Tso {
 /// The [`Tso`] as the lock resolver's timestamp authority: every call a
 /// fresh real TSO, which is exactly the trait's admission rule — the oracle
 /// can never repeat or synthesize, by construction.
-impl tidb_txnkv::lock::TimestampSource for Tso {
+impl tidb_kv::lock::TimestampSource for Tso {
     fn current_ts(&self) -> Result<u64, String> {
         Ok(self.get_composed_ts())
     }
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn the_oracle_serves_the_resolvers_timestamp_trait() {
-        use tidb_txnkv::lock::TimestampSource;
+        use tidb_kv::lock::TimestampSource;
         let tso = Tso::with_clock(|| 9);
         let first = tso.current_ts().expect("a ts");
         let second = tso.current_ts().expect("a ts");

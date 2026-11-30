@@ -21,7 +21,7 @@
 
 use std::collections::VecDeque;
 
-use tidb_txnkv::{MppStreamResponse, QueryResponseError, QueryResultSubset};
+use tidb_kv::{MppStreamResponse, QueryResponseError, QueryResultSubset};
 
 use crate::StatementMemory;
 use crate::recovery_handler::{RecoveryHandler, RecoveryInfo};
@@ -45,7 +45,7 @@ pub struct MppTaskResponses {
     pub node_count: usize,
 }
 
-impl tidb_txnkv::Response for MppTaskResponses {
+impl tidb_kv::Response for MppTaskResponses {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         while let Some(stream) = self.streams.front_mut() {
             match stream.next() {
@@ -83,13 +83,13 @@ impl tidb_txnkv::Response for MppTaskResponses {
 
 impl Drop for MppTaskResponses {
     fn drop(&mut self) {
-        let _ = tidb_txnkv::Response::close(self);
+        let _ = tidb_kv::Response::close(self);
     }
 }
 
 /// Go `kv.MppCoordinator` as `ExecutorWithRetry` drives it: the gather's
 /// response and `GetNodeCnt`.
-pub trait MppGatherResponse: tidb_txnkv::Response + Send {
+pub trait MppGatherResponse: tidb_kv::Response + Send {
     /// Go `GetNodeCnt`: the nodes the gather's tasks run on.
     fn node_count(&self) -> usize;
 
@@ -264,7 +264,7 @@ impl ExecutorWithRetry {
     }
 }
 
-impl tidb_txnkv::Response for ExecutorWithRetry {
+impl tidb_kv::Response for ExecutorWithRetry {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         if self.closed {
             return Ok(None);
@@ -274,9 +274,9 @@ impl tidb_txnkv::Response for ExecutorWithRetry {
             Ok(Some(_)) => {}
             // The drained gather is closed here, so Go `Close`'s error is
             // this pull's.
-            Ok(None) => tidb_txnkv::Response::close(self)?,
+            Ok(None) => tidb_kv::Response::close(self)?,
             Err(_) => {
-                let _ = tidb_txnkv::Response::close(self);
+                let _ = tidb_kv::Response::close(self);
             }
         }
         result
@@ -297,7 +297,7 @@ impl tidb_txnkv::Response for ExecutorWithRetry {
 
 impl Drop for ExecutorWithRetry {
     fn drop(&mut self) {
-        let _ = tidb_txnkv::Response::close(self);
+        let _ = tidb_kv::Response::close(self);
     }
 }
 
@@ -305,7 +305,7 @@ impl Drop for ExecutorWithRetry {
 mod recovery_tests {
     use super::*;
     use std::sync::Arc;
-    use tidb_txnkv::Response as _;
+    use tidb_kv::Response as _;
 
     fn packet(value: u8) -> QueryResultSubset {
         QueryResultSubset {
@@ -494,7 +494,7 @@ mod recovery_tests {
             None
         }
     }
-    impl tidb_txnkv::Response for Packets {
+    impl tidb_kv::Response for Packets {
         fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
             self.rows.pop_front().transpose()
         }
@@ -526,7 +526,7 @@ mod recovery_tests {
             1
         }
     }
-    impl tidb_txnkv::Response for FailingClose {
+    impl tidb_kv::Response for FailingClose {
         fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
             Ok(None)
         }

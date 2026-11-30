@@ -21,7 +21,7 @@ use tidb_jemalloc as _;
 use std::any::Any;
 use std::fmt;
 
-use tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY;
+use tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY;
 use tikv_client::trace::TraceContext;
 use tikv_client::util::{request_source_from_context, INTERNAL_REQUEST};
 

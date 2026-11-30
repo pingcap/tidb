@@ -484,7 +484,7 @@ struct CachedAutoIdState {
 /// AutoID request lifetime, sharing the SQL killer and transport cancellation.
 #[derive(Clone)]
 pub struct AutoIdCall {
-    rpc: tidb_txnkv::rpc::UnaryCallContext,
+    rpc: tidb_kv::rpc::UnaryCallContext,
     killer: Option<Arc<tidb_sqlkiller::SqlKiller>>,
     /// Go `ctx.Value(AllocatorRuntimeStatsCtxKey)`.
     allocator_stats: Option<Arc<AllocatorRuntimeStats>>,
@@ -493,9 +493,9 @@ impl AutoIdCall {
     /// Go context.Background for service reads without a caller deadline.
     pub fn background() -> Self {
         Self {
-            rpc: tidb_txnkv::rpc::UnaryCallContext::with_optional_deadline(
+            rpc: tidb_kv::rpc::UnaryCallContext::with_optional_deadline(
                 None,
-                tidb_txnkv::rpc::UnaryCancellation::new(),
+                tidb_kv::rpc::UnaryCancellation::new(),
             ),
             killer: None,
             allocator_stats: None,
@@ -504,15 +504,15 @@ impl AutoIdCall {
     /// Bounded internal operation (Go singlePointWriteOperationTimeout).
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            rpc: tidb_txnkv::rpc::UnaryCallContext::with_timeout(timeout),
+            rpc: tidb_kv::rpc::UnaryCallContext::with_timeout(timeout),
             killer: None,
             allocator_stats: None,
         }
     }
     /// Explicit cancellation used by callers that already own a transport scope.
-    pub fn new(timeout: Duration, cancel: tidb_txnkv::rpc::UnaryCancellation) -> Self {
+    pub fn new(timeout: Duration, cancel: tidb_kv::rpc::UnaryCancellation) -> Self {
         Self {
-            rpc: tidb_txnkv::rpc::UnaryCallContext::new(timeout, cancel),
+            rpc: tidb_kv::rpc::UnaryCallContext::new(timeout, cancel),
             killer: None,
             allocator_stats: None,
         }
@@ -520,9 +520,9 @@ impl AutoIdCall {
     /// SQL allocation follows the statement killer; DML has no SELECT deadline.
     pub fn statement(memory: &tidb_variable::mem_quota::StatementMemory) -> Self {
         Self {
-            rpc: tidb_txnkv::rpc::UnaryCallContext::with_optional_deadline(
+            rpc: tidb_kv::rpc::UnaryCallContext::with_optional_deadline(
                 None,
-                tidb_txnkv::rpc::UnaryCancellation::new(),
+                tidb_kv::rpc::UnaryCancellation::new(),
             ),
             killer: Some(memory.sql_killer().clone()),
             allocator_stats: None,
@@ -543,7 +543,7 @@ impl AutoIdCall {
         self.allocator_stats.as_deref()
     }
     /// Poll the shared SQL kill signal before transport admission and retry waits.
-    pub fn cancellation(&self) -> &tidb_txnkv::rpc::UnaryCancellation {
+    pub fn cancellation(&self) -> &tidb_kv::rpc::UnaryCancellation {
         if self.killer.as_ref().is_some_and(|k| {
             k.get_kill_signal() != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
         }) {
@@ -553,7 +553,7 @@ impl AutoIdCall {
     }
 }
 impl std::ops::Deref for AutoIdCall {
-    type Target = tidb_txnkv::rpc::UnaryCallContext;
+    type Target = tidb_kv::rpc::UnaryCallContext;
     fn deref(&self) -> &Self::Target {
         &self.rpc
     }
@@ -585,8 +585,8 @@ impl AllocatorRuntimeStats {
 
     /// The stats a transaction's snapshot collects into
     /// (`txn.SetOption(kv.CollectRuntimeStats, allocatorStats.SnapshotRuntimeStats)`).
-    pub(crate) fn snapshot_handle(&self) -> tidb_txnkv::SnapshotRuntimeStatsHandle {
-        tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&self.snapshot))
+    pub(crate) fn snapshot_handle(&self) -> tidb_kv::SnapshotRuntimeStatsHandle {
+        tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&self.snapshot))
     }
 
     /// Go `AllocatorRuntimeStats.Clone`.

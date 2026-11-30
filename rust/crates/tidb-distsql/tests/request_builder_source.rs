@@ -21,17 +21,17 @@ use tidb_codec::{encode_int, encode_key};
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_distsql::{build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, ExecutorKind, ExecutorShape, PagingConfig, RequestBuilder, RequestEnvelope, TableRangeSpec, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY, GLOBAL_REPLICA_SCOPE};
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::Priority;
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::StoreType;
-use tidb_txnkv::StoreLabel;
-use tidb_txnkv::RequestType;
-use tidb_txnkv::RequestSource;
-use tidb_txnkv::ReplicaReadType;
-use tidb_txnkv::IsolationLevel;
+use tidb_kv::KeyRange;
+use tidb_kv::Priority;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::StoreType;
+use tidb_kv::StoreLabel;
+use tidb_kv::RequestType;
+use tidb_kv::RequestSource;
+use tidb_kv::ReplicaReadType;
+use tidb_kv::IsolationLevel;
 use tidb_proto::ResourceGroupTag;
-use tidb_txnkv::{Handle, IntHandle, Key, ResourceGroupTagBuilder};
+use tidb_kv::{Handle, IntHandle, Key, ResourceGroupTagBuilder};
 
 const DAG_BYTES: &[u8] = &[0x18, 0, 0x20, 0, 0x40, 0, 0x5a, 0];
 
@@ -516,7 +516,7 @@ fn complete_metadata_setters_and_read_consistency_reach_transport_snapshot() {
         .set_paging(false)
         .set_replica_read(ReplicaReadType::Closest);
     let transport = builder
-        .build_transport_request(std::sync::Arc::new(tidb_txnkv::CancelHandle::default()))
+        .build_transport_request(std::sync::Arc::new(tidb_kv::CancelHandle::default()))
         .unwrap();
     let request = transport.metadata();
     assert_eq!(request.start_ts, 42);
@@ -711,7 +711,7 @@ fn test_request_builder_handle() {
         .set_dag_request(RequestEnvelope::new(Vec::new()), DAG_BYTES)
         .set_resource_group_tagger(ResourceGroupTagBuilder::new(None));
     let transport = builder
-        .build_transport_request(std::sync::Arc::new(tidb_txnkv::CancelHandle::default()))
+        .build_transport_request(std::sync::Arc::new(tidb_kv::CancelHandle::default()))
         .expect("transport envelope");
     let encoded = transport.resource_group_tag().expect("resource tag");
     let tag = ResourceGroupTag::decode(encoded.as_slice()).expect("valid tag");
@@ -726,7 +726,7 @@ fn go_partition_table_scan_keeps_partition_ids_next_to_ranges() {
     // bytes at the request boundary; region splitting is checked separately.
     use std::sync::Arc;
     use tidb_distsql::KvRequestBuilder;
-    use tidb_txnkv::{CancelHandle, PartitionIdAndRanges, TransportBinding};
+    use tidb_kv::{CancelHandle, PartitionIdAndRanges, TransportBinding};
 
     let mut builder = KvRequestBuilder::new();
     let partitions = vec![

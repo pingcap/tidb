@@ -22,7 +22,7 @@
 //! between a nil slice and a non-nil empty slice.
 
 use tidb_proto::KvrpcMutation;
-use tidb_txnkv::{fingerprint64, Key};
+use tidb_kv::{fingerprint64, Key};
 
 /// Go `exceedEndKey`: an empty end key is unbounded; otherwise the current
 /// key is outside the half-open range once it reaches the end key.

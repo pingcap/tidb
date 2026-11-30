@@ -16,7 +16,7 @@
 use std::cmp::Ordering;
 use std::time::SystemTime;
 
-use tidb_txnkv::{
+use tidb_kv::{
     gen_key_exists_err, get_cdc_write_source, get_lossy_ddl_reorg_source,
     get_min_inner_txn_start_ts, is_cdc_write_source_set, is_err_not_found,
     is_lossy_ddl_reorg_source_set, is_txn_retryable_error, set_cdc_write_source,

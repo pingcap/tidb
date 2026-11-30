@@ -14,7 +14,7 @@ use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::KVPair;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_txnkv::kv_storage::{Storage, Transaction};
+use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::row_handle::KeyFilter;
 use crate::{other, table_handle, Result};
@@ -27,8 +27,8 @@ const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 pub static BUFFERED_HANDLE_LIMIT: AtomicUsize = AtomicUsize::new(256);
 
 /// The deadline of one store call.
-pub(crate) fn store_call() -> tidb_txnkv::UnaryCallContext {
-    tidb_txnkv::UnaryCallContext::with_timeout(Duration::from_secs(60))
+pub(crate) fn store_call() -> tidb_kv::UnaryCallContext {
+    tidb_kv::UnaryCallContext::with_timeout(Duration::from_secs(60))
 }
 
 /// Go `TrafficRecorder`: the best-effort traffic between TiDB and TiKV, for
@@ -331,17 +331,17 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
 
 /// Go `encodeDataRowKey`: a partition handle's key is under its partition,
 /// like Go's `EncodeRecordKey`.
-pub(crate) fn encode_data_row_key(table_id: i64, handle: &tidb_txnkv::Handle) -> Vec<u8> {
+pub(crate) fn encode_data_row_key(table_id: i64, handle: &tidb_kv::Handle) -> Vec<u8> {
     let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
     tidb_tablecodec::table_key::encode_record_key(&prefix, &record_handle(handle))
 }
 
-fn record_handle(handle: &tidb_txnkv::Handle) -> tidb_tablecodec::table_key::RecordHandle {
+fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::RecordHandle {
     use tidb_tablecodec::table_key::RecordHandle;
     match handle {
-        tidb_txnkv::Handle::Int(h) => RecordHandle::Int(h.value()),
-        tidb_txnkv::Handle::Common(h) => RecordHandle::Common(h.encoded().to_vec()),
-        tidb_txnkv::Handle::Partition(p) => {
+        tidb_kv::Handle::Int(h) => RecordHandle::Int(h.value()),
+        tidb_kv::Handle::Common(h) => RecordHandle::Common(h.encoded().to_vec()),
+        tidb_kv::Handle::Partition(p) => {
             RecordHandle::Partition { partition_id: p.partition_id(), handle: Box::new(record_handle(p.inner())) }
         }
     }
@@ -407,10 +407,10 @@ impl std::error::Error for StoreError {}
 
 /// Go `common.IsRetryableError` of a store read: PD, region and backoff
 /// failures retry; a store error by its MySQL code.
-pub(crate) fn store_error(e: tidb_txnkv::transaction::OptimisticCoordinatorError) -> crate::Error {
-    use tidb_txnkv::transaction::OptimisticCoordinatorError as E;
+pub(crate) fn store_error(e: tidb_kv::transaction::OptimisticCoordinatorError) -> crate::Error {
+    use tidb_kv::transaction::OptimisticCoordinatorError as E;
     let retryable = match &e {
-        E::Storage(kv) => tidb_txnkv::is_txn_retryable_error(Some(kv)) || tidb_lightning_common::is_retryable_error(kv),
+        E::Storage(kv) => tidb_kv::is_txn_retryable_error(Some(kv)) || tidb_lightning_common::is_retryable_error(kv),
         E::Timestamp(_) | E::SnapshotGet(_) | E::SnapshotBackoff { .. } => true,
         _ => false,
     };

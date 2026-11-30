@@ -677,7 +677,7 @@ fn detect_and_update_classic_compatibility_once(
         // cannot establish the cluster version. Once observed, it must never
         // be undone.
         let mut disabled = false;
-        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_txnkv::INTERNAL_TXN_DDL, true, &mut |txn| {
+        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
             disabled = tidb_meta::transaction::Mutator::new(txn).get_legacy_ecdsa_session_token_disabled()?;
             Ok(())
         })?;
@@ -731,7 +731,7 @@ fn detect_and_update_classic_compatibility_once(
         tidb_model::index::set_global_index_v_1_supported(all_support_global_idx_v1);
     }
     if all_support_modern_ecdsa && !tidb_vardef::is_legacy_ecdsa_session_token_disabled() {
-        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_txnkv::INTERNAL_TXN_DDL, true, &mut |txn| {
+        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
             tidb_meta::transaction::Mutator::new(txn).set_legacy_ecdsa_session_token_disabled()
         })?;
         // Legacy timestamps are not authenticated, so this is a durable
@@ -2317,7 +2317,7 @@ mod schema_sync_tests {
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion, SchemaDiff, SchemaState,
         };
-        use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
+        use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
 
         struct Barrier(Mutex<Vec<(i64, i64)>>, AtomicBool);
         impl DdlSchemaSync for Barrier {
@@ -2405,7 +2405,7 @@ mod schema_sync_tests {
         assert!(matches!(
             tx.commit(
                 mutations,
-                &tidb_txnkv::UnaryCallContext::with_timeout(timeout)
+                &tidb_kv::UnaryCallContext::with_timeout(timeout)
             )
             .unwrap(),
             OptimisticCommitOutcome::Committed(_)
@@ -2489,7 +2489,7 @@ mod schema_sync_tests {
         insert_job_row(&opener, timeout, &mut job, false, "601", "0", false);
         tx.commit(
             mutations,
-            &tidb_txnkv::UnaryCallContext::with_timeout(timeout),
+            &tidb_kv::UnaryCallContext::with_timeout(timeout),
         )
         .unwrap();
         let before_waits = barrier.0.lock().unwrap().len();
@@ -2541,7 +2541,7 @@ mod schema_sync_tests {
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion, SchemaState,
         };
-        use tidb_txnkv::transaction::OptimisticCommitOutcome;
+        use tidb_kv::transaction::OptimisticCommitOutcome;
         struct Barrier {
             fail: AtomicBool,
             waits: Mutex<Vec<(i64, i64)>>,
@@ -3091,12 +3091,12 @@ mod schema_sync_tests {
         let tx = opener.begin().unwrap();
         assert!(matches!(
             tx.commit(
-                vec![tidb_txnkv::transaction::BufferMutation::set(
+                vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
                 )
                 .unwrap()],
-                &tidb_txnkv::UnaryCallContext::with_timeout(timeout)
+                &tidb_kv::UnaryCallContext::with_timeout(timeout)
             )
             .unwrap(),
             OptimisticCommitOutcome::Committed(_)
@@ -3181,12 +3181,12 @@ mod schema_sync_tests {
         let tx = opener.begin().unwrap();
         assert!(matches!(
             tx.commit(
-                vec![tidb_txnkv::transaction::BufferMutation::set(
+                vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
                 )
                 .unwrap()],
-                &tidb_txnkv::UnaryCallContext::with_timeout(timeout),
+                &tidb_kv::UnaryCallContext::with_timeout(timeout),
             )
             .unwrap(),
             OptimisticCommitOutcome::Committed(_)
@@ -3240,12 +3240,12 @@ mod schema_sync_tests {
         let tx = opener.begin().unwrap();
         assert!(matches!(
             tx.commit(
-                vec![tidb_txnkv::transaction::BufferMutation::set(
+                vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
                 )
                 .unwrap()],
-                &tidb_txnkv::UnaryCallContext::with_timeout(timeout),
+                &tidb_kv::UnaryCallContext::with_timeout(timeout),
             )
             .unwrap(),
             OptimisticCommitOutcome::Committed(_)
@@ -3312,7 +3312,7 @@ mod schema_sync_tests {
         assert!(tx
             .snapshot_get(
                 &marker,
-                &tidb_txnkv::UnaryCallContext::with_timeout(timeout)
+                &tidb_kv::UnaryCallContext::with_timeout(timeout)
             )
             .unwrap()
             .value
@@ -3434,7 +3434,7 @@ mod schema_sync_tests {
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion,
         };
-        use tidb_txnkv::transaction::OptimisticCommitOutcome;
+        use tidb_kv::transaction::OptimisticCommitOutcome;
         struct Synced;
         impl DdlSchemaSync for Synced {
             fn owner_id(&self) -> &str {
@@ -4303,7 +4303,7 @@ impl DdlTransactionAutoIds {
         TableAutoId::over(
             Arc::new(DdlTransactionAutoIdStore {
                 storage: Mutex::new(self.storage.clone()),
-                key: tidb_txnkv::Key::from_bytes(key),
+                key: tidb_kv::Key::from_bytes(key),
             }),
             tidb_autoid::DEFAULT_AUTO_ID_STEP,
         )
@@ -4315,7 +4315,7 @@ impl DdlTransactionAutoIds {
 #[derive(Debug)]
 struct DdlTransactionAutoIdStore {
     storage: Mutex<ClusterTableStorage>,
-    key: tidb_txnkv::Key,
+    key: tidb_kv::Key,
 }
 
 impl DdlTransactionAutoIdStore {

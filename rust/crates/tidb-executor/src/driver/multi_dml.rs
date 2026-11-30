@@ -301,11 +301,11 @@ pub(crate) fn run_multi_update(
         }
     });
     // Go `UpdateExec.mergedRowData`, per base table.
-    let mut merged: BTreeMap<(String, String), tidb_txnkv::MemAwareHandleMap<Vec<Datum>>> =
+    let mut merged: BTreeMap<(String, String), tidb_kv::MemAwareHandleMap<Vec<Datum>>> =
         BTreeMap::new();
     // Go `UpdateExec.updatedRowKeys`, per target position.
-    let mut updated_row_keys: Vec<tidb_txnkv::MemAwareHandleMap<bool>> =
-        tables.iter().map(|_| tidb_txnkv::MemAwareHandleMap::new()).collect();
+    let mut updated_row_keys: Vec<tidb_kv::MemAwareHandleMap<bool>> =
+        tables.iter().map(|_| tidb_kv::MemAwareHandleMap::new()).collect();
     let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::build(
         fk_triggers,
         catalog,
@@ -532,7 +532,7 @@ fn partition_row_key(
     id: &TableHandle,
     row: &[Datum],
     ctx: &crate::StmtContext,
-) -> Result<tidb_txnkv::Handle, DriverError> {
+) -> Result<tidb_kv::Handle, DriverError> {
     let handle = super::dml::kv_handle(id)?;
     if !table.partitioned_heap {
         return Ok(handle);
@@ -541,7 +541,7 @@ fn partition_row_key(
         return Ok(handle);
     };
     Ok(match kv.locate_partition(row, ctx) {
-        Ok(physical_id) => tidb_txnkv::PartitionHandle::new(physical_id, Some(handle)).into(),
+        Ok(physical_id) => tidb_kv::PartitionHandle::new(physical_id, Some(handle)).into(),
         Err(_) => handle,
     })
 }
@@ -641,7 +641,7 @@ pub(crate) fn run_multi_delete(
     // join paths -- or named twice in the target list -- is removed once,
     // and two aliases of one table are still one table here (unlike UPDATE,
     // whose key is the target position).
-    let mut tbl_row_map: BTreeMap<(String, String), tidb_txnkv::MemAwareHandleMap<HandleInfoPair>> =
+    let mut tbl_row_map: BTreeMap<(String, String), tidb_kv::MemAwareHandleMap<HandleInfoPair>> =
         BTreeMap::new();
     {
         let plan = physical_plan

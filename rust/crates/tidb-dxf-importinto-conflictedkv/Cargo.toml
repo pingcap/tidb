@@ -31,7 +31,7 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-redact = { path = "../tidb-redact" }
 tidb-table = { path = "../tidb-table" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use tidb_codec::encode_key;
 use tidb_datatype::Datum;
-use tidb_txnkv::{CommonHandle, Handle, IntHandle, Key, KeyRange, MemAwareHandleMap};
+use tidb_kv::{CommonHandle, Handle, IntHandle, Key, KeyRange, MemAwareHandleMap};
 
 fn measure(name: &str, iterations: usize, mut operation: impl FnMut()) {
     let started = Instant::now();

@@ -49,7 +49,7 @@ pub trait PdSafePointClient: Send + Sync {
         safe_point: u64,
     ) -> Result<u64>;
 }
-impl<S: tikv_client::PdClient> PdSafePointClient for tidb_txnkv::driver::tikv_store::TikvStore<S> {
+impl<S: tikv_client::PdClient> PdSafePointClient for tidb_kv::driver::tikv_store::TikvStore<S> {
     /// Go `pd.Client.UpdateServiceGCSafePoint` on the connected cluster.
     fn update_service_gc_safe_point(
         &self,
@@ -637,7 +637,7 @@ pub trait ChecksumPdClient: PdSafePointClient {
     /// Go `pd.Client.GetTS`, as the composed physical/logical timestamp.
     fn get_ts(&self, ctx: &Context) -> Result<u64>;
 }
-impl<S: tikv_client::PdClient> ChecksumPdClient for tidb_txnkv::driver::tikv_store::TikvStore<S> {
+impl<S: tikv_client::PdClient> ChecksumPdClient for tidb_kv::driver::tikv_store::TikvStore<S> {
     /// Go `pd.Client.GetTS` and `oracle.ComposeTS`.
     fn get_ts(&self, ctx: &Context) -> Result<u64> {
         use tikv_client::TimestampExt;
@@ -652,20 +652,20 @@ impl<S: tikv_client::PdClient> ChecksumPdClient for tidb_txnkv::driver::tikv_sto
 }
 /// Go `TiKVChecksumManager`.
 pub struct TiKVChecksumManager {
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     pd: Arc<dyn ChecksumPdClient>,
     manager: GcTtlManager,
     concurrency: u64,
     backoff_weight: i32,
     resource_group_name: String,
-    request_source: tidb_txnkv::RequestSource,
+    request_source: tidb_kv::RequestSource,
     retry_get_ts_interval: Duration,
     checksum_retry_interval: Duration,
 }
 impl TiKVChecksumManager {
     /// Go `NewTiKVChecksumManager`.
     pub fn new(
-        client: Arc<dyn tidb_txnkv::Client>,
+        client: Arc<dyn tidb_kv::Client>,
         pd: Arc<dyn ChecksumPdClient>,
         concurrency: u64,
         backoff_weight: i32,
@@ -679,7 +679,7 @@ impl TiKVChecksumManager {
             concurrency,
             backoff_weight,
             resource_group_name,
-            request_source: tidb_txnkv::RequestSource {
+            request_source: tidb_kv::RequestSource {
                 explicit_source_type: explicit_request_source,
                 ..Default::default()
             },
@@ -689,7 +689,7 @@ impl TiKVChecksumManager {
     }
     /// Go `NewTiKVChecksumManagerForImportInto`.
     pub fn for_import_into(
-        client: Arc<dyn tidb_txnkv::Client>,
+        client: Arc<dyn tidb_kv::Client>,
         pd: Arc<dyn ChecksumPdClient>,
         task_id: i64,
         concurrency: u64,
@@ -705,7 +705,7 @@ impl TiKVChecksumManager {
             String::new(),
         );
         manager.manager = GcTtlManager::new(pd, &format!("import-into-{task_id}"));
-        manager.request_source = tidb_txnkv::RequestSource {
+        manager.request_source = tidb_kv::RequestSource {
             internal: true,
             source_type: "import_into".into(),
             ..Default::default()
@@ -795,7 +795,7 @@ impl TiKVChecksumManager {
         table: &tidb_model::TableInfo,
         ts: u64,
         concurrency: u64,
-    ) -> Result<Vec<tidb_txnkv::KvRequestMetadata>> {
+    ) -> Result<Vec<tidb_kv::KvRequestMetadata>> {
         use prost::Message;
         use tidb_proto::tipb;
         let mut requests = Vec::new();
@@ -835,7 +835,7 @@ impl TiKVChecksumManager {
                 let mut request = builder
                     .build()
                     .map_err(|error| Error::Other(format!("{error:?}")))?;
-                request.priority = tidb_txnkv::Priority::Low;
+                request.priority = tidb_kv::Priority::Low;
                 requests.push(request);
             }
         }
@@ -846,10 +846,10 @@ impl TiKVChecksumManager {
     fn execute(
         &self,
         ctx: &Context,
-        requests: Vec<tidb_txnkv::KvRequestMetadata>,
+        requests: Vec<tidb_kv::KvRequestMetadata>,
     ) -> Result<RemoteChecksum> {
         use prost::Message;
-        let cancellation = Arc::new(tidb_txnkv::CancelHandle::default());
+        let cancellation = Arc::new(tidb_kv::CancelHandle::default());
         let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
         std::thread::scope(|scope| {
             let cancellation = &cancellation;
@@ -867,7 +867,7 @@ impl TiKVChecksumManager {
                         if let Some(error) = ctx.err() {
                             return Err(Error::Source(Arc::new(error)));
                         }
-                        let request = tidb_txnkv::TransportRequest::new(
+                        let request = tidb_kv::TransportRequest::new(
                             request.clone(),
                             cancellation.clone(),
                         )
@@ -939,12 +939,12 @@ impl TiKVChecksumManager {
     }
 }
 /// Go `ToTiDBErr` identity retained across the raw response boundary.
-fn checksum_response_error(error: tidb_txnkv::QueryResponseError) -> Error {
+fn checksum_response_error(error: tidb_kv::QueryResponseError) -> Error {
     match error {
-        tidb_txnkv::QueryResponseError::Sql { code, message } => {
+        tidb_kv::QueryResponseError::Sql { code, message } => {
             Error::Source(Arc::new(tidb_terror::MysqlError::sql_error(code, message)))
         }
-        tidb_txnkv::QueryResponseError::Cancelled => {
+        tidb_kv::QueryResponseError::Cancelled => {
             Error::Source(Arc::new(tidb_gocontext::CtxError::Canceled))
         }
         error => Error::Source(Arc::new(error)),
@@ -996,16 +996,16 @@ mod tikv_tests {
         read: bool,
         closes: Arc<AtomicUsize>,
     }
-    impl tidb_txnkv::Response for Response {
+    impl tidb_kv::Response for Response {
         /// Go `kv.Response.Next`.
         fn next(
             &mut self,
         ) -> std::result::Result<
-            Option<tidb_txnkv::QueryResultSubset>,
-            tidb_txnkv::QueryResponseError,
+            Option<tidb_kv::QueryResultSubset>,
+            tidb_kv::QueryResponseError,
         > {
             if self.error {
-                return Err(tidb_txnkv::QueryResponseError::Sql {
+                return Err(tidb_kv::QueryResponseError::Sql {
                     code: 9001,
                     message: "PD server timeout".into(),
                 });
@@ -1014,7 +1014,7 @@ mod tikv_tests {
                 return Ok(None);
             }
             self.read = true;
-            Ok(Some(tidb_txnkv::QueryResultSubset {
+            Ok(Some(tidb_kv::QueryResultSubset {
                 data: tidb_proto::tipb::ChecksumResponse {
                     checksum: Some(123),
                     total_kvs: Some(10),
@@ -1026,18 +1026,18 @@ mod tikv_tests {
             }))
         }
         /// Go `kv.Response.Close`.
-        fn close(&mut self) -> std::result::Result<(), tidb_txnkv::QueryResponseError> {
+        fn close(&mut self) -> std::result::Result<(), tidb_kv::QueryResponseError> {
             self.closes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
-    impl tidb_txnkv::Client for Client {
+    impl tidb_kv::Client for Client {
         /// Go `kv.Client.Send`.
         fn send(
             &self,
-            request: &tidb_txnkv::TransportRequest,
-        ) -> Box<dyn tidb_txnkv::Response + Send> {
-            assert_eq!(request.metadata().priority, tidb_txnkv::Priority::Low);
+            request: &tidb_kv::TransportRequest,
+        ) -> Box<dyn tidb_kv::Response + Send> {
+            assert_eq!(request.metadata().priority, tidb_kv::Priority::Low);
             self.requests.lock().unwrap().push((
                 request.metadata().start_ts,
                 request.metadata().concurrency,

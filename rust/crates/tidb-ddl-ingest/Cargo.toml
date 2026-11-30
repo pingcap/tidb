@@ -19,7 +19,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-rowcodec = { path = "../tidb-rowcodec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tikv-client.workspace = true
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 nix.workspace = true
 tidb-memory = { path = "../tidb-memory" }

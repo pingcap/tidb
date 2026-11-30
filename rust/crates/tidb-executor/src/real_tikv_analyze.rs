@@ -1331,7 +1331,7 @@ mod tests {
         assert_eq!(progress.residual(), 7);
     }
 
-    use tidb_txnkv::rpc::UnaryCallContext;
+    use tidb_kv::rpc::UnaryCallContext;
 
     #[test]
     fn the_commit_budget_is_minted_after_the_scan_not_before_it() {

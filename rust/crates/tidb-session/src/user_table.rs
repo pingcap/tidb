@@ -122,7 +122,7 @@ impl Session {
             return system.execute(sql);
         }
         // Go's privilege SQL: `kv.InternalTxnPrivilege`.
-        self.exec_restricted_sql(tidb_txnkv::INTERNAL_TXN_PRIVILEGE, sql)
+        self.exec_restricted_sql(tidb_kv::INTERNAL_TXN_PRIVILEGE, sql)
     }
 }
 

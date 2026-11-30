@@ -38,7 +38,7 @@ use tidb_rowcodec::{
     is_new_format, RowChecksumPolicy, RowPackageError,
     MIN_SHARED_ROW_VALUE_BYTES,
 };
-use tidb_txnkv::Handle;
+use tidb_kv::Handle;
 
 /// Failure while translating table rows between SQL datums and persisted
 /// codec values.

@@ -37,7 +37,7 @@
 //! plan. The validator is [`tidb_infoschema_isvalidator`]; the node's reload
 //! pass renews its lease on every pass and records each diff's changed
 //! tables, and the transaction tier asks it at commit
-//! (`tidb_txnkv::transaction::SchemaLeaseChecker`).
+//! (`tidb_kv::transaction::SchemaLeaseChecker`).
 //!
 //! # Watch-triggered reload
 //!
@@ -119,7 +119,7 @@ pub struct InfoCache {
     published: arc_swap::ArcSwap<SessionExtendedInfoSchema>,
     historical: Mutex<tidb_infoschema::cache::InfoCache>,
     capacity: AtomicUsize,
-    gc_store: RwLock<Option<Arc<dyn tidb_txnkv::kv_storage::Storage>>>,
+    gc_store: RwLock<Option<Arc<dyn tidb_kv::kv_storage::Storage>>>,
     gc_check: Mutex<(i64, std::time::Instant)>,
     /// Go `Data.recentMinTS`.
     pub data: Arc<tidb_infoschema::infoschema_v2::Data>,
@@ -179,7 +179,7 @@ impl InfoCache {
     pub fn is_cross_ks(&self) -> bool { self.cross_ks }
 
     /// Go `NewCache(store)`: install the store used to compact V2 btrees.
-    pub fn install_gc_store(&self, store: Arc<dyn tidb_txnkv::kv_storage::Storage>) {
+    pub fn install_gc_store(&self, store: Arc<dyn tidb_kv::kv_storage::Storage>) {
         *self.gc_store.write().unwrap() = Some(store);
     }
 

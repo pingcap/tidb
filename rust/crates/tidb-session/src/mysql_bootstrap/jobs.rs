@@ -36,7 +36,7 @@ use tidb_model::db::DBInfo;
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_model::JobVersion;
-use tidb_txnkv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::{
     bootstrap_default_resource_group, build_bootstrap_table, build_bootstrap_view, encode_error,
@@ -412,7 +412,7 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
     use std::sync::Arc;
     use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
     use tidb_domain_core::cluster_transactions::{ClusterTransactions, RealClusterTransactions};
-    use tidb_txnkv::rpc::UnaryCallContext;
+    use tidb_kv::rpc::UnaryCallContext;
     let error = |error: String| BootstrapError::Encode(error);
     let transactions = RealClusterTransactions::new(opener.clone(), timeout);
     let snapshot = || {
@@ -668,7 +668,7 @@ fn plan_with_executor<S: MetaSnapshot>(
     // `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')`.
     let alter_group = format!(
         "ALTER RESOURCE GROUP `default` BACKGROUND=(TASK_TYPES='{}')",
-        tidb_txnkv::INTERNAL_TXN_STATS
+        tidb_kv::INTERNAL_TXN_STATS
     );
     run(
         &mut overlay,

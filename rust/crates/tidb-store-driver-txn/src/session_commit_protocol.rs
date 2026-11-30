@@ -61,7 +61,7 @@ pub struct SessionTransactionOptions {
     /// `kv.ResourceGroupTagger`, and the statement ctx (with its `RUDetails`)
     /// every later call of the transaction is passed. `None` for a
     /// transaction no SQL session owns.
-    pub kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    pub kv_context: Option<tidb_kv::StatementKvContextCell>,
     /// The session's temporary tables, whose keys Go's
     /// `temporaryTableKVFilter` keeps out of the commit. `None` for a
     /// transaction no SQL session owns.
@@ -91,7 +91,7 @@ pub struct SessionTransactionOptions {
     /// `kv.ExplicitRequestSourceType` at activation (`SetTxnOption`,
     /// `prepareTxn`): the source every request of the transaction carries.
     /// `None` leaves the client's.
-    pub request_source: Option<tidb_txnkv::RequestSource>,
+    pub request_source: Option<tidb_kv::RequestSource>,
     /// Go `kv.BackgroundGoroutineLifecycleHooks`, set at activation
     /// (`baseTxnContextProvider.ActivateTxn`): the session's commit wait
     /// group counts every background secondary-commit goroutine.
@@ -212,7 +212,7 @@ impl SessionTransactionOptions {
 
     /// The source every request of the transaction carries.
     #[must_use]
-    pub fn with_request_source(mut self, source: tidb_txnkv::RequestSource) -> Self {
+    pub fn with_request_source(mut self, source: tidb_kv::RequestSource) -> Self {
         self.request_source = Some(source);
         self
     }
@@ -221,7 +221,7 @@ impl SessionTransactionOptions {
     #[must_use]
     pub fn with_statement_kv_context(
         mut self,
-        context: tidb_txnkv::StatementKvContextCell,
+        context: tidb_kv::StatementKvContextCell,
     ) -> Self {
         self.kv_context = Some(context);
         self

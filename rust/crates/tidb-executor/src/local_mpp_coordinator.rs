@@ -39,7 +39,7 @@ use tidb_planner_core_operator_physicalop::fragment::{
 use tidb_planner_core_operator_physicalop::{MppTask, PhysicalPlan, PhysicalTableScan};
 use tidb_proto::mpp::{ReportTaskStatusRequest, TaskMeta};
 use tidb_proto::tipb::{self, EncodeType, ExecType};
-use tidb_txnkv::{
+use tidb_kv::{
     KeyRange, MppBuildTasksRequest, MppClient, MppContext, MppError, MppQueryId, MppRpcError,
     MppStoreTask, MppTaskLocation, MppTaskState, MppVersion, QueryResponseError, QueryResultSubset,
 };
@@ -410,7 +410,7 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
             .statement
             .kv_context
             .as_ref()
-            .map(tidb_txnkv::StatementKvContextCell::get)
+            .map(tidb_kv::StatementKvContextCell::get)
             .unwrap_or_default()
             // Go `MPPClient.ConstructMPPTasks`: `ctx = context.WithValue(ctx,
             // tikv.TxnStartKey(), req.StartTS)`.
@@ -539,7 +539,7 @@ impl CoordinatorReports {
                 }
                 *state = MppTaskState::Cancelled;
             }
-            tidb_txnkv::CancelMppTasksParam {
+            tidb_kv::CancelMppTasksParam {
                 store_addresses,
                 requests: tasks.tasks.iter().map(|(meta, _)| meta.clone()).collect(),
             }
@@ -649,7 +649,7 @@ struct CoordinatorContext {
 
 impl MppContext for CoordinatorContext {
     fn check(&self) -> Result<(), tidb_terror::MysqlError> {
-        tidb_txnkv::MppContext::check(&self.memory)?;
+        tidb_kv::MppContext::check(&self.memory)?;
         if self.closed.load(Ordering::Acquire) {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_exeerrors::ERR_QUERY_INTERRUPTED.gen_with_stack_by_args(&[]),
@@ -659,7 +659,7 @@ impl MppContext for CoordinatorContext {
     }
 
     fn consume(&self, bytes: i64) {
-        tidb_txnkv::MppContext::consume(&self.memory, bytes);
+        tidb_kv::MppContext::consume(&self.memory, bytes);
     }
 }
 
@@ -781,7 +781,7 @@ impl LocalMppCoordinator {
             let kv_context = statement
                 .kv_context
                 .as_ref()
-                .map(tidb_txnkv::StatementKvContextCell::get)
+                .map(tidb_kv::StatementKvContextCell::get)
                 .unwrap_or_default();
             let rpc_interceptor = statement.rpc_interceptor.clone();
             // Go: `_, allowTiFlashFallback := AllowFallbackToTiKV[kv.TiFlash]`.
@@ -977,8 +977,8 @@ impl LocalMppCoordinator {
 fn dispatch_all(
     client: &Arc<dyn MppClient>,
     mpp_ctx: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
-    rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+    kv_context: &tidb_kv::StatementKvContext,
+    rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
     mpp_reqs: Vec<MppDispatchRequest>,
     reports: &CoordinatorReports,
@@ -1018,7 +1018,7 @@ fn dispatch_all(
 fn trigger_fallback(need_trigger_fallback: bool, err: MppError) -> MppError {
     match err {
         MppError::Other(_) if need_trigger_fallback => MppError::Sql(
-            tidb_terror::MysqlError::from_terror(&tidb_txnkv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT),
+            tidb_terror::MysqlError::from_terror(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT),
         ),
         err => err,
     }
@@ -1040,8 +1040,8 @@ fn dispatch_log_fields(req_meta: &TaskMeta, err: String) -> [tidb_log::Field; 4]
 fn handle_dispatch_req(
     client: &Arc<dyn MppClient>,
     mpp_ctx: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
-    rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+    kv_context: &tidb_kv::StatementKvContext,
+    rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
     req: MppDispatchRequest,
     reports: &CoordinatorReports,
@@ -1118,7 +1118,7 @@ fn handle_dispatch_req(
         reports.dispatch_failed.store(true, Ordering::Release);
         send_error(resp_tx, reports, client,
             &MppError::Sql(tidb_terror::MysqlError::from_terror(
-                &tidb_txnkv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
+                &tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
             )),
         );
         return;
@@ -1181,8 +1181,8 @@ fn mpp_stream_error(reports: &CoordinatorReports, msg: &str, req_meta: &TaskMeta
 fn receive_results(
     client: &Arc<dyn MppClient>,
     mpp_ctx: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
-    rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+    kv_context: &tidb_kv::StatementKvContext,
+    rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
     req_meta: &TaskMeta,
     task_meta: TaskMeta,
@@ -1266,7 +1266,7 @@ fn receive_results(
 fn send_to_resp_ch(
     mpp_ctx: &Arc<dyn MppContext>,
     resp_tx: &SyncSender<MppResponse>,
-    resp: tidb_txnkv::QueryResultSubset,
+    resp: tidb_kv::QueryResultSubset,
     resp_size: i64,
 ) -> bool {
     let resp_size = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/testMPPOOMPanic").is_some_and(|val| val.bool()) && resp_size != 0 {
@@ -1306,7 +1306,7 @@ fn send_error(
     reports.cancel_mpp_tasks(client);
 }
 
-impl tidb_txnkv::Response for LocalMppCoordinator {
+impl tidb_kv::Response for LocalMppCoordinator {
     /// Go `Next` / `nextImpl`: the next root packet, checking the
     /// statement's kill every three seconds while waiting.
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
@@ -1475,17 +1475,17 @@ mod tests {
 
     /// Go `MPPClient` as `cancelMppTasks` calls it: the cancels it was sent.
     #[derive(Debug, Default)]
-    struct CancelRecorder(Mutex<Vec<tidb_txnkv::CancelMppTasksParam>>);
+    struct CancelRecorder(Mutex<Vec<tidb_kv::CancelMppTasksParam>>);
 
     impl MppClient for CancelRecorder {
-        fn cancel_mpp_tasks(&self, param: tidb_txnkv::CancelMppTasksParam) {
+        fn cancel_mpp_tasks(&self, param: tidb_kv::CancelMppTasksParam) {
             self.0.lock().unwrap().push(param);
         }
         fn construct_mpp_tasks(
             &self,
             _: &Arc<dyn MppContext>,
             _: MppBuildTasksRequest,
-            _: &tidb_txnkv::StatementKvContext,
+            _: &tidb_kv::StatementKvContext,
             _: tidb_tiflashcompute::DispatchPolicy,
             _: tidb_tiflash::ReplicaRead,
             _: &mut dyn FnMut(String),
@@ -1498,8 +1498,8 @@ mod tests {
             _: &MppStoreTask,
             _: &TaskMeta,
             _: &[u8],
-            _: &tidb_txnkv::StatementKvContext,
-            _: &tidb_txnkv::RpcInterceptorOption,
+            _: &tidb_kv::StatementKvContext,
+            _: &tidb_kv::RpcInterceptorOption,
             _: &mut Backoffer,
         ) -> Result<tidb_proto::mpp::DispatchTaskResponse, MppRpcError> {
             unreachable!()
@@ -1510,10 +1510,10 @@ mod tests {
             _: &str,
             _: &TaskMeta,
             _: &TaskMeta,
-            _: &tidb_txnkv::StatementKvContext,
-            _: &tidb_txnkv::RpcInterceptorOption,
+            _: &tidb_kv::StatementKvContext,
+            _: &tidb_kv::RpcInterceptorOption,
             _: &mut Backoffer,
-        ) -> Result<Box<dyn tidb_txnkv::MppStreamResponse>, MppRpcError> {
+        ) -> Result<Box<dyn tidb_kv::MppStreamResponse>, MppRpcError> {
             unreachable!()
         }
         fn get_mpp_store_count(&self) -> Result<usize, String> {
@@ -1880,7 +1880,7 @@ mod tests {
             let mut coord = coordinator(reports, true, &coll);
             let ru_details = Arc::new(tikv_client::RuDetails::new());
             coord.ru_details = Some(Arc::clone(&ru_details));
-            (tidb_txnkv::Response::close(&mut coord), ru_details.tiflash_ru())
+            (tidb_kv::Response::close(&mut coord), ru_details.tiflash_ru())
         };
         let consumption = tikv_client::proto::resource_manager::Consumption {
             r_r_u: 2.5,

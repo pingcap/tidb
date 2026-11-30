@@ -35,11 +35,11 @@ use std::sync::{Arc, Mutex};
 
 use prost::Message;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::QueryResultSubset;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
 use tidb_copr::query_transport::QueryOperation;
 use tidb_copr::query_transport::QueryTransport;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::TransportRequest;
 use tidb_copr::cop_client::CopClient;
 use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
@@ -52,7 +52,7 @@ use tidb_sessionctx::StmtContext;
 use tidb_proto::tipb::{
     Chunk, DagRequest, ExecType, Expr, ExprType, ScalarFuncSig, SelectResponse,
 };
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 /// The region's rows, as `(id, s)`. `'A'` and `'a'` differ only in case, so a
 /// case-insensitive and a binary collation disagree about how many of them
@@ -116,7 +116,7 @@ struct Observation {
     /// statement's division scale, omitted from the wire at its default.
     div_precision_increment: Option<u32>,
     /// `kv.Request.Priority`, Go `RequestBuilder.getKVPriority(StmtCtx.Priority)`.
-    priority: tidb_txnkv::Priority,
+    priority: tidb_kv::Priority,
     /// `kv.Request.NotFillCache`, Go `StmtCtx.NotFillCache` (`SQL_NO_CACHE`).
     not_fill_cache: bool,
 }
@@ -134,7 +134,7 @@ struct FakeResponse {
     subsets: Vec<QueryResultSubset>,
 }
 
-impl tidb_txnkv::Response for FakeResponse {
+impl tidb_kv::Response for FakeResponse {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         Ok(if self.subsets.is_empty() {
             None
@@ -332,7 +332,7 @@ fn fixture(collation: &str) -> (SessionExtendedInfoSchema, Arc<FakeRegion>, Clus
         },
     ];
     let storage = ClusterTableStorage::new(MutationBuffer::new(), snapshot)
-        .with_client(client as Arc<dyn tidb_txnkv::Client>);
+        .with_client(client as Arc<dyn tidb_kv::Client>);
     let mut catalog = tidb_infoschema_perfschema::mock_catalog();
     catalog.register_kv("t", TableCommon::new(93, columns));
     (catalog, region, storage)
@@ -600,7 +600,7 @@ fn each_request_carries_the_statements_priority_and_cache_policy() {
     let observation = sole_observation(&region);
     assert_eq!(
         observation.priority,
-        tidb_txnkv::Priority::High,
+        tidb_kv::Priority::High,
         "HIGH_PRIORITY travels as kv.PriorityHigh"
     );
     assert!(
@@ -616,6 +616,6 @@ fn each_request_carries_the_statements_priority_and_cache_policy() {
     )
     .expect("the scan is served by the coprocessor");
     let observation = sole_observation(&region);
-    assert_eq!(observation.priority, tidb_txnkv::Priority::Normal);
+    assert_eq!(observation.priority, tidb_kv::Priority::Normal);
     assert!(!observation.not_fill_cache);
 }

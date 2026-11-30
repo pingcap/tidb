@@ -26,11 +26,11 @@ use tidb_kv::cluster_storage::DuplicateKeyHint;
 use tidb_model::{GoShared, TableInfo};
 use tidb_tablecodec::table_key::{decode_key_head, KeyHead, RecordHandle};
 use tidb_tablecodec::{decode_handle_to_datum_map, decode_table_row_to_map, render_index_values_from_columns, INDEX_ID_MASK};
-use tidb_txnkv::{CommonHandle, Handle, IntHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle};
 
 use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
-use tidb_txnkv::driver::transaction_error::{RedactArg, Redaction, WriteConflict, WriteConflictArgs};
-use tidb_txnkv::TXN_RETRYABLE_MARK;
+use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict, WriteConflictArgs};
+use tidb_kv::TXN_RETRYABLE_MARK;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
 
 /// Retryable transaction failure exposed by the TiDB KV driver boundary.

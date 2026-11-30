@@ -27,9 +27,9 @@ use tidb_proto::{
     KvrpcOp, KvrpcPessimisticAction, KvrpcPessimisticLockRequest, KvrpcPessimisticLockResponse,
     KvrpcPrewriteRequest, KvrpcPrewriteResponse,
 };
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use crate::realtikv_fixture::{route, send, timestamp};
@@ -217,7 +217,7 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
                 key.clone(),
                 b"resolved-writer".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),
@@ -271,7 +271,7 @@ fn a_live_pessimistic_lock_survives_the_prewrite_and_still_commits() {
                 key.clone(),
                 b"must-not-win".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &writer_call,
@@ -420,7 +420,7 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
                 secondary.clone(),
                 b"after-orphan-recovery".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),

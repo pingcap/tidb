@@ -78,7 +78,7 @@ impl KvTableError {
         match self {
             KvTableError::Storage(StorageError::Sql(error)) | KvTableError::Mysql(error) => error,
             KvTableError::Storage(StorageError::Retryable(_)) => {
-                MysqlError::from_terror(&tidb_txnkv::tikv_errors::ERR_REGION_UNAVAILABLE)
+                MysqlError::from_terror(&tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE)
             }
             KvTableError::Storage(other) => MysqlError::unknown(other.to_string()),
             KvTableError::Generation {

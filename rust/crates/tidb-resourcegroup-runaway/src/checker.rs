@@ -395,7 +395,7 @@ fn resource_control_context(req: &mut kvrpcpb::Context) -> &mut kvrpcpb::Resourc
     req.resource_control_context.get_or_insert_with(Default::default)
 }
 
-impl tidb_txnkv::RunawayChecker for Checker {
+impl tidb_kv::RunawayChecker for Checker {
     fn before_executor(&self) -> Result<String, TerrorError> {
         Checker::before_executor(self)
     }

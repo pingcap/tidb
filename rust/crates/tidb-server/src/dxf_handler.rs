@@ -180,7 +180,7 @@ pub(crate) fn serve_with_context(
     };
     let (ctx, cancel) =
         tidb_gocontext::Context::with_timeout(parent, std::time::Duration::from_secs(10));
-    let ctx = tidb_dxf_storage::with_internal_source_type(&ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(&ctx, tidb_kv::INTERNAL_DIST_TASK);
     let result: Result<serde_json::Value, (Code, String)> = (|| {
         let internal =
             |error: tidb_dxf_handle::HandleError| (Code::INTERNAL_SERVER_ERROR, error.to_string());
@@ -260,7 +260,7 @@ pub(crate) fn serve_with_context(
                         store
                             .run_in_new_txn(
                                 &ctx,
-                                tidb_txnkv::INTERNAL_DIST_TASK,
+                                tidb_kv::INTERNAL_DIST_TASK,
                                 true,
                                 &mut |txn| {
                                     tidb_meta::transaction::Mutator::new(txn)

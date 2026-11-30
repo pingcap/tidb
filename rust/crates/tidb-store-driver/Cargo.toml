@@ -13,7 +13,7 @@ tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-config = { path = "../tidb-config" }
 tikv-client.workspace = true
 tidb-pd-client = { path = "../tidb-pd-client" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 
 [lints]
 workspace = true

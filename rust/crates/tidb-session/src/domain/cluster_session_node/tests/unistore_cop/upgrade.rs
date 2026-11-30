@@ -377,7 +377,7 @@ fn test_init_legacy_ecdsa_session_token() {
     tidb_meta::MetaStore::run_in_new_txn(
         &meta,
         &tidb_gocontext::Context::background(),
-        tidb_txnkv::INTERNAL_TXN_BOOTSTRAP,
+        tidb_kv::INTERNAL_TXN_BOOTSTRAP,
         false,
         &mut |txn| {
             disabled = tidb_meta::transaction::Mutator::new(txn).get_legacy_ecdsa_session_token_disabled()?;

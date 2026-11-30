@@ -507,7 +507,7 @@ pub struct Session {
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
-    statement_kv_context: tidb_txnkv::StatementKvContextCell,
+    statement_kv_context: tidb_kv::StatementKvContextCell,
     /// Go `SessionVars.TxnCtx` of the open transaction; `Some` is `InTxn`.
     txn_ctx: Option<txn::TxnCtx>,
     /// Go `LazyTxn.writeSLI`: transaction write-throughput state shared by
@@ -1084,7 +1084,7 @@ impl Session {
             routed_statement_kind: None,
             previous_summary_statement: None,
             statement_stats: tidb_topsql_stmtstats::create_statement_stats(),
-            statement_kv_context: tidb_txnkv::StatementKvContextCell::default(),
+            statement_kv_context: tidb_kv::StatementKvContextCell::default(),
             txn_ctx: None,
             write_sli: tidb_sli::TxnWriteThroughputSli::default(),
             local_temporary_tables: Vec::new(),
@@ -1643,22 +1643,22 @@ impl Session {
     /// must use the same decision.
     fn effective_replica_read(
         &self,
-        mode: tidb_txnkv::ReplicaReadType,
+        mode: tidb_kv::ReplicaReadType,
         read_only: bool,
-    ) -> tidb_txnkv::ReplicaReadType {
+    ) -> tidb_kv::ReplicaReadType {
         if !read_only || self.stmt_rc_check_ts() || self.rc_write_check_ts() {
-            return tidb_txnkv::ReplicaReadType::Leader;
+            return tidb_kv::ReplicaReadType::Leader;
         }
         if self.stmt_hints.has_replica_read_hint {
-            return tidb_txnkv::ReplicaReadType::from_raw(self.stmt_hints.replica_read);
+            return tidb_kv::ReplicaReadType::from_raw(self.stmt_hints.replica_read);
         }
-        if mode == tidb_txnkv::ReplicaReadType::ClosestAdaptive
+        if mode == tidb_kv::ReplicaReadType::ClosestAdaptive
             && self
                 .cluster_topology
                 .as_ref()
                 .is_some_and(|topology| !topology.adaptive_enabled())
         {
-            tidb_txnkv::ReplicaReadType::Leader
+            tidb_kv::ReplicaReadType::Leader
         } else {
             mode
         }
@@ -3360,7 +3360,7 @@ impl Session {
         &self,
         in_stmt_buf_cleanup: Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<Arc<dyn Fn(u64) + Send + Sync>> {
-        if tidb_txnkv::txn_total_size_limit() != tidb_txnkv::DEFAULT_TXN_TOTAL_SIZE_LIMIT {
+        if tidb_kv::txn_total_size_limit() != tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT {
             return None;
         }
         let footprint = Arc::clone(&self.mem_db_footprint);

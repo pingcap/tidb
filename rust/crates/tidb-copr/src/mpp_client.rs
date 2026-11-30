@@ -38,9 +38,9 @@ use prost::Message as _;
 use tidb_proto::mpp::{
     DispatchTaskRequest, EstablishMppConnectionRequest, MppDataPacket, TaskMeta,
 };
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tikv_client::tikv::Backoffer;
-use tidb_txnkv::{
+use tidb_kv::{
     MppBuildTasksRequest, MppContext, MppError, MppRpcError, MppStoreTask, MppStreamResponse,
     QueryResponseError, QueryResultSubset,
 };
@@ -53,7 +53,7 @@ impl<S: tikv_client::PdClient> crate::mpp_probe::MppAliveClient for MppHealthCli
         // Go's background ctx: no statement can stop a health probe.
         self.0.block_on(probe_mpp_store(
             address,
-            &tidb_txnkv::BackgroundMppContext,
+            &tidb_kv::BackgroundMppContext,
             &self.0,
             timeout,
         ))
@@ -258,19 +258,19 @@ impl<S: tikv_client::PdClient> MPPClient<S> {
     fn target(
         &self,
         address: &str,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     ) -> MppTarget<S> {
         MppTarget::new(&self.store, address, rpc_interceptor)
     }
 
 }
 
-impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> {
+impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
     /// Go `MPPClient.CancelMPPTasks`: the cancel request names the gather by
     /// the first request, and goes to every store running one of its tasks
     /// at once; a failure is logged and, on a compute node, invalidates the
     /// compute-store cache (`cancel_mpp_task`).
-    fn cancel_mpp_tasks(&self, param: tidb_txnkv::CancelMppTasksParam) {
+    fn cancel_mpp_tasks(&self, param: tidb_kv::CancelMppTasksParam) {
         let Some(first) = param.requests.first() else {
             return;
         };
@@ -278,7 +278,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
             return;
         }
         let meta = cancel_task_meta(first);
-        let interceptor = tidb_txnkv::RpcInterceptorOption::default();
+        let interceptor = tidb_kv::RpcInterceptorOption::default();
         let targets: Vec<MppTarget<S>> = param
             .store_addresses
             .keys()
@@ -323,7 +323,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
         &self,
         ctx: &Arc<dyn MppContext>,
         request: MppBuildTasksRequest,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
         dispatch_policy: tidb_tiflashcompute::DispatchPolicy,
         replica_read: tidb_tiflash::ReplicaRead,
         append_warning: &mut dyn FnMut(String),
@@ -382,8 +382,8 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
         task: &MppStoreTask,
         meta: &TaskMeta,
         encoded_plan: &[u8],
-        kv_context: &tidb_txnkv::StatementKvContext,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+        kv_context: &tidb_kv::StatementKvContext,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
         bo: &mut Backoffer,
     ) -> Result<tidb_proto::mpp::DispatchTaskResponse, MppRpcError> {
         let target = self.target(&task.address, rpc_interceptor);
@@ -467,8 +467,8 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
         address: &str,
         sender: &TaskMeta,
         receiver: &TaskMeta,
-        kv_context: &tidb_txnkv::StatementKvContext,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+        kv_context: &tidb_kv::StatementKvContext,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
         bo: &mut Backoffer,
     ) -> Result<Box<dyn MppStreamResponse>, MppRpcError> {
         let target = self.target(address, rpc_interceptor);
@@ -686,14 +686,14 @@ pub(crate) fn mpp_windows_are_ordered<'a>(
     next != 0
 }
 
-fn move_mpp_range(range: tidb_txnkv::KeyRange) -> tidb_proto::CoprocessorKeyRange {
+fn move_mpp_range(range: tidb_kv::KeyRange) -> tidb_proto::CoprocessorKeyRange {
     tidb_proto::CoprocessorKeyRange {
         start: range.start_key.into_bytes().into(),
         end: range.end_key.into_bytes().into(),
     }
 }
 
-fn valid_mpp_range(range: &tidb_txnkv::KeyRange) -> bool {
+fn valid_mpp_range(range: &tidb_kv::KeyRange) -> bool {
     range.end_key.is_empty() || range.start_key < range.end_key
 }
 
@@ -715,7 +715,7 @@ fn has_disjoint_mpp_regions(regions: &[tikv_client::RegionWithLeader]) -> bool {
 /// Consumes complete ranges in key order and validates each one as it passes
 /// the cursor. A clipped range stays at the cursor until its end is reached.
 fn advance_mpp_window(
-    ranges: &[tidb_txnkv::KeyRange],
+    ranges: &[tidb_kv::KeyRange],
     cursor: &mut usize,
     limit: Option<&[u8]>,
 ) -> Option<()> {
@@ -738,7 +738,7 @@ fn advance_mpp_window(
 }
 
 fn plan_mpp_windows(
-    ranges: &[tidb_txnkv::KeyRange],
+    ranges: &[tidb_kv::KeyRange],
     regions: &[tikv_client::RegionWithLeader],
 ) -> Option<Vec<Option<RegionRangePlan>>> {
     if !has_disjoint_mpp_regions(regions) {
@@ -848,7 +848,7 @@ pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     ranges: &crate::batch_cop_tasks::Ranges,
     memory: &dyn MppContext,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<Vec<crate::batch_cop_tasks::LocatedRegion>, String> {
     use crate::batch_cop_tasks::Ranges;
     use crate::cop_store::NativeCopStore;
@@ -1138,7 +1138,7 @@ pub(crate) struct MppTarget<S: tikv_client::PdClient> {
     /// Whether the task runs on a TiFlash compute node from the region
     /// cache's compute-store list, which a send failure invalidates.
     compute_cache: bool,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
 }
 
 impl<S: tikv_client::PdClient> Clone for MppTarget<S> {
@@ -1158,7 +1158,7 @@ impl<S: tikv_client::PdClient> MppTarget<S> {
     pub(crate) fn new(
         store: &TikvStore<S>,
         address: &str,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     ) -> Self {
         let config = tidb_config::config_tree::config::get_global_config();
         Self {
@@ -1188,7 +1188,7 @@ impl<S: tikv_client::PdClient> MppTarget<S> {
 /// coordinator's ctx: the MPP RPCs `future` sends run the statement's
 /// interceptor (client-go's `interceptedClient` reads it from the ctx).
 pub(crate) async fn under_rpc_interceptor<F: std::future::Future>(
-    interceptor: &tidb_txnkv::RpcInterceptorOption,
+    interceptor: &tidb_kv::RpcInterceptorOption,
     future: F,
 ) -> F::Output {
     match interceptor.handle() {
@@ -1421,7 +1421,7 @@ impl<S: tikv_client::PdClient> MppStreamResponse for MppQueryResponse<S> {
     }
 }
 
-impl<S: tikv_client::PdClient> tidb_txnkv::Response for MppQueryResponse<S> {
+impl<S: tikv_client::PdClient> tidb_kv::Response for MppQueryResponse<S> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         if self.closed {
             return Ok(None);
@@ -1455,7 +1455,7 @@ impl<S: tikv_client::PdClient> tidb_txnkv::Response for MppQueryResponse<S> {
 
 impl<S: tikv_client::PdClient> Drop for MppQueryResponse<S> {
     fn drop(&mut self) {
-        let _ = tidb_txnkv::Response::close(self);
+        let _ = tidb_kv::Response::close(self);
     }
 }
 
@@ -1630,7 +1630,7 @@ mod dispatch_context_tests {
 mod mpp_read_batch_tests {
     use super::*;
     use tidb_executor::mpp_coordinator::{ExecutorWithRetry, MppGatherResponse, MppTaskResponses};
-    use tidb_txnkv::Response as _;
+    use tidb_kv::Response as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tidb_pd_client::ClusterSecurity;
@@ -1649,8 +1649,8 @@ mod mpp_read_batch_tests {
         security: &ClusterSecurity,
     ) -> (TikvStore<TestPd>, Arc<tidb_unistore::cluster::Cluster>) {
         let (_rpc, pd, cluster) = tidb_unistore::mock::new(Vec::new()).unwrap();
-        let config = tidb_txnkv::driver::tikv_store::cluster_security(security);
-        let runtime = tidb_txnkv::driver::tikv_store::store_runtime().unwrap();
+        let config = tidb_kv::driver::tikv_store::cluster_security(security);
+        let runtime = tidb_kv::driver::tikv_store::store_runtime().unwrap();
         let store = runtime
             .block_on(async {
                 let connect = tikv_client::tikv::TikvConnect::new_rpc_client(&config)?;
@@ -2061,7 +2061,7 @@ mod mpp_read_batch_tests {
         let counter = KvExecCounterHandle::default();
         counter.initialize(&stats, b"sql", b"plan");
         let mut target = fixture.target(false);
-        target.rpc_interceptor = tidb_txnkv::RpcInterceptorOption::new(counter.rpc_interceptor());
+        target.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
         let mut response = fixture
             .open_target(&target, tidb_variable::mem_quota::StatementMemory::default())
             .unwrap();
@@ -2174,7 +2174,7 @@ mod mpp_read_batch_tests {
                     Arc::new(tidb_variable::mem_quota::StatementMemory::default());
                 // A budget with nothing left: the failed send is not retried.
                 let mut bo = Backoffer::new(Default::default(), 0);
-                let result = tidb_txnkv::MppClient::dispatch_mpp_task(
+                let result = tidb_kv::MppClient::dispatch_mpp_task(
                     &client,
                     &ctx,
                     &MppStoreTask {
@@ -2253,7 +2253,7 @@ mod mpp_read_batch_tests {
             Arc::new(tidb_variable::mem_quota::StatementMemory::default());
         let mut bo = Backoffer::new(Default::default(), 0);
         let epoch = region.region.region_epoch.clone().unwrap();
-        tidb_txnkv::MppClient::dispatch_mpp_task(
+        tidb_kv::MppClient::dispatch_mpp_task(
             &client,
             &ctx,
             &MppStoreTask {
@@ -2554,11 +2554,11 @@ mod mpp_read_batch_tests {
     /// without a store or a request.
     #[test]
     fn cancel_mpp_tasks_sends_one_cancel_per_store() {
-        use tidb_txnkv::MppClient as _;
+        use tidb_kv::MppClient as _;
         let fixture = Fixture::new();
         let client = MPPClient::new(fixture.store.clone(), || 1);
         let meta = TaskMeta { start_ts: 9, gather_id: 2, task_id: 5, ..TaskMeta::default() };
-        let param = |stores: &[&str], requests: Vec<TaskMeta>| tidb_txnkv::CancelMppTasksParam {
+        let param = |stores: &[&str], requests: Vec<TaskMeta>| tidb_kv::CancelMppTasksParam {
             store_addresses: stores.iter().map(|store| ((*store).to_owned(), true)).collect(),
             requests,
         };
@@ -2742,7 +2742,7 @@ mod mpp_read_batch_tests {
         let end = b"z".to_vec();
         let (start_ptr, end_ptr) = (start.as_ptr(), end.as_ptr());
         let mut ranges = crate::batch_cop_tasks::Ranges::Logical(vec![
-            tidb_txnkv::KeyRange::new(start.into(), end.into()),
+            tidb_kv::KeyRange::new(start.into(), end.into()),
         ]);
         let regions = vec![region(1, b"", b"m"), region(2, b"m", b"")];
         let first_plan = plan_mpp_regions(&ranges, regions.clone());
@@ -2764,7 +2764,7 @@ mod mpp_read_batch_tests {
         let keys = [(b"a", b"b"), (b"x", b"y"), (b"c", b"d")];
         let mut input = crate::batch_cop_tasks::Ranges::Logical(
             keys.iter()
-                .map(|(start, end)| tidb_txnkv::KeyRange::new(start.as_slice().into(), end.as_slice().into()))
+                .map(|(start, end)| tidb_kv::KeyRange::new(start.as_slice().into(), end.as_slice().into()))
                 .collect(),
         );
         let region = region(1, b"", b"m");
@@ -2787,7 +2787,7 @@ mod mpp_read_batch_tests {
         let start = b"a".to_vec();
         let end = b"z".to_vec();
         let (start_ptr, end_ptr) = (start.as_ptr(), end.as_ptr());
-        let mut input = Ranges::Logical(vec![tidb_txnkv::KeyRange::new(start.into(), end.into())]);
+        let mut input = Ranges::Logical(vec![tidb_kv::KeyRange::new(start.into(), end.into())]);
         let plans = plan_mpp_regions(&input, vec![
             region(1, b"", b"g"), region(2, b"g", b"p"), region(3, b"p", b""),
         ]);
@@ -2815,7 +2815,7 @@ mod mpp_read_batch_tests {
             native_range(b"b", b"c"), native_range(b"p", b"x"),
         ]);
         let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let kv_context = tidb_txnkv::StatementKvContext::default();
+        let kv_context = tidb_kv::StatementKvContext::default();
         let infos = split_key_ranges_by_locations(&store, &ranges, &memory, &kv_context)
             .unwrap()
             .into_iter()

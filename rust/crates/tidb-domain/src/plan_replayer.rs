@@ -312,7 +312,7 @@ pub trait ServerInfoSource {
 pub fn plan_replayer_ctx() -> TraceContext {
     with_internal_source_type(
         &TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+        tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
     )
 }
 

@@ -856,7 +856,7 @@ impl MvccStore {
         if lock_wait_time == tidb_unistore_lockwaiter::LOCK_NO_WAIT {
             return None;
         }
-        let key_hash = tidb_txnkv::fingerprint64(&locked.key);
+        let key_hash = tidb_kv::fingerprint64(&locked.key);
         let wait_time = self.normalize_wait_time(lock_wait_time);
         let lock_ts = locked.lock_version;
         let waiter = self

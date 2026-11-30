@@ -94,8 +94,8 @@ fn ddl_backfiller(job_type: ActionType) -> Option<&'static str> {
 /// Go `getDDLRequestSource`.
 fn get_ddl_request_source(job_type: ActionType) -> String {
     match ddl_backfiller(job_type) {
-        Some(tp) => format!("{}{tp}", tidb_txnkv::INTERNAL_TXN_BACKFILL_DDL_PREFIX),
-        None => tidb_txnkv::INTERNAL_TXN_DDL.to_owned(),
+        Some(tp) => format!("{}{tp}", tidb_kv::INTERNAL_TXN_BACKFILL_DDL_PREFIX),
+        None => tidb_kv::INTERNAL_TXN_DDL.to_owned(),
     }
 }
 
@@ -110,13 +110,13 @@ impl ReorgContext {
 
     /// Go `ReorgContext.getResourceGroupTaggerForTopSQL`: the tag the job's
     /// requests carry, its SQL digest, while Top SQL is on.
-    fn get_resource_group_tagger_for_top_sql(&self) -> Option<tidb_txnkv::StatementResourceGroupTagger> {
+    fn get_resource_group_tagger_for_top_sql(&self) -> Option<tidb_kv::StatementResourceGroupTagger> {
         if !tidb_topsql_state::top_sql_enabled() {
             return None;
         }
         let digest = self.cache_digest.as_ref()?.as_bytes().to_vec();
         Some(std::sync::Arc::new(move || {
-            let mut tagger = tidb_txnkv::ResourceGroupTagBuilder::new(
+            let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(
                 tidb_keyspace::get_keyspace_name_bytes_by_settings(),
             );
             tagger.set_sql_digest(&digest);
@@ -159,10 +159,10 @@ pub(crate) fn set_ddl_source_for_diagnosis(job_id: i64, job_type: ActionType) ->
 /// Go's DDL scheduler context, `kv.WithInternalSourceType(ctx,
 /// kv.InternalTxnDDL)`: the source of a DDL transaction that reads or
 /// writes the job's metadata.
-pub(crate) fn internal_ddl_source() -> tidb_txnkv::RequestSource {
-    tidb_txnkv::RequestSource {
+pub(crate) fn internal_ddl_source() -> tidb_kv::RequestSource {
+    tidb_kv::RequestSource {
         internal: true,
-        source_type: tidb_txnkv::INTERNAL_TXN_DDL.to_owned(),
+        source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
         explicit_source_type: String::new(),
     }
 }
@@ -170,8 +170,8 @@ pub(crate) fn internal_ddl_source() -> tidb_txnkv::RequestSource {
 /// Go `kv.WithInternalSourceAndTaskType(ctx, jobContext.ddlJobSourceType(),
 /// kvutil.ExplicitTypeDDL)`: the source of the job's backfill reads and
 /// writes (`BackfillData`, `GetRangeEndKey`, `getTableRange`).
-pub(crate) fn backfill_request_source(job_id: i64) -> tidb_txnkv::RequestSource {
-    tidb_txnkv::RequestSource {
+pub(crate) fn backfill_request_source(job_id: i64) -> tidb_kv::RequestSource {
+    tidb_kv::RequestSource {
         internal: true,
         // Go `ddlCtx.jobContext(jobID).ddlJobSourceType()`.
         source_type: JOB_CTX_MAP
@@ -204,7 +204,7 @@ pub(crate) fn job_resource_group_name(job_id: i64, reorg_meta_group: Option<&str
 /// context.
 pub(crate) fn get_resource_group_tagger_for_top_sql(
     job_id: i64,
-) -> Option<tidb_txnkv::StatementResourceGroupTagger> {
+) -> Option<tidb_kv::StatementResourceGroupTagger> {
     JOB_CTX_MAP
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -240,7 +240,7 @@ mod tests {
         // ExplicitTypeDDL)` for the job's backfill.
         assert_eq!(
             backfill_request_source(9_100),
-            tidb_txnkv::RequestSource {
+            tidb_kv::RequestSource {
                 internal: true,
                 source_type: "ddl_add_index".to_owned(),
                 explicit_source_type: "ddl".to_owned(),

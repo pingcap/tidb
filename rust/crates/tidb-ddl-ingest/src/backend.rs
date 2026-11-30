@@ -312,7 +312,7 @@ impl LitBackendCtx {
         let codec = self.backend.get_tikv_codec();
         for id in ids {
             let start = tidb_tablecodec::table_key::encode_index_seek_key(id, index_id, &[]);
-            let end = tidb_txnkv::Key::from_bytes(start.clone())
+            let end = tidb_kv::Key::from_bytes(start.clone())
                 .prefix_next()
                 .as_bytes()
                 .to_vec();

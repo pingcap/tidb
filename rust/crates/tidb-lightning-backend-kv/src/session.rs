@@ -10,7 +10,7 @@ use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStor
 use tidb_lightning_backend_encode::SessionOptions;
 use tidb_lightning_verification::KvPair;
 use tidb_tblctx::{ImportSessionVars, RowEncodingConfig, StaticMutateContext};
-use tidb_txnkv::{AssertionOp, Key};
+use tidb_kv::{AssertionOp, Key};
 
 /// Go `MemBuf`: the KV pairs one `AddRecord` set.
 #[derive(Clone, Debug, Default)]
@@ -66,7 +66,7 @@ impl TableStorage for MemBuf {
         &mut self,
         key: Key,
         value: Vec<u8>,
-        _flags: &[tidb_txnkv::FlagsOp],
+        _flags: &[tidb_kv::FlagsOp],
         _assertion: AssertionOp,
     ) -> Result<(), StorageError> {
         self.push(key, value);

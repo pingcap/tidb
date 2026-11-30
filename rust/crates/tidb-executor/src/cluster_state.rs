@@ -811,7 +811,7 @@ use tidb_charset::Collation;
                 user_name: Some(name.to_owned()),
                 user_host: Some(host.to_owned()),
             });
-        let client: Arc<dyn tidb_txnkv::Client> = match (&self.server_info_syncer, &self.cluster_peer) {
+        let client: Arc<dyn tidb_kv::Client> = match (&self.server_info_syncer, &self.cluster_peer) {
             (Some(syncer), Some(peer)) => {
                 let syncer = Arc::clone(syncer);
                 Arc::new(crate::cluster_peer::TiDbMemCopClient::new(
@@ -1080,10 +1080,10 @@ impl std::fmt::Debug for LocalTiDbCopClient {
     }
 }
 
-impl tidb_txnkv::Client for LocalTiDbCopClient {
-    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+impl tidb_kv::Client for LocalTiDbCopClient {
+    fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         use prost::Message;
         let metadata = request.metadata();
         // A session that discovers TiDBs but cannot reach them.
@@ -1120,31 +1120,31 @@ impl tidb_txnkv::Client for LocalTiDbCopClient {
         let answer = builder
             .build(&dag.executors)
             .and_then(|plan| self.viewer.handle_cop_plan(&ctx, &self.catalog, None, &dag, &plan))
-            .map(|response| tidb_txnkv::QueryResultSubset {
+            .map(|response| tidb_kv::QueryResultSubset {
                 data: response.encode_to_vec().into(),
                 runtime: None,
             })
-            .map_err(|error| tidb_txnkv::QueryResponseError::Sql {
+            .map_err(|error| tidb_kv::QueryResponseError::Sql {
                 code: 1105,
                 message: format!("other error: {error}"),
             });
         Ok(Box::new(LocalTiDbCopResponse(Some(answer))))
     })()
-        .unwrap_or_else(|error| tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(error)))
+        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
     }
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
-        tidb_txnkv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
+        tidb_kv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
     }
 }
 
 /// The one answer of [`LocalTiDbCopClient`].
 struct LocalTiDbCopResponse(
-    Option<Result<tidb_txnkv::QueryResultSubset, tidb_txnkv::QueryResponseError>>,
+    Option<Result<tidb_kv::QueryResultSubset, tidb_kv::QueryResponseError>>,
 );
 
-impl tidb_txnkv::Response for LocalTiDbCopResponse {
-    fn next(&mut self) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+impl tidb_kv::Response for LocalTiDbCopResponse {
+    fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
         match self.0.take() {
             None => Ok(None),
             Some(Ok(subset)) => Ok(Some(subset)),
@@ -1152,7 +1152,7 @@ impl tidb_txnkv::Response for LocalTiDbCopResponse {
         }
     }
 
-    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+    fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
         self.0 = None;
         Ok(())
     }

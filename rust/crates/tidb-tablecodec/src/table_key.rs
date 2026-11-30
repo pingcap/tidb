@@ -141,7 +141,7 @@ pub enum KeyHead {
 
 /// Wire-level row handle decoded from a table record key.
 ///
-/// Runtime SQL/KV code uses `tidb_txnkv::Handle`; this closed representation
+/// Runtime SQL/KV code uses `tidb_kv::Handle`; this closed representation
 /// keeps dependency-leaf key diagnostics independent of the transaction crate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecordHandle {

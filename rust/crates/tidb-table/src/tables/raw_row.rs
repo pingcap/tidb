@@ -18,7 +18,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use smallvec::SmallVec;
 use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};
-use tidb_txnkv::CommonHandle;
+use tidb_kv::CommonHandle;
 
 use super::{KvTableError, TableCommon, TableHandle};
 

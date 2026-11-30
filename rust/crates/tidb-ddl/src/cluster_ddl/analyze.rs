@@ -242,7 +242,7 @@ fn analyze_table_inner(
                     .exec_restricted_sql(
                         &tikv_client::util::with_internal_source_type(
                             &tikv_client::trace::TraceContext::new(),
-                            tidb_txnkv::INTERNAL_TXN_DDL,
+                            tidb_kv::INTERNAL_TXN_DDL,
                         ),
                         &[
                             std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session),
@@ -351,7 +351,7 @@ fn query_analyze_status_since(
     // throttling targets.
     let kctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+        tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
     );
     // set session time zone to UTC to match the time format in `startTimeStr`
     let original_time_zone = sess_ctx.time_zone();

@@ -2674,7 +2674,7 @@ impl DataReaderBuilder {
                             let handle = keys.first()?.get_int64();
                             keys.iter()
                                 .all(|key| key.get_int64() == handle)
-                                .then(|| tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(handle)))
+                                .then(|| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(handle)))
                         })
                         .collect::<Vec<_>>();
                     handles.sort_by(|a, b| a.compare(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -2815,7 +2815,7 @@ impl DataReaderBuilder {
         used_partition_list: &[i64],
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
         is_common_handle: bool,
-    ) -> Result<Vec<tidb_txnkv::KeyRange>, crate::ExecError> {
+    ) -> Result<Vec<tidb_kv::KeyRange>, crate::ExecError> {
         // Go `dedupHandles`: the contents whose keys are one integer handle.
         let contents: Vec<usize> = if is_common_handle {
             (0..probes.keys.len()).collect()
@@ -2827,9 +2827,9 @@ impl DataReaderBuilder {
                 })
                 .collect()
         };
-        let handles: Vec<tidb_txnkv::Handle> = contents
+        let handles: Vec<tidb_kv::Handle> = contents
             .iter()
-            .map(|&i| tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(probes.keys[i][0].get_int64())))
+            .map(|&i| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(probes.keys[i][0].get_int64())))
             .collect();
         // Go `groupIndexJoinLookUpContentsByPartition`.
         let mut contents_by_pid: Vec<(i64, Vec<usize>)> = Vec::new();
@@ -2876,9 +2876,9 @@ impl DataReaderBuilder {
             }
         } else if can_locate_by_key {
             for (pid, group) in &contents_by_pid {
-                let part_handles: Vec<tidb_txnkv::Handle> = group
+                let part_handles: Vec<tidb_kv::Handle> = group
                     .iter()
-                    .map(|&i| tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(probes.keys[i][0].get_int64())))
+                    .map(|&i| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(probes.keys[i][0].get_int64())))
                     .collect();
                 kv_ranges.extend(tidb_distsql::table_handles_to_kv_ranges(*pid, &part_handles).0);
             }
@@ -4149,7 +4149,7 @@ fn point_handles(
                             "a retained point-get common handle cannot be encoded",
                         )
                     })?;
-                let handle = tidb_txnkv::CommonHandle::new(encoded).map_err(|_| {
+                let handle = tidb_kv::CommonHandle::new(encoded).map_err(|_| {
                     DriverError::unsupported("a retained point-get common handle is invalid")
                 })?;
                 return Ok(tidb_table::tables::TableHandle::Common(
@@ -4398,7 +4398,7 @@ fn select_lock_executor(
         return Ok(child);
     };
     use tidb_planner_core_operator_logicalop::SelectLockType;
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     if matches!(
         lock.lock.lock_type,
         SelectLockType::ForShare | SelectLockType::ForShareNoWait
@@ -4603,7 +4603,7 @@ fn point_lock(
     ctx: &crate::StmtContext,
 ) -> Option<crate::access_path::PointLock> {
     use tidb_planner_core_operator_logicalop::SelectLockType;
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     if !lock {
         return None;
     }
@@ -4923,8 +4923,8 @@ fn configure_point_snapshot_read(
         store.set_snapshot_read_options(options);
         return None;
     };
-    store.set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
-        runtime_stats: Some(tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
+    store.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+        runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
         ..options.clone()
     });
     Some(tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats {
@@ -4976,7 +4976,7 @@ fn build_partial_index_worker(
     selected: &[usize],
     physical_ids: &[i64],
     handle_cols: tidb_planner_util::handle_cols::HandleCols,
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<crate::index_merge_reader::PartialIndexWorker, DriverError> {
@@ -6858,7 +6858,7 @@ fn build_partial_worker_kv_ranges(
     table_info: &tidb_model::TableInfo,
     pruned_partitions: Option<&[i64]>,
     ctx: &crate::StmtContext,
-) -> Result<Vec<Vec<(i64, Vec<tidb_txnkv::KeyRange>)>>, DriverError> {
+) -> Result<Vec<Vec<(i64, Vec<tidb_kv::KeyRange>)>>, DriverError> {
     let zone = ctx.session_zone();
     let encoding = |error: tidb_distsql::KvRequestBuildError| DriverError::unsupported(format!("{error:?}"));
     merge
@@ -7035,13 +7035,13 @@ fn build_mem_index_merge_reader(
             .into_iter()
             .map(|handle| {
                 let inner = match handle.handle {
-                    tidb_table::tables::TableHandle::Int(value) => tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(value)),
-                    tidb_table::tables::TableHandle::Common(encoded) => tidb_txnkv::CommonHandle::new(encoded)
-                        .map(tidb_txnkv::Handle::Common)
+                    tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
+                    tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
+                        .map(tidb_kv::Handle::Common)
                         .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
                 };
                 Ok(match handle.partition_id {
-                    Some(partition_id) => tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(partition_id, Some(inner))),
+                    Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
                     None => inner,
                 })
             })
@@ -7178,13 +7178,13 @@ fn build_mem_index_lookup_reader(
                 .into_iter()
                 .map(|handle| {
                     let inner = match handle.handle {
-                        tidb_table::tables::TableHandle::Int(value) => tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(value)),
-                        tidb_table::tables::TableHandle::Common(encoded) => tidb_txnkv::CommonHandle::new(encoded)
-                            .map(tidb_txnkv::Handle::Common)
+                        tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
+                        tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
+                            .map(tidb_kv::Handle::Common)
                             .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
                     };
                     Ok(match handle.partition_id {
-                        Some(partition_id) => tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(partition_id, Some(inner))),
+                        Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
                         None => inner,
                     })
                 })
@@ -7381,7 +7381,7 @@ fn union_cache_under_buffer(
 /// entries over `ranges`, when the session has any.
 fn temporary_table_snapshot(
     ctx: &crate::StmtContext,
-    ranges: &[(tidb_txnkv::Key, tidb_txnkv::Key)],
+    ranges: &[(tidb_kv::Key, tidb_kv::Key)],
 ) -> Result<Option<Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>, DriverError> {
     let Some(data) = ctx.temporary_table_data() else {
         return Ok(None);
@@ -7465,8 +7465,8 @@ fn union_scan_source(
         .iter()
         .map(|id| {
             (
-                tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(*id)),
-                tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(
+                tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(*id)),
+                tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(
                     id.saturating_add(1),
                 )),
             )

@@ -447,7 +447,7 @@ fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> MysqlError {
 
 /// Go `isAlterMaterializedScheduleInfoUpdateLockContentionErr`.
 fn is_schedule_info_update_lock_contention_err(error: &MysqlError) -> bool {
-    error.equal(&tidb_txnkv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT)
+    error.equal(&tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT)
         || error.equal(&tidb_exeerrors::ERR_DEADLOCK)
         || error.equal(&tidb_kv::kv_errors::ERR_WRITE_CONFLICT)
 }

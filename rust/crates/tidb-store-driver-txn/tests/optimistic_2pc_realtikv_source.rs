@@ -24,9 +24,9 @@ use tidb_proto::{
     KvrpcAssertionLevel, KvrpcCommitRequest, KvrpcCommitResponse, KvrpcCommitRole, KvrpcMutation,
     KvrpcOp, KvrpcPrewriteRequest, KvrpcPrewriteResponse,
 };
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, OptimisticTransactionState, TransactionCause};
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, OptimisticTransactionState, TransactionCause};
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use crate::realtikv_fixture::{connect, route, send, timestamp};
@@ -156,21 +156,21 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             LOW_KEY.to_vec(),
             b"low-v1".to_vec(),
             true,
-            tidb_txnkv::AssertionOp::AssertNotExist,
+            tidb_kv::AssertionOp::AssertNotExist,
         )
         .unwrap(),
         BufferMutation::set_with_flags(
             LOW_SIBLING_KEY.to_vec(),
             b"low-sibling-v1".to_vec(),
             true,
-            tidb_txnkv::AssertionOp::AssertNotExist,
+            tidb_kv::AssertionOp::AssertNotExist,
         )
         .unwrap(),
         BufferMutation::set_with_flags(
             HIGH_KEY.to_vec(),
             b"high-v1".to_vec(),
             true,
-            tidb_txnkv::AssertionOp::AssertNotExist,
+            tidb_kv::AssertionOp::AssertNotExist,
         )
         .unwrap(),
     ];
@@ -231,14 +231,14 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                     rollback_key.to_vec(),
                     b"rollback".to_vec(),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 )
                 .unwrap(),
                 BufferMutation::set_with_flags(
                     duplicate_key.to_vec(),
                     b"duplicate".to_vec(),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 )
                 .unwrap(),
             ],
@@ -270,7 +270,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 rollback_key.to_vec(),
                 b"post-cleanup".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
@@ -355,7 +355,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 OLDER_LOCK_KEY.to_vec(),
                 b"resolved-writer".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
@@ -389,7 +389,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
                 NEWER_LOCK_KEY.to_vec(),
                 b"must-not-win".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),

@@ -23,7 +23,7 @@ use tidb_domain_core::cluster_sysvar_seam::{ClusterSysvarWriter, PendingSysvarCh
 use std::sync::Arc;
 use tidb_datatype::Datum;
 use crate::GlobalSysvars;
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause};
+use tidb_kv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause};
 
 struct UndeterminedSysvarWriter(GlobalSysvars);
 

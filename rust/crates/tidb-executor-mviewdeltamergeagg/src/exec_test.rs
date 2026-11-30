@@ -774,11 +774,11 @@ impl crate::writer::TargetTable for MockTargetTable {
         Ok(())
     }
 
-    fn update_record(&mut self, _: &tidb_txnkv::Handle, _: &[tidb_datatype::Datum], _: &[tidb_datatype::Datum], _: &[bool]) -> Result<(), ExecError> {
+    fn update_record(&mut self, _: &tidb_kv::Handle, _: &[tidb_datatype::Datum], _: &[tidb_datatype::Datum], _: &[bool]) -> Result<(), ExecError> {
         Ok(())
     }
 
-    fn remove_record(&mut self, _: &tidb_txnkv::Handle, _: &[tidb_datatype::Datum]) -> Result<(), ExecError> {
+    fn remove_record(&mut self, _: &tidb_kv::Handle, _: &[tidb_datatype::Datum]) -> Result<(), ExecError> {
         Ok(())
     }
 

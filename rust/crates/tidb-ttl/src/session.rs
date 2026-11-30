@@ -323,7 +323,7 @@ impl<C: SessionContext> Session for TtlSession<C> {
 
     fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<Self::Row>> {
         // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.
-        let ctx = tidb_txnkv::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_TXN_TTL);
+        let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_TTL);
         let args = sql_args(args)?;
         let rs = self.get_sql_executor().execute_internal(&ctx, sql, &args).map_err(sql_exec_error)?;
         let Some(mut rs) = rs else {

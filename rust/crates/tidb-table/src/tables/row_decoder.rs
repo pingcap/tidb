@@ -24,7 +24,7 @@ use tidb_rowcodec::RawRowValue;
 use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_tablecodec::decode_table_row_to_map;
-use tidb_txnkv::CommonHandle;
+use tidb_kv::CommonHandle;
 
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use super::raw_row::common_handle_columns;
@@ -1162,7 +1162,7 @@ impl RowDecoder {
             let codec_handle = match &handle {
                 TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
                 TableHandle::Common(encoded) => {
-                    let common = tidb_txnkv::CommonHandle::new(encoded.clone())
+                    let common = tidb_kv::CommonHandle::new(encoded.clone())
                         .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
                     tidb_rowcodec::Handle::Common(
                         self.common_handle_offsets
@@ -1344,8 +1344,8 @@ pub fn fill_row_checksum(
             .map(|offset| columns[*offset].read().id)
             .collect(),
     };
-    let kv_handle: tidb_txnkv::Handle = match handle {
-        TableHandle::Int(value) => tidb_txnkv::IntHandle::new(*value).into(),
+    let kv_handle: tidb_kv::Handle = match handle {
+        TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
         TableHandle::Common(encoded) => CommonHandle::new(encoded.clone())
             .map_err(|error| decode_error(&error))?
             .into(),
@@ -1541,7 +1541,7 @@ mod tests {
         let context = PreparedPointGetDecodeContext::for_query(false, zone.clone());
         let row = tidb_tablecodec::encode_table_row(Some(&zone), &[], &[], true, None).unwrap();
         let mut store = MemTableStorage::new();
-        store.set(tidb_txnkv::Key::from_bytes(key), row).unwrap();
+        store.set(tidb_kv::Key::from_bytes(key), row).unwrap();
         let (_, value) = table.stored_record(&mut store, &table_handle).unwrap().unwrap();
         assert_eq!(
             decoder.decode_indexed_common(&handle, Cow::Owned(value), &context).unwrap(),

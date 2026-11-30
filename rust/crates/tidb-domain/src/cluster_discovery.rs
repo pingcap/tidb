@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::cluster_topology::{ClusterDiscovery, ClusterServer, ClusterStore};
 use tidb_pd_client::ClusterSecurity;
 use tidb_proto::metapb;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 /// Shares the node's PD membership and internal HTTP security policy.
 pub struct PdClusterDiscovery {

@@ -29,7 +29,7 @@ use std::sync::Arc;
 /// sessions.
 pub trait Runtime<C: ?Sized>: Send + Sync {
     /// Go `Runtime.Store`: the runtime's target transaction store.
-    fn store(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage>;
+    fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
     /// Go `Runtime.AlterTableMode`.
     fn alter_table_mode(&self, ctx: &tidb_gocontext::Context, target: &tidb_model::AlterTableModeTarget) -> Result<(), String>;
     /// Go `Store().GetKeyspace()`: the keyspace of the runtime's store.

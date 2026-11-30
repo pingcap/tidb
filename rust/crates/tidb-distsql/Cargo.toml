@@ -36,7 +36,6 @@ tidb-config = { path = "../tidb-config" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-mysql = { path = "../tidb-mysql" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tikv-client.workspace = true
 tokio.workspace = true
 

@@ -152,7 +152,7 @@ fn restore_tables_into_new_ids_matches_source() {
         panic!("set E07_PD and E07_BACKUP");
     };
     let ctx = Context::background();
-    let store = tidb_txnkv::driver::tikv_store::TikvStore::connect(
+    let store = tidb_kv::driver::tikv_store::TikvStore::connect(
         vec![pd_addr.clone()],
         tikv_client::Config::default(),
     )

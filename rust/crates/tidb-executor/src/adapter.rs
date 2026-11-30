@@ -348,7 +348,7 @@ pub trait PessimisticDmlSession {
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     fn foreign_key_check_in_shared_lock(&self) -> bool;
     /// Go `getLockWaitTime`: the session's `innodb_lock_wait_timeout`.
-    fn statement_lock_wait(&self) -> tidb_txnkv::transaction::LockWaitTime;
+    fn statement_lock_wait(&self) -> tidb_kv::transaction::LockWaitTime;
     /// Go `TxnCtx.TemporaryTables`.
     fn statement_temporary_tables(&self) -> &tidb_tblctx::temporary_table::TemporaryTables;
     /// Go `TxnCtx` lock-waiting state, published while a lock waits.
@@ -361,7 +361,7 @@ pub trait PessimisticDmlSession {
         &self,
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         shared: bool,
     ) -> Option<Result<tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome, String>>;
 
@@ -405,7 +405,7 @@ pub trait PessimisticDmlSession {
                 }
                 // A key written by this transaction must not be protected
                 // only by a shared lock: prewrite would put over it.
-                if self.statement_buffer().get(&tidb_txnkv::Key::from(key.clone())).is_some() {
+                if self.statement_buffer().get(&tidb_kv::Key::from(key.clone())).is_some() {
                     keys.push(key);
                 } else {
                     shared_keys.push(key);
@@ -455,7 +455,7 @@ pub trait PessimisticDmlSession {
         &mut self,
         savepoint: &tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
         keys: Vec<Vec<u8>>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         shared: bool,
     ) -> Result<PessimisticStep, tidb_store_driver_error::sql_query_error::SqlQueryError> {
         use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;

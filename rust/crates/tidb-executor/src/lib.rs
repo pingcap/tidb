@@ -312,7 +312,7 @@ use tidb_variable::session_vars::DdlReorgVars;
 use tidb_variable::MdlRelatedTableRecorder;
 use tidb_kv::keys_read::KeysReadBudget;
 pub use table_dual::TableDualExec;
-use tidb_txnkv::ReplicaReadType;
+use tidb_kv::ReplicaReadType;
 /// The level a statement warning carries -- Go's three `contextutil` levels,
 /// re-exported so the session can read the one a `StmtContext` recorded
 /// without depending on `tidb-distsql` directly.

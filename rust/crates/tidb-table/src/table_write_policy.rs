@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Table-owned duplicate-check and assertion selection, following Go AddRecord.
-use tidb_txnkv::{
+use tidb_kv::{
     transaction::{BufferMutation, MutationSetError},
     AssertionOp,
 };

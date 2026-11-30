@@ -685,7 +685,7 @@ impl TaskManager {
     /// transaction size limit and `maxSubtaskBatchSize`.
     fn split_subtasks(subtasks: &[Subtask]) -> Vec<&[Subtask]> {
         let mut res = Vec::with_capacity(10);
-        let max_size = tidb_txnkv::txn_total_size_limit().min(max_subtask_batch_size() as u64) as usize;
+        let max_size = tidb_kv::txn_total_size_limit().min(max_subtask_batch_size() as u64) as usize;
         let (mut start, mut size) = (0, 0);
         for (i, s) in subtasks.iter().enumerate() {
             if size + s.meta.len() > max_size {
@@ -948,10 +948,10 @@ mod tests {
             })
             .collect();
         let ids = |batch: &[Subtask]| batch.iter().map(|s| s.base.id).collect::<Vec<_>>();
-        let bak = tidb_txnkv::txn_total_size_limit();
+        let bak = tidb_kv::txn_total_size_limit();
 
         // Go `config.SuperLargeTxnSize`, 100 TiB.
-        tidb_txnkv::set_txn_total_size_limit(100 * 1024 * 1024 * 1024 * 1024);
+        tidb_kv::set_txn_total_size_limit(100 * 1024 * 1024 * 1024 * 1024);
         let split_subtasks = TaskManager::split_subtasks(&subtasks);
         assert_eq!(split_subtasks.len(), 1);
         assert_eq!(ids(split_subtasks[0]), ids(&subtasks));
@@ -963,6 +963,6 @@ mod tests {
         assert_eq!(ids(split_subtasks[1]), ids(&subtasks[3..6]));
         assert_eq!(ids(split_subtasks[2]), ids(&subtasks[6..9]));
         assert_eq!(ids(split_subtasks[3]), ids(&subtasks[9..]));
-        tidb_txnkv::set_txn_total_size_limit(bak);
+        tidb_kv::set_txn_total_size_limit(bak);
     }
 }

@@ -511,7 +511,7 @@ fn cluster_metadata_composes_retrievers_and_retains_warnings_on_failure() {
 #[test]
 fn closest_adaptive_balances_zones_and_updates_existing_sessions() {
     use tidb_domain::cluster_topology::ClusterTopology;
-    use tidb_txnkv::ReplicaReadType;
+    use tidb_kv::ReplicaReadType;
     let fake = Arc::new(FakeEtcd::default());
     for (id, zone) in [
         ("s1", "z1"),

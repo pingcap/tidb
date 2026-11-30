@@ -79,7 +79,7 @@ use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_physicalop::{FkTriggerKind, FkTriggerNode, PhysicalPlan};
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 /// Go `maxForeignKeyCascadeDepth`: the deepest a cascade may recurse before
 /// Go raises `ErrForeignKeyCascadeDepthExceeded` (3008).
@@ -649,7 +649,7 @@ impl FKCheckExec {
             };
         }
         let handle_bytes = encode_key(vals, tbl.use_new_collation(), ctx)?;
-        tidb_txnkv::CommonHandle::new(handle_bytes.clone()).map_err(|error| {
+        tidb_kv::CommonHandle::new(handle_bytes.clone()).map_err(|error| {
             DriverError::unsupported(format!("foreign key common handle is invalid: {error:?}"))
         })?;
         Ok(TableHandle::Common(handle_bytes))

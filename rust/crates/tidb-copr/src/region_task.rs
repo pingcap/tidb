@@ -34,11 +34,11 @@ use tidb_proto::{
     StoreBatchTask,
 };
 
-use tidb_txnkv::KvRequestMetadata;
+use tidb_kv::KvRequestMetadata;
 use crate::read_bytes_ema::ReadBytesEma;
-use tidb_txnkv::Key;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
+use tidb_kv::Key;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
 use crate::key_ranges::KeyRanges;
 use crate::range_diagnostics::{compare_range_order, range_issues};
 
@@ -690,7 +690,7 @@ mod tests {
     #[test]
     fn region_tasks_carry_the_hints_of_the_ranges_they_cover() {
         let key = |value: u32| value.to_be_bytes().to_vec();
-        let range = |start: u32, end: u32| tidb_txnkv::KeyRange {
+        let range = |start: u32, end: u32| tidb_kv::KeyRange {
             start_key: key(start).into(),
             end_key: key(end).into(),
         };
@@ -710,10 +710,10 @@ mod tests {
                 },
             ]
         };
-        let metadata_for = |ranges: Vec<tidb_txnkv::KeyRange>, hints: Vec<usize>| {
-            let mut request = tidb_txnkv::Request::default();
+        let metadata_for = |ranges: Vec<tidb_kv::KeyRange>, hints: Vec<usize>| {
+            let mut request = tidb_kv::Request::default();
             request.key_ranges = Some(std::sync::Arc::new(
-                tidb_txnkv::PartitionedKeyRanges::new_non_partitioned_with_hints(ranges, hints),
+                tidb_kv::PartitionedKeyRanges::new_non_partitioned_with_hints(ranges, hints),
             ));
             KvRequestMetadata::from_request(request)
         };
@@ -732,7 +732,7 @@ mod tests {
 
         let mut partitioned = sorted.clone();
         partitioned.key_ranges = Some(
-            tidb_txnkv::PartitionedKeyRanges::new_partitioned_with_hints(
+            tidb_kv::PartitionedKeyRanges::new_partitioned_with_hints(
                 vec![vec![range(10, 11)], vec![], vec![range(20, 21), range(40, 41)]],
                 vec![vec![3], vec![], vec![5, 7]],
             )

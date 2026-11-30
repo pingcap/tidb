@@ -23,7 +23,7 @@ use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_kv::storage::StorageError;
 use tidb_model::TempTableType;
 use tidb_tablecodec::table_key::{decode_table_id, encode_table_prefix, TABLE_PREFIX};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 use tidb_variable::temporary_table_data::TemporaryTableData;
 
 /// Go `tableWithIDPrefixLen`: `t` plus the eight-byte table id.
@@ -347,7 +347,7 @@ impl ClusterSnapshot for EmptySnapshot {
 }
 
 impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snap.set_snapshot_read_options(options);
     }
 
@@ -359,7 +359,7 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
         self.snap.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.snap.set_statement_kv_context(context);
     }
 
@@ -370,7 +370,7 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
     fn lock_keys_for_read(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         only_if_exists: bool,
     ) -> Result<(), StorageError> {
         self.snap.lock_keys_for_read(keys, wait, only_if_exists)
@@ -379,7 +379,7 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
     fn do_lock_keys(
         &self,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         self.snap.do_lock_keys(keys, wait)
     }

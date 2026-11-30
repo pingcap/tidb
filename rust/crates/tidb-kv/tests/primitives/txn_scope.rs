@@ -14,7 +14,7 @@
 
 //! Source-shaped evidence for `pkg/kv/txn_scope_var.go`.
 
-use tidb_txnkv::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
+use tidb_kv::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
 
 #[test]
 fn configured_scope_selects_global_or_preserves_local_value() {

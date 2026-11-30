@@ -706,7 +706,7 @@ impl<'a> AnalyzeRun<'a> {
         let (scanned_rows, slot_stats, sampled) =
             self.collector.into_parts(|columns| match columns.last() {
                 Some(Datum::Int(order)) => {
-                    Ok::<_, AnalyzeError>(tidb_txnkv::IntHandle::new(*order).into())
+                    Ok::<_, AnalyzeError>(tidb_kv::IntHandle::new(*order).into())
                 }
                 _ => Err(AnalyzeError::Unsupported(
                     "an internal sampled row lost its handle-order key".to_owned(),
@@ -731,7 +731,7 @@ impl<'a> AnalyzeRun<'a> {
         self,
         collector: RowSampleCollector,
         concurrency: usize,
-        decode_and_build_handle: impl FnMut(&mut Vec<Datum>) -> Result<tidb_txnkv::Handle, AnalyzeError>,
+        decode_and_build_handle: impl FnMut(&mut Vec<Datum>) -> Result<tidb_kv::Handle, AnalyzeError>,
     ) -> Result<AnalyzedTable, AnalyzeError> {
         let (count, slots, samples) = collector.into_decoded_parts(decode_and_build_handle)?;
         if slots.len() != self.plan.slot_count()
@@ -1160,7 +1160,7 @@ mod tests {
                 let Datum::Int(handle) = row[1] else {
                     panic!("expected handle")
                 };
-                Ok(tidb_txnkv::IntHandle::new(handle).into())
+                Ok(tidb_kv::IntHandle::new(handle).into())
             })
             .unwrap();
         assert_eq!(built.scanned_rows, 100);

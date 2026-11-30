@@ -17,7 +17,7 @@
 
 use tidb_codec::encode_int_to_cmp_uint;
 use tidb_tablecodec::table_key::encode_row_key;
-use tidb_txnkv::{Handle, KeyRange};
+use tidb_kv::{Handle, KeyRange};
 
 /// Converts sorted handles into canonical row-key ranges and row-count hints.
 ///
@@ -100,7 +100,7 @@ pub fn table_handles_to_kv_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_txnkv::{Handle, IntHandle};
+    use tidb_kv::{Handle, IntHandle};
 
     #[test]
     fn duplicate_handles_keep_go_point_ranges_and_hints() {

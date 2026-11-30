@@ -24,7 +24,7 @@ use tidb_br::streamhelper::advancer::{owner_id_for_log_backup, CheckpointAdvance
 use tidb_br::streamhelper::advancer_env::{ClusterEnv, TikvLockResolver};
 use tidb_br::streamhelper::daemon::OwnerDaemon;
 use tidb_br::streamhelper::MetaDataClient;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 /// The running advancer daemon.
 pub(crate) struct LogBackupAdvancer {

@@ -17,7 +17,7 @@
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_driver_error::ExecError;
 use tidb_planner_util::handle_cols::HandleCols;
-use tidb_txnkv::Handle;
+use tidb_kv::Handle;
 
 use crate::exec::{ChunkResult, MergeWriterStats, ResultWriter, RowOpType};
 use crate::merge::err;

@@ -26,7 +26,6 @@ tidb-domainutil = { path = "../tidb-domainutil" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 tidb-model = { path = "../tidb-model" }
 tidb-syssession = { path = "../tidb-syssession" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 serde_json = { workspace = true }
 
 

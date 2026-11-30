@@ -28,7 +28,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use tidb_errno as tidb;
 use tidb_store_driver_error::driver_error::{to_tidb_err, ConvertedDriverError};
 use tidb_terror::{TerrorClass, CODE_RESULT_UNDETERMINED};
-use tidb_txnkv::MysqlErrorCode;
+use tidb_kv::MysqlErrorCode;
 use tikv_client::error::{self as tikverr, StaticError};
 
 /// Go `TestConvertError`'s wrappers: as is, a connection annotation (the

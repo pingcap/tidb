@@ -20,7 +20,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::time::Duration as StdDuration;
 
-use tidb_txnkv::LimiterWaitStats;
+use tidb_kv::LimiterWaitStats;
 
 use tidb_execdetails::runtime_stats::{
     format_duration, CanGetFloat64, Duration, Int64, Percentile, RuntimeStats,

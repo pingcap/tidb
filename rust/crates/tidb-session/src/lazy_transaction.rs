@@ -41,8 +41,8 @@ use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
-use tidb_txnkv::transaction::{LockWaitTime, SchemaLeaseChecker};
-use tidb_txnkv::Key;
+use tidb_kv::transaction::{LockWaitTime, SchemaLeaseChecker};
+use tidb_kv::Key;
 
 use tidb_domain_core::cluster_transactions::{CommittedTxnInfo, OpenClusterTransaction, TxnFuturePreparer};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -581,8 +581,8 @@ struct LazySnapshotState {
     shared: Arc<Shared>,
     make: Option<SnapshotMaker>,
     opened: Option<Box<dyn ClusterSnapshot>>,
-    read_options: Option<tidb_txnkv::SnapshotReadOptions>,
-    kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    read_options: Option<tidb_kv::SnapshotReadOptions>,
+    kv_context: Option<tidb_kv::StatementKvContextCell>,
 }
 
 impl LazySnapshotState {
@@ -632,7 +632,7 @@ impl fmt::Debug for LazySnapshot {
 }
 
 impl ClusterSnapshot for LazySnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         let mut state = self.state();
         if let Some(opened) = state.opened.as_mut() {
             opened.set_snapshot_read_options(options.clone());
@@ -640,7 +640,7 @@ impl ClusterSnapshot for LazySnapshot {
         state.read_options = Some(options);
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         let mut state = self.state();
         if let Some(opened) = state.opened.as_mut() {
             opened.set_statement_kv_context(context);

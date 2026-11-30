@@ -3687,7 +3687,7 @@ fn a_restricted_statement_inherits_from_and_warns_its_issuer_like_go() {
         .node_conn()
         .execute_write("CREATE TABLE ri (a INT, b INT, INDEX ia (a) INVISIBLE)")
         .unwrap();
-    let source = tidb_txnkv::INTERNAL_TXN_OTHERS;
+    let source = tidb_kv::INTERNAL_TXN_OTHERS;
     let explain = |session: &mut Session| {
         displayed(
             session
@@ -3827,7 +3827,7 @@ fn test_restricted_current_session() {
     }
     let context = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_OTHERS,
+        tidb_kv::INTERNAL_TXN_OTHERS,
     );
     let cur: tidb_sqlexec::OptionFuncAlias = Arc::new(tidb_sqlexec::exec_option_use_cur_session);
     // Go TestRUV2SessionParserTotalDoesNotLeakAcrossStandaloneParse,
@@ -3853,7 +3853,7 @@ fn test_restricted_current_session() {
         exec.exec_restricted_sql(&context, &[cur.clone()], "set @x = %?", &[8_i64.into()])
             .unwrap();
     }
-    assert_eq!(session.vars.request_source_type, tidb_txnkv::INTERNAL_TXN_OTHERS);
+    assert_eq!(session.vars.request_source_type, tidb_kv::INTERNAL_TXN_OTHERS);
     assert!(Arc::ptr_eq(session.last_ruv2_metrics.as_ref().unwrap(), &outer_metrics));
     assert!(!outer_metrics.bypass());
     rows(&mut session, "CREATE TEMPORARY TABLE r01_temp (a INT)");
@@ -3968,7 +3968,7 @@ fn execute_internal_runs_restricted_on_a_user_session() {
     };
     let context = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_OTHERS,
+        tidb_kv::INTERNAL_TXN_OTHERS,
     );
     assert!(!tk.vars.restricted_sql);
     let before = select();

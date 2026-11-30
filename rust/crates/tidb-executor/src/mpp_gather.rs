@@ -27,7 +27,7 @@ use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader};
-use tidb_txnkv::{KeyRange, MppClient, MppQueryId, QueryResponseError};
+use tidb_kv::{KeyRange, MppClient, MppQueryId, QueryResponseError};
 
 use crate::local_mpp_coordinator::LocalMppCoordinator;
 use crate::mpp_coordinator::{ExecutorWithRetry, MppGatherResponse};

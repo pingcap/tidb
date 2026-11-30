@@ -48,7 +48,7 @@ impl Server<dyn SessionContext> for DomainSqlServer {
 }
 
 impl Runtime<dyn SessionContext> for DomainSqlServer {
-    fn store(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage> {self.0.transactions.kv_storage()}
+    fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.0.transactions.kv_storage()}
     /// Go `Domain.AlterTableMode`: its ordinary DDL executor and pooled session.
     fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,target:&tidb_model::AlterTableModeTarget)->Result<(),String> {
         let pool=self.0.advanced_sys_session_pool();

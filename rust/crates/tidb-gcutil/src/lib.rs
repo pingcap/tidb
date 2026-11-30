@@ -129,7 +129,7 @@ pub fn validate_snapshot_with_gc_safe_point(
 pub fn get_gc_safe_point<C: Context>(ctx: &mut C) -> Result<u64, Error<C::Error>> {
     let exec_ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_GC,
+        tidb_kv::INTERNAL_TXN_GC,
     );
     let (rows, _) = ctx
         .get_restricted_sql_executor()

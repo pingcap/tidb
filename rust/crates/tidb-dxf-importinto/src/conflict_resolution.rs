@@ -53,7 +53,7 @@ pub(crate) fn conflict_collector(summary: &Arc<SubtaskSummary>) -> Arc<dyn tidb_
 }
 
 /// The store the conflict steps read and delete through.
-pub(crate) fn kv_store() -> Result<Arc<dyn tidb_txnkv::kv_storage::Storage>, Error> {
+pub(crate) fn kv_store() -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, Error> {
     crate::import_store()?.kv_storage().ok_or_else(|| plain("the store of this instance has no TiKV"))
 }
 

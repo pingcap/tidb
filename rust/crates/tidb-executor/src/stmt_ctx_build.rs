@@ -204,7 +204,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// Drains physical locking operators without discarding their wait modes.
     fn take_selected_lock_requests(
         &self,
-    ) -> Vec<(tidb_txnkv::transaction::LockWaitTime, Vec<Vec<u8>>)> {
+    ) -> Vec<(tidb_kv::transaction::LockWaitTime, Vec<Vec<u8>>)> {
         self.selected_lock_keys_ref().as_ref().map_or_else(
             Vec::new,
             tidb_sessionctx::select_lock::SelectedLockKeys::take_requests,
@@ -1753,7 +1753,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                     .with_enable_no_decorrelate_in_select(enable_no_decorrelate_in_select)
                     .with_enable_skew_distinct_agg(enable_skew_distinct_agg)
-                    .with_query_cop_store_limiter(tidb_txnkv::new_query_cop_store_limiter(
+                    .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
                         self.session_vars().query_cop_store_limit() as isize,
                     ))
                     .with_enable_check_constraint(self.enable_check_constraint())
@@ -1977,7 +1977,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                 .with_enable_no_decorrelate_in_select(enable_no_decorrelate_in_select)
                 .with_enable_skew_distinct_agg(enable_skew_distinct_agg)
-                .with_query_cop_store_limiter(tidb_txnkv::new_query_cop_store_limiter(
+                .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
                     self.session_vars().query_cop_store_limit() as isize,
                 ))
                 .with_auto_increment_step(increment, offset)
@@ -2272,7 +2272,7 @@ impl From<&StmtOutput> for StatementCompletion {
 #[derive(Clone)]
 pub struct ResultMaterializationAuthority {
     current_tso: Option<crate::CurrentTso>,
-    start_ts_guard: Option<Arc<tidb_txnkv::StartTsGuard>>,
+    start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
     memory: crate::StatementMemory,
     init_chunk_size: usize,
     max_chunk_size: usize,
@@ -2313,7 +2313,7 @@ impl ResultMaterializationAuthority {
     #[must_use]
     pub fn with_start_ts(mut self, start_ts: u64) -> Self {
         self.start_ts_guard = (start_ts != 0 && start_ts != u64::MAX)
-            .then(|| Arc::new(tidb_txnkv::ACTIVE_START_TS.hold(start_ts)));
+            .then(|| Arc::new(tidb_kv::ACTIVE_START_TS.hold(start_ts)));
         self
     }
 
@@ -2331,7 +2331,7 @@ impl ResultMaterializationAuthority {
     }
 
     /// Transfers the pin to the connection-owned cursor without releasing it.
-    pub fn take_start_ts_guard(&mut self) -> Option<Arc<tidb_txnkv::StartTsGuard>> {
+    pub fn take_start_ts_guard(&mut self) -> Option<Arc<tidb_kv::StartTsGuard>> {
         self.start_ts_guard.take()
     }
 
@@ -2608,8 +2608,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Session primitive.
     fn statement_kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle;
     /// The session's statement ctx values, shared with the transactions and
-    /// snapshots its statements use; see [`tidb_txnkv::StatementKvContextCell`].
-    fn statement_kv_context_cell(&self) -> tidb_txnkv::StatementKvContextCell;
+    /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
+    fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell;
     /// Go `SessionVars.RUV2Metrics` of the running statement, which its
     /// executors record into; `None` outside a recorded statement.
     fn statement_ruv2_metrics(&self) -> Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
@@ -2621,13 +2621,13 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_cop_response_sink(&self) -> Option<Arc<dyn crate::CopResponseSink>>;
     /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
     /// unspecified.
-    fn choose_mpp_version(&self) -> tidb_txnkv::MppVersion {
+    fn choose_mpp_version(&self) -> tidb_kv::MppVersion {
         self.session_vars()
             .get_system(tidb_vardef::tidb_vars::MPP_VERSION)
             .ok()
-            .and_then(|value| tidb_txnkv::MppVersion::parse(&value))
-            .filter(|version| *version != tidb_txnkv::MppVersion::Unspecified)
-            .unwrap_or(tidb_txnkv::MppVersion::NEWEST)
+            .and_then(|value| tidb_kv::MppVersion::parse(&value))
+            .filter(|version| *version != tidb_kv::MppVersion::Unspecified)
+            .unwrap_or(tidb_kv::MppVersion::NEWEST)
     }
 
     /// Go `ChooseMppExchangeCompressionMode()` when `ChooseMppVersion()` is
@@ -2636,7 +2636,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn mpp_exchange_compression_mode(&self) -> tidb_vardef::modes::ExchangeCompressionMode {
         use tidb_vardef::modes::{to_exchange_compression_mode, ExchangeCompressionMode};
         let vars = self.session_vars();
-        if self.choose_mpp_version() < tidb_txnkv::MppVersion::V1 {
+        if self.choose_mpp_version() < tidb_kv::MppVersion::V1 {
             return ExchangeCompressionMode::NONE;
         }
         match vars
@@ -2791,8 +2791,8 @@ pub(crate) fn col_stats_usage_updater(
 
 /// Go `SetFromSessionVars`'s `RequestSource`: internal for restricted SQL,
 /// the session's `RequestSourceType` and `ExplicitRequestSourceType`.
-fn session_request_source(vars: &tidb_variable::SessionVars) -> tidb_txnkv::RequestSource {
-    tidb_txnkv::RequestSource {
+fn session_request_source(vars: &tidb_variable::SessionVars) -> tidb_kv::RequestSource {
+    tidb_kv::RequestSource {
         internal: vars.restricted_sql,
         source_type: vars.request_source_type.clone(),
         explicit_source_type: vars

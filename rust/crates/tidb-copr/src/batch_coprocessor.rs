@@ -24,9 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_proto::coprocessor;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tikv_client::tikv::Backoffer;
-use tidb_txnkv::{
+use tidb_kv::{
     CancelHandle, KvRequestMetadata, MppContext, MppStoreTask, QueryResponseError,
     QueryResultSubset, TransportRequest,
 };
@@ -52,7 +52,7 @@ impl MppContext for RequestContext {
     fn check(&self) -> Result<(), tidb_terror::MysqlError> {
         if self.0.is_cancelled() {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_txnkv::tikv_errors::ERR_QUERY_INTERRUPTED,
+                &tidb_kv::tikv_errors::ERR_QUERY_INTERRUPTED,
             ));
         }
         Ok(())
@@ -77,15 +77,15 @@ struct BatchCopWorker<S: tikv_client::PdClient> {
     /// Go `req`.
     req: Arc<KvRequestMetadata>,
     /// Go `ctx`'s values.
-    kv_context: tidb_txnkv::StatementKvContext,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    kv_context: tidb_kv::StatementKvContext,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go `ctx`'s `Done`.
     cancellation: Arc<CancelHandle>,
     ctx: Arc<dyn MppContext>,
     /// Go `respChan`.
     resp_chan: tokio::sync::mpsc::Sender<Result<QueryResultSubset, QueryResponseError>>,
     /// Go `appendWarning`.
-    append_warning: Option<tidb_txnkv::AppendWarning>,
+    append_warning: Option<tidb_kv::AppendWarning>,
     /// Go `enableCollectExecutionInfo`: distsql's
     /// `ClientSendOption.EnableCollectExecutionInfo`, the instance config.
     enable_collect_execution_info: bool,
@@ -103,7 +103,7 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     req: &KvRequestMetadata,
     ctx: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
     ranges_for_each_physical_table: Vec<Ranges>,
     partition_ids: &[i64],
 ) -> Result<(Vec<MppStoreTask>, Vec<String>), String> {
@@ -125,7 +125,7 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
 }
 
 /// Go `appendWarning(warn)` for each of a task build's warnings.
-fn append_warnings(append_warning: Option<&tidb_txnkv::AppendWarning>, warnings: Vec<String>) {
+fn append_warnings(append_warning: Option<&tidb_kv::AppendWarning>, warnings: Vec<String>) {
     if let Some(append_warning) = append_warning {
         warnings.into_iter().for_each(|warning| (append_warning.0)(warning));
     }
@@ -138,7 +138,7 @@ fn append_warnings(append_warning: Option<&tidb_txnkv::AppendWarning>, warnings:
 pub fn send_batch<S: tikv_client::PdClient + 'static>(
     store: &TikvStore<S>,
     request: &TransportRequest,
-) -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
     let cancellation = Arc::clone(
         request
             .request_cancellation()
@@ -152,7 +152,7 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
     }
     let kv_context = request.kv_context().with_txn_start_ts(req.start_ts);
     let ctx: Arc<dyn MppContext> = Arc::new(RequestContext(Arc::clone(&cancellation)));
-    let to_native = |ranges: &[tidb_txnkv::KeyRange]| -> Ranges {
+    let to_native = |ranges: &[tidb_kv::KeyRange]| -> Ranges {
         Ranges::Native(crate::key_ranges::key_ranges_to_proto(
             ranges.iter().map(|range| (range.start_key.as_slice(), range.end_key.as_slice())),
         ))
@@ -189,7 +189,7 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
     // Go (cfb54f9e87c): the deadline's cause recovers the statement timeout
     // even when region lookup formatted the cancellation as text.
     let Some(tasks) = tasks else {
-        return Ok(tidb_txnkv::CopErrorResponse::boxed(sql_error(&tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED)));
+        return Ok(tidb_kv::CopErrorResponse::boxed(sql_error(&tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED)));
     };
     let tasks = tasks?;
     let append_warning = request.append_warning();
@@ -405,7 +405,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 if error.canceled() {
                     return Err(QueryResponseError::Source(error.cause()));
                 }
-                Err(sql_error(&tidb_txnkv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT))
+                Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT))
             }
         }
     }
@@ -447,7 +447,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                         return Err(QueryResponseError::Source(error.to_string()));
                     }
                     // No coprocessor.Response for network error, rebuild task based on the last success one.
-                    return Err(sql_error(&tidb_txnkv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT));
+                    return Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT));
                 }
             }
         }
@@ -474,7 +474,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         }
         // Go `handleCollectExecutionInfo`: under execution-info collection,
         // the backoffer's sleep and the store that answered.
-        let mut runtime = tidb_txnkv::ResponseRuntimeStats::default();
+        let mut runtime = tidb_kv::ResponseRuntimeStats::default();
         if self.enable_collect_execution_info {
             runtime.callee_address.clone_from(&task.address);
             runtime.collect_backoff(bo);
@@ -543,7 +543,7 @@ impl<S: tikv_client::PdClient> BatchCopIterator<S> {
     }
 }
 
-impl<S: tikv_client::PdClient> tidb_txnkv::Response for BatchCopIterator<S> {
+impl<S: tikv_client::PdClient> tidb_kv::Response for BatchCopIterator<S> {
     /// Go `batchCopIterator.Next`.
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         if self.closed {
@@ -588,6 +588,6 @@ impl<S: tikv_client::PdClient> tidb_txnkv::Response for BatchCopIterator<S> {
 
 impl<S: tikv_client::PdClient> Drop for BatchCopIterator<S> {
     fn drop(&mut self) {
-        let _ = tidb_txnkv::Response::close(self);
+        let _ = tidb_kv::Response::close(self);
     }
 }

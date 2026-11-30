@@ -43,8 +43,8 @@
 //! # Reuse rather than restatement
 //!
 //! * [`crate::kv_table::TableHandle`] identifies local row handles. Union
-//!   deduplicates through the shared [`tidb_txnkv::HandleMap`]; intersection uses the
-//!   shared [`tidb_txnkv::MemAwareHandleMap`] with Go's checkpoint accounting.
+//!   deduplicates through the shared [`tidb_kv::HandleMap`]; intersection uses the
+//!   shared [`tidb_kv::MemAwareHandleMap`] with Go's checkpoint accounting.
 //! * [`FinalTableReader`] holds Go's `buildFinalTableReader` inputs: a
 //!   reader over an already-known handle list. Stage 3 builds one per task
 //!   and drains it, exactly as `executeTask` does.
@@ -215,10 +215,10 @@ impl HandleRef {
 
 /// Storage sources have already resolved physical partition identity. Share
 /// the KV package's integer/common identity within each resolved partition.
-fn merge_handle_key(handle: TableHandle) -> Result<tidb_txnkv::Handle, ExecError> {
+fn merge_handle_key(handle: TableHandle) -> Result<tidb_kv::Handle, ExecError> {
     match handle {
-        TableHandle::Int(value) => Ok(tidb_txnkv::IntHandle::new(value).into()),
-        TableHandle::Common(encoded) => tidb_txnkv::CommonHandle::new(encoded)
+        TableHandle::Int(value) => Ok(tidb_kv::IntHandle::new(value).into()),
+        TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
             .map(Into::into)
             .map_err(|error| ExecError::internal(format!("invalid merge common handle: {error}"))),
     }
@@ -228,7 +228,7 @@ fn merge_handle_key(handle: TableHandle) -> Result<tidb_txnkv::Handle, ExecError
 /// Membership never determines output order: the first incoming handle wins.
 #[derive(Default)]
 struct MergeHandleSet {
-    partitions: HashMap<usize, tidb_txnkv::HandleMap<()>>,
+    partitions: HashMap<usize, tidb_kv::HandleMap<()>>,
 }
 
 impl MergeHandleSet {
@@ -832,7 +832,7 @@ pub(crate) struct FinalTableReader {
     /// Go `BuildNewBaseExecutorV2(..., e.Schema(), e.getTablePlanRootID())`.
     pub meta: ExecutorMeta,
     pub ctx: crate::StmtContext,
-    pub client: std::sync::Arc<dyn tidb_txnkv::Client>,
+    pub client: std::sync::Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`, the table scan first.
     pub table_plans: Vec<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     pub columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
@@ -1188,7 +1188,7 @@ impl IndexMergeReaderExecutor {
             IntersectionProcessMemory::new(&memory, self.meta.id(), self.batch_size);
         let mut counts: BTreeMap<
             usize,
-            tidb_txnkv::MemAwareHandleMap<Box<std::cell::Cell<usize>>>,
+            tidb_kv::MemAwareHandleMap<Box<std::cell::Cell<usize>>>,
         > = BTreeMap::new();
         for partial in &mut self.partials {
             loop {
@@ -1821,7 +1821,7 @@ mod tests {
                     Datum::new_string_datum("x".repeat(100)),
                 ])
                 .unwrap();
-                let common = tidb_txnkv::CommonHandle::new(encoded.clone()).unwrap();
+                let common = tidb_kv::CommonHandle::new(encoded.clone()).unwrap();
                 expected += common.extra_mem_size() as i64;
                 handles.push(HandleRef {
                     partition_index,
@@ -2339,9 +2339,9 @@ impl FinalTableReader {
             .iter()
             .map(|handle| {
                 let inner = match &handle.handle {
-                    TableHandle::Int(value) => tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(*value)),
-                    TableHandle::Common(encoded) => tidb_txnkv::CommonHandle::new(encoded.clone())
-                        .map(tidb_txnkv::Handle::Common)
+                    TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(*value)),
+                    TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded.clone())
+                        .map(tidb_kv::Handle::Common)
                         .map_err(|error| ExecError::internal(format!("{error:?}")))?,
                 };
                 Ok(match &self.partition_ids {
@@ -2349,7 +2349,7 @@ impl FinalTableReader {
                         let pid = *ids.get(handle.partition_index).ok_or_else(|| {
                             ExecError::internal("index-merge task references an unknown partition")
                         })?;
-                        tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(pid, Some(inner)))
+                        tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(pid, Some(inner)))
                     }
                     None => inner,
                 })
@@ -2408,7 +2408,7 @@ impl FinalTableReader {
                 .build_handle(&zone, row)
                 .map_err(|error| ExecError::internal(format!("{error:?}")))?;
             let handle = match handle {
-                tidb_txnkv::Handle::Int(handle) => TableHandle::Int(handle.value()),
+                tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
                 handle => TableHandle::Common(handle.encoded().to_vec()),
             };
             let partition = match (phys_tbl_id_idx, &self.partition_ids) {
@@ -2435,7 +2435,7 @@ impl FinalTableReader {
 /// (`NewSortedSelectResults`), read by `extractTaskHandles`.
 pub(crate) struct PartialIndexWorker {
     pub ctx: crate::StmtContext,
-    pub client: std::sync::Arc<dyn tidb_txnkv::Client>,
+    pub client: std::sync::Arc<dyn tidb_kv::Client>,
     /// Go `e.partialPlans[workID]`, the index scan first.
     pub plans: Vec<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     /// Go `buildIndexScanOutputOffsets`.
@@ -2446,7 +2446,7 @@ pub(crate) struct PartialIndexWorker {
     pub by_items: Vec<tidb_expression_aggregation::ByItems>,
     /// Go `partialWorkerKVRanges[workID]`: each request's physical table and
     /// key ranges.
-    pub kv_ranges: Vec<(i64, Vec<tidb_txnkv::KeyRange>)>,
+    pub kv_ranges: Vec<(i64, Vec<tidb_kv::KeyRange>)>,
     /// Go `e.handleCols`.
     pub handle_cols: tidb_planner_util::handle_cols::HandleCols,
     /// Go `needPartitionHandle`.
@@ -2524,7 +2524,7 @@ impl PartialIndexWorker {
                         }
                         .map_err(|error| ExecError::internal(format!("{error:?}")))?;
                         let (partition, handle) = match handle {
-                            tidb_txnkv::Handle::Partition(partition) => (
+                            tidb_kv::Handle::Partition(partition) => (
                                 Some(partition.partition_id()),
                                 partition.inner().clone(),
                             ),
@@ -2535,7 +2535,7 @@ impl PartialIndexWorker {
                             _ => 0,
                         };
                         let handle = match handle {
-                            tidb_txnkv::Handle::Int(handle) => TableHandle::Int(handle.value()),
+                            tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
                             handle => TableHandle::Common(handle.encoded().to_vec()),
                         };
                         handles.push(HandleRef { handle, partition_index });
@@ -2565,7 +2565,7 @@ impl PartialIndexWorker {
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
         dag: tidb_proto::tipb::DagRequest,
-        mut key_ranges: Vec<tidb_txnkv::KeyRange>,
+        mut key_ranges: Vec<tidb_kv::KeyRange>,
         mem_tracker: std::sync::Arc<tidb_memory::Tracker>,
     ) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
         // The key ranges should be ordered.
@@ -2576,7 +2576,7 @@ impl PartialIndexWorker {
             crate::cop_reader::TableRead {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 dag,
-                key_ranges: tidb_txnkv::PartitionedKeyRanges::new_non_partitioned(key_ranges).into(),
+                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges).into(),
                 partition_id_and_ranges: Vec::new(),
                 batch_cop: false,
                 schema_version: 0,
@@ -2758,7 +2758,7 @@ impl PartialTableWorker {
                     }
                     .map_err(|error| ExecError::internal(format!("{error:?}")))?;
                     let (pid, handle) = match handle {
-                        tidb_txnkv::Handle::Partition(partition) => (partition.partition_id(), partition.inner().clone()),
+                        tidb_kv::Handle::Partition(partition) => (partition.partition_id(), partition.inner().clone()),
                         handle => (pass_pid, handle),
                     };
                     let partition_index = if self.physical_ids.is_empty() {
@@ -2770,7 +2770,7 @@ impl PartialTableWorker {
                             .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))?
                     };
                     let handle = match handle {
-                        tidb_txnkv::Handle::Int(handle) => TableHandle::Int(handle.value()),
+                        tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
                         handle => TableHandle::Common(handle.encoded().to_vec()),
                     };
                     handles.push(HandleRef { handle, partition_index });

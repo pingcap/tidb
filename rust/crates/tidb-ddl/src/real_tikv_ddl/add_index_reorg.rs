@@ -21,7 +21,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tidb_model::JobState;
-use tidb_txnkv::transaction::BufferMutation;
+use tidb_kv::transaction::BufferMutation;
 
 use super::*;
 use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
@@ -216,7 +216,7 @@ pub(super) fn clean_ddl_reorg_handles(
 pub(super) fn reorg_transaction<S, T>(
     opener: &Arc<RealOptimisticTransactionOpener<S>>,
     timeout: Duration,
-    source: &tidb_txnkv::RequestSource,
+    source: &tidb_kv::RequestSource,
     work: impl FnMut(
         &mut SnapshotMetaSnapshot,
         Arc<dyn ClusterSnapshot>,
@@ -236,7 +236,7 @@ where
 pub(super) fn reorg_transaction_at<S, T>(
     opener: &Arc<RealOptimisticTransactionOpener<S>>,
     timeout: Duration,
-    source: &tidb_txnkv::RequestSource,
+    source: &tidb_kv::RequestSource,
     start_ts: Option<u64>,
     work: impl FnMut(
         &mut SnapshotMetaSnapshot,
@@ -258,7 +258,7 @@ where
 fn run_in_new_txn<S, T>(
     opener: &Arc<RealOptimisticTransactionOpener<S>>,
     timeout: Duration,
-    source: &tidb_txnkv::RequestSource,
+    source: &tidb_kv::RequestSource,
     start_ts: Option<u64>,
     retryable: bool,
     mut work: impl FnMut(
@@ -325,9 +325,9 @@ where
                 let cause = classify_session_ddl_commit_error(0, error);
                 if retryable
                     && matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
-                    && attempt + 1 < tidb_txnkv::MAX_RETRY_COUNT
+                    && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
                 {
-                    std::thread::sleep(tidb_txnkv::retry_backoff_delay(attempt));
+                    std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
                     attempt += 1;
                     continue;
                 }
@@ -345,7 +345,7 @@ fn temp_index_seek_key(physical_id: i64, index_id: i64) -> Vec<u8> {
 /// Go `tablecodec.GetTableIndexKeyRange` of an index's temporary entries.
 fn temp_index_range(physical_id: i64, index_id: i64) -> (Vec<u8>, Vec<u8>) {
     let start = temp_index_seek_key(physical_id, index_id);
-    let end = tidb_txnkv::Key::from_bytes(start.clone())
+    let end = tidb_kv::Key::from_bytes(start.clone())
         .prefix_next()
         .as_bytes()
         .to_vec();
@@ -1166,7 +1166,7 @@ where
         if batch_cnt > 1 {
             batch_cnt /= 2;
         }
-        let backoff = tidb_txnkv::retry_backoff_delay(attempts);
+        let backoff = tidb_kv::retry_backoff_delay(attempts);
         std::thread::sleep(backoff);
         tidb_ddl_logutil::ddl_logger().warn(
             "temp index merge worker retry",

@@ -21,10 +21,10 @@
 
 use tidb_codec::encode_int;
 use tidb_tablecodec::table_key::encode_row_key;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use crate::KvRequestBuildError;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 
 /// One non-empty normalized range over a signed clustered integer handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

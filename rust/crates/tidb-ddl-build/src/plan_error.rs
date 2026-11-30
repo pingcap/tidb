@@ -21,7 +21,7 @@ use tidb_metadef::MAX_USER_GLOBAL_ID;
 
 use tidb_infoschema::cluster_catalog::ClusterCatalogError;
 use tidb_terror::TerrorError;
-use tidb_txnkv::transaction::MutationSetError;
+use tidb_kv::transaction::MutationSetError;
 
 use crate::table_info_build::DdlAdmissionError;
 

@@ -168,7 +168,7 @@ pub struct PointSnapshotStats {
     pub stats: Arc<tikv_client::SnapshotRuntimeStats>,
     /// The reader's snapshot options without the stats, which Go's `Close`
     /// restores (`snapshot.SetOption(kv.CollectRuntimeStats, nil)`).
-    pub options_without_stats: tidb_txnkv::SnapshotReadOptions,
+    pub options_without_stats: tidb_kv::SnapshotReadOptions,
     /// Go `SessionVars.SQLCPUUsages`.
     pub sql_cpu_usages: Option<Arc<tidb_ppcpuusage::SqlCpuUsages>>,
 }

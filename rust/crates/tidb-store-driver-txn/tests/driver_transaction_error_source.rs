@@ -4,7 +4,7 @@
 //! Source-derived transaction diagnostic and driver-error regressions.
 
 use tidb_store_driver_txn::txn_error::{extract_key_err_with_redaction, pretty_lock_not_found_key};
-use tidb_txnkv::driver::transaction_error::{Redaction, WriteConflict};
+use tidb_kv::driver::transaction_error::{Redaction, WriteConflict};
 
 /// client-go's `ErrWriteConflict` carrying `conflict`.
 fn write_conflict(conflict: WriteConflict) -> Box<dyn std::error::Error + Send + Sync> {

@@ -20,7 +20,7 @@ use tidb_jemalloc as _;
 use tidb_ddl_build::cluster::{merge_continuous_key_ranges, KeyRangeMayExclude};
 use tidb_model::{PartitionDefinition, PartitionInfo};
 use tidb_goruntime::go_runtime::GoSharedSlice;
-use tidb_txnkv::{Key, KeyRange};
+use tidb_kv::{Key, KeyRange};
 
 // --- TestFindNextNonTouchedPartitionID (pkg/ddl/ddl_test.go:323) ---
 //

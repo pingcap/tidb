@@ -18,7 +18,7 @@ use prost::Message;
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_task::RegionTaskEpoch;
 use tidb_copr::region_task::RegionTaskPeer;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 use tidb_copr::region_task::VersionedRegionKeyRange;
 use tidb_proto::StoreBatchTask;
 

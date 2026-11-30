@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use tidb_table::tables::index_entries::convert_handle;
 use tidb_table::tables::row_decoder::RowDecoder;
@@ -313,7 +313,7 @@ impl KvTableBackfill for TableCommon {
                             Ok(value) if !value.is_empty() => {
                                 let stored = tidb_tablecodec::decode_handle_in_index_value(&value)
                                     .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-                                if let Some(tidb_txnkv::Handle::Partition(stored)) = &stored {
+                                if let Some(tidb_kv::Handle::Partition(stored)) = &stored {
                                     if stored.partition_id() != physical_id {
                                         continue;
                                     }
@@ -457,7 +457,7 @@ impl KvTableBackfill for TableCommon {
             handle: TableHandle,
             /// Go `temporaryIndexRecord.handle`, a global index's partition
             /// included.
-            raw_handle: tidb_txnkv::Handle,
+            raw_handle: tidb_kv::Handle,
             delete: bool,
             distinct: bool,
             skip: bool,
@@ -582,7 +582,7 @@ impl KvTableBackfill for TableCommon {
                                 // `EncodeRecordKey` reads a partition handle's
                                 // row in its own partition.
                                 let owner_physical_id = match &owner {
-                                    tidb_txnkv::Handle::Partition(partition) => partition.partition_id(),
+                                    tidb_kv::Handle::Partition(partition) => partition.partition_id(),
                                     _ => physical_id,
                                 };
                                 let row_key = self.record_key_of(owner_physical_id, &convert_handle(&owner));

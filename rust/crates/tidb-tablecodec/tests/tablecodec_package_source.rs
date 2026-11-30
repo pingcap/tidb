@@ -54,7 +54,7 @@ use tidb_tablecodec::table_key::is_index_key;
 use tidb_tablecodec::table_key::is_temp_index_key;
 use tidb_tablecodec::table_key::is_untouched_index_kv;
 use tidb_tablecodec::table_key::UNCOMMITTED_INDEX_KV_FLAG;
-use tidb_txnkv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
 
 fn int_handle(value: i64) -> Handle {
     IntHandle::new(value).into()
@@ -96,7 +96,7 @@ fn test_table_codec() {
     assert_eq!(decode_row_key(&start).unwrap(), RecordHandle::Int(100));
     let end = encode_row_key_with_handle(100, &RecordHandle::Int(101));
     assert!(start < end);
-    assert_eq!(tidb_txnkv::Key::from_bytes(start).prefix_next().as_bytes(), end);
+    assert_eq!(tidb_kv::Key::from_bytes(start).prefix_next().as_bytes(), end);
 }
 
 /// Source: `tablecodec_test.go::TestTableCodecInvalid`.

@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_proto::{CoprocessorRequest, CoprocessorResponse};
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::lock::LockRecoveryResult;
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::lock::LockRecoveryResult;
 
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
 
@@ -53,7 +53,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
     fn locate<'a>(
         &self,
         ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
     ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error>;
 
     /// Go `KVStore.SendReq(bo, req, region, timeout)`.
@@ -66,7 +66,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
         request: CoprocessorRequest,
         region: (u64, u64, u64),
         timeout: Duration,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<NativeCopSend, tikv_client::Error>;
 
@@ -79,7 +79,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
         context: &tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<NativeCopSend, tikv_client::Error> {
         let mut request = request.to_proto();
@@ -96,7 +96,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
         locks: Vec<tidb_proto::KvrpcLockInfo>,
         lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
         caller_start_ts: u64,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
     ) -> Result<LockRecoveryResult, tikv_client::Error>;
 
     /// Go `bo.Backoff(BoRegionMiss, err)`.
@@ -149,13 +149,13 @@ pub async fn with_ru_details<F: std::future::Future>(
     }
 }
 
-/// Runs `future` under Go's statement ctx ([`tidb_txnkv::StatementKvContext::trace_context`]):
+/// Runs `future` under Go's statement ctx ([`tidb_kv::StatementKvContext::trace_context`]):
 /// client-rust charges the trace context's `RuDetails` (Go
 /// `util.RUDetailsCtxKey`) on every RPC, and its `ExecDetails` (Go
 /// `util.ExecDetailsKey`) where client-go does -- KV waits and traffic per
 /// send, PD waits, backoff sleeps of the Backoffers made under it.
 pub async fn with_statement_kv_context<'a, F>(
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
     future: F,
 ) -> F::Output
 where
@@ -177,7 +177,7 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
     request: CoprocessorRequest,
     region: (u64, u64, u64),
     timeout: Duration,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
     stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
 ) -> Result<NativeCopSend, tikv_client::Error> {
     let region = tikv_client::RegionVerId {
@@ -205,7 +205,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     fn locate<'a>(
         &self,
         ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
     ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
         self.block_on(with_statement_kv_context(kv_context, async {
             let pd = self.store().pd_client();
@@ -294,7 +294,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         request: CoprocessorRequest,
         region: (u64, u64, u64),
         timeout: Duration,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<NativeCopSend, tikv_client::Error> {
         // Go `codecV2.EncodeRequest(CmdCop)`: prefix every unary/batched
@@ -316,7 +316,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         context: &tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<NativeCopSend, tikv_client::Error> {
         let mut request = request.to_proto_for_keyspace(self.store().keyspace())?;
@@ -331,7 +331,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         locks: Vec<tidb_proto::KvrpcLockInfo>,
         lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
         caller_start_ts: u64,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        kv_context: &tidb_kv::StatementKvContext,
     ) -> Result<LockRecoveryResult, tikv_client::Error> {
         // Go `ClientHelper.ResolveLocksWithOpts` (the cop worker's
         // `kvclient`): `opts.ForRead = true`, `opts.Lite = ch.resolveLite`

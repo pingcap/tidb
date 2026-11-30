@@ -64,8 +64,8 @@ use crate::AutoIdCall as UnaryCallContext;
 use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
 use tidb_meta::{key, value};
 use tidb_model::table_info::TableInfo;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
-use tidb_txnkv::kv_storage::Storage;
+use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::kv_storage::Storage;
 
 
 /// How many times a reservation re-reads after losing a prewrite race.
@@ -675,9 +675,9 @@ impl ClusterAutoIdStore {
                     .map_err(|error| store_error("open", &error))?
             };
             // Go `autoid`'s `kv.WithInternalSourceType(ctx, kv.InternalTxnMeta)`.
-            transaction.set_request_source(&tidb_txnkv::RequestSource {
+            transaction.set_request_source(&tidb_kv::RequestSource {
                 internal: true,
-                source_type: tidb_txnkv::INTERNAL_TXN_META.to_owned(),
+                source_type: tidb_kv::INTERNAL_TXN_META.to_owned(),
                 explicit_source_type: String::new(),
             });
             if let Some(stats) = stats {
@@ -692,7 +692,7 @@ impl ClusterAutoIdStore {
                 transaction
                     .get(
                         &self.counter_key,
-                        &tidb_txnkv::rpc::UnaryCallContext::with_timeout(self.timeout),
+                        &tidb_kv::rpc::UnaryCallContext::with_timeout(self.timeout),
                     )
                     .map_err(|error| store_error("read", &snapshot_read_error(error)))?
             };
@@ -881,8 +881,8 @@ fn rebase_reservation(
 /// A failed meta read as the meta reader renders it: a storage failure Go's
 /// `ToTiDBErr` gives a SQL identity reads as that error's message, anything
 /// else as a snapshot failure.
-pub fn snapshot_read_error(error: tidb_txnkv::transaction::OptimisticCoordinatorError) -> String {
-    use tidb_txnkv::transaction::OptimisticCoordinatorError;
+pub fn snapshot_read_error(error: tidb_kv::transaction::OptimisticCoordinatorError) -> String {
+    use tidb_kv::transaction::OptimisticCoordinatorError;
     match error {
         OptimisticCoordinatorError::SnapshotBackoff { .. }
         | OptimisticCoordinatorError::Storage(_)
@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     fn canceled_call() -> UnaryCallContext {
-        let cancellation = tidb_txnkv::rpc::UnaryCancellation::new();
+        let cancellation = tidb_kv::rpc::UnaryCancellation::new();
         cancellation.cancel();
         UnaryCallContext::new(Duration::from_secs(1), cancellation)
     }
@@ -1132,7 +1132,7 @@ mod tests {
         let allocator = SinglePointAlloc::new(Arc::clone(&client), 1, 9, false, 0);
         let call = UnaryCallContext::new(
             Duration::from_secs(1),
-            tidb_txnkv::rpc::UnaryCancellation::new(),
+            tidb_kv::rpc::UnaryCancellation::new(),
         );
 
         allocator
@@ -1205,7 +1205,7 @@ mod tests {
         let allocator = SinglePointAlloc::new(Arc::clone(&client), 1, 9, false, 0);
         let call = UnaryCallContext::new(
             Duration::from_secs(1),
-            tidb_txnkv::rpc::UnaryCancellation::new(),
+            tidb_kv::rpc::UnaryCancellation::new(),
         );
 
         assert_eq!(
@@ -1240,7 +1240,7 @@ mod tests {
         let allocator = SinglePointAlloc::new(Arc::clone(&successful), 1, 1, false, 0);
         let call = UnaryCallContext::new(
             Duration::from_secs(5),
-            tidb_txnkv::rpc::UnaryCancellation::new(),
+            tidb_kv::rpc::UnaryCancellation::new(),
         );
 
         assert_eq!(allocator.alloc(&call, 1, 1, 1), Ok((0, 7)));
@@ -1341,7 +1341,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(10));
 
         backoff.reset();
-        let cancellation = tidb_txnkv::rpc::UnaryCancellation::new();
+        let cancellation = tidb_kv::rpc::UnaryCancellation::new();
         let cancel_from_thread = cancellation.clone();
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));

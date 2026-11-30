@@ -26,8 +26,8 @@ use tidb_datatype::current_time::utc_now_timestamp;
 use tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_ddl::real_tikv_ddl::{notify_schema_version, SchemaVersionNotifier};
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::OptimisticCommitOutcome;
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::OptimisticCommitOutcome;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 use tidb_timeutil::infer_system_tz;
 
@@ -220,7 +220,7 @@ pub fn log_bootstrap_successful(started: std::time::Instant) {
 mod tests {
     use super::{notify_committed_bootstrap, BootstrapLayout, SchemaVersionNotifier};
     use std::cell::Cell;
-    use tidb_txnkv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
+    use tidb_kv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
 
     /// Go `TestBootstrap` (`pkg/session/bootstrap_test.go`) and the
     /// `TestCreateTables` refresh-failure callback: bootstrap runs the same

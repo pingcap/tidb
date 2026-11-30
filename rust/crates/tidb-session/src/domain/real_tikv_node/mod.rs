@@ -225,15 +225,15 @@ where
     S: StoreClient,
 {
     let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    let context = tidb_txnkv::RunInNewTxnContext {
-        request_source: Some(tidb_txnkv::RequestSource {
+    let context = tidb_kv::RunInNewTxnContext {
+        request_source: Some(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_txnkv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
             explicit_source_type: String::new(),
         }),
     };
     let mut enable = false;
-    let result = tidb_txnkv::run_in_new_txn(&context, &mut storage, true, |transaction| {
+    let result = tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
         let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
         match mutator
             .get_metadata_lock()
@@ -445,8 +445,8 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let set = |value: Option<bool>| {
             let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&opener, timeout);
-            let context = tidb_txnkv::RunInNewTxnContext { request_source: None };
-            tidb_txnkv::run_in_new_txn(&context, &mut storage, true, |transaction| {
+            let context = tidb_kv::RunInNewTxnContext { request_source: None };
+            tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
                 let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
                 if let Some(value) = value {
                     mutator

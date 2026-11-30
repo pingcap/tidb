@@ -20,8 +20,8 @@ use tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{DuplicateKeyHint, SnapshotPairs};
 use tidb_kv::storage::StorageError;
-use tidb_txnkv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
-use tidb_txnkv::Key;
+use tidb_kv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
+use tidb_kv::Key;
 
 /// The committed cluster: what a statement's snapshot reads and what a
 /// COMMIT publishes into. Nothing a statement stages may appear here
@@ -37,7 +37,7 @@ pub(super) struct MockCluster {
     pub(super) history: Mutex<Vec<(u64, BTreeMap<Vec<u8>, Vec<u8>>)>>,
     /// Resource groups observed at snapshot/transaction request boundaries.
     pub(super) resource_groups: Mutex<Vec<String>>,
-    pub(super) read_options: Mutex<Vec<tidb_txnkv::SnapshotReadOptions>>,
+    pub(super) read_options: Mutex<Vec<tidb_kv::SnapshotReadOptions>>,
     /// The timestamp of the last commit that touched each key, which is
     /// what a prewrite at `start_ts` is checked against -- TiKV's own
     /// write-conflict rule in miniature.
@@ -60,7 +60,7 @@ pub(super) struct MockCluster {
     /// Explicit transactions opened specifically in pessimistic mode.
     pub(super) pessimistic_begun: AtomicUsize,
     /// Session wait settings observed at the lock boundary.
-    pub(super) lock_waits: Mutex<Vec<tidb_txnkv::transaction::LockWaitTime>>,
+    pub(super) lock_waits: Mutex<Vec<tidb_kv::transaction::LockWaitTime>>,
     /// One-shot failure for the next explicit transaction open. DDL subscriber
     /// tests use it after catalog publication to model a restricted-session
     /// statistics failure.
@@ -70,7 +70,7 @@ pub(super) struct MockCluster {
     /// One-shot statement-scoped failure for the next pessimistic lock
     /// attempt: the 3572 NOWAIT refusal or the 1205 timeout TiKV answers
     /// when another transaction holds the key.
-    pub(super) fail_next_lock: Mutex<Option<tidb_txnkv::transaction::PessimisticLockFailure>>,
+    pub(super) fail_next_lock: Mutex<Option<tidb_kv::transaction::PessimisticLockFailure>>,
     /// The outcome of a lock the running statement took during execution
     /// (`SelectLockExec`'s `doLockKeys`) and failed on, for the statement
     /// owner to take back.
@@ -240,7 +240,7 @@ impl MockCluster {
                 // `newWriteConflictError` renders them; the first staged key
                 // stands in for the primary.
                 let args = tidb_store_driver_txn::txn_error::new_write_conflict_args(
-                    &tidb_txnkv::driver::transaction_error::WriteConflict {
+                    &tidb_kv::driver::transaction_error::WriteConflict {
                         start_ts,
                         conflict_ts: 0,
                         conflict_commit_ts: *last,
@@ -248,7 +248,7 @@ impl MockCluster {
                         primary: staged[0].0.as_bytes().to_vec(),
                         reason: "Optimistic".to_owned(),
                     },
-                    tidb_txnkv::driver::transaction_error::Redaction::Disabled,
+                    tidb_kv::driver::transaction_error::Redaction::Disabled,
                 );
                 return rolled_back(TransactionCause::WriteConflict {
                     detail: args.detail(),
@@ -300,7 +300,7 @@ impl Drop for MockSnapshot {
 }
 
 impl ClusterSnapshot for MockSnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.cluster.read_options.lock().unwrap().push(options);
     }
 
@@ -332,7 +332,7 @@ impl ClusterSnapshot for MockSnapshot {
     fn do_lock_keys(
         &self,
         _keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         use tidb_store_driver_txn::cluster_table_storage::StatementLockFailure;
         self.cluster.lock_waits.lock().unwrap().push(wait);
@@ -448,7 +448,7 @@ impl MockTransactions {
 }
 
 impl ClusterTransactions for MockTransactions {
-    fn kv_storage(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage> {panic!("unexpected mock Store call")}
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected mock Store call")}
     fn prepare_snapshot(
         &self,
         resource_group: &str,
@@ -556,7 +556,7 @@ impl ClusterTransactions for MockTransactions {
 
     fn commit_optimistic_mutations(
         &self,
-        mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
         read_ts: u64,
         resource_group: &str,
         _options: SessionTransactionOptions,
@@ -696,7 +696,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
     fn lock_staged_keys_with_values(
         &self,
         keys: Vec<Vec<u8>>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         // This fixture serves rows from its in-memory snapshot, but must
         // still exercise the same lock/retry outcome as its ordinary lock
@@ -707,7 +707,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
     fn lock_staged_keys_with_values_if_exist(
         &self,
         keys: Vec<Vec<u8>>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         self.lock_staged_keys_with_values(keys, wait)
     }
@@ -752,7 +752,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         &self,
         keys: Vec<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         self.cluster.lock_waits.lock().unwrap().push(wait);
         if !self.pessimistic {

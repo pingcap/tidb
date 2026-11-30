@@ -65,10 +65,10 @@ use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs}
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_hack::GoToLower;
-use tidb_txnkv::rpc::{UnaryCallContext, UnaryCancellation};
-use tidb_txnkv::transaction::{BufferMutation, LockWaitTime, OptimisticCommitOutcome, OptimisticCoordinatorError, PessimisticLockFailure, SchemaLease, SchemaLeaseChecker, TransactionCause};
+use tidb_kv::rpc::{UnaryCallContext, UnaryCancellation};
+use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticCommitOutcome, OptimisticCoordinatorError, PessimisticLockFailure, SchemaLease, SchemaLeaseChecker, TransactionCause};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use tidb_store_driver_error::pessimistic_lock_error::{
     commit_outcome_to_sql_error_with_hint, duplicate_cause, duplicate_key_sql_error,
@@ -198,7 +198,7 @@ pub fn stage_mutations(
     buffer: &MutationBuffer,
     mutations: Vec<BufferMutation>,
 ) -> Result<(), StorageError> {
-    use tidb_txnkv::transaction::BufferMutationOp;
+    use tidb_kv::transaction::BufferMutationOp;
 
     buffer.stage_owned_batch(mutations.into_iter().filter_map(|mutation| {
         let (op, raw_key, value, presume, assertion) = mutation.into_parts();
@@ -314,7 +314,7 @@ fn acquire_statement_locks<S: StoreClient>(
 /// thread. Go's autocommit read builds its `KVSnapshot` on the connection
 /// goroutine and hands nothing to another thread, and there is nothing here
 /// that needs one either: the transaction reads over the node's shared
-/// client-rust store, and tidb-txnkv's `tests/transaction_send_source.rs`
+/// client-rust store, and tidb-kv's `tests/transaction_send_source.rs`
 /// asserts the production transactions are `Send`. Sampling a 200-row
 /// range put 192 of 4195 samples in the handshake this removes -- the whole
 /// cost of shipping a purely local `begin_read_only_at` to another thread and
@@ -347,7 +347,7 @@ where
 {
     opener: Arc<RealOptimisticTransactionOpener<S>>,
     timeout: Duration,
-    start_ts: tidb_txnkv::driver::tikv_store::StoreTimestampFuture,
+    start_ts: tidb_kv::driver::tikv_store::StoreTimestampFuture,
 }
 
 impl<S: StoreClient> PreparedStatementSnapshot<S> {
@@ -493,15 +493,15 @@ impl<S: StoreClient> Drop for StatementSnapshot<S> {
 }
 
 impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.with_transaction(|transaction| transaction.set_snapshot_read_options(&options));
     }
 
-    fn set_request_source(&self, source: &tidb_txnkv::RequestSource) {
+    fn set_request_source(&self, source: &tidb_kv::RequestSource) {
         self.with_transaction(|transaction| transaction.set_request_source(source));
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.with_transaction(|transaction| transaction.set_statement_kv_context(context.clone()));
     }
 
@@ -578,9 +578,9 @@ where
 
 #[derive(Default)]
 struct MaxTsSettings {
-    read_options: tidb_txnkv::SnapshotReadOptions,
+    read_options: tidb_kv::SnapshotReadOptions,
     /// The session's statement ctx values for the direct read.
-    kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    kv_context: Option<tidb_kv::StatementKvContextCell>,
 }
 
 impl<S: StoreClient> MaxTsSnapshot<S> {
@@ -599,7 +599,7 @@ impl<S: StoreClient> MaxTsSnapshot<S> {
 
     /// The read options of the direct read, with the statement ctx values
     /// bound to this snapshot unless the point reader supplied them.
-    fn read_options(&self) -> tidb_txnkv::SnapshotReadOptions {
+    fn read_options(&self) -> tidb_kv::SnapshotReadOptions {
         let settings = self.settings();
         let mut options = settings.read_options.clone();
         if options.kv_context.is_none() {
@@ -632,11 +632,11 @@ impl<S: StoreClient> fmt::Debug for MaxTsSnapshot<S> {
 }
 
 impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.settings().read_options = options;
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.settings().kv_context = Some(context.clone());
     }
 
@@ -759,7 +759,7 @@ enum SessionTransactionState<S: StoreClient> {
 }
 
 impl<S: StoreClient> SessionTransactionState<S> {
-    fn set_snapshot_read_options(&mut self, options: &tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&mut self, options: &tidb_kv::SnapshotReadOptions) {
         match self {
             Self::Optimistic(transaction) | Self::Pessimistic { transaction, .. } => {
                 transaction.set_snapshot_read_options(options)
@@ -936,7 +936,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// transaction remains open while this per-statement property changes.
     /// Go `KVTxn.SetOption(kv.RequestSource...)`: every later request of the
     /// transaction carries `source`.
-    pub fn set_request_source(&self, source: &tidb_txnkv::RequestSource) {
+    pub fn set_request_source(&self, source: &tidb_kv::RequestSource) {
         let mut state = self
             .state
             .lock()
@@ -956,7 +956,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         match &mut *state {
             SessionTransactionState::Optimistic(transaction)
             | SessionTransactionState::Pessimistic { transaction, .. } => {
-                tidb_txnkv::set_txn_resource_group(transaction, name);
+                tidb_kv::set_txn_resource_group(transaction, name);
             }
             SessionTransactionState::Finished => {
                 return Err(StorageError::Backend(
@@ -1668,7 +1668,7 @@ impl fmt::Debug for MutationOverlaySnapshot {
 }
 
 impl ClusterSnapshot for MutationOverlaySnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snapshot.set_snapshot_read_options(options);
     }
 
@@ -1680,7 +1680,7 @@ impl ClusterSnapshot for MutationOverlaySnapshot {
         self.snapshot.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.snapshot.set_statement_kv_context(context);
     }
 
@@ -1886,7 +1886,7 @@ pub fn lock_pessimistic_statement_with<T>(
             build(snapshot, start_ts).map_err(PessimisticStatementTransactionError::Build)?;
         let lock_only = mutations
             .iter()
-            .filter(|mutation| mutation.kind() == tidb_txnkv::transaction::BufferMutationOp::Lock)
+            .filter(|mutation| mutation.kind() == tidb_kv::transaction::BufferMutationOp::Lock)
             .map(|mutation| mutation.key().to_vec())
             .collect::<Vec<_>>();
         let checkpoint = staged.checkpoint();
@@ -2030,7 +2030,7 @@ fn scan_committed<S: StoreClient>(
 /// A statement's settings on its transaction's snapshot.
 #[derive(Default)]
 struct StatementReadSettings {
-    read_options: tidb_txnkv::SnapshotReadOptions,
+    read_options: tidb_kv::SnapshotReadOptions,
     /// Go `checkTSInWriteStmt`: the statement keeps the latest timestamp
     /// and reads it under `RCCheckTS` isolation.
     check_ts_in_write_stmt: bool,
@@ -2163,7 +2163,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         self.statement_read_ts()
     }
 
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         let mut settings = self.settings();
         settings.read_options = options;
         settings.read_options.rc_check_ts |= settings.check_ts_in_write_stmt;
@@ -2196,7 +2196,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         settings.read_options.rc_check_ts |= check_ts;
     }
 
-    fn set_statement_kv_context(&self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         let mut state = self
             .state
             .lock()
@@ -2551,7 +2551,7 @@ mod tests {
 
     #[test]
     fn stats_ndv_batch_reinsert_does_not_lock_a_tombstone_as_absent() {
-        use tidb_txnkv::AssertionOp;
+        use tidb_kv::AssertionOp;
         let staged = MutationBuffer::new();
         stage_mutations(
             &staged,

@@ -1361,7 +1361,7 @@ fn domain_pool_sessions_keep_gos_zero_sql_mode() {
     let rows = pool
         .with_session(|session| {
             session.with_session_context(|context| {
-                tidb_domain_core::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_TXN_OTHERS, "select @@sql_mode, cast('0000-00-00' as datetime) is null", &[])
+                tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, "select @@sql_mode, cast('0000-00-00' as datetime) is null", &[])
                     .map_err(tidb_syssession::SysSessionError::new)
             })
         })
@@ -2656,7 +2656,7 @@ fn timestamp_entrypoints_batch_one_shot_and_external_share_history() {
     assert!(session.node_conn().execute(&set).is_err());
     session.node_conn().control_transaction("ROLLBACK").unwrap();
     assert_eq!(session.vars().txn_read_ts(), 0);
-    assert!(!tidb_txnkv::ACTIVE_START_TS
+    assert!(!tidb_kv::ACTIVE_START_TS
         .snapshot()
         .contains(&((ts >> 18) << 18)));
     rows(&mut session, &format!("SET GLOBAL tidb_external_ts={ts}"));
@@ -2779,7 +2779,7 @@ fn snapshot_provider_batch_real_storage_switches_without_exposing_buffered_write
         assert!(session.in_transaction());
         assert_eq!(session.current_tso().value(), ordinary_ts);
         assert!(
-            !tidb_txnkv::ACTIVE_START_TS
+            !tidb_kv::ACTIVE_START_TS
                 .snapshot()
                 .contains(&historical_ts)
         );
@@ -7105,7 +7105,7 @@ fn test_statement_duration_metrics() {
     // restricted SQL: an internal sample in both histograms, no user one.
     let context = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_OTHERS,
+        tidb_kv::INTERNAL_TXN_OTHERS,
     );
     let (internal_statement, internal_command) = (statement("internal"), command("internal"));
     let select_before = statement("Select");

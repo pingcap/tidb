@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use crate::cluster_storage::*;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
@@ -201,21 +201,21 @@ impl tidb_unistore_dbreader::ExtraDbReaderProvider for OneRegionStore<'_> {
 }
 
 /// One coprocessor response, the whole answer in one subset.
-struct UnistoreCopResponse(Option<tidb_txnkv::QueryResultSubset>);
+struct UnistoreCopResponse(Option<tidb_kv::QueryResultSubset>);
 
-impl tidb_txnkv::Response for UnistoreCopResponse {
-    fn next(&mut self) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+impl tidb_kv::Response for UnistoreCopResponse {
+    fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
         Ok(self.0.take())
     }
 
-    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+    fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
         self.0 = None;
         Ok(())
     }
 }
 
-impl tidb_txnkv::Client for UnistoreCoprocessor {
-    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+impl tidb_kv::Client for UnistoreCoprocessor {
+    fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         let metadata = request.metadata();
         let ranges = metadata
             .key_ranges
@@ -265,7 +265,7 @@ impl tidb_txnkv::Client for UnistoreCoprocessor {
             },
         );
         if !response.other_error.is_empty() {
-            return tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(format!(
+            return tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(format!(
                 "coprocessor other error: {}",
                 response.other_error
             )));
@@ -279,11 +279,11 @@ impl tidb_txnkv::Client for UnistoreCoprocessor {
         if let (Some(counter), Ok(keys)) = (&metadata.max_keys_read_counter, u64::try_from(scan.processed_keys)) {
             counter.fetch_add(keys, std::sync::atomic::Ordering::Relaxed);
         }
-        Box::new(UnistoreCopResponse(Some(tidb_txnkv::QueryResultSubset {
+        Box::new(UnistoreCopResponse(Some(tidb_kv::QueryResultSubset {
             data: response.data.into(),
-            runtime: Some(tidb_txnkv::ResponseRuntimeStats {
+            runtime: Some(tidb_kv::ResponseRuntimeStats {
                 scan_detail: Some(scan),
-                ..tidb_txnkv::ResponseRuntimeStats::default()
+                ..tidb_kv::ResponseRuntimeStats::default()
             }),
         })))
     }

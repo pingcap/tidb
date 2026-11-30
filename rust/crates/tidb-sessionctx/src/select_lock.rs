@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use tidb_txnkv::transaction::LockWaitTime;
+use tidb_kv::transaction::LockWaitTime;
 
 
 /// Go `LazyTxn.LockKeys`'s `updateState(TxnLockAcquiring)` / back to

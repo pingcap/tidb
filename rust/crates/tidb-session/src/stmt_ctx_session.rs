@@ -473,7 +473,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::statement_kv_exec_counter(self)
     }
 
-    fn statement_kv_context_cell(&self) -> tidb_txnkv::StatementKvContextCell {
+    fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
         Session::statement_kv_context_cell(self)
     }
 
@@ -489,9 +489,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn effective_replica_read(
         &self,
-        mode: tidb_txnkv::ReplicaReadType,
+        mode: tidb_kv::ReplicaReadType,
         read_only: bool,
-    ) -> tidb_txnkv::ReplicaReadType {
+    ) -> tidb_kv::ReplicaReadType {
         Session::effective_replica_read(self, mode, read_only)
     }
 

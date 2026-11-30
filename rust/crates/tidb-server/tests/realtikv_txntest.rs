@@ -2301,7 +2301,7 @@ fn test_issue62775() {
             let mut internal = store.new_tk();
             internal.session().set_restricted_sql(true);
             internal.session().set_connection_id(0);
-            internal.session().set_internal_request_source(tidb_txnkv::INTERNAL_TXN_GC);
+            internal.session().set_internal_request_source(tidb_kv::INTERNAL_TXN_GC);
             internal.must_exec("use test");
             assert_eq!(internal.session().vars().last_commit_ts, 0);
             let sql = format!("select {column} from t{condition} for update");
@@ -2534,8 +2534,8 @@ fn test_stmt_ctx_stale_flag() {
 #[test]
 fn test_get_cached_store() {
     let Ok(pd) = std::env::var("TIDB_REALTIKV_PD") else { return; };
-    let first = tidb_txnkv::driver::tikv_store::TikvStore::connect(vec![pd.clone()], tikv_client::Config::default()).unwrap();
-    let second = tidb_txnkv::driver::tikv_store::TikvStore::connect(vec![pd], tikv_client::Config::default()).unwrap();
+    let first = tidb_kv::driver::tikv_store::TikvStore::connect(vec![pd.clone()], tikv_client::Config::default()).unwrap();
+    let second = tidb_kv::driver::tikv_store::TikvStore::connect(vec![pd], tikv_client::Config::default()).unwrap();
     assert_eq!(first.authority_id(), second.authority_id());
     first.close().unwrap();
     assert!(second.store().is_closed());

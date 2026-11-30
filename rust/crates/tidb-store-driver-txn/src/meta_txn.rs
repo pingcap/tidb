@@ -16,7 +16,7 @@
 //! that take one: `meta.NewMutator(txn)` and `kv.RunInNewTxn`.
 //!
 //! Both loops were ported long ago -- `tidb_meta::transaction::Mutator`
-//! carries Go's whole `meta.Mutator` surface and `tidb_txnkv::run_in_new_txn`
+//! carries Go's whole `meta.Mutator` surface and `tidb_kv::run_in_new_txn`
 //! is Go's retry loop -- but neither had a production transaction under it.
 //! `Mutator` ran only over `MemoryTransaction`, and `run_in_new_txn` only over
 //! test storages, so every Go path written as
@@ -45,10 +45,10 @@ use std::time::Duration;
 use tidb_meta::transaction::MetaTransaction;
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 use tidb_meta::MetaError;
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
-use tidb_txnkv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
+use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
 
 use tidb_kv::key::prefix_scan_end;
 
@@ -238,7 +238,7 @@ where
     }
 }
 
-impl<S> tidb_txnkv::TxnResourceGroup for MetaTxn<S>
+impl<S> tidb_kv::TxnResourceGroup for MetaTxn<S>
 where
     S: StoreClient,
 {
@@ -321,7 +321,7 @@ where
             OptimisticCommitOutcome::RolledBack(rolled_back)
                 if matches!(
                     rolled_back.cause,
-                    tidb_txnkv::transaction::TransactionCause::WriteConflict { .. }
+                    tidb_kv::transaction::TransactionCause::WriteConflict { .. }
                 ) =>
             {
                 Err(MetaTxnError::write_conflict(format!(
@@ -337,7 +337,7 @@ where
     }
 }
 
-/// Go `kv.Storage.Begin` for [`tidb_txnkv::run_in_new_txn`]: one fresh live
+/// Go `kv.Storage.Begin` for [`tidb_kv::run_in_new_txn`]: one fresh live
 /// transaction per attempt.
 pub struct MetaTxnStorage<'opener, S: StoreClient> {
     opener: &'opener RealOptimisticTransactionOpener<S>,
@@ -388,15 +388,15 @@ impl<S: StoreClient> tidb_meta::MetaStore for MetaStore<S> {
         f: &mut dyn FnMut(&mut dyn MetaTransaction) -> Result<(), MetaError>,
     ) -> Result<(), String> {
         if let Some(error) = ctx.err() { return Err(error.to_string()); }
-        let context = tidb_txnkv::RunInNewTxnContext {
-            request_source: Some(tidb_txnkv::RequestSource {
+        let context = tidb_kv::RunInNewTxnContext {
+            request_source: Some(tidb_kv::RequestSource {
                 internal: true,
                 source_type: source_type.to_owned(),
-                ..tidb_txnkv::RequestSource::default()
+                ..tidb_kv::RequestSource::default()
             }),
         };
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        tidb_txnkv::run_in_new_txn(&context, &mut storage, retryable, |txn| {
+        tidb_kv::run_in_new_txn(&context, &mut storage, retryable, |txn| {
             if let Some(error) = ctx.err() { return Err(MetaTxnError::terminal(error.to_string())); }
             f(txn).map_err(MetaTxnError::from)?;
             if let Some(error) = ctx.err() { return Err(MetaTxnError::terminal(error.to_string())); }

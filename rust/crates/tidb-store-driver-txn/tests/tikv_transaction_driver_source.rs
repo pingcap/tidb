@@ -32,7 +32,7 @@ use tikv_client::PdClient;
 use tikv_client::TransactionOptions;
 
 use tidb_store_driver_txn::transaction::client::TikvTxn;
-use tidb_txnkv::{FlagsOp, Key};
+use tidb_kv::{FlagsOp, Key};
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
@@ -91,7 +91,7 @@ fn txn_on(
             tikv_client::Config::default(),
         ))
         .expect("a store over the mock PD");
-    TikvTxn::new_tikv_txn(&tidb_txnkv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
+    TikvTxn::new_tikv_txn(&tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
 }
 
 
@@ -270,8 +270,8 @@ fn pessimistic_locks_are_acquired_at_statement_time() {
 /// Source SQL operations set flags on MemDB; the client alone lowers wire mutations.
 #[test]
 fn sql_mutation_assertions_reach_the_authoritative_memdb() {
-    use tidb_txnkv::transaction::BufferMutation as Mutation;
-    use tidb_txnkv::AssertionState;
+    use tidb_kv::transaction::BufferMutation as Mutation;
+    use tidb_kv::AssertionState;
     let runtime = runtime();
     let pd = mock_store();
     let mut txn = driver(&pd, &runtime);
@@ -281,7 +281,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"lazy".to_vec(),
                 b"v".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertUnknown,
+                tidb_kv::AssertionOp::AssertUnknown,
             )
             .unwrap(),
             AssertionState::Unknown,
@@ -292,7 +292,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"checked".to_vec(),
                 b"v".to_vec(),
                 false,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap(),
             AssertionState::NotExists,
@@ -303,7 +303,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"insert".to_vec(),
                 b"v".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap(),
             AssertionState::NotExists,
@@ -324,7 +324,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"unique".to_vec(),
                 b"v".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap(),
             AssertionState::NotExists,
@@ -371,7 +371,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
 
 #[test]
 fn deleting_a_lazy_insert_preserves_its_constraint_check() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
     let runtime = runtime();
     let pd = mock_store();
     let mut seed = driver(&pd, &runtime);
@@ -383,7 +383,7 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
             b"existing".to_vec(),
             b"replacement".to_vec(),
             true,
-            tidb_txnkv::AssertionOp::AssertNotExist,
+            tidb_kv::AssertionOp::AssertNotExist,
         )
         .unwrap(),
     )
@@ -409,8 +409,8 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
 
 #[test]
 fn strict_assertion_failures_survive_the_native_commit_boundary() {
-    use tidb_txnkv::transaction::{OptimisticCommitOutcome, TransactionCause};
-    use tidb_txnkv::AssertionOp;
+    use tidb_kv::transaction::{OptimisticCommitOutcome, TransactionCause};
+    use tidb_kv::AssertionOp;
     use tikv_client::proto::kvrpcpb::{Assertion, AssertionLevel};
 
     let runtime = runtime();
@@ -464,7 +464,7 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
 /// errors retain the logical key after API V2 response decoding.
 #[test]
 fn test_named_keyspace_duplicate_key() {
-    use tidb_txnkv::transaction::{OptimisticCommitOutcome, TransactionCause};
+    use tidb_kv::transaction::{OptimisticCommitOutcome, TransactionCause};
     let runtime = runtime();
     let pd = mock_store();
     let begin_named = || {

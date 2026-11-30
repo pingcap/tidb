@@ -21,7 +21,7 @@ use tidb_store_driver_txn::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage_test_util::*;
 use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
 use std::sync::{Arc, Mutex};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
     fn mutation_batch_table() -> tidb_table::tables::TableCommon {
         use tidb_table::tables::TableCommon;
         use tidb_table::tables::Index;

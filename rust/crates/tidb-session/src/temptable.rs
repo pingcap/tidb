@@ -183,8 +183,8 @@ impl Session {
         let stage = data.staging();
         for tbl_id in local {
             let tbl_prefix =
-                tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(tbl_id));
-            let end_key = tidb_txnkv::Key::from_bytes(
+                tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(tbl_id));
+            let end_key = tidb_kv::Key::from_bytes(
                 tidb_tablecodec::table_key::encode_table_prefix(tbl_id + 1),
             );
             let pairs = buffer.snapshot_of(&[(tbl_prefix.clone(), end_key.clone())]);

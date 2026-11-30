@@ -111,7 +111,7 @@ fn test_scheduler_on_next_stage() {
     assert!(sch.switch2_next_step().unwrap_err().to_string().contains("OnNextSubtasksBatch err"));
     sch_ext.assert_satisfied();
 
-    let bak = tidb_txnkv::txn_total_size_limit();
+    let bak = tidb_kv::txn_total_size_limit();
 
     // dispatch in batch
     let subtask_metas = vec![br#"{"xx": "1"}"#.to_vec(), br#"{"xx": "2"}"#.to_vec()];
@@ -120,7 +120,7 @@ fn test_scheduler_on_next_stage() {
     sch_ext.expect::<Result<Vec<Vec<u8>>, Error>>("OnNextSubtasksBatch", Ok(subtask_metas.clone()));
     task_mgr.expect_get_used_slots_on_nodes(Ok(HashMap::new()));
     task_mgr.expect::<tidb_dxf_storage::Result<()>>("SwitchTaskStepInBatch", Ok(()));
-    tidb_txnkv::set_txn_total_size_limit(1);
+    tidb_kv::set_txn_total_size_limit(1);
     sch.switch2_next_step().unwrap();
     sch_ext.assert_satisfied();
     task_mgr.assert_satisfied();
@@ -133,7 +133,7 @@ fn test_scheduler_on_next_stage() {
         "SwitchTaskStepInBatch",
         Err(StorageError::annotate(StorageError::UnstableSubtasks, "expected 2, got 100")),
     );
-    tidb_txnkv::set_txn_total_size_limit(1);
+    tidb_kv::set_txn_total_size_limit(1);
     let start_time = std::time::Instant::now();
     let error = sch.switch2_next_step().unwrap_err();
     assert!(error.downcast_ref::<StorageError>().is_some_and(|e| e.is(&StorageError::UnstableSubtasks)));
@@ -148,11 +148,11 @@ fn test_scheduler_on_next_stage() {
     sch_ext.expect::<Result<Vec<Vec<u8>>, Error>>("OnNextSubtasksBatch", Ok(subtask_metas));
     task_mgr.expect_get_used_slots_on_nodes(Ok(HashMap::new()));
     task_mgr.expect::<tidb_dxf_storage::Result<()>>("SwitchTaskStep", Ok(()));
-    tidb_txnkv::set_txn_total_size_limit(tidb_txnkv::DEFAULT_TXN_TOTAL_SIZE_LIMIT);
+    tidb_kv::set_txn_total_size_limit(tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT);
     sch.switch2_next_step().unwrap();
     sch_ext.assert_satisfied();
     task_mgr.assert_satisfied();
-    tidb_txnkv::set_txn_total_size_limit(bak);
+    tidb_kv::set_txn_total_size_limit(bak);
 }
 
 /// Go `TestGetEligibleNodes` (Go's `mock.MockScheduler` is the extension

@@ -37,7 +37,7 @@ serde.workspace = true
 uuid = { version = "1", features = ["v4"] }
 reqwest = { workspace = true, features = ["blocking"] }
 tikv-client.workspace = true
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-distsql = { path = "../tidb-distsql" }
 tidb-ranger = { path = "../tidb-ranger" }
 tidb-meta = { path = "../tidb-meta" }

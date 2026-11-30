@@ -176,7 +176,6 @@ tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tidb-stmtsummary = { path = "../tidb-stmtsummary" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-tikvutil = { path = "../tidb-tikvutil" }
 tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }

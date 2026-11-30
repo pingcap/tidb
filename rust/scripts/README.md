@@ -17,7 +17,7 @@ cargo nextest run --locked -p tidb-executor -E 'test(window_executor_source)'
 `cargo build --locked -p tidb-server` builds the server executable.
 
 Integration suites use their crate's `tests/all.rs` aggregate (for example
-`tidb-planner` and `tidb-txnkv` keep their primitive translations under
+`tidb-planner` and `tidb-kv` keep their primitive translations under
 `primitives::`). Register a new suite there; intentional isolated targets
 belong in Cargo.toml (`tidb-printer --test printer_contract` changes the
 logger, `tidb-systimemon --test systimemon_source` starts a persistent

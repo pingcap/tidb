@@ -221,7 +221,7 @@ mod tests {
         });
 
         let pd_http_client =
-            tidb_txnkv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+            tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
                 "test",
                 &[endpoint],
                 Vec::new(),

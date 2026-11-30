@@ -413,7 +413,7 @@ pub struct TikvLockResolver<PdC: tikv_client::PdClient> {
 impl<PdC: tikv_client::PdClient> TikvLockResolver<PdC> {
     /// Go `newAdvancerLockResolver(tikvStore)`.
     #[must_use]
-    pub fn new(store: &tidb_txnkv::driver::tikv_store::TikvStore<PdC>) -> Self {
+    pub fn new(store: &tidb_kv::driver::tikv_store::TikvStore<PdC>) -> Self {
         let kv = store.store();
         Self {
             runtime: Arc::clone(store.runtime()),

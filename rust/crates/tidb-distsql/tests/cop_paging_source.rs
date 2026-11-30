@@ -29,13 +29,13 @@ use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::cop_paging::ReadEngineGeneration;
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 use tidb_copr::response_channel::ResponseChannelEvent;
 use tidb_proto::{
     CoprocessorExecDetails, CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorResponse,
     CoprocessorScanDetailV2, CoprocessorTimeDetail, CoprocessorTimeDetailV2, KvrpcLockInfo,
 };
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 use tidb_copr::key_ranges::KeyRanges;
 
 fn ranges(keys: &[&str]) -> KeyRanges {

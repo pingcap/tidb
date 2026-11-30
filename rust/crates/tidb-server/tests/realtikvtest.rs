@@ -43,7 +43,7 @@ pub(crate) struct RealTiKV {
     stack: tidb_server::ClusterStack,
     authority: tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
     /// Go `store`, the domain's TiKV storage.
-    tikv_store: tidb_txnkv::driver::tikv_store::TikvStore,
+    tikv_store: tidb_kv::driver::tikv_store::TikvStore,
     pd: String,
     next_connection: std::sync::atomic::AtomicU64,
 }
@@ -129,7 +129,7 @@ impl RealTiKV {
     }
 
     /// Go `store`: the domain's TiKV storage.
-    pub(crate) fn tikv_store(&self) -> &tidb_txnkv::driver::tikv_store::TikvStore {
+    pub(crate) fn tikv_store(&self) -> &tidb_kv::driver::tikv_store::TikvStore {
         &self.tikv_store
     }
 

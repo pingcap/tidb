@@ -2683,7 +2683,7 @@ fn fk_access_batch_common_primary_prefix_and_exact_lookup() {
 fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
     use std::collections::HashMap;
     use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorage};
-    use tidb_txnkv::Key;
+    use tidb_kv::Key;
     /// The session's transaction store, whose reads of the parent table's
     /// keys fail (Go injects the same failure into the transaction's reads).
     #[derive(Debug, Clone)]
@@ -2693,7 +2693,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
     }
     fn failure() -> StorageError {
         StorageError::Sql(tidb_terror::MysqlError::from_terror(
-            &tidb_txnkv::tikv_errors::ERR_REGION_UNAVAILABLE
+            &tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE
                 .gen_with_stack("FK read failed"),
         ))
     }
@@ -2709,7 +2709,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn size_bytes(&self) -> u64 {
             self.inner.size_bytes()
         }
-        fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+        fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
             self.inner.set_snapshot_read_options(options);
         }
         fn point_rpc_counts(&mut self) -> (u64, u64) {
@@ -2742,7 +2742,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             &mut self,
             key: Key,
             value: Vec<u8>,
-            assertion: tidb_txnkv::AssertionOp,
+            assertion: tidb_kv::AssertionOp,
         ) -> Result<(), StorageError> {
             self.inner.set_with_assertion(key, value, assertion)
         }
@@ -2750,8 +2750,8 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             &mut self,
             key: Key,
             value: Vec<u8>,
-            flags: &[tidb_txnkv::FlagsOp],
-            assertion: tidb_txnkv::AssertionOp,
+            flags: &[tidb_kv::FlagsOp],
+            assertion: tidb_kv::AssertionOp,
         ) -> Result<(), StorageError> {
             self.inner.set_with_flags(key, value, flags, assertion)
         }
@@ -2761,7 +2761,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn delete_with_assertion(
             &mut self,
             key: Key,
-            assertion: tidb_txnkv::AssertionOp,
+            assertion: tidb_kv::AssertionOp,
         ) -> Result<(), StorageError> {
             self.inner.delete_with_assertion(key, assertion)
         }
@@ -2800,7 +2800,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn lock_keys_for_read(
             &mut self,
             keys: &[Key],
-            wait: tidb_txnkv::transaction::LockWaitTime,
+            wait: tidb_kv::transaction::LockWaitTime,
             only_if_exists: bool,
         ) -> Result<(), StorageError> {
             self.inner.lock_keys_for_read(keys, wait, only_if_exists)
@@ -2808,7 +2808,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn do_lock_keys(
             &mut self,
             keys: &[Key],
-            wait: tidb_txnkv::transaction::LockWaitTime,
+            wait: tidb_kv::transaction::LockWaitTime,
         ) -> Result<(), StorageError> {
             self.inner.do_lock_keys(keys, wait)
         }
@@ -2829,10 +2829,10 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn start_ts(&self) -> u64 {
             self.inner.start_ts()
         }
-        fn client(&self) -> Option<std::sync::Arc<dyn tidb_txnkv::Client>> {
+        fn client(&self) -> Option<std::sync::Arc<dyn tidb_kv::Client>> {
             self.inner.client()
         }
-        fn mpp_client(&self) -> Option<std::sync::Arc<dyn tidb_txnkv::MppClient>> {
+        fn mpp_client(&self) -> Option<std::sync::Arc<dyn tidb_kv::MppClient>> {
             self.inner.mpp_client()
         }
         fn reads_processed_keys(&self) -> bool {

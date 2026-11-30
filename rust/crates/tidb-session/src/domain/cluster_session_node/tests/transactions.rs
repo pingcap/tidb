@@ -14,7 +14,7 @@ use super::node_fixture::*;
 use std::sync::atomic::Ordering;
 use tidb_datatype::Datum;
 use tidb_store_driver_error::pessimistic_lock_error::{commit_outcome_to_sql_error, ERR_WRITE_CONFLICT};
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
+use tidb_kv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
 
 #[test]
 fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
@@ -91,7 +91,7 @@ fn restricted_pessimistic_statement_retries_obey_live_config() {
     }
     use tidb_config::config_tree::config::update_global;
     use tidb_store_driver_txn::cluster_table_storage::lock_pessimistic_statement_with;
-    use tidb_txnkv::transaction::BufferMutation;
+    use tidb_kv::transaction::BufferMutation;
 
     let (session, _) = open_session();
     for (limit, conflicts, lower_during_retry) in [
@@ -188,7 +188,7 @@ fn changing_session_lock_wait_reaches_an_open_transaction() {
         let waits = cluster.lock_waits.lock().unwrap();
         assert!(!waits.is_empty());
         assert!(waits.iter().all(|wait| *wait
-            == tidb_txnkv::transaction::LockWaitTime::Timeout(Duration::from_secs(seconds))));
+            == tidb_kv::transaction::LockWaitTime::Timeout(Duration::from_secs(seconds))));
     }
     session.node_conn().control_transaction("ROLLBACK").unwrap();
 }
@@ -829,7 +829,7 @@ fn a_failed_commit_files_its_error_in_the_warning_buffer() {
 /// it selected, file the row.
 #[test]
 fn a_failed_locking_read_files_its_error_in_the_warning_buffer() {
-    use tidb_txnkv::transaction::PessimisticLockFailure;
+    use tidb_kv::transaction::PessimisticLockFailure;
     for (sql, failure, code) in [
         (
             "SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT",
@@ -1588,7 +1588,7 @@ fn transaction_observation_batch_text_prepared_and_failed_commit_share_history()
 /// try restarting transaction`.
 #[test]
 fn a_failed_locking_read_records_its_go_class_in_last_query_info() {
-    use tidb_txnkv::transaction::PessimisticLockFailure;
+    use tidb_kv::transaction::PessimisticLockFailure;
     for (failure, expected) in [
         (
             PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key: b"k".to_vec() },

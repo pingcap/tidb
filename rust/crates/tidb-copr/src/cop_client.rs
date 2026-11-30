@@ -21,8 +21,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::query_transport::{send_request, QueryOperation, QueryTransport};
-use tidb_txnkv::TransportRequest;
-use tidb_txnkv::RequestTypeSupportedChecker;
+use tidb_kv::TransportRequest;
+use tidb_kv::RequestTypeSupportedChecker;
 
 /// Go `CopNextMaxBackoff`, in milliseconds: a task's backoff budget, shared
 /// by its sends, its region-miss rebuilds and its lock resolution.
@@ -66,7 +66,7 @@ pub trait RealTiKvSessionTransportFactory: Send + Sync {
     fn send_batch(
         &self,
         _request: &TransportRequest,
-    ) -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         Err("batch coprocessor is not supported by this store".to_owned())
     }
 }
@@ -90,14 +90,14 @@ impl<F> fmt::Debug for CopClient<F> {
     }
 }
 
-impl<F> tidb_txnkv::Client for CopClient<F>
+impl<F> tidb_kv::Client for CopClient<F>
 where
     F: RealTiKvSessionTransportFactory + 'static,
     <F::Transport as QueryTransport>::Response: Send + 'static,
 {
-    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+    fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         let operation = QueryOperation::for_request_type(request.metadata().request_type).ok_or_else(|| {
             format!(
                 "unsupported coprocessor request type {:?}",
@@ -106,11 +106,11 @@ where
         })?;
         // Go `CopClient.Send`: `if req.StoreType == kv.TiFlash && req.BatchCop {
         // return c.sendBatch(ctx, req, vars, option) }`.
-        if request.metadata().store_type == tidb_txnkv::StoreType::TiFlash
+        if request.metadata().store_type == tidb_kv::StoreType::TiFlash
             && request.metadata().batch_cop
         {
             let bound = request
-                .bind(tidb_txnkv::TransportBinding::new())
+                .bind(tidb_kv::TransportBinding::new())
                 .map_err(|error| format!("{error:?}"))?;
             return self.factory.send_batch(&bound);
         }
@@ -119,7 +119,7 @@ where
             .map_err(|error| error.to_string())?;
         Ok(Box::new(response))
     })()
-        .unwrap_or_else(|error| tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(error)))
+        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
     }
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {

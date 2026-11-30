@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tidb_datatype::Datum;
 use tidb_context::WarningLevel;
 use tidb_context::WarningCollector;
-use tidb_txnkv::ReplicaReadType;
+use tidb_kv::ReplicaReadType;
 use tidb_context::SqlWarn;
 use tidb_exprctx::Columns;
 use tidb_exprctx::CurrentTso;
@@ -522,7 +522,7 @@ impl std::ops::DerefMut for StmtContext {
 /// planDigest, startTime)` with everything but the group and the plan digest
 /// bound by the session when the statement starts.
 pub type RunawayDeriver =
-    Arc<dyn Fn(&str, &str) -> Option<Arc<dyn tidb_txnkv::RunawayChecker>> + Send + Sync>;
+    Arc<dyn Fn(&str, &str) -> Option<Arc<dyn tidb_kv::RunawayChecker>> + Send + Sync>;
 
 /// One statement's Go `StmtCtx.RunawayChecker` and the digests it is derived
 /// from, shared by every context of the statement and by its process-list
@@ -537,7 +537,7 @@ pub struct StatementRunaway {
     /// `None` when resource control is off or the node has no runaway
     /// manager (Go's `EnableResourceControl && rm != nil`).
     deriver: Option<RunawayDeriver>,
-    checker: std::sync::OnceLock<Option<Arc<dyn tidb_txnkv::RunawayChecker>>>,
+    checker: std::sync::OnceLock<Option<Arc<dyn tidb_kv::RunawayChecker>>>,
     switch_group: std::sync::OnceLock<String>,
 }
 
@@ -550,7 +550,7 @@ impl StatementRunaway {
 
     /// The derived checker, if any.
     #[must_use]
-    pub fn checker(&self) -> Option<Arc<dyn tidb_txnkv::RunawayChecker>> {
+    pub fn checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
         self.checker.get().cloned().flatten()
     }
 }
@@ -1343,7 +1343,7 @@ pub struct StmtContextData {
     resource_group_name: String,
     /// Go `DistSQLContext`'s `InRestrictedSQL` / `RequestSourceType` /
     /// `ExplicitRequestSourceType`, from the session vars.
-    request_source: tidb_txnkv::RequestSource,
+    request_source: tidb_kv::RequestSource,
     /// Go `SessionVars.GetReplicaRead()` for this statement.
     replica_read: ReplicaReadType,
     read_replica_scope: Option<String>,
@@ -1585,7 +1585,7 @@ pub struct StmtContextData {
     mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
     /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
     /// unspecified.
-    mpp_version: tidb_txnkv::MppVersion,
+    mpp_version: tidb_kv::MppVersion,
     /// Go `SessionVars.TiFlashFastScan` (`tiflash_fastscan`).
     tiflash_fast_scan: bool,
     /// The TiFlash servers Go's `handleFineGrainedShuffle` sizes streams
@@ -1601,7 +1601,7 @@ pub struct StmtContextData {
     /// Go's query-scoped `kv.QueryCopStoreLimiter`, created once per
     /// statement when `tidb_query_cop_store_limit` is positive and shared by
     /// all coprocessor scans in that statement.
-    query_cop_store_limiter: Option<Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+    query_cop_store_limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     /// Go `txn.IsPessimistic()` half of `optimizeDupKeyCheckForNormalInsert`
     /// (`pkg/executor/insert.go:331-337`), resolved for the current or
     /// implicit statement transaction. On a user connection this transaction
@@ -1832,10 +1832,10 @@ pub struct StmtContextData {
     kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Go `KvExecCounter.RPCInterceptor()`, built once per statement so every
     /// request the statement configures runs the same interceptor.
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go's statement ctx `RUDetails` and `StmtCtx.GetResourceGroupTagger`,
     /// as the session publishes them for the statement that runs.
-    statement_kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    statement_kv_context: Option<tidb_kv::StatementKvContextCell>,
     keys_read: KeysReadBudget,
     /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
     /// coprocessor response this statement reads; `None` unless the
@@ -2952,7 +2952,7 @@ context_configuration! {
     /// Retains the statement counter through every execution context clone.
     #[must_use]
     pub fn with_kv_exec_counter(mut self, counter: tidb_topsql_stmtstats::KvExecCounterHandle) -> Self {
-        self.rpc_interceptor = tidb_txnkv::RpcInterceptorOption::new(counter.rpc_interceptor());
+        self.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
         self.kv_exec_counter = counter;
         self
     }
@@ -2963,7 +2963,7 @@ context_configuration! {
     #[must_use]
     pub fn with_statement_kv_context(
         mut self,
-        context: Option<tidb_txnkv::StatementKvContextCell>,
+        context: Option<tidb_kv::StatementKvContextCell>,
     ) -> Self {
         self.statement_kv_context = context;
         self
@@ -3025,7 +3025,7 @@ context_configuration! {
     /// Attaches the session's request source to the statement's DistSQL
     /// requests (Go `SetFromSessionVars`).
     #[must_use]
-    pub fn with_request_source(mut self, source: tidb_txnkv::RequestSource) -> Self {
+    pub fn with_request_source(mut self, source: tidb_kv::RequestSource) -> Self {
         self.request_source = source;
         self
     }
@@ -3148,7 +3148,7 @@ context_configuration! {
     #[must_use]
     pub fn with_query_cop_store_limiter(
         mut self,
-        limiter: Option<Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+        limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     ) -> Self {
         self.query_cop_store_limiter = limiter;
         self
@@ -3205,7 +3205,7 @@ context_configuration! {
 
     /// Sets Go `ChooseMppVersion()` for this statement.
     #[must_use]
-    pub fn with_mpp_version(mut self, version: tidb_txnkv::MppVersion) -> Self {
+    pub fn with_mpp_version(mut self, version: tidb_kv::MppVersion) -> Self {
         self.mpp_version = version;
         self
     }
@@ -3755,7 +3755,7 @@ impl StmtContext {
             sysdate_is_now: false,
             time_zone: None,
             resource_group_name: session.resource_group_name,
-            request_source: tidb_txnkv::RequestSource::default(),
+            request_source: tidb_kv::RequestSource::default(),
             replica_read: ReplicaReadType::Leader,
             read_replica_scope: None,
             is_staleness: false,
@@ -3831,7 +3831,7 @@ impl StmtContext {
             txn_plan_advisor: None,
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
             mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode::RECOMMENDED,
-            mpp_version: tidb_txnkv::MppVersion::NEWEST,
+            mpp_version: tidb_kv::MppVersion::NEWEST,
             tiflash_fast_scan: false,
             tiflash_cluster_info: None,
             weak_consistency: false,
@@ -6067,7 +6067,7 @@ impl StmtContext {
 
     /// Returns the query-scoped per-store coprocessor limiter, if enabled.
     #[must_use]
-    pub fn query_cop_store_limiter(&self) -> Option<Arc<tidb_txnkv::QueryCopStoreLimiter>> {
+    pub fn query_cop_store_limiter(&self) -> Option<Arc<tidb_kv::QueryCopStoreLimiter>> {
         self.query_cop_store_limiter.clone()
     }
 
@@ -6117,7 +6117,7 @@ impl StmtContext {
 
     /// Go `SessionVars.ChooseMppVersion()`.
     #[must_use]
-    pub fn mpp_version(&self) -> tidb_txnkv::MppVersion {
+    pub fn mpp_version(&self) -> tidb_kv::MppVersion {
         self.mpp_version
     }
 
@@ -6375,7 +6375,7 @@ impl StmtContext {
 
     /// The source the statement's DistSQL requests carry.
     #[must_use]
-    pub fn request_source(&self) -> &tidb_txnkv::RequestSource {
+    pub fn request_source(&self) -> &tidb_kv::RequestSource {
         &self.request_source
     }
 
@@ -6479,7 +6479,7 @@ impl StmtContext {
 
     /// Go `StmtCtx.RunawayChecker`.
     #[must_use]
-    pub fn runaway_checker(&self) -> Option<Arc<dyn tidb_txnkv::RunawayChecker>> {
+    pub fn runaway_checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
         self.runaway.checker.get().cloned().flatten()
     }
 
@@ -6610,14 +6610,14 @@ impl StmtContext {
     /// ...)` and `WithSQLKvExecCounterInterceptor` bind it: the statement's one
     /// interceptor.
     #[must_use]
-    pub fn rpc_interceptor(&self) -> tidb_txnkv::RpcInterceptorOption {
+    pub fn rpc_interceptor(&self) -> tidb_kv::RpcInterceptorOption {
         self.rpc_interceptor.clone()
     }
 
     /// The session's statement ctx values, when a session runs this
     /// execution.
     #[must_use]
-    pub fn statement_kv_context(&self) -> Option<tidb_txnkv::StatementKvContextCell> {
+    pub fn statement_kv_context(&self) -> Option<tidb_kv::StatementKvContextCell> {
         self.statement_kv_context.clone()
     }
 
@@ -6643,9 +6643,9 @@ impl StmtContext {
     }
 
     /// Go executor InitSnapshotWithSessCtx/newReplicaReadAdjuster for point readers.
-    pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_txnkv::SnapshotReadOptions {
+    pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
         let zone = tidb_config::config_tree::config::get_txn_scope_from_config();
-        tidb_txnkv::SnapshotReadOptions {
+        tidb_kv::SnapshotReadOptions {
             rpc_interceptor: self.rpc_interceptor(),
             is_staleness: self.is_staleness,
             rc_check_ts: self.rc_check_ts,
@@ -7753,7 +7753,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
         StmtContext::statement_memory(self)
     }
 
-    fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_txnkv::SnapshotReadOptions {
+    fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
         StmtContext::snapshot_read_options(self, avg_row_bytes)
     }
 
@@ -8223,7 +8223,7 @@ mod tests {
     #[test]
     fn runaway_before_executor_switches_or_refuses_the_statement() {
         struct Switching(Result<String, tidb_terror::TerrorError>);
-        impl tidb_txnkv::RunawayChecker for Switching {
+        impl tidb_kv::RunawayChecker for Switching {
             fn before_executor(&self) -> Result<String, tidb_terror::TerrorError> {
                 self.0.clone()
             }
@@ -8247,7 +8247,7 @@ mod tests {
             let answer = std::sync::Mutex::new(Some(answer));
             let deriver: RunawayDeriver = Arc::new(move |group: &str, plan_digest: &str| {
                 derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
-                answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_txnkv::RunawayChecker>)
+                answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
             });
             StmtContext::for_query_with_session(
                 StatementMemory::default(),

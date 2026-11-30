@@ -14,7 +14,7 @@
 
 //! Go `pkg/ddl/cluster.go`'s key-range helpers (FLASHBACK CLUSTER).
 
-use tidb_txnkv::{Key, KeyRange};
+use tidb_kv::{Key, KeyRange};
 
 /// A DDL key range together with the flashback-cluster exclusion marker.
 ///

@@ -158,7 +158,7 @@ fi
 
 cd "${RUST_ROOT}"
 ASYNC_COMMIT_PD_ADDR="${PD_ADDR}" \
-  cargo test --offline --locked -p tidb-txnkv \
+  cargo test --offline --locked -p tidb-kv \
     --test all \
     async_commit_one_pc_realtikv_source:: \
     -- --ignored --nocapture --test-threads 1 >"${RUST_LOG}" 2>&1 &

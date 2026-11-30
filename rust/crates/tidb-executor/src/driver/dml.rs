@@ -2130,8 +2130,8 @@ struct CollectInsertSnapshotStats<'a> {
 
 impl<'a> CollectInsertSnapshotStats<'a> {
     fn install(ctx: &'a crate::StmtContext, stats: &InsertRuntimeStat) -> Self {
-        crate::statement_store(ctx).set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
-            runtime_stats: Some(tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
+        crate::statement_store(ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+            runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
             ..ctx.snapshot_read_options(0.0)
         });
         Self { ctx }
@@ -2275,8 +2275,8 @@ impl<'a> CollectUpdateStats<'a> {
     /// snapshot RPCs into the update's stats.
     pub(crate) fn before_write(&self) {
         if let Some(stats) = self.stats {
-            crate::statement_store(self.ctx).set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
-                runtime_stats: Some(tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
+            crate::statement_store(self.ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+                runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
                 ..self.ctx.snapshot_read_options(0.0)
             });
         }
@@ -3115,7 +3115,7 @@ fn run_update_with_physical(
     let assigned_offsets: Vec<usize> = set_exprs.iter().map(|(offset, _)| *offset).collect();
     // Go `UpdateExec.updatedRowKeys`: each handle the statement updated, and
     // whether the update changed it.
-    let mut updated_row_keys = tidb_txnkv::MemAwareHandleMap::<bool>::new();
+    let mut updated_row_keys = tidb_kv::MemAwareHandleMap::<bool>::new();
     // Go `UpdateExec.updateRows` composes each row and writes it before the
     // next, and asks its source for the next chunk only afterwards: row 1's
     // write error or `HandleBadNull` warning comes before row 2's cast
@@ -3251,7 +3251,7 @@ fn run_update_with_physical(
 /// `ExtraMemSize` -- the executor's tracker is charged. A row `updateRecord`
 /// ignored, or whose duplicate key `IGNORE` downgraded, is not entered.
 fn record_updated_row_key(
-    updated_row_keys: &mut tidb_txnkv::MemAwareHandleMap<bool>,
+    updated_row_keys: &mut tidb_kv::MemAwareHandleMap<bool>,
     id: &TableHandle,
     outcome: update_record::UpdateOutcome,
     dml: &super::physical_builder::DmlExec,
@@ -3270,11 +3270,11 @@ fn record_updated_row_key(
 }
 
 /// The `kv.Handle` Go builds for a row identity (`HandleCols.BuildHandleByDatums`).
-pub(crate) fn kv_handle(id: &TableHandle) -> Result<tidb_txnkv::Handle, DriverError> {
+pub(crate) fn kv_handle(id: &TableHandle) -> Result<tidb_kv::Handle, DriverError> {
     Ok(match id {
-        TableHandle::Int(value) => tidb_txnkv::Handle::from(tidb_txnkv::IntHandle::new(*value)),
-        TableHandle::Common(encoded) => tidb_txnkv::Handle::from(
-            tidb_txnkv::CommonHandle::new(encoded.clone())
+        TableHandle::Int(value) => tidb_kv::Handle::from(tidb_kv::IntHandle::new(*value)),
+        TableHandle::Common(encoded) => tidb_kv::Handle::from(
+            tidb_kv::CommonHandle::new(encoded.clone())
                 .map_err(|error| DriverError::unsupported(format!("bad common handle: {error:?}")))?,
         ),
     })

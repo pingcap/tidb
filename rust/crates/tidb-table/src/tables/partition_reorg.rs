@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_kv::storage::TableStorage;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use super::{Index, TableCommon, KvTableError, NonPublicIndex, RowDecodeContext, TableHandle};
 use crate::partition_routing::PartitionExpr;
@@ -244,7 +244,7 @@ impl TableCommon {
                 key,
                 value,
                 super::index_entries::deferred_check_flags(presume, pessimistic && check_in_prewrite),
-                tidb_txnkv::AssertionOp::AssertNone,
+                tidb_kv::AssertionOp::AssertNone,
             )
             .map_err(KvTableError::from)
     }

@@ -292,7 +292,7 @@ impl ImportScheduler {
     /// SYSTEM keyspace) reaches it through the task runtime's sessions.
     fn get_task_mgr_for_accessing_import_job(&self) -> &dyn SessionExecutor {
         let task_ks_task_mgr = self.task_ks_task_mgr.get_or_init(|| match &self.base.param.task_runtime {
-            Some(runtime) if tidb_txnkv::is_user_keyspace(crate::job::kernel_type(), &runtime.store_keyspace()) => {
+            Some(runtime) if tidb_kv::is_user_keyspace(crate::job::kernel_type(), &runtime.store_keyspace()) => {
                 Some(Arc::new(tidb_dxf_storage::TaskManager::new(runtime.sys_session_pool())))
             }
             _ => None,

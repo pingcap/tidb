@@ -1117,9 +1117,9 @@ fn snapshot_read_policy_follows_deferred_max_ts_batch_and_explicit_execution() {
                 assert_eq!(
                     option.replica_read,
                     match mode {
-                        "follower" => tidb_txnkv::ReplicaReadType::Follower,
-                        "closest-adaptive" => tidb_txnkv::ReplicaReadType::ClosestAdaptive,
-                        _ => tidb_txnkv::ReplicaReadType::Leader,
+                        "follower" => tidb_kv::ReplicaReadType::Follower,
+                        "closest-adaptive" => tidb_kv::ReplicaReadType::ClosestAdaptive,
+                        _ => tidb_kv::ReplicaReadType::Leader,
                     }
                 );
             }
@@ -1155,11 +1155,11 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
     session.node_conn().execute_write("BEGIN PESSIMISTIC").unwrap();
     assert_eq!(
         last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2)"),
-        tidb_txnkv::ReplicaReadType::Follower
+        tidb_kv::ReplicaReadType::Follower
     );
     assert_eq!(
         last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2) FOR UPDATE"),
-        tidb_txnkv::ReplicaReadType::Leader
+        tidb_kv::ReplicaReadType::Leader
     );
     session.node_conn().execute_write("ROLLBACK").unwrap();
 
@@ -1173,7 +1173,7 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
         .unwrap();
     assert_eq!(
         last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2)"),
-        tidb_txnkv::ReplicaReadType::Leader
+        tidb_kv::ReplicaReadType::Leader
     );
     session
         .node_conn()

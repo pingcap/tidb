@@ -72,7 +72,7 @@
 //!   ([`rtree::zap_ranges`], [`spans::stringify_range`]).
 //! - `pkg/kv`'s `KeyRange` is taken from `tidb-util`'s already-landed
 //!   `br/pkg/utils/key.go` port rather than by depending upward on
-//!   `tidb-txnkv`, which would invert the layering for a two-field struct.
+//!   `tidb-kv`, which would invert the layering for a two-field struct.
 //! - `client-go`'s API-V2 keyspace codec is a four-byte prefix split, done
 //!   inline in [`rtree`].
 //! - `br/pkg/errors`' normalized sentinels become

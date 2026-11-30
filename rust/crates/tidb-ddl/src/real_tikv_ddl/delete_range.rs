@@ -21,7 +21,7 @@
 
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 
-use tidb_txnkv::transaction::BufferMutation;
+use tidb_kv::transaction::BufferMutation;
 
 use super::add_index_reorg::reorg_transaction;
 use super::*;
@@ -140,7 +140,7 @@ where
     // Go `kv.WithInternalSourceType(d.ctx, kv.InternalTxnDDL)`.
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     );
     let ranges = crate::ddl_delete_range::load_delete_ranges(&ctx, sctx.session().get_sql_executor(), i64::MAX as u64)
         .map_err(|error| {

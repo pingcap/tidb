@@ -33,9 +33,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tidb_tiflashcompute::{DispatchPolicy, TopologyError};
-use tidb_txnkv::MppContext;
+use tidb_kv::MppContext;
 
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tikv_client::tikv::Backoffer;
 use tidb_tiflash::ReplicaRead;
 use tidb_tiflash::MAX_REMOTE_READ_COUNT_PER_NODE_FOR_CLOSEST_REPLICAS;
@@ -49,11 +49,11 @@ const FETCH_TOPO_MAX_BACKOFF: u64 = 20_000;
 
 /// One physical table's ranges as the task builder takes them.
 pub(crate) enum Ranges {
-    Logical(Vec<tidb_txnkv::KeyRange>),
+    Logical(Vec<tidb_kv::KeyRange>),
     Native(Vec<tidb_proto::CoprocessorKeyRange>),
     /// Final materialization after routing preserves window order.
     Ordered {
-        remaining: std::vec::IntoIter<tidb_txnkv::KeyRange>,
+        remaining: std::vec::IntoIter<tidb_kv::KeyRange>,
         index: usize,
     },
 }
@@ -67,14 +67,14 @@ impl Ranges {
         }
     }
 
-    pub(crate) fn logical(&self) -> &[tidb_txnkv::KeyRange] {
+    pub(crate) fn logical(&self) -> &[tidb_kv::KeyRange] {
         match self {
             Self::Logical(ranges) => ranges,
             _ => unreachable!("region range window needs logical input"),
         }
     }
 
-    pub(crate) fn logical_mut(&mut self) -> &mut Vec<tidb_txnkv::KeyRange> {
+    pub(crate) fn logical_mut(&mut self) -> &mut Vec<tidb_kv::KeyRange> {
         match self {
             Self::Logical(ranges) => ranges,
             _ => unreachable!("region range window needs logical input"),
@@ -157,8 +157,8 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     balance_continuous_region_count: usize,
     dispatch_policy: DispatchPolicy,
     tiflash_replica_read_policy: ReplicaRead,
-    kv_context: &tidb_txnkv::StatementKvContext,
-) -> Result<(Vec<tidb_txnkv::MppStoreTask>, Vec<String>), TopologyError> {
+    kv_context: &tidb_kv::StatementKvContext,
+) -> Result<(Vec<tidb_kv::MppStoreTask>, Vec<String>), TopologyError> {
     let config = tidb_config::config_tree::config::get_global_config();
     let build = async {
         if !config.disaggregated_tiflash {
@@ -222,7 +222,7 @@ fn split_ranges_for_each_physical_table<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
     memory: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<Vec<LocatedRegion>, String> {
     let mut tasks = Vec::new();
     for (i, ranges) in ranges_for_each_physical_table.iter().enumerate() {
@@ -316,7 +316,7 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
     memory: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
     dispatch_policy: DispatchPolicy,
 ) -> Result<Vec<BatchCopTask>, TopologyError> {
     failpoint_check_which_policy(dispatch_policy);
@@ -361,7 +361,7 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     ranges_for_each_physical_table: &[Ranges],
     memory: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
     dispatch_policy: DispatchPolicy,
 ) -> Result<Vec<BatchCopTask>, TopologyError> {
     failpoint_check_which_policy(dispatch_policy);
@@ -419,7 +419,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
     balance_with_continuity: bool,
     balance_continuous_region_count: usize,
     mut tiflash_replica_read_policy: ReplicaRead,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<(Vec<BatchCopTask>, Vec<String>), String> {
     let mut warnings = Vec::new();
     let pd = store.store().pd_client();
@@ -616,7 +616,7 @@ pub(crate) fn store_tasks(
     mut tasks: Vec<BatchCopTask>,
     partition_ids: &[i64],
     inputs: &mut [Ranges],
-) -> Vec<tidb_txnkv::MppStoreTask> {
+) -> Vec<tidb_kv::MppStoreTask> {
     if let [input] = inputs {
         input.use_ordered_materialization(
             tasks.iter().flat_map(|task| task.region_infos.iter().map(|region| &region.info)),
@@ -630,7 +630,7 @@ pub(crate) fn store_tasks(
     tasks
         .into_iter()
         .zip(partition_table_regions.drain(..))
-        .map(|(task, partition_table_regions)| tidb_txnkv::MppStoreTask {
+        .map(|(task, partition_table_regions)| tidb_kv::MppStoreTask {
             address: task.store_addr,
             store_id: task.store_id,
             region_peers: task
@@ -651,7 +651,7 @@ pub(crate) fn store_tasks(
 /// Go `getAliveStoresAndStoreIDs`.
 async fn get_alive_stores_and_store_ids<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
-    memory: &std::sync::Arc<dyn tidb_txnkv::MppContext>,
+    memory: &std::sync::Arc<dyn tidb_kv::MppContext>,
     all_tiflash_stores: Vec<tidb_proto::metapb::Store>,
     used: &BTreeSet<u64>,
     policy: ReplicaRead,
@@ -1148,8 +1148,8 @@ mod tests {
         let start = b"a".to_vec();
         let start_ptr = start.as_ptr();
         let mut inputs = [
-            Ranges::Logical(vec![tidb_txnkv::KeyRange::new(start.into(), b"b".as_slice().into())]),
-            Ranges::Logical(vec![tidb_txnkv::KeyRange::new(b"x".as_slice().into(), b"y".as_slice().into())]),
+            Ranges::Logical(vec![tidb_kv::KeyRange::new(start.into(), b"b".as_slice().into())]),
+            Ranges::Logical(vec![tidb_kv::KeyRange::new(b"x".as_slice().into(), b"y".as_slice().into())]),
         ];
         let mut infos = Vec::new();
         for index in [1, 0] {

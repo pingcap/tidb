@@ -19,9 +19,9 @@ pub struct CrossKsSessionResources {
     /// Go `schemaCoordinator`'s related-table tracking.
     pub schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
     /// Go `store.GetClient`.
-    pub kv_client: Option<Arc<dyn tidb_txnkv::Client>>,
+    pub kv_client: Option<Arc<dyn tidb_kv::Client>>,
     /// Go `store.GetMPPClient`.
-    pub mpp_client: Option<Arc<dyn tidb_txnkv::MppClient>>,
+    pub mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     /// Go `session.GlobalVarsAccessor` over target-keyspace globals.
     pub global_vars: GlobalSysvars,
 }

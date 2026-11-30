@@ -26,7 +26,7 @@
 //!
 //! The Go packages transcreated here import `pkg/util/codec`, `pkg/tablecodec`,
 //! `pkg/kv` and `pkg/expression`; this crate depends on their transcreations
-//! (`tidb-codec`, `tidb-tablecodec`, `tidb-txnkv`, `tidb-expr`) directly, so no
+//! (`tidb-codec`, `tidb-tablecodec`, `tidb-kv`, `tidb-expr`) directly, so no
 //! encoding or expression behaviour is reproduced locally. `pkg/infoschema` has
 //! no transcreation, and that is the one import still expressed as a trait
 //! boundary — see [`cache`]'s header. Every place a narrowing remains is named

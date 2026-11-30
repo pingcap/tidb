@@ -19,7 +19,7 @@
 use tidb_jemalloc as _;
 
 use tidb_store_driver_error::driver_error::{to_tidb_err, ConvertedDriverError};
-use tidb_txnkv::VisibilityError;
+use tidb_kv::VisibilityError;
 
 #[test]
 fn the_sql_error_carries_gos_local_times() {

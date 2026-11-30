@@ -249,7 +249,7 @@ impl StatementLifecycle<'_> {
         self.session
             .set_selected_lock_keys(self.txn.explicit().map(|transaction| {
                 tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                    tidb_txnkv::transaction::LockWaitTime::Timeout(
+                    tidb_kv::transaction::LockWaitTime::Timeout(
                         self.session.lock_wait_timeout(),
                     ),
                     self.session.vars().shared_lock_promotion(),
@@ -450,7 +450,7 @@ impl StatementLifecycle<'_> {
             .set_autocommit_pessimistic_statement(pessimistic);
         let selected = pessimistic.then(|| {
             tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                tidb_txnkv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout()),
+                tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout()),
                 self.session.vars().shared_lock_promotion(),
             )
             .with_read_committed(self.session.is_read_committed())
@@ -724,7 +724,7 @@ impl StatementLifecycle<'_> {
         {
             self.session.set_selected_lock_keys(Some(
                 tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                    tidb_txnkv::transaction::LockWaitTime::Timeout(
+                    tidb_kv::transaction::LockWaitTime::Timeout(
                         self.session.lock_wait_timeout(),
                     ),
                     self.session.vars().shared_lock_promotion(),
@@ -938,8 +938,8 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         self.session.foreign_key_check_in_shared_lock()
     }
 
-    fn statement_lock_wait(&self) -> tidb_txnkv::transaction::LockWaitTime {
-        tidb_txnkv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout())
+    fn statement_lock_wait(&self) -> tidb_kv::transaction::LockWaitTime {
+        tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout())
     }
 
     fn statement_temporary_tables(&self) -> &tidb_tblctx::temporary_table::TemporaryTables {
@@ -958,7 +958,7 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         &self,
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         shared: bool,
     ) -> Option<Result<LockKeysOutcome, String>> {
         let transaction = self.txn.current()?;

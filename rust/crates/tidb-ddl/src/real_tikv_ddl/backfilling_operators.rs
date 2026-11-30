@@ -269,7 +269,7 @@ fn get_batch_table_scan_task(
             id: task_id_alloc.alloc(),
             start: if start.is_empty() { prefix.clone() } else { start },
             end: if end.is_empty() {
-                tidb_txnkv::Key::from_bytes(prefix.clone()).prefix_next().as_bytes().to_vec()
+                tidb_kv::Key::from_bytes(prefix.clone()).prefix_next().as_bytes().to_vec()
             } else {
                 end
             },
@@ -1213,7 +1213,7 @@ fn get_batch_temp_index_scan_task(
             id: task_id_alloc.alloc(),
             start: if start.is_empty() { prefix.clone() } else { start },
             end: if end.is_empty() {
-                tidb_txnkv::Key::from_bytes(prefix.clone()).prefix_next().as_bytes().to_vec()
+                tidb_kv::Key::from_bytes(prefix.clone()).prefix_next().as_bytes().to_vec()
             } else {
                 end
             },

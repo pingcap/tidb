@@ -42,7 +42,7 @@ pub use table_index::{common_pk_restored_column_ids, cut_common_handle, cut_inde
 pub fn init() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        tidb_txnkv::set_decode_table_id_func(|key| {
+        tidb_kv::set_decode_table_id_func(|key| {
             // Go's pre-check, which avoids the noise error log.
             if key.starts_with(table_key::TABLE_PREFIX)
                 && key.len() >= table_key::TABLE_SPLIT_KEY_LEN

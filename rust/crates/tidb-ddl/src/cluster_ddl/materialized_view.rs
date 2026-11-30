@@ -3556,7 +3556,7 @@ fn acquire_mlog_purge_advisory_lock_for_cutover(
     let request = worker.sess_pool.get().map_err(DdlPlanError::from_mysql_error)?;
     let kctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     );
     let lock_name = tidb_mviewutil::purge_advisory_lock_name(mlog_id);
     loop {

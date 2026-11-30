@@ -49,7 +49,7 @@ pub(crate) struct AnalyzeIndexExec<'a, S: StoreClient> {
     /// Go `SessionVars.EnableAnalyzeSnapshot`.
     pub(crate) analyze_snapshot: bool,
     pub(crate) timeout: std::time::Duration,
-    pub(crate) cancellation: std::sync::Arc<tidb_txnkv::CancelHandle>,
+    pub(crate) cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     /// Go `StmtCtx.ResourceGroupName`.
     pub(crate) resource_group: &'a str,
 }
@@ -184,7 +184,7 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
             .set_paging(false)
             .set_start_ts(read_ts)
             .set_keep_order(true)
-            .set_non_partitioned_key_ranges(vec![tidb_txnkv::KeyRange {
+            .set_non_partitioned_key_ranges(vec![tidb_kv::KeyRange {
                 start_key: start.into(),
                 end_key: end.into(),
             }])

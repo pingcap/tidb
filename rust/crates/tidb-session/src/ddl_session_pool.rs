@@ -267,14 +267,14 @@ impl Drop for StoreDomain {
 
 /// Go `kv.Storage.GetClient`: the same store serves the pool's SQL scans.
 struct StoreReadSessionFactory<S: tidb_store_driver_txn::transaction::StoreClient> {
-    store: Arc<tidb_txnkv::driver::tikv_store::TikvStore<S>>,
+    store: Arc<tidb_kv::driver::tikv_store::TikvStore<S>>,
     timeout: std::time::Duration,
 }
 
 impl<S: tidb_store_driver_txn::transaction::StoreClient>
     tidb_copr::cop_client::RealTiKvSessionTransportFactory for StoreReadSessionFactory<S>
 {
-    type Transport = tidb_copr::cop_paging::NativeCopTransport<tidb_txnkv::driver::tikv_store::TikvStore<S>>;
+    type Transport = tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
 
     fn open_session_transport(&self) -> Result<Self::Transport, String> {
         Ok(tidb_copr::cop_paging::NativeCopTransport::new(
@@ -285,7 +285,7 @@ impl<S: tidb_store_driver_txn::transaction::StoreClient>
         ))
     }
 
-    fn send_batch(&self, request: &tidb_txnkv::TransportRequest) -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+    fn send_batch(&self, request: &tidb_kv::TransportRequest) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.store, request)
     }
 }
@@ -294,7 +294,7 @@ impl<S: tidb_store_driver_txn::transaction::StoreClient>
 /// (`kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`), whose source a
 /// restricted session adopts (`setRequestSource`).
 fn set_ddl_request_source(session: &mut crate::Session) {
-    tidb_txnkv::INTERNAL_TXN_DDL.clone_into(&mut session.vars.request_source_type);
+    tidb_kv::INTERNAL_TXN_DDL.clone_into(&mut session.vars.request_source_type);
 }
 
 /// Go `ddl.WithResourcePool(sysCtxPool)`: the domain's system sessions as
@@ -678,7 +678,7 @@ fn outside_the_step() -> String {
 
 impl ClusterTransactions for StepTransactions {
     /// Go `session.GetStore`: a DDL step retains its session's store.
-    fn kv_storage(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage> { self.inner.kv_storage() }
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> { self.inner.kv_storage() }
     /// Go `session.GetStore().GetCodec().GetKeyspaceID`.
     fn keyspace_id(&self) -> u32 { self.inner.keyspace_id() }
     fn fresh_timestamp(&self) -> Result<u64, String> {
@@ -733,7 +733,7 @@ impl ClusterTransactions for StepTransactions {
 
     fn commit_optimistic_mutations(
         &self,
-        _mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
+        _mutations: Vec<tidb_kv::transaction::BufferMutation>,
         _read_ts: u64,
         _resource_group: &str,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,

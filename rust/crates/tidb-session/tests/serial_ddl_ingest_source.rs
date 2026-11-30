@@ -25,7 +25,7 @@ fn inject_mock_backend_ctx() -> MockBackendGuard {
             let arg = arg
                 .downcast_mut::<tidb_ddl_ingest::backend_mgr::MockNewBackendContext>()
                 .unwrap();
-            let store=arg.store.downcast_ref::<tidb_txnkv::driver::tikv_store::TikvStore<tidb_unistore::mock::StorePdClient>>().unwrap().clone();
+            let store=arg.store.downcast_ref::<tidb_kv::driver::tikv_store::TikvStore<tidb_unistore::mock::StorePdClient>>().unwrap().clone();
             let opener=tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener::from_capabilities(store,std::time::Duration::from_secs(30)).unwrap();
             arg.backend = Some(Arc::new(tidb_ddl_ingest::mock::MockBackendCtx::new(
                 Arc::new(opener),

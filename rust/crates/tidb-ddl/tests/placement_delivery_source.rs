@@ -30,7 +30,7 @@ use tidb_placement::new_bundle;
 
 /// The PD HTTP client over a fake PD at `endpoint` (`http://host:port`).
 fn pd_http_client(endpoint: &str) -> tikv_client::pd_http::Client {
-    tidb_txnkv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+    tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
         "test",
         &[endpoint.to_owned()],
         Vec::new(),

@@ -178,19 +178,19 @@ pub fn from_client_error(err: tikv_client::Error) -> errors::Error {
 
 /// [`PdClient`] over the node's TiKV store's PD client.
 pub struct TikvPdClient {
-    store: tidb_txnkv::driver::tikv_store::TikvStore,
+    store: tidb_kv::driver::tikv_store::TikvStore,
 }
 
 impl TikvPdClient {
     /// The PD client of `store`.
     #[must_use]
-    pub fn new(store: tidb_txnkv::driver::tikv_store::TikvStore) -> Self {
+    pub fn new(store: tidb_kv::driver::tikv_store::TikvStore) -> Self {
         Self { store }
     }
 
     /// The store the client was built from.
     #[must_use]
-    pub fn store(&self) -> &tidb_txnkv::driver::tikv_store::TikvStore {
+    pub fn store(&self) -> &tidb_kv::driver::tikv_store::TikvStore {
         &self.store
     }
 }

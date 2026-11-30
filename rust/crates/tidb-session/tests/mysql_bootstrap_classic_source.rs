@@ -41,7 +41,7 @@ use tidb_session::mysql_bootstrap::{
 };
 use tidb_meta::key;
 use tidb_metadef::BOOTSTRAP_TABLES;
-use tidb_txnkv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 const GO_TABLE_INFOS: &str = include_str!("data/mysql_bootstrap_classic_tableinfos.json");
 const GO_JOBS: &str = include_str!("data/mysql_bootstrap_classic_jobs.json");

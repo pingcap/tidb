@@ -73,7 +73,7 @@ pub struct PipelineContext<'a> {
     /// Go `RestoreTS`.
     pub restore_ts: u64,
     /// Go `KvClient`.
-    pub kv_client: Arc<dyn tidb_txnkv::Client>,
+    pub kv_client: Arc<dyn tidb_kv::Client>,
     /// Go `ExtStorage`.
     pub ext_storage: metautil::Storage,
     /// Go `Glue`.
@@ -527,7 +527,7 @@ impl SnapClient {
     fn register_validate_checksum<'a>(
         &'a self,
         builder: &mut PipelineConcurrentBuilder<'a>,
-        kv_client: Arc<dyn tidb_txnkv::Client>,
+        kv_client: Arc<dyn tidb_kv::Client>,
         update_ch: Arc<dyn Progress>,
         concurrency: usize,
     ) {

@@ -23,7 +23,7 @@ use tidb_store_driver_txn::driver::read::{
     SnapshotInterceptor, TransactionBuffer, TransactionReadDriver, TransactionReadError,
     TransactionSnapshot,
 };
-use tidb_txnkv::{BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator, ValueEntry};
+use tidb_kv::{BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator, ValueEntry};
 use tidb_store_driver_txn::batch_getter::BatchBufferGetter;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

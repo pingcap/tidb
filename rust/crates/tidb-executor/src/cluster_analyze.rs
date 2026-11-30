@@ -201,7 +201,7 @@ where
     let error = |e: String| AnalyzeError::unsupported(e);
     let num_buckets = usize::try_from(options.num_buckets).map_err(|_| error("invalid ANALYZE bucket count".to_owned()))?;
     let num_topn = u32::try_from(options.num_topn).map_err(|_| error("invalid ANALYZE TopN count".to_owned()))?;
-    let cancellation = std::sync::Arc::new(tidb_txnkv::CancelHandle::default());
+    let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = sampling::SamplingCancellation::start(killer, cancellation.clone())?;
     // Go `buildAnalyzeIndexPushdown`.
     let exec = crate::analyze_idx::AnalyzeIndexExec {

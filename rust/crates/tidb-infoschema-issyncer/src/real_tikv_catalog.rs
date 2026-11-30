@@ -19,10 +19,10 @@ use std::time::Duration;
 
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::OptimisticCoordinatorError;
-use tidb_txnkv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
-use tidb_txnkv::Key;
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::OptimisticCoordinatorError;
+use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
+use tidb_kv::Key;
 
 use crate::catalog_reload::ReloadedCatalog;
 use crate::catalog_reload::load_info_schema;
@@ -431,7 +431,7 @@ mod tests {
     /// on unwrapped rather than as a 1105 diagnostic.
     #[test]
     fn a_gc_aborted_meta_read_keeps_its_sql_identity() {
-        let aborted = tidb_txnkv::VisibilityError::TxnAbortedByGc {
+        let aborted = tidb_kv::VisibilityError::TxnAbortedByGc {
             txn_start_ts: 449,
             txn_safe_point: 450,
         };

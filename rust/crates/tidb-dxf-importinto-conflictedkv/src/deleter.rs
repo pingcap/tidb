@@ -12,8 +12,8 @@ use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_gocontext::Context;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::TableCommon;
-use tidb_txnkv::kv_storage::Storage;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+use tidb_kv::kv_storage::Storage;
+use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
 
 use crate::handler::{is_retryable, store_call, store_error, BaseHandler, ConflictKVHandler, EncodedRowHandler, StoreError};
 use crate::handler::{LazyRefreshedSnapshot, PairReceiver, TrafficRecorder};

@@ -44,9 +44,9 @@ use crate::sequence::{
 };
 use tidb_tablecodec::table_key::encode_meta_key;
 use tidb_meta::{key, value};
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
-use tidb_txnkv::kv_storage::{Storage, Transaction};
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::cluster_auto_id::MAX_RESERVE_RETRIES;
 

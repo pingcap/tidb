@@ -2166,7 +2166,7 @@ fn log_dispatch_failure<S: QuerySession>(
     error: &SqlQueryError,
 ) {
     if error.identity
-        == Some(tidb_txnkv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity())
+        == Some(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity())
     {
         tidb_log::debug(
             "Expected error for FOR UPDATE NOWAIT",
@@ -4114,7 +4114,7 @@ mod dispatch_failure_log_tests {
         assert!(line.contains("user:root"), "{line}");
 
         let nowait = SqlQueryError::new(3572, *b"HY000", "NOWAIT").with_identity(Some(
-            tidb_txnkv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity(),
+            tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity(),
         ));
         let before = sink.string().len();
         log_dispatch_failure(

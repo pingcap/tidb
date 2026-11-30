@@ -143,7 +143,7 @@ pub trait InternalSqlRunner {
 
 /// Go `kv.WithInternalSourceType(context.Background(), kv.InternalTxnBindInfo)`.
 fn bind_info_ctx() -> TraceContext {
-    with_internal_source_type(&TraceContext::new(), tidb_txnkv::INTERNAL_TXN_BIND_INFO)
+    with_internal_source_type(&TraceContext::new(), tidb_kv::INTERNAL_TXN_BIND_INFO)
 }
 
 /// Go `exec` (line 74): `GetSQLExecutor().ExecuteInternal(ctx, sql,

@@ -72,7 +72,7 @@ use tidb_ttl::cache::ttlstatus::{
     row_to_table_status, select_from_ttl_table_status_with_id, JobStatus,
 };
 use tidb_ttl::session::{ResultRow, TtlSession};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 // -------------------------------------------------------------------------
 // base_test.go

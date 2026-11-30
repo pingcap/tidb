@@ -195,7 +195,7 @@ impl IngestWriter for MockWriter {
         }
         self.engine
             .buffer
-            .set(tidb_txnkv::Key::from_bytes(key.to_vec()), value.to_vec())
+            .set(tidb_kv::Key::from_bytes(key.to_vec()), value.to_vec())
             .map_err(|e| Error::Other(e.to_string()))?;
         if let Some(hook) = MOCK_EXEC_AFTER_WRITE_ROW.lock().unwrap().as_ref() {
             hook();

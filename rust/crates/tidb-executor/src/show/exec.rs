@@ -99,7 +99,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         };
         let context = tikv_client::util::with_internal_source_type(
             &tikv_client::trace::TraceContext::new(),
-            tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
         );
         let options = [
             tidb_sqlexec::exec_option_with_snapshot(snapshot),

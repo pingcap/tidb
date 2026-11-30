@@ -43,10 +43,10 @@ fn session_activation_preserves_assertion_level_until_transaction_end() {
             .node()
             .buffer
             .stage_owned_batch([(
-                tidb_txnkv::Key::from_bytes(format!("activation_assertion_{attempt}").into_bytes()),
+                tidb_kv::Key::from_bytes(format!("activation_assertion_{attempt}").into_bytes()),
                 Some(b"value".to_vec()),
                 false,
-                tidb_txnkv::AssertionOp::AssertExist,
+                tidb_kv::AssertionOp::AssertExist,
             )])
             .unwrap();
         let result = session.node_conn().control_transaction("COMMIT");
@@ -881,11 +881,11 @@ fn an_internal_transaction_takes_its_callers_request_source() {
                     .map_err(tidb_domain_core::sys_session::stats_session_error)
             };
             // The session's previous work ran under another source.
-            run(tidb_txnkv::INTERNAL_TXN_TTL, "SELECT 1")?;
-            sctx.new_txn(tidb_txnkv::INTERNAL_DDL_NOTIFIER, true)
+            run(tidb_kv::INTERNAL_TXN_TTL, "SELECT 1")?;
+            sctx.new_txn(tidb_kv::INTERNAL_DDL_NOTIFIER, true)
                 .map_err(tidb_domain_core::sys_session::stats_session_error)?;
             run(
-                tidb_txnkv::INTERNAL_DDL_NOTIFIER,
+                tidb_kv::INTERNAL_DDL_NOTIFIER,
                 "INSERT INTO test.internal_request_source VALUES (1)",
             )?;
             sctx.commit_txn().map_err(tidb_domain_core::sys_session::stats_session_error)
@@ -906,7 +906,7 @@ fn an_internal_transaction_takes_its_callers_request_source() {
 /// including fair locks that do not return the record value.
 #[test]
 fn session_activation_checks_existence_for_pessimistic_locks() {
-    use tidb_txnkv::transaction::BufferMutation;
+    use tidb_kv::transaction::BufferMutation;
 
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(904)).unwrap();
@@ -950,7 +950,7 @@ fn session_activation_checks_existence_for_pessimistic_locks() {
                             key.clone(),
                             b"inserted".to_vec(),
                             true,
-                            tidb_txnkv::AssertionOp::AssertNotExist,
+                            tidb_kv::AssertionOp::AssertNotExist,
                         )
                     }
                     .unwrap();
@@ -5475,7 +5475,7 @@ fn test_non_transactional_with_check_constraint() {
 #[test]
 fn test_panic_on_stmt_rollback_killed_txn() {
     use tidb_sqlkiller::KillSignal;
-    use tidb_txnkv::Key;
+    use tidb_kv::Key;
     let (stack, _users) = cop_backed_stack();
     for signal in [
         KillSignal::UnspecifiedKillSignal,

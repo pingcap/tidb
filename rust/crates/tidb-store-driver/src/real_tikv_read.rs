@@ -26,7 +26,7 @@ use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::copr_cache::CoprCache;
 use tidb_copr::copr_cache::CoprCacheConfig;
 use tidb_copr::query_transport::QueryTransport;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 /// The production node's coprocessor transport: Go's `pkg/store/copr` over
 /// the node's client-rust store.
@@ -73,13 +73,13 @@ impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
 
     fn send_batch(
         &self,
-        request: &tidb_txnkv::TransportRequest,
-    ) -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        request: &tidb_kv::TransportRequest,
+    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
     }
 }
 
-/// Write capability re-exported so the server never depends on `tidb-txnkv`
+/// Write capability re-exported so the server never depends on `tidb-kv`
 /// directly; the dependency direction stays server -> exec -> txnkv.
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 

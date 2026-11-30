@@ -32,7 +32,7 @@ use tidb_autoid::cluster_auto_id::{
     AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
 };
 use tidb_autoid::AutoIdCall;
-use tidb_txnkv::kv_storage::Storage;
+use tidb_kv::kv_storage::Storage;
 use tikv_client::proto::autoid;
 
 /// Go `errAutoincReadFailed`.

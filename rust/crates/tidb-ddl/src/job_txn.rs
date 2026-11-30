@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
-use tidb_txnkv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 /// Go's job transaction: the snapshot's keys with this step's writes over
 /// them (Go's `MemBuffer`). It is the snapshot every handler reads (a

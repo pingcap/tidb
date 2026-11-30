@@ -389,7 +389,7 @@ impl TaskManager {
         ctx: &tidb_gocontext::Context,
         f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>,
     ) -> Result<()> {
-        let ctx = with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+        let ctx = with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
         self.with_new_session(&mut |se| {
             // Keep BEGIN on the SQL path so the session enters transaction
             // mode with the usual statement semantics. Commit / rollback use
@@ -401,7 +401,7 @@ impl TaskManager {
                 Err(error) => {
                     se.rollback_txn(&with_internal_source_type(
                         &tidb_gocontext::Context::background(),
-                        tidb_txnkv::INTERNAL_DIST_TASK,
+                        tidb_kv::INTERNAL_DIST_TASK,
                     ));
                     Err(error)
                 }
@@ -424,7 +424,7 @@ impl TaskManager {
 }
 
 /// Go `util.WithInternalSourceType(ctx, source)`.
-pub use tidb_txnkv::with_internal_source_type;
+pub use tidb_kv::with_internal_source_type;
 
 /// Go `sqlexec.ExecSQL(ctx, se.GetSQLExecutor(), sql, args...)`.
 ///

@@ -84,7 +84,7 @@ impl Domain {
     pub fn get_ks_store(
         &self,
         target: &str,
-    ) -> Result<Arc<dyn tidb_txnkv::kv_storage::Storage>, String> {
+    ) -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, String> {
         self.validate_cross_ks(target)?;
         let runtimes = self
             .cross_ks_runtimes

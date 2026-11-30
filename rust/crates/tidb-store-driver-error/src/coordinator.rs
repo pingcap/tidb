@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use tidb_txnkv::transaction::{OptimisticCoordinatorError, TransactionCause};
+use tidb_kv::transaction::{OptimisticCoordinatorError, TransactionCause};
 
 use crate::pessimistic_lock_error::{transaction_cause_to_sql_error, LockSqlError};
 

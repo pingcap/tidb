@@ -22,7 +22,7 @@
 //! [`crate::dag_request`] lowers the scan, the Selection and the cap into a
 //! `DAGRequest`; `tidb-distsql` owns ranges, region
 //! tasks, dispatch, retry and response decoding; the client below
-//! ([`tidb_txnkv::Client`], Go `kv.Storage.GetClient()`) carries the encoded
+//! ([`tidb_kv::Client`], Go `kv.Storage.GetClient()`) carries the encoded
 //! request onto the wire.
 //!
 //! # The two properties that make it safe
@@ -61,7 +61,7 @@ use tidb_distsql::RequestBuilder;
 use tidb_distsql::RequestEnvelope;
 use tidb_distsql::SelectInput;
 use tidb_distsql::select_response::SelectResponseIter;
-use tidb_txnkv::{CancelHandle, PartitionedKeyRanges};
+use tidb_kv::{CancelHandle, PartitionedKeyRanges};
 use tidb_context::WarningCollector;
 use tidb_planner_core_operator_logicalop::tikv_scan_spec::ScanColumnInfo;
 
@@ -128,7 +128,7 @@ fn statement_scan_plan<'a>(
         kv_context: statement
             .kv_context
             .as_ref()
-            .map(tidb_txnkv::StatementKvContextCell::get)
+            .map(tidb_kv::StatementKvContextCell::get)
             .unwrap_or_default(),
         dag,
         key_ranges,
@@ -181,7 +181,7 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     /// Go `kv.Request.KeyRanges`, including any aligned row-count hints.
     pub key_ranges: Arc<PartitionedKeyRanges>,
     /// Go `SetPartitionIDAndRanges`.
-    pub partition_id_and_ranges: Vec<tidb_txnkv::PartitionIdAndRanges>,
+    pub partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
     /// Go `SetAllowBatchCop(e.batchCop)`.
     pub batch_cop: bool,
     /// Go `SetFromInfoSchema`'s `SchemaVar`.
@@ -290,7 +290,7 @@ impl TableReadDag<'_> {
 /// Go `TableReaderExecutor.SelectResult`: the request through `client` (a
 /// `kv.TiFlash` batch request goes to `CopClient.sendBatch`).
 pub(crate) fn open_table_read<'a>(
-    client: &dyn tidb_txnkv::Client,
+    client: &dyn tidb_kv::Client,
     statement: &tidb_distsql::remote_scan::PushdownStatementContext,
     read: TableRead<impl Into<TableReadDag<'a>>>,
 ) -> Result<SelectResponseIter, String> {
@@ -353,7 +353,7 @@ struct TiDbRequest {
 
 /// The `kv.TiFlash` side of a request.
 struct TiFlashRequest {
-    partition_id_and_ranges: Vec<tidb_txnkv::PartitionIdAndRanges>,
+    partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
     batch_cop: bool,
     schema_version: i64,
     connection_id: u64,
@@ -363,10 +363,10 @@ struct TiFlashRequest {
 /// Everything needed to open one response on the query worker.
 struct RemoteScanPlan<'a> {
     cancellation: Arc<CancelHandle>,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// The issuing statement's ctx values: its `RUDetails` and its
     /// `StmtCtx.GetResourceGroupTagger`.
-    kv_context: tidb_txnkv::StatementKvContext,
+    kv_context: tidb_kv::StatementKvContext,
     dag: TableReadDag<'a>,
     /// The record intervals to read, ascending by encoded key. A whole-table
     /// scan is one; a `TableRangeScan` over a clustered handle is one per
@@ -398,9 +398,9 @@ struct RemoteScanPlan<'a> {
     /// Go `StmtCtx.ResourceGroupName` for this request.
     resource_group_name: String,
     /// Go `DistSQLContext`'s request source for this request.
-    request_source: tidb_txnkv::RequestSource,
+    request_source: tidb_kv::RequestSource,
     /// Go `SessionVars.GetReplicaRead()` for this request.
-    replica_read: tidb_txnkv::ReplicaReadType,
+    replica_read: tidb_kv::ReplicaReadType,
     read_replica_scope: String,
     is_staleness: bool,
     rc_check_ts: bool,
@@ -418,9 +418,9 @@ struct RemoteScanPlan<'a> {
     store_batch_size: u64,
     /// Query-scoped per-store limiter shared by all region tasks for this
     /// statement.
-    query_cop_store_limiter: Option<Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+    query_cop_store_limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     /// Go `StmtCtx.RunawayChecker` for this request.
-    runaway_checker: Option<Arc<dyn tidb_txnkv::RunawayChecker>>,
+    runaway_checker: Option<Arc<dyn tidb_kv::RunawayChecker>>,
     /// The statement's warning sink. It is an `Arc` handler, so warnings
     /// appended while the query worker decodes land in the buffer
     /// `SHOW WARNINGS` reads.
@@ -458,16 +458,16 @@ fn scan_result<T>(task: impl FnOnce() -> Result<T, String>) -> Result<T, String>
 /// Go executor.newClosestReadAdjuster. The number of tasks is known only
 /// after region splitting; paging/retries retain the resulting request.
 fn closest_read_adjuster(
-    mode: tidb_txnkv::ReplicaReadType,
+    mode: tidb_kv::ReplicaReadType,
     bytes: f64,
     threshold: i64,
     zone: String,
-) -> Option<Arc<dyn tidb_txnkv::CoprocessorRequestAdjuster>> {
-    if mode != tidb_txnkv::ReplicaReadType::ClosestAdaptive {
+) -> Option<Arc<dyn tidb_kv::CoprocessorRequestAdjuster>> {
+    if mode != tidb_kv::ReplicaReadType::ClosestAdaptive {
         return None;
     }
     Some(Arc::new(
-        move |request: &mut tidb_txnkv::Request, count: usize| {
+        move |request: &mut tidb_kv::Request, count: usize| {
             let per_task = bytes / count as f64;
             // Go amd64 converts non-finite/out-of-range float64 to MinInt64.
             let estimate = if !per_task.is_finite() || per_task >= 9_223_372_036_854_775_808.0 {
@@ -476,13 +476,13 @@ fn closest_read_adjuster(
                 per_task as i64
             };
             if estimate >= threshold {
-                request.match_store_labels.push(tidb_txnkv::StoreLabel {
+                request.match_store_labels.push(tidb_kv::StoreLabel {
                     key: "zone".to_owned(),
                     value: zone.clone(),
                 });
                 true
             } else {
-                request.replica_read = tidb_txnkv::ReplicaReadType::Leader;
+                request.replica_read = tidb_kv::ReplicaReadType::Leader;
                 false
             }
         },
@@ -490,7 +490,7 @@ fn closest_read_adjuster(
 }
 
 fn open_scan(
-    client: &dyn tidb_txnkv::Client,
+    client: &dyn tidb_kv::Client,
     plan: RemoteScanPlan<'_>,
 ) -> Result<SelectResponseIter, String> {
     let cancellation = plan.cancellation;
@@ -551,7 +551,7 @@ fn open_scan(
     ));
     builder.set_key_ranges(plan.key_ranges);
     if let Some(tidb) = plan.tidb {
-        builder.set_store_type(tidb_txnkv::StoreType::TiDb);
+        builder.set_store_type(tidb_kv::StoreType::TiDb);
         if let Some(server_id) = tidb.server_id {
             builder.set_tidb_server_id(server_id);
         }
@@ -559,7 +559,7 @@ fn open_scan(
     let is_tiflash = plan.tiflash.is_some();
     if let Some(tiflash) = plan.tiflash {
         builder
-            .set_store_type(tidb_txnkv::StoreType::TiFlash)
+            .set_store_type(tidb_kv::StoreType::TiFlash)
             .set_allow_batch_cop(tiflash.batch_cop)
             .set_schema_version(tiflash.schema_version)
             .set_connection(tiflash.connection_id, tiflash.connection_alias)
@@ -583,7 +583,7 @@ fn open_scan(
     // option.AppendWarning = dctx.AppendWarning }`.
     let request = if is_tiflash {
         let warnings = plan.warnings.clone();
-        request.with_append_warning(tidb_txnkv::AppendWarning(Arc::new(move |warning| {
+        request.with_append_warning(tidb_kv::AppendWarning(Arc::new(move |warning| {
             warnings.append_warning(warning);
         })))
     } else {
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn ordered_range_requests_share_dag_bytes_and_keep_separate_ranges() {
         use tidb_proto::tipb::{ColumnInfo, DagRequest, ExecType, IndexScan};
-        use tidb_txnkv::{Key, KeyRange};
+        use tidb_kv::{Key, KeyRange};
 
         let dag = DagRequest {
             executors: vec![
@@ -839,9 +839,9 @@ mod tests {
             (8192.0, 3, false),
             (0.0, 0, false),
         ] {
-            let mut request = tidb_txnkv::Request::default();
-            request.replica_read = tidb_txnkv::ReplicaReadType::ClosestAdaptive;
-            request.match_store_labels.push(tidb_txnkv::StoreLabel {
+            let mut request = tidb_kv::Request::default();
+            request.replica_read = tidb_kv::ReplicaReadType::ClosestAdaptive;
+            request.match_store_labels.push(tidb_kv::StoreLabel {
                 key: "rack".into(),
                 value: "r1".into(),
             });
@@ -852,9 +852,9 @@ mod tests {
             assert_eq!(
                 request.replica_read,
                 if hit {
-                    tidb_txnkv::ReplicaReadType::ClosestAdaptive
+                    tidb_kv::ReplicaReadType::ClosestAdaptive
                 } else {
-                    tidb_txnkv::ReplicaReadType::Leader
+                    tidb_kv::ReplicaReadType::Leader
                 }
             );
             if hit {
@@ -862,9 +862,9 @@ mod tests {
             }
         }
         for mode in [
-            tidb_txnkv::ReplicaReadType::Leader,
-            tidb_txnkv::ReplicaReadType::Follower,
-            tidb_txnkv::ReplicaReadType::Closest,
+            tidb_kv::ReplicaReadType::Leader,
+            tidb_kv::ReplicaReadType::Follower,
+            tidb_kv::ReplicaReadType::Closest,
         ] {
             assert!(closest_read_adjuster(mode, 1e9, 1, "z".into()).is_none());
         }

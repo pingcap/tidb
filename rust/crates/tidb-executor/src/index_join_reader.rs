@@ -22,7 +22,7 @@ use tidb_driver_error::ExecError;
 use tidb_executor_join::index_lookup::IndexJoinProbes;
 use tidb_planner_core_operator_physicalop::ColWithCmpFuncManager;
 use tidb_ranger::types::Range;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 
 /// Go `buildKvRangesForIndexJoin`: each lookup content's keys written into
 /// the join's template `ranges` at their index offsets (`keyOff2IdxOff`),

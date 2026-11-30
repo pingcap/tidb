@@ -19,17 +19,17 @@ use tidb_datatype::{FieldType, SessionTimeZone};
 
 use crate::distsql_runtime::SelectResultMetadata;
 use crate::select_response::SelectResponseIter;
-use tidb_txnkv::QueryResponseError;
+use tidb_kv::QueryResponseError;
 use crate::WarningCollector;
 
-/// Pull-based raw response owner: Go's `kv.Response` (`tidb_txnkv::Response`)
+/// Pull-based raw response owner: Go's `kv.Response` (`tidb_kv::Response`)
 /// with what DistSQL's `selectResult` reads off the coprocessor iterator
 /// behind it.
-pub trait QueryResponse: tidb_txnkv::Response {}
+pub trait QueryResponse: tidb_kv::Response {}
 
 /// Every `kv.Response`: the optional hooks distsql reads (Go's type
 /// assertions on `kv.Response`, e.g. `copr.CopInfo`) are the kv trait's own.
-impl<R: tidb_txnkv::Response + ?Sized> QueryResponse for R {}
+impl<R: tidb_kv::Response + ?Sized> QueryResponse for R {}
 
 
 /// Go-shaped DistSQL result that owns one raw response until conversion or

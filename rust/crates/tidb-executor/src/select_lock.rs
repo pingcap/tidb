@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use tidb_chunk::{chunk::Chunk, row::Row};
 use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
-use tidb_txnkv::transaction::LockWaitTime;
+use tidb_kv::transaction::LockWaitTime;
 
 use crate::{ExecError, Executor};
 use tidb_sessionctx::select_lock::*;
@@ -74,9 +74,9 @@ impl StatementLocker {
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Vec<tidb_txnkv::Key> = keys
+        let keys: Vec<tidb_kv::Key> = keys
             .into_iter()
-            .map(|key| tidb_txnkv::Key::from_bytes(key.clone()))
+            .map(|key| tidb_kv::Key::from_bytes(key.clone()))
             .collect();
         if let Some(state) = &self.lock_state {
             state.set(true);

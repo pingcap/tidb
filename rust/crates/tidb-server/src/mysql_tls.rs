@@ -867,7 +867,7 @@ mod tiflash_cluster_http_tests {
         // The store's PD HTTP client trusts the cluster CA, as
         // `TikvStore::connect` builds it (Go `pdhttp.WithTLSConfig`).
         let pd_http_client =
-            tidb_txnkv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+            tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
                 "test",
                 &[format!("https://{address}")],
                 vec![tikv_client::pd_http::with_tls_config(Arc::new(

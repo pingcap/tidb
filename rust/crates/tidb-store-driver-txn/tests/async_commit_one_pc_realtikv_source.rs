@@ -24,8 +24,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, CommittedProtocol, OptimisticCommitOutcome};
+use tidb_kv::rpc::UnaryCallContext;
+use tidb_kv::transaction::{BufferMutation, CommittedProtocol, OptimisticCommitOutcome};
 use tidb_store_driver_txn::transaction::{CommitProtocol, RealOptimisticTransactionOpener};
 
 /// Records the label of every RPC the transaction sends (client-go's
@@ -96,14 +96,14 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
                     ASYNC_PRIMARY_KEY.to_vec(),
                     b"async-v1".to_vec(),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 )
                 .unwrap(),
                 BufferMutation::set_with_flags(
                     ASYNC_SECONDARY_KEY.to_vec(),
                     b"async-v2".to_vec(),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 )
                 .unwrap(),
             ],
@@ -179,7 +179,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
                 ONE_PC_KEY.to_vec(),
                 b"one-pc-v1".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),

@@ -26,10 +26,10 @@ use tidb_distsql::select_with_runtime_stats;
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_copr::response_channel::ResponseChannelError;
 use tidb_distsql::SelectInput;
-use tidb_txnkv::ResponseRuntimeStats;
+use tidb_kv::ResponseRuntimeStats;
 use tidb_context::WarningCollector;
 use tidb_context::WarningClass;
-use tidb_txnkv::StoreType;
+use tidb_kv::StoreType;
 use tidb_proto::{
     Chunk, EncodeType, Error as TipbError, ExecutorExecutionSummary, IntermediateOutput,
     SelectResponse,

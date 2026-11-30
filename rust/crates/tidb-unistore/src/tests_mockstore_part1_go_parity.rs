@@ -23,7 +23,7 @@
 //!   `lockstore_test.go` tests ([`tidb_unistore_lockstore::tests`],
 //!   [`tidb_unistore_lockstore::iterator::tests`]), `detector_test.go::TestDeadlock`
 //!   ([`tidb_unistore_tikv::detector::tests`]), and all 27 `mvcc_test.go` tests plus
-//!   unistore's mock-PD/keyspace surfaces in `tidb-txnkv/src/unistore.rs`.
+//!   unistore's mock-PD/keyspace surfaces in `tidb-kv/src/unistore.rs`.
 //!   Three arms those landed ports skip are exercised HERE because the
 //!   ported store implements them: `TestCheckTxnStatus`'s mismatching-
 //!   primary tail, `TestCheckSecondaryLocksStatus`'s pessimistic-secondary

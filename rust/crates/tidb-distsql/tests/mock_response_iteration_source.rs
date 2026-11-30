@@ -26,8 +26,8 @@ use tidb_chunk::chunk::Chunk as DecodedChunk;
 use tidb_chunk::codec::Codec as ChunkCodec;
 use tidb_codec::{encode_value, encode_value_in_timezone};
 use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTimeZone, TimeType};
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::QueryResultSubset;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
 use tidb_distsql::select_response::SelectResult;
 use tidb_distsql::InjectedQueryRuntime;
 use tidb_distsql::KvRequestBuilder;
@@ -38,9 +38,9 @@ use tidb_copr::response_channel::ResponseChannel;
 use tidb_distsql::SelectInput;
 use tidb_distsql::DAG_RESULT_LABEL;
 use tidb_distsql::GENERAL_SQL_TYPE;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::TransportRequest;
 use tidb_context::WarningCollector;
-use tidb_txnkv::StoreType;
+use tidb_kv::StoreType;
 use tidb_proto::{Chunk, EncodeType, IntermediateOutput, SelectResponse};
 
 fn longlong_type() -> FieldType {
@@ -64,7 +64,7 @@ fn transport_request() -> TransportRequest {
             .set_store_type(StoreType::TiKv)
             .build()
             .expect("built request"),
-        Arc::new(tidb_txnkv::CancelHandle::default()),
+        Arc::new(tidb_kv::CancelHandle::default()),
     )
 }
 
@@ -83,7 +83,7 @@ struct MockSelectResponse {
     close_error: Option<QueryResponseError>,
 }
 
-impl tidb_txnkv::Response for MockSelectResponse {
+impl tidb_kv::Response for MockSelectResponse {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         if self.closed.load(Ordering::SeqCst) {
             panic!("closed");

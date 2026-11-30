@@ -13,8 +13,8 @@
 
 //! Direct source tests for `pkg/store/copr/key_ranges_test.go`.
 
-use tidb_txnkv::Key;
-use tidb_txnkv::KeyRange;
+use tidb_kv::Key;
+use tidb_kv::KeyRange;
 use tidb_copr::key_ranges::KeyRanges;
 
 fn key(value: &str) -> Key {

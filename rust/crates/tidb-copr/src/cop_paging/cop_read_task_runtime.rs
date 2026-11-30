@@ -36,15 +36,15 @@ use crate::copr_cache::CoprCacheResponseContext;
 use crate::copr_cache::CoprCacheResponseOutcome;
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
 use crate::key_ranges::KeyRanges;
-use tidb_txnkv::KvRequestMetadata;
+use tidb_kv::KvRequestMetadata;
 use crate::read_bytes_ema::ReadBytesEma;
 use crate::region_task::RegionTaskEnvelope;
 use crate::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
-use tidb_txnkv::RequestType;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
+use tidb_kv::RequestType;
 use crate::response_channel::ResponseChannelEvent;
-use tidb_txnkv::StoreType;
+use tidb_kv::StoreType;
 
 const MAX_RANGES_PER_TASK_BUILD: usize = 25_000;
 
@@ -222,7 +222,7 @@ impl CopReadTaskResponse {
     /// deprecated `ExecDetails` contributes its time detail and the write
     /// column family's scan counts.
     #[must_use]
-    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_txnkv::ResponseRuntimeStats {
+    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_kv::ResponseRuntimeStats {
         let mut scan = tikv_client::util::ScanDetail::default();
         let mut time = tikv_client::util::TimeDetail::default();
         if let Some(details) = &self.response.exec_details_v2 {
@@ -240,11 +240,11 @@ impl CopReadTaskResponse {
                 scan.total_keys = write.total;
             }
         }
-        tidb_txnkv::ResponseRuntimeStats {
+        tidb_kv::ResponseRuntimeStats {
             callee_address: callee_address.to_owned(),
             scan_detail: Some(scan),
             time_detail: time,
-            ..tidb_txnkv::ResponseRuntimeStats::default()
+            ..tidb_kv::ResponseRuntimeStats::default()
         }
     }
 }
@@ -464,7 +464,7 @@ pub struct CopReadTaskRuntime {
     ema: Arc<ReadBytesEma>,
     /// Go `copIterator.storeBatchedNum` and `storeBatchedFallbackNum`,
     /// which every worker of the iterator adds to.
-    store_batch: Arc<tidb_txnkv::StoreBatchCounts>,
+    store_batch: Arc<tidb_kv::StoreBatchCounts>,
 }
 
 impl std::fmt::Debug for CopReadTaskRuntime {
@@ -775,7 +775,7 @@ impl CopReadTaskRuntime {
         attempt_id: u64,
         response: impl Into<CopReadTaskResponse>,
         process_time_nanos: Option<i64>,
-        runtime: Option<tidb_txnkv::ResponseRuntimeStats>,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
         now: Duration,
     ) -> Result<CopReadAcceptedResponse, CopReadTaskError> {
         let (prepared, lookup, logical_task_index) = {
@@ -1207,7 +1207,7 @@ impl CopReadTaskRuntime {
     }
 
     /// Go `copIterator`'s store-batch counts.
-    pub fn store_batch_counts(&self) -> Arc<tidb_txnkv::StoreBatchCounts> {
+    pub fn store_batch_counts(&self) -> Arc<tidb_kv::StoreBatchCounts> {
         Arc::clone(&self.store_batch)
     }
 
@@ -1405,7 +1405,7 @@ pub(super) fn check_store_batch_copr(metadata: &KvRequestMetadata) -> bool {
     {
         return false;
     }
-    if metadata.replica_read != tidb_txnkv::ReplicaReadType::Leader || metadata.keep_order {
+    if metadata.replica_read != tidb_kv::ReplicaReadType::Leader || metadata.keep_order {
         return false;
     }
     if metadata.paging.enabled || metadata.paging.size_bytes > 0 {

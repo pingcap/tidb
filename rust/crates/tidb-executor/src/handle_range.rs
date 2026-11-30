@@ -28,7 +28,7 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_distsql::{
     signed_handle_ranges_to_kv_ranges, split_ranges_across_int64_boundary, SignedHandleRange,
 };
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 /// The primary-key column that IS the row handle, when the table has one and
 /// this tier can range over it.

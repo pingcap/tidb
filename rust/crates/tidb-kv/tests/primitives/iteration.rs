@@ -17,7 +17,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use tidb_txnkv::{next_until, walk_mem_buffer, Key, KvIterator, KvRetriever};
+use tidb_kv::{next_until, walk_mem_buffer, Key, KvIterator, KvRetriever};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TestError {

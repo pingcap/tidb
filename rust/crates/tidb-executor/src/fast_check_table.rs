@@ -49,7 +49,7 @@ fn query_to_row(
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnAdmin)`.
 fn admin_context() -> TraceContext {
-    with_internal_source_type(&TraceContext::new(), tidb_txnkv::INTERNAL_TXN_ADMIN)
+    with_internal_source_type(&TraceContext::new(), tidb_kv::INTERNAL_TXN_ADMIN)
 }
 
 /// The user session's values Go `applyFastCheckSysSessionVars` copies onto
@@ -428,7 +428,7 @@ fn handle_task(
             (_, Err(error), _) | (_, _, Err(error)) => return error,
         };
         let w_table = tidb_table::table_from_meta::table_from_meta(tbl_meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).ok();
-        let handle_encode = |handle: &tidb_txnkv::Handle| {
+        let handle_encode = |handle: &tidb_kv::Handle| {
             Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 tbl_meta.id,
                 &crate::admin_check::table_handle_of(handle).record_handle(),

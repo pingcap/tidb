@@ -54,7 +54,7 @@ pub trait KvSnapshot: Send {
 /// Go `kv.Storage` and `tikv.Storage` of the cluster BR works on.
 pub trait Storage: Send + Sync {
     /// Go `tikv.Storage`: the TiKV store.
-    fn tikv(&self) -> &tidb_txnkv::driver::tikv_store::TikvStore;
+    fn tikv(&self) -> &tidb_kv::driver::tikv_store::TikvStore;
     /// Go `GetSnapshot(kv.NewVersion(ts))`.
     fn get_snapshot(&self, ts: u64) -> Box<dyn KvSnapshot>;
     /// Go `CurrentVersion(kv.GlobalTxnScope)`.
@@ -63,7 +63,7 @@ pub trait Storage: Send + Sync {
     /// PD's error.
     fn current_version(&self) -> Result<u64>;
     /// Go `GetClient`: the coprocessor client.
-    fn get_client(&self) -> Arc<dyn tidb_txnkv::Client>;
+    fn get_client(&self) -> Arc<dyn tidb_kv::Client>;
     /// Go `GetCodec().GetKeyspaceID()`: `NullspaceID` without a keyspace.
     fn keyspace_id(&self) -> u32;
     /// Go `GetCodec().GetKeyspace()`: the keyspace's key prefix, empty

@@ -34,7 +34,7 @@ use tidb_session::mysql_bootstrap::{
 };
 use tidb_meta::key;
 use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
-use tidb_txnkv::transaction::BufferMutationOp;
+use tidb_kv::transaction::BufferMutationOp;
 
 /// Go master's materialized-view tables, which this tree's Go does not create.
 const MATERIALIZED_VIEW_TABLES: [&str; 5] = [

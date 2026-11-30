@@ -22,7 +22,7 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-metadef = { path = "../tidb-metadef" }
 
 [dev-dependencies]

@@ -32,10 +32,10 @@ use tidb_proto::{Chunk as ResponseChunk, EncodeType, ExecutorExecutionSummary, S
 
 use crate::chunk_decode::{decode_chunk, decode_select_response, ChunkDecodeError, RawChunk};
 use crate::distsql_runtime::{SelectResultMetadata, SelectResultRuntimeStats};
-use tidb_txnkv::LimiterWaitStats;
+use tidb_kv::LimiterWaitStats;
 use crate::query_runtime::QueryResponse;
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::ResponseRuntimeStats;
+use tidb_kv::QueryResponseError;
+use tidb_kv::ResponseRuntimeStats;
 use crate::select_iter::SelectResultRow;
 use crate::Warning;
 use crate::WarningCollector;
@@ -78,7 +78,7 @@ pub struct SelectResultClose {
     /// Go `HasLimiterWaitStats.GetLimiterWaitStats`.
     pub limiter_wait: LimiterWaitStats,
     /// Go `copr.CopInfo`.
-    pub cop_info: Option<tidb_txnkv::CopInfo>,
+    pub cop_info: Option<tidb_kv::CopInfo>,
 }
 
 static SELECT_RESULT_STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -100,7 +100,7 @@ enum SelectResponseSource {
 }
 
 impl SelectResponseSource {
-    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
+    fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         match self {
             Self::Channel(_) => None,
             Self::Query(source) => source.cop_info(),

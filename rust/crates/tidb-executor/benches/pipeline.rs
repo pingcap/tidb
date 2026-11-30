@@ -755,10 +755,10 @@ fn bench_read_task_setup() {
     use tidb_copr::cop_paging::ReadEngineGeneration;
     use tidb_copr::region_task::RegionTaskTopology;
     use tidb_distsql::RegionTaskRequest;
-    use tidb_txnkv::KeyRange;
-    use tidb_txnkv::PartitionedKeyRanges;
-    use tidb_txnkv::{CancelHandle, KvRequestMetadata, TransportRequest};
-    use tidb_txnkv::RequestType;
+    use tidb_kv::KeyRange;
+    use tidb_kv::PartitionedKeyRanges;
+    use tidb_kv::{CancelHandle, KvRequestMetadata, TransportRequest};
+    use tidb_kv::RequestType;
 
     for count in [1024_u32, 20_000] {
         let key = |index: u32| index.to_be_bytes().to_vec();

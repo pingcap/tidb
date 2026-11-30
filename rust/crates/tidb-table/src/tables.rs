@@ -28,7 +28,7 @@
 //! -- the same contract a TiKV snapshot implements -- so every read and write
 //! in this file is written against the storage interface rather than against a
 //! container. The backend this tier installs is [`MemTableStorage`], an
-//! in-process `tidb-txnkv` `MemStorage`.
+//! in-process `tidb-kv` `MemStorage`.
 //!
 //! NOT MODELLED (documented): the in-process backend has no MVCC versions,
 //! timestamps, locks, regions, or coprocessor pushdown, so a scan reads the
@@ -90,7 +90,7 @@ pub use index_entries::IndexEntryForCheck;
 pub use index_entries::IndexExistence;
 use tidb_hack::GoToLower;
 use tidb_tablecodec::encode_table_row_with_values;
-use tidb_txnkv::{CommonHandle, Key};
+use tidb_kv::{CommonHandle, Key};
 
 /// Deduplicates index columns by table-column offset, preserving the first
 /// occurrence and its pointer identity.
@@ -4351,9 +4351,9 @@ impl TableCommon {
                     pessimistic && check_in_prewrite,
                 ),
                 if set_presume && !pessimistic {
-                    tidb_txnkv::AssertionOp::AssertUnknown
+                    tidb_kv::AssertionOp::AssertUnknown
                 } else {
-                    tidb_txnkv::AssertionOp::AssertNotExist
+                    tidb_kv::AssertionOp::AssertNotExist
                 },
             )
             .map_err(KvTableError::from)?;
@@ -4785,14 +4785,14 @@ impl TableCommon {
             &new_handle.record_handle(),
         ));
         let record_assertion = if old_key.as_ref().is_some_and(|old_key| *old_key != key) {
-            tidb_txnkv::AssertionOp::AssertNotExist
+            tidb_kv::AssertionOp::AssertNotExist
         } else {
-            tidb_txnkv::AssertionOp::AssertExist
+            tidb_kv::AssertionOp::AssertExist
         };
         if let Some(old_key) = old_key.filter(|old_key| *old_key != key) {
             ctx.staged_writes().note(self.table_id, old_key.as_bytes());
             store
-                .delete_with_assertion(old_key, tidb_txnkv::AssertionOp::AssertExist)
+                .delete_with_assertion(old_key, tidb_kv::AssertionOp::AssertExist)
                 .map_err(KvTableError::from)?;
         }
         ctx.staged_writes().note(self.table_id, key.as_bytes());
@@ -4866,7 +4866,7 @@ impl TableCommon {
         }
         ctx.staged_writes().note(self.table_id, key.as_bytes());
         store
-            .delete_with_assertion(key, tidb_txnkv::AssertionOp::AssertExist)
+            .delete_with_assertion(key, tidb_kv::AssertionOp::AssertExist)
             .map_err(KvTableError::from)?;
         if let Some(row) = removed_row {
             self.double_write_remove(store, physical_id, &row, handle, ctx)?;
@@ -4910,7 +4910,7 @@ impl TableCommon {
         }
         ctx.staged_writes().note(self.table_id, key.as_bytes());
         store
-            .delete_with_assertion(key, tidb_txnkv::AssertionOp::AssertExist)
+            .delete_with_assertion(key, tidb_kv::AssertionOp::AssertExist)
             .map_err(KvTableError::from)?;
         self.double_write_remove(store, physical_id, old_row, handle, ctx)?;
         ctx.update_delta_for_table(physical_id, -1, 1);

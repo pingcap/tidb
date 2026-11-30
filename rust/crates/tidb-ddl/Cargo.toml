@@ -106,7 +106,6 @@ tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-owner = { path = "../tidb-owner" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-schemaver = { path = "../tidb-schemaver" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-unistore = { path = "../tidb-unistore" }
 tidb-vardef = { path = "../tidb-vardef" }
 
@@ -144,6 +143,6 @@ path = "tests/all.rs"
 failpoints = [
     "tidb-failpoint/failpoints",
     "tidb-ddl-serverstate/failpoints",
-    "tidb-txnkv/failpoints",
+    "tidb-kv/failpoints",
     "tidb-build-tags/failpoints",
 ]

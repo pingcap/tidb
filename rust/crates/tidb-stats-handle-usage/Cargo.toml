@@ -17,7 +17,7 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-table = { path = "../tidb-table" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-syssession = { path = "../tidb-syssession" }
