@@ -732,7 +732,6 @@ fn bootstrap(
             )
             .map_err(engine_error)?;
             tidb_session::bootstrap_publish::notify_committed_bootstrap(
-                &published.outcome,
                 published.schema_version,
                 None,
             )

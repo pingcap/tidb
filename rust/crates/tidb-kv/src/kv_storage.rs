@@ -20,7 +20,7 @@
 
 use crate::rpc::UnaryCallContext;
 use crate::transaction::{
-    BufferMutation, OptimisticCommitOutcome, OptimisticCoordinatorError, ReadOnlyTransaction,
+    BufferMutation, OptimisticCoordinatorError, ReadOnlyTransaction,
 };
 
 /// The rows served by one snapshot region.
@@ -92,12 +92,14 @@ pub trait Transaction: Send {
         call: &UnaryCallContext,
     ) -> Result<Vec<SnapshotScanRegion>, OptimisticCoordinatorError>;
 
-    /// Go `Commit` of `mutations`.
+    /// Go `Commit(ctx)` of `mutations`, then `CommitTS()`. The error is
+    /// Go's: callers test it with [`crate::is_txn_retryable_error`] and the
+    /// other `pkg/kv` predicates, as Go's do.
     fn commit(
         self: Box<Self>,
         mutations: Vec<BufferMutation>,
         call: &UnaryCallContext,
-    ) -> Result<OptimisticCommitOutcome, OptimisticCoordinatorError>;
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Go `Rollback` of a transaction that wrote nothing.
     fn finish_without_writes(

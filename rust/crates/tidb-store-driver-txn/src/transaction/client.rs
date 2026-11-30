@@ -781,27 +781,6 @@ impl<S: PdClient> TikvTxn<S> {
         self.release(stage);
         Ok(())
     }
-    /// Commits the authoritative buffer through the client protocol engine.
-    pub fn commit(
-        mut self,
-        mutations: Vec<tidb_kv::transaction::BufferMutation>,
-        call: &UnaryCallContext,
-    ) -> Result<OptimisticCommitOutcome, OptimisticCoordinatorError> {
-        self.finish_statement(true).map_err(Self::read_error)?;
-        self.stage_mutations(mutations)?;
-        self.calls.set(call);
-        self.apply_statement_kv_context();
-        let mut outcome = self.commit_staged()
-            .map_err(Self::transaction_error)?;
-        let receipt = match &mut outcome {
-            OptimisticCommitOutcome::Committed(value) => &mut value.receipt,
-            OptimisticCommitOutcome::RolledBack(value) => &mut value.receipt,
-            OptimisticCommitOutcome::Undetermined(value) => &mut value.receipt,
-            OptimisticCommitOutcome::CleanupFailed(value) => &mut value.receipt,
-        };
-        receipt.authority_id = self.authority_id;
-        Ok(outcome)
-    }
     /// Go `tikvTxn.SetOption(kv.CommitHook, ...)` (`txn_driver.go`):
     /// client-go's `SetCommitCallback`.
     pub fn set_commit_hook(&mut self, hook: crate::session_commit_protocol::CommitHook) {
@@ -816,7 +795,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// error through `tikvTxn.extractKeyErr`. The receipt is the commit's
     /// facts the session reads afterwards (Go `CommitTS()` and the commit
     /// hook's `TxnInfo`).
-    pub fn go_commit(
+    pub fn commit(
         mut self,
         mutations: Vec<tidb_kv::transaction::BufferMutation>,
         call: &UnaryCallContext,

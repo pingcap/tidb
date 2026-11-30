@@ -26,7 +26,15 @@ use tidb_proto::{
 };
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, OptimisticTransactionState, TransactionCause};
+use tidb_kv::transaction::{BufferMutation, OptimisticTransactionState};
+
+/// The assertion failure along a commit error's chain (Go
+/// `errors.As(err, &tikverr.ErrAssertionFailed)`), by its key.
+fn assertion_failed_key(error: &(dyn std::error::Error + 'static)) -> Option<Vec<u8>> {
+    tikv_client::error::chain(error)
+        .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+        .map(|failed| failed.assertion_failed.key.clone())
+}
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use crate::realtikv_fixture::{connect, route, send, timestamp};
@@ -177,11 +185,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let committed = transaction
         .commit(mutations, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
         .expect("run normal optimistic 2PC");
-    let OptimisticCommitOutcome::Committed(committed) = committed else {
-        panic!("expected committed multi-region outcome: {committed:?}");
-    };
-    assert!(committed.secondary_failures.is_empty());
-    assert!(committed.receipt.commit_ts > committed.receipt.start_ts);
+    assert!(committed.commit_ts > committed.start_ts);
 
     let readback = opener.begin().expect("allocate readback snapshot");
     let low = readback
@@ -224,7 +228,8 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         (HIGH_ROLLBACK_KEY, LOW_KEY)
     };
     let conflict = opener.begin().expect("allocate conflict transaction");
-    let outcome = conflict
+    let rollback_start_ts = conflict.start_ts();
+    let error = conflict
         .commit(
             vec![
                 BufferMutation::set_with_flags(
@@ -244,15 +249,14 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             ],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
-        .expect("return typed conflict outcome");
-    let OptimisticCommitOutcome::RolledBack(rolled_back) = outcome else {
-        panic!("expected determinate rollback: {outcome:?}");
-    };
-    match &rolled_back.cause {
-        TransactionCause::AlreadyExists { key, .. }
-        | TransactionCause::AssertionFailed { key, .. } => assert_eq!(key, duplicate_key),
-        cause => panic!("expected typed existing-key cause, got {cause:?}"),
-    }
+        .expect_err("the existing key fails the commit");
+    // Go `extractKeyExistsErr`'s `ErrKeyExists`, or the not-exist
+    // assertion's failure on the same key.
+    assert!(
+        tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error))
+            || assertion_failed_key(&*error).as_deref() == Some(duplicate_key),
+        "expected the existing key's error, got {error}"
+    );
     let after_rollback = opener.begin().expect("allocate cleanup snapshot");
     assert!(after_rollback
         .snapshot_get(rollback_key, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
@@ -276,10 +280,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
         .expect("write rolled-back key immediately");
-    assert!(matches!(
-        post_cleanup,
-        OptimisticCommitOutcome::Committed(_)
-    ));
+    assert!(post_cleanup.commit_ts > post_cleanup.start_ts);
 
     let missing_update_key = b"c28-stage-b-missing".to_vec();
     let missing_update = opener.begin().expect("allocate missing UPDATE transaction");
@@ -292,16 +293,12 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             .unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
-        .expect("return strict missing-key assertion");
-    let OptimisticCommitOutcome::RolledBack(missing_update) = missing_update else {
-        panic!("missing PutExisting must roll back: {missing_update:?}");
-    };
-    match missing_update.cause {
-        TransactionCause::AssertionFailed { key, .. } => {
-            assert_eq!(key, missing_update_key);
-        }
-        cause => panic!("missing PutExisting lost assertion identity: {cause:?}"),
-    }
+        .expect_err("a missing PutExisting fails its assertion");
+    assert_eq!(
+        assertion_failed_key(&*missing_update),
+        Some(missing_update_key),
+        "missing PutExisting lost assertion identity: {missing_update}"
+    );
 
     // A strict PutExisting uses one snapshot and one normal transaction.
     let update = opener.begin().expect("allocate update snapshot");
@@ -319,7 +316,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
         .expect("commit strict existing-key update");
-    assert!(matches!(update, OptimisticCommitOutcome::Committed(_)));
+    assert!(update.commit_ts > update.start_ts);
 
     let final_read = opener.begin().expect("allocate final snapshot");
     assert_eq!(
@@ -365,9 +362,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         older_lock_wait_started.elapsed() >= Duration::from_millis(100),
         "real older lock must remain alive long enough to exercise cancellation-aware waiting"
     );
-    let OptimisticCommitOutcome::Committed(_) = older_lock_outcome else {
-        panic!("expired older lock was not resolved: {older_lock_outcome:?}");
-    };
+    assert!(older_lock_outcome.commit_ts > older_lock_outcome.start_ts);
     // A transaction must classify a real later-started lock as a write
     // conflict without asking the resolver to roll it back. Committing the
     // fixture afterward proves that the coordinator left that newer lock live.
@@ -394,14 +389,12 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             .unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
-        .expect("return typed newer-lock conflict");
-    let OptimisticCommitOutcome::RolledBack(newer_conflict) = newer_conflict_outcome else {
-        panic!("newer lock did not produce determinate conflict: {newer_conflict_outcome:?}");
-    };
-    assert!(matches!(
-        newer_conflict.cause,
-        TransactionCause::WriteConflict { .. }
-    ));
+        .expect_err("the newer lock fails the commit");
+    // Go `extractKeyErr`'s `ErrWriteConflict`.
+    assert!(
+        tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*newer_conflict_outcome)),
+        "newer lock did not produce a write conflict: {newer_conflict_outcome}"
+    );
     let newer_lock_commit_ts = timestamp(&fixture_store);
     assert!(newer_lock_commit_ts > newer_lock_start_ts);
     commit_real_lock(
@@ -425,11 +418,11 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
 
     println!(
         "campaign28_optimistic_2pc status=passed cluster_id={cluster_id} start_ts={} commit_ts={} primary_region={} secondary_region={} rollback_start_ts={} older_lock_start_ts={} newer_lock_start_ts={} newer_lock_commit_ts={}",
-        committed.receipt.start_ts,
-        committed.receipt.commit_ts,
+        committed.start_ts,
+        committed.commit_ts,
         low_region,
         high_region,
-        rolled_back.receipt.start_ts,
+        rollback_start_ts,
         older_lock_start_ts,
         newer_lock_start_ts,
         newer_lock_commit_ts,

@@ -23,11 +23,9 @@ use std::time::Duration;
 use crate::mysql_bootstrap::{get_ddl_table_version, BootstrapEnvironment, BootstrapLayout};
 use tidb_ddl::pre_split::BootstrapSplits;
 use tidb_datatype::current_time::utc_now_timestamp;
-use tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_ddl::real_tikv_ddl::{notify_schema_version, SchemaVersionNotifier};
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::OptimisticCommitOutcome;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 use tidb_timeutil::infer_system_tz;
 
@@ -69,8 +67,8 @@ fn layout_from_test_environment() -> Option<BootstrapLayout> {
 pub fn publish_bootstrap<S: StoreClient>(
     opener: &RealOptimisticTransactionOpener<S>,
     timeout: Duration,
-) -> Result<(OptimisticCommitOutcome, i64), String> {
-    publish_bootstrap_with_splits(opener, timeout).map(|(outcome, version, _)| (outcome, version))
+) -> Result<(u64, i64), String> {
+    publish_bootstrap_with_splits(opener, timeout).map(|(commit_ts, version, _)| (commit_ts, version))
 }
 
 /// [`publish_bootstrap`], also naming the region splits the new tables owe
@@ -79,9 +77,9 @@ pub fn publish_bootstrap<S: StoreClient>(
 pub fn publish_bootstrap_with_splits<S: StoreClient>(
     opener: &RealOptimisticTransactionOpener<S>,
     timeout: Duration,
-) -> Result<(OptimisticCommitOutcome, i64, BootstrapSplits), String> {
+) -> Result<(u64, i64, BootstrapSplits), String> {
     publish_bootstrap_with_effects(opener, timeout)
-        .map(|published| (published.outcome, published.schema_version, published.splits))
+        .map(|published| (published.commit_ts, published.schema_version, published.splits))
 }
 
 /// What a published bootstrap left outside its own transaction: the region
@@ -89,8 +87,8 @@ pub fn publish_bootstrap_with_splits<S: StoreClient>(
 /// bootstrapped store image (Go testkit's) replays both over a store that
 /// starts from the image's data.
 pub struct PublishedBootstrap {
-    /// The bootstrap transaction's commit.
-    pub outcome: OptimisticCommitOutcome,
+    /// The bootstrap transaction's commit timestamp (Go `CommitTS()`).
+    pub commit_ts: u64,
     /// The schema version the bootstrap published.
     pub schema_version: i64,
     /// See [`publish_bootstrap_with_splits`].
@@ -167,14 +165,15 @@ fn publish<S: StoreClient>(
     // The DML commit starts after all DDL jobs have completed.
     let call = UnaryCallContext::with_timeout(timeout);
     let resource_group_update = write.resource_group_update.clone();
-    let outcome = transaction
+    // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.
+    let commit_ts = transaction
         .commit(write.mutations, &call)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message)?
+        .commit_ts;
     // Go `bootstrap(s)`'s `doDMLWorks(s)` on the bootstrap domain the DDL ran
     // on; a caller that brought its own domain runs it on that domain's
     // session itself.
     if let Some(pool) = bootstrap_pool {
-        commit_outcome_to_sql_error(&outcome).map_err(|error| error.message)?;
         let bootstrap_domain = pool.store_domain().ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
         crate::domain::cluster_session_node::do_dml_works(
             &bootstrap_domain,
@@ -183,22 +182,21 @@ fn publish<S: StoreClient>(
         )?;
     }
     Ok(PublishedBootstrap {
-        outcome,
+        commit_ts,
         schema_version,
         splits,
         resource_group_update,
     })
 }
 
-/// Refuses every bootstrap side effect unless the commit really landed, then
-/// announces the schema version. Failing to announce is a warning: the
-/// version is already durable and every node's tick still finds it.
+/// Announces the schema version of a bootstrap that committed (a failed
+/// commit already returned its error from the publish). Failing to announce
+/// is a warning: the version is already durable and every node's tick still
+/// finds it.
 pub fn notify_committed_bootstrap(
-    outcome: &OptimisticCommitOutcome,
     schema_version: i64,
     notifier: Option<&dyn SchemaVersionNotifier>,
 ) -> Result<i64, String> {
-    commit_outcome_to_sql_error(outcome).map_err(|error| error.message)?;
     notify_schema_version(notifier, schema_version);
     Ok(schema_version)
 }
@@ -220,7 +218,6 @@ pub fn log_bootstrap_successful(started: std::time::Instant) {
 mod tests {
     use super::{notify_committed_bootstrap, BootstrapLayout, SchemaVersionNotifier};
     use std::cell::Cell;
-    use tidb_kv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
 
     /// Go `TestBootstrap` (`pkg/session/bootstrap_test.go`) and the
     /// `TestCreateTables` refresh-failure callback: bootstrap runs the same
@@ -246,8 +243,7 @@ mod tests {
                 }
             },
         );
-        let (outcome, _) = super::publish_bootstrap(&opener, Duration::from_secs(20)).unwrap();
-        tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome).unwrap();
+        super::publish_bootstrap(&opener, Duration::from_secs(20)).unwrap();
         assert!(refreshes.load(Ordering::SeqCst) >= 2, "bootstrap must use deliveryJob and retry GetJobByID");
         let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_store(
             opener, Duration::from_secs(20), Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
@@ -280,8 +276,7 @@ mod tests {
         let _ddl_only = crate::mysql_bootstrap::jobs::execute_on(
             &opener, timeout, &environment, super::layout(), None,
         ).unwrap();
-        let (outcome, _) = super::publish_bootstrap(&opener, timeout).unwrap();
-        tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome).unwrap();
+        super::publish_bootstrap(&opener, timeout).unwrap();
         let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_store(
             opener, timeout, Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
             true, Duration::from_millis(500),
@@ -349,8 +344,7 @@ mod tests {
         super::override_layout_on_this_thread(Some(layout));
         let timeout = Duration::from_secs(20);
         let (_pd_one_step, one_step) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-        let (outcome, _) = super::publish_bootstrap(&one_step, timeout).unwrap();
-        tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome).unwrap();
+        super::publish_bootstrap(&one_step, timeout).unwrap();
 
         let (_pd_on_domain, on_domain) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let splits = super::init_system_tables(&on_domain, timeout).unwrap();
@@ -366,7 +360,7 @@ mod tests {
         let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(on_domain.clone(), timeout).unwrap();
         let domain = pool.store_domain().unwrap();
         let published = super::publish_bootstrap_on(&domain, &on_domain, timeout).unwrap();
-        tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&published.outcome).unwrap();
+        assert!(published.commit_ts > 0);
         assert!(published.splits.global_batches.is_empty(), "InitDDLTables already cut its tables");
         // Only the classic layout's `mysql.*` tables are `CREATE TABLE` jobs.
         assert_eq!(published.splits.table_ids.is_empty(), layout == BootstrapLayout::NextGen);
@@ -396,45 +390,11 @@ mod tests {
         }
     }
 
-    fn receipt() -> OptimisticTransactionReceipt {
-        OptimisticTransactionReceipt::new(1, 2, b"bootstrap".to_vec(), 1)
-    }
-
     #[test]
-    fn bootstrap_side_effects_require_a_committed_outcome() {
+    fn a_committed_bootstrap_is_announced() {
         let notifier = RecordingNotifier(Cell::new(0));
-        let rolled_back = OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-            receipt: receipt(),
-            cause: TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::BO_REGION_MISS.terminal_error,
-                detail: "regionMiss backoffer exhausted".to_owned(),
-            },
-        });
-        let error = notify_committed_bootstrap(&rolled_back, 61, Some(&notifier))
-            .expect_err("a rolled-back bootstrap must not be announced");
-        assert!(error.contains("Region is unavailable"), "{error}");
-        assert_eq!(notifier.0.get(), 0);
-
-        let undetermined = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-            receipt: receipt(),
-            cause: TransactionCause::Transport {
-                detail: "commit response lost".to_owned(),
-            },
-        });
-        let error = notify_committed_bootstrap(&undetermined, 61, Some(&notifier))
-            .expect_err("an undetermined bootstrap must not be announced");
-        assert_eq!(error, "execution result undetermined");
-        assert_eq!(notifier.0.get(), 0);
-
-        let committed = OptimisticCommitOutcome::Committed(CommittedTransaction {
-            receipt: receipt(),
-            secondary_failures: Vec::new(),
-        });
-        assert_eq!(
-            notify_committed_bootstrap(&committed, 61, Some(&notifier))
-                .expect("only a confirmed commit is announced"),
-            61
-        );
+        assert_eq!(notify_committed_bootstrap(61, Some(&notifier)).unwrap(), 61);
         assert_eq!(notifier.0.get(), 1);
     }
+
 }

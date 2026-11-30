@@ -95,6 +95,10 @@ fn txn_on(
 }
 
 
+fn call() -> tidb_kv::UnaryCallContext {
+    tidb_kv::UnaryCallContext::with_timeout(std::time::Duration::from_secs(5))
+}
+
 fn k(value: &str) -> Key {
     Key::from(value.as_bytes().to_vec())
 }
@@ -371,7 +375,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
 
 #[test]
 fn deleting_a_lazy_insert_preserves_its_constraint_check() {
-    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+    use tidb_kv::transaction::BufferMutation;
     let runtime = runtime();
     let pd = mock_store();
     let mut seed = driver(&pd, &runtime);
@@ -394,11 +398,9 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
         .get_flags(&k("existing"))
         .unwrap()
         .has_presume_key_not_exists());
-    let outcome = txn.commit_staged().unwrap();
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::RolledBack(ref result)
-        if matches!(result.cause, TransactionCause::AlreadyExists { .. }))
-    );
+    // Go `tikvTxn.Commit`'s `extractKeyExistsErr`.
+    let error = txn.commit(Vec::new(), &call()).unwrap_err();
+    assert!(tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error)), "{error}");
     let mut read = driver(&pd, &runtime);
     assert_eq!(
         read.get(&k("existing")).unwrap(),
@@ -409,7 +411,6 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
 
 #[test]
 fn strict_assertion_failures_survive_the_native_commit_boundary() {
-    use tidb_kv::transaction::{OptimisticCommitOutcome, TransactionCause};
     use tidb_kv::AssertionOp;
     use tikv_client::proto::kvrpcpb::{Assertion, AssertionLevel};
 
@@ -430,23 +431,19 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
         let start_ts = txn.start_ts();
         txn.set(k(key), b"new".to_vec()).unwrap();
         txn.update_assertion_flags(&k(key), operation);
-        let OptimisticCommitOutcome::RolledBack(result) = txn.commit_staged().unwrap() else {
-            panic!("an invalid assertion must refuse the commit");
-        };
-        let TransactionCause::AssertionFailed {
-            key: failed_key,
-            assertion: failed_assertion,
-            start_ts: failed_start_ts,
-            existing_start_ts,
-            existing_commit_ts,
-            ..
-        } = result.cause
-        else {
-            panic!("assertion identity lost: {:?}", result.cause);
-        };
-        assert_eq!(failed_key, key.as_bytes());
-        assert_eq!(failed_assertion, assertion as i32);
-        assert_eq!(failed_start_ts, start_ts);
+        let error = txn
+            .commit(Vec::new(), &call())
+            .expect_err("an invalid assertion must refuse the commit");
+        // Go `errors.As(err, &tikverr.ErrAssertionFailed)`.
+        let failed = tikv_client::error::chain(&*error)
+            .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+            .unwrap_or_else(|| panic!("assertion identity lost: {error}"))
+            .assertion_failed
+            .clone();
+        let (existing_start_ts, existing_commit_ts) = (failed.existing_start_ts, failed.existing_commit_ts);
+        assert_eq!(failed.key, key.as_bytes());
+        assert_eq!(failed.assertion, assertion as i32);
+        assert_eq!(failed.start_ts, start_ts);
         let expected_existing = if key == "existing" {
             (seed_start_ts, seed_commit_ts)
         } else {
@@ -464,7 +461,6 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
 /// errors retain the logical key after API V2 response decoding.
 #[test]
 fn test_named_keyspace_duplicate_key() {
-    use tidb_kv::transaction::{OptimisticCommitOutcome, TransactionCause};
     let runtime = runtime();
     let pd = mock_store();
     let begin_named = || {
@@ -486,9 +482,11 @@ fn test_named_keyspace_duplicate_key() {
         &[FlagsOp::SetPresumeKeyNotExists],
     )
     .unwrap();
-    assert!(
-        matches!(txn.commit_staged().unwrap(), OptimisticCommitOutcome::RolledBack(result) if matches!(result.cause, TransactionCause::AlreadyExists { .. }))
-    );
+    // Go `extractKeyExistsErr` names the logical key (no keyspace prefix):
+    // `genKeyExistsError` of a key outside the table space.
+    let error = txn.commit(Vec::new(), &call()).unwrap_err();
+    assert!(tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error)), "{error}");
+    assert_eq!(error.to_string(), "[kv:1062]Duplicate entry '6f63637570696564' for key 'UNKNOWN'");
 }
 
 /// Go `zzprobe/o15_named_txn.TestNamedKeyspaceCommitTSExpired`: a decoded

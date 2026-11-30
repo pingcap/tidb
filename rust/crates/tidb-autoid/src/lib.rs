@@ -47,6 +47,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+#[cfg(test)]
+mod scripted_store;
+
 pub mod cluster_sequence;
 pub mod sequence;
 pub mod autoid_errors;

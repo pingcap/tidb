@@ -12186,6 +12186,7 @@ dependencies = [
  "tidb-proto",
  "tidb-store-driver-txn",
  "tidb-tablecodec",
+ "tidb-terror",
  "tidb-unistore-cophandler",
  "tidb-unistore-kverrors",
  "tidb-unistore-lockstore",

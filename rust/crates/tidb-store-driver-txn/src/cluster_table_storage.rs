@@ -66,7 +66,7 @@ use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_hack::GoToLower;
 use tidb_kv::rpc::{UnaryCallContext, UnaryCancellation};
-use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticCommitOutcome, OptimisticCoordinatorError, PessimisticLockFailure, SchemaLease, SchemaLeaseChecker, TransactionCause};
+use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticCoordinatorError, PessimisticLockFailure, SchemaLease, SchemaLeaseChecker, TransactionCause};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
@@ -1476,13 +1476,9 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// # Errors
     ///
     /// Returns the client-visible error of any 2PC that did not commit -- the
-    /// 9007 of a lost race above all. The coordinator reports a rolled-back
-    /// transaction as an `Ok` value carrying the cause, so the outcome is
-    /// classified here rather than treated as success.
-    pub fn commit(
-        self,
-        buffer: &MutationBuffer,
-    ) -> Result<Option<OptimisticCommitOutcome>, LockSqlError> {
+    /// 9007 of a lost race above all. The value is Go `CommitTS()`, 0 when
+    /// nothing was written.
+    pub fn commit(self, buffer: &MutationBuffer) -> Result<u64, LockSqlError> {
         // The bound native transaction already owns the staged entries.
         // Commit consumes them directly without a second SQL mutation vector.
         self.commit_with(buffer, Vec::new())
@@ -1521,7 +1517,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self,
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
-    ) -> Result<Option<OptimisticCommitOutcome>, LockSqlError> {
+    ) -> Result<u64, LockSqlError> {
         // Go commits the same MemDB used by SQL. Transfer an unbound buffer
         // intact, including tombstone flags and assertions; an empty SQL handle
         // attaches to existing native lock metadata without replacing it.
@@ -1538,7 +1534,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self,
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
-    ) -> Result<Option<OptimisticCommitOutcome>, LockSqlError> {
+    ) -> Result<u64, LockSqlError> {
         let staged_keys = buffer.staged_keys();
         let schema_lease = schema_lease_for_keys(
             self.schema_lease_checker.clone(),
@@ -1553,7 +1549,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             finish_session_transaction(&mut state).map_err(storage_sql_error)?;
-            return Ok(None);
+            return Ok(0);
         }
         let mutations = extra;
         let state = {
@@ -1573,7 +1569,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                     transaction.set_commit_ts_upper_bound_check(check);
                 }
                 transaction.set_idx_name_cache(buffer.table_info_cache());
-                transaction.go_commit(mutations, &call)
+                transaction.commit(mutations, &call)
             }
             SessionTransactionState::Pessimistic {
                 mut transaction, ..
@@ -1585,7 +1581,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                     transaction.set_commit_ts_upper_bound_check(check);
                 }
                 transaction.set_idx_name_cache(buffer.table_info_cache());
-                transaction.go_commit(mutations, &call)
+                transaction.commit(mutations, &call)
             }
             SessionTransactionState::Finished => {
                 return Err(engine_sql_error(
@@ -1594,10 +1590,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             }
         }
         .map_err(|error| commit_sql_error(error.as_ref()))?;
-        // The commit's facts until the commit hook carries them (R2c).
-        Ok(Some(OptimisticCommitOutcome::Committed(
-            tidb_kv::transaction::CommittedTransaction { receipt, secondary_failures: Vec::new() },
-        )))
+        Ok(receipt.commit_ts)
     }
 
     /// Ends the transaction without publishing anything.
@@ -2525,8 +2518,8 @@ fn schema_lease_for_keys<'a>(
 /// Go session's commit error as the SQL error it reports:
 /// `handleAssertionFailure`, then `terror.ToSQLError`. A write conflict keeps
 /// its retry arguments.
-fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
-    if let Some(crate::txn_error::TransactionError::WriteConflict { conflict: Some(conflict), redaction }) =
+pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+    if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) =
         error.downcast_ref()
     {
         let args = crate::txn_error::new_write_conflict_args(conflict, *redaction);
@@ -2601,6 +2594,16 @@ mod tests {
         }
         .into());
         assert_eq!(assertion.code, 8141);
+
+        // Go `ToTiDBErr`: an exhausted region-miss backoff's sentinel and an
+        // undetermined commit keep their TiDB errors.
+        let region = sql(tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable));
+        assert_eq!(region.message, "Region is unavailable");
+        let undetermined = sql(tikv_client::Error::UndeterminedError(Box::new(
+            tikv_client::Error::StringError("commit response lost".to_owned()),
+        )));
+        assert_eq!(undetermined.message, "execution result undetermined");
+        assert!(undetermined.is_result_undetermined());
 
         // Go `ToSQLError` on an error no terror stands for: 1105, its text.
         let plain = sql(tikv_client::Error::StringError("boom".to_owned()));

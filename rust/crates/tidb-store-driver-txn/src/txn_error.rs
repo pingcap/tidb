@@ -36,28 +36,47 @@ use tidb_store_driver_error::driver_error::ConvertedDriverError;
 /// Retryable transaction failure exposed by the TiDB KV driver boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransactionError {
-    /// A write conflict, optionally carrying structured TiKV diagnostics.
+    /// Go `newWriteConflictError(conflict)`: `ErrWriteConflict` (`error`,
+    /// which is also its cause, as Go's `errors.Cause`), with TiKV's conflict
+    /// kept for the session's `tryReplaceWriteConflictError`, which reads
+    /// Go's terror arguments.
     WriteConflict {
-        /// Conflict fields when TiKV supplied the detailed error payload.
-        conflict: Option<WriteConflict>,
+        /// TiKV's conflict fields.
+        conflict: WriteConflict,
         /// Redaction policy used when rendering key diagnostics.
         redaction: Redaction,
+        /// The `ErrWriteConflict` it is.
+        error: tidb_terror::TerrorError,
     },
+}
+
+impl TransactionError {
+    /// Go `newWriteConflictError(conflict)` under `redaction`.
+    #[must_use]
+    pub fn write_conflict(conflict: WriteConflict, redaction: Redaction) -> Self {
+        let error = tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack(format!(
+            "Write conflict, {} {TXN_RETRYABLE_MARK}",
+            write_conflict_detail(&conflict, redaction)
+        ));
+        Self::WriteConflict { conflict, redaction, error }
+    }
 }
 
 impl fmt::Display for TransactionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WriteConflict { conflict: None, .. } => formatter.write_str("Write conflict"),
-            Self::WriteConflict {
-                conflict: Some(conflict),
-                redaction,
-            } => formatter.write_str(&format_write_conflict(conflict, *redaction)),
+            Self::WriteConflict { error, .. } => error.fmt(formatter),
         }
     }
 }
 
-impl std::error::Error for TransactionError {}
+impl std::error::Error for TransactionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WriteConflict { error, .. } => Some(error),
+        }
+    }
+}
 
 /// Formats an encoded write key as source-shaped table/index/record/meta data.
 ///
@@ -145,13 +164,6 @@ fn diagnostic_bytes(bytes: &[u8]) -> String {
     }
 }
 
-fn format_write_conflict(conflict: &WriteConflict, redaction: Redaction) -> String {
-    format!(
-        "[kv:9007]Write conflict, {} {TXN_RETRYABLE_MARK}",
-        write_conflict_detail(conflict, redaction)
-    )
-}
-
 /// Go `newWriteConflictError`'s `ErrWriteConflict` arguments rendered into
 /// its message, between `Write conflict, ` and the retryable mark: the
 /// timestamps, `prettyWriteKey` of the conflicting and primary keys with
@@ -223,10 +235,10 @@ pub fn extract_key_err_with_redaction(
     if let Some(conflict) = tikv_client::error::chain(source)
         .find_map(|e| e.downcast_ref::<tikv_client::error::WriteConflictError>())
     {
-        return Box::new(TransactionError::WriteConflict {
-            conflict: Some(write_conflict_from_proto(&conflict.conflict)),
+        return Box::new(TransactionError::write_conflict(
+            write_conflict_from_proto(&conflict.conflict),
             redaction,
-        });
+        ));
     }
     // Concurrent shared-lock upgraders keep their shared locks while waiting,
     // so none can acquire the exclusive lock until one transaction is aborted.

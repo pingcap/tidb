@@ -42,5 +42,6 @@ async-trait.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-copr = { path = "../tidb-copr" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
+tidb-terror = { path = "../tidb-terror" }
 tidb-domain = { path = "../tidb-domain" }
 flate2.workspace = true

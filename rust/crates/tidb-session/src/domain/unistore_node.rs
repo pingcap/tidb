@@ -348,7 +348,6 @@ impl BootstrapImage {
             IN_PROCESS_TIMEOUT,
         )?;
         crate::bootstrap_publish::notify_committed_bootstrap(
-            &published.outcome,
             published.schema_version,
             None,
         )?;
@@ -601,14 +600,13 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                 true,
             )
             .map_err(|error| engine(SqlQueryError::unknown(error)))?;
-            let (outcome, schema_version, bootstrap_splits) =
+            let (_, schema_version, bootstrap_splits) =
                 crate::bootstrap_publish::publish_bootstrap_with_splits(
                     &opener,
                     IN_PROCESS_TIMEOUT,
                 )
                 .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
             let schema_version = crate::bootstrap_publish::notify_committed_bootstrap(
-                &outcome,
                 schema_version,
                 None,
             )
@@ -976,6 +974,23 @@ mod meta_txn_tests {
     /// A write is visible to the same transaction before commit, absent from
     /// every other transaction until then, and durable after it -- Go's memory
     /// buffer in front of the snapshot.
+    /// Go `kv.RunInNewTxn` retries a meta commit that lost a write conflict:
+    /// its error is `ErrWriteConflict`, which `kv.IsTxnRetryableError`
+    /// accepts.
+    #[test]
+    fn a_meta_commit_that_loses_a_write_conflict_is_retryable() {
+        let stack = stack();
+        let mut storage = MetaTxnStorage::new(&stack.opener, IN_PROCESS_TIMEOUT);
+        let mut loser = storage.begin().unwrap();
+        assert_eq!(loser.get(b"mt/conflict").unwrap(), None);
+        let mut winner = storage.begin().unwrap();
+        winner.set(b"mt/conflict".to_vec(), b"winner".to_vec()).unwrap();
+        NewTxnTransaction::commit(&mut winner).unwrap();
+        loser.set(b"mt/conflict".to_vec(), b"loser".to_vec()).unwrap();
+        let error = NewTxnTransaction::commit(&mut loser).unwrap_err();
+        assert!(tidb_kv::new_txn::NewTxnError::is_retryable(&error), "{error}");
+    }
+
     #[test]
     fn writes_read_back_before_commit_and_persist_after_it() {
         let stack = stack();

@@ -22,7 +22,7 @@
 use std::time::Duration;
 
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticTransactionState, PessimisticLockFailure};
+use tidb_kv::transaction::{BufferMutation, LockWaitTime, PessimisticLockFailure};
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -149,14 +149,9 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
             .unwrap()],
             &call(),
         )
-        .expect("the holder reaches a terminal outcome");
-    assert_eq!(
-        outcome.state(),
-        OptimisticTransactionState::Committed,
-        "holder did not commit: {outcome:?}"
-    );
-    let commit_ts = outcome.receipt().commit_ts;
-    assert!(commit_ts > outcome.receipt().start_ts);
+        .expect("the holder commits");
+    let commit_ts = outcome.commit_ts;
+    assert!(commit_ts > outcome.start_ts);
     println!("pessimistic_lock_realtikv phase=released commit_ts={commit_ts}");
 
     // The waiter's original for_update_ts predates the holder's commit, so
@@ -232,9 +227,8 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
             .unwrap()],
             &call(),
         )
-        .expect("the writer reaches a terminal outcome");
-    assert_eq!(outcome.state(), OptimisticTransactionState::Committed);
-    let commit_ts = outcome.receipt().commit_ts;
+        .expect("the writer commits");
+    let commit_ts = outcome.commit_ts;
     assert!(commit_ts > reader_for_update_ts);
     println!(
         "fair_locking_realtikv phase=newer_version_committed commit_ts={commit_ts} \

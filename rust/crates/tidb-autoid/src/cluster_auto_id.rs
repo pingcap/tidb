@@ -64,7 +64,7 @@ use crate::AutoIdCall as UnaryCallContext;
 use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
 use tidb_meta::{key, value};
 use tidb_model::table_info::TableInfo;
-use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::transaction::BufferMutation;
 use tidb_kv::kv_storage::Storage;
 
 
@@ -717,24 +717,22 @@ impl ClusterAutoIdStore {
                 value::encode_int_value(new_value as i64),
             )
             .map_err(|error| store_error("encode", &error))?;
-            match transaction
-                .commit(vec![mutation], &call)
-                .map_err(|error| store_error("commit", &error))?
-            {
-                OptimisticCommitOutcome::Committed(_) => return Ok(outcome),
+            match transaction.commit(vec![mutation], &call) {
+                Ok(_) => return Ok(outcome),
                 // A peer reserved from this same key first. Go's
-                // `RunInNewTxn` re-reads and tries again, which is the only
-                // answer that keeps the two ranges disjoint.
-                other => {
+                // `RunInNewTxn` re-reads and tries again on a retryable
+                // error, which is the only answer that keeps the two ranges
+                // disjoint.
+                Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {
                     conflicts += 1;
                     if conflicts >= MAX_RESERVE_RETRIES {
                         return Err(AutoIdStoreError(format!(
                             "the auto-increment counter could not be reserved after \
-                             {conflicts} attempts, the last ending {:?}",
-                            other.state()
+                             {conflicts} attempts, the last ending {error}"
                         )));
                     }
                 }
+                Err(error) => return Err(store_error("commit", &error)),
             }
         }
     }
@@ -904,6 +902,23 @@ fn store_error(step: &str, error: &impl std::fmt::Display) -> AutoIdStoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Go `kv.RunInNewTxn`: a commit error `kv.IsTxnRetryableError` accepts
+    // re-reads and tries again; any other is returned as it is.
+    #[test]
+    fn run_in_new_txn_retries_only_txn_retryable_commit_errors() {
+        use crate::scripted_store::{not_retryable, write_conflict, ScriptedStore};
+        let store = ScriptedStore::new([write_conflict(), Ok(())]);
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        assert_eq!(counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap(), 0);
+        assert_eq!(store.begun(), 2);
+
+        let store = ScriptedStore::new([not_retryable()]);
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
+        assert!(error.to_string().contains("scripted failure"), "{error}");
+        assert_eq!(store.begun(), 1);
+    }
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;

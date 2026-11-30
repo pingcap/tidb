@@ -185,7 +185,21 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - [ ] R2c (original scope) `@@tidb_last_txn_info` through Go's `kv.CommitHook` and
   `CommitTS()`: the receipt, `CommittedTxnInfo`, the `commit_mode` slot and
   `CleanupFailed` go; `Undetermined` is `terror.ErrResultUndetermined`.
-- [ ] R2d Callers per crate (autoid, ddl, domain, dxf, session, meta) test
+- [x] R2d-1 (2026-11-30): `kv_storage::Transaction::commit` and
+  `TikvTxn::commit` are Go's `Commit(ctx)` then `CommitTS()` (the old
+  outcome-returning `commit` is deleted; `go_commit` took its name);
+  `SessionTransaction::commit[_with]` return the commit ts. Callers test
+  Go's error: autoid, sequence and meta retry on `kv.IsTxnRetryableError`
+  (`RunInNewTxn`; they retried on any non-commit before), the conflictedkv
+  deleter on `IsTxnRetryableError || common.IsRetryableError`, the
+  autocommit restricted commit and bootstrap convert through
+  `commit_sql_error` (Go `ToSQLError`). `TransactionError::WriteConflict`
+  carries its `ErrWriteConflict` as its cause, so `IsTxnRetryableError`
+  holds for it.
+- [ ] R2d-2 The session tests' mock cluster produces Go errors; then
+  `OptimisticCommitOutcome` and its family, `commit_outcome_to_sql_error*`,
+  `commit_staged` / `finish_commit` / `classify_cause` go.
+- [ ] R2d (original scope) Callers per crate (autoid, ddl, domain, dxf, session, meta) test
   errors as Go does; then the outcome types and the adapter go.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;

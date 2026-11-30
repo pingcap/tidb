@@ -24,10 +24,7 @@ use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
 use tidb_tablecodec::table_key::RecordHandle;
 use tidb_kv::kv_storage::{Storage, Transaction};
-use tidb_kv::transaction::{
-    BufferMutation, BufferMutationOp, CommittedTransaction, OptimisticCommitOutcome, OptimisticCoordinatorError,
-    OptimisticTransactionReceipt, ReadOnlyTransaction,
-};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp, OptimisticCoordinatorError, ReadOnlyTransaction};
 
 use super::*;
 
@@ -103,9 +100,8 @@ impl Transaction for MemTxn {
         self: Box<Self>,
         mutations: Vec<BufferMutation>,
         _: &tidb_kv::UnaryCallContext,
-    ) -> TxnResult<OptimisticCommitOutcome> {
+    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let mut data = self.store.data.lock().unwrap();
-        let count = mutations.len();
         for m in mutations {
             match m.kind() {
                 BufferMutationOp::Delete => {
@@ -117,10 +113,7 @@ impl Transaction for MemTxn {
                 BufferMutationOp::Lock => {}
             }
         }
-        Ok(OptimisticCommitOutcome::Committed(CommittedTransaction {
-            receipt: OptimisticTransactionReceipt::new(1, self.start_ts, Vec::new(), count),
-            secondary_failures: Vec::new(),
-        }))
+        Ok(self.start_ts + 1)
     }
     fn finish_without_writes(self: Box<Self>) -> TxnResult<ReadOnlyTransaction> {
         Err(unsupported())

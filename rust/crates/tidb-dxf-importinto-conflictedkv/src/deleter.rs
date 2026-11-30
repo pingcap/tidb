@@ -13,7 +13,7 @@ use tidb_gocontext::Context;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::TableCommon;
 use tidb_kv::kv_storage::Storage;
-use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+use tidb_kv::transaction::BufferMutation;
 
 use crate::handler::{is_retryable, store_call, store_error, BaseHandler, ConflictKVHandler, EncodedRowHandler, StoreError};
 use crate::handler::{LazyRefreshedSnapshot, PairReceiver, TrafficRecorder};
@@ -153,28 +153,13 @@ fn delete_buffered_keys(store: &dyn Storage, traffic: Option<&dyn TrafficRecorde
         .iter()
         .map(|k| BufferMutation::delete(k.clone()).map_err(|e| other(format!("{e:?}"))))
         .collect::<Result<Vec<_>>>()?;
-    match txn.commit(mutations, &store_call()).map_err(store_error)? {
-        OptimisticCommitOutcome::Committed(_) => Ok(()),
-        OptimisticCommitOutcome::RolledBack(r) => Err(Arc::new(StoreError {
-            message: format!("{:?}", r.cause),
-            retryable: retryable_cause(&r.cause),
-        })),
-        outcome => Err(Arc::new(StoreError { message: format!("{outcome:?}"), retryable: false })),
-    }
-}
-
-/// Go `IsTxnRetryableError || common.IsRetryableError` of a rolled-back
-/// commit: a write conflict, a lock, a region or transport failure.
-fn retryable_cause(cause: &TransactionCause) -> bool {
-    matches!(
-        cause,
-        TransactionCause::WriteConflict { .. }
-            | TransactionCause::Lock { .. }
-            | TransactionCause::Region { .. }
-            | TransactionCause::Transport { .. }
-            | TransactionCause::BackoffExhausted { .. }
-            | TransactionCause::Timestamp { .. }
-    )
+    // Go `deleteKeysWithRetry`'s rule for the commit's error:
+    // `kv.IsTxnRetryableError(err) || common.IsRetryableError(err)`.
+    txn.commit(mutations, &store_call()).map(|_| ()).map_err(|error| {
+        let retryable =
+            tidb_kv::is_txn_retryable_error(Some(&*error)) || tidb_lightning_common::is_retryable_error(&*error);
+        Arc::new(StoreError { message: error.to_string(), retryable }) as crate::Error
+    })
 }
 
 impl EncodedRowHandler for DeleteSink {

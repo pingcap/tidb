@@ -1190,15 +1190,12 @@ where
             .begin_at(read_ts)
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
         options.apply(&mut transaction);
-        let outcome = transaction
+        transaction
             .commit(mutations, &UnaryCallContext::with_timeout(self.timeout))
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
-        match outcome {
-            tidb_kv::transaction::OptimisticCommitOutcome::Committed(_) => Ok(()),
-            other => Err(SqlQueryError::unknown(format!(
-                "restricted transaction did not commit: {other:?}"
-            ))),
-        }
+            .map(|_| ())
+            .map_err(|error| {
+                sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
+            })
     }
 
     fn begin(
@@ -1294,14 +1291,7 @@ where
     }
 
     fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
-        SessionTransaction::commit(*self, buffer)
-            .map(|outcome| match outcome {
-                Some(tidb_kv::transaction::OptimisticCommitOutcome::Committed(committed)) => {
-                    committed.receipt.commit_ts
-                }
-                _ => 0,
-            })
-            .map_err(sql_error)
+        SessionTransaction::commit(*self, buffer).map_err(sql_error)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {

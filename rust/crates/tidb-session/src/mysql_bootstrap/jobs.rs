@@ -427,10 +427,8 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
         &mut |overlay, _, last, sql, view| {
             if !started {
                 let txn = opener.begin().map_err(|e| error(e.to_string()))?;
-                let outcome = txn.commit(overlay.net_mutations()?, &UnaryCallContext::with_timeout(timeout))
-                    .map_err(|e| error(e.to_string()))?;
-                tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome)
-                    .map_err(|e| error(e.message))?;
+                txn.commit(overlay.net_mutations()?, &UnaryCallContext::with_timeout(timeout))
+                    .map_err(|e| error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*e).message))?;
                 overlay.writes.clear();
                 if domain.is_none() {
                     pool = Some(crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout)

@@ -470,11 +470,10 @@ fn test_manager() {
     let store = bootstrapped();
     let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
     let txn = opener.begin().unwrap();
-    let outcome = txn.commit(
+    txn.commit(
         store.pairs.iter().map(|(key, value)| BufferMutation::set(key.clone(), value.clone()).unwrap()).collect(),
         &tidb_kv::rpc::UnaryCallContext::with_timeout(Duration::from_secs(20)),
     ).unwrap();
-    tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome).unwrap();
     let pool = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
         opener, Duration::from_secs(20), Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
         true, Duration::from_millis(500),

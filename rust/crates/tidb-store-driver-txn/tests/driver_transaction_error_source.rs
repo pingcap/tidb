@@ -67,6 +67,23 @@ fn test_write_conflict_pretty_format() {
     assert_eq!(marker.to_string(), "[kv:9007]Write conflict, txnStartTS=399402937522847774, conflictStartTS=399402937719455772, conflictCommitTS=399402937719455773, key=‹›‹{metaKey=true, key=DB:56, field=TID:108}, originalKey=6d44423a3536000000fc00000000000000685449443a31303800fe, primary=›‹›‹{metaKey=true, key=DB:56, field=TID:108}, originalPrimaryKey=6d44423a3536000000fc00000000000000685449443a31303800fe›, reason=Optimistic [try again later]");
 }
 
+// Go `newWriteConflictError` is a `kv.ErrWriteConflict` terror, so
+// `kv.IsTxnRetryableError` (what `RunInNewTxn` retries on) holds for it.
+#[test]
+fn extract_key_err_write_conflict_is_txn_retryable() {
+    let conflict = WriteConflict {
+        start_ts: 1,
+        conflict_ts: 2,
+        conflict_commit_ts: 3,
+        key: b"k".to_vec(),
+        primary: b"k".to_vec(),
+        reason: "Optimistic".into(),
+    };
+    let error = extract_key_err_with_redaction(write_conflict(conflict), Redaction::Disabled);
+    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*error)));
+    assert!(tidb_kv::is_txn_retryable_error(Some(&*error)));
+}
+
 #[test]
 fn retryable_routes_through_lock_key_diagnostics() {
     let message = "TxnLockNotFound key: [116,128,0,0,0,0,0,50,137,95,105,128,0,0,0,0,0,0,1,1,67,49,57,48,57,50,57,48,255,48,48,48,48,48,52,56,54,255,50,53,53,50,51,0,0,0,252]";

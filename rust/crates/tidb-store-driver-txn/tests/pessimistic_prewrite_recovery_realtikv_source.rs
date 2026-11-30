@@ -29,7 +29,7 @@ use tidb_proto::{
 };
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+use tidb_kv::transaction::BufferMutation;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use crate::realtikv_fixture::{route, send, timestamp};
@@ -222,10 +222,8 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
             .unwrap()],
             &call(),
         )
-        .expect("the Prewrite must reach a verdict, not a transport failure");
-    let OptimisticCommitOutcome::Committed(committed) = outcome else {
-        panic!("an expired pessimistic lock must not stop an optimistic writer: {outcome:?}");
-    };
+        .expect("an expired pessimistic lock must not stop an optimistic writer");
+    let committed = outcome;
     assert_eq!(
         read_back(&cluster.opener, &key).as_deref(),
         Some(b"resolved-writer".as_slice()),
@@ -236,7 +234,7 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
          cluster_id={} lock_start_ts={lock_start_ts} writer_start_ts={writer_start_ts} \
          commit_ts={}",
         cluster.store.cluster_id(),
-        committed.receipt.commit_ts,
+        committed.commit_ts,
     );
 }
 
@@ -276,17 +274,16 @@ fn a_live_pessimistic_lock_survives_the_prewrite_and_still_commits() {
             .unwrap()],
             &writer_call,
         )
-        .expect("the Prewrite must reach a verdict, not a transport failure");
-    let OptimisticCommitOutcome::RolledBack(refused) = outcome else {
-        panic!(
+        .expect_err(
             "a LIVE pessimistic lock must stop the writer; committing here means \
-             the resolver rolled a live transaction back: {outcome:?}"
+             the resolver rolled a live transaction back",
         );
-    };
     assert!(
-        matches!(refused.cause, TransactionCause::Lock { .. }),
-        "the writer must lose to the live lock, not to something else: {:?}",
-        refused.cause
+        tikv_client::error::chain(&*outcome).any(|e| matches!(
+            e.downcast_ref::<tikv_client::Error>(),
+            Some(tikv_client::Error::ResolveLockError(_))
+        )),
+        "the writer must lose to the live lock, not to something else: {outcome}"
     );
     assert!(
         wait_started.elapsed() >= Duration::from_millis(4_500),
@@ -425,12 +422,10 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
             .unwrap()],
             &call(),
         )
-        .expect("the writer reaches a terminal outcome");
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::Committed(_)),
-        "an orphaned lock that was really resolved cannot block a later \
-         writer: {outcome:?}"
-    );
+        .expect(
+            "an orphaned lock that was really resolved cannot block a later writer",
+        );
+    assert!(outcome.commit_ts > outcome.start_ts);
     assert_eq!(
         read_back(&cluster.opener, &secondary),
         Some(b"after-orphan-recovery".to_vec())

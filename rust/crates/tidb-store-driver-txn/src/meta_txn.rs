@@ -46,7 +46,7 @@ use tidb_meta::transaction::MetaTransaction;
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 use tidb_meta::MetaError;
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::transaction::BufferMutation;
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
 
@@ -309,26 +309,14 @@ where
             mutations.push(mutation);
         }
         let call = self.call();
-        match transaction
-            .commit(mutations, &call)
-            .map_err(|error| MetaTxnError::terminal(error.to_string()))?
-        {
-            OptimisticCommitOutcome::Committed(_) => Ok(()),
-            OptimisticCommitOutcome::RolledBack(rolled_back)
-                if matches!(
-                    rolled_back.cause,
-                    tidb_kv::transaction::TransactionCause::WriteConflict { .. }
-                ) =>
-            {
-                Err(MetaTxnError::write_conflict(format!(
-                    "{:?}",
-                    rolled_back.cause
-                )))
+        // Go `RunInNewTxn` retries the commit's error when
+        // `kv.IsTxnRetryableError`.
+        match transaction.commit(mutations, &call) {
+            Ok(_) => Ok(()),
+            Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {
+                Err(MetaTxnError::write_conflict(error.to_string()))
             }
-            other => Err(MetaTxnError::terminal(format!(
-                "meta transaction did not commit: {:?}",
-                other.state()
-            ))),
+            Err(error) => Err(MetaTxnError::terminal(error.to_string())),
         }
     }
 }

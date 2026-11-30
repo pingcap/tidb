@@ -2317,7 +2317,7 @@ mod schema_sync_tests {
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion, SchemaDiff, SchemaState,
         };
-        use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+        use tidb_kv::transaction::BufferMutation;
 
         struct Barrier(Mutex<Vec<(i64, i64)>>, AtomicBool);
         impl DdlSchemaSync for Barrier {
@@ -2402,14 +2402,11 @@ mod schema_sync_tests {
                 .unwrap(),
             );
         }
-        assert!(matches!(
-            tx.commit(
+                    tx.commit(
                 mutations,
                 &tidb_kv::UnaryCallContext::with_timeout(timeout)
             )
-            .unwrap(),
-            OptimisticCommitOutcome::Committed(_)
-        ));
+            .unwrap();
         let barrier = Barrier(Mutex::new(Vec::new()), AtomicBool::new(true));
         struct FailedNotifier(Mutex<Vec<i64>>);
         impl SchemaVersionNotifier for FailedNotifier {
@@ -2541,7 +2538,6 @@ mod schema_sync_tests {
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion, SchemaState,
         };
-        use tidb_kv::transaction::OptimisticCommitOutcome;
         struct Barrier {
             fail: AtomicBool,
             waits: Mutex<Vec<(i64, i64)>>,
@@ -2573,8 +2569,7 @@ mod schema_sync_tests {
         let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
         let opener = Arc::new(opener);
         let timeout = Duration::from_secs(5);
-        let (outcome, _) = tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
-        assert!(matches!(outcome, OptimisticCommitOutcome::Committed(_)));
+        tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         let seed = |job: &mut Job| insert_job_row(&opener, timeout, job, false, "501", "0", false);
         let mut job = Job::default();
         job.id = 500;
@@ -3089,8 +3084,7 @@ mod schema_sync_tests {
             ..Default::default()
         };
         let tx = opener.begin().unwrap();
-        assert!(matches!(
-            tx.commit(
+                    tx.commit(
                 vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
@@ -3098,9 +3092,7 @@ mod schema_sync_tests {
                 .unwrap()],
                 &tidb_kv::UnaryCallContext::with_timeout(timeout)
             )
-            .unwrap(),
-            OptimisticCommitOutcome::Committed(_)
-        ));
+            .unwrap();
         let mut check_job = Job::default();
         check_job.id = 700;
         check_job.schema_id = 505;
@@ -3179,8 +3171,7 @@ mod schema_sync_tests {
         // must produce exactly the same worker outcome and SQL history error.
         set_limit(5);
         let tx = opener.begin().unwrap();
-        assert!(matches!(
-            tx.commit(
+                    tx.commit(
                 vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
@@ -3188,9 +3179,7 @@ mod schema_sync_tests {
                 .unwrap()],
                 &tidb_kv::UnaryCallContext::with_timeout(timeout),
             )
-            .unwrap(),
-            OptimisticCommitOutcome::Committed(_)
-        ));
+            .unwrap();
         check_job.id = 704;
         seed(&mut check_job);
         barrier.fail.store(true, Ordering::Relaxed);
@@ -3238,8 +3227,7 @@ mod schema_sync_tests {
             .get();
         set_limit(0);
         let tx = opener.begin().unwrap();
-        assert!(matches!(
-            tx.commit(
+                    tx.commit(
                 vec![tidb_kv::transaction::BufferMutation::set(
                     tidb_meta::key::table_kv_key(505, 701),
                     tidb_meta::value::serialize_table_info(&table).unwrap(),
@@ -3247,9 +3235,7 @@ mod schema_sync_tests {
                 .unwrap()],
                 &tidb_kv::UnaryCallContext::with_timeout(timeout),
             )
-            .unwrap(),
-            OptimisticCommitOutcome::Committed(_)
-        ));
+            .unwrap();
         check_job.id = 702;
         seed(&mut check_job);
         let before_panic_version =
@@ -3434,7 +3420,6 @@ mod schema_sync_tests {
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion,
         };
-        use tidb_kv::transaction::OptimisticCommitOutcome;
         struct Synced;
         impl DdlSchemaSync for Synced {
             fn owner_id(&self) -> &str {
@@ -3450,8 +3435,7 @@ mod schema_sync_tests {
         let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
         let opener = Arc::new(opener);
         let timeout = Duration::from_secs(5);
-        let (outcome, _) = tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
-        assert!(matches!(outcome, OptimisticCommitOutcome::Committed(_)));
+        tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         let mut job = Job::default();
         job.id = 700;
         job.schema_id = 701;

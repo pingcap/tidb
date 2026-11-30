@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::transaction::BufferMutation;
 use tidb_store_driver_txn::transaction::{CommitProtocol, RealOptimisticTransactionOpener};
 
 /// Records the label of every RPC the transaction sends (client-go's
@@ -116,15 +116,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
         .expect("run a real async-commit transaction");
-    let OptimisticCommitOutcome::Committed(committed) = outcome else {
-        panic!("expected a committed async-commit outcome: {outcome:?}");
-    };
-    let receipt = &committed.receipt;
-    assert!(
-        committed.secondary_failures.is_empty(),
-        "async-commit follow-up commits failed: {:?}",
-        committed.secondary_failures
-    );
+    let receipt = &outcome;
     let info = commit_info.lock().unwrap().clone();
     assert!(
         info.contains(r#""txn_commit_mode":"async_commit""#),
@@ -197,10 +189,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
         .expect("run a real 1PC transaction");
-    let OptimisticCommitOutcome::Committed(committed) = outcome else {
-        panic!("expected a committed 1PC outcome: {outcome:?}");
-    };
-    let receipt = &committed.receipt;
+    let receipt = &outcome;
     let info = commit_info.lock().unwrap().clone();
     assert!(
         info.contains(r#""txn_commit_mode":"1pc""#),

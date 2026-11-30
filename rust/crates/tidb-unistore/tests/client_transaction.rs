@@ -156,14 +156,8 @@ fn shared_engine_detects_first_committer_wins() {
         .set(Key::from(b"a".to_vec()), b"second".to_vec())
         .unwrap();
     second.kv_commit().unwrap();
-    let result = first.commit_staged();
-    assert!(
-        matches!(
-            result,
-            Ok(tidb_kv::transaction::OptimisticCommitOutcome::RolledBack(_))
-        ),
-        "{result:?}"
-    );
+    let error = first.commit(Vec::new(), &UnaryCallContext::with_timeout(Duration::from_secs(5))).unwrap_err();
+    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*error)), "{error}");
     assert_eq!(store.get(b"a"), Some(b"second".to_vec()));
 }
 
@@ -235,14 +229,9 @@ fn shared_engine_never_rolls_back_an_ambiguous_primary() {
         ));
     txn.set(Key::from(b"a".to_vec()), b"committed".to_vec())
         .unwrap();
-    let result = txn.commit_staged().unwrap();
-    assert!(
-        matches!(
-            result,
-            tidb_kv::transaction::OptimisticCommitOutcome::Undetermined(_)
-        ),
-        "{result:?}"
-    );
+    // Go `ToTiDBErr`'s `ErrResultUndetermined`.
+    let error = txn.commit(Vec::new(), &UnaryCallContext::with_timeout(Duration::from_secs(5))).unwrap_err();
+    assert!(tidb_terror::ERR_RESULT_UNDETERMINED.equal(Some(&*error)), "{error}");
     assert_eq!(store.get(b"a"), Some(b"committed".to_vec()));
     assert_eq!(rollbacks.load(Ordering::SeqCst), 0);
 }
@@ -256,24 +245,14 @@ fn store_facade_cancellation_before_dispatch_does_not_publish() {
     let txn = store.facade();
     // Go's committer fails the prewrite on the cancelled context: a
     // determinate rollback that published nothing.
-    let outcome = txn
+    let error = txn
         .commit(
             vec![BufferMutation::set(b"a".to_vec(), b"cancelled".to_vec()).unwrap()],
             &call,
         )
-        .unwrap();
-    let tidb_kv::transaction::OptimisticCommitOutcome::RolledBack(rolled_back) = outcome else {
-        panic!("a cancelled commit must roll back: {outcome:?}");
-    };
-    assert!(
-        matches!(
-            &rolled_back.cause,
-            tidb_kv::transaction::TransactionCause::Transport { detail }
-                if detail == "context canceled"
-        ),
-        "{:?}",
-        rolled_back.cause
-    );
+        .expect_err("a cancelled commit must roll back");
+    // Go: the context's own error, which `ToTiDBErr` leaves as it is.
+    assert_eq!(error.to_string(), "context canceled");
     assert_eq!(store.get(b"a"), None);
 }
 
@@ -329,7 +308,7 @@ fn shared_engine_fair_statement_cancel_keeps_prior_locks() {
 
 #[test]
 fn store_facade_preserves_snapshot_and_commit_timestamps() {
-    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let old = store.facade();
@@ -342,12 +321,8 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
             &call,
         )
         .unwrap();
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::Committed(_)),
-        "{outcome:?}"
-    );
-    assert_eq!(outcome.receipt().start_ts, start_ts);
-    assert!(outcome.receipt().commit_ts > start_ts);
+    assert_eq!(outcome.start_ts, start_ts);
+    assert!(outcome.commit_ts > start_ts);
     assert_eq!(old.snapshot_get(b"a", &call).unwrap().value, None);
     old.finish_without_writes().unwrap();
     assert_eq!(store.get(b"a"), Some(b"value".to_vec()));
@@ -355,7 +330,7 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
 
 #[test]
 fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
-    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, SchemaLease, SchemaLeaseChecker, SchemaLeaseError, TransactionCause};
+    use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
     struct Changed;
     impl SchemaLeaseChecker for Changed {
         fn check_by_schema_ver(
@@ -382,10 +357,13 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
             vec![BufferMutation::set(b"a".to_vec(), b"invalid".to_vec()).unwrap()],
             &UnaryCallContext::with_timeout(Duration::from_secs(2)),
         )
-        .unwrap();
+        .unwrap_err();
+    // Go `checkSchemaValid` returns the checker's own error (8028).
     assert!(
-        matches!(outcome, OptimisticCommitOutcome::RolledBack(ref failure) if matches!(failure.cause, TransactionCause::SchemaLease { ref error } if error.code().value() == 8028)),
-        "{outcome:?}"
+        tikv_client::error::chain(&*outcome)
+            .find_map(|e| e.downcast_ref::<SchemaLeaseError>())
+            .is_some_and(|schema| schema.error.code().value() == 8028),
+        "{outcome}"
     );
     assert_eq!(store.get(b"a"), None);
 }
@@ -626,7 +604,7 @@ fn pessimistic(store: &Store) -> tidb_store_driver_txn::transaction::client::Tik
 /// `2pc.go` sends the same `start_ts` as the prewrite's `start_version`.
 #[test]
 fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
-    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -643,10 +621,7 @@ fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
             &call,
         )
         .unwrap();
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::Committed(_)),
-        "{outcome:?}"
-    );
+    assert!(outcome.commit_ts > outcome.start_ts, "{outcome:?}");
 
     let sent = sent.lock().unwrap();
     assert!(!sent.gets.is_empty() && !sent.batch_gets.is_empty() && !sent.scans.is_empty());
@@ -669,7 +644,7 @@ fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
 /// read-then-write race reports. A fresh write timestamp would hide it.
 #[test]
 fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
-    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+    use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let loser = store.facade();
@@ -681,10 +656,7 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
             &call,
         )
         .unwrap();
-    assert!(
-        matches!(won, OptimisticCommitOutcome::Committed(_)),
-        "{won:?}"
-    );
+    assert!(won.commit_ts > won.start_ts, "{won:?}");
     // The loser's read still answers at its start_ts.
     assert_eq!(loser.snapshot_get(b"a", &call).unwrap().value, None);
     let lost = loser
@@ -692,15 +664,8 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
             vec![BufferMutation::set(b"a".to_vec(), b"loser".to_vec()).unwrap()],
             &call,
         )
-        .unwrap();
-    let OptimisticCommitOutcome::RolledBack(lost) = lost else {
-        panic!("the stale write must not publish: {lost:?}");
-    };
-    assert!(
-        matches!(lost.cause, TransactionCause::WriteConflict { .. }),
-        "{:?}",
-        lost.cause
-    );
+        .expect_err("the stale write must not publish");
+    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*lost)), "{lost}");
     assert_eq!(store.get(b"a"), Some(b"winner".to_vec()));
 }
 
@@ -708,7 +673,7 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
 /// transaction writes are checked against its `start_ts`.
 #[test]
 fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
-    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let first = store.facade();
@@ -720,20 +685,14 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
             &call,
         )
         .unwrap();
-    assert!(
-        matches!(other, OptimisticCommitOutcome::Committed(_)),
-        "{other:?}"
-    );
+    assert!(other.commit_ts > other.start_ts, "{other:?}");
     let outcome = first
         .commit(
             vec![BufferMutation::set(b"a".to_vec(), b"first".to_vec()).unwrap()],
             &call,
         )
         .unwrap();
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::Committed(_)),
-        "{outcome:?}"
-    );
+    assert!(outcome.commit_ts > outcome.start_ts, "{outcome:?}");
     assert_eq!(store.get(b"a"), Some(b"first".to_vec()));
     assert_eq!(store.get(b"b"), Some(b"other".to_vec()));
 }
@@ -742,7 +701,7 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
 /// transaction sends, prewrite and commit included.
 #[test]
 fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
-    use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
+    use tidb_kv::transaction::BufferMutation;
     use tidb_kv::TxnResourceGroup;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
@@ -756,10 +715,7 @@ fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
             &call,
         )
         .unwrap();
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::Committed(_)),
-        "{outcome:?}"
-    );
+    assert!(outcome.commit_ts > outcome.start_ts, "{outcome:?}");
     let sent = sent.lock().unwrap();
     assert!(!sent.prewrites.is_empty() && !sent.commits.is_empty());
     for context in sent
@@ -837,7 +793,7 @@ fn a_presumed_absent_key_carries_the_not_exists_assertion() {
 /// it, and only a lock request advances the committer's `for_update_ts`.
 #[test]
 fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
-    use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticTransactionState};
+    use tidb_kv::transaction::{BufferMutation, LockWaitTime};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(2));
     let (sent, recorder) = record_requests();
@@ -861,7 +817,7 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
             &call,
         )
         .unwrap();
-    assert_eq!(outcome.state(), OptimisticTransactionState::Committed);
+    assert!(outcome.commit_ts > outcome.start_ts);
 
     let sent = sent.lock().unwrap();
     let prewrite = sent

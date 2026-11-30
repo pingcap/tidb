@@ -457,8 +457,8 @@ where
         self: Box<Self>,
         mutations: Vec<tidb_kv::transaction::BufferMutation>,
         call: &tidb_kv::UnaryCallContext,
-    ) -> Result<tidb_kv::transaction::OptimisticCommitOutcome, OptimisticCoordinatorError> {
-        TikvTxn::commit(*self, mutations, call)
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        TikvTxn::commit(*self, mutations, call).map(|receipt| receipt.commit_ts)
     }
 
     fn finish_without_writes(
