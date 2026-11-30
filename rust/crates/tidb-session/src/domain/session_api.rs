@@ -290,10 +290,17 @@ pub struct CursorMaterializationAuthority {
     pub memory: tidb_executor::StatementMemory,
 }
 
-/// One connection-owned prepared statement of either admitted kind.
+#[derive(Clone, Debug)]
+enum PreparedDefinition {
+    Text,
+    TransactionControl(Arc<Stmt>),
+    Planned(crate::PreparedAst),
+}
+
+/// A connection-owned prepared statement.
 ///
 /// Ordinary statements retain the session-owned parsed definition and bind
-/// current values per EXECUTE. Routed commands retain only their SQL text.
+/// current values per EXECUTE. Transaction control reuses its parsed node.
 #[derive(Clone, Debug)]
 pub struct PreparedGeneral {
     sql: String,
@@ -304,8 +311,7 @@ pub struct PreparedGeneral {
     digest: String,
     parameter_count: usize,
     result_fields: Vec<ResultFieldMetadata>,
-    /// The session owns the parse, cache candidate and execution readiness.
-    prepared_ast: Option<crate::PreparedAst>,
+    definition: PreparedDefinition,
 }
 
 impl PreparedGeneral {
@@ -318,7 +324,22 @@ impl PreparedGeneral {
             digest,
             parameter_count,
             result_fields,
-            prepared_ast: None,
+            definition: PreparedDefinition::Text,
+        }
+    }
+
+    /// Retains the control node parsed with the PREPARE-time SQL mode.
+    pub(super) fn with_transaction_control(sql: &str, stmt: Stmt) -> Self {
+        Self {
+            definition: PreparedDefinition::TransactionControl(Arc::new(stmt)),
+            ..Self::new(sql.to_owned(), 0, Vec::new())
+        }
+    }
+
+    pub(super) fn transaction_control(&self) -> Option<&Stmt> {
+        match &self.definition {
+            PreparedDefinition::TransactionControl(stmt) => Some(stmt),
+            _ => None,
         }
     }
 
@@ -335,14 +356,14 @@ impl PreparedGeneral {
                 .to_string(),
             parameter_count: prepared_ast.parameter_count(),
             result_fields,
-            prepared_ast: Some(prepared_ast),
+            definition: PreparedDefinition::Planned(prepared_ast),
         }
     }
 
     /// Go `PlanCacheStmt.StmtCacheable = cacheable` on the session's
     /// prepared definition.
     pub fn set_stmt_cacheable(&mut self, cacheable: bool) {
-        if let Some(prepared) = self.prepared_ast.as_mut() {
+        if let PreparedDefinition::Planned(prepared) = &mut self.definition {
             prepared.set_stmt_cacheable(cacheable);
         }
     }
@@ -372,34 +393,33 @@ impl PreparedGeneral {
         &self.result_fields
     }
 
-    /// The parse retained at prepare time, when this statement came through
-    /// the binary prepared protocol.
+    /// The planned query or DML template whose markers EXECUTE binds.
     #[must_use]
     pub fn template(&self) -> Option<&Stmt> {
-        self.prepared_ast
-            .as_ref()
+        self.prepared_ast()
             .map(crate::PreparedAst::statement)
     }
 
     /// The session-owned prepared definition, when this is not a routed command.
     #[must_use]
     pub fn prepared_ast(&self) -> Option<&crate::PreparedAst> {
-        self.prepared_ast.as_ref()
+        match &self.definition {
+            PreparedDefinition::Planned(prepared) => Some(prepared),
+            _ => None,
+        }
     }
 
     /// The immutable prepared SELECT cache descriptor.
     #[must_use]
     pub fn select_plan(&self) -> Option<std::sync::Arc<tidb_executor::PlanCacheStmt>> {
-        self.prepared_ast
-            .as_ref()
+        self.prepared_ast()
             .and_then(crate::PreparedAst::select_plan)
     }
 
     /// The immutable prepared DML plan.
     #[must_use]
     pub fn dml_plan(&self) -> Option<std::sync::Arc<tidb_executor::PlanCacheStmt>> {
-        self.prepared_ast
-            .as_ref()
+        self.prepared_ast()
             .and_then(crate::PreparedAst::dml_plan)
     }
 }

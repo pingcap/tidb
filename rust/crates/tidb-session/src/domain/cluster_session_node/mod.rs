@@ -193,7 +193,7 @@ use tidb_executor::access_path::StatementReadShape;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer, SwappableSnapshot};
 use tidb_planner::transaction_control::{
-    classify_transaction_control, classify_transaction_control_stmt, TransactionControl,
+    classify_transaction_control_stmt, TransactionControl,
 };
 use tidb_kv::transaction::SchemaLeaseChecker;
 
@@ -2023,7 +2023,7 @@ impl<'s> ClusterServerSession<'s> {
         let parsed = (*self.session).parse_statement(sql).map_err(map_error)?;
         self.session.restore_statement_variables();
         if classify_transaction_control_stmt(&parsed).is_some() {
-            return Ok(PreparedGeneral::new(sql.to_owned(), 0, Vec::new()));
+            return Ok(PreparedGeneral::with_transaction_control(sql, parsed));
         }
         // Go `PrepareExec` plans against the transaction's infoschema
         // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a
@@ -2131,17 +2131,18 @@ impl<'s> ClusterServerSession<'s> {
         // Go `ExecutePreparedStmt` runs `ExecuteStmt`: `Compile`'s fresh
         // `TelemetryInfo` and `runStmt`'s `updateTelemetryMetric`.
         self.session.reset_telemetry_info();
-        // `ExecuteStmt`'s `validateStatementReadOnlyInStaleness` on the
-        // `ExecuteStmt` node (the prepared text is parsed only when the check
-        // applies; an unparsable one is not read-only, as Go's
-        // `GetPreparedStmt` error is).
+        // Go validates the prepared statement node for a stale read.
         if self.session.staleness_requires_read_only() {
-            let prepared = match statement.prepared_ast() {
-                Some(prepared) => Some(prepared.statement().clone()),
-                None => (*self.session).parse_statement(statement.sql()).ok(),
+            let parsed;
+            let prepared = match statement.template().or_else(|| statement.transaction_control()) {
+                Some(retained) => Some(retained),
+                None => {
+                    parsed = (*self.session).parse_statement(statement.sql()).ok();
+                    parsed.as_ref()
+                }
             };
             self.session
-                .validate_execute_read_only_in_staleness(prepared.as_ref())
+                .validate_execute_read_only_in_staleness(prepared)
                 .map_err(map_error)?;
         }
         let process_statement = self
@@ -2153,40 +2154,32 @@ impl<'s> ClusterServerSession<'s> {
         // state disagreeing, with every following statement reading at a fresh
         // timestamp and a racing writer never detected. Routed here the state
         // cannot diverge, whoever calls this.
-        // A retained ordinary template cannot be transaction control:
-        // `prepare_general` returns an untemplated handle for BEGIN/COMMIT/
-        // ROLLBACK.  Avoid reparsing the SQL text on every EXECUTE for the
-        // common DML/query case; the untemplated branch still preserves the
-        // transaction-control route.
-        if statement.template().is_none() && classify_transaction_control(statement.sql()).is_some()
-        {
-            if let Ok(parsed) = (*self.session).parse_statement(statement.sql()) {
-                self.session.count_stmt_node(&parsed);
+        if statement.template().is_none() {
+            // Go executes the prepared control node, including its original
+            // savepoint identifier. Text-only handles still use the session parser.
+            let text_node;
+            let parsed = match statement.transaction_control() {
+                Some(retained) => retained,
+                None => {
+                    text_node = (*self.session).parse_statement(statement.sql()).map_err(map_error)?;
+                    &text_node
+                }
+            };
+            if classify_transaction_control_stmt(parsed).is_some() {
+                self.session.count_stmt_node(parsed);
+                self.session.set_binary_prepared_execution(true);
+                let result = self.control_transaction_parsed(statement.sql(), parsed);
+                self.session.set_binary_prepared_execution(false);
+                self.session.update_telemetry_metric();
+                result?;
+                self.session.count_executed_statement();
+                return Ok(GeneralExecuteOutcome::Write(WriteOutcome {
+                    affected_rows: 0,
+                    last_insert_id: 0,
+                }));
             }
             self.session.set_binary_prepared_execution(true);
-            let result = self.control_transaction(statement.sql());
-            self.session.set_binary_prepared_execution(false);
-            self.session.update_telemetry_metric();
-            result?;
-            self.session.count_executed_statement();
-            return Ok(GeneralExecuteOutcome::Write(WriteOutcome {
-                affected_rows: 0,
-                last_insert_id: 0,
-            }));
-        }
-        // `prepare_general` has already routed ordinary parsed DML/query
-        // templates. Re-running `statement_stored_state_change` here would
-        // parse the same SQL text on every EXECUTE (visible in YCSB insert
-        // samples); only routed statements without a retained template need
-        // the SQL route at execute time.
-        if statement.template().is_none() {
-            // prepare_general retains only text for dedicated routes. Parse
-            // once and use the same completion/durability owner as COM_QUERY.
-            let parsed = (*self.session)
-                .parse_statement(statement.sql())
-                .map_err(map_error)?;
-            self.session.set_binary_prepared_execution(true);
-            let result = self.execute_write_parsed(statement.sql(), &parsed);
+            let result = self.execute_write_parsed(statement.sql(), parsed);
             self.session.set_binary_prepared_execution(false);
             if let Some(outcome) = result? {
                 self.node.ok_packet = outcome;
