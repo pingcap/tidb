@@ -1351,10 +1351,13 @@ const (
 	// version234 creates the column masking policy system table.
 	version234 = 234
 
-	// version 235
+	// version235 initializes tidb_opt_range_max_count on upgrade.
+	version235 = 235
+
+	// version 236
 	// Add ndv_rate to mysql.analyze_options and keep sampled NDV off on
 	// upgraded clusters.
-	version235 = 235
+	version236 = 236
 
 	// ...
 	// [version231, version238] is the version range reserved for patches of 8.5.x
@@ -1365,7 +1368,7 @@ const (
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version235
+var currentBootstrapVersion int64 = version236
 
 // DDL owner key's expired time is ManagerSessionTTL seconds, we should wait the time and give more time to have a chance to finish it.
 var internalSQLTimeout = owner.ManagerSessionTTL + 15
@@ -1556,6 +1559,7 @@ var (
 		upgradeToVer233,
 		upgradeToVer234,
 		upgradeToVer235,
+		upgradeToVer236,
 	}
 )
 
@@ -3937,6 +3941,13 @@ func upgradeToVer234(s sessiontypes.Session, ver int64) {
 
 func upgradeToVer235(s sessiontypes.Session, ver int64) {
 	if ver >= version235 {
+		return
+	}
+	initGlobalVariableIfNotExists(s, variable.TiDBOptRangeMaxCount, variable.DefTiDBOptRangeMaxCount)
+}
+
+func upgradeToVer236(s sessiontypes.Session, ver int64) {
+	if ver >= version236 {
 		return
 	}
 

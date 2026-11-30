@@ -1067,6 +1067,44 @@ func TestTiDBOptRangeMaxSizeWhenUpgrading(t *testing.T) {
 	require.Equal(t, "0", row.GetString(0))
 }
 
+func TestTiDBOptRangeMaxCountWhenUpgrading(t *testing.T) {
+	for _, tc := range []struct {
+		name, persisted, want string
+	}{{"missing", "", "1000"}, {"disabled", "0", "0"}, {"custom", "2000", "2000"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			se := CreateSessionAndSetID(t, store)
+			previousVersion := int64(version234)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			m := meta.NewMutator(txn)
+			require.NoError(t, m.FinishBootstrap(previousVersion))
+			require.NoError(t, txn.Commit(context.Background()))
+			revertVersionAndVariables(t, se, int(previousVersion))
+			if tc.persisted == "" {
+				MustExec(t, se, fmt.Sprintf("delete from mysql.GLOBAL_VARIABLES where variable_name='%s'", variable.TiDBOptRangeMaxCount))
+			} else {
+				MustExec(t, se, fmt.Sprintf("set global tidb_opt_range_max_count=%s", tc.persisted))
+			}
+			MustExec(t, se, "commit")
+			unsetStoreBootstrapped(store.UUID())
+			dom.Close()
+
+			upgradedDomain, err := BootstrapSession(store)
+			require.NoError(t, err)
+			defer upgradedDomain.Close()
+			upgradedSession := CreateSessionAndSetID(t, store)
+			rows := MustExecToRecodeSet(t, upgradedSession, fmt.Sprintf("select variable_value from mysql.GLOBAL_VARIABLES where variable_name='%s'", variable.TiDBOptRangeMaxCount))
+			defer rows.Close()
+			chunk := rows.NewChunk(nil)
+			require.NoError(t, rows.Next(context.Background(), chunk))
+			require.Equal(t, 1, chunk.NumRows())
+			require.Equal(t, tc.want, chunk.GetRow(0).GetString(0))
+		})
+	}
+}
+
 func TestTiDBOptAdvancedJoinHintWhenUpgrading(t *testing.T) {
 	ctx := context.Background()
 	store, dom := CreateStoreAndBootstrap(t)
@@ -3119,7 +3157,7 @@ func TestUpgradeToVer233AddsRestoreRouteIdentity(t *testing.T) {
 	require.Equal(t, upgradedSchema, restoreRegistrySchema(t, seAgain))
 }
 
-func TestUpgradeToVer235AddsNDVRate(t *testing.T) {
+func TestUpgradeToVer236AddsNDVRate(t *testing.T) {
 	ctx := context.Background()
 	store, dom := CreateStoreAndBootstrap(t)
 	defer func() { require.NoError(t, store.Close()) }()
@@ -3138,10 +3176,10 @@ func TestUpgradeToVer235AddsNDVRate(t *testing.T) {
 	// Initial bootstrap uses the new-cluster policy, and the upgrade keeps an
 	// existing value.
 	require.Equal(t, "100000000", threshold(se))
-	upgradeToVer235(se, version234)
+	upgradeToVer236(se, version235)
 	require.Equal(t, "100000000", threshold(se))
 
-	// Simulate a cluster before version235. It has no ndv_rate column yet, and
+	// Simulate a cluster before version236. It has no ndv_rate column yet, and
 	// its saved options must not gain a rate.
 	MustExec(t, se, "alter table mysql.analyze_options drop column ndv_rate")
 	MustExec(t, se, "insert into mysql.analyze_options (table_id) values (1)")
@@ -3151,8 +3189,8 @@ func TestUpgradeToVer235AddsNDVRate(t *testing.T) {
 	))
 	txn, err := store.Begin()
 	require.NoError(t, err)
-	require.NoError(t, meta.NewMutator(txn).FinishBootstrap(int64(version234)))
-	revertVersionAndVariables(t, se, version234)
+	require.NoError(t, meta.NewMutator(txn).FinishBootstrap(int64(version235)))
+	revertVersionAndVariables(t, se, version235)
 	require.NoError(t, txn.Commit(ctx))
 	unsetStoreBootstrapped(store.UUID())
 	dom.Close()
