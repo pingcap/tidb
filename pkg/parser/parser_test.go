@@ -9036,6 +9036,29 @@ func TestTableAffinityPolicy(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
+		name      string
+		tableName string
+		policy    string
+		plainSQL  string
+	}{
+		{"special comment identifier", "*/", "fixed", "ALTER TABLE `*/` AFFINITY_POLICY = 'fixed'"},
+		{"special comment value", "t", "*/", "ALTER TABLE `t` AFFINITY_POLICY = '*/'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := &ast.AlterTableStmt{
+				Table: &ast.TableName{Name: ast.NewCIStr(tc.tableName)},
+				Specs: []*ast.AlterTableSpec{{Tp: ast.AlterTableAffinityPolicy, AffinityPolicy: tc.policy}},
+			}
+			var sql strings.Builder
+			require.ErrorContains(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags|RestoreTiDBSpecialComment, &sql)), "comment terminator")
+			require.Empty(t, sql.String())
+
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags, &sql)))
+			require.Equal(t, tc.plainSQL, sql.String())
+		})
+	}
+
+	for _, tc := range []struct {
 		name        string
 		mode        mysql.SQLMode
 		escapeFlag  RestoreFlags

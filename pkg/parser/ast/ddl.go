@@ -4996,8 +4996,19 @@ func (n *AlterTableStmt) Restore(ctx *format.RestoreCtx) error {
 	if ctx.Flags.HasTiDBSpecialCommentFlag() && len(n.Specs) > 0 {
 		switch n.Specs[len(n.Specs)-1].Tp {
 		case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
+			var body strings.Builder
+			bodyCtx := *ctx
+			bodyCtx.In = &body
+			if err := n.restore(&bodyCtx); err != nil {
+				return err
+			}
+			// A server skipping the comment stops at the first closing delimiter.
+			if strings.Contains(body.String(), "*/") {
+				return errors.New("cannot restore ALTER TABLE AFFINITY_POLICY as a TiDB special comment: statement contains a comment terminator")
+			}
 			return ctx.WriteWithSpecialComments(tidb.FeatureIDAffinityPolicy, func() error {
-				return n.restore(ctx)
+				ctx.WritePlain(body.String())
+				return nil
 			})
 		}
 	}
