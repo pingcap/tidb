@@ -1240,18 +1240,11 @@ fn lock_error(error: crate::TikvTransactionError) -> tidb_txnkv::transaction::Pe
             }
         }
         // Go `ToTiDBErr`: retain the killer signal and the statement boundary.
-        if let tikv_client::Error::QueryInterruptedWithSignal(interrupted) = unwrapped(error) {
-            use tidb_txnkv::StorageDriverError;
-            let mapped = match interrupted.signal {
-                1 => Some(StorageDriverError::QueryInterrupted),
-                2 => Some(StorageDriverError::MaxExecutionTimeExceeded),
-                3 => Some(StorageDriverError::QueryMemoryExceeded),
-                4 => Some(StorageDriverError::ServerMemoryExceeded),
-                5 => Some(StorageDriverError::RunawayQueryExceeded),
-                _ => None,
-            };
-            if let Some(mapped) = mapped {
-                return tidb_txnkv::transaction::PessimisticLockFailure::Interrupted(mapped);
+        if matches!(unwrapped(error), tikv_client::Error::QueryInterruptedWithSignal(_)) {
+            if let tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) =
+                tidb_store_driver_error::driver_error::to_tidb_err(error)
+            {
+                return tidb_txnkv::transaction::PessimisticLockFailure::Interrupted(converted);
             }
         }
         if let tikv_client::Error::Deadlock(deadlock) = unwrapped(error) {
@@ -1290,16 +1283,12 @@ mod tests {
         ] {
             let error =
                 TikvTxn::<tikv_client::PdRpcClient>::client_read_error(error.into());
-            let OptimisticCoordinatorError::SnapshotBackoff { terminal, detail } = error else {
-                panic!("native backoff was flattened: {error:?}");
-            };
-            let sql = tidb_store_driver_error::driver_error::to_tidb_driver_error(&tidb_txnkv::StorageDriverError::from_backoff(
-                terminal, &detail,
-            ));
-            let tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(sql) = sql else {
-                panic!("expected a TiDB error, got {sql:?}");
-            };
-            assert_eq!(sql.code().value(), expected_code);
+            assert!(
+                matches!(error, OptimisticCoordinatorError::SnapshotBackoff { .. }),
+                "native backoff was flattened: {error:?}"
+            );
+            let sql = tidb_store_driver_error::coordinator::coordinator_sql_error(error);
+            assert_eq!(sql.code, expected_code);
         }
     }
 

@@ -30,7 +30,6 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::StorageDriverError;
 
 /// client-go's `ErrPDServerTimeout` text for a txn safe point too old to
 /// prove anything.
@@ -85,49 +84,24 @@ fn get_time_from_ts_string(ts: u64) -> String {
 }
 
 impl VisibilityError {
-    /// Classifies this failure into the storage-driver tier that carries it to
-    /// SQL, mirroring `pkg/store/driver/error/error.go`.
-    ///
-    /// The times client-go stores in `ErrTxnAbortedByGC` are
-    /// `oracle.GetTimeFromTS` of the two timestamps, so they are derived from
-    /// the timestamps here, in the process's local zone as Go renders them.
+    /// The client-go error `KVStore.CheckVisibility` returns for this
+    /// failure: `ErrTxnAbortedByGC` (its times `oracle.GetTimeFromTS` of the
+    /// two timestamps) or `ErrPDServerTimeout`.
     #[must_use]
-    pub fn into_storage_driver_error(self) -> StorageDriverError {
+    pub fn into_client_error(self) -> tikv_client::Error {
         match self {
-            Self::StaleGcStateCache => StorageDriverError::PdServerTimeout {
-                message: STALE_GC_STATE_CACHE_MESSAGE.to_owned(),
-            },
+            Self::StaleGcStateCache => tikv_client::Error::PdServerTimeout(
+                tikv_client::error::new_pd_server_timeout(STALE_GC_STATE_CACHE_MESSAGE),
+            ),
             Self::TxnAbortedByGc {
                 txn_start_ts,
                 txn_safe_point,
-            } => StorageDriverError::TxnAbortedByGc {
-                txn_start_ts,
-                txn_start_ts_time: get_time_from_ts_string(txn_start_ts),
-                txn_safe_point,
-                txn_safe_point_time: get_time_from_ts_string(txn_safe_point),
-            },
-        }
-    }
-
-    /// As [`Self::into_storage_driver_error`], with wall-clock renderings of
-    /// the two timestamps supplied by the caller's oracle.
-    #[must_use]
-    pub fn into_storage_driver_error_with_times(
-        self,
-        txn_start_ts_time: String,
-        txn_safe_point_time: String,
-    ) -> StorageDriverError {
-        match self {
-            Self::StaleGcStateCache => self.into_storage_driver_error(),
-            Self::TxnAbortedByGc {
-                txn_start_ts,
-                txn_safe_point,
-            } => StorageDriverError::TxnAbortedByGc {
-                txn_start_ts,
-                txn_start_ts_time,
-                txn_safe_point,
-                txn_safe_point_time,
-            },
+            } => tikv_client::Error::TransactionAbortedByGc(tikv_client::error::TransactionAbortedByGcError {
+                transaction_start_timestamp: txn_start_ts,
+                transaction_start_time: tikv_client::oracle::get_time_from_ts(txn_start_ts),
+                transaction_safe_point: txn_safe_point,
+                transaction_safe_point_time: tikv_client::oracle::get_time_from_ts(txn_safe_point),
+            }),
         }
     }
 }
@@ -182,26 +156,33 @@ mod tests {
         );
     }
 
+    /// The two failures are client-go's two `CheckVisibility` errors, and
+    /// the client error renders as `VisibilityError` does.
     #[test]
-    fn visibility_failures_classify_into_distinct_driver_tiers() {
+    fn visibility_failures_are_client_gos_errors() {
+        assert!(matches!(
+            VisibilityError::StaleGcStateCache.into_client_error(),
+            tikv_client::Error::PdServerTimeout(timeout)
+                if timeout.message == "start timestamp may fall behind safe point"
+        ));
+        let aborted = VisibilityError::TxnAbortedByGc {
+            txn_start_ts: 99 << 18,
+            txn_safe_point: 100 << 18,
+        };
+        let tikv_client::Error::TransactionAbortedByGc(error) = aborted.clone().into_client_error() else {
+            panic!("txn aborted by GC");
+        };
+        assert_eq!(error.transaction_start_timestamp, 99 << 18);
+        assert_eq!(error.transaction_safe_point, 100 << 18);
         assert_eq!(
-            VisibilityError::StaleGcStateCache.into_storage_driver_error(),
-            StorageDriverError::PdServerTimeout {
-                message: "start timestamp may fall behind safe point".to_owned()
-            }
-        );
-        assert_eq!(
-            VisibilityError::TxnAbortedByGc {
-                txn_start_ts: 99,
-                txn_safe_point: 100,
-            }
-            .into_storage_driver_error_with_times("t1".to_owned(), "t2".to_owned()),
-            StorageDriverError::TxnAbortedByGc {
-                txn_start_ts: 99,
-                txn_start_ts_time: "t1".to_owned(),
-                txn_safe_point: 100,
-                txn_safe_point_time: "t2".to_owned(),
-            }
+            tidb_go_time_layout::go_unix_milli_string(
+                error
+                    .transaction_start_time
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+            ),
+            get_time_from_ts_string(99 << 18)
         );
     }
 

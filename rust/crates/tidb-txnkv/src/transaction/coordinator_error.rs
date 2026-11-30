@@ -74,9 +74,10 @@ impl fmt::Display for OptimisticCoordinatorError {
             Self::SnapshotGet(error) => write!(formatter, "snapshot Get failed: {error}"),
             // client-go's backoffer returns its config's sentinel error when the
             // budget runs out; TiDB's `ToTiDBErr` maps it at the SQL boundary.
-            Self::SnapshotBackoff { terminal, detail } => {
-                crate::StorageDriverError::from_backoff(*terminal, detail).fmt(formatter)
-            }
+            Self::SnapshotBackoff { terminal, detail } => match terminal {
+                tikv_client::retry::RetryTerminal::Static(error) => error.fmt(formatter),
+                tikv_client::retry::RetryTerminal::PdServerTimeout => formatter.write_str(detail),
+            },
             Self::Visibility(error) => error.fmt(formatter),
             Self::GcState(error) => write!(formatter, "txn safe point unavailable: {error}"),
         }

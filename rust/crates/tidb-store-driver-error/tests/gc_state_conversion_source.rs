@@ -18,7 +18,7 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_store_driver_error::driver_error::{to_tidb_driver_error, ConvertedDriverError};
+use tidb_store_driver_error::driver_error::{to_tidb_err, ConvertedDriverError};
 use tidb_txnkv::VisibilityError;
 
 #[test]
@@ -29,9 +29,7 @@ fn the_sql_error_carries_gos_local_times() {
         txn_safe_point: safe_point,
     };
     let expected = error.to_string();
-    let ConvertedDriverError::Terror(converted) =
-        to_tidb_driver_error(&error.into_storage_driver_error())
-    else {
+    let ConvertedDriverError::Terror(converted) = to_tidb_err(&error.into_client_error()) else {
         panic!("a GC-aborted read must use the TiKV error catalog")
     };
     assert_eq!(converted.code().value(), 9006);

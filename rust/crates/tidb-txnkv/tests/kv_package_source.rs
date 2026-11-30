@@ -304,7 +304,13 @@ fn TestBasicFunc() {
         "test"
     ))));
 
-    let region_unavailable = tidb_store_driver_error::driver_error::to_tidb_driver_error(&StorageDriverError::RegionUnavailable);
+    let tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(region_unavailable) =
+        tidb_store_driver_error::driver_error::to_tidb_err(&tikv_client::Error::Static(
+            tikv_client::error::StaticError::RegionUnavailable,
+        ))
+    else {
+        panic!("ErrRegionUnavailable is a TiKV catalog error")
+    };
     assert!(!is_txn_retryable_error(Some(&region_unavailable)));
 }
 

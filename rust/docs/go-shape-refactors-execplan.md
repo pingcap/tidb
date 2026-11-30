@@ -38,6 +38,16 @@ that a Go call site ports as written: callers hold client-go's types
     `TerrorError` of `ClassKV` as Go's kv errors are; R2b-4 `Commit(ctx)`
     returns the Go error; then R2c-R2e; `StorageError`'s text variants carry
     the error value instead of its text last (largest: 641 references).
+  - [x] R2b-2 (2026-11-30) `to_tidb_err` is Go `ToTiDBErr` over any error
+    (client-go's, found along client-rust's `error::chain`, Go's
+    `errors.Is` / `errors.As` walk through native wrappers and transparent
+    variants); `ConvertedDriverError::Passthrough` is Go's `return
+    errors.Trace(err)`. `StorageDriverError` (a duplicate of `tikverr` with
+    invented texts) is gone; `VisibilityError::into_client_error` hands its
+    caller client-go's error; `extract_key_err` is Go `extractKeyErr` over
+    client errors, returning Go's `error`. `ToTiDBErr` had a `SharedLockLost`
+    arm Go's has not (it is `extractKeyErr`'s). The copr client path still
+    converts only exhausted backoffs, as before.
   - [x] R2b step 1 (62cde5b2262): `TikvTransactionDriver` folded into
     `TikvTxn` (`kv_txn` = Go's embedded `*tikv.KVTxn`;
     `TikvTxn::new_tikv_txn` = Go `NewTiKVTxn`).

@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use tidb_terror::TerrorClass;
 use tidb_errno as tidb;
 use tidb_txnkv::transaction::OptimisticCoordinatorError;
-use tidb_txnkv::{StorageDriverError, VisibilityError};
-use tidb_store_driver_error::driver_error::to_tidb_driver_error;
+use tidb_txnkv::VisibilityError;
+use tidb_store_driver_error::driver_error::to_tidb_err;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
 use tikv_client::tikv::{TxnSafePointCache, GC_CPU_TIME_INACCURACY_BOUND, GC_STATE_CACHE_INTERVAL};
 
@@ -48,9 +48,9 @@ fn a_read_below_the_safe_point_reaches_sql_as_its_own_error_code() {
         }
     );
 
-    let driver = violation.clone().into_storage_driver_error();
-    assert!(matches!(driver, StorageDriverError::TxnAbortedByGc { .. }));
-    let ConvertedDriverError::Terror(terror) = to_tidb_driver_error(&driver) else {
+    let driver = violation.clone().into_client_error();
+    assert!(matches!(driver, tikv_client::Error::TransactionAbortedByGc(_)));
+    let ConvertedDriverError::Terror(terror) = to_tidb_err(&driver) else {
         panic!("a GC-aborted read must use the TiKV error catalog")
     };
     assert_eq!(terror.class(), TerrorClass::TiKv);
@@ -86,10 +86,9 @@ fn a_stale_cache_is_a_pd_timeout_not_a_gc_abort() {
             .expect_err("a cache older than the usable window proves nothing"),
     );
     assert_eq!(violation, VisibilityError::StaleGcStateCache);
-    assert_eq!(
-        violation.into_storage_driver_error(),
-        StorageDriverError::PdServerTimeout {
-            message: "start timestamp may fall behind safe point".to_owned()
-        }
-    );
+    assert!(matches!(
+        violation.into_client_error(),
+        tikv_client::Error::PdServerTimeout(timeout)
+            if timeout.message == "start timestamp may fall behind safe point"
+    ));
 }

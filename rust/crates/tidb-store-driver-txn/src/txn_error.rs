@@ -30,7 +30,7 @@ use tidb_txnkv::{CommonHandle, Handle, IntHandle};
 
 use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
 use tidb_txnkv::driver::transaction_error::{RedactArg, Redaction, WriteConflict, WriteConflictArgs};
-use tidb_txnkv::{StorageDriverError, TXN_RETRYABLE_MARK};
+use tidb_txnkv::TXN_RETRYABLE_MARK;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
 
 /// Retryable transaction failure exposed by the TiDB KV driver boundary.
@@ -190,40 +190,52 @@ pub fn new_write_conflict_args(conflict: &WriteConflict, redaction: Redaction) -
     }
 }
 
-/// Go `extractKeyErr`'s answer: a transaction error with its keys decoded,
-/// or what `ToTiDBErr` makes of anything else.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ExtractedKeyError {
-    /// A write conflict or retryable error, keys decoded.
-    Transaction(TransactionError),
-    /// Every other storage error, through `ToTiDBErr`.
-    Driver(ConvertedDriverError),
-}
-
-impl fmt::Display for ExtractedKeyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transaction(error) => error.fmt(formatter),
-            Self::Driver(error) => error.fmt(formatter),
-        }
+/// Go `newWriteConflictError`'s fields of TiKV's `WriteConflict`, its
+/// reason by name.
+#[must_use]
+pub fn write_conflict_from_proto(conflict: &tikv_client::proto::kvrpcpb::WriteConflict) -> WriteConflict {
+    let reason = tikv_client::proto::kvrpcpb::write_conflict::Reason::try_from(conflict.reason)
+        .map_or_else(|_| conflict.reason.to_string(), |reason| reason.as_str_name().to_owned());
+    WriteConflict {
+        start_ts: conflict.start_ts,
+        conflict_ts: conflict.conflict_ts,
+        conflict_commit_ts: conflict.conflict_commit_ts,
+        key: conflict.key.clone(),
+        primary: conflict.primary.clone(),
+        reason,
     }
 }
 
-/// Go `extractKeyErr`.
+/// Go `extractKeyErr`, keys redacted as the process's redaction mode says.
 #[must_use]
-pub fn extract_key_err(error: &StorageDriverError) -> ExtractedKeyError {
-    match error {
-        StorageDriverError::WriteConflict {
-            conflict: Some(conflict),
+pub fn extract_key_err(error: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error + Send + Sync> {
+    extract_key_err_with_redaction(error, Redaction::current())
+}
+
+/// [`extract_key_err`] under `redaction`.
+#[must_use]
+pub fn extract_key_err_with_redaction(
+    error: Box<dyn std::error::Error + Send + Sync>,
+    redaction: Redaction,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    let source: &(dyn std::error::Error + 'static) = error.as_ref();
+    if let Some(conflict) = tikv_client::error::chain(source)
+        .find_map(|e| e.downcast_ref::<tikv_client::error::WriteConflictError>())
+    {
+        return Box::new(TransactionError::WriteConflict {
+            conflict: Some(write_conflict_from_proto(&conflict.conflict)),
             redaction,
-        } => ExtractedKeyError::Transaction(TransactionError::WriteConflict {
-            conflict: Some(conflict.clone()),
-            redaction: *redaction,
-        }),
-        StorageDriverError::Retryable { message } => {
-            ExtractedKeyError::Transaction(TransactionError::Retryable(message.clone()))
-        }
-        other => ExtractedKeyError::Driver(tidb_store_driver_error::driver_error::to_tidb_driver_error(other)),
+        });
+    }
+    if let Some(retryable) = tikv_client::error::chain(source)
+        .find_map(|e| e.downcast_ref::<tikv_client::error::RetryableError>())
+    {
+        return Box::new(TransactionError::Retryable(retryable.message.clone()));
+    }
+    match tidb_store_driver_error::driver_error::to_tidb_err(source) {
+        ConvertedDriverError::Kv(converted) => Box::new(converted),
+        ConvertedDriverError::Terror(converted) => Box::new(converted),
+        ConvertedDriverError::Passthrough => error,
     }
 }
 

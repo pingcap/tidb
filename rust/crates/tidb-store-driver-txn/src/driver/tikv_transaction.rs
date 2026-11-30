@@ -488,19 +488,9 @@ pub(crate) fn classify_cause(error: &TikvTransactionError) -> tidb_txnkv::transa
 fn write_conflict_args(
     conflict: &tikv_client::proto::kvrpcpb::WriteConflict,
 ) -> tidb_txnkv::driver::transaction_error::WriteConflictArgs {
-    use tidb_txnkv::driver::transaction_error::{Redaction, WriteConflict};
-    use crate::txn_error::new_write_conflict_args;
-    let reason = tikv_client::proto::kvrpcpb::write_conflict::Reason::try_from(conflict.reason)
-        .map_or_else(|_| conflict.reason.to_string(), |reason| reason.as_str_name().to_owned());
-    new_write_conflict_args(
-        &WriteConflict {
-            start_ts: conflict.start_ts,
-            conflict_ts: conflict.conflict_ts,
-            conflict_commit_ts: conflict.conflict_commit_ts,
-            key: conflict.key.clone(),
-            primary: conflict.primary.clone(),
-            reason,
-        },
+    use tidb_txnkv::driver::transaction_error::Redaction;
+    crate::txn_error::new_write_conflict_args(
+        &crate::txn_error::write_conflict_from_proto(conflict),
         Redaction::current(),
     )
 }

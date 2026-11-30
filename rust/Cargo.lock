@@ -11388,6 +11388,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-errno",
  "tidb-exeerrors",
+ "tidb-go-time-layout",
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-mysql",

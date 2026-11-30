@@ -34,8 +34,7 @@ use tidb_terror::ERR_RESULT_UNDETERMINED;
 use tidb_kv::cluster_storage::DuplicateKeyHint;
 use tidb_txnkv::driver::transaction_error::WriteConflictArgs;
 use tidb_txnkv::transaction::{OptimisticCommitOutcome, PessimisticLockFailure, TransactionCause};
-use tidb_txnkv::StorageDriverError;
-use crate::driver_error::to_tidb_driver_error;
+use crate::driver_error::to_tidb_err;
 use crate::driver_error::ConvertedDriverError;
 
 /// Go `errno.ErrLockWaitTimeout`.
@@ -182,13 +181,9 @@ pub fn lock_failure_to_sql_error(failure: &PessimisticLockFailure) -> LockSqlErr
                 &tidb_txnkv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.gen_with_stack_by_args(&[]),
             ))
         }
+        // Go `ToTiDBErr` of the killer's signal, converted where it was raised.
         PessimisticLockFailure::Interrupted(error) => {
-            match crate::driver_error::to_tidb_driver_error(error) {
-                crate::driver_error::ConvertedDriverError::Terror(error) => {
-                    LockSqlError::from(tidb_terror::MysqlError::from_terror(&error))
-                }
-                error => LockSqlError::from(tidb_terror::MysqlError::unknown(error.to_string())),
-            }
+            LockSqlError::from(tidb_terror::MysqlError::from_terror(error))
         }
         // Go retries or aborts the statement; only a commit's conflict is
         // rewritten with table names, so the arguments stop here.
@@ -360,13 +355,8 @@ pub fn duplicate_cause(cause: &TransactionCause) -> bool {
 }
 
 fn shared_lock_lost_to_sql_error(start_ts: u64, key: &str) -> LockSqlError {
-    let source = StorageDriverError::SharedLockLost {
-        start_ts,
-        key: key.to_owned(),
-    };
-    let ConvertedDriverError::Kv(error) = to_tidb_driver_error(&source) else {
-        unreachable!("shared lock loss has a registered KV error identity")
-    };
+    // Go `extractKeyErr`'s `ErrSharedLockLost`.
+    let error = tidb_txnkv::gen_shared_lock_lost_err(start_ts, key);
     LockSqlError {
         code: error.mysql_code().as_u16(),
         state: DEFAULT_SQL_STATE,
@@ -376,18 +366,26 @@ fn shared_lock_lost_to_sql_error(start_ts: u64, key: &str) -> LockSqlError {
     }
 }
 
+/// Go `bo.Backoff` exhausted: the class's sentinel (client-go
+/// `longestSleepCfg.err`), through `ToTiDBErr`; one `ToTiDBErr` does not
+/// convert stands as it is.
 fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTerminal, detail: &str) -> LockSqlError {
-    let source = StorageDriverError::from_backoff(terminal, detail);
-    match to_tidb_driver_error(&source) {
+    use tikv_client::retry::RetryTerminal;
+    let sentinel = match terminal {
+        RetryTerminal::Static(error) => tikv_client::Error::Static(error),
+        RetryTerminal::PdServerTimeout => {
+            tikv_client::Error::PdServerTimeout(tikv_client::error::new_pd_server_timeout(detail))
+        }
+    };
+    match to_tidb_err(&sentinel) {
         ConvertedDriverError::Terror(converted) => {
             LockSqlError::from(tidb_terror::MysqlError::from_terror(&converted))
         }
-        ConvertedDriverError::Passthrough(source) => {
-            LockSqlError::from(tidb_terror::MysqlError::unknown(source.to_string()))
+        ConvertedDriverError::Kv(error) => {
+            LockSqlError::from(tidb_terror::MysqlError::unknown(error.to_string()))
         }
-        ConvertedDriverError::Kv(_) => {
-            unreachable!("backoff source table has no kv or transaction conversion rows")
-        }
+        // Go returns the sentinel itself.
+        ConvertedDriverError::Passthrough => LockSqlError::from(tidb_terror::MysqlError::unknown(sentinel.to_string())),
     }
 }
 
@@ -643,10 +641,12 @@ mod tests {
                 Some(ERR_REGION_UNAVAILABLE),
                 None,
             ),
+            // Go `ToTiDBErr` of the class's sentinel; client-go never names
+            // this class the longest sleep (its budget is excluded).
             (
                 tikv_client::retry::BO_TIKV_SERVER_BUSY,
+                Some(errcode::ErrTiKVServerBusy),
                 None,
-                Some("tikvServerBusy backoffer exhausted"),
             ),
             (
                 tikv_client::retry::BO_TIKV_DISK_FULL,
@@ -733,12 +733,12 @@ mod tests {
             tikv_client::retry::RetryError::Exhausted { terminal: None, .. }
         ));
 
-        let error = transaction_cause_to_sql_error(&TransactionCause::BackoffExhausted {
-            terminal: busy.terminal_error,
-            detail: "server is busy".to_owned(),
-        });
-        assert_eq!(error.code, 1105);
-        assert_eq!(error.message, "server is busy");
+        // So the backoff's error stands: `ToTiDBErr` passes it through.
+        let client: tikv_client::Error = exhausted.into();
+        assert_eq!(
+            crate::driver_error::to_tidb_err(&client),
+            crate::driver_error::ConvertedDriverError::Passthrough
+        );
     }
 
     #[test]

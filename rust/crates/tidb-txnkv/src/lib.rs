@@ -30,7 +30,6 @@ mod client;
 pub mod tikv_errors;
 mod counter;
 pub mod driver;
-mod driver_error;
 mod error;
 mod farmhash;
 mod fault_injection;
@@ -148,7 +147,6 @@ pub use option::{
     INTERNAL_TXN_MVIEW_MAINTENANCE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING, trace_context, with_internal_source_type,
     TraceContextKey,
 };
-pub use driver_error::StorageDriverError;
 pub use resource_group::{
     set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };

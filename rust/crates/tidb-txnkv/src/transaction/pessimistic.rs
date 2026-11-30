@@ -65,7 +65,7 @@ pub enum PessimisticLockFailure {
         key: Vec<u8>,
     },
     /// Go `ToTiDBErr`: a SQL killer signal fails this statement.
-    Interrupted(crate::StorageDriverError),
+    Interrupted(tidb_terror::TerrorError),
     /// Anything that ends the transaction rather than the statement.
     Transaction(TransactionCause),
 }

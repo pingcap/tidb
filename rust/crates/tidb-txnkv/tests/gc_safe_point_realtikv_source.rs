@@ -30,7 +30,7 @@
 //! path a real overtaken read would take.
 
 use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::{StorageDriverError, VisibilityError};
+use tidb_txnkv::VisibilityError;
 use tikv_client::PdClient as _;
 
 #[test]
@@ -80,7 +80,7 @@ fn a_start_ts_below_the_clusters_txn_safe_point_is_classified_not_hung() {
         }
     );
     assert!(matches!(
-        error.into_storage_driver_error(),
-        StorageDriverError::TxnAbortedByGc { .. }
+        error.into_client_error(),
+        tikv_client::Error::TransactionAbortedByGc(_)
     ));
 }

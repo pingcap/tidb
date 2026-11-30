@@ -129,35 +129,31 @@ impl From<NativeCopError> for QueryResponseError {
             }
             // Go `ToTiDBErr`: an exhausted backoff is its class's storage error.
             NativeCopError::Client(error) => {
-                match tidb_store_driver_error::backoff::client_backoff_terminal(&error) {
-                    Some(kind) => {
-                        let source =
-                            tidb_txnkv::StorageDriverError::from_backoff(kind, &error.to_string());
-                        match tidb_store_driver_error::driver_error::to_tidb_driver_error(&source) {
-                            tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
-                                code: u16::try_from(converted.code().value())
-                                    .expect("registered storage error fits the MySQL protocol"),
-                                // The client reads Go's `terror.ToSQLError`
-                                // message (`GetMsg()`), not `Error()`'s
-                                // `[class:code]` form.
-                                message: converted.message().to_owned(),
-                            },
-                            other => Self::Source(other.to_string()),
-                        }
-                    }
-                    None => Self::Source(error.to_string()),
+                let converted = tidb_store_driver_error::backoff::client_backoff_terminal(&error)
+                    .map(|_| tidb_store_driver_error::driver_error::to_tidb_err(&error));
+                match converted {
+                    Some(tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted)) => Self::Sql {
+                        code: u16::try_from(converted.code().value())
+                            .expect("registered storage error fits the MySQL protocol"),
+                        // The client reads Go's `terror.ToSQLError`
+                        // message (`GetMsg()`), not `Error()`'s
+                        // `[class:code]` form.
+                        message: converted.message().to_owned(),
+                    },
+                    _ => Self::Source(error.to_string()),
                 }
             }
             // Go `kvStore.CheckVisibility` -> `ToTiDBErr`: `ErrTxnAbortedByGC`
             // (9006) or `ErrPDServerTimeout`.
             NativeCopError::Visibility(error) => {
-                match tidb_store_driver_error::driver_error::to_tidb_driver_error(&error.into_storage_driver_error()) {
+                let error = error.into_client_error();
+                match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
                     tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
                         code: u16::try_from(converted.code().value())
                             .expect("registered storage error fits the MySQL protocol"),
                         message: converted.message().to_owned(),
                     },
-                    other => Self::Source(other.to_string()),
+                    _ => Self::Source(error.to_string()),
                 }
             }
             NativeCopError::Terror(error) => Self::Sql {

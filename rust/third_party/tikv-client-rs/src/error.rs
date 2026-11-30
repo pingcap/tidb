@@ -558,21 +558,64 @@ fn any_native_error(
     }
 }
 
-fn error_chain<'a>(error: &'a (dyn StdError + 'static)) -> ErrorChain<'a> {
-    ErrorChain(Some(error))
-}
-
-struct ErrorChain<'a>(Option<&'a (dyn StdError + 'static)>);
-
-impl<'a> Iterator for ErrorChain<'a> {
-    type Item = &'a (dyn StdError + 'static);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let current = self.0.take()?;
-        self.0 = current.source();
+/// Go `errors.Is` / `errors.As`'s walk: the error, then each error it wraps,
+/// through `source()` and through the native wrappers whose cause Go's
+/// `Unwrap` reaches (`ErrConn`, an undetermined result's cause, a
+/// pessimistic-lock failure's inner error).
+pub fn chain<'a>(
+    error: &'a (dyn StdError + 'static),
+) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
+    let mut next = Some(error);
+    std::iter::from_fn(move || {
+        let current = next?;
+        next = match current.downcast_ref::<crate::Error>() {
+            Some(
+                crate::Error::Connection { source, .. }
+                | crate::Error::UndeterminedError(source)
+                | crate::Error::ApiCodecDecode(source),
+            ) => Some(source.as_ref() as &(dyn StdError + 'static)),
+            Some(crate::Error::PessimisticLockError { inner, .. }) => {
+                Some(inner.as_ref() as &(dyn StdError + 'static))
+            }
+            // A transparent variant's `source()` is its inner error's source;
+            // Go's `errors.As` finds the inner error itself.
+            Some(error) => transparent_inner(error).or_else(|| current.source()),
+            None => current.source(),
+        };
         Some(current)
-    }
+    })
 }
+
+/// The typed client-go error a transparent [`crate::Error`] variant holds.
+fn transparent_inner(error: &crate::Error) -> Option<&(dyn StdError + 'static)> {
+    use crate::Error as E;
+    Some(match error {
+        E::Static(inner) => inner,
+        E::TransactionAbortedByGc(inner) => inner,
+        E::PdServerTimeout(inner) => inner,
+        E::Oracle(inner) => inner.as_ref(),
+        E::WriteConflictInLatch(inner) => inner,
+        E::WriteConflict(inner) => inner,
+        E::LockUpgradeConflict(inner) => inner,
+        E::SharedLockLost(inner) => inner,
+        E::KeyExists(inner) => inner,
+        E::RetryableKey(inner) => inner,
+        E::AssertionFailed(inner) => inner,
+        E::QueryInterruptedWithSignal(inner) => inner,
+        E::LockOnlyIfExistsNoReturnValue(inner) => inner,
+        E::LockOnlyIfExistsNoPrimaryKey(inner) => inner,
+        E::Deadlock(inner) => inner,
+        E::TokenLimit(inner) => inner,
+        _ => return None,
+    })
+}
+
+fn error_chain<'a>(
+    error: &'a (dyn StdError + 'static),
+) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
+    chain(error)
+}
+
 
 /// Log an error when one is present.
 pub fn log(error: Option<&(dyn StdError + 'static)>) {
