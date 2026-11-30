@@ -527,7 +527,7 @@ impl HintContext<'_> {
             name,
             HintKind::Tables {
                 qb_name: hint_qb_name,
-                tables: vec![first],
+                tables: vec![first].into(),
             },
         ))
     }

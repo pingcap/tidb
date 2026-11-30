@@ -96,23 +96,9 @@ pub fn get_global_index_v_1_supported() -> bool {
 /// Go `GenUniqueChangingIndexName`: generates the first unused temporary
 /// changing-index name, comparing the candidate case-insensitively.
 pub fn gen_unique_changing_index_name(table: &TableInfo, index: &IndexInfo) -> String {
-    let used: std::collections::HashSet<String> = table
-        .indices
-        .iter_deref()
-        .map(|candidate| candidate.read().name.lowercase().to_owned())
-        .collect();
-    let mut suffix = 0_u64;
-    loop {
-        let candidate = format!(
-            "{CHANGING_INDEX_PREFIX}{}_{}",
-            index.name.original(),
-            suffix
-        );
-        if !used.contains(tidb_mysql::to_lowercase(&candidate).as_str()) {
-            return candidate;
-        }
-        suffix += 1;
-    }
+    crate::column::unique_changing_name(CHANGING_INDEX_PREFIX, &index.name, &table.indices, |idx| {
+        &idx.name
+    })
 }
 
 /// Full-text-parser-type values (Go `FullTextParserType`, a string).

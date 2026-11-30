@@ -1373,6 +1373,18 @@ fn source_range_partial_json_and_filter_boundaries() {
     assert_eq!(ranges.last().unwrap().1.len(), 19);
     assert!(std::panic::catch_unwind(|| split_range_int64_max(0)).is_err());
 
+    // The null marker wins over an earlier empty array. Searching resumes
+    // at the winning marker, so the required field before it is missed.
+    let required = [MustLoadFilterAttr {
+        attr: b"target",
+        load_if_missing: true,
+    }];
+    let check = |json: &[u8]| {
+        tidb_meta::transaction::table_info_must_load_with_filters(json, true, &required)
+    };
+    assert!(check(br#""fk_info":[] target "fk_info":null"#));
+    assert!(!check(br#""fk_info":[{}] "fk_info":[] target"#));
+
     let compact = br#"{"id":7,"name":{"O":"t","L":"t"}} trailing garbage"#;
     let table = fast_unmarshal_table_name_info(compact).unwrap();
     assert_eq!(table.id, 7);

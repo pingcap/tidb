@@ -17,9 +17,13 @@ intest = ["tidb-memory/intest"]
 jemalloc = ["tidb-memory/jemalloc"]
 
 [dependencies]
+itoa = "1"
+memchr = "2"
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-texttree = { path = "../tidb-texttree" }
 base64.workspace = true
+base64-simd = "0.8"
 prost.workspace = true
 snap.workspace = true
 tidb-proto = { path = "../tidb-proto" }

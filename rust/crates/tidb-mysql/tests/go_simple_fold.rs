@@ -20,7 +20,7 @@ use tidb_jemalloc as _;
 
 use std::borrow::Cow;
 
-use tidb_mysql::{equal_fold, lowercase_equal, simple_fold, to_lowercase_cow, to_uppercase_cow};
+use tidb_mysql::{equal_fold, equal_fold_key, lowercase_equal, simple_fold, to_lowercase_cow, to_uppercase_cow};
 
 /// The string a Go string holding `bytes` is carried in: valid UTF-8 as is,
 /// each other byte `b` as the raw-byte escape `U+10FF00 + b`.
@@ -79,6 +79,7 @@ fn equal_fold_and_lowercase_equal_match_go() {
             fold,
             "EqualFold({right:?}, {left:?})"
         );
+        assert_eq!(equal_fold_key(&left) == equal_fold_key(&right), fold);
         assert_eq!(
             lowercase_equal(&left, &right),
             lower,
@@ -88,11 +89,25 @@ fn equal_fold_and_lowercase_equal_match_go() {
 }
 
 #[test]
+fn identifier_comparisons_resume_ascii_after_unicode() {
+    for len in [31, 32, 63, 64, 65, 127, 128, 129] {
+        let lower = format!("表{}σ", "x".repeat(len));
+        let upper = format!("表{}Σ", "X".repeat(len));
+        assert!(equal_fold(&lower, &upper));
+        assert!(lowercase_equal(&lower, &upper));
+        assert_eq!(equal_fold_key(&lower), equal_fold_key(&upper));
+        assert!(!equal_fold(&lower, &format!("{upper}x")));
+        assert!(!equal_fold(&lower, &upper.replacen('X', "Y", 1)));
+    }
+}
+
+#[test]
 fn identifier_comparisons_decode_escaped_utf8_before_casing() {
     // The scanner can also carry each non-ASCII byte as an escape, even
     // when the bytes form valid UTF-8. C3 89 is É and E2 82 is truncated.
     let escaped = "\u{10ffc3}\u{10ff89}\u{10ffe2}\u{10ff82}";
     assert!(equal_fold(escaped, "é��"));
+    assert_eq!(equal_fold_key(escaped), equal_fold_key("é��"));
     assert!(lowercase_equal(escaped, "é��"));
     assert!(!equal_fold(escaped, "é�"));
     assert!(!lowercase_equal(escaped, "é�"));
@@ -125,4 +140,22 @@ fn simple_fold_walks_go_orbits() {
     assert_eq!(simple_fold('\u{390}'), '\u{1fd3}');
     assert_eq!(simple_fold('\u{1fd3}'), '\u{390}');
     assert!(equal_fold("\u{390}", "\u{1fd3}"));
+}
+
+#[test]
+fn maps_two_byte_runs_across_encoding_width_changes() {
+    let run = "Σ".repeat(12);
+    let lower = "σ".repeat(12);
+    for (tail, mapped) in [
+        ("İA", "ia"),
+        ("中A", "中a"),
+        ("𐐀", "𐐨"),
+        ("\u{10ffff}", "�"),
+    ] {
+        assert_eq!(
+            to_lowercase_cow(&format!("prefix{run}{tail}")),
+            format!("prefix{lower}{mapped}")
+        );
+    }
+    assert_eq!(to_uppercase_cow(&format!("{lower}ſß")), format!("{run}Sß"));
 }

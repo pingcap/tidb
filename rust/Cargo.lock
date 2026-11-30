@@ -4549,6 +4549,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "smol_str"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
+
+[[package]]
 name = "snap"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4932,6 +4938,8 @@ name = "tidb-arena"
 version = "0.0.0"
 dependencies = [
  "tidb-jemalloc",
+ "yoke",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4940,6 +4948,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "smol_str",
  "tidb-charset",
  "tidb-go-url",
  "tidb-goruntime",
@@ -5107,6 +5116,7 @@ dependencies = [
  "crossbeam-channel",
  "getrandom 0.3.4",
  "hex",
+ "memchr",
  "prost 0.14.4",
  "regex",
  "reqwest 0.13.4",
@@ -5970,6 +5980,7 @@ dependencies = [
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
  "tidb-jemalloc",
+ "version_check",
 ]
 
 [[package]]
@@ -6046,6 +6057,7 @@ dependencies = [
  "tidb-globalconn",
  "tidb-go-net",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-log",
@@ -6268,6 +6280,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
+ "security-framework",
  "serde",
  "serde_json",
  "tidb-config",
@@ -6277,7 +6290,9 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-mysql",
  "tidb-owner",
+ "tidb-stringutil",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -7832,6 +7847,7 @@ name = "tidb-go-strconv"
 version = "0.0.0"
 dependencies = [
  "memchr",
+ "simdutf8",
  "tidb-jemalloc",
  "utf8_iter",
 ]
@@ -7892,6 +7908,7 @@ version = "0.0.0"
 dependencies = [
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
+ "memchr",
  "tidb-jemalloc",
  "tidb-mysql",
 ]
@@ -8206,11 +8223,11 @@ dependencies = [
 name = "tidb-keyspace"
 version = "0.0.0"
 dependencies = [
+ "memchr",
  "tidb-config",
  "tidb-config-deploymode",
  "tidb-config-kerneltype",
- "tidb-dbterror",
- "tidb-errno",
+ "tidb-exeerrors",
  "tidb-jemalloc",
  "tidb-log",
  "tidb-mysql",
@@ -8619,6 +8636,7 @@ name = "tidb-meta"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "memchr",
  "regex",
  "serde",
  "serde_json",
@@ -8735,6 +8753,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "foldhash 0.1.5",
+ "memchr",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -9009,6 +9028,7 @@ dependencies = [
 name = "tidb-parser-types"
 version = "0.0.0"
 dependencies = [
+ "memchr",
  "serde",
  "serde_json",
  "tidb-charset",
@@ -9040,6 +9060,7 @@ dependencies = [
 name = "tidb-password-validation"
 version = "0.0.0"
 dependencies = [
+ "memchr",
  "tidb-datatype",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -9100,8 +9121,12 @@ name = "tidb-plancodec"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "base64-simd",
+ "itoa",
+ "memchr",
  "prost 0.14.4",
  "snap",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-memory",
@@ -10729,6 +10754,7 @@ name = "tidb-set"
 version = "0.0.0"
 dependencies = [
  "foldhash 0.1.5",
+ "hashbrown 0.15.5",
  "tidb-datatype",
  "tidb-goruntime",
  "tidb-hack",
@@ -10781,6 +10807,7 @@ dependencies = [
  "chrono",
  "itoa",
  "memchr",
+ "simdutf8",
  "tidb-goruntime",
  "tidb-jemalloc",
 ]
@@ -11635,6 +11662,7 @@ dependencies = [
 name = "tidb-table-filter"
 version = "0.0.0"
 dependencies = [
+ "hashbrown 0.15.5",
  "regex",
  "serde",
  "serde_json",
@@ -11671,6 +11699,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "prost 0.14.4",
+ "simdutf8",
  "smallvec",
  "tidb-charset",
  "tidb-codec",
@@ -11757,8 +11786,11 @@ dependencies = [
 name = "tidb-terror"
 version = "0.0.0"
 dependencies = [
+ "bytes-utils",
+ "itoa",
  "serde",
  "serde_json",
+ "smallvec",
  "tidb-jemalloc",
  "tidb-mysql",
  "tidb-stacktrace",
@@ -11770,6 +11802,8 @@ dependencies = [
 name = "tidb-terror-identity"
 version = "0.0.0"
 dependencies = [
+ "foldhash 0.1.5",
+ "memchr",
  "tidb-jemalloc",
 ]
 
@@ -12231,6 +12265,7 @@ name = "tidb-unistore-mvcc"
 version = "0.0.0"
 dependencies = [
  "tidb-codec",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-proto",
  "tidb-unistore-lockstore",
@@ -12323,7 +12358,9 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "memchr",
  "serde_json",
+ "simdutf8",
  "tidb-ast",
  "tidb-charset",
  "tidb-config",

@@ -130,7 +130,10 @@ impl Parser {
                 Ok(Hint {
                     name,
                     written_name: None,
-                    kind: HintKind::Tables { qb_name, tables },
+                    kind: HintKind::Tables {
+                        qb_name,
+                        tables: tables.into(),
+                    },
                 })
             }
             "HYPO_INDEX" => {
@@ -157,7 +160,10 @@ impl Parser {
                 Ok(Hint {
                     name,
                     written_name: None,
-                    kind: HintKind::Tables { qb_name, tables },
+                    kind: HintKind::Tables {
+                        qb_name,
+                        tables: tables.into(),
+                    },
                 })
             }
             // `MERGE` is a genuine PARSE/RESTORE asymmetry in real TiDB,
@@ -195,7 +201,10 @@ impl Parser {
                 Ok(Hint {
                     name,
                     written_name: None,
-                    kind: HintKind::Tables { qb_name, tables },
+                    kind: HintKind::Tables {
+                        qb_name,
+                        tables: tables.into(),
+                    },
                 })
             }
             "USE_INDEX"

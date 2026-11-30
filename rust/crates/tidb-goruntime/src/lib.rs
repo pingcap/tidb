@@ -33,4 +33,4 @@ pub mod go_runtime;
 pub mod go_strconv;
 mod go_string;
 
-pub use go_string::{decode_go_utf8_lossy, go_chars, GoChars, GoString, GoStringSource};
+pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, GoChars, GoString, GoStringSource};

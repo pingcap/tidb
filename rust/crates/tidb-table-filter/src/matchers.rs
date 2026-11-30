@@ -21,6 +21,7 @@
 
 use super::{go_simple_lowercase, FilterError};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::sync::Arc;
 use tidb_go_regexp::RegexpPredicate;
@@ -78,6 +79,36 @@ impl Matcher {
         }
     }
 
+    /// Column filters have already applied Go's strings.ToLower. Regex-style
+    /// globs additionally need simple folding, shared across rules for a name.
+    pub(super) fn match_lowercase_column<'a>(
+        &self,
+        name: &'a str,
+        folded: &OnceCell<Cow<'a, str>>,
+    ) -> bool {
+        match self {
+            Matcher::Str(s) => super::same_name(s, name),
+            Matcher::Glob(glob) if glob.folded => {
+                // Folding chooses the smallest rune in each orbit (lowercase for
+                // ASCII), so it cannot widen the UTF-8 spelling of this name.
+                if let GlobParts::Stars { prefix_end, suffix_start } = glob.parts {
+                    if name.len() < prefix_end + (glob.pattern.len() - suffix_start) {
+                        return false;
+                    }
+                }
+                let name = folded.get_or_init(|| {
+                    if name.is_ascii() {
+                        Cow::Borrowed(name)
+                    } else {
+                        fold_glob_text(name)
+                    }
+                });
+                glob.matches_text(name)
+            }
+            other => other.match_string(name),
+        }
+    }
+
     pub(crate) fn match_all_strings(&self) -> bool {
         matches!(self, Matcher::True)
     }
@@ -95,23 +126,41 @@ impl Matcher {
 #[derive(Clone)]
 pub(crate) struct SimpleGlob {
     pattern: String,
-    fixed: Option<Box<FixedGlob>>,
+    parts: GlobParts,
     folded: bool,
+}
+
+#[derive(Clone)]
+enum GlobParts {
+    Stars {
+        prefix_end: usize,
+        suffix_start: usize,
+    },
+    Fixed(Box<FixedGlob>),
+}
+
+impl GlobParts {
+    fn stars(pattern: &str) -> Self {
+        Self::Stars {
+            prefix_end: pattern.find('*').unwrap_or(pattern.len()),
+            suffix_start: pattern.rfind('*').map_or(pattern.len(), |i| i + 1),
+        }
+    }
 }
 
 impl SimpleGlob {
     pub(crate) fn new(pattern: &str) -> Option<Self> {
-        let fixed = if pattern
+        let parts = if pattern
             .bytes()
             .all(|byte| byte == b'*' || is_glob_literal(byte))
         {
-            None
+            GlobParts::stars(pattern)
         } else {
-            Some(Box::new(FixedGlob::parse(pattern)?))
+            GlobParts::Fixed(Box::new(FixedGlob::parse(pattern)?))
         };
         Some(Self {
             pattern: pattern.to_owned(),
-            fixed,
+            parts,
             folded: false,
         })
     }
@@ -122,25 +171,32 @@ impl SimpleGlob {
         } else {
             Cow::Borrowed(name)
         };
-        let name = name.as_ref();
-        if let Some(fixed) = &self.fixed {
-            return fixed.matches(&self.pattern, name, self.folded);
-        }
+        self.matches_text(&name)
+    }
 
-        // The literal pieces between stars are disjoint. The earliest match
-        // for each piece leaves the most room for the remaining pieces.
-        let mut pieces = self.pattern.split('*');
-        let prefix = pieces.next().expect("glob has a prefix");
-        let Some(suffix) = pieces.next_back() else {
-            return prefix == name;
+    fn matches_text(&self, name: &str) -> bool {
+        let (prefix_end, suffix_start) = match &self.parts {
+            GlobParts::Fixed(fixed) => return fixed.matches(&self.pattern, name, self.folded),
+            GlobParts::Stars {
+                prefix_end,
+                suffix_start,
+            } => (*prefix_end, *suffix_start),
         };
-        let Some(mut rest) = name
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(suffix))
-        else {
+        let Some(rest) = name.strip_prefix(&self.pattern[..prefix_end]) else {
             return false;
         };
-        for literal in pieces.filter(|piece| !piece.is_empty()) {
+        if prefix_end == self.pattern.len() {
+            return rest.is_empty();
+        }
+        let Some(mut rest) = rest.strip_suffix(&self.pattern[suffix_start..]) else {
+            return false;
+        };
+        if suffix_start == prefix_end + 1 {
+            return true;
+        }
+        // Earliest disjoint interior matches leave the most room for later pieces.
+        let middle = &self.pattern[prefix_end + 1..suffix_start - 1];
+        for literal in middle.split('*').filter(|piece| !piece.is_empty()) {
             let Some((_, after)) = rest.split_once(literal) else {
                 return false;
             };
@@ -152,10 +208,15 @@ impl SimpleGlob {
     fn to_lower(&self) -> Matcher {
         // Folding ASCII literals preserves the stored byte ranges. A fixed
         // pattern with Unicode literals still goes through the regex engine.
-        if self.fixed.is_none() || self.pattern.is_ascii() {
+        if matches!(self.parts, GlobParts::Stars { .. }) || self.pattern.is_ascii() {
+            let pattern = fold_glob_text(&self.pattern).into_owned();
+            let parts = match &self.parts {
+                GlobParts::Stars { .. } => GlobParts::stars(&pattern),
+                other => other.clone(),
+            };
             return Matcher::Glob(Self {
-                pattern: fold_glob_text(&self.pattern).into_owned(),
-                fixed: self.fixed.clone(),
+                pattern,
+                parts,
                 folded: true,
             });
         }

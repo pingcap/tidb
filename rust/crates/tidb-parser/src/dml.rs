@@ -521,7 +521,7 @@ impl Parser {
             self.parse_returning_fields()?
         };
         Ok(InsertStmt {
-            hints,
+            hints: hints.into(),
             priority,
             ignore,
             table,
@@ -702,7 +702,7 @@ impl Parser {
         let returning = self.parse_returning_fields()?;
         Ok(UpdateStmt {
             with: None,
-            hints,
+            hints: hints.into(),
             priority,
             ignore,
             kind,
@@ -797,7 +797,7 @@ impl Parser {
         };
         Ok(DeleteStmt {
             with: None,
-            hints,
+            hints: hints.into(),
             priority,
             quick,
             ignore,

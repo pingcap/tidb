@@ -119,32 +119,60 @@ pub fn unquote(input: &[u8]) -> Result<Vec<u8>, UnquoteError> {
     if input[input.len() - 1] != quote || !matches!(quote, b'\'' | b'"') {
         return Err(UnquoteError);
     }
-    let mut body = &input[1..input.len() - 1];
-    let Some(mut special) = memchr2(b'\\', quote, body) else {
-        return Ok(body.to_vec());
-    };
-    let mut result = Vec::with_capacity(body.len());
-    // A second escape near the first favors the scalar decoder over
-    // repeatedly searching short literal spans.
-    if special < 8
-        && body.get(special + 2..).is_some_and(|tail| {
-            memchr2(b'\\', quote, &tail[..tail.len().min(6)]).is_some()
-        })
-    {
-        while !body.is_empty() {
-            body = append_unquoted_char(body, quote, &mut result)?;
-        }
-        return Ok(result);
+    let body = &input[1..input.len() - 1];
+    if body.is_empty() {
+        return Ok(Vec::new());
     }
+    // Check a short prefix before allocating. Short literals can be copied
+    // immediately, and a leading escape needs no speculative block copy.
+    let (head, tail) = body.split_at(body.len().min(256));
+    if let Some(first) = memchr2(b'\\', quote, head) {
+        if head[first] == quote {
+            return Err(UnquoteError);
+        }
+        let mut result = Vec::with_capacity(body.len());
+        result.extend_from_slice(&head[..first]);
+        return unquote_escaped(&body[first..], quote, result);
+    }
+    if tail.is_empty() {
+        return Ok(head.to_vec());
+    }
+    let mut result = Vec::with_capacity(body.len());
+    result.extend_from_slice(head);
+    for block in tail.chunks(1024) {
+        let start = result.len();
+        let mut special = false;
+        // Fuse the search with the copy into the required owned output.
+        result.extend(block.iter().map(|&byte| {
+            special |= (byte == quote) | (byte == b'\\');
+            byte
+        }));
+        if special {
+            let offset = memchr2(b'\\', quote, block).expect("block contains a quote or escape");
+            let first = start + offset;
+            result.truncate(first);
+            return unquote_escaped(&body[first..], quote, result);
+        }
+    }
+    Ok(result)
+}
+
+fn unquote_escaped(
+    mut body: &[u8],
+    quote: u8,
+    mut result: Vec<u8>,
+) -> Result<Vec<u8>, UnquoteError> {
     loop {
-        result.extend_from_slice(&body[..special]);
-        body = &body[special..];
         body = append_unquoted_char(body, quote, &mut result)?;
+        if body.first().is_some_and(|&b| b == b'\\' || b == quote) {
+            continue;
+        }
         let Some(next) = memchr2(b'\\', quote, body) else {
             result.extend_from_slice(body);
             return Ok(result);
         };
-        special = next;
+        result.extend_from_slice(&body[..next]);
+        body = &body[next..];
     }
 }
 
@@ -533,7 +561,16 @@ pub fn escape(identifier: &[u8], sql_mode: SqlMode) -> Vec<u8> {
 }
 
 /// Formats labels in stable key order as `key=value,key=value`.
+#[must_use]
+#[inline]
 pub fn build_string_from_labels(labels: &HashMap<String, String>) -> String {
+    if labels.is_empty() {
+        return String::new();
+    }
+    format_sorted_labels(labels)
+}
+
+fn format_sorted_labels(labels: &HashMap<String, String>) -> String {
     let mut labels = labels.iter().collect::<Vec<_>>();
     labels.sort_unstable_by_key(|(key, _)| *key);
     let capacity = labels
@@ -583,21 +620,35 @@ pub const fn utf8_len(first: u8) -> usize {
 
 /// Removes `trimmed_chars` valid UTF-8 characters from the front and returns
 /// their byte length.
+#[inline]
 pub fn trim_utf8_string(value: &mut &str, trimmed_chars: i64) -> i64 {
-    let mut removed = 0;
-    let mut remaining = *value;
-    for _ in 0..trimmed_chars {
-        let width = utf8_len(remaining.as_bytes()[0]);
-        remaining = &remaining[width..];
-        removed += width as i64;
+    if trimmed_chars <= 0 {
+        return 0;
     }
-    *value = remaining;
-    removed
+    let count = usize::try_from(trimmed_chars).unwrap_or(usize::MAX);
+    if count >= 16 && value.as_bytes().get(..count).is_some_and(<[u8]>::is_ascii) {
+        *value = &value[count..];
+        return trimmed_chars;
+    }
+    let mut chars = value.chars();
+    let last = chars.nth(count - 1);
+    let removed = value.len() - chars.as_str().len();
+    *value = chars.as_str();
+    last.expect("cannot trim past the end of a string");
+    removed as i64
 }
 
 /// Converts a zero-based UTF-8 byte index to a one-based character position.
+#[inline]
 pub fn convert_pos_in_utf8(value: &str, byte_position: i64) -> i64 {
-    value[..byte_position as usize].chars().count() as i64 + 1
+    let pos = usize::try_from(byte_position).expect("invalid byte position");
+    if let Some(prefix) = value.get(..pos) {
+        return prefix.chars().count() as i64 + 1;
+    }
+    // RuneCountInString counts each byte of an incomplete trailing rune once.
+    let end = value.floor_char_boundary(pos);
+    let truncated = &value.as_bytes()[end..pos];
+    (value[..end].chars().count() + truncated.len()) as i64 + 1
 }
 
 /// Whether a byte is an uppercase ASCII letter.
@@ -897,6 +948,36 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn utf8_positions_count_each_truncated_byte_as_a_rune() {
+        let input = "aé界🙂";
+        let positions: Vec<_> = (0..=input.len())
+            .map(|offset| convert_pos_in_utf8(input, offset as i64))
+            .collect();
+        assert_eq!(positions, [1, 2, 3, 3, 4, 5, 4, 5, 6, 7, 5]);
+    }
+
+    #[test]
+    fn trimming_returns_the_byte_offset_and_remaining_suffix() {
+        let input = "mostly ASCII, then é界🙂".repeat(4);
+        let offsets = input.char_indices().map(|(i, _)| i).chain([input.len()]);
+        for (n, offset) in offsets.enumerate() {
+            let mut rest = input.as_str();
+            assert_eq!(trim_utf8_string(&mut rest, n as i64), offset as i64);
+            assert_eq!(rest, &input[offset..]);
+        }
+    }
+
+    #[test]
+    fn trimming_past_the_end_consumes_the_available_characters() {
+        let mut input = "aé界🙂";
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            trim_utf8_string(&mut input, 5);
+        }))
+        .is_err());
+        assert_eq!(input, "");
+    }
+
     /// Go `json.MarshalIndent(v, "", " ")` (verified against Go 1.26): nested
     /// values, empty containers kept inline, strings untouched.
     #[test]
@@ -926,6 +1007,29 @@ mod tests {
         let escaped = format!("\"\\u003c{text}\\u2028€\\u2029\"");
         assert_eq!(go_json_html_escape(&input), escaped);
         assert_eq!(go_json_marshal(&format!("<{text}\u{2028}€\u{2029}")), escaped);
+    }
+
+    #[test]
+    fn unquote_checks_escapes_at_copy_boundaries() {
+        for quote in [b'\'', b'"'] {
+            for offset in [0, 1, 255, 256, 257, 1279, 1280, 1281, 4351, 4352] {
+                let mut input = vec![quote];
+                input.resize(offset + 1, 0xff);
+                let mut expected = vec![0xff; offset];
+                input.extend_from_slice(&[b'\\', quote, b'\\', b'n', b'\\', b'%', 0]);
+                expected.extend_from_slice(&[quote, b'\n', b'\\', b'%', 0]);
+                input.resize(input.len() + 257, b'a');
+                expected.resize(expected.len() + 257, b'a');
+                input.push(quote);
+                assert_eq!(unquote(&input).unwrap(), expected);
+
+                input[offset + 1] = quote;
+                assert_eq!(unquote(&input), Err(UnquoteError));
+                input.truncate(offset + 1);
+                input.extend_from_slice(&[b'\\', quote]);
+                assert_eq!(unquote(&input), Err(UnquoteError));
+            }
+        }
     }
 
     #[test]

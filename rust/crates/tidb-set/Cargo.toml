@@ -18,6 +18,7 @@ jemalloc = ["tidb-memory/jemalloc"]
 
 [dependencies]
 foldhash.workspace = true
+hashbrown.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-mysql = { path = "../tidb-mysql" }

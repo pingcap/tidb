@@ -59,11 +59,13 @@
 //! `char(5) BINARY` under a `utf8mb4` table stays `char(5)` in
 //! `utf8mb4`/`utf8mb4_bin`. The resolved pair itself is the caller's input.
 
+use std::collections::HashSet;
+
 use tidb_datatype::RuntimeCollator;
 use tidb_ast::{ColumnType, ColumnTypeArg};
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_datatype::{enum_set_display_length_from_lengths, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
-use tidb_charset::get_charset_info;
+use tidb_charset::charset::get_charset_maxlen;
 use tidb_goruntime::GoString;
 
 /// Go `charset.CharsetBin`.
@@ -417,17 +419,21 @@ pub fn check_too_big_field_length_and_try_auto_convert(
     if strict || field_type.code() != FieldTypeCode::Varchar {
         return Ok(None);
     }
-    let charset = field_type.charset_name().to_owned();
-    let info = get_charset_info(&charset)
-        .map_err(|error| ColumnTypeError::new(format!("charset {charset}: {error}")))?;
-    let maximum = MAX_FIELD_VARCHAR_LENGTH / i64::try_from(info.maxlen).unwrap_or(1);
+    let charset = field_type.charset_name();
+    // Go attempts conversion only when IsVarcharTooBigFieldLength returns
+    // ErrTooBigFieldLength. Charset lookup errors do not trigger conversion.
+    let Ok(maxlen) = get_charset_maxlen(charset) else {
+        return Ok(None);
+    };
+    let maximum = MAX_FIELD_VARCHAR_LENGTH / i64::try_from(maxlen).unwrap_or(1);
     let flen = field_type.flen();
     if flen == UNSPECIFIED_LENGTH || flen <= maximum {
         return Ok(None);
     }
+    let charset = charset.to_owned();
     field_type.set_code(FieldTypeCode::Blob);
     adjust_blob_flen(field_type, FieldTypeCode::Blob, flen, &charset)?;
-    let (from, to) = if charset.eq_ignore_ascii_case(BINARY_CHARSET) {
+    let (from, to) = if charset == BINARY_CHARSET {
         ("VARBINARY", "BLOB")
     } else {
         ("VARCHAR", "TEXT")
@@ -449,9 +455,9 @@ fn adjust_blob_flen(
     if code != FieldTypeCode::Blob {
         return Ok(());
     }
-    let info = get_charset_info(charset)
+    let maxlen = get_charset_maxlen(charset)
         .map_err(|error| ColumnTypeError::new(format!("charset {charset}: {error}")))?;
-    let length = flen.saturating_mul(i64::try_from(info.maxlen).unwrap_or(1));
+    let length = flen.wrapping_mul(i64::try_from(maxlen).unwrap_or(1));
     const TINY_BLOB_MAX: i64 = 255;
     const BLOB_MAX: i64 = 65535;
     const MEDIUM_BLOB_MAX: i64 = 16_777_215;
@@ -464,7 +470,7 @@ fn adjust_blob_flen(
     } else if length <= MEDIUM_BLOB_MAX {
         field_type.set_code(FieldTypeCode::MediumBlob);
         field_type.set_flen(MEDIUM_BLOB_MAX);
-    } else {
+    } else if length <= LONG_BLOB_MAX {
         field_type.set_code(FieldTypeCode::LongBlob);
         field_type.set_flen(LONG_BLOB_MAX);
     }
@@ -496,6 +502,49 @@ mod tests {
     use super::{build_field_type, check_column_attributes, process_column_flags};
     use tidb_ast::{ColumnType, ColumnTypeArg};
     use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+
+    #[test]
+    fn enum_constraint_reports_first_member_error_and_checks_charset() {
+        let mut field = FieldType::new(FieldTypeCode::Enum)
+            .with_charset_name("utf8mb4")
+            .with_collation_name("utf8mb4_bin")
+            .with_elems(["duplicate".to_owned(), "duplicate".to_owned(), "a".repeat(256)]);
+        let error = super::check_column_value_constraint(&field).unwrap_err().refusal("c");
+        assert_eq!(error.code, 1291);
+        assert_eq!(error.message, "Column 'c' has duplicated value 'duplicate' in ENUM");
+
+        field.set_charset_name("unknown_member_charset");
+        let error = super::check_column_value_constraint(&field).unwrap_err().refusal("c");
+        assert_eq!(error.code, 1105);
+        assert_eq!(error.message, "Unknown charset unknown_member_charset");
+    }
+
+    #[test]
+    fn varchar_conversion_follows_go_charset_and_blob_limits() {
+        let mut field = FieldType::new(FieldTypeCode::Varchar);
+        field.set_charset_name("unknown_member_charset");
+        field.set_flen(65536);
+        let check = |field: &mut FieldType| {
+            super::check_too_big_field_length_and_try_auto_convert(field, "c", false).unwrap()
+        };
+        assert_eq!(check(&mut field), None);
+        assert_eq!(field.code(), FieldTypeCode::Varchar);
+
+        field.set_charset_name("BINARY");
+        let warning = check(&mut field);
+        assert_eq!(warning.as_deref(), Some("Converting column 'c' from VARCHAR to TEXT"));
+
+        field.set_code(FieldTypeCode::Varchar);
+        field.set_charset_name("utf8mb4");
+        field.set_flen(1 << 30);
+        assert!(check(&mut field).is_some());
+        assert_eq!((field.code(), field.flen()), (FieldTypeCode::Blob, 1 << 30));
+
+        field.set_code(FieldTypeCode::Varchar);
+        field.set_flen(i64::MAX);
+        assert!(check(&mut field).is_some());
+        assert_eq!((field.code(), field.flen()), (FieldTypeCode::TinyBlob, 255));
+    }
 
     /// The declared type of the one column of `CREATE TABLE probe (<decl>)`.
     fn parsed_type(declaration: &str) -> (String, tidb_ast::ColumnType) {
@@ -765,6 +814,8 @@ pub enum ColumnAttributeError {
     /// Go `ErrTooLongValueForType` (3505), gated by
     /// `config.EnableEnumLengthLimit`.
     TooLongEnumSetValue,
+    /// The declared ENUM or SET charset could not be resolved.
+    InvalidEnumSetCharset(tidb_charset::CharsetError),
     /// Go `types.CheckVectorDimValid`'s plain HY000 error.
     InvalidVectorDimension(String),
 }
@@ -795,6 +846,9 @@ impl ColumnAttributeError {
             // Go `ErrTooLongValueForType.GenWithStackByArgs(col.Name)`.
             Self::TooLongEnumSetValue => tidb_dbterror::ERR_TOO_LONG_VALUE_FOR_TYPE
                 .gen_with_stack_by_args(&[column.into()]),
+            Self::InvalidEnumSetCharset(error) => {
+                return tidb_terror::MysqlError::unknown(error.to_string());
+            }
             Self::InvalidVectorDimension(message) => {
                 return tidb_terror::MysqlError::unknown(message.as_str())
             }
@@ -877,42 +931,23 @@ pub fn check_column_value_constraint(field_type: &FieldType) -> Result<(), Colum
         return Ok(());
     }
     let collator = field_type.runtime_collator();
-    if tidb_config::config_tree::config::get_global_config().enable_enum_length_limit {
-        let charset_maxlen = match field_type.charset_name() {
-            "utf8mb4" | "gb18030" => 4,
-            "utf8" | "gbk" => 3,
-            _ => 1,
-        };
-        let too_long = field_type.with_elems_visible(|members| {
-            members.iter().any(|member| {
-                let key = collator.key(member.as_bytes());
-                key.len() > 255 || key.len() * charset_maxlen > 1020
-            })
-        });
-        if too_long {
-            return Err(ColumnAttributeError::TooLongEnumSetValue);
-        }
-    }
-    let duplicate = field_type.with_elems_visible(|members| {
-        let mut seen: Vec<Vec<u8>> = Vec::with_capacity(members.len());
+    let limit_length = tidb_config::config_tree::config::get_global_config().enable_enum_length_limit;
+    let charset_width = get_charset_maxlen(field_type.charset_name())
+        .map_err(ColumnAttributeError::InvalidEnumSetCharset)?;
+    field_type.with_elems_visible(|members| {
+        let mut seen = HashSet::with_capacity(members.len());
         for member in members {
-            let key = collator.key(member.as_bytes());
-            if seen.contains(&key) {
-                return Some(member.clone());
+            let key = collator.immutable_key(member.as_bytes());
+            if limit_length && (key.len() > 255 || key.len().saturating_mul(charset_width) > 1020) {
+                return Err(ColumnAttributeError::TooLongEnumSetValue);
             }
-            seen.push(key);
+            if !seen.insert(key) {
+                return Err(ColumnAttributeError::DuplicatedValueInType {
+                    value: member.to_utf8_lossy_go(),
+                    type_name: if code == FieldTypeCode::Set { "SET" } else { "ENUM" },
+                });
+            }
         }
-        None
-    });
-    if let Some(member) = duplicate {
-        return Err(ColumnAttributeError::DuplicatedValueInType {
-            value: member.to_utf8_lossy_go(),
-            type_name: if code == FieldTypeCode::Set {
-                "SET"
-            } else {
-                "ENUM"
-            },
-        });
-    }
-    Ok(())
+        Ok(())
+    })
 }

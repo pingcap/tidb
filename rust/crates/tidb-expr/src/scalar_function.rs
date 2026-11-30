@@ -48,6 +48,7 @@ mod builtin_miscellaneous_vec;
 mod builtin_other_vec;
 mod pb_builtin;
 
+pub use pb_builtin::string_column;
 pub(crate) use pb_builtin::{borrow_string_argument, greatest_method, least_method, Kernel, PbBuiltin};
 
 use std::collections::BTreeSet;

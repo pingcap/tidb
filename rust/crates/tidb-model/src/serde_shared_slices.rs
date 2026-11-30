@@ -88,32 +88,30 @@ where
             where
                 D: Deserializer<'de>,
             {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let decoded_len = elements.len();
+                let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
                 let mut first_error = None;
-                for (index, raw) in elements.into_iter().enumerate() {
-                    let capacity = go_64_slice_decode_capacity(
-                        self.destination.capacity(),
-                        index + 1,
-                        self.element_size,
-                        self.layout,
-                    );
-                    self.destination.prepare_decode_slot(index, capacity);
-                    if raw.get() == "null" {
-                        continue;
+                let updates = match serde_json::from_str::<Vec<Option<T>>>(raw.get()) {
+                    Ok(values) => values,
+                    Err(_) => {
+                        // Go keeps decoding after a type error. A failed element,
+                        // like null, preserves the receiver's initialized slot.
+                        let RawArrayMembers(elements) =
+                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                        elements
+                            .into_iter()
+                            .map(|raw| {
+                                serde_json::from_str::<Option<T>>(raw.get()).unwrap_or_else(
+                                    |error| {
+                                        first_error.get_or_insert_with(|| error.to_string());
+                                        None
+                                    },
+                                )
+                            })
+                            .collect()
                     }
-                    let mut element = serde_json::Deserializer::from_str(raw.get());
-                    match T::deserialize(&mut element).and_then(|value| {
-                        element.end()?;
-                        Ok(value)
-                    }) {
-                        Ok(value) => self.destination.set_decode_slot(index, value),
-                        Err(error) => {
-                            first_error.get_or_insert_with(|| error.to_string());
-                        }
-                    }
-                }
-                self.destination.finish_decode(decoded_len);
+                };
+                self.destination
+                    .merge_decoded_slots(updates, self.element_size, self.layout);
                 if let Some(error) = first_error {
                     return Err(serde::de::Error::custom(error));
                 }

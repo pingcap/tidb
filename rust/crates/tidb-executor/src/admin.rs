@@ -384,7 +384,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 vec![
                     // The text carries a byte that is not UTF-8 as its
                     // `raw_bytes` escape; Go's string holds the byte.
-                    Datum::Bytes(tidb_hack::raw_bytes::str_to_bytes(&record.sql).into_owned()),
+                    Datum::Bytes(tidb_hack::raw_bytes::string_into_bytes(record.sql)),
                     Datum::new_time(
                         Time::new(
                             core_time_from_datetime(start),

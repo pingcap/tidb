@@ -46,7 +46,8 @@ pub(crate) fn borrow_string_argument<'a>(arg: &'a Expression, row: Row<'a>) -> O
     }
 }
 
-fn string_column(arg: &Expression) -> Option<(usize, &FieldType)> {
+/// Returns the physical index and type of a column whose SQL value is its raw bytes.
+pub fn string_column(arg: &Expression) -> Option<(usize, &FieldType)> {
     let Expression::Column(column) = arg else {
         return None;
     };

@@ -127,32 +127,16 @@ impl<T: Keyed + Clone> KeySet<T> {
             _ => {}
         }
         let entries: Vec<_> = self.items.iter().collect();
-        let mut current = Vec::with_capacity(number_of_items);
-        let mut result = Vec::new();
-        comb_iterate(&entries, &mut current, number_of_items, &mut result);
-        result
-    }
-}
-
-fn comb_iterate<'a, T: Keyed + Clone>(
-    entries: &[(&'a String, &'a T)],
-    current: &mut Vec<(&'a String, &'a T)>,
-    remaining: usize,
-    result: &mut Vec<KeySet<T>>,
-) {
-    if remaining == 0 {
-        let items = current
-            .iter()
-            .map(|&(key, item)| (key.clone(), item.clone()))
-            .collect();
-        result.push(KeySet { items });
-        return;
-    }
-    // This call always has enough entries to fill the remaining positions.
-    for i in 0..=entries.len() - remaining {
-        current.push(entries[i]);
-        comb_iterate(&entries[i + 1..], current, remaining - 1, result);
-        current.pop();
+        super::collect_combinations(entries.len(), number_of_items, |indices| {
+            let items = indices
+                .iter()
+                .map(|&i| {
+                    let (key, item) = entries[i];
+                    (key.clone(), item.clone())
+                })
+                .collect();
+            Self { items }
+        })
     }
 }
 

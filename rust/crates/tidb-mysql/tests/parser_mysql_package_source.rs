@@ -80,6 +80,34 @@ fn test_sql_mode() {
     );
 }
 
+#[test]
+fn error_codes_resolve_to_the_original_catalog_entries() {
+    use tidb_mysql::errors::{entry_by_code, CATALOG};
+
+    for entry in CATALOG {
+        assert!(std::ptr::eq(entry_by_code(entry.code).unwrap(), entry));
+    }
+    for missing in [0, 999, 2500, u16::MAX] {
+        assert!(entry_by_code(missing).is_none());
+    }
+}
+
+#[test]
+fn sql_mode_large_tokens_preserve_partial_result_and_rune_precision() {
+    let value = format!("{}z", "🙂".repeat(201));
+    let input = format!("{}ANSI_QUOTES,{value},NO_ZERO_DATE", ",".repeat(799));
+    let invalid = get_sql_mode(&input).unwrap_err();
+    assert_eq!(invalid.partial, ModeANSIQuotes);
+    assert_eq!(
+        invalid.sql_error.message,
+        format!("Variable 'sql_mode' can't be set to the value of '{}'", "🙂".repeat(200))
+    );
+    assert_eq!(
+        format_sql_mode_str("mysql40,MYSQL40,ANSI_QUOTES,mysql40,custom,CUSTOM   "),
+        "MYSQL40,HIGH_NOT_PRECEDENCE,ANSI_QUOTES,CUSTOM"
+    );
+}
+
 mod types_const_tests {
     use super::*;
 
@@ -334,6 +362,9 @@ fn production_tables_and_locale_helpers_match_source() {
     assert_eq!(charset_name_to_id("unknown"), 0);
     assert_eq!(collation_name(309), Some("utf8mb4_0900_bin"));
     assert_eq!(collation_id("utf8mb4_0900_ai_ci"), Some(255));
+    assert_eq!(collation_name(17), None);
+    // Same length and middle bytes as a catalog entry, but not an exact name.
+    assert_eq!(collation_id("UTF8mb4_0900_ai_ci"), None);
     for &(id, name) in COLLATIONS {
         assert_eq!(collation_id(name), Some(id));
         assert_eq!(collation_name(id), Some(name));
@@ -445,4 +476,18 @@ fn locale_unicode_edges_and_source_panics_follow_go() {
     assert!(std::panic::catch_unwind(|| format_by_locale("", "2", "en_US")).is_err());
     assert!(std::panic::catch_unwind(|| format_by_locale("1", "", "en_US")).is_err());
     assert!(std::panic::catch_unwind(|| format_by_locale("-", "2", "en_US")).is_err());
+}
+
+#[test]
+fn locale_fraction_uses_go_point_and_byte_boundaries() {
+    let digits = "3".repeat(32);
+    for (input, expected) in [
+        (format!("1.{digits}.45"), b"1.33".as_slice()),
+        (format!("12.{digits}.45"), b"12.00"),
+        (format!("12.{digits}x.45"), b"12.33"),
+    ] {
+        assert_eq!(format_by_locale(&input, "2", "en_US").unwrap().0, expected);
+    }
+    let (partial_digit, _) = format_by_locale("-.٣4", "1", "en_US").unwrap();
+    assert_eq!(partial_digit, [b'-', b'0', b'.', "٣".as_bytes()[0]]);
 }

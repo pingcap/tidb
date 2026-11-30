@@ -1361,37 +1361,34 @@ impl Job {
 
     /// Lowercases scheduling names while preserving `*` and empty sentinels.
     pub fn normalize_involving_schema_info(&mut self) {
-        self.schema_name = normalize_involving_name(&self.schema_name);
-        self.table_name = normalize_involving_name(&self.table_name);
-        for index in 0..self.involving_schema_info.len() {
-            self.involving_schema_info.update(index, |info| {
-                info.database = normalize_involving_name(&info.database);
-                info.table = normalize_involving_name(&info.table);
-                info.policy = normalize_involving_name(&info.policy);
-                info.resource_group = normalize_involving_name(&info.resource_group);
-            });
-        }
+        normalize_involving_name(&mut self.schema_name);
+        normalize_involving_name(&mut self.table_name);
+        self.involving_schema_info.with_visible_mut(|entries| {
+            for info in entries {
+                normalize_involving_name(&mut info.database);
+                normalize_involving_name(&mut info.table);
+                normalize_involving_name(&mut info.policy);
+                normalize_involving_name(&mut info.resource_group);
+            }
+        });
     }
 
     /// Validates that each scheduling entry identifies exactly one object kind.
     pub fn check_involving_schema_info(&self) -> Result<(), &'static str> {
-        for info in self.get_involving_schema_info().snapshot() {
-            let object_types = usize::from(!info.policy.is_empty())
-                + usize::from(!info.resource_group.is_empty())
-                + usize::from(!info.database.is_empty() || !info.table.is_empty());
-            if object_types != 1 {
-                return Err("InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group");
-            }
-            if info.policy.is_empty() && info.resource_group.is_empty() {
-                if info.database.is_empty() || info.table.is_empty() {
-                    return Err("DDL job operating on schema or table, must have non-empty name set in InvolvingSchemaInfo");
-                }
-                if info.database == INVOLVING_ALL && info.table != INVOLVING_ALL {
-                    return Err("DDL job operating on all databases, must not set table name in InvolvingSchemaInfo");
-                }
-            }
+        if self.involving_schema_info.is_empty() {
+            return check_involving_table(&self.schema_name, &self.table_name, true);
         }
-        Ok(())
+        self.involving_schema_info.with_visible(|entries| {
+            for info in entries {
+                match (info.policy.is_empty(), info.resource_group.is_empty()) {
+                    (true, true) => check_involving_table(&info.database, &info.table, false)?,
+                    (true, false) | (false, true)
+                        if info.database.is_empty() && info.table.is_empty() => {}
+                    _ => return Err(INVALID_INVOLVING_OBJECT_TYPES),
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Clears the private decoded-argument cache without changing raw JSON.
@@ -1417,12 +1414,41 @@ fn marshal_args(
     Ok(PersistedRawJson::from_marshaled_bytes(bytes))
 }
 
-fn normalize_involving_name(name: &GoString) -> GoString {
-    if name == INVOLVING_ALL || name == INVOLVING_NONE {
-        name.clone()
-    } else {
-        GoString::from(tidb_mysql::to_lowercase(&name.to_utf8_lossy_go()))
+const INVALID_INVOLVING_OBJECT_TYPES: &str = "InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group";
+
+#[inline]
+fn check_involving_table(
+    database: &GoString,
+    table: &GoString,
+    fallback: bool,
+) -> Result<(), &'static str> {
+    match (database.len(), table.len()) {
+        (0, 0) => Err(INVALID_INVOLVING_OBJECT_TYPES),
+        // GetInvolvingSchemaInfo supplies "*" for a schema-only fallback.
+        (_, 0) if fallback => Ok(()),
+        (0, _) | (_, 0) => Err("DDL job operating on schema or table, must have non-empty name set in InvolvingSchemaInfo"),
+        (1, _) if database == INVOLVING_ALL && table != INVOLVING_ALL => Err("DDL job operating on all databases, must not set table name in InvolvingSchemaInfo"),
+        _ => Ok(()),
     }
+}
+
+#[inline]
+fn normalize_involving_name(name: &mut GoString) {
+    // Short canonical names need neither UTF-8 decoding nor a new string.
+    let bytes = name.as_bytes();
+    if bytes.len() <= 16 && bytes.iter().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        return;
+    }
+    let folded = match name.as_utf8() {
+        Ok(text) => match tidb_mysql::utf8_to_case_cow::<false>(text) {
+            std::borrow::Cow::Borrowed(_) => return,
+            std::borrow::Cow::Owned(folded) => folded,
+        },
+        Err(_) => tidb_goruntime::go_chars(&*name)
+            .map(tidb_mysql::simple_case_char::<false>)
+            .collect(),
+    };
+    *name = GoString::from(folded);
 }
 
 fn shared_slice_is_empty<T>(values: &GoSharedSlice<T>) -> bool {

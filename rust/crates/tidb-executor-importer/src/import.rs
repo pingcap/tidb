@@ -368,7 +368,7 @@ impl LoadDataController {
             global_sort_store: None,
         };
         controller.check_field_params()?;
-        let names = controller.init_field_mappings();
+        let names = controller.init_field_mappings()?;
         controller.init_load_columns(names)?;
         Ok(controller)
     }
@@ -411,7 +411,7 @@ impl LoadDataController {
     }
 
     /// Go `LoadDataController.initFieldMappings` / `buildFieldMappings`.
-    fn init_field_mappings(&mut self) -> Vec<String> {
+    fn init_field_mappings(&mut self) -> Result<Vec<String>, DriverError> {
         let visible = self.table.visible_columns();
         let mut names = Vec::new();
         if self.ast_args.columns_and_user_vars.is_empty() {
@@ -423,17 +423,26 @@ impl LoadDataController {
                 });
             }
         } else {
-            for field in &self.ast_args.columns_and_user_vars {
+            for field in &mut self.ast_args.columns_and_user_vars {
                 let mapping = match field {
                     tidb_ast::ColumnOrUserVar::Column(name) => {
+                        let column = visible
+                            .iter()
+                            .find(|(_, col)| {
+                                tidb_mysql::equal_fold(col.read().name.original(), name)
+                            })
+                            .map(|(_, col)| col.info.clone());
+                        // FindCols repeats this same lookup. Only an absent
+                        // virtual row ID can still resolve in that later pass.
+                        if column.is_none()
+                            && (name != tidb_model::column::EXTRA_HANDLE_NAME
+                                || self.table.meta().read().pk_is_handle)
+                        {
+                            return Err(missing_column_error(std::mem::take(name)));
+                        }
                         names.push(name.clone());
                         FieldMapping {
-                            column: visible
-                                .iter()
-                                .find(|(_, column)| {
-                                    column.read().name.lowercase() == tidb_hack::go_to_lower(name)
-                                })
-                                .map(|(_, column)| column.info.clone()),
+                            column,
                             user_var: None,
                         }
                     }
@@ -445,7 +454,7 @@ impl LoadDataController {
                 self.field_mappings.push(mapping);
             }
         }
-        names
+        Ok(names)
     }
 
     /// Go `LoadDataController.initLoadColumns` / `buildInsertColumns`.
@@ -465,28 +474,21 @@ impl LoadDataController {
                 .map(|(_, col)| Some(col.info.clone()))
                 .collect(),
         );
-        let name_refs: Vec<_> = names.iter().map(String::as_str).collect();
-        let (found, missing) =
-            tidb_model::column::find_cols(&cols, &name_refs, self.table.meta().read().pk_is_handle);
-        if !missing.is_empty() {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                    .gen_with_stack_by_args(&[missing.into(), "field list".into()]),
-            ));
-        }
-        let found = found.expect("FindCols has no missing column");
-        if found.len() != names.len() {
-            return Err(DriverError::from(
-                tidb_exeerrors::ERR_COLUMNS_NOT_MATCHED.gen_with_stack_by_args(&[]),
-            ));
-        }
+        let found = match tidb_model::column::find_cols_with_missing_index(
+            &cols,
+            &names,
+            self.table.meta().read().pk_is_handle,
+        ) {
+            Ok(found) => found,
+            Err(i) => return Err(missing_column_error(names.swap_remove(i))),
+        };
         tidb_model::column::check_once(&found).map_err(|error| {
             DriverError::from(
                 tidb_table::table_errors::ERR_DUPLICATE_COLUMN.gen_with_stack(error.to_string()),
             )
         })?;
-        // FindCols preserves names' order; Go's reorderColumnsByNames keeps
-        // that order once CheckOnce has established there are no duplicates.
+        // FindCols returns request order. For an EqualFold alias with a different
+        // lowercase spelling, Go's reorderColumnsByNames can leave a nil slot.
         self.insert_columns = found.iter_deref().collect();
         Ok(())
     }
@@ -498,6 +500,19 @@ impl LoadDataController {
     /// Go `LoadDataController.GenerateCSVConfig`.
     pub fn generate_csv_config(&self) -> CsvConfig {
         self.plan.generate_csv_config()
+    }
+}
+
+fn missing_column_error(name: String) -> DriverError {
+    if name.is_empty() {
+        // FindCols returns (nil, "") here; Go's reorder then sees a length mismatch.
+        tidb_exeerrors::ERR_COLUMNS_NOT_MATCHED
+            .gen_with_stack_by_args(&[])
+            .into()
+    } else {
+        tidb_plannererrors::ERR_UNKNOWN_COLUMN
+            .gen_with_stack_by_args(&[name.into(), "field list".into()])
+            .into()
     }
 }
 

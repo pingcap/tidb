@@ -14,9 +14,12 @@
 
 //! Transcreation of Go `pkg/util/table-filter/column_filter.go`.
 
-use super::matchers::ColumnRule;
+use hashbrown::HashMap;
+use std::cell::OnceCell;
+
+use super::matchers::{ColumnRule, Matcher};
 use super::parser::{ColumnRulesParser, MatcherParser, RuleParser};
-use super::{lowercase_name, FilterError, MIN_INDEXED_LITERAL_RULES};
+use super::{lowercase_name, same_name, FilterError, MIN_INDEXED_LITERAL_RULES, PRIORITY_PROBES};
 
 /// Checks if a column should be included for processing.
 ///
@@ -29,7 +32,13 @@ pub trait ColumnFilter: Send + Sync {
 /// A parsed column-filter rule list.
 pub struct ColumnFilterRules {
     rules: Vec<ColumnRule>,
-    sorted_literals: bool,
+    index: Option<ColumnIndex>,
+}
+
+struct ColumnIndex {
+    literals: HashMap<String, (usize, bool)>,
+    patterns: Vec<(usize, ColumnRule)>,
+    longest_literal: usize,
 }
 
 impl ColumnFilterRules {
@@ -42,19 +51,51 @@ impl ColumnFilterRules {
         // Column names and aliases are not case-sensitive on any platform, so
         // always match in lowercase.
         // See https://dev.mysql.com/doc/refman/5.7/en/identifier-case-sensitivity.html
-        let lowercase_column = lowercase_name(column);
-        if self.sorted_literals {
-            return self
-                .rules
-                .binary_search_by(|rule| {
-                    rule.column.literal().expect("indexed column literal").cmp(&lowercase_column)
-                })
-                .is_ok_and(|i| self.rules[i].positive);
-        }
-        for rule in &self.rules {
-            if rule.column.match_string(&lowercase_column) {
+        let Some((first, rest)) = self.rules.split_first() else {
+            return false;
+        };
+        let (lowercase_column, rules) = match &first.column {
+            Matcher::True => return first.positive,
+            Matcher::Str(name) => {
+                // Parsed literals already have their Go lowercase spelling.
+                if same_name(name, column) {
+                    return first.positive;
+                }
+                let lower = lowercase_name(column);
+                if matches!(lower, std::borrow::Cow::Owned(_)) && same_name(name, &lower) {
+                    return first.positive;
+                }
+                (lower, rest)
+            }
+            _ => (lowercase_name(column), self.rules.as_slice()),
+        };
+        let folded = OnceCell::new();
+        for rule in rules {
+            if rule
+                .column
+                .match_lowercase_column(&lowercase_column, &folded)
+            {
                 return rule.positive;
             }
+        }
+        if let Some(index) = &self.index {
+            let name = lowercase_column.as_ref();
+            let literal = if name.len() <= index.longest_literal {
+                index.literals.get(name).copied()
+            } else {
+                None
+            };
+            // Only patterns preceding the first matching literal can override it.
+            let (rank, positive) = literal.unwrap_or((usize::MAX, false));
+            for (i, rule) in &index.patterns {
+                if *i >= rank {
+                    break;
+                }
+                if rule.column.match_lowercase_column(name, &folded) {
+                    return rule.positive;
+                }
+            }
+            return positive;
         }
         false
     }
@@ -85,14 +126,38 @@ pub fn parse_column_filter_rules(args: &[&str]) -> Result<ColumnFilterRules, Fil
 
     p.rules.reverse();
 
-    let sorted_literals = p.rules.len() >= MIN_INDEXED_LITERAL_RULES
-        && p.rules.iter().all(|r| r.column.literal().is_some());
-    if sorted_literals {
-        // A stable sort leaves exact duplicates in their original precedence.
-        p.rules.sort_by(|a, b| a.column.literal().cmp(&b.column.literal()));
-        p.rules.dedup_by(|a, b| a.column.literal() == b.column.literal());
+    let literals = p
+        .rules
+        .iter()
+        .filter(|rule| rule.column.literal().is_some())
+        .count();
+    if literals < MIN_INDEXED_LITERAL_RULES {
+        return Ok(ColumnFilterRules {
+            rules: p.rules,
+            index: None,
+        });
     }
-    Ok(ColumnFilterRules { rules: p.rules, sorted_literals })
+    // Keep the most recent rules in precedence order for inexpensive early hits.
+    let mut iter = p.rules.into_iter();
+    let rules = iter.by_ref().take(PRIORITY_PROBES).collect();
+    let mut index = ColumnIndex {
+        literals: HashMap::with_capacity(literals),
+        patterns: Vec::new(),
+        longest_literal: 0,
+    };
+    for (i, rule) in iter.enumerate() {
+        match rule.column {
+            Matcher::Str(name) => {
+                index.longest_literal = index.longest_literal.max(name.len());
+                index.literals.entry(name).or_insert((i, rule.positive));
+            }
+            _ => index.patterns.push((i, rule)),
+        }
+    }
+    Ok(ColumnFilterRules {
+        rules,
+        index: Some(index),
+    })
 }
 
 #[cfg(test)]
@@ -106,6 +171,35 @@ mod tests {
         assert!(filter.match_column("a"));
         assert!(filter.match_column("A"));
         assert!(!filter.match_column("b"));
+    }
+
+    #[test]
+    fn interleaved_patterns_keep_literal_priority() {
+        let filter = parse_column_filter_rules(&[
+            "*", "key", "!k*", "keep", "!keep", "k01", "!s*", "safe", "col_a", "col_b", "col_c",
+            "col_d",
+        ])
+        .unwrap();
+        for (name, expected) in [
+            ("KEY", false),
+            ("KEEP", false),
+            ("K01", true),
+            ("ſuffix", false),
+            ("SAFE", true),
+            ("unlisted", true),
+            ("COL_C", true),
+        ] {
+            assert_eq!(filter.match_column(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn folded_stars_use_the_folded_literal_boundaries() {
+        let filter = parse_column_filter_rules(&["K**ſ*雪", "!k*stop*"]).unwrap();
+        assert!(filter.match_column("Kſ雪"));
+        assert!(filter.match_column("K middle S 雪"));
+        assert!(!filter.match_column("KstopS雪"));
+        assert!(!filter.match_column("k雪s"));
     }
 
     // Go `TestMatchColumns`.

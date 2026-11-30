@@ -17,6 +17,66 @@
 use super::{match_unanchored_literal, Boundary, MAX_DIRECT_PATTERN_BYTES};
 use memchr::{memchr, memchr_iter, memmem, memrchr, memrchr_iter};
 
+#[derive(Clone, Debug)]
+pub(super) struct AnchoredLiterals {
+    alternatives: Box<[Box<str>]>,
+    maximum_bytes: usize,
+    left: Boundary,
+    right: Boundary,
+    folded: bool,
+}
+
+impl AnchoredLiterals {
+    pub(super) fn compile(
+        body: &str,
+        left: Boundary,
+        right: Boundary,
+        folded: bool,
+    ) -> Option<Self> {
+        if left != Boundary::Text && right != Boundary::Text {
+            return None;
+        }
+        let mut buffer = [0; MAX_DIRECT_PATTERN_BYTES];
+        let mut parse = |arm: &str| {
+            let text = decode(arm, &mut buffer)?;
+            (!folded || text.is_ascii()).then(|| Box::<str>::from(text))
+        };
+        let alternatives = if let Some(group) = strip_group(body) {
+            // Limit the number of comparisons per row. The full regex engine
+            // indexes larger alternations. A split within an escape fails decoding.
+            if group.as_bytes().iter().filter(|&&b| b == b'|').count() >= 8 {
+                return None;
+            }
+            group.split('|').map(parse).collect::<Option<Box<[_]>>>()?
+        } else {
+            Box::from([parse(body)?])
+        };
+        let maximum_bytes = if !folded && left == Boundary::Text && right == Boundary::Text {
+            alternatives.iter().map(|s| s.len()).max().unwrap_or(0)
+        } else {
+            usize::MAX
+        };
+        Some(Self {
+            alternatives,
+            maximum_bytes,
+            left,
+            right,
+            folded,
+        })
+    }
+
+    pub(super) fn minimum_len(&self) -> usize {
+        self.alternatives.iter().map(|s| s.len()).min().unwrap_or(0)
+    }
+
+    pub(super) fn is_match(&self, text: &str) -> bool {
+        text.len() <= self.maximum_bytes
+            && self.alternatives.iter().any(|arm| {
+                match_literal(text, arm, self.left, self.right, self.folded)
+            })
+    }
+}
+
 pub(super) fn match_extended(
     text: &str,
     body: &str,
@@ -277,12 +337,16 @@ fn match_unanchored_dot_run(mut text: &str, prefix: &str, suffix: &str, plus: bo
     false
 }
 
+fn is_literal_meta(ch: char) -> bool {
+    regex_syntax::is_meta_character(ch) && !matches!(ch, '-' | '#' | '&' | '~')
+}
+
 pub(super) fn decode<'a>(
     body: &'a str,
     decoded: &'a mut [u8; MAX_DIRECT_PATTERN_BYTES],
 ) -> Option<&'a str> {
     if !body.contains('\\') {
-        return (!body.chars().any(regex_syntax::is_meta_character)).then_some(body);
+        return (!body.chars().any(is_literal_meta)).then_some(body);
     }
     let mut len = 0;
     let mut chars = body.chars();
@@ -294,7 +358,7 @@ pub(super) fn decode<'a>(
             }
             escaped
         } else {
-            if regex_syntax::is_meta_character(ch) {
+            if is_literal_meta(ch) {
                 return None;
             }
             ch
@@ -315,8 +379,14 @@ fn match_literal(text: &str, literal: &str, left: Boundary, right: Boundary, fol
     if left == Boundary::Anywhere && right == Boundary::Anywhere {
         return match_unanchored_literal(text, literal, folded).unwrap();
     }
-    if !folded && left == Boundary::Text && right == Boundary::Text {
-        return text == literal;
+    if left == Boundary::Text && right == Boundary::Text {
+        if !folded {
+            return text == literal;
+        }
+        // A non-ASCII simple fold of an ASCII literal takes extra UTF-8 bytes.
+        if text.len() == literal.len() {
+            return text.eq_ignore_ascii_case(literal);
+        }
     }
     let prefix = |text: &str| {
         let width = if folded {

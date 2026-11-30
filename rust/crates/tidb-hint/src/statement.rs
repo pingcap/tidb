@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -151,7 +152,7 @@ pub struct StmtHints {
     /// Hypothetical indexes keyed by database, table, and index name.
     pub hinted_hypo_indexes: HashMap<String, HashMap<String, HashMap<String, IndexInfo>>>,
     /// Hints remaining after restricted-hint filtering.
-    pub original_table_hints: Vec<Hint>,
+    pub original_table_hints: tidb_ast::HintList,
 }
 
 // Go's Clone deliberately does not copy HintedHypoIndexes.
@@ -200,9 +201,9 @@ impl StmtHints {
     }
 }
 
-pub(crate) fn should_warn_restricted(hint: &Hint) -> bool {
+pub(crate) fn should_warn_restricted(lower_name: &str) -> bool {
     matches!(
-        hint.lower_name().as_str(),
+        lower_name,
         "memory_quota"
             | "resource_group"
             | "use_toja"
@@ -221,31 +222,67 @@ pub(crate) fn should_warn_restricted(hint: &Hint) -> bool {
 
 pub(crate) fn filter_restricted(
     hints: &[Hint],
-    should_warn: impl Fn(&Hint) -> bool,
-) -> (Vec<Hint>, Vec<HintWarning>) {
+    should_warn: impl Fn(&str) -> bool,
+) -> (Cow<'_, [Hint]>, Vec<HintWarning>) {
+    if hints.is_empty() {
+        return (Cow::Borrowed(hints), Vec::new());
+    }
     let checker = *RESTRICTED_HINT_CHECKER
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(checker) = checker else {
-        return (hints.to_vec(), Vec::new());
+        return (Cow::Borrowed(hints), Vec::new());
     };
-    let mut filtered = Vec::with_capacity(hints.len());
+    let mut filtered = None;
     let mut warnings = Vec::new();
-    for hint in hints {
-        if let Some(warning) = checker(&hint.lower_name()) {
-            if should_warn(hint) {
+    for (i, hint) in hints.iter().enumerate() {
+        let name = tidb_mysql::to_lowercase_cow(hint.written_name());
+        if let Some(warning) = checker(&name) {
+            filtered.get_or_insert_with(|| hints[..i].to_vec());
+            if should_warn(&name) {
                 warnings.push(warning);
             }
-        } else {
-            filtered.push(hint.clone());
+        } else if let Some(accepted) = &mut filtered {
+            accepted.push(hint.clone());
         }
     }
-    (filtered, warnings)
+    (filtered.map_or(Cow::Borrowed(hints), Cow::Owned), warnings)
+}
+
+#[derive(Default)]
+struct Occurrences {
+    count: usize,
+    last: Option<usize>,
+}
+
+impl Occurrences {
+    fn record(&mut self, offset: usize) {
+        self.count += 1;
+        self.last = Some(offset);
+    }
+}
+
+/// Hints supplied to Go `ParseStmtHints`. AST-backed lists can retain
+/// their original storage when the restricted-hint checker accepts all hints.
+pub trait StmtHintSource: AsRef<[Hint]> {
+    /// Keep a snapshot for the resulting statement context.
+    fn retained_hints(&self) -> tidb_ast::HintList {
+        self.as_ref().to_vec().into()
+    }
+}
+
+impl StmtHintSource for [Hint] {}
+impl StmtHintSource for Vec<Hint> {}
+impl<const N: usize> StmtHintSource for [Hint; N] {}
+impl StmtHintSource for tidb_ast::HintList {
+    fn retained_hints(&self) -> tidb_ast::HintList {
+        self.clone()
+    }
 }
 
 /// Go `ParseStmtHints`.
 pub fn parse_stmt_hints<S, H>(
-    hints: &[Hint],
+    source: &(impl StmtHintSource + ?Sized),
     set_var_checker: &mut S,
     hypo_index_checker: &mut H,
     current_database: &str,
@@ -255,6 +292,7 @@ where
     S: SetVarHintChecker,
     H: HypoIndexChecker,
 {
+    let hints = source.as_ref();
     let query_has_hints = !hints.is_empty();
     let (hints, mut warnings) = filter_restricted(hints, should_warn_restricted);
     let mut result = StmtHints {
@@ -265,32 +303,51 @@ where
         return (result, Vec::new(), warnings);
     }
 
-    let mut offsets = HashMap::<String, usize>::new();
-    let mut counts = HashMap::<String, usize>::new();
+    let mut memory_quota = Occurrences::default();
+    let mut resource_group = Occurrences::default();
+    let mut use_toja = Occurrences::default();
+    let mut use_cascades = Occurrences::default();
+    let mut no_index_merge = Occurrences::default();
+    let mut read_consistent_replica = Occurrences::default();
+    let mut max_execution_time = Occurrences::default();
+    let mut straight_join = Occurrences::default();
+    let mut nth_plan_count = 0;
     let mut nth_plan: Option<i64> = None;
     let mut set_var_offsets = Vec::new();
 
     for (offset, hint) in hints.iter().enumerate() {
-        let name = hint.lower_name();
-        match name.as_str() {
-            "memory_quota"
-            | "resource_group"
-            | "use_toja"
-            | "use_cascades"
-            | "no_index_merge"
-            | "read_consistent_replica"
-            | "max_execution_time"
-            | "straight_join" => {
-                offsets.insert(name.clone(), offset);
-                *counts.entry(name).or_default() += 1;
-            }
-            "nth_plan" => {
-                *counts.entry(name).or_default() += 1;
+        // All names below are ASCII. Keep their folded bytes on the stack.
+        // Unicode spellings still use Go's simple lowercase mapping.
+        let written = hint.written_name();
+        let mut buffer = [0u8; "read_consistent_replica".len()];
+        let folded;
+        let name = if written.is_ascii() {
+            let Some(bytes) = buffer.get_mut(..written.len()) else {
+                continue;
+            };
+            bytes.copy_from_slice(written.as_bytes());
+            bytes.make_ascii_lowercase();
+            &*bytes
+        } else {
+            folded = tidb_mysql::to_lowercase_cow(written);
+            folded.as_bytes()
+        };
+        match name {
+            b"memory_quota" => memory_quota.record(offset),
+            b"resource_group" => resource_group.record(offset),
+            b"use_toja" => use_toja.record(offset),
+            b"use_cascades" => use_cascades.record(offset),
+            b"no_index_merge" => no_index_merge.record(offset),
+            b"read_consistent_replica" => read_consistent_replica.record(offset),
+            b"max_execution_time" => max_execution_time.record(offset),
+            b"straight_join" => straight_join.record(offset),
+            b"nth_plan" => {
+                nth_plan_count += 1;
                 if let HintKind::Number { value, .. } = hint.kind {
                     nth_plan = Some(value);
                 }
             }
-            "hypo_index" => {
+            b"hypo_index" => {
                 let HintKind::Tables { tables, .. } = &hint.kind else {
                     continue;
                 };
@@ -343,7 +400,7 @@ where
                     );
                 }
             }
-            "set_var" => {
+            b"set_var" => {
                 let HintKind::SetVar { var_name, value } = &hint.kind else {
                     continue;
                 };
@@ -362,26 +419,24 @@ where
                 result.set_vars.insert(var_name.clone(), value.clone());
                 set_var_offsets.push(offset);
             }
-            "ignore_plan_cache" => result.ignore_plan_cache = true,
-            "use_plan_cache" => result.use_plan_cache = true,
-            "write_slow_log" => result.write_slow_log = true,
+            b"ignore_plan_cache" => result.ignore_plan_cache = true,
+            b"use_plan_cache" => result.use_plan_cache = true,
+            b"write_slow_log" => result.write_slow_log = true,
             _ => {}
         }
     }
-    result.original_table_hints = hints.clone();
 
-    let count = |name: &str| counts.get(name).copied().unwrap_or_default();
-    if let Some(offset) = offsets.get("memory_quota").copied() {
+    if let Some(offset) = memory_quota.last {
         let HintKind::MemoryQuota { bytes, .. } = hints[offset].kind else {
             unreachable!("MEMORY_QUOTA parser shape")
         };
-        if count("memory_quota") > 1 {
+        if memory_quota.count > 1 {
             warnings.push(HintWarning::ordinary(format!(
                 "MEMORY_QUOTA() is defined more than once, only the last definition takes effect: MEMORY_QUOTA({bytes})"
             )));
         }
         if bytes < 0 {
-            offsets.remove("memory_quota");
+            memory_quota.last = None;
             warnings.push(HintWarning::ordinary(
                 "The use of MEMORY_QUOTA hint is invalid, valid usage: MEMORY_QUOTA(10 MB) or MEMORY_QUOTA(10 GB)",
             ));
@@ -397,9 +452,7 @@ where
     }
     apply_last_bool(
         &hints,
-        &offsets,
-        &counts,
-        "use_toja",
+        &use_toja,
         "USE_TOJA",
         &mut result.has_allow_in_subq_to_join_and_agg_hint,
         &mut result.allow_in_subq_to_join_and_agg,
@@ -407,36 +460,34 @@ where
     );
     apply_last_bool(
         &hints,
-        &offsets,
-        &counts,
-        "use_cascades",
+        &use_cascades,
         "USE_CASCADES",
         &mut result.has_enable_cascades_planner_hint,
         &mut result.enable_cascades_planner,
         &mut warnings,
     );
-    for (name, display) in [
-        ("no_index_merge", "NO_INDEX_MERGE"),
-        ("straight_join", "STRAIGHT_JOIN"),
-        ("read_consistent_replica", "READ_CONSISTENT_REPLICA"),
+    for (occurrences, display) in [
+        (&no_index_merge, "NO_INDEX_MERGE"),
+        (&straight_join, "STRAIGHT_JOIN"),
+        (&read_consistent_replica, "READ_CONSISTENT_REPLICA"),
     ] {
-        if count(name) > 1 {
+        if occurrences.count > 1 {
             warnings.push(HintWarning::ordinary(format!(
                 "{display}() is defined more than once, only the last definition takes effect"
             )));
         }
     }
-    result.no_index_merge_hint = count("no_index_merge") != 0;
-    result.straight_join_order = count("straight_join") != 0;
-    if count("read_consistent_replica") != 0 {
+    result.no_index_merge_hint = no_index_merge.count != 0;
+    result.straight_join_order = straight_join.count != 0;
+    if read_consistent_replica.count != 0 {
         result.has_replica_read_hint = true;
         result.replica_read = replica_read_follower;
     }
-    if let Some(offset) = offsets.get("max_execution_time").copied() {
+    if let Some(offset) = max_execution_time.last {
         let HintKind::Number { value, .. } = hints[offset].kind else {
             unreachable!("MAX_EXECUTION_TIME parser shape")
         };
-        if count("max_execution_time") > 1 {
+        if max_execution_time.count > 1 {
             warnings.push(HintWarning::ordinary(format!(
                 "MAX_EXECUTION_TIME() is defined more than once, only the last definition takes effect: MAX_EXECUTION_TIME({value})"
             )));
@@ -444,11 +495,11 @@ where
         result.has_max_execution_time = true;
         result.max_execution_time = value as u64;
     }
-    if let Some(offset) = offsets.get("resource_group").copied() {
+    if let Some(offset) = resource_group.last {
         let HintKind::Name { name, .. } = &hints[offset].kind else {
             unreachable!("RESOURCE_GROUP parser shape")
         };
-        if count("resource_group") > 1 {
+        if resource_group.count > 1 {
             warnings.push(HintWarning::ordinary(format!(
                 "RESOURCE_GROUP() is defined more than once, only the last definition takes effect: RESOURCE_GROUP({name})"
             )));
@@ -457,7 +508,7 @@ where
         result.resource_group.clone_from(name);
     }
     if let Some(value) = nth_plan {
-        if count("nth_plan") > 1 {
+        if nth_plan_count > 1 {
             warnings.push(HintWarning::ordinary(format!(
                 "NTH_PLAN() is defined more than once, only the last definition takes effect: NTH_PLAN({value})"
             )));
@@ -475,30 +526,44 @@ where
         result.force_nth_plan = -1;
     }
 
-    let mut effective_offsets = offsets.into_values().collect::<Vec<_>>();
-    effective_offsets.extend(set_var_offsets);
+    result.original_table_hints = match hints {
+        Cow::Borrowed(_) => source.retained_hints(),
+        Cow::Owned(filtered) => filtered.into(),
+    };
+    let mut effective_offsets = set_var_offsets;
+    effective_offsets.extend(
+        [
+            memory_quota.last,
+            resource_group.last,
+            use_toja.last,
+            use_cascades.last,
+            no_index_merge.last,
+            read_consistent_replica.last,
+            max_execution_time.last,
+            straight_join.last,
+        ]
+        .into_iter()
+        .flatten(),
+    );
     effective_offsets.sort_unstable();
     (result, effective_offsets, warnings)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_last_bool(
     hints: &[Hint],
-    offsets: &HashMap<String, usize>,
-    counts: &HashMap<String, usize>,
-    name: &str,
+    occurrences: &Occurrences,
     display: &str,
     present: &mut bool,
     target: &mut bool,
     warnings: &mut Vec<HintWarning>,
 ) {
-    let Some(offset) = offsets.get(name).copied() else {
+    let Some(offset) = occurrences.last else {
         return;
     };
     let HintKind::Bool { value, .. } = hints[offset].kind else {
         unreachable!("boolean hint parser shape")
     };
-    if counts.get(name).copied().unwrap_or_default() > 1 {
+    if occurrences.count > 1 {
         warnings.push(HintWarning::ordinary(format!(
             "{display}() is defined more than once, only the last definition takes effect: {display}({value})"
         )));
@@ -512,6 +577,38 @@ mod tests {
     use super::*;
     use crate::statement::parse_stmt_hints;
     use tidb_ast::{Hint, HintKind};
+
+    #[test]
+    fn retained_hints_survive_ast_and_statement_context_edits() {
+        let mut stmt = tidb_parser::parse("select /*+ HASH_JOIN(t,u) */ 1").unwrap();
+        let tidb_ast::Stmt::Query(query) = &mut stmt else {
+            unreachable!()
+        };
+        let tidb_ast::QueryStmt::Select(select) = &mut **query else {
+            unreachable!()
+        };
+        let (mut parsed, _, _) = parse_stmt_hints(
+            &select.hints,
+            &mut |_: &str, _: &str| (true, None),
+            &mut |_: &str, _: &str, _: &str| Ok(0),
+            "",
+            0,
+        );
+        let snapshot = parsed.clone();
+        assert_eq!(select.hints.as_ptr(), parsed.original_table_hints.as_ptr());
+        let HintKind::Tables { tables, .. } = &mut select.hints[0].kind else {
+            unreachable!()
+        };
+        tables[0].name = "changed".to_owned();
+        assert_eq!(select.hints[0].restore(), "HASH_JOIN(`changed`, `u`)");
+        parsed.original_table_hints.retain(|_| false);
+        drop(stmt);
+        assert_eq!(
+            snapshot.original_table_hints[0].restore(),
+            "HASH_JOIN(`t`, `u`)"
+        );
+        assert!(parsed.original_table_hints.is_empty());
+    }
 
     fn hint_table(name: &str, db: Option<&str>) -> tidb_ast::HintTable {
         tidb_ast::HintTable {
@@ -567,7 +664,7 @@ mod tests {
                     hint_table("t1", Some("DB1")),
                     hint_table("idx", Some("DB1")),
                     hint_table("c1", Some("DB1")),
-                ],
+                ].into(),
             },
         }];
         let mut seen = Vec::new();
@@ -605,7 +702,7 @@ mod tests {
                     hint_table("t1", None),
                     hint_table("idx", None),
                     hint_table("c1", None),
-                ],
+                ].into(),
             },
         }];
         let mut seen = Vec::new();

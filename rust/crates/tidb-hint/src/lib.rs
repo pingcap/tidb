@@ -44,5 +44,5 @@ pub use query_block::{
 };
 pub use statement::{
     parse_stmt_hints, register_restricted_hint_checker, HintWarning, HypoIndexChecker,
-    RestrictedHintChecker, SetVarHintChecker, StmtHints,
+    RestrictedHintChecker, SetVarHintChecker, StmtHintSource, StmtHints,
 };

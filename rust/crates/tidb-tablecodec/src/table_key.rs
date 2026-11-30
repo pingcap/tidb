@@ -14,11 +14,12 @@
 
 //! Canonical TiDB table, record, index, and meta-key codec.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use tidb_datatype::Datum;
 
-use tidb_codec::decode_bytes;
+use tidb_codec::{decode_bytes, decode_compact_bytes, BYTES_FLAG, COMPACT_BYTES_FLAG};
 use tidb_codec::{decode_one, encode_key, INT_FLAG};
 use tidb_codec::{decode_int, decode_uint, encode_int, encode_int_to_cmp_uint};
 use tidb_codec::CodecError;
@@ -528,25 +529,86 @@ pub fn decode_row_key(key: &[u8]) -> Result<RecordHandle, TableKeyError> {
 
 /// Decodes a table index key into table/index IDs and SQL-rendered values.
 pub fn decode_index_key(key: &[u8]) -> Result<(i64, i64, Vec<String>), TableKeyError> {
+    decode_index_key_with(key, owned_index_text)
+}
+
+/// Decodes the byte strings returned by Go `DecodeIndexKey`. Compact values
+/// borrow the input, including values that are not valid UTF-8.
+pub fn decode_index_key_bytes(key: &[u8]) -> Result<(i64, i64, Vec<Cow<'_, [u8]>>), TableKeyError> {
+    decode_index_key_with(key, Ok)
+}
+
+fn decode_index_key_with<'a, T>(
+    key: &'a [u8],
+    project: impl Fn(Cow<'a, [u8]>) -> Result<T, TableKeyError>,
+) -> Result<(i64, i64, Vec<T>), TableKeyError> {
     let KeyHead::Index { table_id, index_id } =
         decode_key_head(key).map_err(|_| TableKeyError::InvalidIndexKey)?
     else {
         return Err(TableKeyError::InvalidIndexKey);
     };
-    let values = decode_values_bytes_to_strings(&key[PREFIX_LEN + ID_LEN..])?;
+    let values = decode_index_values(&key[PREFIX_LEN + ID_LEN..], project)?;
     Ok((table_id, index_id, values))
 }
 
 /// Decodes a complete datum-key stream into source SQL strings.
-pub fn decode_values_bytes_to_strings(mut values: &[u8]) -> Result<Vec<String>, TableKeyError> {
+pub fn decode_values_bytes_to_strings(values: &[u8]) -> Result<Vec<String>, TableKeyError> {
+    decode_index_values(values, owned_index_text)
+}
+
+fn owned_index_text(bytes: Cow<'_, [u8]>) -> Result<String, TableKeyError> {
+    match bytes {
+        // Reuse the decode buffer for short or likely ASCII text. The full
+        // conversion still validates every byte, including an unseen suffix.
+        Cow::Owned(value) if value.get(..128).is_none_or(<[u8]>::is_ascii) => {
+            String::from_utf8(value).map_err(|_| TableKeyError::InvalidIndexKey)
+        }
+        Cow::Borrowed(mut source) if source.len() >= 256 * 1024 => {
+            // Copy each validated block while it is still in cache. A code point
+            // can cross the block boundary, so validate the remainder together.
+            let mut text = String::with_capacity(source.len());
+            while let Some((block, rest)) = source.split_at_checked(32 * 1024) {
+                let Ok(block) = simdutf8::basic::from_utf8(block) else {
+                    break;
+                };
+                text.push_str(block);
+                source = rest;
+            }
+            let tail = simdutf8::basic::from_utf8(source).map_err(|_| TableKeyError::InvalidIndexKey)?;
+            text.push_str(tail);
+            Ok(text)
+        }
+        bytes => simdutf8::basic::from_utf8(&bytes)
+            .map(str::to_owned)
+            .map_err(|_| TableKeyError::InvalidIndexKey),
+    }
+}
+
+fn decode_index_values<'a, T>(
+    mut values: &'a [u8],
+    project: impl Fn(Cow<'a, [u8]>) -> Result<T, TableKeyError>,
+) -> Result<Vec<T>, TableKeyError> {
     let mut decoded = Vec::new();
-    while !values.is_empty() {
-        let (remain, datum) = decode_one(values).map_err(|_| TableKeyError::InvalidIndexKey)?;
-        decoded.push(
-            datum
-                .sql_string()
-                .map_err(|_| TableKeyError::InvalidIndexKey)?,
-        );
+    while let Some((&flag, payload)) = values.split_first() {
+        let (remain, bytes) = match flag {
+            BYTES_FLAG => {
+                let (remain, bytes) =
+                    decode_bytes(payload).map_err(|_| TableKeyError::InvalidIndexKey)?;
+                (remain, Cow::Owned(bytes))
+            }
+            COMPACT_BYTES_FLAG => {
+                let (remain, bytes) =
+                    decode_compact_bytes(payload).map_err(|_| TableKeyError::InvalidIndexKey)?;
+                (remain, Cow::Borrowed(bytes))
+            }
+            _ => {
+                let (remain, datum) =
+                    decode_one(values).map_err(|_| TableKeyError::InvalidIndexKey)?;
+                let bytes = datum.sql_bytes().map_err(|_| TableKeyError::InvalidIndexKey)?;
+                (remain, Cow::Owned(bytes))
+            }
+        };
+        decoded.push(project(bytes)?);
         values = remain;
     }
     Ok(decoded)
@@ -640,12 +702,4 @@ fn encode_handle(handle: &RecordHandle) -> Vec<u8> {
 }
 
 /// Renders bytes as lowercase hexadecimal without separators.
-pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        value.push(DIGITS[(byte >> 4) as usize] as char);
-        value.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    value
-}
+pub use tidb_goruntime::go_hex::encode_to_string as hex;

@@ -560,8 +560,11 @@ fn map_non_ascii<const CASE: u8, const RAW_ESCAPES: bool>(value: &str) -> Cow<'_
     }) else {
         return Cow::Borrowed(value);
     };
-    let mut output = String::with_capacity(value.len());
-    output.push_str(&value[..start]);
+    let (mut output, start) = map_two_byte_prefix::<CASE>(value, start).unwrap_or_else(|| {
+        let mut output = String::with_capacity(value.len());
+        output.push_str(&value[..start]);
+        (output, start)
+    });
     let mut raw = Vec::new();
     for character in value[start..].chars() {
         if RAW_ESCAPES && character as u32 >= RAW_BYTE_ESCAPE_BASE + 0x80 {
@@ -575,6 +578,33 @@ fn map_non_ascii<const CASE: u8, const RAW_ESCAPES: bool>(value: &str) -> Cow<'_
     }
     push_raw_bytes(&mut output, &mut raw);
     Cow::Owned(output)
+}
+
+// Rewrite a run of two-byte UTF-8 scalars in place while their mapped
+// lengths stay the same. The generic mapper resumes at the first other width.
+fn map_two_byte_prefix<const CASE: u8>(value: &str, start: usize) -> Option<(String, usize)> {
+    let first = value.as_bytes()[start..].first_chunk::<16>()?;
+    if !first.chunks_exact(2).all(|pair| pair[0] & 0xe0 == 0xc0) {
+        return None;
+    }
+    let mut bytes = value.as_bytes().to_vec();
+    let mut end = start;
+    for pair in bytes[start..].chunks_exact_mut(2) {
+        if pair[0] & 0xe0 != 0xc0 {
+            break;
+        }
+        // The input is valid UTF-8 and each preceding pair was a whole scalar.
+        let code = (usize::from(pair[0] & 31) << 6) | usize::from(pair[1] & 63);
+        let mapped = TWO_BYTE_MAPPINGS[usize::from(CASE)][code - 0x80];
+        if !(0x80..0x800).contains(&mapped) {
+            break;
+        }
+        pair[0] = 0xc0 | (mapped >> 6) as u8;
+        pair[1] = 0x80 | (mapped & 63) as u8;
+        end += 2;
+    }
+    bytes.truncate(end);
+    Some((String::from_utf8(bytes).expect("mapped complete UTF-8 pairs"), end))
 }
 
 /// The character `tidb_hack::raw_bytes` carries Go string byte `b` (not part
@@ -636,10 +666,42 @@ fn map_character(character: char, case: u8) -> char {
         };
     }
     let codepoint = character as u32;
-    let Some(&[low, high]) = CASE_PAGES.get((codepoint >> 8) as usize) else {
+    let Some(&[lo, hi]) = CASE_PAGES.get((codepoint >> 8) as usize) else {
         return character;
     };
-    let (mut low, mut high) = (usize::from(low), usize::from(high));
+    if lo == hi {
+        return character;
+    }
+    let mapped = if codepoint < 0x800 {
+        u32::from(TWO_BYTE_MAPPINGS[usize::from(case)][codepoint as usize - 0x80])
+    } else {
+        map_in_page(codepoint, case, lo, hi)
+    };
+    char::from_u32(mapped).expect("Go CaseRanges must map to a Unicode scalar")
+}
+
+// The 1,920 non-ASCII scalars encoded in two UTF-8 bytes need only 7.5 KiB
+// for both cases. Longer encodings use the sparse Unicode page index.
+static TWO_BYTE_MAPPINGS: [[u16; 0x780]; 2] = {
+    let mut tables = [[0; 0x780]; 2];
+    let mut case = 0;
+    while case < 2 {
+        let mut i = 0;
+        while i < 0x780 {
+            let codepoint = 0x80 + i as u32;
+            let [lo, hi] = CASE_PAGES[(codepoint >> 8) as usize];
+            let mapped = map_in_page(codepoint, case as u8, lo, hi);
+            assert!(mapped <= u16::MAX as u32);
+            tables[case][i] = mapped as u16;
+            i += 1;
+        }
+        case += 1;
+    }
+    tables
+};
+
+const fn map_in_page(codepoint: u32, case: u8, low: u16, high: u16) -> u32 {
+    let (mut low, mut high) = (low as usize, high as usize);
     while low < high {
         let middle = low + (high - low) / 2;
         let range = CASE_RANGES[middle];
@@ -653,15 +715,14 @@ fn map_character(character: char, case: u8) -> char {
             } else {
                 range.lower
             };
-            let mapped = if delta == UPPER_LOWER {
-                range.lo + ((codepoint - range.lo) & !1 | u32::from(case & 1))
+            return if delta == UPPER_LOWER {
+                range.lo + ((codepoint - range.lo) & !1 | (case & 1) as u32)
             } else {
                 codepoint.wrapping_add_signed(delta)
             };
-            return char::from_u32(mapped).expect("Go CaseRanges must map to a Unicode scalar");
         }
     }
-    character
+    codepoint
 }
 
 /// Go `strings.ToLower(left) == strings.ToLower(right)`: the comparison two
@@ -687,6 +748,43 @@ pub fn simple_fold(character: char) -> char {
         return lower;
     }
     map_character(character, UPPER_CASE)
+}
+
+/// Returns a hash-map key for Go `strings.EqualFold` equality. Each rune
+/// maps to the smallest member of its SimpleFold orbit, lowercased for ASCII.
+pub fn equal_fold_key(value: &str) -> Cow<'_, str> {
+    if value.is_ascii() {
+        return to_lowercase_cow(value);
+    }
+    let mut key = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while !chars.as_str().is_empty() {
+        let rest = chars.as_str();
+        if rest
+            .as_bytes()
+            .first_chunk::<32>()
+            .is_some_and(|block| block.is_ascii())
+        {
+            let start = key.len();
+            key.push_str(&rest[..32]);
+            key[start..].make_ascii_lowercase();
+            chars = rest[32..].chars();
+            continue;
+        }
+        let mut c = next_go_rune(&mut chars).expect("nonempty input");
+        if !c.is_ascii() {
+            loop {
+                let next = simple_fold(c);
+                if next <= c {
+                    c = next;
+                    break;
+                }
+                c = next;
+            }
+        }
+        key.push(c.to_ascii_lowercase());
+    }
+    Cow::Owned(key)
 }
 
 /// Go `strings.EqualFold`: equality under Unicode simple folding, which is
@@ -745,6 +843,22 @@ fn compare_case(left: &str, right: &str, compare: impl Fn(char, char) -> bool) -
 
     let (mut left, mut right) = (left.chars(), right.chars());
     loop {
+        // An identifier can return to ASCII after a Unicode character.
+        // Resume the block comparison without cutting through a Go rune.
+        let (l, r) = (left.as_str(), right.as_str());
+        if let (Some(a), Some(b)) = (
+            l.as_bytes().first_chunk::<64>(),
+            r.as_bytes().first_chunk::<64>(),
+        ) {
+            if (a[0] | b[0]).is_ascii() && a.is_ascii() && b.is_ascii() {
+                if !a.eq_ignore_ascii_case(b) {
+                    return false;
+                }
+                left = l[64..].chars();
+                right = r[64..].chars();
+                continue;
+            }
+        }
         match (next_go_rune(&mut left), next_go_rune(&mut right)) {
             (Some(left), Some(right)) if left == right || compare(left, right) => {}
             (None, None) => return true,

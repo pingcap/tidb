@@ -255,3 +255,60 @@ fn parse_query_groups_decoded_keys_and_keeps_the_parameter_limit() {
         ))
     );
 }
+
+#[test]
+fn bulk_query_keeps_binary_keys_and_duplicate_value_order() {
+    for names in [
+        ["z", "a%00", "a", "%61", "a%00%00"],
+        [
+            "abcdefgh-z",
+            "abcdefgh%00",
+            "abcdefgh",
+            "%61bcdefgh",
+            "abcdefgh%00%00",
+        ],
+    ] {
+        let mut expected = Values::default();
+        let mut query = String::new();
+        for i in 0..250 {
+            let name = names[i % names.len()];
+            let value = i.to_string();
+            expected.add(query_unescape(name.as_bytes()).unwrap(), value.as_bytes());
+            query.push_str(&format!("{name}={value}&"));
+        }
+        query.push_str("bad=%xy&skip;this=one");
+        let (values, error) = parse_query(query);
+        assert_eq!(values, expected);
+        assert_eq!(
+            error,
+            Some(Error::Other("invalid semicolon separator in query".into()))
+        );
+    }
+}
+
+#[test]
+fn unescape_checks_triplets_across_blocks_in_source_order() {
+    for offset in 0..64 {
+        let mut encoded = b"%2B".to_vec();
+        encoded.resize(3 + offset, b'+');
+        encoded.extend_from_slice(b"%aF%00");
+        let mut query = vec![b'+'];
+        query.resize(1 + offset, b' ');
+        query.extend_from_slice(&[0xaf, 0]);
+        assert_eq!(query_unescape(&encoded).unwrap(), query);
+        let mut path = vec![b'+'; 1 + offset];
+        path.extend_from_slice(&[0xaf, 0]);
+        assert_eq!(path_unescape(&encoded).unwrap(), path);
+
+        for bad in [b"%".as_slice(), b"%0", b"%GG", b"%%2", b"%A%"] {
+            let mut input = encoded.clone();
+            input.extend_from_slice(bad);
+            if bad.len() == 3 {
+                input.extend_from_slice(b"%XX");
+                input.resize(input.len() + 40, b'a');
+            }
+            assert_eq!(query_unescape(&input), Err(Error::Escape(bad.to_vec())));
+            assert_eq!(path_unescape(&input), Err(Error::Escape(bad.to_vec())));
+        }
+    }
+}

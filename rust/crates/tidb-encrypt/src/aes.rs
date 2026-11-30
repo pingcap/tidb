@@ -186,16 +186,36 @@ pub fn aes_decrypt_with_ecb(data: &[u8], key: &[u8]) -> Result<Vec<u8>, EncryptE
 
 /// Derives an AES key using MySQL's historical XOR-folding algorithm.
 pub fn derive_key_mysql(key: &[u8], block_size: usize) -> Vec<u8> {
-    let mut derived = vec![0; block_size];
-    let mut index = 0;
-    for value in key {
-        if index == block_size {
-            index = 0;
-        }
-        derived[index] ^= value;
-        index += 1;
+    match block_size {
+        16 => return fold_key::<16>(key),
+        24 => return fold_key::<24>(key),
+        32 => return fold_key::<32>(key),
+        _ => {}
+    }
+    if key.len() <= block_size {
+        let mut derived = Vec::with_capacity(block_size);
+        derived.extend_from_slice(key);
+        derived.resize(block_size, 0);
+        return derived;
+    }
+
+    let (first, rest) = key.split_at(block_size);
+    let mut derived = first.to_vec();
+    for chunk in rest.chunks(block_size) {
+        xor_bytes(&mut derived, chunk);
     }
     derived
+}
+
+// AES key widths are fixed, so the compiler can fold whole blocks in registers.
+fn fold_key<const N: usize>(key: &[u8]) -> Vec<u8> {
+    let (blocks, tail) = key.as_chunks::<N>();
+    let mut derived = [0; N];
+    for block in blocks {
+        xor_bytes(&mut derived, block);
+    }
+    xor_bytes(&mut derived, tail);
+    derived.to_vec()
 }
 
 fn validate_iv(iv: &[u8], panic_message: &str) -> [u8; AES_BLOCK_SIZE] {
@@ -739,5 +759,19 @@ mod tests {
             to_hex(&derive_key_mysql(b"MySecretVeryLooooongPassword", 16)),
             "22163D0233131607210A001D4C6F6F6F"
         );
+
+        // Cover exact blocks and partial tails for every AES key width and
+        // for widths accepted by the general MySQL helper.
+        for width in [1, 7, 16, 24, 32, 33] {
+            let key: Vec<_> = (0..3 * width).map(|i| (i * 71) as u8).collect();
+            for len in 0..=key.len() {
+                let mut expected = vec![0; width];
+                for (i, &byte) in key[..len].iter().enumerate() {
+                    expected[i % width] ^= byte;
+                }
+                assert_eq!(derive_key_mysql(&key[..len], width), expected);
+            }
+        }
+        assert!(derive_key_mysql(&[], 0).is_empty());
     }
 }

@@ -21,13 +21,12 @@ use tidb_jemalloc as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::num::IntErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::LazyLock;
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
+use base64_simd::{AsOut as _, STANDARD};
 use prost::Message;
 use snap::raw::{Decoder as SnappyDecoder, Encoder as SnappyEncoder};
 use tidb_proto::tipb::access_object::AccessObject as AccessObjectKind;
@@ -261,16 +260,229 @@ pub fn encode_task_type_for_normalize(is_root: bool, store_type: u8) -> String {
 
 /// Snappy-compresses and standard-base64 encodes bytes.
 pub fn compress(input: &[u8]) -> String {
-    let compressed = SnappyEncoder::new()
+    // An empty Snappy block contains only the zero length varint.
+    if input.is_empty() {
+        return "AA==".to_owned();
+    }
+    let mut encoder = SnappyEncoder::new();
+    let mut small = [0; 128];
+    if input.len() <= 64 {
+        // Snappy's maximum block length at 64 bytes fits in this buffer.
+        let n = encoder
+            .compress(input, &mut small)
+            .expect("checked Snappy capacity");
+        return STANDARD.encode_to_string(&small[..n]);
+    }
+    let compressed = encoder
         .compress_vec(input)
         .expect("a byte slice always fits a Snappy block");
-    STANDARD.encode(compressed)
+    STANDARD.encode_to_string(compressed)
 }
 
 /// Standard-base64 decodes and Snappy-decompresses a block.
 pub fn decompress(input: &[u8]) -> std::result::Result<Vec<u8>, PlanCodecError> {
-    let compressed = STANDARD.decode(input)?;
-    Ok(SnappyDecoder::new().decompress_vec(&compressed)?)
+    const SMALL_ENCODED_LEN: usize = 128;
+    let mut small = [0; SMALL_ENCODED_LEN / 4 * 3];
+    if input.len() <= SMALL_ENCODED_LEN {
+        let mut text = input;
+        let mut symbols = [0; SMALL_ENCODED_LEN];
+        // Below one SIMD lane, retrying directly with Go's scalar rules
+        // costs less than normalizing the input first.
+        if input.len() > 16 {
+            while matches!(text.last(), Some(b'\r' | b'\n')) {
+                text = &text[..text.len() - 1];
+            }
+            if matches!(text.first(), Some(b'\r' | b'\n')) {
+                text = &text[leading_line_breaks(text)..];
+            }
+            if text.len() >= 48 && memchr::memchr2(b'\r', b'\n', text).is_some() {
+                let used = copy_base64_symbols(text, &mut symbols);
+                text = &symbols[..used];
+            }
+        }
+        if let Ok(block) = STANDARD.decode(text, small.as_mut_slice().as_out()) {
+            return Ok(SnappyDecoder::new().decompress_vec(block)?);
+        }
+        let n = decode_base64_tail(input, &mut small)?;
+        return Ok(SnappyDecoder::new().decompress_vec(&small[..n])?);
+    }
+    if let Ok(block) = STANDARD.decode_to_vec(input) {
+        return Ok(SnappyDecoder::new().decompress_vec(&block)?);
+    }
+    Ok(SnappyDecoder::new().decompress_vec(&decode_go_base64(input)?)?)
+}
+
+// A value outside the sextet range marks a non-alphabet byte.
+const BASE64_DIGITS: [u8; 256] = {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut digits = [u8::MAX; 256];
+    let mut i = 0;
+    while i < alphabet.len() {
+        digits[alphabet[i] as usize] = i as u8;
+        i += 1;
+    }
+    digits
+};
+
+// Decode a short block, including the unused low bits that Go ignores.
+fn decode_base64_tail(input: &[u8], dst: &mut [u8]) -> Result<usize, base64::DecodeError> {
+    use base64::DecodeError::{InvalidByte, InvalidLength};
+    let mut word = 0u32;
+    let mut count = 0;
+    let mut len = 0;
+    for (index, &byte) in input.iter().enumerate() {
+        let digit = BASE64_DIGITS[usize::from(byte)];
+        if digit < 64 {
+            word = (word << 6) | u32::from(digit);
+            count += 1;
+            if count == 4 {
+                dst[len..len + 3].copy_from_slice(&word.to_be_bytes()[1..]);
+                len += 3;
+                count = 0;
+            }
+        } else if byte == b'=' {
+            check_padding(input, index, count)?;
+            let final_bytes = (word << (6 * (4 - count))).to_be_bytes();
+            dst[len..len + count - 1].copy_from_slice(&final_bytes[1..count]);
+            return Ok(len + count - 1);
+        } else if !matches!(byte, b'\r' | b'\n') {
+            return Err(InvalidByte(index, byte));
+        }
+    }
+    if count == 0 {
+        Ok(len)
+    } else {
+        Err(InvalidLength(input.len() - count))
+    }
+}
+
+// Go's decodeQuantum reports offsets against the original input, including
+// the byte immediately before an incorrect second '=' after skipped CR/LF.
+fn check_padding(input: &[u8], pad: usize, count: usize) -> Result<(), base64::DecodeError> {
+    use base64::DecodeError::{InvalidByte, InvalidLength};
+    if count < 2 {
+        return Err(InvalidByte(pad, b'='));
+    }
+    let mut cursor = pad + 1;
+    if count == 2 {
+        cursor += leading_line_breaks(&input[cursor..]);
+        match input.get(cursor) {
+            Some(b'=') => cursor += 1,
+            Some(_) => return Err(InvalidByte(cursor - 1, input[cursor - 1])),
+            None => return Err(InvalidLength(cursor)),
+        }
+    }
+    cursor += leading_line_breaks(&input[cursor..]);
+    if let Some(&extra) = input.get(cursor) {
+        return Err(InvalidByte(cursor, extra));
+    }
+    Ok(())
+}
+
+/// Go's StdEncoding skips CR/LF and ignores unused low bits in the last symbol.
+#[cold]
+fn decode_go_base64(input: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    const CHUNK: usize = 256;
+    // Leave room for a carried quartet whose padding crosses a block boundary.
+    let mut symbols = [0; CHUNK + 4];
+    let mut decoded = [0; CHUNK / 4 * 3 + 2];
+    let mut pending = 0;
+    let mut result = Vec::new();
+    let start = if matches!(input.first(), Some(b'\r' | b'\n')) {
+        leading_line_breaks(input)
+    } else {
+        0
+    };
+    let rest = &input[start..];
+    let (head, rest) = rest.split_at(rest.len().min(16));
+    let mut offset = start;
+    for data in std::iter::once(head).chain(rest.chunks(CHUNK)) {
+        let used = pending + copy_base64_symbols(data, &mut symbols[pending..]);
+        let whole = used & !3;
+        let tail = &symbols[whole..used];
+        let bytes =
+            base64_simd::STANDARD_NO_PAD.decode(&symbols[..whole], decoded.as_mut_slice().as_out());
+        match bytes {
+            Ok(bytes) if tail.iter().all(|b| BASE64_DIGITS[usize::from(*b)] < 64) => {
+                if !bytes.is_empty() {
+                    if result.is_empty() {
+                        result.reserve((input.len() - start) / 4 * 3);
+                    }
+                    result.extend_from_slice(bytes);
+                }
+                pending = used - whole;
+                symbols.copy_within(whole..used, 0);
+                offset += data.len();
+            }
+            _ => {
+                let bad = symbols[..used]
+                    .iter()
+                    .position(|&b| BASE64_DIGITS[usize::from(b)] == u8::MAX)
+                    .expect("an invalid symbol or padding ended the block");
+                let byte = symbols[bad];
+                // The carry contains only alphabet bytes, so the first raw
+                // occurrence of this byte is the one flagged in this block.
+                let at = offset + memchr::memchr(byte, data).unwrap();
+                if byte != b'=' {
+                    return Err(base64::DecodeError::InvalidByte(at, byte));
+                }
+                check_padding(input, at, bad % 4)?;
+                let end = (bad | 3) + 1;
+                symbols[bad..end].fill(b'=');
+                let n = decode_base64_tail(&symbols[..end], &mut decoded)?;
+                result.extend_from_slice(&decoded[..n]);
+                return Ok(result);
+            }
+        }
+    }
+    if pending == 0 {
+        Ok(result)
+    } else {
+        Err(base64::DecodeError::InvalidLength(input.len() - pending))
+    }
+}
+
+// Copy a block without CR/LF. Long symbol runs are copied together; when
+// line breaks cluster, compacting bytes avoids a search and copy per symbol.
+fn copy_base64_symbols(data: &[u8], symbols: &mut [u8]) -> usize {
+    let mut breaks = memchr::memchr2_iter(b'\r', b'\n', data);
+    let first = breaks.next().unwrap_or(data.len());
+    symbols[..first].copy_from_slice(&data[..first]);
+    let mut used = first;
+    if first < data.len() {
+        let rest = &data[first + 1..];
+        let sample = &rest[..rest.len().min(32)];
+        if sample.iter().filter(|b| matches!(b, b'\r' | b'\n')).count() > 2 {
+            for &byte in rest {
+                symbols[used] = byte;
+                used += usize::from(!matches!(byte, b'\r' | b'\n'));
+            }
+        } else {
+            let mut start = first + 1;
+            for end in breaks.chain(std::iter::once(data.len())) {
+                let run = &data[start..end];
+                symbols[used..used + run.len()].copy_from_slice(run);
+                used += run.len();
+                start = end + 1;
+            }
+        }
+    }
+
+    used
+}
+
+fn leading_line_breaks(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    for block in bytes.as_chunks::<16>().0 {
+        if block.map(|b| matches!(b, b'\r' | b'\n')) != [true; 16] {
+            break;
+        }
+        i += 16;
+    }
+    i + bytes[i..]
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count()
 }
 
 /// Decodes a compressed textual plan into its aligned tree display.
@@ -316,9 +528,20 @@ struct PlanInfo<'a> {
     fields: Vec<Cow<'a, [u8]>>,
 }
 
+fn split_bytes(input: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+    memchr::memchr_iter(separator, input)
+        .chain(std::iter::once(input.len()))
+        .map(move |end| {
+            let field = &input[start..end];
+            start = end + 1;
+            field
+        })
+}
+
 fn build_plan_tree(plan: &[u8], add_header: bool) -> std::result::Result<Vec<u8>, PlanCodecError> {
     let mut infos = Vec::new();
-    for node in plan.split(|byte| *byte == b'\n') {
+    for node in split_bytes(plan, b'\n') {
         if let Some(info) = decode_plan_info(node)? {
             infos.push(info);
         }
@@ -445,7 +668,7 @@ fn field_widths(infos: &[PlanInfo<'_>], indents: &[Vec<char>]) -> Vec<usize> {
 }
 
 fn decode_plan_info(value: &[u8]) -> std::result::Result<Option<PlanInfo<'_>>, PlanCodecError> {
-    let mut values = value.split(|byte| *byte == b'\t');
+    let mut values = split_bytes(value, b'\t');
     let depth = values.next().expect("split includes the first field");
     let Some(id_field) = values.next() else {
         return Ok(None);
@@ -547,9 +770,16 @@ pub fn encode_plan_node(
     disk_info: &str,
     output: &mut String,
 ) {
-    let plan_id = type_string_to_physical_id(plan_type);
-    write!(output, "{depth}\t{plan_id}_{id}\t{task_type}\t").expect("writing to a String");
-    write_plan_float(output, row_count, row_count.round() == row_count);
+    append_node_ids(output, depth, plan_type);
+    output.push('_');
+    output.push_str(id);
+    output.push('\t');
+    output.push_str(task_type);
+    output.push('\t');
+    output.push_str(&format_plan_float(
+        row_count,
+        row_count.round() == row_count,
+    ));
     output.push('\t');
     append_escaped_info(output, explain_info);
     if !act_rows.is_empty()
@@ -573,39 +803,45 @@ pub fn normalize_plan_node(
     explain_info: &str,
     output: &mut String,
 ) {
-    let plan_id = type_string_to_physical_id(plan_type);
-    writeln!(output, "{depth}\t{plan_id}\t{task_type}\t{explain_info}")
-        .expect("writing to a String");
+    append_node_ids(output, depth, plan_type);
+    output.push('\t');
+    output.push_str(task_type);
+    output.push('\t');
+    output.push_str(explain_info);
+    output.push('\n');
+}
+
+fn append_node_ids(output: &mut String, depth: isize, plan_type: &str) {
+    let mut buffer = itoa::Buffer::new();
+    output.push_str(buffer.format(depth));
+    output.push('\t');
+    output.push_str(buffer.format(type_string_to_physical_id(plan_type)));
 }
 
 fn append_escaped_info(output: &mut String, value: &str) {
-    let mut start = 0;
-    for (index, control) in value.match_indices(['\t', '\n']) {
-        output.push_str(&value[start..index]);
-        output.push_str(if control == "\t" { "\\t" } else { "\\n" });
-        start = index + 1;
+    let mut rest = value;
+    // Nearby escapes are common in multiline operator details. Scan a short
+    // prefix directly before searching longer spans with memchr.
+    while let Some(index) = rest
+        .as_bytes()
+        .iter()
+        .take(8)
+        .position(|&b| matches!(b, b'\t' | b'\n'))
+        .or_else(|| memchr::memchr2(b'\t', b'\n', rest.as_bytes().get(8..)?).map(|i| i + 8))
+    {
+        output.push_str(&rest[..index]);
+        output.push_str(if rest.as_bytes()[index] == b'\t' {
+            "\\t"
+        } else {
+            "\\n"
+        });
+        rest = &rest[index + 1..];
     }
-    output.push_str(&value[start..]);
+    output.push_str(rest);
 }
 
 fn format_plan_float(value: f64, integral: bool) -> String {
-    let mut output = String::new();
-    write_plan_float(&mut output, value, integral);
-    output
-}
-
-fn write_plan_float(output: &mut String, value: f64, integral: bool) {
-    if value.is_nan() {
-        output.push_str("NaN");
-    } else if value == f64::INFINITY {
-        output.push_str("+Inf");
-    } else if value == f64::NEG_INFINITY {
-        output.push_str("-Inf");
-    } else if integral {
-        write!(output, "{value:.0}").expect("writing to a String");
-    } else {
-        write!(output, "{value:.2}").expect("writing to a String");
-    }
+    tidb_goruntime::go_strconv::format_float(value, b'f', if integral { 0 } else { 2 }, 64)
 }
 
 const NO_RUNTIME_TITLES: [&str; 6] = [
@@ -1070,6 +1306,29 @@ mod tests {
     }
 
     #[test]
+    fn encode_nodes_append_to_the_plan_stream() {
+        let mut output = String::from("plan\n");
+        encode_plan_node(
+            2,
+            "7",
+            TYPE_TABLE_FULL_SCAN,
+            1203.125,
+            "1_0",
+            "列\t0\n",
+            "",
+            "",
+            "8 Bytes",
+            "",
+            &mut output,
+        );
+        normalize_plan_node(3, "unknown", "1", "列\t0", &mut output);
+        assert_eq!(
+            output,
+            "plan\n2\t43_7\t1_0\t1203.12\t列\\t0\\n\t\t\t8 Bytes\t\n3\t0\t1\t列\t0\n"
+        );
+    }
+
+    #[test]
     fn decode_plan_aligns_missing_columns_and_preserves_bytes() {
         let raw = b"0\t31\t0\troot\n1\t1_\t1_1\t\xff\tlast\tstill\n1\t43\t1\tleaf\n";
         assert_eq!(
@@ -1085,6 +1344,45 @@ mod tests {
               \t\xe2\x94\x9c\xe2\x94\x80Selection_   \tcop[tiflash]\t\xff      \tlast\tstill\n\
               \t\xe2\x94\x94\xe2\x94\x80TableFullScan\tcop         \tleaf   \t    \t"
         );
+    }
+
+    #[test]
+    fn decompress_accepts_go_base64_and_reports_input_offsets() {
+        // AA== is the Snappy block for an empty plan.
+        for encoded in [b"\rA\nA=\r=".as_slice(), b"AB=="] {
+            assert_eq!(decompress(encoded).unwrap(), b"");
+        }
+        for (encoded, offset) in [
+            (b"AA=".as_slice(), 3),
+            (b"A\nA=\n&", 4),
+            (b"AA==\n!", 5),
+            (b"A\nA", 1),
+        ] {
+            assert_eq!(
+                decompress(encoded).unwrap_err().to_string(),
+                format!("illegal base64 data at input byte {offset}")
+            );
+        }
+    }
+
+    #[test]
+    fn decompress_wrapped_base64_across_block_boundaries() {
+        let data: Vec<u8> = (0..=255).collect();
+        let encoded = compress(&data);
+        for width in [63, 64, 65, 127, 128, 129, 255, 256, 257] {
+            let wrapped = encoded.as_bytes().chunks(width).collect::<Vec<_>>().join(&b'\n');
+            assert_eq!(decompress(&wrapped).unwrap(), data);
+        }
+        for breaks in 0..8 {
+            let mut encoded = b"AAAA".repeat(63);
+            encoded.extend(std::iter::repeat_n(b'\n', breaks));
+            encoded.extend_from_slice(b"AA=\r\n!");
+            let offset = encoded.len() - 2;
+            assert_eq!(
+                decompress(&encoded).unwrap_err().to_string(),
+                format!("illegal base64 data at input byte {offset}")
+            );
+        }
     }
 
     #[test]

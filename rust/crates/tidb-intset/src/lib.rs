@@ -266,21 +266,32 @@ impl FastIntSet {
 
     /// Go `UnionWith`.
     pub fn union_with(&mut self, rhs: &FastIntSet) {
-        if rhs.large.is_none() {
-            self.small |= rhs.small;
-            if let Some(left) = &mut self.large {
-                left.insert_small(rhs.small);
-            }
-            return;
+        self.small |= rhs.small;
+        if let Some(right) = &rhs.large {
+            let left = self
+                .large
+                .get_or_insert_with(|| SparseSet::from_small(self.small));
+            left.union_with(right);
+        } else if let Some(left) = &mut self.large {
+            left.insert_small(rhs.small);
         }
-        *self = self.union(rhs);
     }
 
     /// Go `Intersection`.
     pub fn intersection(&self, rhs: &FastIntSet) -> FastIntSet {
-        let mut r = self.copy();
-        r.intersection_with(rhs);
-        r
+        let large = self
+            .large
+            .as_ref()
+            .zip(rhs.large.as_ref())
+            .map(|(left, right)| {
+                let mut result = left.clone();
+                result.intersection_with(right);
+                result
+            });
+        FastIntSet {
+            small: self.small & rhs.small,
+            large,
+        }
     }
 
     /// Go `IntersectionWith`.
@@ -696,6 +707,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sparse_algebra_keeps_cardinality_across_partial_block_merges() {
+        // Inserting at both ends exercises split deque storage. New bits in
+        // existing blocks precede the first missing block in the union.
+        let mut left = FastIntSet::default();
+        for i in 1..=40 {
+            left.insert(-512 * i);
+            left.insert(512 * i);
+        }
+        let mut right = FastIntSet::default();
+        for i in -40..=-20 {
+            right.insert(512 * i);
+            right.insert(512 * i + 1);
+        }
+        right.insert(-17);
+        right.insert(64);
+        right.insert(MAX_INT);
+        let original = left
+            .sorted_array()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let rhs = right
+            .sorted_array()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let union: Vec<_> = original.union(&rhs).copied().collect();
+        let difference: Vec<_> = original.difference(&rhs).copied().collect();
+
+        for _ in 0..2 {
+            left.union_with(&right);
+            assert_eq!(left.sorted_array(), union);
+            assert_eq!(left.len(), union.len());
+            assert!(right.subset_of(&left));
+        }
+        for _ in 0..2 {
+            left.difference_with(&right);
+            assert_eq!(left.sorted_array(), difference);
+            assert_eq!(left.len(), difference.len());
+            assert!(!left.intersects(&right));
+        }
+    }
+
     // Go TestFastIntSetAddRange.
     #[test]
     fn add_range() {
@@ -733,6 +786,27 @@ mod tests {
         assert_eq!(set.next(MAX_INT - 1), (MAX_INT - 1, true));
         assert_eq!(set.next(MAX_INT), (MAX_INT, false));
         assert!(set.has(MAX_INT));
+    }
+
+    #[test]
+    fn sparse_ranges_after_growing_at_both_ends() {
+        let mut set = FastIntSet::default();
+        let mut expected = std::collections::BTreeSet::new();
+        for i in 1..=48 {
+            for value in [-i * 513, i * 513] {
+                set.insert(value);
+                expected.insert(value);
+            }
+        }
+        for (from, to) in [(-2049, 4097), (-128, -65), (4095, 4100)] {
+            set.add_range(from, to);
+            expected.extend(from..=to);
+            assert_eq!(set.len(), expected.len());
+            assert_eq!(
+                set.sorted_array(),
+                expected.iter().copied().collect::<Vec<_>>()
+            );
+        }
     }
 
     // Go TestGetSmallUInt64.

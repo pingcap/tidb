@@ -50,7 +50,7 @@ fn empty_select() -> SelectStmt {
         is_in_braces: false,
         with_before_braces: false,
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         sql_small_result: false,
         sql_big_result: false,
@@ -387,6 +387,31 @@ fn between_expr_restore() {
         };
         assert_eq!(expr.restore(), want);
     }
+}
+
+#[test]
+fn generated_column_restore_uses_lowercase_keywords() {
+    let condition = Expr::Between {
+        expr: Box::new(column(&["a"])),
+        low: Box::new(int("1")),
+        high: Box::new(int("2")),
+        not: true,
+    };
+    let value = Expr::Collate {
+        expr: Box::new(column(&["t", "v"])),
+        collation: "utf8mb4_bin".to_owned(),
+    };
+    let expr = Expr::Case {
+        value: None,
+        when_clauses: vec![(condition, value)],
+        else_clause: Some(Box::new(int("0"))),
+    };
+    let flags = RestoreFlags::KEYWORD_LOWERCASE | RestoreFlags::WITHOUT_TABLE_NAME
+        | RestoreFlags::NAME_BACK_QUOTES;
+    assert_eq!(
+        expr.restore_with_flags(flags),
+        "case when `a` not between 1 and 2 then `v` collate utf8mb4_bin else 0 end"
+    );
 }
 
 /// `pkg/parser/ast/expressions_test.go::TestCaseExpr`.

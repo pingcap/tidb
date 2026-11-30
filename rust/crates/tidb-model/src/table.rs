@@ -941,9 +941,7 @@ pub fn find_fk_info_by_name(
     foreign_keys: &GoSharedPointerSlice<FKInfo>,
     name: &str,
 ) -> Option<GoShared<FKInfo>> {
-    foreign_keys
-        .iter_deref()
-        .find(|foreign_key| foreign_key.read().name.lowercase() == name)
+    foreign_keys.find_deref(|foreign_key| foreign_key.name.lowercase() == name)
 }
 
 /// Compatibility spelling for callers that previously requested a mutable

@@ -20,6 +20,8 @@ use tidb_jemalloc as _;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use yoke::{either::EitherCart, Yoke};
+use zerocopy::FromZeros;
 
 /// A byte-slice descriptor over shared backing storage.
 ///
@@ -27,7 +29,7 @@ use std::rc::Rc;
 /// matching assignment of a Go byte slice.
 #[derive(Clone)]
 pub struct ArenaBytes {
-    storage: Option<Rc<[Cell<u8>]>>,
+    storage: Backing,
     start: usize,
     len: usize,
     capacity: usize,
@@ -35,7 +37,7 @@ pub struct ArenaBytes {
 
 impl ArenaBytes {
     fn fresh(length: usize, capacity: usize) -> Self {
-        let storage = (capacity != 0).then(|| new_storage(capacity));
+        let storage = new_storage(capacity);
         let mut bytes = Self {
             storage,
             start: 0,
@@ -46,9 +48,9 @@ impl ArenaBytes {
         bytes
     }
 
-    fn shared(storage: Rc<[Cell<u8>]>, start: usize, capacity: usize) -> Self {
+    fn shared(storage: Backing, start: usize, capacity: usize) -> Self {
         Self {
-            storage: Some(storage),
+            storage,
             start,
             len: 0,
             capacity,
@@ -56,7 +58,7 @@ impl ArenaBytes {
     }
 
     fn backing(&self) -> &[Cell<u8>] {
-        self.storage.as_deref().unwrap_or(&[])
+        self.storage.get()
     }
 
     /// Reslices to `length` without clearing bytes newly brought into view.
@@ -101,15 +103,50 @@ impl ArenaBytes {
 
     /// Copies the logical slice bytes into an owned vector.
     pub fn to_vec(&self) -> Vec<u8> {
-        self.backing()[self.start..self.start + self.len]
-            .iter()
-            .map(Cell::get)
-            .collect()
+        let source = &self.backing()[self.start..self.start + self.len];
+        // For large snapshots, leave zero blocks to the allocator. Test short
+        // groups so populated blocks can go straight to the copy.
+        if source.len() < 8 * 1024 * 1024 {
+            return source.iter().map(Cell::get).collect();
+        }
+        let mut result = vec![0; source.len()];
+        for (from, to) in source.chunks(16 * 1024).zip(result.chunks_mut(16 * 1024)) {
+            if from
+                .chunks(256)
+                .any(|group| group.iter().fold(0, |acc, b| acc | b.get()) != 0)
+            {
+                for (to, from) in to.iter_mut().zip(from) {
+                    *to = from.get();
+                }
+            }
+        }
+        result
     }
 }
 
-fn new_storage(capacity: usize) -> Rc<[Cell<u8>]> {
-    (0..capacity).map(|_| Cell::new(0)).collect()
+// Keep a direct slice alongside its owner so a byte access does not need to
+// follow an extra pointer through the box. Cloning keeps both views aliased.
+type Owner = EitherCart<Rc<[Cell<u8>]>, Rc<Box<[Cell<u8>]>>>;
+type Backing = Yoke<&'static [Cell<u8>], Option<Owner>>;
+
+#[inline]
+fn new_storage(capacity: usize) -> Backing {
+    if capacity == 0 {
+        Yoke::new_owned(&[])
+    } else if capacity < 1024 * 1024 {
+        // A single allocation holds both the reference count and the bytes.
+        let bytes: Rc<[Cell<u8>]> = (0..capacity).map(|_| Cell::new(0)).collect();
+        Yoke::<&'static [Cell<u8>], _>::attach_to_cart(bytes, |s| s)
+            .wrap_cart_in_either_a()
+            .wrap_cart_in_option()
+    } else {
+        // Ask for zeroed memory directly so untouched pages can stay lazy.
+        let bytes =
+            <[Cell<u8>]>::new_box_zeroed_with_elems(capacity).expect("arena allocation failed");
+        Yoke::<&'static [Cell<u8>], _>::attach_to_cart(Rc::new(bytes), |s| s)
+            .wrap_cart_in_either_b()
+            .wrap_cart_in_option()
+    }
 }
 
 /// Pre-allocates memory to reduce memory allocation cost. It is not
@@ -128,7 +165,7 @@ pub trait Allocator {
 
 /// A simple implementation of [`Allocator`].
 pub struct SimpleAllocator {
-    arena: Rc<[Cell<u8>]>,
+    arena: Backing,
     off: usize,
 }
 
@@ -136,7 +173,8 @@ impl SimpleAllocator {
     /// Creates a `SimpleAllocator` with a specified capacity.
     pub fn new(capacity: usize) -> Self {
         Self {
-            arena: new_storage(capacity),
+            // The strict fit check can only issue empty slices at capacities 0 and 1.
+            arena: new_storage(if capacity == 1 { 0 } else { capacity }),
             off: 0,
         }
     }
@@ -149,8 +187,8 @@ impl Allocator for SimpleAllocator {
             .off
             .checked_add(capacity)
             .expect("arena allocation offset overflow");
-        if end < self.arena.len() {
-            let bytes = ArenaBytes::shared(Rc::clone(&self.arena), self.off, capacity);
+        if end < self.arena.get().len() {
+            let bytes = ArenaBytes::shared(self.arena.clone(), self.off, capacity);
             self.off = end;
             return bytes;
         }
@@ -227,7 +265,7 @@ mod tests {
 
         arena.reset();
         assert_eq!(arena.off, 0);
-        assert_eq!(arena.arena.len(), ARENA_CAP);
+        assert_eq!(arena.arena.get().len(), ARENA_CAP);
     }
 
     #[test]
@@ -265,5 +303,34 @@ mod tests {
         assert_eq!(bytes.to_vec(), b"z");
         assert_eq!(alias.to_vec(), b"zbc");
         assert_eq!(prefix.to_vec(), b"p\0");
+    }
+    #[test]
+    fn large_snapshot_keeps_offsets_aliases_and_zero_blocks() {
+        const BLOCK: usize = 16 * 1024;
+        let len = 8 * 1024 * 1024 + BLOCK + 3;
+        let mut arena = SimpleAllocator::new(len + 4);
+        let prefix = arena.alloc_with_len(3, 3);
+        prefix.set(2, 99);
+        let mut bytes = arena.alloc_with_len(len, len);
+        let alias = bytes.clone();
+        let mut expected = vec![0; len];
+        for (index, value) in [
+            (BLOCK - 1, 1),
+            (BLOCK, 2),
+            (3 * BLOCK + 255, 3),
+            (len - 1, 4),
+        ] {
+            alias.set(index, value);
+            expected[index] = value;
+        }
+        let snapshot = bytes.to_vec();
+        assert_eq!(snapshot, expected);
+        bytes.set_len(BLOCK);
+        alias.set(BLOCK - 1, 5);
+        assert_eq!(bytes.get(BLOCK - 1), Some(5));
+        assert_eq!(snapshot[BLOCK - 1], 1);
+        assert_eq!(prefix.get(2), Some(99));
+        drop(arena);
+        assert_eq!(alias.get(len - 1), Some(4));
     }
 }

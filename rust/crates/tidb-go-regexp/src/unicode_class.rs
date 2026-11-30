@@ -65,9 +65,23 @@ pub(super) struct PrefixedClass {
 
 impl PrefixedClass {
     pub(super) fn compile(body: &str, folded: bool) -> Option<Self> {
-        let (prefix, atom) = body.split_at(body.find('[')?);
+        let (prefix, atom) = body.split_at(body.find(['[', '\\'])?);
         if !prefix.is_ascii() || prefix.chars().any(regex_syntax::is_meta_character) {
             return None;
+        }
+        if atom.starts_with('\\') {
+            // A single Unicode property needs just one rune lookup. Repeated
+            // properties use the regex engine for throughput on long strings.
+            if !matches!(split_property(atom)?.1, "" | "?" | "??") {
+                return None;
+            }
+            let run = compile_property(atom, folded)?.ok()?;
+            return Some(Self {
+                prefix: prefix.into(),
+                run,
+                folded,
+                folds_non_ascii: false,
+            });
         }
         let (class, suffix, folds_non_ascii) = if let Some(suffix) = atom.strip_prefix("[0-9]") {
             (&DIGITS, suffix, false)
@@ -410,6 +424,9 @@ impl ClassRun {
     }
 
     fn matches_all(&self, text: &str) -> bool {
+        if text.len() < self.minimum || text.len().div_ceil(4) > self.maximum {
+            return false;
+        }
         if text.is_ascii() {
             return Predicate {
                 left: Boundary::Text,

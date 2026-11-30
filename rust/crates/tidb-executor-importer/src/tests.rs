@@ -209,6 +209,43 @@ fn test_import_controller_mapping() {
     }
 }
 
+#[test]
+fn field_mapping_uses_go_equal_fold_on_the_original_name() {
+    let table = mapping_table();
+    let column = table.visible_columns()[0].1.info.clone();
+    column.write().name = tidb_ast::CiString::new("ſ");
+    let stmt = import("IMPORT INTO t FROM '/data.csv'");
+    let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
+    let args = ASTArgs {
+        columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column("s".into())],
+        ..Default::default()
+    };
+    let ctrl = LoadDataController::new(plan, table, args).unwrap();
+    assert!(ctrl.field_mappings[0]
+        .column
+        .as_ref()
+        .unwrap()
+        .ptr_eq(&column));
+    assert!(ctrl.insert_columns[0].ptr_eq(&column));
+}
+
+#[test]
+fn missing_empty_column_returns_column_count_error() {
+    let stmt = import("IMPORT INTO t FROM '/data.csv'");
+    let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
+    let args = ASTArgs {
+        columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column(String::new())],
+        ..Default::default()
+    };
+    let err = LoadDataController::new(plan, mapping_table(), args)
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(
+        err.code,
+        tidb_exeerrors::ERR_COLUMNS_NOT_MATCHED.to_sql_error().code
+    );
+}
+
 /// Go `TestPlanUseNewCollate`'s legacy fallback and captured-mode assertions.
 #[test]
 fn test_plan_use_new_collate() {

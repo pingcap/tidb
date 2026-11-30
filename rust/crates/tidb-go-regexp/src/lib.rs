@@ -82,20 +82,24 @@ fn recent_entry<'a>(
     (entry, false)
 }
 
-#[derive(Clone, Copy)]
-struct RegexReplacement {
-    start: usize,
-    end: usize,
-    value: &'static str,
+struct GoRegexpVisitor<'a> {
+    pattern: &'a str,
+    rewritten: String,
+    copied_until: usize,
 }
 
-#[derive(Default)]
-struct GoRegexpVisitor {
-    replacements: Vec<RegexReplacement>,
-}
+impl GoRegexpVisitor<'_> {
+    // The AST visits these non-overlapping escapes in source order.
+    fn replace(&mut self, span: &ast::Span, value: &str) {
+        if self.copied_until == 0 {
+            self.rewritten.reserve(self.pattern.len());
+        }
+        self.rewritten.push_str(&self.pattern[self.copied_until..span.start.offset]);
+        self.rewritten.push_str(value);
+        self.copied_until = span.end.offset;
+    }
 
-impl GoRegexpVisitor {
-    fn perl_class(class: &ast::ClassPerl) -> RegexReplacement {
+    fn perl_class(&mut self, class: &ast::ClassPerl) {
         let value = match (&class.kind, class.negated) {
             (ast::ClassPerlKind::Digit, false) => "[0-9]",
             (ast::ClassPerlKind::Digit, true) => "[^0-9]",
@@ -104,20 +108,20 @@ impl GoRegexpVisitor {
             (ast::ClassPerlKind::Word, false) => "[0-9A-Za-z_]",
             (ast::ClassPerlKind::Word, true) => "[^0-9A-Za-z_]",
         };
-        RegexReplacement {
-            start: class.span.start.offset,
-            end: class.span.end.offset,
-            value,
-        }
+        self.replace(&class.span, value);
     }
 }
 
-impl Visitor for GoRegexpVisitor {
-    type Output = Vec<RegexReplacement>;
+impl Visitor for GoRegexpVisitor<'_> {
+    type Output = Option<String>;
     type Err = String;
 
-    fn finish(self) -> Result<Self::Output, Self::Err> {
-        Ok(self.replacements)
+    fn finish(mut self) -> Result<Self::Output, Self::Err> {
+        if self.copied_until == 0 {
+            return Ok(None);
+        }
+        self.rewritten.push_str(&self.pattern[self.copied_until..]);
+        Ok(Some(self.rewritten))
     }
 
     fn visit_pre(&mut self, node: &Ast) -> Result<(), Self::Err> {
@@ -138,7 +142,7 @@ impl Visitor for GoRegexpVisitor {
                     validate_repeats(node)?;
                 }
             }
-            Ast::ClassPerl(class) => self.replacements.push(Self::perl_class(class)),
+            Ast::ClassPerl(class) => self.perl_class(class),
             Ast::Assertion(assertion) => {
                 let value = match assertion.kind {
                     ast::AssertionKind::WordBoundary => Some("(?-u:\\b)"),
@@ -146,11 +150,7 @@ impl Visitor for GoRegexpVisitor {
                     _ => None,
                 };
                 if let Some(value) = value {
-                    self.replacements.push(RegexReplacement {
-                        start: assertion.span.start.offset,
-                        end: assertion.span.end.offset,
-                        value,
-                    });
+                    self.replace(&assertion.span, value);
                 }
             }
             _ => {}
@@ -160,7 +160,7 @@ impl Visitor for GoRegexpVisitor {
 
     fn visit_class_set_item_pre(&mut self, item: &ast::ClassSetItem) -> Result<(), Self::Err> {
         if let ast::ClassSetItem::Perl(class) = item {
-            self.replacements.push(Self::perl_class(class));
+            self.perl_class(class);
         }
         Ok(())
     }
@@ -200,16 +200,15 @@ fn parse_ast(pattern: &str) -> Result<Ast, String> {
 }
 
 fn rewrite_ast<'a>(normalized: Cow<'a, str>, ast: &Ast) -> Result<Cow<'a, str>, String> {
-    let mut replacements = ast::visit(ast, GoRegexpVisitor::default())?;
-    if replacements.is_empty() {
-        return Ok(normalized);
-    }
-    replacements.sort_unstable_by_key(|replacement| std::cmp::Reverse(replacement.start));
-    let mut result = normalized.into_owned();
-    for replacement in replacements {
-        result.replace_range(replacement.start..replacement.end, replacement.value);
-    }
-    Ok(Cow::Owned(result))
+    let visitor = GoRegexpVisitor {
+        pattern: &normalized,
+        rewritten: String::new(),
+        copied_until: 0,
+    };
+    Ok(match ast::visit(ast, visitor)? {
+        Some(rewritten) => Cow::Owned(rewritten),
+        None => normalized,
+    })
 }
 
 fn validate_flags(flags: &ast::Flags) -> Result<(), String> {
@@ -452,6 +451,7 @@ pub struct RegexpPredicate {
 
 #[derive(Clone, Debug)]
 enum Matcher {
+    Anchored(literal::AnchoredLiterals),
     Unicode(unicode_class::Predicate),
     PrefixedClass(unicode_class::PrefixedClass),
     DotRun(literal::DotRun<Box<str>>),
@@ -469,6 +469,7 @@ impl RegexpPredicate {
             return false;
         }
         match &self.matcher {
+            Matcher::Anchored(literals) => literals.is_match(text),
             Matcher::Unicode(predicate) => predicate.is_match(text),
             Matcher::PrefixedClass(predicate) => predicate.is_match(text),
             Matcher::DotRun(run) => run.is_match(text),
@@ -509,6 +510,12 @@ pub fn compile_predicate(
             return Ok(RegexpPredicate {
                 minimum_len: run.minimum_len(),
                 matcher: Matcher::DotRun(run),
+            });
+        }
+        if let Some(literals) = literal::AnchoredLiterals::compile(body, left, right, folded) {
+            return Ok(RegexpPredicate {
+                minimum_len: literals.minimum_len(),
+                matcher: Matcher::Anchored(literals),
             });
         }
     }
@@ -815,6 +822,29 @@ pub fn compile(pattern: &str, case_sensitive: bool) -> Result<Regex, String> {
 #[cfg(test)]
 mod tests {
     use super::{compile, compile_predicate, compile_with_flags, is_match_with_flags};
+
+    #[test]
+    fn prepared_anchored_filters_match_go() {
+        for (pattern, hits, misses) in [
+            (r"^(prod|db\.json|)$", &["prod", "db.json", ""][..], &["production", "dbXjson"][..]),
+            (r"(?:acct|prod)$", &["west-acct", "prod"], &["prod-east"]),
+            (r"^(foo\|bar|dev)$", &["foo|bar", "dev"], &["foo", "bar"]),
+            (r"(?i)^kiosk-1$", &["KioſK-1"], &["kiosk-11"]),
+            (r"^db\p{Greek}?$", &["db", "dbα"], &["dbA", "dbαβ"]),
+            (r"^db\P{N}$", &["db猫"], &["db", "db٣"]),
+            (r"^db\p{Greek}+$", &["dbαβ"], &["db", "dbαA"]),
+            (r"^db\P{Greek}*$", &["db", "db猫"], &["dbα"]),
+            (r"^db\p{L}{1,2}$", &["dbα", "db猫Z"], &["db", "dbabc"]),
+        ] {
+            let predicate = compile_predicate(pattern, false, false, false).unwrap();
+            for text in hits {
+                assert!(predicate.is_match(text), "{pattern:?} {text:?}");
+            }
+            for text in misses {
+                assert!(!predicate.is_match(text), "{pattern:?} {text:?}");
+            }
+        }
+    }
 
     #[test]
     fn compound_boolean_patterns_preserve_rune_boundaries_and_folding() {

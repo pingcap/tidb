@@ -69,10 +69,37 @@ static CATALOG_ARRAY: [CatalogEntry; CATALOG_LEN] = build_catalog();
 /// Complete parser/MySQL message catalog in source order.
 pub const CATALOG: &[CatalogEntry] = &CATALOG_ARRAY;
 
+// Keep the public catalog in source order. An unmapped code indexes past
+// its end, so holes and codes above the table both return None.
+const CODE_COUNT: usize = {
+    let mut maximum = 0;
+    let mut i = 0;
+    while i < CATALOG_LEN {
+        if CATALOG[i].code > maximum {
+            maximum = CATALOG[i].code;
+        }
+        i += 1;
+    }
+    maximum as usize + 1
+};
+
+static ENTRY_INDEX: [u16; CODE_COUNT] = {
+    assert!(CATALOG_LEN <= u16::MAX as usize);
+    let mut indices = [u16::MAX; CODE_COUNT];
+    let mut i = 0;
+    while i < CATALOG_LEN {
+        let code = CATALOG[i].code as usize;
+        assert!(indices[code] == u16::MAX);
+        indices[code] = i as u16;
+        i += 1;
+    }
+    indices
+};
+
 /// Finds the source entry registered for `code`.
 #[must_use]
 pub fn entry_by_code(code: u16) -> Option<&'static CatalogEntry> {
-    CATALOG.iter().find(|entry| entry.code == code)
+    CATALOG.get(usize::from(*ENTRY_INDEX.get(usize::from(code))?))
 }
 
 /// Finds the source message registered for `code`.

@@ -1146,7 +1146,7 @@ pub fn partition_definition_placement(
         // to exist, and the reference is BY id once it does.
         tidb_ast::TableOption::PlacementPolicy(name) => Some(tidb_model::PolicyRefInfo {
             id: 0,
-            name: tidb_ast::CiString::new(name.clone()),
+            name: tidb_ast::CiString::from(name.as_str()),
         }),
         _ => None,
     })
@@ -1675,7 +1675,7 @@ fn definition_tail<'a>(
         // (`rebuildStorageClassForPartitions`).
         built.push(StoredDefinition {
             id: allocate_id(),
-            name: tidb_ast::CiString::new(definition.name.clone()),
+            name: tidb_ast::CiString::from(definition.name.as_str()),
             comment,
             placement_policy_ref: partition_definition_placement(definition)
                 .map(tidb_model::GoShared::new),

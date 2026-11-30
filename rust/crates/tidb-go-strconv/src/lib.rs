@@ -184,61 +184,78 @@ pub fn is_print(character: char) -> bool {
 /// `\xNN`.
 #[must_use]
 pub fn quote_bytes(bytes: &[u8]) -> String {
-    // Short escapes can expand by up to four output bytes per input byte.
-    let capacity = if bytes.len() <= 16 {
-        bytes.len() * 4 + 2
-    } else {
-        bytes.len() + 2
-    };
-    let mut out = String::with_capacity(capacity);
+    let mut out = String::with_capacity(quoted_capacity(bytes.len()));
     out.push('"');
     for chunk in bytes.utf8_chunks() {
-        for character in chunk.valid().chars() {
-            push_escaped_rune(&mut out, character);
+        if !chunk.valid().is_empty() {
+            write_quoted_text(&mut out, chunk.valid()).expect("writing to a String cannot fail");
         }
         for &byte in chunk.invalid() {
-            push_hex_escape(&mut out, 'x', u32::from(byte), 2);
+            write_hex_escape(&mut out, 'x', u32::from(byte), 2)
+                .expect("writing to a String cannot fail");
         }
     }
     out.push('"');
     out
 }
 
-fn push_hex_escape(out: &mut String, prefix: char, value: u32, digits: u32) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('\\');
-    out.push(prefix);
-    for index in (0..digits).rev() {
-        out.push(char::from(HEX[((value >> (4 * index)) & 15) as usize]));
+// Short escapes can expand by up to four output bytes per input byte.
+fn quoted_capacity(len: usize) -> usize {
+    2 + if len <= 16 { len * 4 } else { len }
+}
+
+fn write_quoted_text(out: &mut impl std::fmt::Write, text: &str) -> std::fmt::Result {
+    if text
+        .bytes()
+        .all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\'))
+    {
+        return out.write_str(text);
     }
+    for character in text.chars() {
+        write_escaped_rune(out, character)?;
+    }
+    Ok(())
+}
+
+fn write_hex_escape(
+    out: &mut impl std::fmt::Write,
+    prefix: char,
+    value: u32,
+    digits: u32,
+) -> std::fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.write_char('\\')?;
+    out.write_char(prefix)?;
+    for index in (0..digits).rev() {
+        out.write_char(char::from(HEX[((value >> (4 * index)) & 15) as usize]))?;
+    }
+    Ok(())
 }
 
 /// Go `appendEscapedRune(buf, r, '"', false, false)`.
-fn push_escaped_rune(out: &mut String, character: char) {
+fn write_escaped_rune(out: &mut impl std::fmt::Write, character: char) -> std::fmt::Result {
     if character == '"' || character == '\\' {
-        out.push('\\');
-        out.push(character);
-        return;
+        out.write_char('\\')?;
+        return out.write_char(character);
     }
     if is_print(character) {
-        out.push(character);
-        return;
+        return out.write_char(character);
     }
     match character {
-        '\u{7}' => out.push_str("\\a"),
-        '\u{8}' => out.push_str("\\b"),
-        '\u{c}' => out.push_str("\\f"),
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        '\t' => out.push_str("\\t"),
-        '\u{b}' => out.push_str("\\v"),
+        '\u{7}' => out.write_str("\\a"),
+        '\u{8}' => out.write_str("\\b"),
+        '\u{c}' => out.write_str("\\f"),
+        '\n' => out.write_str("\\n"),
+        '\r' => out.write_str("\\r"),
+        '\t' => out.write_str("\\t"),
+        '\u{b}' => out.write_str("\\v"),
         character if u32::from(character) < 0x20 || u32::from(character) == 0x7f => {
-            push_hex_escape(out, 'x', u32::from(character), 2);
+            write_hex_escape(out, 'x', u32::from(character), 2)
         }
         character if u32::from(character) < 0x10000 => {
-            push_hex_escape(out, 'u', u32::from(character), 4);
+            write_hex_escape(out, 'u', u32::from(character), 4)
         }
-        character => push_hex_escape(out, 'U', u32::from(character), 8),
+        character => write_hex_escape(out, 'U', u32::from(character), 8),
     }
 }
 
@@ -264,7 +281,10 @@ impl NumError {
     /// Go `(*NumError).Error`.
     pub fn error(&self) -> String {
         let mut message = String::with_capacity(
-            "strconv.: parsing \"\": ".len() + self.func.len() + self.num.len() + self.err.len(),
+            "strconv.: parsing : ".len()
+                + self.func.len()
+                + quoted_capacity(self.num.len())
+                + self.err.len(),
         );
         self.write_message(&mut message)
             .expect("writing to a String cannot fail");
@@ -272,24 +292,12 @@ impl NumError {
     }
 
     fn write_message(&self, output: &mut impl std::fmt::Write) -> std::fmt::Result {
-        if self
-            .num
-            .bytes()
-            .all(|byte| matches!(byte, b' '..=b'~') && !matches!(byte, b'"' | b'\\'))
-        {
-            return write!(
-                output,
-                "strconv.{}: parsing \"{}\": {}",
-                self.func, self.num, self.err,
-            );
-        }
-        write!(
-            output,
-            "strconv.{}: parsing {}: {}",
-            self.func,
-            quote_bytes(self.num.as_bytes()),
-            self.err,
-        )
+        output.write_str("strconv.")?;
+        output.write_str(self.func)?;
+        output.write_str(": parsing \"")?;
+        write_quoted_text(output, &self.num)?;
+        output.write_str("\": ")?;
+        output.write_str(&self.err)
     }
 }
 

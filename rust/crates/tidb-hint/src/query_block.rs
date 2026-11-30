@@ -62,7 +62,7 @@ pub struct QBHintHandler {
     /// Each SELECT block's hints after `handleViewHints` moved the view hints
     /// out, keyed by its offset. Go rewrites `node.TableHints` in place; a
     /// planner reading an unrewritten AST takes the block's hints from here.
-    left_hints: HashMap<i32, Vec<Hint>>,
+    left_hints: HashMap<i32, tidb_ast::HintList>,
     warnings: Vec<HintWarning>,
     select_stmt_offset: i32,
     /// The tables of each query block, see [`Self::resolve_hint_db_name`].
@@ -215,7 +215,7 @@ impl QBHintHandler {
         }
     }
 
-    fn handle_view_hints(&mut self, hints: &mut Vec<Hint>, offset: i32) {
+    fn handle_view_hints(&mut self, hints: &mut tidb_ast::HintList, offset: i32) {
         if hints.is_empty() {
             return;
         }
@@ -248,7 +248,7 @@ impl QBHintHandler {
             if used[index] || matches!(hint.kind, HintKind::QbName { .. }) {
                 continue;
             }
-            let mut view_name = hint_target_qb_name(hint).map(tidb_mysql::to_lowercase);
+            let mut view_name = hint.target_qb_name().map(tidb_mysql::to_lowercase);
             let mut valid = view_name
                 .as_ref()
                 .is_some_and(|name| self.view_qb_name_to_table.contains_key(name));
@@ -324,7 +324,7 @@ impl QBHintHandler {
 
     /// Go `isHint4View`.
     pub fn is_hint_4_view(&self, hint: &Hint) -> bool {
-        if let Some(name) = hint_target_qb_name(hint) {
+        if let Some(name) = hint.target_qb_name() {
             return self
                 .view_qb_name_to_table
                 .contains_key(&tidb_mysql::to_lowercase(name));
@@ -348,7 +348,7 @@ impl QBHintHandler {
             if matches!(hint.kind, HintKind::QbName { .. }) {
                 continue;
             }
-            let offset = self.get_hint_offset(hint_target_qb_name(hint), current_offset);
+            let offset = self.get_hint_offset(hint.target_qb_name(), current_offset);
             let tables = hint_tables(hint);
             if offset < 0 || !self.check_table_qb_name(&tables) {
                 self.warn(format!(
@@ -571,26 +571,10 @@ pub fn generate_qb_name(node_type: NodeType, offset: i32) -> Result<String, Stri
     Ok(format!("{DEFAULT_SELECT_BLOCK_PREFIX}{offset}"))
 }
 
-fn hint_target_qb_name(hint: &Hint) -> Option<&str> {
-    match &hint.kind {
-        HintKind::Nullary { qb_name }
-        | HintKind::Tables { qb_name, .. }
-        | HintKind::Leading { qb_name, .. }
-        | HintKind::Index { qb_name, .. }
-        | HintKind::Bool { qb_name, .. }
-        | HintKind::Name { qb_name, .. }
-        | HintKind::Keyword { qb_name, .. }
-        | HintKind::MemoryQuota { qb_name, .. }
-        | HintKind::Number { qb_name, .. }
-        | HintKind::ReadFromStorage { qb_name, .. } => qb_name.as_deref(),
-        HintKind::SetVar { .. } | HintKind::TimeRange { .. } | HintKind::QbName { .. } => None,
-    }
-}
-
 pub(crate) fn hint_tables(hint: &Hint) -> Vec<&HintTable> {
     let mut tables = Vec::new();
     match &hint.kind {
-        HintKind::Tables { tables: source, .. } => tables.extend(source),
+        HintKind::Tables { tables: source, .. } => tables.extend(source.iter()),
         HintKind::Leading { elements, .. } => collect_leading_tables(elements, &mut tables),
         HintKind::Index { table, .. } => tables.push(table),
         HintKind::QbName { views, .. } => tables.extend(views),

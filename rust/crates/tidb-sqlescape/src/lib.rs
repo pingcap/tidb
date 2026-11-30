@@ -19,7 +19,8 @@
 use tidb_jemalloc as _;
 
 use chrono::{Datelike, NaiveDateTime, Timelike};
-use memchr::{memchr, memchr_iter};
+use memchr::memchr;
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
 use tidb_goruntime::go_hex;
@@ -165,65 +166,129 @@ impl std::error::Error for EscapeError {
     }
 }
 
-fn reserve_buffer(mut buffer: Vec<u8>, append_size: usize) -> Vec<u8> {
+fn reserve_buffer(buffer: &mut Vec<u8>, append_size: usize) {
     let new_size = buffer
         .len()
         .checked_add(append_size)
         .expect("SQL escape buffer length overflow");
     if buffer.capacity() < new_size {
-        let allocation_size = buffer
-            .len()
-            .checked_mul(2)
-            .and_then(|size| size.checked_add(append_size))
-            .expect("SQL escape buffer capacity overflow");
-        let mut replacement = vec![0; allocation_size];
-        replacement[..buffer.len()].copy_from_slice(&buffer);
-        buffer = replacement;
+        // Go grows to twice the used length plus the requested append.
+        buffer.reserve_exact(new_size);
     }
     buffer.resize(new_size, 0);
-    buffer
 }
 
-fn escape_bytes_backslash(mut buffer: Vec<u8>, value: &[u8]) -> Vec<u8> {
+// Zero marks a literal byte. Every MySQL backslash escape has a nonzero code.
+const ESCAPE_CODES: [u8; 256] = {
+    let mut codes = [0; 256];
+    codes[0] = b'0';
+    codes[b'\n' as usize] = b'n';
+    codes[b'\r' as usize] = b'r';
+    codes[0x1a] = b'Z';
+    codes[b'\'' as usize] = b'\'';
+    codes[b'"' as usize] = b'"';
+    codes[b'\\' as usize] = b'\\';
+    codes
+};
+
+#[inline]
+fn escape_bytes_backslash(buffer: &mut Vec<u8>, value: &[u8]) {
+    if value.len() >= 128 {
+        escape_long(buffer, value);
+    } else {
+        escape_scalar(buffer, value);
+    }
+}
+
+#[inline]
+fn may_need_escape(block: &[u8; 16]) -> bool {
+    block.iter().fold(false, |found, &b| {
+        found | (b < b' ') | (b == b'\'') | (b == b'"') | (b == b'\\')
+    })
+}
+
+fn escape_long(buffer: &mut Vec<u8>, value: &[u8]) {
+    let (mut blocks, tail) = value.as_chunks::<16>();
+    while !blocks.is_empty() {
+        let clean = blocks
+            .iter()
+            .position(may_need_escape)
+            .unwrap_or(blocks.len());
+        buffer.extend_from_slice(blocks[..clean].as_flattened());
+        blocks = &blocks[clean..];
+        if blocks.is_empty() {
+            break;
+        }
+        // Nearby escapes are cheaper to encode together. Resume the bulk
+        // scan after a bounded run so a subsequent literal tail is still copied.
+        let dirty = if blocks.get(1).is_some_and(may_need_escape) {
+            blocks.len().min(64)
+        } else {
+            1
+        };
+        escape_scalar(buffer, blocks[..dirty].as_flattened());
+        blocks = &blocks[dirty..];
+    }
+    escape_scalar(buffer, tail);
+}
+
+#[inline]
+fn escape_scalar(buffer: &mut Vec<u8>, value: &[u8]) {
+    if value.len() <= 4 {
+        for &byte in value {
+            let code = ESCAPE_CODES[usize::from(byte)];
+            if code != 0 {
+                buffer.extend_from_slice(&[b'\\', code]);
+            } else {
+                buffer.push(byte);
+            }
+        }
+        return;
+    }
+    if value.len() <= 32 {
+        let mut short = [0; 64];
+        let len = write_escaped(&mut short, value);
+        buffer.extend_from_slice(&short[..len]);
+        return;
+    }
     let start = buffer.len();
     let escaped_capacity = value
         .len()
         .checked_mul(2)
         .expect("SQL escape input length overflow");
-    buffer = reserve_buffer(buffer, escaped_capacity);
-    let mut position = start;
-    for &byte in value {
-        let escaped = match byte {
-            0 => Some(b'0'),
-            b'\n' => Some(b'n'),
-            b'\r' => Some(b'r'),
-            0x1a => Some(b'Z'),
-            b'\'' => Some(b'\''),
-            b'"' => Some(b'"'),
-            b'\\' => Some(b'\\'),
-            _ => None,
-        };
-        if let Some(escaped) = escaped {
-            buffer[position] = b'\\';
-            buffer[position + 1] = escaped;
-            position += 2;
-        } else {
-            buffer[position] = byte;
-            position += 1;
-        }
-    }
-    buffer.truncate(position);
-    buffer
+    reserve_buffer(buffer, escaped_capacity);
+    let len = write_escaped(&mut buffer[start..], value);
+    buffer.truncate(start + len);
 }
 
-fn escape_string_backslash(buffer: Vec<u8>, value: &[u8]) -> Vec<u8> {
-    escape_bytes_backslash(buffer, value)
+// Each byte needs at most two output slots. For a literal the next input
+// overwrites the unused second slot, so both cases share one bounds check.
+#[inline]
+fn write_escaped(output: &mut [u8], value: &[u8]) -> usize {
+    let mut position = 0;
+    for &byte in value {
+        let out = &mut output[position..position + 2];
+        let code = ESCAPE_CODES[usize::from(byte)];
+        out[0] = if code == 0 { byte } else { b'\\' };
+        out[1] = code;
+        position += 1 + usize::from(code != 0);
+    }
+    position
 }
 
 /// Escapes one Go string using MySQL backslash sequences.
 pub fn escape_string(value: impl AsRef<[u8]>) -> Vec<u8> {
     let value = value.as_ref();
-    escape_string_backslash(Vec::with_capacity(value.len()), value)
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let mut buffer = Vec::with_capacity(if value.len() <= 32 {
+        2 * value.len()
+    } else {
+        0
+    });
+    escape_bytes_backslash(&mut buffer, value);
+    buffer
 }
 
 fn format_go_float64(value: f64) -> String {
@@ -296,17 +361,56 @@ fn append_extended_time(buffer: &mut Vec<u8>, value: NaiveDateTime, micros: u32)
     buffer.push(b'\'');
 }
 
+fn append_floats<T: Copy + Into<f64>>(
+    buffer: &mut Vec<u8>,
+    values: &[T],
+    bit_size: u32,
+    separator: u8,
+) {
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            buffer.push(separator);
+        }
+        append_float(buffer, (*value).into(), b'g', -1, bit_size);
+    }
+}
+
 /// Go's `%v` spelling of an argument, used by the `%n` type error. Go prints
 /// the dynamic value itself, so a byte slice reads as its decimal element
 /// list and a string reads as its raw bytes.
 fn go_value_string(argument: &SqlArg<'_>) -> String {
     fn byte_list(value: &[u8]) -> String {
-        let elements: Vec<String> = value.iter().map(u8::to_string).collect();
-        format!("[{}]", elements.join(" "))
+        let mut out = String::with_capacity(2 + 4 * value.len());
+        out.push('[');
+        let mut digits = itoa::Buffer::new();
+        for (index, byte) in value.iter().enumerate() {
+            if index != 0 {
+                out.push(' ');
+            }
+            out.push_str(digits.format(*byte));
+        }
+        out.push(']');
+        out
+    }
+
+    fn float_list<T: Copy + Into<f64>>(values: &[T], bit_size: u32) -> String {
+        let mut out = Vec::with_capacity(values.len() * 2 + 2);
+        out.push(b'[');
+        append_floats(&mut out, values, bit_size, b' ');
+        out.push(b']');
+        String::from_utf8(out).expect("formatted floats are ASCII")
+    }
+
+    fn diagnostic_text(value: &[u8]) -> Cow<'_, str> {
+        match simdutf8::basic::from_utf8(value) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => String::from_utf8_lossy(value),
+        }
     }
 
     match argument {
-        SqlArg::Null | SqlArg::Bytes(None) => "<nil>".to_owned(),
+        SqlArg::Null => "<nil>".to_owned(),
+        SqlArg::Bytes(None) => "[]".to_owned(),
         SqlArg::Signed(value) => value.to_string(),
         SqlArg::Unsigned(value) => value.to_string(),
         SqlArg::Float32(value) => format_go_float32(*value),
@@ -316,38 +420,39 @@ fn go_value_string(argument: &SqlArg<'_>) -> String {
         // exactly the zero offset Go's UTC times print.
         SqlArg::Time(None) => "0001-01-01 00:00:00 +0000 UTC".to_owned(),
         SqlArg::Time(Some(value)) => format!("{} +0000 UTC", value.format("%Y-%m-%d %H:%M:%S%.f")),
-        SqlArg::RawJson(value) | SqlArg::Bytes(Some(value)) => byte_list(value),
-        SqlArg::String(value) => String::from_utf8_lossy(value).into_owned(),
+        SqlArg::Bytes(Some(value)) => byte_list(value),
+        // With Go 1.27's default JSON implementation, RawMessage's String
+        // method supplies the JSON text to fmt. Display requires UTF-8.
+        SqlArg::RawJson(value) | SqlArg::String(value) => diagnostic_text(value).into_owned(),
         SqlArg::Strings(values) => {
-            let elements: Vec<String> = values
-                .iter()
-                .map(|value| String::from_utf8_lossy(value).into_owned())
-                .collect();
-            format!("[{}]", elements.join(" "))
+            let joined;
+            let bytes = match *values {
+                [only] => *only,
+                _ => {
+                    joined = values.join(&b' ');
+                    &joined
+                }
+            };
+            // The ASCII separator keeps malformed sequences in adjacent
+            // elements independent when projecting Go bytes into Display.
+            let text = diagnostic_text(bytes);
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push('[');
+            out.push_str(&text);
+            out.push(']');
+            out
         }
-        SqlArg::Float32s(values) => {
-            let elements: Vec<String> = values
-                .iter()
-                .map(|value| format_go_float32(*value))
-                .collect();
-            format!("[{}]", elements.join(" "))
-        }
-        SqlArg::Float64s(values) => {
-            let elements: Vec<String> = values
-                .iter()
-                .map(|value| format_go_float64(*value))
-                .collect();
-            format!("[{}]", elements.join(" "))
-        }
+        SqlArg::Float32s(values) => float_list(values, 32),
+        SqlArg::Float64s(values) => float_list(values, 64),
         SqlArg::Unsupported(value) => (*value).to_owned(),
     }
 }
 
-fn append_string_argument(mut buffer: Vec<u8>, value: &[u8]) -> Vec<u8> {
+#[inline]
+fn append_string_argument(buffer: &mut Vec<u8>, value: &[u8]) {
     buffer.push(b'\'');
-    buffer = escape_string_backslash(buffer, value);
+    escape_bytes_backslash(buffer, value);
     buffer.push(b'\'');
-    buffer
 }
 
 fn append_identifier(buffer: &mut Vec<u8>, mut identifier: &[u8]) {
@@ -386,10 +491,11 @@ enum BytesForm {
 }
 
 fn append_argument(
-    mut buffer: Vec<u8>,
+    buffer: &mut Vec<u8>,
     argument: &SqlArg<'_>,
     bytes_form: BytesForm,
-) -> Result<Vec<u8>, EscapeError> {
+    position: usize,
+) -> Result<(), EscapeError> {
     match argument {
         SqlArg::Null => buffer.extend_from_slice(b"NULL"),
         SqlArg::Signed(value) => {
@@ -398,60 +504,47 @@ fn append_argument(
         SqlArg::Unsigned(value) => {
             buffer.extend_from_slice(itoa::Buffer::new().format(*value).as_bytes())
         }
-        SqlArg::Float32(value) => append_float(&mut buffer, f64::from(*value), b'g', -1, 32),
-        SqlArg::Float64(value) => append_float(&mut buffer, *value, b'g', -1, 64),
+        SqlArg::Float32(value) => append_float(buffer, f64::from(*value), b'g', -1, 32),
+        SqlArg::Float64(value) => append_float(buffer, *value, b'g', -1, 64),
         SqlArg::Bool(value) => buffer.push(if *value { b'1' } else { b'0' }),
-        SqlArg::Time(value) => append_time(&mut buffer, *value),
+        SqlArg::Time(value) => append_time(buffer, *value),
         SqlArg::RawJson(value) => {
             buffer.push(b'\'');
-            buffer = escape_bytes_backslash(buffer, value);
+            escape_bytes_backslash(buffer, value);
             buffer.push(b'\'');
         }
         SqlArg::Bytes(None) => buffer.extend_from_slice(b"NULL"),
         SqlArg::Bytes(Some(value)) if bytes_form == BytesForm::Hex => {
             buffer.reserve((value.len() * 2).saturating_add(b"_binary X''".len()));
             buffer.extend_from_slice(b"_binary X'");
-            go_hex::append_uppercase(&mut buffer, value);
+            go_hex::append_uppercase(buffer, value);
             buffer.push(b'\'');
         }
         SqlArg::Bytes(Some(value)) => {
             buffer.extend_from_slice(b"_binary'");
-            buffer = escape_bytes_backslash(buffer, value);
+            escape_bytes_backslash(buffer, value);
             buffer.push(b'\'');
         }
-        SqlArg::String(value) => buffer = append_string_argument(buffer, value),
+        SqlArg::String(value) => append_string_argument(buffer, value),
         SqlArg::Strings(values) => {
+            buffer.reserve(values.len() * 3);
             for (index, value) in values.iter().enumerate() {
                 if index != 0 {
                     buffer.push(b',');
                 }
-                buffer = append_string_argument(buffer, value);
+                append_string_argument(buffer, value);
             }
         }
-        SqlArg::Float32s(values) => {
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    buffer.push(b',');
-                }
-                append_float(&mut buffer, f64::from(*value), b'g', -1, 32);
-            }
-        }
-        SqlArg::Float64s(values) => {
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    buffer.push(b',');
-                }
-                append_float(&mut buffer, *value, b'g', -1, 64);
-            }
-        }
+        SqlArg::Float32s(values) => append_floats(buffer, values, 32, b','),
+        SqlArg::Float64s(values) => append_floats(buffer, values, 64, b','),
         SqlArg::Unsupported(value) => {
             return Err(EscapeError::UnsupportedArgument {
-                position: 0,
+                position,
                 value: (*value).to_owned(),
             });
         }
     }
-    Ok(buffer)
+    Ok(())
 }
 
 fn escape_sql_impl(
@@ -469,59 +562,40 @@ fn escape_sql_impl(
     let mut buffer = Vec::with_capacity(capacity);
     let mut argument_position = 0;
     let mut index = 0;
-    for marker in memchr_iter(b'%', bytes) {
-        if marker < index {
-            // A previous `%%` already consumed this byte.
+    while index < bytes.len() {
+        let marker = if bytes[index] == b'%' {
+            index
+        } else if let Some(offset) = memchr(b'%', &bytes[index + 1..]) {
+            index + 1 + offset
+        } else {
+            break;
+        };
+        let specifier = bytes.get(marker + 1).copied().unwrap_or_default();
+        // An escaped or unrecognized percent is already part of the literal.
+        if !matches!(specifier, b'n' | b'?') {
+            buffer.extend_from_slice(&bytes[index..=marker]);
+            index = marker + 1 + usize::from(specifier == b'%');
             continue;
         }
-        buffer.extend_from_slice(&bytes[index..marker]);
-        let specifier = bytes.get(marker + 1).copied().unwrap_or_default();
-        match specifier {
-            b'n' => {
-                let argument =
-                    arguments
-                        .get(argument_position)
-                        .ok_or(EscapeError::MissingArgument {
-                            position: argument_position + 1,
-                            supplied: arguments.len(),
-                        })?;
-                argument_position += 1;
-                let SqlArg::String(identifier) = argument else {
-                    return Err(EscapeError::IdentifierType(go_value_string(argument)));
-                };
-                append_identifier(&mut buffer, identifier);
-                index = marker + 2;
-            }
-            b'?' => {
-                let argument =
-                    arguments
-                        .get(argument_position)
-                        .ok_or(EscapeError::MissingArgument {
-                            position: argument_position + 1,
-                            supplied: arguments.len(),
-                        })?;
-                argument_position += 1;
-                match append_argument(buffer, argument, bytes_form) {
-                    Ok(next) => buffer = next,
-                    Err(EscapeError::UnsupportedArgument { value, .. }) => {
-                        return Err(EscapeError::UnsupportedArgument {
-                            position: argument_position,
-                            value,
-                        });
-                    }
-                    Err(error) => return Err(error),
-                }
-                index = marker + 2;
-            }
-            b'%' => {
-                buffer.push(b'%');
-                index = marker + 2;
-            }
-            _ => {
-                buffer.push(b'%');
-                index = marker + 1;
-            }
+        match &bytes[index..marker] {
+            [] => {}
+            [byte] => buffer.push(*byte),
+            literal => buffer.extend_from_slice(literal),
         }
+        let argument = arguments.get(argument_position).ok_or(EscapeError::MissingArgument {
+            position: argument_position + 1,
+            supplied: arguments.len(),
+        })?;
+        argument_position += 1;
+        if specifier == b'n' {
+            let SqlArg::String(identifier) = argument else {
+                return Err(EscapeError::IdentifierType(go_value_string(argument)));
+            };
+            append_identifier(&mut buffer, identifier);
+        } else {
+            append_argument(&mut buffer, argument, bytes_form, argument_position)?;
+        }
+        index = marker + 2;
     }
     buffer.extend_from_slice(&bytes[index..]);
     Ok(buffer)
@@ -650,15 +724,57 @@ mod tests {
     }
 
     #[test]
+    fn string_list_keeps_literal_bytes_across_escape_runs() {
+        let mut value = vec![0xff; 127];
+        value.extend_from_slice(&[b'\n'; 1025]);
+        value.extend_from_slice(&[b'\t'; 129]);
+        value.push(0x1a);
+
+        let mut expected = b"values ('','".to_vec();
+        expected.extend_from_slice(&[0xff; 127]);
+        expected.extend_from_slice(&b"\\n".repeat(1025));
+        expected.extend_from_slice(&[b'\t'; 129]);
+        expected.extend_from_slice(b"\\Z','')");
+        let list = [b"".as_slice(), &value, b""];
+        assert_eq!(escape_sql("values (%?)", &[SqlArg::Strings(&list)]).unwrap(), expected);
+    }
+
+    #[test]
+    fn identifier_errors_format_typed_slices_like_go() {
+        for (arg, want) in [
+            (SqlArg::Null, "<nil>"),
+            (SqlArg::Bytes(None), "[]"),
+            (SqlArg::Bytes(Some(&[])), "[]"),
+            (SqlArg::Bytes(Some(&[0, 9, 10, 255])), "[0 9 10 255]"),
+            (SqlArg::Strings(&[]), "[]"),
+            (SqlArg::Strings(&[b"", b""]), "[ ]"),
+            (SqlArg::Strings(&[b"a\xe2\x82", b"\xacb"]), "[a� �b]"),
+            (SqlArg::Float32s(&[-0.0, f32::INFINITY]), "[-0 +Inf]"),
+            (SqlArg::Float64s(&[f64::NAN, f64::NEG_INFINITY]), "[NaN -Inf]"),
+            (SqlArg::RawJson(b""), ""),
+            (SqlArg::RawJson(br#"{"n":1}"#), r#"{"n":1}"#),
+        ] {
+            let err = escape_sql("%n", &[arg]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("expect a string identifier, got {want}")
+            );
+        }
+    }
+
+    #[test]
     fn TestReserveBuffer() {
-        let result0 = reserve_buffer(Vec::new(), 0);
+        let mut result0 = Vec::new();
+        reserve_buffer(&mut result0, 0);
         assert_eq!(result0.len(), 0);
 
-        let mut result1 = reserve_buffer(result0, 3);
+        let mut result1 = result0;
+        reserve_buffer(&mut result1, 3);
         assert_eq!(result1.len(), 3);
         result1[1] = 3;
 
-        let result2 = reserve_buffer(result1.clone(), 9);
+        let mut result2 = result1.clone();
+        reserve_buffer(&mut result2, 9);
         assert_eq!(result2.len(), 12);
         assert_eq!(result2.capacity(), 15);
         assert_eq!(&result2[..3], result1.as_slice());
@@ -679,16 +795,10 @@ mod tests {
             ("chinese", "中文?".as_bytes(), "中文?".as_bytes()),
         ];
         for (name, input, expected) in tests {
-            assert_eq!(
-                escape_bytes_backslash(Vec::new(), input),
-                *expected,
-                "{name}"
-            );
-            assert_eq!(
-                escape_string_backslash(Vec::new(), input),
-                *expected,
-                "{name}"
-            );
+            let mut bytes = Vec::new();
+            escape_bytes_backslash(&mut bytes, input);
+            assert_eq!(bytes, *expected, "{name}");
+            assert_eq!(escape_string(input), *expected, "{name}");
         }
     }
 
@@ -927,6 +1037,13 @@ mod tests {
                 expected: None,
                 error_prefix: Some("unsupported 1-th argument"),
                 arguments: vec![SqlArg::Unsupported("channel")],
+            },
+            EscapeCase {
+                name: "unsupported arg after identifier and escaped percent",
+                input: "select %n, %%?, %?",
+                expected: None,
+                error_prefix: Some("unsupported 2-th argument"),
+                arguments: vec!["column".into(), SqlArg::Unsupported("channel")],
             },
             EscapeCase {
                 name: "mixed arguments",

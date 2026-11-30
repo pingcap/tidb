@@ -1207,7 +1207,7 @@ pub fn set_data_for_attributes(
         {
             continue;
         }
-        let labels = ddl_label::restore_region_labels(&rule.labels.snapshot());
+        let labels = rule.labels.with_visible(ddl_label::restore_region_labels);
         let ranges = rule
             .data
             .as_ref()

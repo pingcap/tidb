@@ -41,10 +41,45 @@ enum GoStringBacking {
     // A copied slice needs only one allocation. Its range stays compact so
     // the fat Arc fits in the same space as a shared vector and its range.
     Copy(Arc<[u8]>, Range<u32>),
+    // Preserve known UTF-8 when copying text out of a deserializer.
+    Text(DecodedText, Range<u32>),
     Vec(Arc<Vec<u8>>, Range<usize>),
     Bytes(Arc<bytes::Bytes>, Range<usize>),
     Utf8(Arc<String>, Range<usize>),
     Inline { bytes: [u8; INLINE_SNAPSHOT_BYTES], len: u8 },
+}
+
+#[derive(Clone)]
+enum DecodedText {
+    Shared(Arc<str>),
+    // Go's runtime keeps static storage for one-byte strings.
+    Ascii(&'static u8),
+}
+
+static ASCII: [u8; 128] = {
+    let mut bytes = [0; 128];
+    let mut i = 0;
+    while i < bytes.len() {
+        bytes[i] = i as u8;
+        i += 1;
+    }
+    bytes
+};
+
+impl DecodedText {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Shared(text) => text.as_bytes(),
+            Self::Ascii(byte) => std::slice::from_ref(*byte),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Shared(text) => text,
+            Self::Ascii(_) => std::str::from_utf8(self.as_bytes()).expect("ASCII byte"),
+        }
+    }
 }
 
 // Fit within the allocation-backed variants on both pointer widths.
@@ -210,6 +245,16 @@ where
 #[must_use]
 pub fn decode_go_utf8_lossy(input: impl GoStringSource) -> String {
     let bytes = input.as_go_bytes();
+    if bytes.len() >= MIN_SIMD_UTF8_LEN {
+        if let Some((valid, incomplete)) = utf8_with_incomplete_tail(bytes) {
+            let mut output = String::with_capacity(valid.len() + 3 * incomplete);
+            output.push_str(valid);
+            for _ in 0..incomplete {
+                output.push(char::REPLACEMENT_CHARACTER);
+            }
+            return output;
+        }
+    }
     // A replacement takes three bytes. Reserve for the worst case on short
     // inputs so malformed text does not grow the buffer while being decoded.
     let capacity = if bytes.len() <= 8 {
@@ -310,10 +355,27 @@ impl GoString {
             GoStringBacking::Empty => &[],
             GoStringBacking::Inline { bytes, len } => &bytes[..usize::from(*len)],
             GoStringBacking::Copy(bytes, range) => &bytes[range.start as usize..range.end as usize],
+            GoStringBacking::Text(text, range) => {
+                &text.as_bytes()[range.start as usize..range.end as usize]
+            }
             GoStringBacking::Vec(bytes, range) => &bytes[range.clone()],
             GoStringBacking::Bytes(bytes, range) => &bytes[range.clone()],
             GoStringBacking::Utf8(text, range) => &text.as_bytes()[range.clone()],
         }
+    }
+
+    #[inline]
+    fn eq_str(&self, other: &str) -> bool {
+        if let GoStringBacking::Utf8(text, range) = &self.0 {
+            if range.len() != other.len() {
+                return false;
+            }
+            if text.as_ptr().wrapping_add(range.start) == other.as_ptr() {
+                return true;
+            }
+            return equal_bytes(&text.as_bytes()[range.clone()], other.as_bytes());
+        }
+        equal_bytes(self.as_bytes(), other.as_bytes())
     }
 
     /// Returns the source byte length.
@@ -322,7 +384,9 @@ impl GoString {
         match &self.0 {
             GoStringBacking::Empty => 0,
             GoStringBacking::Inline { len, .. } => *len as usize,
-            GoStringBacking::Copy(_, range) => (range.end - range.start) as usize,
+            GoStringBacking::Copy(_, range) | GoStringBacking::Text(_, range) => {
+                (range.end - range.start) as usize
+            }
             GoStringBacking::Vec(_, range)
             | GoStringBacking::Bytes(_, range)
             | GoStringBacking::Utf8(_, range) => range.end - range.start,
@@ -351,6 +415,9 @@ impl GoString {
         match &self.0 {
             GoStringBacking::Empty => Some(""),
             GoStringBacking::Utf8(text, range) => text.get(range.clone()),
+            GoStringBacking::Text(text, range) => {
+                text.as_str().get(range.start as usize..range.end as usize)
+            }
             _ => None,
         }
     }
@@ -376,6 +443,10 @@ impl GoString {
         Self(match &self.0 {
             GoStringBacking::Empty => GoStringBacking::Empty,
             GoStringBacking::Inline { bytes, .. } => Self::inline_backing(&bytes[start..end]),
+            GoStringBacking::Text(text, range) => GoStringBacking::Text(
+                text.clone(),
+                range.start + start as u32..range.start + end as u32,
+            ),
             GoStringBacking::Copy(bytes, range) => GoStringBacking::Copy(
                 Arc::clone(bytes),
                 range.start + start as u32..range.start + end as u32,
@@ -406,10 +477,11 @@ impl GoString {
     /// Reports whether two headers retain the same immutable allocation.
     #[must_use]
     pub fn backing_ptr_eq(&self, other: &Self) -> bool {
-        use GoStringBacking::{Bytes, Copy, Empty, Utf8, Vec};
+        use GoStringBacking::{Bytes, Copy, Empty, Text, Utf8, Vec};
         match (&self.0, &other.0) {
             (Empty, Empty) => true,
             (Copy(left, _), Copy(right, _)) => Arc::ptr_eq(left, right),
+            (Text(left, _), Text(right, _)) => std::ptr::eq(left.as_bytes(), right.as_bytes()),
             (Vec(left, _), Vec(right, _)) => Arc::ptr_eq(left, right),
             (Bytes(left, _), Bytes(right, _)) => Arc::ptr_eq(left, right),
             (Utf8(left, _), Utf8(right, _)) => Arc::ptr_eq(left, right),
@@ -429,30 +501,32 @@ impl GoString {
     /// `encoding/json` with HTML escaping enabled.
     #[must_use]
     pub fn to_go_json_literal(&self) -> String {
-        let bytes = self.as_bytes();
-        // The first few words distinguish long plain spans from dense
-        // escapes. The scalar writer is cheaper for dense escapes.
-        let has_plain_span = bytes.chunks_exact(8).take(4).any(|word| {
-            let word = u64::from_le_bytes(word.try_into().unwrap());
-            let stops = json_word_stops(word);
-            // One separator candidate still leaves room to copy ordinary
-            // Unicode in spans without decoding every character.
-            stops == 0 || (stops & word != 0 && stops & stops.wrapping_sub(1) == 0)
-        });
-        if has_plain_span {
-            if let Some((valid, incomplete)) = utf8_with_incomplete_tail(bytes) {
-                let mut output = String::with_capacity(bytes.len() + 2);
-                output.push('"');
-                append_go_json_valid_utf8(&mut output, valid);
-                for _ in 0..incomplete {
-                    output.push_str("\\ufffd");
-                }
-                output.push('"');
-                return output;
-            }
-        }
-        encode_go_json_scalar(bytes)
+        let mut output = String::with_capacity(self.len() + 2);
+        append_go_json_string(&mut output, self.as_bytes());
+        output
     }
+}
+
+/// Appends one quoted string with Go's HTML escaping and per-byte UTF-8 replacement.
+pub fn append_go_json_string(output: &mut String, bytes: &[u8]) {
+    output.push('"');
+    if bytes.len() >= MIN_SIMD_UTF8_LEN {
+        if let Some((valid, incomplete)) = utf8_with_incomplete_tail(bytes) {
+            append_go_json_valid_utf8(output, valid);
+            for _ in 0..incomplete {
+                output.push_str("\\ufffd");
+            }
+            output.push('"');
+            return;
+        }
+    }
+    for chunk in bytes.utf8_chunks() {
+        append_go_json_valid_utf8(output, chunk.valid());
+        for _ in chunk.invalid() {
+            output.push_str("\\ufffd");
+        }
+    }
+    output.push('"');
 }
 
 fn utf8_with_incomplete_tail(bytes: &[u8]) -> Option<(&str, usize)> {
@@ -466,79 +540,6 @@ fn utf8_with_incomplete_tail(bytes: &[u8]) -> Option<(&str, usize)> {
                 .map(|valid| (valid, incomplete.len()))
         }
         Err(_) => None,
-    }
-}
-
-fn encode_go_json_scalar(bytes: &[u8]) -> String {
-    let mut output = Vec::with_capacity(bytes.len() + 2);
-    output.push(b'"');
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < 0x80 {
-            append_go_json_ascii(&mut output, byte);
-            index += 1;
-            continue;
-        }
-
-        let rest = &bytes[index..];
-        match std::str::from_utf8(rest) {
-            Ok(valid) => {
-                append_go_json_scalar_utf8(&mut output, valid);
-                break;
-            }
-            Err(error) if error.valid_up_to() != 0 => {
-                let valid_len = error.valid_up_to();
-                let valid = std::str::from_utf8(&rest[..valid_len])
-                    .expect("Utf8Error valid prefix is UTF-8");
-                append_go_json_scalar_utf8(&mut output, valid);
-                index += valid_len;
-            }
-            Err(_) => {
-                output.extend_from_slice(b"\\ufffd");
-                index += 1;
-            }
-        }
-    }
-    output.push(b'"');
-    String::from_utf8(output).expect("Go JSON string tokens are UTF-8")
-}
-
-fn append_go_json_ascii(output: &mut Vec<u8>, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    match byte {
-        b'"' | b'\\' => output.extend_from_slice(&[b'\\', byte]),
-        b'\x08' => output.extend_from_slice(b"\\b"),
-        b'\x0c' => output.extend_from_slice(b"\\f"),
-        b'\n' => output.extend_from_slice(b"\\n"),
-        b'\r' => output.extend_from_slice(b"\\r"),
-        b'\t' => output.extend_from_slice(b"\\t"),
-        byte if byte < 0x20 || matches!(byte, b'<' | b'>' | b'&') => {
-            output.extend_from_slice(&[
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 0x0f)],
-            ]);
-        }
-        _ => output.push(byte),
-    }
-}
-
-fn append_go_json_scalar_utf8(output: &mut Vec<u8>, valid: &str) {
-    let mut encoded = [0_u8; 4];
-    for character in valid.chars() {
-        if character.is_ascii() {
-            append_go_json_ascii(output, character as u8);
-        } else {
-            match character {
-                '\u{2028}' => output.extend_from_slice(b"\\u2028"),
-                '\u{2029}' => output.extend_from_slice(b"\\u2029"),
-                _ => output.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes()),
-            }
-        }
     }
 }
 
@@ -556,7 +557,27 @@ fn append_go_json_valid_utf8(output: &mut String, valid: &str) {
     let tail = chunks.remainder();
     for (block, chunk) in chunks.enumerate() {
         let stops = json_word_stops(u64::from_le_bytes(chunk.try_into().unwrap()));
-        if stops != 0 {
+        if stops == 0 {
+            continue;
+        }
+        if stops == 0x8080_8080_8080_8080 && chunk.is_ascii() {
+            let offset = block * 8;
+            output.push_str(&valid[start..offset]);
+            for &byte in chunk {
+                // Constant-length writes for the common short and HTML escapes.
+                match byte {
+                    b'<' => output.push_str("\\u003c"),
+                    b'>' => output.push_str("\\u003e"),
+                    b'&' => output.push_str("\\u0026"),
+                    b'"' => output.push_str("\\\""),
+                    b'\\' => output.push_str("\\\\"),
+                    0..=31 => output.push_str(JSON_CONTROL_ESCAPES[byte as usize]),
+                    // The word filter can include a neighboring ordinary byte.
+                    _ => output.push(char::from(byte)),
+                }
+            }
+            start = offset + 8;
+        } else {
             append_go_json_escapes(output, valid, &mut start, block * 8, stops);
         }
     }
@@ -638,55 +659,82 @@ fn json_word_stops(word: u64) -> u64 {
     ascii_stops | separators
 }
 
+#[inline]
+fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if left.as_ptr() == right.as_ptr() {
+        return true;
+    }
+    // The first and last words cover the whole value at these lengths.
+    if (8..=16).contains(&left.len()) {
+        return left.first_chunk::<8>() == right.first_chunk::<8>()
+            && left.last_chunk::<8>() == right.last_chunk::<8>();
+    }
+    (left.len() < 64 || left.last_chunk::<8>() == right.last_chunk::<8>()) && left == right
+}
+
 impl PartialEq for GoString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        let left = self.as_bytes();
-        let right = other.as_bytes();
-        if left.len() != right.len() {
-            return false;
-        }
-        left.as_ptr() == right.as_ptr()
-            || ((left.len() < 64 || left.last_chunk::<8>() == right.last_chunk::<8>())
-                && left == right)
+        let (left, right) = match (&self.0, &other.0) {
+            (GoStringBacking::Utf8(left, a), GoStringBacking::Utf8(right, b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                if a.start == b.start && Arc::ptr_eq(left, right) {
+                    return true;
+                }
+                (&left.as_bytes()[a.clone()], &right.as_bytes()[b.clone()])
+            }
+            _ => (self.as_bytes(), other.as_bytes()),
+        };
+        equal_bytes(left, right)
     }
 }
 
 impl Eq for GoString {}
 
 impl PartialEq<str> for GoString {
+    #[inline]
     fn eq(&self, other: &str) -> bool {
-        self.as_bytes() == other.as_bytes()
+        self.eq_str(other)
     }
 }
 
 impl PartialEq<&str> for GoString {
+    #[inline]
     fn eq(&self, other: &&str) -> bool {
-        self == *other
+        self.eq_str(other)
     }
 }
 
 impl PartialEq<String> for GoString {
+    #[inline]
     fn eq(&self, other: &String) -> bool {
-        self.as_bytes() == other.as_bytes()
+        self.eq_str(other)
     }
 }
 
 impl PartialEq<GoString> for str {
+    #[inline]
     fn eq(&self, other: &GoString) -> bool {
-        self.as_bytes() == other.as_bytes()
+        other.eq_str(self)
     }
 }
 
 impl PartialEq<GoString> for &str {
+    #[inline]
     fn eq(&self, other: &GoString) -> bool {
-        self.as_bytes() == other.as_bytes()
+        other.eq_str(self)
     }
 }
 
 impl PartialEq<GoString> for String {
+    #[inline]
     fn eq(&self, other: &GoString) -> bool {
-        self.as_bytes() == other.as_bytes()
+        other.eq_str(self)
     }
 }
 
@@ -910,7 +958,55 @@ impl Serialize for GoString {
 
 impl<'de> Deserialize<'de> for GoString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::from)
+        struct TextVisitor;
+
+        impl serde::de::Visitor<'_> for TextVisitor {
+            type Value = GoString;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<GoString, E> {
+                Ok(if text.is_empty() {
+                    GoString::default()
+                } else if let Ok(len) = u32::try_from(text.len()) {
+                    let backing = match text.as_bytes() {
+                        [byte] => DecodedText::Ascii(&ASCII[usize::from(*byte)]),
+                        _ => DecodedText::Shared(Arc::from(text)),
+                    };
+                    GoString(GoStringBacking::Text(backing, 0..len))
+                } else {
+                    GoString::from(text.to_owned())
+                })
+            }
+
+            fn visit_string<E: serde::de::Error>(self, text: String) -> Result<GoString, E> {
+                if text.len() == 1 {
+                    return self.visit_str(&text);
+                }
+                Ok(GoString::from(text))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<GoString, E> {
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => self.visit_str(text),
+                    Err(_) => Err(E::invalid_value(serde::de::Unexpected::Bytes(bytes), &self)),
+                }
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<GoString, E> {
+                match String::from_utf8(bytes) {
+                    Ok(text) => self.visit_string(text),
+                    Err(error) => Err(E::invalid_value(
+                        serde::de::Unexpected::Bytes(error.as_bytes()),
+                        &self,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_string(TextVisitor)
     }
 }
 
@@ -927,6 +1023,32 @@ mod tests {
         assert_ne!(text.slice(..10), text.slice(..11));
         assert_ne!(text.slice(..10), text.slice(1..11));
         assert_eq!(text.slice(..10), text.slice(6..16));
+    }
+
+    #[test]
+    fn large_lossy_strings_replace_each_invalid_byte() {
+        let prefix = "界".repeat(128);
+        for tail in [b"".as_slice(), b"\xe2\x82", b"\xff\xf0\x9f", b"\xe2\x82z"] {
+            let bytes = [prefix.as_bytes(), tail].concat();
+            let expected: String = go_chars(&bytes).collect();
+            assert_eq!(super::decode_go_utf8_lossy(bytes.as_slice()), expected);
+        }
+    }
+
+    #[test]
+    fn string_equality_checks_each_byte_across_word_boundaries() {
+        for len in [3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64] {
+            let value = GoString::from("a".repeat(len));
+            let padded = GoString::from("a".repeat(len + 1));
+            assert_eq!(value, padded.slice(1..));
+            assert_ne!(value, padded);
+            for offset in 0..len {
+                let mut bytes = vec![b'a'; len];
+                bytes[offset] = b'b';
+                assert_ne!(value, GoString::from(String::from_utf8(bytes.clone()).unwrap()));
+                assert_ne!(value, GoString::from_bytes(bytes));
+            }
+        }
     }
 
     #[test]
@@ -966,6 +1088,16 @@ mod tests {
             });
             assert_eq!(folded, expected.as_str());
         }
+    }
+
+    #[test]
+    fn go_json_appends_tokens_without_overwriting_existing_bytes() {
+        let mut out = String::from("[");
+        super::append_go_json_string(&mut out, b"<<<<&&&>");
+        out.push(',');
+        super::append_go_json_string(&mut out, b"\xe2\x82x\xe2\x80\xa8");
+        out.push(']');
+        assert_eq!(out, r#"["\u003c\u003c\u003c\u003c\u0026\u0026\u0026\u003e","\ufffd\ufffdx\u2028"]"#);
     }
 
     #[test]
@@ -1052,6 +1184,38 @@ mod tests {
         let allocated = size_of::<(Arc<Vec<u8>>, Range<usize>)>()
             .max(size_of::<(Arc<[u8]>, Range<u32>)>());
         assert!(size_of::<GoString>() <= allocated + align_of::<usize>());
+    }
+
+    #[test]
+    fn decoded_text_retains_utf8_and_backing_across_byte_slices() {
+        use serde::de::value::{BorrowedBytesDeserializer, Error, StringDeserializer};
+        use serde::Deserialize;
+
+        let doc = r#""a界b""#;
+        let borrowed = serde_json::from_str::<GoString>(doc).unwrap();
+        let escaped =
+            serde_json::from_reader::<_, GoString>(br#""a\u754cb""#.as_slice()).unwrap();
+        let owned =
+            GoString::deserialize(StringDeserializer::<Error>::new("a界b".to_owned())).unwrap();
+        for text in [borrowed, escaped, owned] {
+            assert_eq!(text.known_utf8(), Some("a界b"));
+            assert_eq!(text.slice(1..4).known_utf8(), Some("界"));
+            assert!(text.slice(2..4).as_utf8().is_err());
+            assert!(text.slice(2..4).backing_ptr_eq(&text.clone()));
+            assert!(!text.deep_copy().backing_ptr_eq(&text));
+        }
+
+        assert!(GoString::deserialize(BorrowedBytesDeserializer::<Error>::new(&[0xff])).is_err());
+        for b in 0..=127 {
+            let doc = serde_json::to_vec(&char::from(b).to_string()).unwrap();
+            let first: GoString = serde_json::from_slice(&doc).unwrap();
+            let second =
+                GoString::deserialize(BorrowedBytesDeserializer::<Error>::new(&[b])).unwrap();
+            assert_eq!(first.as_bytes(), [b]);
+            assert!(first.backing_ptr_eq(&second));
+            assert!(first.backing_ptr_eq(&first.slice(1..)));
+            assert_eq!(first.slice(..0).known_utf8(), Some(""));
+        }
     }
 
     #[test]

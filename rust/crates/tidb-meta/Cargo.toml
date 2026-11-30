@@ -17,6 +17,7 @@ nextgen = ["tidb-config/nextgen"]
 workspace = true
 
 [dependencies]
+memchr = "2"
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-dbterror = { path = "../tidb-dbterror" }

@@ -34,21 +34,44 @@
 //! plus `setCharsetCollationFlenDecimal`) lives in
 //! [`crate::column_field_type`].
 
+use std::borrow::Cow;
+
 use tidb_ast::{ColumnDef, ColumnOption, TableOption};
 use tidb_datatype::FieldTypeCode;
-use tidb_charset::CharsetInfo;
 use tidb_charset::CollationInfo;
 use tidb_terror::MysqlError;
 
 /// Go `charset.GetCharsetInfo` as a DDL statement reaches it: a name Go's
 /// parser would have refused is `ErrUnknownCharacterSet` (1115).
-fn get_charset_info(name: &str) -> Result<CharsetInfo, MysqlError> {
-    tidb_charset::get_charset_info(name).map_err(|_| {
-        MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET
-                .gen_with_stack_by_args(&[name.into()]),
-        )
-    })
+fn unknown_charset(name: &str) -> MysqlError {
+    MysqlError::from_terror(
+        &tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET.gen_with_stack_by_args(&[name.into()]),
+    )
+}
+
+/// Canonical charset and collation names, borrowed when their storage permits.
+pub type CharsetCollation<'a> = (Cow<'a, str>, Cow<'a, str>);
+
+fn charset_names<'a>(name: &str, session_default: &'a str) -> Result<CharsetCollation<'a>, MysqlError> {
+    let (charset, collation) = tidb_charset::charset::charset_names(name)
+        .map_err(|_| unknown_charset(name))?;
+    let override_name = get_default_collation_for_utf8mb4(&charset, session_default);
+    if !override_name.is_empty() {
+        return Ok((charset, Cow::Borrowed(override_name)));
+    }
+    Ok((charset, collation))
+}
+
+fn collation_names(name: &str) -> Result<CharsetCollation<'static>, MysqlError> {
+    if let Some(tag) = tidb_charset::charset::builtin_collation_by_name(name) {
+        return Ok((Cow::Borrowed(tag.charset().name()), Cow::Borrowed(tag.name())));
+    }
+    let row = get_collation_by_name(name)?;
+    Ok((Cow::Owned(row.charset_name), Cow::Owned(row.name)))
+}
+
+fn into_owned((charset, collation): CharsetCollation<'_>) -> (String, String) {
+    (charset.into_owned(), collation.into_owned())
 }
 
 /// Go `collate.GetCollationByName`: an unknown name is `ErrUnknownCollation`
@@ -84,11 +107,16 @@ pub fn get_default_collation_for_utf8mb4<'a>(cs: &str, default_utf8mb4_coll: &'a
 ///
 /// 1115 for an unknown charset.
 pub fn get_default_collation(cs: &str, default_utf8mb4_collation: &str) -> Result<String, MysqlError> {
-    let coll = get_default_collation_for_utf8mb4(cs, default_utf8mb4_collation);
-    if !coll.is_empty() {
-        return Ok(coll.to_owned());
+    get_default_collation_ref(cs, default_utf8mb4_collation).map(Cow::into_owned)
+}
+
+/// Returns the default collation, borrowing the session or registry name when possible.
+pub fn get_default_collation_ref<'a>(cs: &str, default_utf8mb4_collation: &'a str) -> Result<Cow<'a, str>, MysqlError> {
+    if cs == "utf8mb4" && !default_utf8mb4_collation.is_empty() {
+        return Ok(Cow::Borrowed(default_utf8mb4_collation));
     }
-    Ok(get_charset_info(cs)?.default_collation)
+    tidb_charset::charset::default_collation_name(cs)
+        .map_err(|_| unknown_charset(cs))
 }
 
 /// Go `ResolveCharsetCollation`: the first `(charset, collate)` pair of
@@ -105,32 +133,38 @@ pub fn resolve_charset_collation(
     charset_opts: &[(&str, &str)],
     utf8mb4_default_coll: &str,
 ) -> Result<(String, String), MysqlError> {
-    for (chs, col) in charset_opts {
+    resolve_charset_collation_ref(charset_opts, utf8mb4_default_coll).map(into_owned)
+}
+
+/// Resolves names for callers that only read the resulting pair.
+pub fn resolve_charset_collation_ref<'a>(
+    charset_opts: &[(&str, &str)],
+    utf8mb4_default_coll: &'a str,
+) -> Result<CharsetCollation<'a>, MysqlError> {
+    for &(chs, col) in charset_opts {
         if !col.is_empty() {
-            let collation = get_collation_by_name(col)?;
-            // Go compares against the parser's canonical charset name.
-            let written_charset = tidb_charset::get_charset_info(chs)
-                .map_or_else(|_| (*chs).to_owned(), |info| info.name);
-            if !chs.is_empty() && collation.charset_name != written_charset {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_COLLATION_CHARSET_MISMATCH
-                        .gen_with_stack_by_args(&[col.into(), chs.into()]),
-                ));
+            let pair = collation_names(col)?;
+            if !chs.is_empty() && !(matches!(pair.0, Cow::Borrowed(_)) && pair.0 == chs) {
+                // Rust's parser preserves the written charset. Resolve aliases
+                // before comparing it to the registry's canonical spelling.
+                let canonical = tidb_charset::charset::charset_names(chs)
+                    .map_or(Cow::Borrowed(chs), |(name, _)| name);
+                if pair.0 != canonical {
+                    return Err(MysqlError::from_terror(
+                        &tidb_dbterror::ERR_COLLATION_CHARSET_MISMATCH
+                            .gen_with_stack_by_args(&[col.into(), chs.into()]),
+                    ));
+                }
             }
-            return Ok((collation.charset_name, collation.name));
+            return Ok(pair);
         }
         if !chs.is_empty() {
-            let chs = get_charset_info(chs)?.name;
-            let coll = get_default_collation(&chs, utf8mb4_default_coll)?;
-            return Ok((chs, coll));
+            return charset_names(chs, utf8mb4_default_coll);
         }
     }
     let (chs, coll) = tidb_charset::get_default_charset_and_collate();
-    let utf8mb4_coll = get_default_collation_for_utf8mb4(chs, utf8mb4_default_coll);
-    if !utf8mb4_coll.is_empty() {
-        return Ok((chs.to_owned(), utf8mb4_coll.to_owned()));
-    }
-    Ok((chs.to_owned(), coll.to_owned()))
+    let coll = if utf8mb4_default_coll.is_empty() { coll } else { utf8mb4_default_coll };
+    Ok((Cow::Borrowed(chs), Cow::Borrowed(coll)))
 }
 
 /// Go `GetCharsetAndCollateInTableOption`: the charset and collation the
@@ -143,48 +177,53 @@ pub fn resolve_charset_collation(
 /// # Errors
 ///
 /// 1115, 1273, 1302 or 1253.
+#[inline]
 pub fn get_charset_and_collate_in_table_option(
     start_idx: usize,
     options: &[TableOption],
     default_utf8mb4_coll: &str,
 ) -> Result<(String, String), MysqlError> {
-    let mut chs = String::new();
-    let mut coll = String::new();
+    if start_idx >= options.len() {
+        return Ok((String::new(), String::new()));
+    }
+    get_charset_and_collate_in_table_option_ref(start_idx, options, default_utf8mb4_coll).map(into_owned)
+}
+
+/// Resolves table options without copying names needed only during metadata construction.
+pub fn get_charset_and_collate_in_table_option_ref<'a>(
+    start_idx: usize,
+    options: &[TableOption],
+    default_utf8mb4_coll: &'a str,
+) -> Result<CharsetCollation<'a>, MysqlError> {
+    let mut chs = Cow::Borrowed("");
+    let mut coll = Cow::Borrowed("");
     for option in options.iter().skip(start_idx) {
         match option {
-            // we set the charset to the last option. example: alter table t
-            // charset latin1 charset utf8 collate utf8_bin; the charset will
-            // be utf8, collate will be utf8_bin
             TableOption::CharacterSet(name) => {
-                let info = get_charset_info(name)?;
+                let (charset, default) = charset_names(name, default_utf8mb4_coll)?;
                 if chs.is_empty() {
-                    chs.clone_from(&info.name);
-                } else if chs != info.name {
+                    chs = charset;
+                } else if chs != charset {
                     return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_CONFLICTING_DECLARATIONS
-                            .gen_with_stack_by_args(&[chs.into(), info.name.into()]),
+                            .gen_with_stack_by_args(&[chs.as_ref().into(), charset.as_ref().into()]),
                     ));
                 }
                 if coll.is_empty() {
-                    let default_coll = get_default_collation_for_utf8mb4(&chs, default_utf8mb4_coll);
-                    coll = if default_coll.is_empty() {
-                        info.default_collation.clone()
-                    } else {
-                        default_coll.to_owned()
-                    };
+                    coll = default;
                 }
             }
             TableOption::Collate(name) => {
-                let info = get_collation_by_name(name)?;
+                let (charset, collation) = collation_names(name)?;
                 if chs.is_empty() {
-                    chs.clone_from(&info.charset_name);
-                } else if chs != info.charset_name {
+                    chs = charset;
+                } else if chs != charset {
                     return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_COLLATION_CHARSET_MISMATCH
-                            .gen_with_stack_by_args(&[(&info.name).into(), (&chs).into()]),
+                            .gen_with_stack_by_args(&[collation.as_ref().into(), chs.as_ref().into()]),
                     ));
                 }
-                coll = info.name;
+                coll = collation;
             }
             _ => {}
         }
@@ -199,30 +238,38 @@ pub fn get_charset_and_collate_in_table_option(
 /// # Errors
 ///
 /// 1115, 1273 or 1253.
+#[inline]
 pub fn get_charset_and_collate_in_column_def(
     def: &ColumnDef,
     default_utf8mb4_coll: &str,
 ) -> Result<(String, String), MysqlError> {
-    let mut chs = match def.ty.charset.as_deref() {
-        Some(name) => get_charset_info(name)?.name,
-        None => String::new(),
-    };
-    let mut coll = String::new();
-    if !chs.is_empty() {
-        coll = get_default_collation(&chs, default_utf8mb4_coll)?;
+    if def.ty.charset.is_none() && def.options.is_empty() {
+        return Ok((String::new(), String::new()));
     }
+    get_charset_and_collate_in_column_def_ref(def, default_utf8mb4_coll).map(into_owned)
+}
+
+/// Resolves column options for the subsequent table/column precedence check.
+pub fn get_charset_and_collate_in_column_def_ref<'a>(
+    def: &ColumnDef,
+    default_utf8mb4_coll: &'a str,
+) -> Result<CharsetCollation<'a>, MysqlError> {
+    let (mut chs, mut coll) = match def.ty.charset.as_deref() {
+        Some(name) => charset_names(name, default_utf8mb4_coll)?,
+        None => (Cow::Borrowed(""), Cow::Borrowed("")),
+    };
     for option in &def.options {
         if let ColumnOption::Collate(name) = option {
-            let info = get_collation_by_name(name)?;
+            let (charset, collation) = collation_names(name)?;
             if chs.is_empty() {
-                chs.clone_from(&info.charset_name);
-            } else if chs != info.charset_name {
+                chs = charset;
+            } else if chs != charset {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_COLLATION_CHARSET_MISMATCH
-                        .gen_with_stack_by_args(&[(&info.name).into(), (&chs).into()]),
+                        .gen_with_stack_by_args(&[collation.as_ref().into(), chs.as_ref().into()]),
                 ));
             }
-            coll = info.name;
+            coll = collation;
         }
     }
     Ok((chs, coll))
@@ -239,23 +286,22 @@ pub fn overwrite_collation_with_binary_flag(
     coll: String,
     default_utf8mb4_coll: &str,
 ) -> (String, String) {
-    let ignore_bin_flag = col_def.ty.charset.is_some()
-        && col_def
-            .options
-            .iter()
-            .any(|option| matches!(option, ColumnOption::Collate(_)));
-    if ignore_bin_flag {
-        return (chs, coll);
+    let default = binary_flag_collation(col_def, &chs, default_utf8mb4_coll);
+    (chs, default.map_or(coll, Cow::into_owned))
+}
+
+pub(crate) fn binary_flag_collation<'a>(
+    col_def: &ColumnDef,
+    chs: &str,
+    default_utf8mb4_coll: &'a str,
+) -> Option<Cow<'a, str>> {
+    if !col_def.ty.binary || !col_def.ty.type_code().is_some_and(FieldTypeCode::is_string) {
+        return None;
     }
-    let need_overwrite_bin_coll =
-        col_def.ty.type_code().is_some_and(FieldTypeCode::is_string) && col_def.ty.binary;
-    if need_overwrite_bin_coll {
-        return match get_default_collation(&chs, default_utf8mb4_coll) {
-            Ok(new_coll) => (chs, new_coll),
-            Err(_) => (chs, coll),
-        };
+    if col_def.ty.charset.is_some() && col_def.options.iter().any(|o| matches!(o, ColumnOption::Collate(_))) {
+        return None;
     }
-    (chs, coll)
+    get_default_collation_ref(chs, default_utf8mb4_coll).ok()
 }
 
 /// Go `isIntCol`'s type switch. Narrower than

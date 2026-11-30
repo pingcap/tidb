@@ -14,6 +14,8 @@
 
 //! Dense and sparse disjoint-set data structures.
 
+#![cfg_attr(has_min_specialization, feature(min_specialization))]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

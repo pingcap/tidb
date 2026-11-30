@@ -223,11 +223,7 @@ pub fn build_fk_infos(create: &CreateTableStmt, schema: &str, table: &mut TableI
             None => format!("fk_{foreign_key_id}"),
         };
         let lower = fk_name.go_to_lower();
-        if table
-            .foreign_keys
-            .iter_deref()
-            .any(|fk| fk.read().name.lowercase() == lower)
-        {
+        if tidb_model::find_fk_info_by_name(&table.foreign_keys, &lower).is_some() {
             return Err(cannot_add());
         }
         let ref_schema = match definition.reference.table.as_deref() {
@@ -241,39 +237,59 @@ pub fn build_fk_infos(create: &CreateTableStmt, schema: &str, table: &mut TableI
 }
 
 /// Go `addIndexForForeignKey` (`create_table.go:1740`).
+#[inline]
 pub fn add_index_for_foreign_key(table: &mut TableInfo) -> Refusal<()> {
+    if table.foreign_keys.is_empty() {
+        return Ok(());
+    }
+    add_missing_foreign_key_indexes(table)
+}
+
+fn add_missing_foreign_key_indexes(table: &mut TableInfo) -> Refusal<()> {
+    use std::ops::ControlFlow;
+
     let handle = if table.pk_is_handle {
-        table.get_pk_col_info().map(|column| column.read().name.lowercase().to_owned())
+        table.get_pk_col_info()
+            .map(|column| column.read().name.clone())
     } else {
         None
     };
-    let fks: Vec<FKInfo> = table.foreign_keys.iter_deref().map(|fk| fk.read().clone()).collect();
-    for fk in fks {
-        if fk.version < FK_VERSION1 {
-            continue;
+    let mut next = 0;
+    while next < table.foreign_keys.len() {
+        // Release the metadata guards before reading columns or building an index.
+        let active = table.foreign_keys.visit_deref_from(next, |_, fk| {
+            next += 1;
+            if fk.version < FK_VERSION1 {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break((fk.name.clone(), fk.cols.clone()))
+            }
+        });
+        let Some((name, cols)) = active.break_value() else {
+            break;
+        };
+        if let Some(handle) = &handle {
+            if cols.len() == 1 && cols.with_visible(|cols| cols[0] == *handle) {
+                continue;
+            }
         }
-        let cols = fk.cols.snapshot();
-        if cols.len() == 1 && handle.as_deref() == Some(cols[0].lowercase()) {
-            continue;
-        }
+        let cols = cols.snapshot();
         if find_index_by_columns_for_foreign_key(table, &table.indices, &cols).is_some() {
             continue;
         }
-        if table.find_index_by_name(fk.name.lowercase()).is_some() {
+        if table.find_index_by_name(name.lowercase()).is_some() {
             return Err(coded(
                 &tidb_dbterror::ERR_DUP_KEY_NAME,
-                format!("duplicate key name {}", fk.name.original()),
+                format!("duplicate key name {}", name.original()),
             ));
         }
         let mut columns = Vec::with_capacity(cols.len());
         for name in &cols {
             let column = find_column_info(&table.columns, name.original()).ok_or_else(|| {
-                refusal(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS
-                        .gen_with_stack_by_args(&[(name.original().to_owned())
-                            .to_string()
-                            .into()]),
-                ))
+                coded(
+                    &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS,
+                    format!("column does not exist: {}", name.original()),
+                )
             })?;
             let column = column.read();
             columns.push(IndexColumn {
@@ -286,7 +302,7 @@ pub fn add_index_for_foreign_key(table: &mut TableInfo) -> Refusal<()> {
         table.max_index_id += 1;
         table.indices.push_go(IndexInfo {
             id: table.max_index_id,
-            name: fk.name.clone(),
+            name,
             columns: columns.into(),
             state: SchemaState::PUBLIC,
             tp: tidb_ast::IndexType::BTREE,
@@ -381,4 +397,39 @@ pub fn check_table_foreign_key(refer: &TableInfo, table: &TableInfo, fk: &FKInfo
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_model::GoSharedPointerSlice;
+
+    #[test]
+    fn no_foreign_keys_skips_primary_key_lookup() {
+        let mut table = TableInfo {
+            pk_is_handle: true,
+            columns: GoSharedPointerSlice::from_nullable(vec![None]),
+            ..Default::default()
+        };
+        add_index_for_foreign_key(&mut table).unwrap();
+        assert!(table.indices.is_empty());
+    }
+
+    #[test]
+    fn foreign_key_index_reports_missing_column_before_visiting_later_keys() {
+        let fk = FKInfo {
+            name: CiString::from("MyFK"),
+            cols: vec![CiString::from("Absent")].into(),
+            version: FK_VERSION1,
+            ..Default::default()
+        };
+        let mut table = TableInfo {
+            foreign_keys: GoSharedPointerSlice::from_nullable(vec![Some(fk), None]),
+            ..Default::default()
+        };
+        let error = add_index_for_foreign_key(&mut table).unwrap_err();
+        assert_eq!(error.code, 1072);
+        assert_eq!(error.reason, "column does not exist: Absent");
+        assert_eq!(table.max_index_id, 0);
+    }
 }

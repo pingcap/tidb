@@ -35,8 +35,21 @@ pub const UTF8MB4GeneralCICollation: &str = "utf8mb4_general_ci";
 /// Maximum bytes in an RFC 3629 UTF-8 character.
 pub const MaxBytesOfCharacter: usize = 4;
 
-/// Complete source map from character set name to its default collation id.
-pub const CHARSET_IDS: &[(&str, u8)] = &[
+macro_rules! charset_catalog {
+    ($(($name:literal, $id:expr)),+ $(,)?) => {
+        /// Complete source map from character set name to its default collation id.
+        pub const CHARSET_IDS: &[(&str, u8)] = &[$(($name, $id)),+];
+
+        fn catalog_charset_id(charset: &str) -> u8 {
+            match charset {
+                $($name => $id,)+
+                _ => 0,
+            }
+        }
+    };
+}
+
+charset_catalog![
     ("big5", 1),
     ("dec8", 3),
     ("cp850", 4),
@@ -81,20 +94,64 @@ pub const CHARSET_IDS: &[(&str, u8)] = &[
 ];
 
 /// Source `CharsetNameToID`; unknown and differently-cased names map to zero.
+#[inline]
 pub fn charset_name_to_id(charset: &str) -> u8 {
-    CHARSET_IDS
-        .iter()
-        .find_map(|(name, id)| (*name == charset).then_some(*id))
-        .unwrap_or(0)
+    // Go handles these common names before consulting the full catalog.
+    if charset == "binary" {
+        return BinaryDefaultCollationID;
+    }
+    match charset {
+        UTF8MB4Charset => UTF8MB4DefaultCollationID,
+        UTF8Charset => UTF8DefaultCollationID,
+        "ascii" => ASCIIDefaultCollationID,
+        "latin1" => Latin1DefaultCollationID,
+        _ => catalog_charset_id(charset),
+    }
 }
+
 /// Tests exact source spellings `utf8` and `utf8mb4`.
 pub fn is_utf8_charset(charset: &str) -> bool {
     charset == UTF8Charset || charset == UTF8MB4Charset
 }
 
-/// Complete authoritative `(id, name)` collation catalog. Both lookup
-/// directions derive from this table, eliminating inverse-map drift.
-pub const COLLATIONS: &[(u16, &str)] = &[
+// Use a few bytes from the middle of the name to distinguish locale names
+// that share a character set prefix. The lookup still checks the full name.
+const fn collation_key(name: &str) -> u32 {
+    let bytes = name.as_bytes();
+    match bytes.split_at(bytes.len() / 2).1.first_chunk::<2>() {
+        Some(pair) => (bytes.len() as u32) << 16 | u16::from_le_bytes(*pair) as u32,
+        None => 0,
+    }
+}
+
+macro_rules! collation_catalog {
+    ($(($id:literal, $name:literal)),+ $(,)?) => {
+        /// Complete authoritative `(id, name)` collation catalog, in source order.
+        pub const COLLATIONS: &[(u16, &str)] = &[$(($id, $name)),+];
+
+        /// Resolves a collation id to its exact source name.
+        pub fn collation_name(id: u16) -> Option<&'static str> {
+            match id {
+                $($id => Some($name),)+
+                _ => None,
+            }
+        }
+
+        /// Resolves an exact, case-sensitive collation name to its id.
+        pub fn collation_id(name: &str) -> Option<u16> {
+            struct Entry<const ID: u16>;
+            $(impl Entry<$id> {
+                const KEY: u32 = collation_key($name);
+            })+
+            match collation_key(name) {
+                $(Entry::<$id>::KEY if name == $name => Some($id),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+collation_catalog![
     (1, "big5_chinese_ci"),
     (2, "latin2_czech_cs"),
     (3, "dec8_swedish_ci"),
@@ -319,19 +376,6 @@ pub const COLLATIONS: &[(u16, &str)] = &[
     (255, "utf8mb4_0900_ai_ci"),
     (309, "utf8mb4_0900_bin"),
 ];
-
-/// Resolves a collation id to its exact source name.
-pub fn collation_name(id: u16) -> Option<&'static str> {
-    COLLATIONS
-        .iter()
-        .find_map(|(key, name)| (*key == id).then_some(*name))
-}
-/// Resolves an exact, case-sensitive collation name to its id.
-pub fn collation_id(name: &str) -> Option<u16> {
-    COLLATIONS
-        .iter()
-        .find_map(|(id, value)| (*value == name).then_some(*id))
-}
 
 /// Unicode general categories in source `RangeGraph` order. Duplicates are
 /// deliberately preserved because the Go value is an ordered table list.
@@ -1240,5 +1284,8 @@ pub fn is_range_graph(character: char) -> bool {
 
 /// Mirrors Go `unicode.IsDigit` for password and locale classification.
 pub fn is_unicode_decimal_digit(character: char) -> bool {
+    if character <= '\u{ff}' {
+        return character.is_ascii_digit();
+    }
     contains_codepoint(UNICODE_DECIMAL_DIGITS, character)
 }

@@ -24,7 +24,7 @@
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::borrow::Cow;
 
-use tidb_ast::{DmlStmt, Hint, SessionStmt, Stmt, Visitable, Visitor};
+use tidb_ast::{DmlStmt, SessionStmt, Stmt, Visitable, Visitor};
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use tidb_hack::{GoCaseCompare, GoToLower};
@@ -896,13 +896,13 @@ impl Session {
 /// SQL bindings may replace a statement's hints later in optimization; that
 /// producer belongs to `pkg/bindinfo` and is deliberately not folded into
 /// this direct-AST helper.
-pub(crate) fn statement_hints(stmt: &Stmt) -> Option<&[Hint]> {
+pub(crate) fn statement_hints(stmt: &Stmt) -> Option<&tidb_ast::HintList> {
     match stmt {
         Stmt::Query(query) => match &**query {
             tidb_ast::QueryStmt::Select(select) => Some(&select.hints),
             tidb_ast::QueryStmt::SetOpr(set_opr) => set_opr.terms.first().and_then(|term| {
                 if let tidb_ast::SetOprTermBody::Select(select) = &term.body {
-                    Some(select.hints.as_slice())
+                    Some(&select.hints)
                 } else {
                     None
                 }
@@ -951,7 +951,8 @@ pub(crate) fn parse_statement_hints_without_catalog(
     stmt: &Stmt,
     current_database: &str,
 ) -> tidb_hint::StmtHints {
-    let hints = statement_hints(stmt).unwrap_or_default();
+    let empty = tidb_ast::HintList::default();
+    let hints = statement_hints(stmt).unwrap_or(&empty);
     let mut set_var_checker = set_var_hint_checker;
     let mut hypo_index_checker = |_database: &str, _table: &str, _column: &str| {
         Err("hypothetical-index metadata is unavailable in this hint consumer".to_owned())
@@ -966,7 +967,7 @@ pub(crate) fn parse_statement_hints_without_catalog(
     .0
 }
 
-fn dml_hints(dml: &DmlStmt) -> Option<&[Hint]> {
+fn dml_hints(dml: &DmlStmt) -> Option<&tidb_ast::HintList> {
     match dml {
         DmlStmt::Insert(insert) => Some(&insert.hints),
         DmlStmt::Update(update) => Some(&update.hints),

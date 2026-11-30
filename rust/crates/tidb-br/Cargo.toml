@@ -33,6 +33,7 @@ base64.workspace = true
 tokio.workspace = true
 crossbeam-channel = "0.5"
 regex.workspace = true
+memchr = "2"
 serde.workspace = true
 uuid = { version = "1", features = ["v4"] }
 reqwest = { workspace = true, features = ["blocking"] }

@@ -517,6 +517,8 @@ fn build_create_table_like_info(
     tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
         &context.metabuild_context(),
         &info,
+        schema,
+        &[],
     )
     .map_err(DdlPlanError::Admission)?;
     if let Some(existing) = find_table(&catalog, &database.read(), table) {
@@ -601,8 +603,13 @@ pub fn build_session_temporary_table_info(
         )
         .map_err(DdlPlanError::Admission)?,
     };
-    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(&mb_ctx, &info)
-        .map_err(DdlPlanError::Admission)?;
+    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
+        &mb_ctx,
+        &info,
+        database.name.original(),
+        &create.columns,
+    )
+    .map_err(DdlPlanError::Admission)?;
     // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
     // table before the store is read.
     check_table_info_valid_extra(&|| Ok(0), database.name.original(), &mut info, warnings)?;

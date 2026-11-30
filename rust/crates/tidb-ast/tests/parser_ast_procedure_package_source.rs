@@ -90,7 +90,7 @@ fn empty_select() -> SelectStmt {
         is_in_braces: false,
         with_before_braces: false,
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         sql_small_result: false,
         sql_big_result: false,
@@ -136,7 +136,7 @@ fn create_procedure(parameters: Vec<ProcedureParameter>, body: ProcedureStatemen
 fn insert_into_t1_111() -> ProcedureStatement {
     let stmt = Stmt::Dml(NodeBox::new(tidb_ast::DmlStmt::Insert(Box::new(
         tidb_ast::InsertStmt {
-            hints: Vec::new(),
+            hints: Default::default(),
             priority: Default::default(),
             ignore: false,
             table: vec!["t1".to_string()],

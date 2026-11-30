@@ -20,6 +20,7 @@ use tidb_kv::transaction::*;
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::gc_state::VisibilityError;
 use tidb_kv::rpc::UnaryCallContext;
+use crate::session_commit_protocol::TiDBKVFilter;
 use std::sync::Arc;
 use std::time::Duration;
 use tikv_client::{PdClient, Timestamp, TimestampExt, TransactionOptions};
@@ -129,7 +130,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn new_tikv_txn(store: &TikvStore<S>, mut transaction: tikv_client::Transaction<S>) -> Self {
         let calls = CallSlot::default();
         transaction.add_rpc_interceptor(calls.interceptor());
-        transaction.set_kv_filter(Arc::new(TidbKvFilter));
+        transaction.set_kv_filter(Arc::new(TiDBKVFilter));
         Self::from_kv_txn(store, transaction, false, 0, calls)
     }
 
@@ -207,32 +208,11 @@ impl<S: PdClient> TikvTxn<S> {
             .map_err(Self::client_read_error)?;
         transaction.add_rpc_interceptor(calls.interceptor());
         // Go `newTiKVTxn` -> `txn.SetKVFilter(TiDBKVFilter{})`.
-        transaction.set_kv_filter(Arc::new(TidbKvFilter));
+        transaction.set_kv_filter(Arc::new(TiDBKVFilter));
         Ok(transaction)
     }
 }
 
-/// Go `pkg/store/driver/txn.TiDBKVFilter`: an untouched index key/value --
-/// an UPDATE inside a transaction rewrites unchanged index entries into its
-/// memory buffer with the untouched flag -- is never committed.
-struct TidbKvFilter;
-
-impl tikv_client::KvFilter for TidbKvFilter {
-    fn is_unnecessary_key_value(
-        &self,
-        key: &[u8],
-        value: &[u8],
-        flags: tikv_client::MutationFlags,
-    ) -> tikv_client::Result<bool> {
-        let untouched = tidb_tablecodec::table_key::is_untouched_index_kv(key, value);
-        if untouched && flags.presumes_key_not_exists() {
-            return Err(tikv_client::Error::StringError(
-                "unexpected path the untouched key value with PresumeKeyNotExists flag".to_owned(),
-            ));
-        }
-        Ok(untouched)
-    }
-}
 impl<S: PdClient> TikvTxn<S> {
     /// The immutable transaction start timestamp.
     pub const fn start_ts(&self) -> u64 {

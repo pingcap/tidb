@@ -16,6 +16,93 @@
 //! `pkg/parser/hintparser.y`.
 
 use super::*;
+use std::sync::Arc;
+
+/// A statement's optimizer hints or their table arguments. Clones retain
+/// the parsed contents until an AST visitor or binding mutates its copy.
+#[derive(Clone)]
+pub struct HintList<T = Hint>(Option<Arc<Vec<T>>>);
+
+impl<T> Default for HintList<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Clone> HintList<T> {
+    /// Append an element to this list.
+    pub fn push(&mut self, value: T) {
+        Arc::make_mut(self.0.get_or_insert_with(Arc::default)).push(value);
+    }
+
+    /// Keep the elements accepted by the predicate, in source order.
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        if let Some(values) = &mut self.0 {
+            Arc::make_mut(values).retain(keep);
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for HintList<T> {
+    fn from(values: Vec<T>) -> Self {
+        Self((!values.is_empty()).then(|| Arc::new(values)))
+    }
+}
+
+impl<T> std::ops::Deref for HintList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0.as_ref().map_or(&[], |values| values.as_slice())
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for HintList<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.0
+            .as_mut()
+            .map_or(&mut [], |values| Arc::make_mut(values).as_mut_slice())
+    }
+}
+
+impl<T> AsRef<[T]> for HintList<T> {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<'a, T> IntoIterator for &'a HintList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Clone> IntoIterator for HintList<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
+            .into_iter()
+    }
+}
+
+impl<T: PartialEq> PartialEq for HintList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for HintList<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self[..].fmt(f)
+    }
+}
 
 /// One `USE`/`FORCE`/`IGNORE INDEX` hint — see [`TableRef::hints`]'s own
 /// doc for the execution-time scope boundary.
@@ -112,7 +199,7 @@ pub enum HintKind {
         /// The optional leading query-block name.
         qb_name: Option<String>,
         /// The hinted tables, in written order.
-        tables: Vec<HintTable>,
+        tables: HintList<HintTable>,
     },
     /// `LEADING([@qb_name] table|(...), ...)` keeps its recursive join-order
     /// tree so restore preserves nested parenthesized groups exactly like
@@ -399,6 +486,23 @@ impl Hint {
         tidb_mysql::to_lowercase(self.written_name())
     }
 
+    /// The query-block prefix targeted by this hint.
+    pub fn target_qb_name(&self) -> Option<&str> {
+        match &self.kind {
+            HintKind::Nullary { qb_name }
+            | HintKind::Tables { qb_name, .. }
+            | HintKind::Leading { qb_name, .. }
+            | HintKind::Index { qb_name, .. }
+            | HintKind::Bool { qb_name, .. }
+            | HintKind::Name { qb_name, .. }
+            | HintKind::Keyword { qb_name, .. }
+            | HintKind::MemoryQuota { qb_name, .. }
+            | HintKind::Number { qb_name, .. }
+            | HintKind::ReadFromStorage { qb_name, .. } => qb_name.as_deref(),
+            HintKind::SetVar { .. } | HintKind::TimeRange { .. } | HintKind::QbName { .. } => None,
+        }
+    }
+
     fn restore_into_styled(
         &self,
         out: &mut String,
@@ -413,6 +517,31 @@ impl Hint {
                 name.to_owned()
             }
         };
+        // The lexer accepts names by their uppercase spelling. Restore
+        // dispatches on the lowercase written spelling, which can differ
+        // for Unicode names such as HAſH_JOIN. Go still writes the prefix.
+        if self.written_name.as_deref().is_some_and(|written| {
+            !written.is_ascii() && !tidb_mysql::lowercase_equal(written, &self.name)
+        }) {
+            let count = match &self.kind {
+                HintKind::ReadFromStorage { groups, .. } => groups.len(),
+                _ => 1,
+            };
+            for i in 0..count {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(hint_name);
+                out.push('(');
+                if let Some(qb) = self.target_qb_name().filter(|qb| !qb.is_empty()) {
+                    out.push('@');
+                    out.push_str(&back_quote(qb));
+                    out.push(' ');
+                }
+                out.push(')');
+            }
+            return;
+        }
         // `ReadFromStorage` bypasses the generic `NAME(...)` wrapper
         // below entirely — see its own doc for why one written
         // occurrence restores as MULTIPLE separate `NAME(...)` blocks.

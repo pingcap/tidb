@@ -641,8 +641,8 @@ impl GoJsonMerge for tidb_ast::CiString {
             where
                 A: MapAccess<'de>,
             {
-                let mut original = self.0.original().to_owned();
-                let mut lowercase = self.0.lowercase().to_owned();
+                let mut original = None;
+                let mut lowercase = None;
                 let mut first_error = None;
                 while let Some(key) = map.next_key::<String>()? {
                     let result = if go_json_field_matches(&key, "O") {
@@ -657,11 +657,7 @@ impl GoJsonMerge for tidb_ast::CiString {
                     }
                 }
 
-                *self.0 = serde_json::from_value(serde_json::json!({
-                    "O": original,
-                    "L": lowercase,
-                }))
-                .expect("two strings always form a valid ast.CIStr");
+                self.0.merge_spellings(original, lowercase);
                 if let Some(error) = first_error {
                     return Err(error);
                 }
@@ -674,16 +670,18 @@ impl GoJsonMerge for tidb_ast::CiString {
             return Ok(());
         }
 
-        let mut object_decoder = serde_json::Deserializer::from_str(raw.get());
-        let object_result = deserialize_go_object(&mut object_decoder, CiStringVisitor(self))
-            .and_then(|()| object_decoder.end());
-        if object_result.is_ok() {
-            return Ok(());
+        if !raw.get().starts_with('"') {
+            let mut object_decoder = serde_json::Deserializer::from_str(raw.get());
+            let object_result = deserialize_go_object(&mut object_decoder, CiStringVisitor(self))
+                .and_then(|()| object_decoder.end());
+            if object_result.is_ok() {
+                return Ok(());
+            }
         }
 
         match serde_json::from_str::<String>(raw.get()) {
             Ok(original) => {
-                *self = tidb_ast::CiString::new(original);
+                *self = tidb_ast::CiString::from_utf8(&original);
                 Ok(())
             }
             Err(error) => Err(serde::de::Error::custom(error)),
@@ -1193,61 +1191,10 @@ impl<'de> DeserializeSeed<'de> for SharedStringSliceSeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        struct SharedStringSliceVisitor<'a>(&'a mut GoSharedSlice<String>);
-
-        impl<'de> Visitor<'de> for SharedStringSliceVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of strings")
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let decoded_len = elements.len();
-                let mut first_error = None;
-                for (index, raw) in elements.into_iter().enumerate() {
-                    // A Go string header is 16 bytes on supported 64-bit TiDB
-                    // targets and the slice is pointer-bearing.
-                    let grown_capacity = go_64_slice_decode_capacity(
-                        self.0.capacity(),
-                        index + 1,
-                        16,
-                        GoSliceElementLayout::PointerBearing,
-                    );
-                    self.0.prepare_decode_slot(index, grown_capacity);
-                    let mut value = self.0.decode_slot(index);
-                    let mut element = serde_json::Deserializer::from_str(raw.get());
-                    if let Err(error) = NullNoopSeed(&mut value)
-                        .deserialize(&mut element)
-                        .and_then(|()| element.end())
-                    {
-                        first_error.get_or_insert_with(|| error.to_string());
-                    }
-                    self.0.set_decode_slot(index, value);
-                }
-                self.0.finish_decode(decoded_len);
-                if let Some(error) = first_error {
-                    return Err(serde::de::Error::custom(error));
-                }
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_option(SharedStringSliceVisitor(self.0))
+        crate::serde_shared_slices::SharedScalarSliceSeed::new(
+            self.0, 16, GoSliceElementLayout::PointerBearing,
+        )
+        .deserialize(deserializer)
     }
 }
 
@@ -1797,8 +1744,16 @@ pub fn to_go_json<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error>
         &mut encoded,
         GoFloatFormatter,
     ))?;
+    let ascii = memchr::memchr3(b'<', b'>', b'&', &encoded);
+    let prefix = &encoded[..ascii.unwrap_or(encoded.len())];
+    let separator = memchr::memmem::find_iter(prefix, b"\xe2\x80")
+        .find(|&index| matches!(prefix.get(index + 2), Some(0xa8 | 0xa9)));
+    let Some(start) = separator.or(ascii) else {
+        return Ok(encoded);
+    };
     let mut out = Vec::with_capacity(encoded.len());
-    let mut rest = encoded.as_slice();
+    out.extend_from_slice(&encoded[..start]);
+    let mut rest = &encoded[start..];
     while let Some((&byte, tail)) = rest.split_first() {
         match byte {
             b'<' => out.extend_from_slice(b"\\u003c"),

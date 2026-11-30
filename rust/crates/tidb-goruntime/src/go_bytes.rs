@@ -13,7 +13,7 @@
 
 
 
-//! Go `bytes.Buffer`'s writes and growth.
+//! Go `bytes.Equal` and `bytes.Buffer`'s writes and growth.
 //!
 //! The executor charges a buffer by its capacity (`GROUP_CONCAT`'s
 //! `p.buffer.Cap()`), so the capacity follows Go's `grow`: a first small
@@ -21,6 +21,54 @@
 //! which rounds the allocation up to a size class.
 
 use crate::go_runtime::{go_64_next_slice_capacity_for_element, GoSliceElementLayout};
+
+/// Go `bytes.Equal` on two byte slices.
+#[inline]
+pub fn equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if left.as_ptr() == right.as_ptr() {
+        return true;
+    }
+    // Overlapping end words cover the whole of a short key.
+    match left.len() {
+        0..=3 => return left == right,
+        4..=7 => return ends_equal::<4>(left, right),
+        8..=16 => return ends_equal::<8>(left, right),
+        17..=32 => return ends_equal::<16>(left, right),
+        33..=64 => return ends_equal::<32>(left, right),
+        _ if left.last_chunk::<32>() != right.last_chunk::<32>() => return false,
+        _ => {}
+    }
+    if left.len() < 256 {
+        return left == right;
+    }
+    equal_blocks(left, right)
+}
+
+#[inline]
+fn ends_equal<const N: usize>(left: &[u8], right: &[u8]) -> bool {
+    left.first_chunk::<N>() == right.first_chunk::<N>()
+        && left.last_chunk::<N>() == right.last_chunk::<N>()
+}
+
+#[inline(never)]
+fn equal_blocks(a: &[u8], b: &[u8]) -> bool {
+    // Compare whole blocks so the reduction can be vectorized.
+    let (left, tail) = a.as_chunks::<256>();
+    let (right, rest) = b.as_chunks::<256>();
+    for (a, b) in left.iter().zip(right) {
+        let mut diff = 0u128;
+        for (x, y) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
+            diff |= u128::from_ne_bytes(*x) ^ u128::from_ne_bytes(*y);
+        }
+        if diff != 0 {
+            return false;
+        }
+    }
+    tail == rest
+}
 
 /// Go `smallBufferSize`.
 const SMALL_BUFFER_SIZE: usize = 64;
@@ -152,7 +200,23 @@ impl Buffer {
 
 #[cfg(test)]
 mod tests {
-    use super::Buffer;
+    use super::{equal, Buffer};
+
+    #[test]
+    fn equality_checks_each_byte_of_blocks_and_tails() {
+        for len in [0, 1, 4, 8, 16, 31, 32, 63, 64, 255, 256, 257, 511, 513] {
+            let bytes = vec![0xa5; len];
+            let mut copy = bytes.clone();
+            assert!(equal(&bytes, &copy));
+            for i in 0..len {
+                copy[i] ^= 1;
+                assert!(!equal(&bytes, &copy));
+                copy[i] ^= 1;
+            }
+            copy.push(0);
+            assert!(!equal(&bytes, &copy));
+        }
+    }
 
     /// Go 1.26 `bytes.Buffer` capacities (captured with `go run`): a first
     /// small write takes 64 bytes, a growth doubles through `growSlice`'s

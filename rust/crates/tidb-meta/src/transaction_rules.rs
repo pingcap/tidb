@@ -1,3 +1,5 @@
+use memchr::{memchr, memmem::find};
+
 /// Go `splitRangeInt64Max`.
 pub fn split_range_int64_max(count: i64) -> Vec<(String, String)> {
     assert!(count >= 0, "negative split range count");
@@ -121,15 +123,6 @@ where
         .map_or(Ok(()), Err)
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 /// Go `isTableInfoMustLoad` with an explicit filter list.
 #[must_use]
 pub fn table_info_must_load_with_filters(
@@ -138,15 +131,13 @@ pub fn table_info_must_load_with_filters(
     filters: &[MustLoadFilterAttr<'_>],
 ) -> bool {
     if check_foreign_keys_in_order {
-        let foreign_key = find_bytes(json, FOREIGN_KEY_ATTRIBUTES_NIL)
-            .or_else(|| find_bytes(json, FOREIGN_KEY_ATTRIBUTES_ZERO));
-        let Some(index) = foreign_key else {
+        let Some(suffix) = foreign_key_suffix(json) else {
             return true;
         };
-        json = &json[index..];
+        json = suffix;
     }
     for filter in filters {
-        let Some(index) = find_bytes(json, filter.attr) else {
+        let Some(index) = find_filter(json, filter.attr) else {
             if filter.load_if_missing {
                 return true;
             }
@@ -160,35 +151,110 @@ pub fn table_info_must_load_with_filters(
     false
 }
 
+// The first byte of a serialized attribute is usually a quote. Check the
+// second byte first. Bound the candidate checks before switching to the
+// general substring search when the same byte occurs frequently.
+fn find_filter(data: &[u8], attr: &[u8]) -> Option<usize> {
+    let Some(&second) = attr.get(1) else {
+        return find(data, attr);
+    };
+    let mut candidates = memchr::memchr_iter(second, data.get(1..)?);
+    let mut start = 0;
+    for _ in 0..8 {
+        let at = candidates.next()?;
+        if data[at..].starts_with(attr) {
+            return Some(at);
+        }
+        start = at + 1;
+    }
+    find(&data[start..], attr).map(|at| start + at)
+}
+
+// Go checks the null form before the empty array, even if both are present.
+fn foreign_key_suffix(json: &[u8]) -> Option<&[u8]> {
+    if json.len() < FOREIGN_KEY_ATTRIBUTES_ZERO.len() {
+        return None;
+    }
+    // Both spellings contain 'k' at offset two. Skip a column list that
+    // cannot contain either marker before doing the full substring searches.
+    let start = memchr(b'k', json)?.saturating_sub(2);
+    let json = &json[start..];
+    if json.starts_with(FOREIGN_KEY_ATTRIBUTES_NIL) {
+        return Some(json);
+    }
+    let pos = find_filter(json, FOREIGN_KEY_ATTRIBUTES_NIL)
+        .or_else(|| find_filter(json, FOREIGN_KEY_ATTRIBUTES_ZERO))?;
+    Some(&json[pos..])
+}
+
 /// Go `IsTableInfoMustLoad`.
 pub fn is_table_info_must_load(json: &[u8]) -> bool {
     table_info_must_load_with_filters(json, true, TABLE_INFO_MUST_LOAD_FILTERS)
 }
 
 /// Go `Unescape`; replacements are deliberately ordered.
+#[inline]
 pub fn unescape_name(value: &str) -> String {
-    value.replace(r#"\""#, r#"""#).replace(r#"\\"#, r#"\"#)
+    let Some(first) = first_escape(value.as_bytes()) else {
+        return value.to_owned();
+    };
+    String::from_utf8(unescape_from(value.as_bytes(), first)).expect("unescaping preserves UTF-8")
 }
 
 /// Byte-string form of Go `Unescape`. Go strings can contain invalid UTF-8,
 /// so the fast metadata path returns byte keys rather than silently rejecting
 /// bytes that `regexp` and `strings.ReplaceAll` accept.
 #[must_use]
+#[inline]
 pub fn unescape_name_bytes(value: &[u8]) -> Vec<u8> {
-    fn replace_all(input: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-        let mut output = Vec::with_capacity(input.len());
-        let mut rest = input;
-        while let Some(index) = rest.windows(from.len()).position(|window| window == from) {
-            output.extend_from_slice(&rest[..index]);
-            output.extend_from_slice(to);
-            rest = &rest[index + from.len()..];
-        }
-        output.extend_from_slice(rest);
-        output
-    }
+    let Some(first) = first_escape(value) else {
+        return value.to_vec();
+    };
+    unescape_from(value, first)
+}
 
-    let quotes = replace_all(value, br#"\""#, br#"""#);
-    replace_all(&quotes, br#"\\"#, br#"\"#)
+#[inline]
+fn first_escape(value: &[u8]) -> Option<usize> {
+    let first = memchr(b'\\', value)?;
+    let rest = &value[first + 1..];
+    if matches!(rest.first(), Some(b'\\' | b'"')) {
+        return Some(first);
+    }
+    let next = if rest.len() <= 32 {
+        rest.windows(2)
+            .position(|p| p[0] == b'\\' && matches!(p[1], b'\\' | b'"'))
+    } else {
+        let quote = find(rest, br#"\""#);
+        // A backslash pair may end at the beginning of the quoted escape.
+        let prefix = &rest[..quote.map_or(rest.len(), |at| at + 1)];
+        find(prefix, br#"\\"#).or(quote)
+    }?;
+    Some(first + 1 + next)
+}
+
+fn unescape_from(value: &[u8], first: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    out.extend_from_slice(&value[..first]);
+    out.push(value[first + 1]);
+    let mut rest = &value[first + 2..];
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'\\' {
+            // In a run before a quote, Go removes the last backslash first,
+            // then collapses pairs. Consuming pairs from the left is equivalent.
+            if let Some((&escaped @ (b'\\' | b'"'), tail)) = tail.split_first() {
+                out.push(escaped);
+                rest = tail;
+            } else {
+                out.push(byte);
+                rest = tail;
+            }
+        } else {
+            let end = memchr(b'\\', tail).map_or(rest.len(), |n| n + 1);
+            out.extend_from_slice(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out
 }
 
 /// Go `FastUnmarshalTableNameInfo` over the partial-JSON extractor.
@@ -211,7 +277,7 @@ pub fn fast_unmarshal_table_name_info(data: &[u8]) -> Result<TableNameInfo> {
     };
     Ok(TableNameInfo {
         id,
-        name: CiString::new(original),
+        name: CiString::from_utf8(original),
     })
 }
 

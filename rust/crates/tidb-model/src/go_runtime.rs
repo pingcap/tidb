@@ -372,11 +372,21 @@ impl<T> GoSharedPointerSlice<T> {
     /// clones. The visitor must not re-enter the backing array or pointee.
     pub fn visit_deref<B>(
         &self,
+        visit: impl FnMut(&GoShared<T>, &T) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        self.visit_deref_from(0, visit)
+    }
+
+    /// Visits pointees starting at `start`, with the same locking rules as
+    /// [`Self::visit_deref`]. The start may be any index through the slice length.
+    pub fn visit_deref_from<B>(
+        &self,
+        start: usize,
         mut visit: impl FnMut(&GoShared<T>, &T) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        let mut next = 0;
+        let mut next = start;
         self.0.with_visible(|handles| {
-            for handle in handles {
+            for handle in &handles[start..] {
                 let handle = handle.as_ref().expect("nil pointer in Go slice");
                 // A writer can hold this pointee while editing the backing
                 // array. Release the array guard before waiting for a pointee.

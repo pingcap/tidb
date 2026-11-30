@@ -138,9 +138,52 @@ impl Key {
     }
 
     /// Returns whether this key begins with `prefix`.
+    #[inline]
     pub fn has_prefix(&self, prefix: &Self) -> bool {
-        self.0.starts_with(&prefix.0)
+        if std::ptr::eq(self, prefix) {
+            return true;
+        }
+        let prefix = prefix.as_bytes();
+        let Some(head) = self.0.get(..prefix.len()) else {
+            return false;
+        };
+        match prefix.len() {
+            0 => true,
+            1 => head[0] == prefix[0],
+            2..=3 => equal_ends::<2>(head, prefix),
+            4..=7 => equal_ends::<4>(head, prefix),
+            8..=16 => equal_ends::<8>(head, prefix),
+            17..=32 => equal_ends::<16>(head, prefix),
+            _ => long_prefix_matches(head, prefix),
+        }
     }
+}
+
+// Callers guarantee N bytes at both ends. For short prefixes the two reads
+// overlap and together cover every byte.
+#[inline]
+fn equal_ends<const N: usize>(left: &[u8], right: &[u8]) -> bool {
+    let first = left.first_chunk::<N>().unwrap() == right.first_chunk::<N>().unwrap();
+    let last = left.last_chunk::<N>().unwrap() == right.last_chunk::<N>().unwrap();
+    first & last
+}
+
+#[inline(never)]
+fn long_prefix_matches(head: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() <= 256 {
+        // Check full groups, then cover any partial group from the end.
+        let (left_blocks, _) = head.as_chunks::<32>();
+        let (right_blocks, _) = prefix.as_chunks::<32>();
+        for (left, right) in left_blocks.iter().zip(right_blocks) {
+            if left != right {
+                return false;
+            }
+        }
+        return head.last_chunk::<32>() == prefix.last_chunk::<32>();
+    }
+    head.first_chunk::<8>() == prefix.first_chunk::<8>()
+        && head.last_chunk::<8>() == prefix.last_chunk::<8>()
+        && equal_key_prefix(head, prefix)
 }
 
 impl AsRef<[u8]> for Key {

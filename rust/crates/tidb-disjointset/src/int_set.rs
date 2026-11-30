@@ -59,9 +59,6 @@ impl SimpleIntSet {
 pub(crate) fn find_root(parents: &mut [isize], element: isize) -> isize {
     let index = usize::try_from(element).expect("negative disjoint set index");
     let mut root = parents[index];
-    if root == element {
-        return root;
-    }
     let mut next = parents[root as usize];
     if next == root {
         return root;

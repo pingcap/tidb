@@ -664,55 +664,29 @@ impl Syncer {
     }
 }
 
-/// Go `uuid.New().String()`: the random (version 4) UUID a TiDB node mints
-/// for its DDL owner and then publishes as its server-info id.
+/// Go `uuid.New().String()`: the random v4 UUID published as the DDL owner ID.
 ///
-/// Go's `domain.NewDomain` takes this id once per process and hands it to
-/// the syncer; it is what `TIDB_SERVERS_INFO.DDL_ID` reports and what a
-/// peer's stale-entry cleanup matches on. The RFC 4122 layout is
-/// observable through those readers -- version nibble `4`, variant bits
-/// `10` -- so it is reproduced rather than approximated.
-///
-/// Falls back to a zero-filled id when the OS random source is
-/// unavailable, which keeps a node startable rather than failing on a
-/// name.
+/// # Panics
+/// Panics if the operating system cannot supply secure random bytes.
 #[must_use]
 pub fn new_node_id() -> String {
-    let mut bytes = [0_u8; 16];
-    if getrandom::fill(&mut bytes).is_err() {
-        bytes = [0; 16];
-    }
-    // RFC 4122 §4.4: version 4 in the high nibble of byte 6, variant 10 in
-    // the top bits of byte 8.
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = |slice: &[u8]| -> String { slice.iter().map(|byte| format!("{byte:02x}")).collect() };
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex(&bytes[0..4]),
-        hex(&bytes[4..6]),
-        hex(&bytes[6..8]),
-        hex(&bytes[8..10]),
-        hex(&bytes[10..16])
-    )
+    #[cfg(target_os = "macos")]
+    let fill = |bytes: &mut [u8]| security_framework::random::SecRandom::default().copy_bytes(bytes);
+    #[cfg(not(target_os = "macos"))]
+    let fill = getrandom::fill;
+
+    node_id_with_random(fill)
 }
 
-/// Go `stringutil.BuildStringFromLabels`: `k=v` pairs joined by commas in
-/// SORTED KEY order -- Go sorts explicitly so the rendering is stable --
-/// and the empty map renders as the empty string rather than a stray
-/// separator.
-#[must_use]
-pub fn build_string_from_labels(labels: &HashMap<String, String>) -> String {
-    if labels.is_empty() {
-        return String::new();
-    }
-    let mut keys: Vec<&String> = labels.keys().collect();
-    keys.sort();
-    keys.into_iter()
-        .map(|key| format!("{key}={}", labels[key]))
-        .collect::<Vec<_>>()
-        .join(",")
+fn node_id_with_random<E: std::fmt::Debug>(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> String {
+    let mut bytes = [0; 16];
+    fill(&mut bytes).expect("unable to generate a random server ID");
+    uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
 }
+
+pub use tidb_stringutil::build_string_from_labels;
 
 /// Go `getServerInfo` (`syncer.go:481`): this node's own record, read out
 /// of the global config at startup.
@@ -1447,6 +1421,12 @@ mod tests {
         );
         assert_eq!(topology.status_port, 10081);
         assert_eq!(topology.ip, "10.0.0.7");
+    }
+
+    #[test]
+    #[should_panic(expected = "unable to generate a random server ID")]
+    fn a_node_id_requires_fresh_entropy() {
+        node_id_with_random(|_| Err("random source unavailable"));
     }
 
     /// Go's uuid v4 layout is observable through `TIDB_SERVERS_INFO.DDL_ID`

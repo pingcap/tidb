@@ -56,6 +56,28 @@ impl Drop for NewCollationModeGuard {
     }
 }
 
+#[test]
+fn collator_support_follows_the_registered_id() {
+    let _mode = NewCollationModeGuard::set(true);
+    let implemented = tidb_charset::get_collation_by_name("utf8_general_ci").unwrap();
+    let other = tidb_charset::get_collation_by_name("utf8_czech_ci").unwrap();
+    tidb_charset::add_collation(tidb_charset::CollationInfo {
+        id: other.id, ..implemented.clone()
+    });
+    tidb_charset::add_collation(tidb_charset::CollationInfo {
+        id: implemented.id, ..other.clone()
+    });
+    let old_name_supported = get_supported_collation_by_name(&implemented.name).is_ok();
+    let new_name_supported = get_supported_collation_by_name(&other.name).is_ok();
+    let by_id = get_collator_by_id(implemented.id);
+    tidb_charset::add_collation(implemented);
+    tidb_charset::add_collation(other);
+
+    assert!(!old_name_supported);
+    assert!(new_name_supported);
+    assert_eq!(by_id, Collator::New(Collation::Utf8GeneralCi));
+}
+
 fn signed(ordering: Ordering) -> i8 {
     match ordering {
         Ordering::Less => -1,

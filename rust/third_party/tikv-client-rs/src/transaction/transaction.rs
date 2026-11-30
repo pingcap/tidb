@@ -19,7 +19,7 @@ use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::interceptor::RpcInterceptorChain;
 use crate::interceptor::RpcInterceptorHandle;
 use crate::kv::{
-    FlagsOp, GetOption, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
+    FlagsOp, GetOption, KeyFlags, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
     ReturnedValue, ValueEntry, Variables, DEFAULT_VARIABLES, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
 };
 use crate::oracle::ReadTimestampValidator;
@@ -585,32 +585,46 @@ impl MutationOptions {
 
 /// Read-only mutation state supplied to [`KvFilter`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct MutationFlags {
-    pub(crate) options: MutationOptions,
-    pub(crate) pessimistic_locked: bool,
-    pub(crate) shared_locked: bool,
-    pub(crate) presume_key_not_exists: bool,
+pub struct MutationFlags(KeyFlags);
+
+impl From<KeyFlags> for MutationFlags {
+    fn from(flags: KeyFlags) -> Self {
+        Self(flags)
+    }
 }
 
 impl MutationFlags {
+    /// The original client-go key flag bits supplied by the mutation buffer.
+    pub fn bits(self) -> u16 {
+        self.0.bits()
+    }
+
     pub fn assertion(self) -> MutationAssertion {
-        self.options.assertion
+        if self.0.has_assert_exist() {
+            MutationAssertion::Exist
+        } else if self.0.has_assert_not_exist() {
+            MutationAssertion::NotExist
+        } else if self.0.has_assert_unknown() {
+            MutationAssertion::Unknown
+        } else {
+            MutationAssertion::None
+        }
     }
 
     pub fn needs_constraint_check_in_prewrite(self) -> bool {
-        self.options.need_constraint_check_in_prewrite
+        self.0.has_need_constraint_check_in_prewrite()
     }
 
     pub fn is_pessimistic_locked(self) -> bool {
-        self.pessimistic_locked
+        self.0.has_locked()
     }
 
     pub fn is_shared_locked(self) -> bool {
-        self.shared_locked
+        self.0.has_locked_in_share_mode()
     }
 
     pub fn presumes_key_not_exists(self) -> bool {
-        self.presume_key_not_exists
+        self.0.has_presume_key_not_exists()
     }
 }
 

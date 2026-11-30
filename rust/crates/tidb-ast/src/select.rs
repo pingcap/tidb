@@ -75,7 +75,7 @@ pub struct SelectStmt {
     /// hint-eligible positions in real TiDB, but a deliberately deferred
     /// follow-up here — see [`Hint`]'s own doc for the modelled-shape
     /// scope boundary). Empty if no hint comment was written.
-    pub hints: Vec<Hint>,
+    pub hints: crate::HintList,
     /// Optional MySQL statement priority.
     pub priority: StatementPriority,
     /// `SQL_SMALL_RESULT`.

@@ -516,7 +516,7 @@ pub fn build_materialized_view_log_table_info(
     }
     info.materialized_view_log = Some(GoShared::new(MaterializedViewLogInfo {
         base_table_id: base.id,
-        columns: stmt.cols.iter().map(|col| tidb_ast::CiString::new(col.clone())).collect::<Vec<_>>().into(),
+        columns: stmt.cols.iter().map(|col| tidb_ast::CiString::from(col.as_str())).collect::<Vec<_>>().into(),
         purge_method,
         purge_start_with,
         purge_next,

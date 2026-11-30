@@ -296,6 +296,7 @@ impl SessionTransactionOptions {
 pub struct TiDBKVFilter;
 
 impl tikv_client::KvFilter for TiDBKVFilter {
+    #[inline]
     fn is_unnecessary_key_value(
         &self,
         key: &[u8],
@@ -304,22 +305,26 @@ impl tikv_client::KvFilter for TiDBKVFilter {
     ) -> tikv_client::Result<bool> {
         let untouched = tidb_tablecodec::table_key::is_untouched_index_kv(key, value);
         if untouched && flags.presumes_key_not_exists() {
-            // Go `kv.Key.String`: lower-case hex.
-            let hex = |bytes: &[u8]| {
-                bytes
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            };
-            return Err(tikv_client::Error::StringError(format!(
-                "unexpected path the untouched key={} value={} contains PresumeKeyNotExists flag \
-                 keyFlags={flags:?}",
-                hex(key),
-                hex(value),
-            )));
+            return Err(untouched_index_error(key, value, flags));
         }
         Ok(untouched)
     }
+}
+
+#[cold]
+fn untouched_index_error(
+    key: &[u8],
+    value: &[u8],
+    flags: tikv_client::MutationFlags,
+) -> tikv_client::Error {
+    use tidb_tablecodec::table_key::hex;
+
+    tikv_client::Error::StringError(format!(
+        "unexpected path the untouched key={} value={} contains PresumeKeyNotExists flag keyFlags={}",
+        hex(key),
+        hex(value),
+        flags.bits(),
+    ))
 }
 
 /// Go `session.temporaryTableKVFilter`: a temporary table's pairs are never
@@ -392,6 +397,27 @@ pub fn bootstrap_commit_protocol() -> CommitProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untouched_index_error_preserves_key_value_and_all_flag_bits() {
+        use tikv_client::{KeyFlags, KvFilter, MutationFlags};
+
+        let key = b"t12345678_iabcdefgh\x00\xff";
+        let value = b"\xff\x00\x811";
+        for bits in [17, 4096, 12305] {
+            let flags = MutationFlags::from(KeyFlags::from_bits(bits));
+            let error = TiDBKVFilter
+                .is_unnecessary_key_value(key, value, flags)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unexpected path the untouched key=7431323334353637385f69616263646566676800ff \
+                     value=ff008131 contains PresumeKeyNotExists flag keyFlags={bits}"
+                )
+            );
+        }
+    }
 
     /// Go `temporaryTableKVFilter`: a temporary table's pair is never
     /// committed, whatever its value; another table's pair is judged by

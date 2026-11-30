@@ -355,6 +355,11 @@ fn plan_replayer_load_restores_a_dump_like_go() {
         &mut session,
         "CREATE GLOBAL BINDING FOR SELECT * FROM replayed_load WHERE a = 1 USING SELECT * FROM replayed_load USE INDEX (ia) WHERE a = 1",
     );
+    let bindings = displayed(rows(&mut session, "show global bindings"));
+    assert!(
+        bindings.iter().any(|binding| binding[1].contains("USE INDEX (`ia`)") && binding[2] == "test"),
+        "{bindings:?}"
+    );
     let answer = displayed(rows(&mut session, "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM replayed_load WHERE a = 1"));
     let archive = std::fs::read(base.join("replayer").join(&answer[0][1])).expect("the archive is written");
     rows(&mut session, "DROP GLOBAL BINDING FOR SELECT * FROM replayed_load WHERE a = 1");
@@ -390,9 +395,13 @@ fn plan_replayer_load_restores_a_dump_like_go() {
         )),
         [["0", "3"]]
     );
+    // Go loadBindings recreates the binding from its restored, fully qualified SQL.
+    // GetDefaultDB therefore returns an empty default database on replay.
     let bindings = displayed(rows(&mut session, "show global bindings"));
     assert!(
-        bindings.iter().any(|binding| binding[1].contains("USE INDEX (`ia`)") && binding[2] == "test"),
+        bindings.iter().any(|binding| {
+            binding[1].contains("`test`.`replayed_load` USE INDEX (`ia`)") && binding[2].is_empty()
+        }),
         "{bindings:?}"
     );
 

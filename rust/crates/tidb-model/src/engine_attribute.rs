@@ -202,6 +202,16 @@ impl StorageClassTransitRule {
     }
 }
 
+pub(crate) fn shared_storage_class_string(
+    tier: &str,
+    transitions: &GoSharedSlice<StorageClassTransitRule>,
+) -> String {
+    if transitions.is_empty() {
+        return tier.to_owned();
+    }
+    transitions.with_visible(|rules| build_storage_class_string(tier, rules))
+}
+
 /// Go `buildStorageClassString`: the JSON string describing a tier and its
 /// transitions (just the tier name when there are none).
 ///

@@ -33,7 +33,7 @@ fn empty_select() -> SelectStmt {
         is_in_braces: false,
         with_before_braces: false,
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: StatementPriority::None,
         sql_small_result: false,
         sql_big_result: false,
@@ -80,7 +80,7 @@ fn empty_table() -> TableRef {
 
 fn insert_stmt() -> Stmt {
     Stmt::Dml(NodeBox::new(DmlStmt::Insert(Box::new(InsertStmt {
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: StatementPriority::None,
         ignore: false,
         table: vec!["t".to_string()],
@@ -103,7 +103,7 @@ fn insert_stmt() -> Stmt {
 fn delete_stmt() -> Stmt {
     Stmt::Dml(NodeBox::new(DmlStmt::Delete(Box::new(DeleteStmt {
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: StatementPriority::None,
         quick: false,
         ignore: false,
@@ -118,7 +118,7 @@ fn delete_stmt() -> Stmt {
 fn update_stmt() -> Stmt {
     Stmt::Dml(NodeBox::new(DmlStmt::Update(Box::new(UpdateStmt {
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: StatementPriority::None,
         ignore: false,
         kind: UpdateKind::Single(empty_table()),

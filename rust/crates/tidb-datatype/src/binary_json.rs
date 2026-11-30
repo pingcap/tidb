@@ -1842,9 +1842,13 @@ impl BinaryJSON {
     /// have depth one. Container traversal checks the framing it reads.
     #[inline]
     pub fn get_elem_depth(&self) -> Result<usize, BinaryJSONError> {
+        // All scalar type codes start at LITERAL. Unknown lower codes
+        // take the same depth-one fallback in the match below.
+        if self.type_code >= JSON_TYPE_CODE_LITERAL || self.value() == EMPTY_JSON_CONTAINER {
+            return Ok(1);
+        }
         match self.type_code {
-            JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT if self.value() == EMPTY_JSON_CONTAINER => Ok(1),
-            JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT => {
+            JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_ARRAY => {
                 self.view().depth_from_framing(self.layout.get().copied())
             }
             _ => Ok(1),
@@ -2572,8 +2576,36 @@ impl<'a> BinaryJSONRef<'a> {
             Some(BinaryLayout::Canonical) => self.container_depth(),
             Some(BinaryLayout::Validated(layout)) => Ok(usize::from(layout.depth)),
             // A rejected layout may contain invalid text that depth ignores.
-            _ => self.validate_layout_at::<false>(0, true).map(|layout| usize::from(layout.depth)),
+            _ => self.framed_container_depth(self.container()?, 0).map(usize::from),
         }
+    }
+
+    #[inline]
+    fn framed_container_depth(
+        mut self,
+        mut container: JSONContainer<'a>,
+        start_depth: usize,
+    ) -> Result<u8, BinaryJSONError> {
+        let mut depth = start_depth;
+        // Single-child containers have no sibling depths to combine.
+        while container.count == 1 && depth < MAX_JSON_DEPTH {
+            let entry = container.value[container.value_entries..]
+                .first_chunk()
+                .unwrap();
+            if !matches!(entry[0], JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT) {
+                container.validate_scalar_entry::<false>(entry)?;
+                return Ok((depth - start_depth + 2) as u8);
+            }
+            self = container.child_from_entry(entry)?;
+            container = self.container_payload(false)?;
+            depth += 1;
+        }
+        let child_depth = if container.count == 0 {
+            1
+        } else {
+            self.validate_container_entries::<false>(container, depth, false)?.depth
+        };
+        Ok((depth - start_depth) as u8 + child_depth)
     }
 
     fn depth_for_layout(self, layout: BinaryLayout) -> Result<usize, BinaryJSONError> {
@@ -2653,7 +2685,24 @@ impl<'a> BinaryJSONRef<'a> {
         self.validate_container_layout::<CHECK_TEXT>(self.container_payload(exact)?, depth, false)
     }
 
+    #[inline]
     fn validate_container_layout<const CHECK_TEXT: bool>(
+        self,
+        container: JSONContainer<'a>,
+        depth: usize,
+        keys_checked: bool,
+    ) -> Result<ValidatedLayout, BinaryJSONError> {
+        if !CHECK_TEXT && container.count <= 1 {
+            let depth = self.framed_container_depth(container, depth)?;
+            return Ok(ValidatedLayout {
+                canonical: true,
+                depth,
+            });
+        }
+        self.validate_container_entries::<CHECK_TEXT>(container, depth, keys_checked)
+    }
+
+    fn validate_container_entries<const CHECK_TEXT: bool>(
         self,
         container: JSONContainer<'a>,
         depth: usize,
@@ -2675,23 +2724,29 @@ impl<'a> BinaryJSONRef<'a> {
         let values = container.value[container.value_entries..value_end]
             .as_chunks::<VALUE_ENTRY_SIZE>()
             .0;
-        if depth < MAX_JSON_DEPTH
-            && self.type_code == JSON_TYPE_CODE_ARRAY
-            && values.len() >= 8
-            && matches!(values[0][0], JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64)
-            && values.iter().fold(true, |valid, entry| {
-                valid
-                    & matches!(entry[0], JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64)
-                    & (value_entry_offset(entry) <= container.value.len() - 8)
-            })
-        {
-            return Ok(ValidatedLayout {
-                canonical: true,
-                depth: 2,
-            });
+        if depth < MAX_JSON_DEPTH && self.type_code == JSON_TYPE_CODE_ARRAY && values.len() >= 8 {
+            let flat = match values[0][0] {
+                JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64 => values.iter().fold(true, |valid, entry| {
+                    valid
+                        & matches!(entry[0], JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64)
+                        & (value_entry_offset(entry) <= container.value.len() - 8)
+                }),
+                JSON_TYPE_CODE_LITERAL => values.iter().fold(true, |valid, entry| {
+                    valid
+                        & (entry[0] == JSON_TYPE_CODE_LITERAL)
+                        & matches!(entry[1], JSON_LITERAL_NULL | JSON_LITERAL_TRUE | JSON_LITERAL_FALSE)
+                }),
+                _ => false,
+            };
+            if flat {
+                return Ok(ValidatedLayout {
+                    canonical: true,
+                    depth: 2,
+                });
+            }
         }
         let mut previous = None;
-        let mut previous_container: Option<(BinaryJSONRef<'_>, ValidatedLayout)> = None;
+        let mut previous_container: Option<(BinaryJSONRef<'_>, usize, ValidatedLayout)> = None;
         let mut compare_siblings = values.len() >= 8;
         let mut canonical = true;
         let mut deepest_child = u8::from(container.count != 0);
@@ -2710,46 +2765,43 @@ impl<'a> BinaryJSONRef<'a> {
                 return Err(BinaryJSONError::TooDeep);
             }
             match entry[0] {
-                JSON_TYPE_CODE_LITERAL => {
-                    if !matches!(
-                        entry[1],
-                        JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE
-                    ) {
-                        return Err(BinaryJSONError::InvalidBinary);
-                    }
-                }
-                JSON_TYPE_CODE_INT64
-                | JSON_TYPE_CODE_UINT64
-                | JSON_TYPE_CODE_DATE
-                | JSON_TYPE_CODE_DATETIME
-                | JSON_TYPE_CODE_TIMESTAMP => {
-                    // The validated container has at least its eight-byte header.
-                    if value_entry_offset(entry) > container.value.len() - 8 {
-                        return Err(BinaryJSONError::InvalidBinary);
-                    }
-                }
                 JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT => {
                     let child = container.child_from_entry(entry)?;
                     let layout = if compare_siblings {
                         match previous_container {
                             // The encoded header includes the child's size.
-                            Some((prior, layout))
+                            Some((prior, size, layout))
                                 if prior.type_code == child.type_code
+                                    && child.value.len() >= size
                                     && child.value.starts_with(prior.value) =>
                             {
                                 layout
                             }
+                            // A child view can include later siblings. The
+                            // empty frame itself is exactly eight bytes.
+                            _ if child.value.starts_with(EMPTY_JSON_CONTAINER) => continue,
                             _ => {
                                 let container = child.container_payload(false)?;
                                 let layout = child.validate_container_layout::<CHECK_TEXT>(container, depth + 1, false)?;
                                 // A miss after the first child ends the probe.
+                                let size = container.value.len();
+                                let prefix = if CHECK_TEXT {
+                                    size
+                                } else {
+                                    container.depth_comparison_len()
+                                };
+                                // Comparing text-heavy children can cost more than
+                                // scanning their entries when depth ignores text.
                                 compare_siblings = previous_container.is_none()
-                                    && (32..=4096).contains(&container.value.len());
+                                    && size >= 32
+                                    && prefix <= 4096
+                                    && (CHECK_TEXT || prefix <= 64 + 16 * container.count);
                                 previous_container = compare_siblings.then_some((
                                     BinaryJSONRef {
-                                        value: container.value,
+                                        value: &container.value[..prefix],
                                         ..child
                                     },
+                                    size,
                                     layout,
                                 ));
                                 layout
@@ -2765,7 +2817,7 @@ impl<'a> BinaryJSONRef<'a> {
                     canonical &= layout.canonical;
                     deepest_child = deepest_child.max(layout.depth);
                 }
-                _ => container.child_from_entry(entry)?.validate_scalar_payload::<CHECK_TEXT>(false)?,
+                _ => container.validate_scalar_entry::<CHECK_TEXT>(entry)?,
             }
         }
         Ok(ValidatedLayout {
@@ -3058,6 +3110,56 @@ impl<'a> JSONContainer<'a> {
             deepest = deepest.max(layout.depth);
         }
         Ok(ValidatedLayout { canonical, depth: deepest + 1 })
+    }
+
+    // A single string's length prefix and the enclosing size prove its
+    // framing. Its text contributes nothing to SQL depth. Retain the entry
+    // table as well, including when a noncanonical offset points into it.
+    fn depth_comparison_len(self) -> usize {
+        if self.count == 1 {
+            let end = self.value_entries + VALUE_ENTRY_SIZE;
+            let entry = self.value[self.value_entries..end].first_chunk().unwrap();
+            if entry[0] == JSON_TYPE_CODE_STRING {
+                let offset = value_entry_offset(entry);
+                // A u64 length varint occupies at most ten bytes.
+                return end.max(offset + 10).min(self.value.len());
+            }
+        }
+        self.value.len()
+    }
+
+    #[inline]
+    fn validate_scalar_entry<const CHECK_TEXT: bool>(
+        self,
+        entry: &'a [u8; VALUE_ENTRY_SIZE],
+    ) -> Result<(), BinaryJSONError> {
+        match entry[0] {
+            JSON_TYPE_CODE_LITERAL => {
+                if !matches!(
+                    entry[1],
+                    JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE
+                ) {
+                    return Err(BinaryJSONError::InvalidBinary);
+                }
+            }
+            JSON_TYPE_CODE_INT64
+            | JSON_TYPE_CODE_UINT64
+            | JSON_TYPE_CODE_DATE
+            | JSON_TYPE_CODE_DATETIME
+            | JSON_TYPE_CODE_TIMESTAMP => {
+                // The validated container has at least its eight-byte header.
+                if value_entry_offset(entry) > self.value.len() - 8 {
+                    return Err(BinaryJSONError::InvalidBinary);
+                }
+            }
+            JSON_TYPE_CODE_STRING if !CHECK_TEXT => {
+                self.child_from_entry(entry)?
+                    .string_bytes()
+                    .ok_or(BinaryJSONError::InvalidBinary)?;
+            }
+            _ => return self.child_from_entry(entry)?.validate_scalar_payload::<CHECK_TEXT>(false),
+        }
+        Ok(())
     }
 
     fn child_from_entry(
@@ -6012,6 +6114,24 @@ mod tests {
     }
 
     #[test]
+    fn sql_depth_checks_the_whole_child_fits_after_a_matching_prefix() {
+        let child = format!(r#"["{}"]"#, "x".repeat(512));
+        let document = BinaryJSON::parse(&format!("[{}]", vec![child; 8].join(","))).unwrap();
+        let mut bytes = document.value().to_vec();
+        *bytes.last_mut().unwrap() = 0xff;
+        let raw = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_ARRAY, bytes.as_slice());
+        assert_eq!(raw.get_elem_depth(), Ok(3));
+        assert_eq!(raw.element_depth(), Err(BinaryJSONError::InvalidBinary));
+
+        // The outer frame is complete. The last child's size still describes
+        // the original string, although its framing prefix matches the first.
+        bytes.pop();
+        write_header(&mut bytes, 8).unwrap();
+        let truncated = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_ARRAY, bytes.as_slice());
+        assert_eq!(truncated.get_elem_depth(), Err(BinaryJSONError::InvalidBinary));
+    }
+
+    #[test]
     fn layout_checks_a_different_sibling_after_identical_containers() {
         let text = "界".repeat(24);
         let child = format!(r#"{{"text":"{text}"}}"#);
@@ -6350,18 +6470,15 @@ mod tests {
         }
 
         let too_deep = wrap(JSON_TYPE_CODE_ARRAY, &valid);
-        assert_eq!(
-            BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_ARRAY, valid).element_depth(),
-            Ok(MAX_JSON_DEPTH + 1)
-        );
-        assert_eq!(
-            BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_ARRAY, too_deep).element_depth(),
-            Err(BinaryJSONError::TooDeep)
-        );
-        assert_eq!(
-            BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_ARRAY, invalid).element_depth(),
-            Err(BinaryJSONError::InvalidBinary)
-        );
+        for (payload, expected) in [
+            (valid, Ok(MAX_JSON_DEPTH + 1)),
+            (too_deep, Err(BinaryJSONError::TooDeep)),
+            (invalid, Err(BinaryJSONError::InvalidBinary)),
+        ] {
+            let value = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_ARRAY, payload);
+            assert_eq!(value.get_elem_depth(), expected);
+            assert_eq!(value.element_depth(), expected);
+        }
     }
 
     #[test]

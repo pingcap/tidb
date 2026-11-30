@@ -28,9 +28,12 @@
 //! lives above this crate) is kept as the one thing its only reader, `ADMIN
 //! SHOW SLOW`, takes from it: its `String()`.
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use tidb_ast::AdminShowSlowTopScope;
+use tidb_goruntime::go_pdqsort::go_sort_func_by;
 
 /// Go `SlowQueryInfo`.
 #[derive(Clone, Debug, Default)]
@@ -70,7 +73,8 @@ pub struct SlowQueryInfo {
 /// `data[0]`) match exactly.
 #[derive(Debug, Default)]
 struct SlowQueryHeap {
-    data: Vec<SlowQueryInfo>,
+    // Sifting and sorting move pointers, as in Go’s []*SlowQueryInfo heap.
+    data: Vec<Box<SlowQueryInfo>>,
 }
 
 impl SlowQueryHeap {
@@ -79,13 +83,13 @@ impl SlowQueryHeap {
     }
 
     /// Go `heap.Push` + `up`.
-    fn push(&mut self, info: SlowQueryInfo) {
+    fn push(&mut self, info: Box<SlowQueryInfo>) {
         self.data.push(info);
         self.up(self.data.len() - 1);
     }
 
     /// Go `heap.Pop`: swap root and last, sift down, pop.
-    fn pop(&mut self) -> Option<SlowQueryInfo> {
+    fn pop(&mut self) -> Option<Box<SlowQueryInfo>> {
         if self.data.is_empty() {
             return None;
         }
@@ -153,30 +157,43 @@ impl SlowQueryHeap {
     /// Go `Query`: sort ascending (the sorted array still satisfies the
     /// heap property) and answer the LAST `count`, slowest first.
     fn query(&mut self, count: usize) -> Vec<SlowQueryInfo> {
+        go_sort_func_by(&mut self.data, |left, right| {
+            left.duration.cmp(&right.duration)
+        });
         self.data
-            .sort_by(|left, right| left.duration.cmp(&right.duration));
-        take_last_n(&self.data, count)
+            .iter()
+            .rev()
+            .take(count)
+            .map(|record| (**record).clone())
+            .collect()
     }
 }
 
 /// Go `slowQueryQueue`: a fixed-size FIFO.
 #[derive(Debug, Default)]
 struct SlowQueryQueue {
-    data: Vec<SlowQueryInfo>,
+    data: VecDeque<SlowQueryInfo>,
     size: usize,
 }
 
 impl SlowQueryQueue {
-    fn enqueue(&mut self, info: SlowQueryInfo) {
-        self.data.push(info);
+    fn enqueue(&mut self, info: SlowQueryInfo) -> &SlowQueryInfo {
+        debug_assert_ne!(self.size, 0);
+        // Push before evicting so the deque can grow beyond the logical
+        // limit. This leaves room to append while keeping QueryAll contiguous.
+        self.data.push_back(info);
         if self.data.len() > self.size {
-            self.data.remove(0);
+            self.data.pop_front();
         }
+        self.data.make_contiguous().last().expect("just enqueued")
+    }
+
+    fn as_slice(&self) -> &[SlowQueryInfo] {
+        self.data.as_slices().0
     }
 
     fn query(&self, count: usize) -> Vec<SlowQueryInfo> {
-        // Queue is empty.
-        take_last_n(&self.data, count)
+        take_last_n(self.as_slice(), count)
     }
 }
 
@@ -203,7 +220,7 @@ impl TopNSlowQueries {
     pub fn new(top_n: usize, period: Duration, queue_size: usize) -> Self {
         Self {
             recent: SlowQueryQueue {
-                data: Vec::with_capacity(queue_size),
+                data: VecDeque::with_capacity(queue_size),
                 size: queue_size,
             },
             user: SlowQueryHeap {
@@ -221,26 +238,31 @@ impl TopNSlowQueries {
     /// Go `Append`: always into the recent FIFO; into the matching heap
     /// while it has room, else replacing the heap top exactly when slower.
     pub fn append(&mut self, info: SlowQueryInfo) {
-        self.recent.enqueue(info.clone());
+        let info = if self.recent.size == 0 {
+            Cow::Owned(info)
+        } else {
+            Cow::Borrowed(self.recent.enqueue(info))
+        };
         let heap = if info.internal {
             &mut self.internal
         } else {
             &mut self.user
         };
         if heap.data.len() < self.top_n {
-            heap.push(info);
+            heap.push(Box::new(info.into_owned()));
             return;
         }
         if info.duration > heap.data[0].duration {
-            heap.pop();
-            heap.push(info);
+            let mut entry = heap.pop().expect("heap has a root");
+            *entry = info.into_owned();
+            heap.push(entry);
         }
     }
 
     /// Go `QueryAll`.
     #[must_use]
     pub fn query_all(&self) -> &[SlowQueryInfo] {
-        &self.recent.data
+        self.recent.as_slice()
     }
 
     /// Go `RemoveExpired`.
@@ -264,15 +286,15 @@ impl TopNSlowQueries {
             AdminShowSlowTopScope::Default => self.user.query(count),
             AdminShowSlowTopScope::Internal => self.internal.query(count),
             AdminShowSlowTopScope::All => {
-                let mut merged: Vec<SlowQueryInfo> = self
+                let mut merged: Vec<_> = self
                     .user
                     .data
                     .iter()
                     .chain(self.internal.data.iter())
-                    .cloned()
+                    .map(Box::as_ref)
                     .collect();
-                merged.sort_by(|left, right| left.duration.cmp(&right.duration));
-                take_last_n(&merged, count)
+                go_sort_func_by(&mut merged, |left, right| left.duration.cmp(&right.duration));
+                merged.into_iter().rev().take(count).cloned().collect()
             }
         }
     }
@@ -402,6 +424,85 @@ mod tests {
                 Duration::from_nanos(0),
             ]
         );
+    }
+
+    #[test]
+    fn recent_view_stays_contiguous_after_eviction() {
+        for capacity in [0, 1, 3, 8, 31] {
+            let mut history = TopNSlowQueries::new(2, Duration::from_secs(60), capacity);
+            for id in 1..=100 {
+                history.append(SlowQueryInfo {
+                    conn_id: id,
+                    sql: id.to_string(),
+                    duration: Duration::from_secs(101 - id),
+                    ..Default::default()
+                });
+                let expected: Vec<_> = (1..=id).rev().take(capacity).collect();
+                assert!(history
+                    .query_all()
+                    .iter()
+                    .rev()
+                    .map(|r| r.conn_id)
+                    .eq(expected.iter().copied()));
+                assert!(history
+                    .query_recent(capacity + 1)
+                    .iter()
+                    .map(|r| r.conn_id)
+                    .eq(expected));
+            }
+            let top = history.query_top(2, AdminShowSlowTopScope::Default);
+            assert_eq!((&*top[0].sql, &*top[1].sql), ("1", "2"));
+        }
+    }
+
+    #[test]
+    fn all_scopes_keep_go_order_at_equal_duration_cutoffs() {
+        let mut history = TopNSlowQueries::new(30, Duration::from_secs(60), 30);
+        for id in 0..400 {
+            history.append(SlowQueryInfo {
+                conn_id: id,
+                internal: id % 3 == 0,
+                duration: Duration::from_nanos(id * 31 % 7),
+                ..Default::default()
+            });
+        }
+        // Go topNSlowQueries.QueryTop(10, ast.ShowSlowKindAll).
+        let top = history.query_top(10, AdminShowSlowTopScope::All);
+        let ids: Vec<_> = top.iter().map(|record| record.conn_id).collect();
+        assert_eq!(ids, [387, 177, 93, 212, 114, 72, 261, 366, 30, 240]);
+    }
+
+    #[test]
+    fn scope_queries_keep_go_tie_order_after_another_append() {
+        use AdminShowSlowTopScope::{All, Default as User, Internal};
+
+        let mut history = TopNSlowQueries::new(16, Duration::from_secs(60), 5);
+        for id in 0..180 {
+            history.append(SlowQueryInfo {
+                conn_id: id,
+                internal: id % 3 == 0,
+                duration: Duration::from_nanos(id * 31 % 7),
+                ..Default::default()
+            });
+        }
+        // Querying one scope sorts its heap in place in Go, which also
+        // affects subsequent heap operations and the combined result.
+        let ids = |history: &mut TopNSlowQueries, scope| {
+            history
+                .query_top(5, scope)
+                .into_iter()
+                .map(|record| record.conn_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&mut history, User), [163, 37, 44, 121, 58]);
+        assert_eq!(ids(&mut history, Internal), [177, 135, 9, 93, 72]);
+        history.append(SlowQueryInfo {
+            conn_id: 180,
+            internal: true,
+            duration: Duration::from_nanos(10),
+            ..Default::default()
+        });
+        assert_eq!(ids(&mut history, All), [180, 135, 9, 93, 72]);
     }
 
     /// Go `TestQueue` (`:98`): the FIFO evicts oldest-first and answers

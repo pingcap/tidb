@@ -383,7 +383,13 @@ impl RuleParser for ColumnRulesParser {
         self.rules.push(ColumnRule {
             // Column names and aliases are not case-sensitive on any platform,
             // so always match in lowercase.
-            column: cm.to_lower(),
+            column: match cm {
+                Matcher::Str(mut name) if name.is_ascii() => {
+                    name.make_ascii_lowercase();
+                    Matcher::Str(name)
+                }
+                other => other.to_lower(),
+            },
             positive,
         });
         Ok(())

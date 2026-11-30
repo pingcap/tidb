@@ -394,27 +394,19 @@ impl<W: RestoreWriter> RestoreCtx<W> {
         } else {
             ""
         };
-        if let (true, [quote_byte]) = (escape_backslash, quote.as_bytes()) {
-            let mut matches = memchr::memchr2_iter(b'\\', *quote_byte, value.as_bytes());
-            match matches.next() {
-                None => return self.write_quoted(quote, value),
-                Some(first) if value.len() <= 256 => {
-                    return self.write_quoted(quote, &double_at_positions(value, first, matches));
-                }
-                Some(_) => {}
-            }
+        if value.is_empty() {
+            return self.write_quoted(quote, value);
         }
-        let mut value = Cow::Borrowed(value);
-        if escape_backslash && value.as_bytes().contains(&b'\\') {
-            value = Cow::Owned(value.replace('\\', "\\\\"));
-        }
-        if self.flags.has_string_single_quotes() {
-            if value.as_bytes().contains(&b'\'') {
-                value = Cow::Owned(value.replace('\'', "''"));
-            }
-        } else if self.flags.has_string_double_quotes() && value.as_bytes().contains(&b'"') {
-            value = Cow::Owned(value.replace('"', "\"\""));
-        }
+        let value = match (escape_backslash, quote.as_bytes()) {
+            (true, [byte]) => double_matches(
+                value,
+                memchr::memchr2_iter(b'\\', *byte, value.as_bytes()),
+                &[*byte, b'\\'],
+            ),
+            (true, _) => double_byte(value, b'\\'),
+            (false, [byte]) => double_byte(value, *byte),
+            _ => return self.write_quoted("", value),
+        };
         self.write_quoted(quote, &value);
     }
 
@@ -433,15 +425,15 @@ impl<W: RestoreWriter> RestoreCtx<W> {
         } else {
             Cow::Borrowed(name)
         };
-        let (quote, doubled) = if self.flags.has_name_double_quotes() {
-            ("\"", "\"\"")
+        let quote = if self.flags.has_name_double_quotes() {
+            "\""
         } else if self.flags.has_name_back_quotes() {
-            ("`", "``")
+            "`"
         } else {
-            ("", "")
+            ""
         };
         let name = match quote.as_bytes().first() {
-            Some(&byte) => double_quotes(&name, byte, doubled),
+            Some(&byte) => double_byte(&name, byte),
             None => Cow::Borrowed(name.as_ref()),
         };
         self.write_quoted(quote, &name);
@@ -458,23 +450,45 @@ impl<W: RestoreWriter> RestoreCtx<W> {
     }
 }
 
-fn double_quotes<'a>(value: &'a str, quote: u8, doubled: &str) -> Cow<'a, str> {
-    let mut matches = memchr::memchr_iter(quote, value.as_bytes());
+fn double_byte(value: &str, byte: u8) -> Cow<'_, str> {
+    double_matches(value, memchr::memchr_iter(byte, value.as_bytes()), &[byte])
+}
+
+fn double_matches<'a, const N: usize>(
+    value: &'a str,
+    mut matches: impl Iterator<Item = usize>,
+    escaped: &[u8; N],
+) -> Cow<'a, str> {
     let Some(first) = matches.next() else {
         return Cow::Borrowed(value);
     };
-    if value.len() > 32 {
-        return Cow::Owned(value.replace(char::from(quote), doubled));
+    // For short text reserve the maximum expansion. Count matches in longer
+    // literals so a single escaped byte does not double a large allocation.
+    // Counting both escape classes needs two scans. Keep the small two-byte
+    // search on its original single pass.
+    let count_matches = value.len() > if N == 1 { 16 } else { 256 };
+    let extra = if !count_matches {
+        value.len() - first
+    } else {
+        let tail = &value.as_bytes()[first + 1..];
+        1 + escaped
+            .iter()
+            .map(|&b| memchr::memchr_iter(b, tail).count())
+            .sum::<usize>()
+    };
+    let mut result = String::with_capacity(value.len() + extra);
+    // For dense escapes, scan once rather than restarting a byte search for
+    // every character. Large values already have an exact count above.
+    if count_matches && extra > value.len() / 4 {
+        result.push_str(&value[..first]);
+        for ch in value[first..].chars() {
+            result.push(ch);
+            if ch.is_ascii() && escaped.contains(&(ch as u8)) {
+                result.push(ch);
+            }
+        }
+        return Cow::Owned(result);
     }
-    double_at_positions(value, first, matches)
-}
-
-fn double_at_positions(
-    value: &str,
-    first: usize,
-    matches: impl Iterator<Item = usize>,
-) -> Cow<'_, str> {
-    let mut result = String::with_capacity(2 * value.len());
     let mut start = 0;
     for index in std::iter::once(first).chain(matches) {
         result.push_str(&value[start..=index]);

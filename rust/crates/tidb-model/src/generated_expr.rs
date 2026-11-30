@@ -19,9 +19,12 @@
 //! at this boundary validates column names without replacing the name-based
 //! AST, which remains stable when a table's physical column offsets change.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::ops::ControlFlow;
 
-use tidb_ast::{Expr, QueryStmt, SelectField, Stmt, Visitable, Visitor};
+use foldhash::fast::RandomState;
+use tidb_ast::{CiString, Expr, QueryStmt, SelectField, Stmt, Visitable, Visitor};
 
 use crate::TableInfo;
 
@@ -58,13 +61,13 @@ fn parse_expression_in(
     let Some(Stmt::Query(query)) = first else {
         return Err(expression_shape_error(&sql));
     };
-    let QueryStmt::Select(select) = &*query else {
+    let QueryStmt::Select(select) = query.into_inner() else {
         return Err(expression_shape_error(&sql));
     };
-    let Some(SelectField::Expr { expr, .. }) = select.fields.fields().first() else {
+    let Some(SelectField::Expr { expr, .. }) = select.fields.into_iter().next() else {
         return Err(expression_shape_error(&sql));
     };
-    Ok(expr.clone())
+    Ok(expr)
 }
 
 fn expression_shape_error(sql: &str) -> tidb_parser::ParseError {
@@ -104,49 +107,131 @@ impl std::error::Error for ResolveNameError {}
 /// This is Go `pkg/util/generatedexpr.SimpleResolveName`. Column matching is
 /// case-insensitive and ignores optional schema/table qualifiers, exactly as
 /// the source visitor checks only `ColumnName.Name`.
+#[inline]
 pub fn simple_resolve_name(
     mut expression: Expr,
     table: &TableInfo,
 ) -> Result<Expr, ResolveNameError> {
-    let mut resolver = NameResolver { table, error: None };
-    if expression.accept(&mut resolver) {
-        Ok(expression)
+    validate_names(&mut expression, table)?;
+    Ok(expression)
+}
+
+fn validate_names(expression: &mut Expr, table: &TableInfo) -> Result<(), ResolveNameError> {
+    let missing = if let Expr::Column(path) = &*expression {
+        let name = path.last().map_or("", String::as_str);
+        let key = tidb_mysql::to_lowercase_cow(name);
+        (!contains_column(table, &key)).then(|| name.to_owned())
     } else {
-        Err(resolver
-            .error
-            .expect("name resolution stops only after recording an error"))
+        let mut names = ColumnNames::default();
+        expression.accept(&mut names);
+        names.first_missing(table)
+    };
+    match missing {
+        Some(column) => Err(ResolveNameError {
+            column,
+            table: table.name.original().to_owned(),
+        }),
+        None => Ok(()),
     }
 }
 
-struct NameResolver<'a> {
-    table: &'a TableInfo,
-    error: Option<ResolveNameError>,
+fn contains_column(table: &TableInfo, key: &str) -> bool {
+    table
+        .columns
+        .visit_deref(|_, column| {
+            if column.name.lowercase() == key {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
 }
 
-impl Visitor for NameResolver<'_> {
+// Keep the first two spellings inline. A third spelling promotes the
+// requests to a map keyed by their Go lowercase forms.
+#[derive(Default)]
+struct ColumnNames {
+    first: Option<CiString>,
+    second: Option<CiString>,
+    many: HashMap<CiString, usize, RandomState>,
+}
+
+impl Visitor for ColumnNames {
     fn enter(&mut self, _node: &mut dyn std::any::Any) -> bool {
         false
     }
 
     fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
-        let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() else {
-            return true;
-        };
-        let name = path.last().cloned().unwrap_or_default();
-        let lowercase_name = tidb_ast::CiString::new(&name).lowercase().to_owned();
-        let found = self
-            .table
-            .columns
-            .iter_deref()
-            .any(|column| column.read().name.lowercase() == lowercase_name);
-        if found {
-            return true;
+        if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
+            self.insert(path.last().map_or("", String::as_str));
         }
-        self.error = Some(ResolveNameError {
-            column: name,
-            table: self.table.name.original().to_owned(),
+        true
+    }
+}
+
+impl ColumnNames {
+    fn insert(&mut self, name: &str) {
+        if self.many.is_empty() {
+            for slot in [&mut self.first, &mut self.second] {
+                match slot {
+                    Some(seen) if seen.original() == name => return,
+                    None => {
+                        *slot = Some(CiString::from(name));
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
+            let first = self.first.take().unwrap();
+            let second = self.second.take().unwrap();
+            self.many.insert(first, 0);
+            self.many.entry(second).or_insert(1);
+        }
+        let order = self.many.len();
+        self.many.entry(CiString::from(name)).or_insert(order);
+    }
+
+    fn first_missing(mut self, table: &TableInfo) -> Option<String> {
+        if self.many.is_empty() {
+            let first = self.first?;
+            let Some(second) = self.second else {
+                return (!contains_column(table, first.lowercase()))
+                    .then(|| first.original().to_owned());
+            };
+            let mut found_first = false;
+            let mut found_second = false;
+            let _ = table.columns.visit_deref(|_, column| {
+                found_first |= first == column.name;
+                found_second |= second == column.name;
+                if found_first && found_second {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            return if !found_first {
+                Some(first.original().to_owned())
+            } else if !found_second {
+                Some(second.original().to_owned())
+            } else {
+                None
+            };
+        }
+        // Stop before trailing nil slots. Retain first-occurrence order for
+        // reporting a miss even if the table lists columns in another order.
+        let _ = table.columns.visit_deref(|_, column| {
+            self.many.remove(&column.name);
+            if self.many.is_empty() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         });
-        false
+        self.many
+            .into_iter()
+            .min_by_key(|(_, order)| *order)
+            .map(|(name, _)| name.original().to_owned())
     }
 }
 
@@ -162,5 +247,64 @@ mod tests {
             panic!("JSON_EXTRACT parses as a function call")
         };
         assert_eq!(name, "json_extract");
+    }
+
+    #[test]
+    fn resolver_matches_stored_keys_and_keeps_the_first_missing_spelling() {
+        let mut name = CiString::new("Original");
+        name.merge_spellings(None, Some("i".into()));
+        let table = TableInfo {
+            name: CiString::new("Source"),
+            columns: vec![
+                crate::ColumnInfo {
+                    name,
+                    ..Default::default()
+                },
+                crate::ColumnInfo {
+                    name: CiString::new("Second"),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let parsed = parse_expression("concat(db.t.`İ`, second, I, SECOND) AS v, ignored").unwrap();
+        assert_eq!(simple_resolve_name(parsed.clone(), &table).unwrap(), parsed);
+        for (sql, first_missing) in [
+            ("Original", "Original"),
+            ("Second + (i + Missing) + MISSING + other", "Missing"),
+            ("missing + I + Other", "missing"),
+        ] {
+            let error = simple_resolve_name(parse_expression(sql).unwrap(), &table).unwrap_err();
+            assert_eq!(error.column, first_missing);
+            assert_eq!(error.table, "Source");
+        }
+    }
+
+    #[test]
+    fn resolver_stops_before_a_trailing_nil_column() {
+        let table = TableInfo {
+            columns: crate::GoSharedPointerSlice::from_nullable(vec![
+                Some(crate::ColumnInfo {
+                    name: CiString::new("a"),
+                    ..Default::default()
+                }),
+                Some(crate::ColumnInfo {
+                    name: CiString::new("b"),
+                    ..Default::default()
+                }),
+                None,
+            ]),
+            ..Default::default()
+        };
+        for sql in ["1", "b", "A + a", "B + a + b"] {
+            assert!(simple_resolve_name(parse_expression(sql).unwrap(), &table).is_ok());
+        }
+        assert!(
+            std::panic::catch_unwind(|| {
+                simple_resolve_name(parse_expression("a + absent").unwrap(), &table)
+            })
+            .is_err()
+        );
     }
 }

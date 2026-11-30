@@ -135,8 +135,13 @@ pub fn create_table_in_catalog(
     };
     // Go `CreateTable`: `checkTableInfoValidWithStmt` and the region split
     // policies, then `createTableWithInfoJob`'s `checkTableInfoValidExtra`.
-    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(&mb_ctx, &info)
-        .map_err(refused)?;
+    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
+        &mb_ctx,
+        &info,
+        &database,
+        &create.columns,
+    )
+    .map_err(refused)?;
     tidb_ddl_build::table_info_build::set_create_table_split_policies(create, &mut info)
         .map_err(refused)?;
     tidb_ddl_build::table_info_build::check_table_info_valid_extra(

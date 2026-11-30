@@ -150,11 +150,11 @@ pub fn repair_table_with_info<S: MetaSnapshot>(
                 id: 0,
                 name: CiString::new(name),
             }));
-    } else if new_table_info.temp_table_type == tidb_model::TempTableType::NONE {
-        if let Some(reference) = old_table_info.placement_policy_ref.as_ref() {
-            new_table_info.placement_policy_ref =
-                Some(tidb_model::GoShared::new(reference.read().clone()));
-        }
+    } else {
+        tidb_ddl_build::table_info_build::inherit_database_placement(
+            &mut new_table_info,
+            old_table_info.placement_policy_ref.as_ref(),
+        );
     }
     let mut warnings = Vec::new();
     check_table_info_valid_extra(

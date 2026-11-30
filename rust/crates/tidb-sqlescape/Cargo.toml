@@ -15,6 +15,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
 itoa = "1"
 memchr = "2"
+simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 
 [[bench]]
 name = "sqlescape"

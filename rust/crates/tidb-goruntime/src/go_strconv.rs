@@ -78,12 +78,8 @@ fn append_float_fallback(dst: &mut Vec<u8>, value: f64, negative: bool, prec: i3
             fmt_f(dst, negative, &digits, prec);
             return;
         }
-        // Go `bigFtoa` rounds to `prec` fraction digits.
-        use std::io::Write as _;
-        write!(dst, "{value:.p$}", p = prec as usize).expect("writing to Vec cannot fail");
-        return;
     }
-    if matches!(fmt, b'e' | b'E' | b'g' | b'G')
+    if matches!(fmt, b'f' | b'e' | b'E' | b'g' | b'G')
         && try_append_extended_decimal(dst, value, negative, prec, fmt)
     {
         return;
@@ -113,16 +109,23 @@ fn try_append_extended_decimal(
     let (mantissa, exponent) = scale::split_f64(value);
     let trailing = mantissa.trailing_zeros();
     let exponent = exponent + trailing as i32;
-    let keep = prec as usize + usize::from(matches!(fmt, b'e' | b'E'));
+    let keep = i64::from(prec) + i64::from(matches!(fmt, b'e' | b'E'));
     // Rust's native formatter is cheaper when the requested prefix is
     // small and computing the full coefficient would dominate.
-    if (keep <= 19 && exponent.unsigned_abs() > 64)
-        || (exponent < 0 && keep < exponent.unsigned_abs() as usize / 16)
+    if fmt != b'f'
+        && ((keep <= 19 && exponent.unsigned_abs() > 64)
+            || (exponent < 0 && keep < i64::from(exponent.unsigned_abs()) / 16))
     {
         return false;
     }
     let mut decimal = [0; scale::EXACT_DECIMAL_CAPACITY];
     let (len, dp) = scale::exact_decimal(mantissa >> trailing, exponent, &mut decimal);
+    // Go bigFtoa rounds fixed format at the decimal point plus precision.
+    let keep = if fmt == b'f' {
+        i64::from(dp) + i64::from(prec)
+    } else {
+        keep
+    };
     let digits = Digits::round_to(&mut decimal[..len], dp, keep);
     format_digits(dst, negative, &digits, prec, fmt);
     true
@@ -160,14 +163,17 @@ impl<'a> Digits<'a> {
         self.digits.len()
     }
 
-    fn round_to(exact: &'a mut [u8], mut dp: i32, keep: usize) -> Self {
+    fn round_to(exact: &'a mut [u8], mut dp: i32, keep: i64) -> Self {
+        let Ok(keep) = usize::try_from(keep) else {
+            return Self { digits: &[], dp: 0 };
+        };
         let mut len = exact.len().min(keep);
-        // The coefficient is nonzero and keep is positive. A first
+        // At zero retained digits, the implicit preceding digit is even. A first
         // discarded digit of 5 with an otherwise zero tail is a tie.
         if let Some(&discarded) = exact.get(len) {
             let round_up = discarded > b'5'
                 || (discarded == b'5'
-                    && (exact[len - 1] & 1 != 0
+                    && ((len != 0 && exact[len - 1] & 1 != 0)
                         || exact[len + 1..].iter().any(|&digit| digit != b'0')));
             if round_up {
                 let mut index = len;
@@ -681,6 +687,19 @@ mod tests {
     fn fixed_precision_rounds_half_to_even() {
         assert_eq!(format_float(2.5, b'f', 0, 64), "2");
         assert_eq!(format_float(0.125, b'f', 2, 64), "0.12");
+        assert_eq!(
+            format_float(2.0_f64.powi(200), b'f', 2, 64),
+            "1606938044258990275541962092341162602522202993782792835301376.00"
+        );
+        // At 63 decimal places these two exact binary fractions are halfway.
+        assert_eq!(
+            format_float(2.0_f64.powi(-64), b'f', 63, 64),
+            "0.000000000000000000054210108624275221700372640043497085571289062"
+        );
+        assert_eq!(
+            format_float(-3.0 * 2.0_f64.powi(-64), b'f', 63, 64),
+            "-0.000000000000000000162630325872825665101117920130491256713867188"
+        );
         assert_eq!(format_float(1234.5, b'f', 2, 64), "1234.50");
         assert_eq!(format_float(1.0625, b'e', 3, 64), "1.062e+00");
         assert_eq!(format_float(123_456.0, b'e', 2, 64), "1.23e+05");

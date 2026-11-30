@@ -165,74 +165,93 @@ pub fn format_by_locale(
     Ok((format_with_style(number, precision, style), found))
 }
 
-fn format_with_style(number: &str, precision: &str, style: LocaleFormatStyle) -> Vec<u8> {
-    // The Go source applies unicode.IsDigit to rune(precision[0]), which is a
-    // single byte converted to a rune. Consequently only an ASCII first digit
-    // can start a precision, while subsequent runes use Unicode Nd membership.
-    let precision = if precision.as_bytes()[0].is_ascii_digit() {
-        &precision[..precision
-            .char_indices()
-            .find_map(|(i, c)| (!is_unicode_decimal_digit(c)).then_some(i))
-            .unwrap_or(precision.len())]
-    } else {
-        "0"
-    };
-    let places = precision.parse::<u64>().ok();
-    let normalized = if let Some(rest) = number.strip_prefix("-.") {
-        format!("-0.{rest}")
-    } else if let Some(rest) = number.strip_prefix('.') {
-        format!("0.{rest}")
-    } else {
-        number.to_owned()
-    };
-    let number = normalized.as_str();
-    // Go repeats the byte-to-rune conversion for the first number digit.
-    let invalid = if let Some(rest) = number.strip_prefix('-') {
-        !rest.as_bytes()[0].is_ascii_digit()
-    } else {
-        !number.as_bytes()[0].is_ascii_digit()
-    };
-    if invalid {
-        let mut result = b"0".to_vec();
-        if let Some(value) = places.filter(|v| *v > 0) {
-            result.extend_from_slice(style.decimal_point.as_bytes());
-            if let Ok(value) = usize::try_from(value) {
-                result.extend(std::iter::repeat_n(b'0', value));
-            }
-        }
-        return result;
-    }
-    let (sign, unsigned) = if let Some(rest) = number.strip_prefix('-') {
-        ("-", rest)
-    } else {
-        ("", number)
-    };
-    let second_is_dot = unsigned.as_bytes().get(1) == Some(&b'.');
-    let valid_end = unsigned
-        .char_indices()
-        .find_map(|(i, c)| {
-            if is_unicode_decimal_digit(c) || i == 1 && second_is_dot || c == '.' && !second_is_dot
-            {
-                None
-            } else {
-                Some(i)
-            }
+// Scan long ASCII runs together. At the first other byte, resume at that
+// character boundary with Go's Unicode decimal-digit classification.
+fn digit_prefix_len(text: &str) -> usize {
+    let blocks = text.as_bytes().as_chunks::<16>().0;
+    let ascii_len = blocks
+        .iter()
+        .take_while(|block| {
+            block
+                .iter()
+                .fold(true, |digits, byte| digits & byte.is_ascii_digit())
         })
-        .unwrap_or(unsigned.len());
-    let valid = &unsigned[..valid_end];
-    let parts: Vec<_> = valid.split('.').collect();
-    let integer = parts[0];
-    let mut result = sign.as_bytes().to_vec();
-    style.append_grouped_integer(integer.as_bytes(), &mut result);
-    if let Some(value) = places
-        .filter(|v| *v > 0)
-        .and_then(|v| usize::try_from(v).ok())
-    {
-        result.extend_from_slice(style.decimal_point.as_bytes());
-        let fraction = if parts.len() == 2 { parts[1] } else { "" };
-        let take = fraction.len().min(value);
-        result.extend_from_slice(&fraction.as_bytes()[..take]);
-        result.extend(std::iter::repeat_n(b'0', value - take));
+        .count()
+        * 16;
+    text[ascii_len..]
+        .char_indices()
+        .find(|(_, c)| !is_unicode_decimal_digit(*c))
+        .map_or(text.len(), |(i, _)| ascii_len + i)
+}
+
+fn fraction_bytes(rest: &str, single_integer_byte: bool, places: u64) -> &[u8] {
+    let Some(fraction) = rest.strip_prefix('.') else {
+        return &[];
+    };
+    let limit = usize::try_from(places)
+        .unwrap_or(usize::MAX)
+        .min(fraction.len());
+    // With one integer byte, Go stops at a second point, so only the
+    // requested prefix matters. Otherwise a later point discards the fraction.
+    let scan = if single_integer_byte {
+        &fraction[..fraction.ceil_char_boundary(limit)]
+    } else {
+        fraction
+    };
+    let end = digit_prefix_len(scan);
+    if !single_integer_byte && fraction.as_bytes().get(end) == Some(&b'.') {
+        return &[];
     }
-    result
+    &fraction.as_bytes()[..end.min(limit)]
+}
+
+fn format_with_style(number: &str, precision: &str, style: LocaleFormatStyle) -> Vec<u8> {
+    // Go first tests rune(precision[0]), then parses the complete digit run
+    // as an unsigned decimal. Non-ASCII digits in that run fail ParseUint.
+    let places = if precision.as_bytes()[0].is_ascii_digit() {
+        precision[..digit_prefix_len(precision)]
+            .parse::<u64>()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let unsigned = number.strip_prefix('-').unwrap_or(number);
+    let first = unsigned.as_bytes()[0];
+    let (integer, rest) = match first {
+        b'.' => ("0", unsigned),
+        b'0'..=b'9' => unsigned.split_at(digit_prefix_len(unsigned)),
+        _ => ("0", ""),
+    };
+    let negative = unsigned.len() < number.len() && (first.is_ascii_digit() || first == b'.');
+    let separators = if style.indian_grouping {
+        integer.len().saturating_sub(2) / 2
+    } else {
+        (integer.len() - 1) / 3
+    };
+    let (decimal, fraction) = if places == 0 {
+        ("", &[][..])
+    } else {
+        (
+            style.decimal_point,
+            fraction_bytes(rest, integer.len() == 1, places),
+        )
+    };
+    // Go passes int(position) - len(fraction) to strings.Repeat.
+    let zeros = usize::try_from((places as isize).wrapping_sub(fraction.len() as isize))
+        .expect("negative repeat count");
+    let used = usize::from(negative)
+        + integer.len()
+        + separators * style.thousands_separator.len()
+        + decimal.len()
+        + fraction.len();
+    let len = used.checked_add(zeros).expect("formatted number too large");
+    let mut output = Vec::with_capacity(len);
+    if negative {
+        output.push(b'-');
+    }
+    style.append_grouped_integer(integer.as_bytes(), &mut output);
+    output.extend_from_slice(decimal.as_bytes());
+    output.extend_from_slice(fraction);
+    output.resize(len, b'0');
+    output
 }

@@ -70,7 +70,8 @@ struct Registry {
 
 #[derive(Debug, Default)]
 struct ErrorCodeLookup {
-    classes_by_description: HashMap<String, TerrorClass>,
+    classes_by_description: HashMap<String, TerrorClass, foldhash::fast::RandomState>,
+    longest_description: usize,
     codes: HashMap<TerrorClass, HashSet<TerrorCode>>,
 }
 
@@ -82,7 +83,7 @@ impl Registry {
             .collect::<HashMap<_, _>>();
         // Go registers every error at package `init`, so `ToSQLError` and
         // the RFC-code lookups never depend on which errors were used first.
-        let mut classes_by_description = HashMap::new();
+        let mut classes_by_description = HashMap::<_, _, foldhash::fast::RandomState>::default();
         let mut codes: HashMap<TerrorClass, HashSet<TerrorCode>> = HashMap::new();
         for &(class, code) in crate::go_error_codes::GO_ERROR_CODES {
             let class = TerrorClass::from_value(class);
@@ -94,6 +95,7 @@ impl Registry {
         Self {
             descriptions,
             lookup: ErrorCodeLookup {
+                longest_description: classes_by_description.keys().map(String::len).max().unwrap_or(0),
                 classes_by_description,
                 codes,
             },
@@ -158,17 +160,30 @@ pub fn register_error_code(class: TerrorClass, code: TerrorCode) {
         .get(&class)
         .cloned()
         .unwrap_or_default();
+    registry.lookup.longest_description = registry.lookup.longest_description.max(description.len());
     registry.lookup.classes_by_description.insert(description, class);
     registry.lookup.codes.entry(class).or_default().insert(code);
 }
 
 /// The class an RFC code text (`description:code`) names.
 pub fn class_for_rfc_code(rfc_code: &str) -> Option<TerrorClass> {
-    let (description, _) = rfc_code.split_once(':')?;
-    if description.is_empty() {
+    if rfc_code.len() <= 32 {
+        let (description, _) = rfc_code.split_once(':')?;
+        if description.is_empty() {
+            return None;
+        }
+        return with_lookup(|lookup| lookup.classes_by_description.get(description).copied());
+    }
+    let bytes = rfc_code.as_bytes();
+    if bytes[0] == b':' {
         return None;
     }
-    with_lookup(|lookup| lookup.classes_by_description.get(description).copied())
+    with_lookup(|lookup| {
+        // A colon beyond the longest registered description cannot name a class.
+        let limit = bytes.len().min(lookup.longest_description.saturating_add(1));
+        let end = memchr::memchr(b':', &bytes[..limit])?;
+        lookup.classes_by_description.get(&rfc_code[..end]).copied()
+    })
 }
 
 
@@ -372,6 +387,14 @@ mod tests {
         assert!(is_registered_code(class, code));
         assert!(!registration_frozen());
 
+        let description = "雲".repeat(97);
+        let long = register_error_class(601, &description);
+        let rfc = format!("{description}:1");
+        assert_eq!(class_for_rfc_code(&rfc), None);
+        register_error_code(long, TerrorCode::new(1));
+        assert_eq!(class_for_rfc_code(&rfc), Some(long));
+        assert_eq!(class_for_rfc_code(&format!("{description}雲:1")), None);
+
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -387,6 +410,7 @@ mod tests {
 
         freeze_registration();
         assert!(registration_frozen());
+        assert_eq!(class_for_rfc_code(&rfc), Some(long));
         assert_eq!(class_for_rfc_code("test-published:60001"), Some(class));
         assert!(is_registered_code(class, code));
         assert!(!is_registered_code(class, TerrorCode::new(60_002)));

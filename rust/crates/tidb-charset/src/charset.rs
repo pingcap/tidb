@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{OnceLock, RwLock};
 
 use tidb_mysql::to_lowercase as go_simple_lowercase;
@@ -94,8 +94,11 @@ impl AsRef<str> for CharsetName {
 }
 
 impl PartialEq for CharsetName {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_ref() == other.as_ref()
+        let left = self.as_ref();
+        let right = other.as_ref();
+        left.len() == right.len() && (left.as_ptr() == right.as_ptr() || left == right)
     }
 }
 
@@ -210,15 +213,19 @@ impl Charset {
 
     /// Returns the parser package's default collation.
     pub fn default_collation(self) -> Collation {
+        self.default_collation_in_mode(new_collation_enabled())
+    }
+
+    fn default_collation_in_mode(self, enabled: bool) -> Collation {
         match self {
             Self::Binary => Collation::Binary,
             Self::Ascii => Collation::AsciiBin,
             Self::Latin1 => Collation::Latin1Bin,
             Self::Utf8 => Collation::Utf8Bin,
             Self::Utf8Mb4 => Collation::Utf8Mb4Bin,
-            Self::Gbk if new_collation_enabled() => Collation::GbkChineseCi,
+            Self::Gbk if enabled => Collation::GbkChineseCi,
             Self::Gbk => Collation::GbkBin,
-            Self::Gb18030 if new_collation_enabled() => {
+            Self::Gb18030 if enabled => {
                 Collation::Gb18030ChineseCi
             }
             Self::Gb18030 => Collation::Gb18030Bin,
@@ -596,6 +603,33 @@ fn charset_tag(name: &str) -> u8 {
 struct RegistryState {
     data: RwLock<Registry>,
     charset_ids: [AtomicU8; CHARSET_ID_SLOTS],
+    builtin_widths: [AtomicUsize; CHARSET_TAGS.len()],
+    // A built-in default can be the legacy default (0), new default (1),
+    // or a custom/missing registration requiring the map (2).
+    builtin_defaults: [AtomicU8; CHARSET_TAGS.len()],
+    // A set bit means the registered charset or ID differs from the typed row.
+    changed_collation_names: AtomicU16,
+}
+
+impl RegistryState {
+    fn set_builtin_charset(&self, name: &str, width: usize, default: Option<&str>) {
+        // Registration stores the exact key. An uppercase spelling or
+        // utf8mb3 alias must not replace the canonical registry entry.
+        if let Some(tag) = Charset::from_name(name).filter(|tag| tag.name() == name) {
+            self.builtin_widths[tag as usize].store(width, AtomicOrdering::Release);
+            self.builtin_defaults[tag as usize].store(default_mode(tag, default), AtomicOrdering::Release);
+        }
+    }
+}
+
+fn default_mode(tag: Charset, default: Option<&str>) -> u8 {
+    if default == Some(tag.default_collation_in_mode(false).name()) {
+        0
+    } else if default == Some(tag.default_collation_in_mode(true).name()) {
+        1
+    } else {
+        2
+    }
 }
 
 fn registry_state() -> &'static RegistryState {
@@ -608,7 +642,17 @@ fn registry_state() -> &'static RegistryState {
                 slot.store(charset_tag(&collation.charset_name), AtomicOrdering::Relaxed);
             }
         }
+        let builtin_widths = [const { AtomicUsize::new(usize::MAX) }; CHARSET_TAGS.len()];
+        let builtin_defaults = [const { AtomicU8::new(2) }; CHARSET_TAGS.len()];
+        for tag in CHARSET_TAGS {
+            let default = &registry.supported[tag.name()].default_collation;
+            builtin_defaults[tag as usize].store(default_mode(tag, Some(default)), AtomicOrdering::Relaxed);
+            builtin_widths[tag as usize].store(registry.supported[tag.name()].maxlen, AtomicOrdering::Relaxed);
+        }
         RegistryState {
+            builtin_defaults,
+            changed_collation_names: Default::default(),
+            builtin_widths,
             data: RwLock::new(registry),
             charset_ids,
         }
@@ -637,8 +681,14 @@ pub fn set_new_collation_enabled_for_test(enabled: bool) {
 }
 
 fn set_new_collation_defaults(enabled: bool) {
-    let mut guard = registry().write().expect("charset registry lock poisoned");
+    let state = registry_state();
+    let mut guard = state.data.write().expect("charset registry lock poisoned");
     apply_new_collation_defaults(&mut guard, enabled);
+    for tag in [Charset::Gbk, Charset::Gb18030] {
+        if guard.supported.contains_key(tag.name()) {
+            state.builtin_defaults[tag as usize].store(u8::from(enabled), AtomicOrdering::Release);
+        }
+    }
 }
 
 /// Source `collate.switchDefaultCollation`: the Chinese charsets' default
@@ -747,7 +797,15 @@ pub fn get_default_collation_legacy(charset: &str) -> Result<String, CharsetErro
 
 /// Returns a supported charset's default collation.
 pub fn get_default_collation(charset: &str) -> Result<String, CharsetError> {
-    with_charset_info(charset, |info| info.default_collation.clone())
+    default_collation_name(charset).map(Cow::into_owned)
+}
+
+/// Returns the current registered default, borrowing a built-in name when possible.
+pub fn default_collation_name(charset: &str) -> Result<Cow<'static, str>, CharsetError> {
+    if let Some((_, default)) = builtin_charset_names(charset) {
+        return Ok(Cow::Borrowed(default));
+    }
+    with_charset_info(charset, |info| Cow::Owned(info.default_collation.clone()))
 }
 
 /// Returns TiDB's default charset and collation.
@@ -764,6 +822,41 @@ pub fn charset_known(name: &str) -> bool {
 /// Looks up supported charset information and distinguishes unsupported names.
 pub fn get_charset_info(charset: &str) -> Result<CharsetInfo, CharsetError> {
     with_charset_info(charset, Clone::clone)
+}
+
+/// Returns the registered canonical name and default collation together.
+pub fn charset_names(name: &str) -> Result<(Cow<'static, str>, Cow<'static, str>), CharsetError> {
+    if let Some((charset, default)) = builtin_charset_names(name) {
+        return Ok((Cow::Borrowed(charset), Cow::Borrowed(default)));
+    }
+    with_charset_info(name, |info| {
+        (Cow::Owned(info.name.clone()), Cow::Owned(info.default_collation.clone()))
+    })
+}
+
+fn builtin_charset_names(name: &str) -> Option<(&'static str, &'static str)> {
+    let tag = Charset::from_name(name)?;
+    let mode = registry_state().builtin_defaults[tag as usize].load(AtomicOrdering::Acquire);
+    (mode <= 1).then(|| (tag.name(), tag.default_collation_in_mode(mode == 1).name()))
+}
+
+/// Returns the typed collation when its registered ID and names still match
+/// the built-in definition. Other spellings and overrides use normal lookup.
+pub fn builtin_collation_by_name(name: &str) -> Option<Collation> {
+    let tag = exact_new_collation(name)?;
+    let changed = registry_state().changed_collation_names.load(AtomicOrdering::Acquire);
+    (changed & (1 << tag as usize) == 0).then_some(tag)
+}
+
+/// Reads the maximum byte width without cloning the charset's collations.
+pub fn get_charset_maxlen(charset: &str) -> Result<usize, CharsetError> {
+    if let Some(tag) = Charset::from_name(charset) {
+        let width = registry_state().builtin_widths[tag as usize].load(AtomicOrdering::Acquire);
+        if width != usize::MAX {
+            return Ok(width);
+        }
+    }
+    with_charset_info(charset, |info| info.maxlen)
 }
 
 // Most lookup keys already have their canonical ASCII spelling.
@@ -904,17 +997,18 @@ pub fn get_collation_by_id(id: i32) -> Result<CollationInfo, CharsetError> {
 
 /// Adds a custom supported charset.
 pub fn add_charset(charset: CharsetInfo) {
-    registry()
-        .write()
-        .expect("charset registry lock poisoned")
-        .supported
-        .insert(charset.name.clone(), charset);
+    let state = registry_state();
+    let mut guard = state.data.write().expect("charset registry lock poisoned");
+    state.set_builtin_charset(&charset.name, charset.maxlen, Some(&charset.default_collation));
+    guard.supported.insert(charset.name.clone(), charset);
 }
 
 /// Removes a custom supported charset.
 pub fn remove_charset(name: &str) {
-    let mut guard = registry().write().expect("charset registry lock poisoned");
+    let state = registry_state();
+    let mut guard = state.data.write().expect("charset registry lock poisoned");
     guard.supported.remove(name);
+    state.set_builtin_charset(name, usize::MAX, None);
     // Preserve both the source's name comparison and its range-over-original-
     // length mutation behavior exactly.
     let original_len = guard.supported_collations.len();
@@ -940,6 +1034,14 @@ pub fn add_collation(collation: CollationInfo) {
     let slot = state.charset_ids.get(collation.id as usize);
     let tag = charset_tag(&collation.charset_name);
     let mut registry = state.data.write().expect("charset registry lock poisoned");
+    if let Some(builtin) = exact_new_collation(&collation.name) {
+        let bit = 1 << builtin as usize;
+        if builtin.id() == collation.id && builtin.charset().name() == collation.charset_name {
+            state.changed_collation_names.fetch_and(!bit, AtomicOrdering::Release);
+        } else {
+            state.changed_collation_names.fetch_or(bit, AtomicOrdering::Release);
+        }
+    }
     registry.add_collation(collation);
     if let Some(slot) = slot {
         slot.store(tag, AtomicOrdering::Release);
@@ -978,6 +1080,34 @@ mod tests {
         }
         assert_eq!(get_collation_id_by_name("UTF8MB3_BIN"), Some(83));
         assert_eq!(get_collation_id_by_name("not_a_collation"), None);
+    }
+
+    #[test]
+    fn charset_names_and_width_track_registry_changes_and_aliases() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
+        let original = get_charset_info("utf8").unwrap();
+        let mut replacement = original.clone();
+        replacement.maxlen = 8;
+        replacement.default_collation = "utf8_custom".to_owned();
+        add_charset(replacement.clone());
+        assert_eq!(get_charset_maxlen("UTF8MB3"), Ok(8));
+        assert_eq!(charset_names("UTF8MB3").unwrap().1, "utf8_custom");
+
+        replacement.name = "UTF8".to_owned();
+        replacement.maxlen = 16;
+        add_charset(replacement);
+        assert_eq!(get_charset_maxlen("UTF8"), Ok(8));
+        remove_charset("UTF8");
+
+        remove_charset("utf8");
+        assert!(charset_names("utf8mb3").is_err());
+        assert_eq!(
+            get_charset_maxlen("utf8mb3"),
+            Err(CharsetError::UnsupportedCharset("utf8mb3".to_owned()))
+        );
+        add_charset(original);
+        assert_eq!(get_charset_maxlen("utf8mb3"), Ok(3));
+        assert_eq!(charset_names("UTF8MB3").unwrap().1, "utf8_bin");
     }
 
     #[test]

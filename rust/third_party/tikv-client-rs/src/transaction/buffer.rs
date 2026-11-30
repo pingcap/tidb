@@ -55,29 +55,6 @@ fn lock_operation(flags: KeyFlags) -> kvrpcpb::Op {
     }
 }
 
-fn assertion_from_flags(flags: KeyFlags) -> super::MutationAssertion {
-    if flags.has_assert_exist() {
-        super::MutationAssertion::Exist
-    } else if flags.has_assert_not_exist() {
-        super::MutationAssertion::NotExist
-    } else if flags.has_assert_unknown() {
-        super::MutationAssertion::Unknown
-    } else {
-        super::MutationAssertion::None
-    }
-}
-
-fn mutation_flags_from_key_flags(flags: KeyFlags) -> MutationFlags {
-    MutationFlags {
-        options: MutationOptions::default()
-            .assertion(assertion_from_flags(flags))
-            .need_constraint_check_in_prewrite(flags.has_need_constraint_check_in_prewrite()),
-        pessimistic_locked: flags.has_locked(),
-        shared_locked: flags.has_locked_in_share_mode(),
-        presume_key_not_exists: flags.has_presume_key_not_exists(),
-    }
-}
-
 pub(crate) fn proto_mutations_from_memdb(
     memdb: &MemDb,
     keyspace: Keyspace,
@@ -105,7 +82,7 @@ fn proto_mutations_from_memdb_with_filter(
         let key = iterator.key().to_vec();
         let mut mutation = kvrpcpb::Mutation {
             key: physical_key(&key),
-            assertion: assertion_from_flags(flags).to_proto() as i32,
+            assertion: MutationFlags::from(flags).assertion().to_proto() as i32,
             ..Default::default()
         };
         let operation = if !iterator.has_value() {
@@ -113,11 +90,7 @@ fn proto_mutations_from_memdb_with_filter(
         } else {
             let value = iterator.value().to_vec();
             let unnecessary = if let Some(filter) = filter {
-                match filter.is_unnecessary_key_value(
-                    &key,
-                    &value,
-                    mutation_flags_from_key_flags(flags),
-                ) {
+                match filter.is_unnecessary_key_value(&key, &value, flags.into()) {
                     Ok(unnecessary) => unnecessary,
                     Err(error) => return Err((mutations, error)),
                 }
@@ -732,7 +705,7 @@ impl Buffer {
     }
 
     pub(crate) fn mutation_flags(&self, key: &Key) -> MutationFlags {
-        mutation_flags_from_key_flags(self.memdb_flags(key))
+        self.memdb_flags(key).into()
     }
 
     pub(crate) fn constraint_check_keys(&self) -> BTreeSet<Vec<u8>> {
@@ -759,7 +732,7 @@ impl Buffer {
             return None;
         }
         let exists = flags.has_locked_value_exists();
-        let assertion = assertion_from_flags(flags);
+        let assertion = MutationFlags::from(flags).assertion();
         let failed = match assertion {
             super::MutationAssertion::Exist => !exists,
             super::MutationAssertion::NotExist => exists,

@@ -596,7 +596,7 @@ pub fn run_load_data(
     };
 
     let insert = tidb_ast::InsertStmt {
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: tidb_ast::StatementPriority::None,
         ignore: prepared.on_duplicate == LoadDataOnDuplicate::Ignore,
         table: vec![prepared.database.clone(), prepared.table.clone()],

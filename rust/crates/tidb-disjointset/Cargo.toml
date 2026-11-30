@@ -14,5 +14,8 @@ workspace = true
 foldhash.workspace = true
 hashbrown.workspace = true
 
+[build-dependencies]
+version_check = "0.9"
+
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -58,7 +58,6 @@ use std::collections::BTreeMap;
 
 use tidb_ast::{Stmt, Visitable as _, Visitor};
 use tidb_driver_error::DriverError;
-use tidb_hack::GoCaseCompare;
 use tidb_hack::go_to_lower;
 
 use tidb_hint::HintsSet;
@@ -405,15 +404,7 @@ pub const SOURCE_MANUAL: &str = "manual";
 /// Go `bindinfo.SourceHistory`: a binding created `FROM HISTORY`.
 pub const SOURCE_HISTORY: &str = "history";
 
-/// Go `utilparser.GetDefaultDB`: the schema the FIRST table name in the
-/// statement carries, or the session's current database when it carries
-/// none.
-pub fn get_default_db(stmt: &Stmt, current_db: &str) -> String {
-    collect_table_names(stmt)
-        .into_iter()
-        .find_map(|(schema, _)| (!schema.is_empty()).then_some(schema))
-        .unwrap_or_else(|| go_to_lower(current_db))
-}
+pub use tidb_parser::util_parser::get_default_db;
 
 /// Go's `preprocessor`'s binding check: the origin and the hinted statement
 /// must normalize to the SAME text once the hints are erased.
@@ -460,8 +451,20 @@ pub fn may_have_sql_binding(stmt: &Stmt) -> bool {
 }
 
 #[cfg(test)]
-mod may_have_sql_binding_tests {
+mod binding_tests {
     use super::*;
+
+    #[test]
+    fn binding_default_db_depends_on_unqualified_tables() {
+        for (sql, expected) in [
+            ("select * from db.t", ""),
+            ("select * from db.t join u", "MixedDb"),
+            ("select 1", ""),
+        ] {
+            let stmt = tidb_parser::parse(sql).unwrap();
+            assert_eq!(get_default_db(&stmt, "MixedDb"), expected, "{sql}");
+        }
+    }
 
     /// Go `TestMayHaveSQLBinding`.
     #[test]

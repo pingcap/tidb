@@ -33,7 +33,7 @@ use std::fmt;
 use std::rc::Rc;
 
 pub use map::{
-    to_swiss_map, MapType, MapValueLayout, MemAwareMap, SwissMapWrap,
+    to_swiss_map, MapMemoryUsage, MapType, MapValueLayout, MemAwareMap, SwissMapWrap,
     DEF_BUCKET_MEMORY_USAGE_FOR_MAP_STRING_TO_ANY,
     DEF_BUCKET_MEMORY_USAGE_FOR_MAP_STRING_TO_DECIMAL,
     DEF_BUCKET_MEMORY_USAGE_FOR_MAP_STRING_TO_STRING, DEF_BUCKET_MEMORY_USAGE_FOR_SET_FLOAT64,

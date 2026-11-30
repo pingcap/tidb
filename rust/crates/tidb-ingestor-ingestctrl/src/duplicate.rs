@@ -324,7 +324,7 @@ fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::
         ]));
     }
     // For an index KV.
-    let index_id = match tidb_tablecodec::table_key::decode_index_key(key) {
+    let index_id = match tidb_tablecodec::table_key::decode_index_key_bytes(key) {
         Ok((_, index_id, _)) => index_id,
         Err(error) => return Error::Other(error.to_string()),
     };

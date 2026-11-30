@@ -28,7 +28,7 @@
 
 use std::fmt::Write as _;
 
-use chrono::{DateTime, FixedOffset, Timelike};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike};
 
 /// Log level (zap levels the encoder renders).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -182,19 +182,60 @@ pub struct TextEncoder {
 
 /// Go `DefaultTimeEncoder` layout `2006/01/02 15:04:05.000 -07:00`.
 pub fn format_time(t: &DateTime<FixedOffset>) -> String {
-    let base = t.format("%Y/%m/%d %H:%M:%S");
+    let mut out = String::with_capacity(30);
+    append_time(&mut out, t);
+    out
+}
+
+fn append_time(out: &mut String, t: &DateTime<FixedOffset>) {
+    let offset_minutes = t.offset().local_minus_utc() / 60;
+    let sign = if offset_minutes < 0 { b'-' } else { b'+' };
+    let minutes = offset_minutes.unsigned_abs();
     let millis = t.nanosecond() / 1_000_000;
-    let offset = t.offset().local_minus_utc();
-    let (sign, off) = if offset < 0 {
-        ('-', -offset)
+    if millis >= 1000 {
+        // Chrono can represent leap seconds, outside Go's time.Time range.
+        let _ = write!(
+            out,
+            "{}.{millis:03} {}{:02}:{:02}",
+            t.format("%Y/%m/%d %H:%M:%S"),
+            char::from(sign),
+            minutes / 60,
+            minutes % 60
+        );
+        return;
+    }
+    let mut stamp = *b"0000/00/00 00:00:00.000 +00:00";
+    let year = t.year();
+    let ordinary = (0..=9999).contains(&year);
+    // Assemble the fixed-width ASCII layout once, including the separators.
+    let digits = year.unsigned_abs() % 10000;
+    for (index, pair) in [
+        (0, digits / 100),
+        (2, digits % 100),
+        (5, t.month()),
+        (8, t.day()),
+        (11, t.hour()),
+        (14, t.minute()),
+        (17, t.second()),
+        (20, millis / 10),
+        (25, minutes / 60),
+        (28, minutes % 60),
+    ] {
+        stamp[index] += (pair / 10) as u8;
+        stamp[index + 1] += (pair % 10) as u8;
+    }
+    stamp[22] += (millis % 10) as u8;
+    stamp[24] = sign;
+    let text = std::str::from_utf8(&stamp).expect("ASCII timestamp");
+    if ordinary {
+        out.push_str(text);
     } else {
-        ('+', offset)
-    };
-    format!(
-        "{base}.{millis:03} {sign}{:02}:{:02}",
-        off / 3600,
-        (off % 3600) / 60
-    )
+        if year < 0 {
+            out.push('-');
+        }
+        let _ = write!(out, "{:04}", year.unsigned_abs());
+        out.push_str(&text[4..]);
+    }
 }
 
 /// Go `DefaultTimeEncoder` alias.
@@ -227,70 +268,105 @@ pub fn short_caller_encoder(file: &str, line: u32) -> String {
     get_caller_string(file, line)
 }
 
+// Check whole blocks so the compiler can compare several bytes at once.
+#[inline]
+fn first_matching_block(s: &[u8], predicate: impl Fn(u8) -> bool) -> usize {
+    let (blocks, _) = s.as_chunks::<16>();
+    blocks
+        .iter()
+        .position(|block| block.iter().fold(false, |found, &b| found | predicate(b)))
+        .unwrap_or(blocks.len())
+        * 16
+}
+
 // Go `needDoubleQuotes`.
 fn need_double_quotes(s: &[u8]) -> bool {
-    s.iter()
-        .any(|&b| b <= 0x20 || matches!(b, b'\\' | b'"' | b'[' | b']' | b'='))
+    let quoted = |b: u8| b <= b' ' || matches!(b, b'\\' | b'"' | b'[' | b']' | b'=');
+    let start = first_matching_block(s, quoted);
+    s[start..].iter().copied().any(quoted)
 }
 
 // Go `safeAddString`/`safeAddByteString`: JSON-style escaping with
-// `�` for invalid UTF-8 bytes.
-fn safe_add_bytes(out: &mut String, s: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut i = 0;
-    while i < s.len() {
-        let b = s[i];
-        if b < 0x80 {
-            match b {
-                b'\\' | b'"' => {
-                    out.push('\\');
-                    out.push(b as char);
-                }
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                _ if b >= 0x20 => out.push(b as char),
-                _ => {
-                    out.push_str("\\u00");
-                    out.push(HEX[(b >> 4) as usize] as char);
-                    out.push(HEX[(b & 0xf) as usize] as char);
-                }
-            }
-            i += 1;
-            continue;
+// a literal `\ufffd` for each invalid UTF-8 byte.
+fn safe_add_bytes<const ESCAPE: bool>(out: &mut String, s: &[u8]) {
+    for chunk in s.utf8_chunks() {
+        let text = chunk.valid();
+        match text.as_bytes() {
+            [] => {}
+            [byte] if ESCAPE => append_ascii_byte(out, *byte),
+            _ if ESCAPE => append_escaped_text(out, text),
+            _ => out.push_str(text),
         }
-        match std::str::from_utf8(&s[i..]) {
-            Ok(rest) => {
-                let character = rest.chars().next().expect("non-empty UTF-8 tail");
-                out.push(character);
-                i += character.len_utf8();
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if valid > 0 {
-                    let character = std::str::from_utf8(&s[i..i + valid])
-                        .expect("validated UTF-8 prefix")
-                        .chars()
-                        .next()
-                        .expect("non-empty UTF-8 prefix");
-                    out.push(character);
-                    i += character.len_utf8();
-                } else {
-                    out.push_str("\\ufffd");
-                    i += 1;
-                }
-            }
+        // Go's DecodeRune advances one byte on invalid input, including a
+        // truncated sequence that Rust reports as one invalid chunk.
+        for _ in chunk.invalid() {
+            out.push_str("\\ufffd");
         }
     }
 }
 
-fn append_string_with_quote(out: &mut String, s: &[u8]) {
+#[inline(always)]
+fn append_ascii_byte(out: &mut String, b: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    match b {
+        b'\\' | b'"' => {
+            out.push('\\');
+            out.push(b as char);
+        }
+        b'\n' => out.push_str("\\n"),
+        b'\r' => out.push_str("\\r"),
+        b'\t' => out.push_str("\\t"),
+        _ if b >= 0x20 => out.push(b as char),
+        _ => {
+            out.push_str("\\u00");
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+    }
+}
+
+fn append_escaped_text(out: &mut String, text: &str) {
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    let escaped = |b| b < 0x20 || matches!(b, b'\\' | b'"');
+    let first = first_matching_block(bytes, escaped);
+    let rest = &bytes[first..];
+    // Consecutive escapes are common in control-heavy byte strings. A direct
+    // ASCII loop avoids slicing and copying the intervening tiny spans.
+    if matches!(rest, [a, b, ..] if escaped(*a) && escaped(*b)) && rest.is_ascii() {
+        out.push_str(&text[..first]);
+        for &b in rest {
+            append_ascii_byte(out, b);
+        }
+        return;
+    }
+    for (i, &byte) in bytes.iter().enumerate().skip(first) {
+        if !escaped(byte) {
+            continue;
+        }
+        // An escaped byte is ASCII, so both ends are UTF-8 boundaries.
+        out.push_str(&text[start..i]);
+        append_ascii_byte(out, byte);
+        start = i + 1;
+    }
+    out.push_str(&text[start..]);
+}
+
+fn append_string_with_quote(out: &mut String, s: &str) {
+    if need_double_quotes(s.as_bytes()) {
+        append_json_str(out, s);
+    } else {
+        out.push_str(s);
+    }
+}
+
+fn append_byte_string_with_quote(out: &mut String, s: &[u8]) {
     if !need_double_quotes(s) {
-        safe_add_bytes(out, s);
+        safe_add_bytes::<false>(out, s);
         return;
     }
     out.push('"');
-    safe_add_bytes(out, s);
+    safe_add_bytes::<true>(out, s);
     out.push('"');
 }
 
@@ -319,7 +395,7 @@ fn append_value(out: &mut String, v: &Value) {
     match v {
         Value::Str(s) => {
             add_element_separator(out);
-            append_string_with_quote(out, s.as_bytes());
+            append_string_with_quote(out, s);
         }
         Value::I64(x) => {
             add_element_separator(out);
@@ -340,24 +416,19 @@ fn append_value(out: &mut String, v: &Value) {
         }
         Value::Duration(ns) => {
             add_element_separator(out);
-            append_string_with_quote(
-                out,
-                tidb_config_configtypes::Duration(*ns)
-                    .to_string()
-                    .as_bytes(),
-            );
+            append_string_with_quote(out, &tidb_config_configtypes::Duration(*ns).to_string());
         }
         Value::Binary(bytes) => {
             add_element_separator(out);
-            append_string_with_quote(out, base64_std(bytes).as_bytes());
+            append_string_with_quote(out, &base64_std(bytes));
         }
         Value::ByteString(bytes) => {
             add_element_separator(out);
-            append_string_with_quote(out, bytes);
+            append_byte_string_with_quote(out, bytes);
         }
         Value::Reflect(json) => {
             add_element_separator(out);
-            append_string_with_quote(out, json.as_bytes());
+            append_string_with_quote(out, json);
         }
         Value::Array(items) => {
             add_element_separator(out);
@@ -366,7 +437,7 @@ fn append_value(out: &mut String, v: &Value) {
                 append_value(&mut inner, item);
             }
             inner.push(']');
-            append_string_with_quote(out, inner.as_bytes());
+            append_string_with_quote(out, &inner);
         }
         Value::Object(fields) => {
             add_element_separator(out);
@@ -376,12 +447,12 @@ fn append_value(out: &mut String, v: &Value) {
                 append_value(&mut inner, &f.value);
             }
             inner.push('}');
-            append_string_with_quote(out, inner.as_bytes());
+            append_string_with_quote(out, &inner);
         }
         Value::Error { basic, .. } => {
             // Only reachable through add_field, which handles the pair.
             add_element_separator(out);
-            append_string_with_quote(out, basic.as_bytes());
+            append_string_with_quote(out, basic);
         }
     }
 }
@@ -389,7 +460,7 @@ fn append_value(out: &mut String, v: &Value) {
 // Go `addKey`.
 fn add_key(out: &mut String, key: &str) {
     add_element_separator(out);
-    append_string_with_quote(out, key.as_bytes());
+    append_string_with_quote(out, key);
     out.push('=');
 }
 
@@ -410,7 +481,7 @@ fn add_field(out: &mut String, f: &Field, disable_error_verbose: bool) {
         begin_quote_field(out);
         add_key(out, &f.key);
         add_element_separator(out);
-        append_string_with_quote(out, basic.as_bytes());
+        append_string_with_quote(out, basic);
         end_quote_field(out);
         if disable_error_verbose {
             return;
@@ -420,7 +491,7 @@ fn add_field(out: &mut String, f: &Field, disable_error_verbose: bool) {
                 begin_quote_field(out);
                 add_key(out, &format!("{}Verbose", f.key));
                 add_element_separator(out);
-                append_string_with_quote(out, verbose.as_bytes());
+                append_string_with_quote(out, verbose);
                 end_quote_field(out);
             }
         }
@@ -506,11 +577,11 @@ impl TextEncoder {
     }
 
     fn encode_text_entry(&self, ent: &Entry, fields: &[Field]) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(ent.message.len() + 32);
         if !self.disable_timestamp {
             begin_quote_field(&mut out);
             add_element_separator(&mut out);
-            out.push_str(&format_time(&ent.time));
+            append_time(&mut out, &ent.time);
             end_quote_field(&mut out);
         }
         {
@@ -522,7 +593,7 @@ impl TextEncoder {
         if !ent.logger_name.is_empty() {
             begin_quote_field(&mut out);
             add_element_separator(&mut out);
-            append_string_with_quote(&mut out, ent.logger_name.as_bytes());
+            append_string_with_quote(&mut out, &ent.logger_name);
             end_quote_field(&mut out);
         }
         if let Some((file, line)) = &ent.caller {
@@ -534,7 +605,7 @@ impl TextEncoder {
         if !ent.message.is_empty() {
             begin_quote_field(&mut out);
             add_element_separator(&mut out);
-            append_string_with_quote(&mut out, ent.message.as_bytes());
+            append_string_with_quote(&mut out, &ent.message);
             end_quote_field(&mut out);
         }
         for field in &self.context {
@@ -547,7 +618,7 @@ impl TextEncoder {
             begin_quote_field(&mut out);
             add_key(&mut out, "stack");
             add_element_separator(&mut out);
-            append_string_with_quote(&mut out, ent.stack.as_bytes());
+            append_string_with_quote(&mut out, &ent.stack);
             end_quote_field(&mut out);
         }
         out.push('\n');
@@ -555,56 +626,35 @@ impl TextEncoder {
     }
 
     fn encode_json_entry(&self, ent: &Entry, fields: &[Field]) -> String {
-        let mut out = String::from("{");
+        let mut out = String::with_capacity(ent.message.len() + 64);
+        out.push('{');
         let mut first = true;
-        add_json_field(
-            &mut out,
-            &mut first,
-            "level",
-            &Value::Str(ent.level.capital().to_owned()),
-        );
+        add_json_string_field(&mut out, &mut first, "level", ent.level.capital());
         if !self.disable_timestamp {
-            add_json_field(
-                &mut out,
-                &mut first,
-                "time",
-                &Value::Str(format_time(&ent.time)),
-            );
+            add_json_field_key(&mut out, &mut first, "time");
+            out.push('"');
+            append_time(&mut out, &ent.time);
+            out.push('"');
         }
         if !ent.logger_name.is_empty() {
-            add_json_field(
-                &mut out,
-                &mut first,
-                "name",
-                &Value::Str(ent.logger_name.clone()),
-            );
+            add_json_string_field(&mut out, &mut first, "name", &ent.logger_name);
         }
         if let Some((file, line)) = &ent.caller {
-            add_json_field(
+            add_json_string_field(
                 &mut out,
                 &mut first,
                 "caller",
-                &Value::Str(get_caller_string(file, *line)),
+                &get_caller_string(file, *line),
             );
         }
         if !ent.message.is_empty() {
-            add_json_field(
-                &mut out,
-                &mut first,
-                "message",
-                &Value::Str(ent.message.clone()),
-            );
+            add_json_string_field(&mut out, &mut first, "message", &ent.message);
         }
         for field in self.context.iter().chain(fields) {
             add_json_log_field(&mut out, &mut first, field);
         }
         if !ent.stack.is_empty() {
-            add_json_field(
-                &mut out,
-                &mut first,
-                "stack",
-                &Value::Str(ent.stack.clone()),
-            );
+            add_json_string_field(&mut out, &mut first, "stack", &ent.stack);
         }
         out.push_str("}\n");
         out
@@ -613,15 +663,10 @@ impl TextEncoder {
 
 fn add_json_log_field(out: &mut String, first: &mut bool, field: &Field) {
     if let Value::Error { basic, verbose } = &field.value {
-        add_json_field(out, first, &field.key, &Value::Str(basic.clone()));
+        add_json_string_field(out, first, &field.key, basic);
         if let Some(verbose) = verbose {
             if verbose != basic {
-                add_json_field(
-                    out,
-                    first,
-                    &format!("{}Verbose", field.key),
-                    &Value::Str(verbose.clone()),
-                );
+                add_json_string_field(out, first, &format!("{}Verbose", field.key), verbose);
             }
         }
         return;
@@ -630,24 +675,39 @@ fn add_json_log_field(out: &mut String, first: &mut bool, field: &Field) {
 }
 
 fn add_json_field(out: &mut String, first: &mut bool, key: &str, value: &Value) {
+    add_json_field_key(out, first, key);
+    append_json_value(out, value);
+}
+
+fn add_json_string_field(out: &mut String, first: &mut bool, key: &str, value: &str) {
+    add_json_field_key(out, first, key);
+    append_json_str(out, value);
+}
+
+fn add_json_field_key(out: &mut String, first: &mut bool, key: &str) {
     if !*first {
         out.push(',');
     }
     *first = false;
-    append_json_string(out, key.as_bytes());
+    append_json_str(out, key);
     out.push(':');
-    append_json_value(out, value);
 }
 
-fn append_json_string(out: &mut String, value: &[u8]) {
+fn append_json_str(out: &mut String, value: &str) {
     out.push('"');
-    safe_add_bytes(out, value);
+    append_escaped_text(out, value);
+    out.push('"');
+}
+
+fn append_json_byte_string(out: &mut String, value: &[u8]) {
+    out.push('"');
+    safe_add_bytes::<true>(out, value);
     out.push('"');
 }
 
 fn append_json_value(out: &mut String, value: &Value) {
     match value {
-        Value::Str(value) => append_json_string(out, value.as_bytes()),
+        Value::Str(value) => append_json_str(out, value),
         Value::I64(value) => {
             let _ = write!(out, "{value}");
         }
@@ -669,16 +729,13 @@ fn append_json_value(out: &mut String, value: &Value) {
             let _ = write!(out, "{value}");
         }
         Value::Complex { real, imag } => {
-            append_json_string(out, format!("{real}+{imag}i").as_bytes());
+            append_json_str(out, &format!("{real}+{imag}i"));
         }
-        Value::Duration(value) => append_json_string(
-            out,
-            tidb_config_configtypes::Duration(*value)
-                .to_string()
-                .as_bytes(),
-        ),
-        Value::Binary(value) => append_json_string(out, base64_std(value).as_bytes()),
-        Value::ByteString(value) => append_json_string(out, value),
+        Value::Duration(value) => {
+            append_json_str(out, &tidb_config_configtypes::Duration(*value).to_string())
+        }
+        Value::Binary(value) => append_json_str(out, &base64_std(value)),
+        Value::ByteString(value) => append_json_byte_string(out, value),
         Value::Reflect(value) => out.push_str(value),
         Value::Array(values) => {
             out.push('[');
@@ -698,7 +755,7 @@ fn append_json_value(out: &mut String, value: &Value) {
             }
             out.push('}');
         }
-        Value::Error { basic, .. } => append_json_string(out, basic.as_bytes()),
+        Value::Error { basic, .. } => append_json_str(out, basic),
     }
 }
 
@@ -923,8 +980,20 @@ mod tests {
         // Invalid-UTF-8 bytes render as literal \ufffd escapes, one per
         // invalid byte, and don't trigger quoting (Go checks raw bytes).
         let mut s = String::new();
-        append_string_with_quote(&mut s, &[0xed, 0xa0, 0x80, 0x80]);
+        append_byte_string_with_quote(&mut s, &[0xed, 0xa0, 0x80, 0x80]);
         assert_eq!(s, r"\ufffd\ufffd\ufffd\ufffd");
+    }
+
+    #[test]
+    fn byte_field_distinguishes_invalid_bytes_from_the_replacement_character() {
+        let mut bytes = "中".repeat(5).into_bytes();
+        bytes.extend_from_slice(b"\xef\xbf\xbd\xe2\x82\n\"\\");
+        let mut encoded = String::new();
+        append_byte_string_with_quote(&mut encoded, &bytes);
+        assert_eq!(encoded, r#""中中中中中�\ufffd\ufffd\n\"\\""#);
+        encoded.clear();
+        append_json_byte_string(&mut encoded, &bytes);
+        assert_eq!(encoded, r#""中中中中中�\ufffd\ufffd\n\"\\""#);
     }
 
     // Go TestTimeEncoder goldens.
@@ -939,6 +1008,17 @@ mod tests {
         assert_eq!(format_time(&utc), "2019/01/11 07:45:41.165 +00:00");
     }
 
+    #[test]
+    fn timestamp_matches_go_extended_years_and_offsets_under_a_minute() {
+        let zone = FixedOffset::west_opt(59).unwrap();
+        for (year, expected) in [
+            (-1, "-0001/02/03 04:05:06.000 +00:00"),
+            (10_000, "10000/02/03 04:05:06.000 +00:00"),
+        ] {
+            let stamp = zone.with_ymd_and_hms(year, 2, 3, 4, 5, 6).unwrap();
+            assert_eq!(format_time(&stamp), expected);
+        }
+    }
     // Go TestZapCaller goldens.
     #[test]
     fn test_zap_caller() {

@@ -20,13 +20,41 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{FieldType, FieldTypeCode};
-use tidb_goruntime::go_runtime::{go_64_slice_decode_capacity, GoSharedSlice, GoSliceElementLayout};
-use tidb_goruntime::GoString;
+use tidb_goruntime::go_runtime::{GoSharedSlice, GoSliceElementLayout};
+use tidb_goruntime::{append_go_json_string, GoString};
 
 impl FieldType {
     /// Serializes the source JSON field names and values.
     pub fn to_json(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(&JsonFieldType::from(self))
+        use std::fmt::Write;
+
+        let mut json = String::with_capacity(128);
+        write!(
+            json,
+            r#"{{"Tp":{},"Flag":{},"Flen":{},"Decimal":{},"Charset":"#,
+            self.array_element_code().mysql_type(),
+            self.flags,
+            self.flen,
+            self.decimal,
+        )
+        .unwrap();
+        append_go_json_string(&mut json, self.charset_name().as_bytes());
+        json.push_str(r#","Collate":"#);
+        append_go_json_string(&mut json, self.collation_name().as_bytes());
+        json.push_str(r#","Elems":"#);
+        append_json_slice(&mut json, &self.elems, |out, elem| {
+            append_go_json_string(out, elem.as_bytes());
+        });
+        json.push_str(r#","ElemsIsBinaryLit":"#);
+        append_json_slice(&mut json, &self.elems_is_binary_literal, |out, flag| {
+            out.push_str(if *flag { "true" } else { "false" });
+        });
+        json.push_str(if self.array {
+            r#","Array":true}"#
+        } else {
+            r#","Array":false}"#
+        });
+        Ok(json.into_bytes())
     }
 
     /// Deserializes the source JSON representation.
@@ -42,6 +70,27 @@ impl FieldType {
         *self = decoded;
         Ok(())
     }
+}
+
+fn append_json_slice<T>(
+    output: &mut String,
+    values: &GoSharedSlice<T>,
+    mut append: impl FnMut(&mut String, &T),
+) {
+    if !values.is_allocated() {
+        output.push_str("null");
+        return;
+    }
+    output.push('[');
+    values.with_visible(|values| {
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 {
+                output.push(',');
+            }
+            append(output, value);
+        }
+    });
+    output.push(']');
 }
 
 #[derive(Default, Serialize)]
@@ -67,23 +116,9 @@ struct JsonFieldType {
     Array: bool,
 }
 
-fn go_json_ascii_tag_matches(incoming: &str, tag: &str) -> bool {
-    if incoming == tag {
-        return true;
-    }
-    // Every jsonFieldType member name is ASCII. Go bytes.EqualFold has only
-    // two non-ASCII SimpleFold classes that can equal an ASCII rune: long-s
-    // with S/s and Kelvin sign with K/k.
-    incoming.chars().zip(tag.bytes()).all(|(left, right)| {
-        let left = match left {
-            'a'..='z' => left.to_ascii_uppercase(),
-            '\u{017f}' => 'S',
-            '\u{212a}' => 'K',
-            other => other,
-        };
-        left == (right as char).to_ascii_uppercase()
-    }) && incoming.chars().count() == tag.len()
-}
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct FieldName<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
 struct SharedSliceSeed<'a, T> {
     destination: &'a mut GoSharedSlice<T>,
@@ -106,20 +141,8 @@ where
             *self.destination = GoSharedSlice::default();
             return Ok(());
         };
-        let decoded_len = values.len();
-        for (index, value) in values.into_iter().enumerate() {
-            let capacity = go_64_slice_decode_capacity(
-                self.destination.capacity(),
-                index + 1,
-                self.element_size,
-                self.layout,
-            );
-            self.destination.prepare_decode_slot(index, capacity);
-            if let Some(value) = value {
-                self.destination.set_decode_slot(index, value);
-            }
-        }
-        self.destination.finish_decode(decoded_len);
+        self.destination
+            .merge_decoded_slots(values, self.element_size, self.layout);
         Ok(())
     }
 }
@@ -145,44 +168,50 @@ impl<'de> Deserialize<'de> for JsonFieldType {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut value = JsonFieldType::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if go_json_ascii_tag_matches(&key, "Tp") {
+                while let Some(FieldName(key)) = map.next_key::<FieldName<'_>>()? {
+                    // Every tag is ASCII. Only non-ASCII input needs Unicode SimpleFold.
+                    let ascii = key.is_ascii();
+                    let matches = |tag: &str| {
+                        key.eq_ignore_ascii_case(tag)
+                            || (!ascii && key.len() > tag.len() && tidb_mysql::equal_fold(&key, tag))
+                    };
+                    if matches("Tp") {
                         if let Some(next) = map.next_value::<Option<u8>>()? {
                             value.Tp = next;
                         }
-                    } else if go_json_ascii_tag_matches(&key, "Flag") {
+                    } else if matches("Flag") {
                         if let Some(next) = map.next_value::<Option<u64>>()? {
                             value.Flag = next;
                         }
-                    } else if go_json_ascii_tag_matches(&key, "Flen") {
+                    } else if matches("Flen") {
                         if let Some(next) = map.next_value::<Option<i64>>()? {
                             value.Flen = next;
                         }
-                    } else if go_json_ascii_tag_matches(&key, "Decimal") {
+                    } else if matches("Decimal") {
                         if let Some(next) = map.next_value::<Option<i64>>()? {
                             value.Decimal = next;
                         }
-                    } else if go_json_ascii_tag_matches(&key, "Charset") {
+                    } else if matches("Charset") {
                         if let Some(next) = map.next_value::<Option<GoString>>()? {
                             value.Charset = next;
                         }
-                    } else if go_json_ascii_tag_matches(&key, "Collate") {
+                    } else if matches("Collate") {
                         if let Some(next) = map.next_value::<Option<GoString>>()? {
                             value.Collate = next;
                         }
-                    } else if go_json_ascii_tag_matches(&key, "Elems") {
+                    } else if matches("Elems") {
                         map.next_value_seed(SharedSliceSeed {
                             destination: &mut value.Elems,
                             element_size: 16,
                             layout: GoSliceElementLayout::PointerBearing,
                         })?;
-                    } else if go_json_ascii_tag_matches(&key, "ElemsIsBinaryLit") {
+                    } else if matches("ElemsIsBinaryLit") {
                         map.next_value_seed(SharedSliceSeed {
                             destination: &mut value.ElemsIsBinaryLit,
                             element_size: 1,
                             layout: GoSliceElementLayout::NoPointers,
                         })?;
-                    } else if go_json_ascii_tag_matches(&key, "Array") {
+                    } else if matches("Array") {
                         if let Some(next) = map.next_value::<Option<bool>>()? {
                             value.Array = next;
                         }
@@ -237,9 +266,9 @@ impl From<JsonFieldType> for FieldType {
         result.flags = field.Flag;
         result.flen = field.Flen;
         result.decimal = field.Decimal;
-        result.charset_name = field.Charset.to_utf8_lossy_go().into();
-        result.collation_name = field.Collate.to_utf8_lossy_go().into();
-        result.collation = tidb_charset::charset::exact_new_collation(&result.collation_name).unwrap_or(tidb_charset::Collation::Utf8Mb4Bin);
+        // These two values came from deserialized JSON strings.
+        result.set_charset_name(field.Charset.as_utf8().expect("JSON charset must be UTF-8"));
+        result.set_collation_name(field.Collate.as_utf8().expect("JSON collation must be UTF-8"));
         result.elems = field.Elems;
         result.elems_is_binary_literal = field.ElemsIsBinaryLit;
         result.array = field.Array;
@@ -268,6 +297,19 @@ mod tests {
         field_type.set_elems(None::<Vec<GoString>>);
         assert!(!field_type.elems().is_allocated());
         assert!(field_type.elems().is_empty());
+    }
+
+    #[test]
+    fn escaped_keys_follow_go_unicode_folding_and_duplicate_order() {
+        let field = FieldType::from_json(br#"{
+            "Elems":["old"],
+            "eLeM\u017f":[null,"new"],
+            "Elems\u0130sBinaryLit":"unknown field",
+            "El\u0065msIsBinaryLit":[false,true],
+            "ElemsExtra":42
+        }"#).unwrap();
+        assert_eq!(field.elems.snapshot(), ["old", "new"]);
+        assert_eq!(field.elems_is_binary_literal.snapshot(), [false, true]);
     }
 
     #[test]
@@ -477,6 +519,31 @@ mod tests {
         let decoded = FieldType::from_json(&json).unwrap();
         assert_eq!(decoded.elem(0).as_bytes(), "��".as_bytes());
         assert_ne!(decoded.elem(0).as_bytes(), invalid.as_bytes());
+    }
+
+    #[test]
+    fn direct_json_and_nested_serde_preserve_the_same_field_bytes() {
+        let mut field = FieldType::parser(FieldTypeCode::Set)
+            .with_charset_name("a<&")
+            .with_collation_name("BINARY")
+            .with_raw_flags(u64::MAX)
+            .with_array(true);
+        let mut check = |members| {
+            field.set_elems(members);
+            if !field.elems.is_empty() {
+                field.set_elem_with_binary_literal(0, field.elem(0), true);
+            }
+            let mut expected = vec![b'['];
+            expected.extend(field.to_json().unwrap());
+            expected.push(b']');
+            assert_eq!(serde_json::to_vec(&[&field]).unwrap(), expected);
+        };
+        check(None);
+        check(Some(Vec::new()));
+        check(Some(vec![
+            GoString::from_bytes(vec![0xe2, 0x82, b'&']),
+            GoString::from("quote\"\n\u{2028}"),
+        ]));
     }
 
     #[test]

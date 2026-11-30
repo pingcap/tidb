@@ -26,7 +26,7 @@ use crate::{generate_qb_name, HintWarning, NodeType, QBHintHandler};
 /// order. The representation is intentionally opaque outside this package.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HintsSet {
-    table_hints: Vec<Vec<Hint>>,
+    table_hints: Vec<tidb_ast::HintList>,
     index_hints: Vec<Vec<IndexHint>>,
 }
 
@@ -83,7 +83,7 @@ struct HintProcessor {
 }
 
 impl HintProcessor {
-    fn visit_table_hints(&mut self, target: &mut Vec<Hint>) {
+    fn visit_table_hints(&mut self, target: &mut tidb_ast::HintList) {
         if self.bind_hint_to_ast {
             *target = self
                 .hints
@@ -174,21 +174,17 @@ pub fn bind_hint(statement: &mut Stmt, hints: &HintsSet) {
 /// Go `ExtractTableHintsFromStmtNode`.
 pub fn extract_table_hints_from_stmt_node(statement: &Stmt) -> (Vec<Hint>, Vec<HintWarning>) {
     let mut warnings = Vec::new();
-    let hints = extract_stmt_hints(statement, Some(&mut warnings));
-    (hints, warnings)
-}
-
-fn extract_stmt_hints(statement: &Stmt, warnings: Option<&mut Vec<HintWarning>>) -> Vec<Hint> {
-    match statement {
+    let hints = match statement {
         Stmt::Query(query) => extract_query_hints(query),
-        Stmt::Dml(dml) => extract_dml_hints(dml, warnings),
+        Stmt::Dml(dml) => extract_dml_hints(dml, &mut warnings),
         _ => Vec::new(),
-    }
+    };
+    (hints, warnings)
 }
 
 fn extract_query_hints(query: &QueryStmt) -> Vec<Hint> {
     match query {
-        QueryStmt::Select(select) => select.hints.clone(),
+        QueryStmt::Select(select) => select.hints.to_vec(),
         QueryStmt::SetOpr(set_operation) => extract_set_operation_hints(set_operation),
     }
 }
@@ -197,7 +193,7 @@ fn extract_set_operation_hints(set_operation: &SetOprStmt) -> Vec<Hint> {
     let mut result = Vec::new();
     for term in &set_operation.terms {
         match &term.body {
-            SetOprTermBody::Select(select) => result.extend(select.hints.clone()),
+            SetOprTermBody::Select(select) => result.extend(select.hints.to_vec()),
             SetOprTermBody::Nested(nested) => {
                 result.extend(extract_set_operation_hints(nested));
             }
@@ -206,15 +202,12 @@ fn extract_set_operation_hints(set_operation: &SetOprStmt) -> Vec<Hint> {
     result
 }
 
-fn extract_dml_hints(
-    statement: &DmlStmt,
-    mut warnings: Option<&mut Vec<HintWarning>>,
-) -> Vec<Hint> {
+fn extract_dml_hints(statement: &DmlStmt, warnings: &mut Vec<HintWarning>) -> Vec<Hint> {
     match statement {
-        DmlStmt::Update(update) => update.hints.clone(),
-        DmlStmt::Delete(delete) => delete.hints.clone(),
+        DmlStmt::Update(update) => update.hints.to_vec(),
+        DmlStmt::Delete(delete) => delete.hints.to_vec(),
         DmlStmt::Insert(insert) => {
-            let mut result = insert.hints.clone();
+            let mut result = insert.hints.to_vec();
             let source_hints = insert
                 .source
                 .as_deref()
@@ -229,13 +222,11 @@ fn extract_dml_hints(
                     .iter()
                     .find(|hint| hint.lower_name() == outer.lower_name())
                 {
-                    if let Some(warnings) = warnings.as_mut() {
-                        warnings.push(HintWarning::err_warn_conflicting_hint(format!(
-                            "{}(`{}`)",
-                            inner.written_name(),
-                            hint_scalar_value(inner)
-                        )));
-                    }
+                    warnings.push(HintWarning::err_warn_conflicting_hint(format!(
+                        "{}(`{}`)",
+                        inner.written_name(),
+                        hint_scalar_value(inner)
+                    )));
                 }
             }
             result.extend(source_hints.into_iter().filter(is_stmt_hint));
@@ -257,10 +248,87 @@ fn hint_scalar_value(hint: &Hint) -> String {
 }
 
 /// Go `ContainTableHintInStmtNode`.
+#[inline]
 pub fn contain_table_hint_in_stmt_node(statement: &Stmt, hint_name: &str) -> bool {
-    extract_stmt_hints(statement, None)
-        .iter()
-        .any(|hint| hint.lower_name() == hint_name)
+    if hint_name
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_uppercase)
+    {
+        return false;
+    }
+    let contains = |hints: &[Hint]| {
+        hints
+            .iter()
+            .any(|hint| matches_lower_name(hint.written_name(), hint_name))
+    };
+    let query_contains = |query: &QueryStmt| match query {
+        QueryStmt::Select(select) => contains(&select.hints),
+        QueryStmt::SetOpr(set) => set.terms.iter().any(|term| match &term.body {
+            SetOprTermBody::Select(select) => contains(&select.hints),
+            // Go sees a nested SetOprSelectList here. Only statement nodes
+            // participate in ContainTableHintInStmtNode.
+            SetOprTermBody::Nested(_) => false,
+        }),
+    };
+    match statement {
+        Stmt::Query(query) => query_contains(query),
+        Stmt::Dml(dml) => match &**dml {
+            DmlStmt::Update(update) => contains(&update.hints),
+            DmlStmt::Delete(delete) => contains(&delete.hints),
+            DmlStmt::Insert(insert) => {
+                contains(&insert.hints) || insert.source.as_deref().is_some_and(query_contains)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Go compares HintName.L to the search key exactly. Fold only the written
+// name, keeping Go's simple Unicode mappings for non-ASCII spellings.
+#[inline]
+fn matches_lower_name(written: &str, key: &str) -> bool {
+    let (Some((&first, rest)), Some((&expected, key_rest))) =
+        (written.as_bytes().split_first(), key.as_bytes().split_first())
+    else {
+        return written.is_empty() && key.is_empty();
+    };
+    if !first.is_ascii() {
+        return matches_unicode_suffix(written, key);
+    }
+    if first.to_ascii_lowercase() != expected {
+        return false;
+    }
+    if let Some(&last) = rest.last() {
+        if last.is_ascii() && Some(last.to_ascii_lowercase()) != key_rest.last().copied() {
+            return false;
+        }
+    }
+    for (i, (&a, &b)) in rest.iter().zip(key_rest).enumerate() {
+        if !a.is_ascii() {
+            return matches_unicode_suffix(&written[i + 1..], &key[i + 1..]);
+        }
+        if a.to_ascii_lowercase() != b {
+            return false;
+        }
+    }
+    written.len() == key.len()
+}
+
+fn matches_unicode_suffix(written: &str, key: &str) -> bool {
+    let mut expected = key.chars();
+    for c in written.chars() {
+        // The four-byte range includes TiDB's carriers for arbitrary Go bytes.
+        // Let the shared mapper decode consecutive carriers together.
+        if c.len_utf8() == 4 {
+            return tidb_mysql::to_lowercase_cow(written) == key;
+        }
+        if expected.next() != Some(tidb_mysql::simple_case_char::<false>(c)) {
+            return false;
+        }
+    }
+    expected.next().is_none()
 }
 
 /// Go `RestoreIndexHint`.
@@ -337,7 +405,7 @@ pub fn parse_hints_set(
                 normalized.push(hint);
                 continue;
             }
-            let offset = query_blocks.get_hint_offset(hint_qb_name(&hint), current_offset);
+            let offset = query_blocks.get_hint_offset(hint.target_qb_name(), current_offset);
             let table_refs = crate::query_block::hint_tables(&hint);
             if offset < 0 || !query_blocks.check_table_qb_name(&table_refs) {
                 return Err(format!(
@@ -356,7 +424,7 @@ pub fn parse_hints_set(
             });
             normalized.push(hint);
         }
-        *block_hints = normalized;
+        *block_hints = normalized.into();
     }
     Ok((
         hints,
@@ -397,22 +465,6 @@ fn is_hint_parse_warning(message: &str) -> bool {
                 | "Cannot use hexadecimal literal"
                 | "integer value is out of range"
         )
-}
-
-fn hint_qb_name(hint: &Hint) -> Option<&str> {
-    match &hint.kind {
-        HintKind::Nullary { qb_name }
-        | HintKind::Tables { qb_name, .. }
-        | HintKind::Leading { qb_name, .. }
-        | HintKind::Index { qb_name, .. }
-        | HintKind::Bool { qb_name, .. }
-        | HintKind::Name { qb_name, .. }
-        | HintKind::Keyword { qb_name, .. }
-        | HintKind::MemoryQuota { qb_name, .. }
-        | HintKind::Number { qb_name, .. }
-        | HintKind::ReadFromStorage { qb_name, .. } => qb_name.as_deref(),
-        HintKind::SetVar { .. } | HintKind::TimeRange { .. } | HintKind::QbName { .. } => None,
-    }
 }
 
 fn set_hint_qb_name(hint: &mut Hint, value: String) {
@@ -589,6 +641,58 @@ pub fn restore_optimizer_hints(hints: &[Hint]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hint_name_comparison_agrees_with_go_lowercase() {
+        let parts = [
+            "", "AS", "i", "İ", "ı", "ſ", "K", "Σ", "𐐀", "😀", "\u{10ff80}", "\u{10ffc3}\u{10ffa9}",
+        ];
+        for prefix in parts {
+            for suffix in parts {
+                let written = format!("{prefix}{suffix}");
+                let lower = tidb_mysql::to_lowercase(&written);
+                let longer = format!("{lower}a");
+                for key in [lower.as_str(), written.as_str(), longer.as_str(), prefix, suffix] {
+                    assert_eq!(
+                        matches_lower_name(&written, key),
+                        lower == key,
+                        "{written:?} {key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hint_membership_follows_go_statement_scopes() {
+        for (sql, target, expected) in [
+            (
+                "insert into t select /*+ HASH_JOIN(t) */ 1",
+                "hash_join",
+                true,
+            ),
+            (
+                "select 1 union all (select /*+ HASH_JOIN(t) */ 2 union all select 3)",
+                "hash_join",
+                false,
+            ),
+            (
+                "select * from (select /*+ HASH_JOIN(t) */ 1) a",
+                "hash_join",
+                false,
+            ),
+            ("select /*+ HAſH_JOIN(t) */ 1", "hash_join", false),
+            ("select /*+ HAſH_JOIN(t) */ 1", "haſh_join", true),
+            ("select /*+ Hash_Join(t) */ 1", "Hash_Join", false),
+        ] {
+            let stmt = tidb_parser::parse(sql).unwrap();
+            assert_eq!(
+                contain_table_hint_in_stmt_node(&stmt, target),
+                expected,
+                "{sql}, {target}"
+            );
+        }
+    }
 
     fn read_from_storage(groups: &[(&str, &[&str])]) -> Hint {
         Hint {

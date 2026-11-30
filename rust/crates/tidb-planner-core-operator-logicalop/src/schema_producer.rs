@@ -68,17 +68,8 @@ pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> Vec<bool> {
         let Some(Expression::ScalarFunction(_)) = column.virtual_expr.as_deref() else {
             continue;
         };
-        let virtual_expr = column.virtual_expr.as_deref();
-        let ret_type = column.ret_type.clone();
         for (j, other) in schema.columns.iter().enumerate() {
-            if used[j] || j == i {
-                continue;
-            }
-            let same_expr = match (virtual_expr, other.virtual_expr.as_deref()) {
-                (Some(left), Some(right)) => expressions_equal(left, right),
-                _ => false,
-            };
-            if same_expr && ret_type == other.ret_type {
+            if !used[j] && column.same_virtual_expression(other) {
                 used[j] = true;
             }
         }

@@ -44,7 +44,7 @@ use tidb_tablecodec::table_key::decode_row_key;
 use tidb_tablecodec::table_key::decode_record_key;
 use tidb_tablecodec::table_key::encode_meta_key;
 use tidb_tablecodec::table_key::decode_key_head;
-use tidb_tablecodec::table_key::decode_index_key;
+use tidb_tablecodec::table_key::{decode_index_key, decode_index_key_bytes};
 use tidb_tablecodec::table_key::decode_meta_key;
 use tidb_tablecodec::table_key::decode_index_id;
 use tidb_tablecodec::table_key::cut_row_key_prefix;
@@ -580,6 +580,57 @@ fn test_decode_index_key() {
     value.extend_from_slice(&encoded);
     let decoded = decode_handle_in_index_value(&value).unwrap().unwrap();
     assert!(decoded.equal(&common_handle(encoded)));
+}
+
+#[test]
+fn decode_index_key_preserves_go_string_bytes() {
+    use std::borrow::Cow;
+    use tidb_codec::{encode_compact_bytes, COMPACT_BYTES_FLAG};
+
+    let mut payload = vec![BYTES_FLAG];
+    encode_bytes(&mut payload, &[0, 0xfe]);
+    payload.push(COMPACT_BYTES_FLAG);
+    encode_compact_bytes(&mut payload, &[0xff, 0]);
+    let key = encode_index_seek_key(-3, 7, &payload);
+
+    let (table, index, values) = decode_index_key_bytes(&key).unwrap();
+    assert_eq!((table, index), (-3, 7));
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0].as_ref(), &[0, 0xfe]);
+    assert!(matches!(&values[1], Cow::Borrowed(b) if *b == [0xff, 0]
+        && b.as_ptr() == key[key.len() - 2..].as_ptr()));
+    assert!(decode_index_key(&key).is_err());
+
+    let mut late_invalid = vec![b'a'; 512];
+    late_invalid.push(0xff);
+    let key = encode_index_seek_key(-3, 7, &encode_key(&[Datum::new_bytes_datum(late_invalid)]).unwrap());
+    assert!(decode_index_key(&key).is_err());
+
+    for tail in [
+        &[COMPACT_BYTES_FLAG, 6, 1][..],
+        &[BYTES_FLAG, 1, 0, 0, 0, 0, 0, 0, 0, 247],
+        &[0xff],
+    ] {
+        let key = encode_index_seek_key(-3, 7, tail);
+        assert!(decode_index_key_bytes(&key).is_err());
+        assert!(decode_index_key(&key).is_err());
+    }
+}
+
+#[test]
+fn decode_compact_index_text_across_validation_blocks() {
+    use tidb_codec::{encode_compact_bytes, COMPACT_BYTES_FLAG};
+
+    let mut text = "a".repeat(32 * 1024 - 1);
+    text.push('🚀');
+    text.push_str(&"z".repeat(256 * 1024));
+    let mut value = vec![COMPACT_BYTES_FLAG];
+    encode_compact_bytes(&mut value, text.as_bytes());
+    let key = encode_index_seek_key(-3, 7, &value);
+    assert_eq!(decode_index_key(&key).unwrap().2, [text]);
+
+    *value.last_mut().unwrap() = 0xff;
+    assert!(decode_index_key(&encode_index_seek_key(-3, 7, &value)).is_err());
 }
 
 /// Source: `tablecodec_test.go::TestCutPrefix`.

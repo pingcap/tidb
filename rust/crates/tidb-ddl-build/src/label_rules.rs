@@ -234,11 +234,10 @@ pub fn alter_table_label_rule(
 ) -> Result<Option<LabelRuleWrite>, String> {
     let codec = CodecV1;
     let table_rule_id = ddl_label::new_rule_id(&codec, schema_name, &table.name, "");
-    let old_rule = manager.get_label_rules(std::slice::from_ref(&table_rule_id))?;
-    let Some(rule) = old_rule.get(&table_rule_id) else {
+    let mut old_rule = manager.get_label_rules(std::slice::from_ref(&table_rule_id))?;
+    let Some(mut rule) = old_rule.remove(&table_rule_id) else {
         return Ok(None);
     };
-    let mut rule = rule.clone_rule();
     rule.reset(&codec, schema_name, &table.name, "", ids);
     Ok(Some(LabelRuleWrite::Put(rule)))
 }

@@ -237,10 +237,7 @@ pub fn get_collator_by_id(id: i32) -> Collator {
     if !new_collation_enabled() {
         return Collator::DerivedBinary;
     }
-    let collation = charset_collation_by_id(id)
-        .ok()
-        .and_then(|row| Collation::from_name(&row.name))
-        .unwrap_or(Collation::Utf8Mb4Bin);
+    let collation = implemented_collation(id).unwrap_or(Collation::DEFAULT);
     Collator::New(collation)
 }
 
@@ -259,7 +256,7 @@ pub fn collation_name_to_id(name: &str) -> i32 {
 /// Checks both registry existence and new-collation implementation support.
 pub fn get_supported_collation_by_name(name: &str) -> Result<CollationInfo, CollationError> {
     let row = charset_collation_by_name(name)?;
-    if new_collation_enabled() && Collation::from_name(&row.name).is_none() {
+    if new_collation_enabled() && implemented_collation(row.id).is_none() {
         return Err(CollationError::UnsupportedCollation(
             name.chars().take(64).collect(),
         ));
@@ -274,34 +271,44 @@ pub fn substitute_missing_collation_to_default(name: &str) -> String {
         .unwrap_or_else(|_| Collation::DEFAULT.name().to_owned())
 }
 
+// Go's newCollatorIDMap is built from the implementation IDs at startup.
+// Mutating the parser's name registry does not change those implementations.
+const IMPLEMENTED_COLLATIONS: [Collation; 16] = [
+    Collation::Binary,
+    Collation::AsciiBin,
+    Collation::Latin1Bin,
+    Collation::Utf8Bin,
+    Collation::Utf8GeneralCi,
+    Collation::Utf8UnicodeCi,
+    Collation::Utf8Mb4Bin,
+    Collation::Utf8Mb4GeneralCi,
+    Collation::Utf8Mb4UnicodeCi,
+    Collation::Utf8Mb40900AiCi,
+    Collation::Utf8Mb40900Bin,
+    Collation::Utf8Mb4ZhPinyinTiDbAsCs,
+    Collation::GbkBin,
+    Collation::GbkChineseCi,
+    Collation::Gb18030Bin,
+    Collation::Gb18030ChineseCi,
+];
+
+fn implemented_collation(id: i32) -> Option<Collation> {
+    IMPLEMENTED_COLLATIONS.into_iter().find(|c| c.id() == id)
+}
+
 /// Returns the collations exposed by the active mode.
 pub fn supported_collations() -> Vec<CollationInfo> {
     if !new_collation_enabled() {
         return charset_supported_collations();
     }
-    let mut rows: Vec<_> = [
-        Collation::Binary,
-        Collation::AsciiBin,
-        Collation::Latin1Bin,
-        Collation::Utf8Bin,
-        Collation::Utf8GeneralCi,
-        Collation::Utf8UnicodeCi,
-        Collation::Utf8Mb4Bin,
-        Collation::Utf8Mb4GeneralCi,
-        Collation::Utf8Mb4UnicodeCi,
-        Collation::Utf8Mb40900AiCi,
-        Collation::Utf8Mb40900Bin,
-        Collation::GbkBin,
-        Collation::GbkChineseCi,
-        Collation::Gb18030Bin,
-        Collation::Gb18030ChineseCi,
-    ]
-    .into_iter()
-    .map(|collation| {
-        charset_collation_by_name(collation.name())
-            .expect("implemented collation must exist in parser registry")
-    })
-    .collect();
+    let mut rows: Vec<_> = IMPLEMENTED_COLLATIONS
+        .into_iter()
+        .filter(|&c| c != Collation::Utf8Mb4ZhPinyinTiDbAsCs)
+        .map(|collation| {
+            charset_collation_by_name(collation.name())
+                .expect("implemented collation must exist in parser registry")
+        })
+        .collect();
     rows.sort_by(|left, right| left.name.cmp(&right.name));
     rows
 }

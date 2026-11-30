@@ -135,7 +135,7 @@ impl JobColumnPosition {
             ColumnPosition::After(name) => Self {
                 tp: Self::AFTER,
                 relative_column: Some(Box::new(ColumnName {
-                    name: CiString::new(name.clone()),
+                    name: CiString::from(name.as_str()),
                     ..ColumnName::default()
                 })),
             },

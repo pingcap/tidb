@@ -75,6 +75,21 @@ fn key_has_prefix_matches_source_bytes_has_prefix() {
 }
 
 #[test]
+fn key_prefix_checks_the_whole_prefix_at_block_boundaries() {
+    for len in [0, 1, 2, 8, 16, 17, 127, 128, 129, 255, 256, 257] {
+        let prefix = Key::from_bytes((0..len).map(|i| i as u8).collect::<Vec<_>>());
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.push(0xff);
+        assert!(Key::from_bytes(bytes.clone()).has_prefix(&prefix));
+        for i in 0..len {
+            bytes[i] ^= 1;
+            assert!(!Key::from_bytes(bytes.clone()).has_prefix(&prefix));
+            bytes[i] ^= 1;
+        }
+    }
+}
+
+#[test]
 fn key_range_is_point_preserves_half_open_boundaries() {
     let cases = [
         (b"rowkey1".as_slice(), b"rowkey2".as_slice(), true),

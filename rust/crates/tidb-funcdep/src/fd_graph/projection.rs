@@ -48,8 +48,9 @@ impl FdSet {
                 constants = edge.to.clone();
             }
             if !edge.to.subset_of(columns) && !edge.equiv && edge.strict {
-                let closure = self.closure_of_strict(&edge.to.union(&edge.from));
-                self.edges[index].to = closure.difference(&self.edges[index].from);
+                let mut closure = self.closure_of_strict(&edge.to.union(&edge.from));
+                closure.difference_with(&edge.from);
+                self.edges[index].to = closure;
             }
             let edge = &self.edges[index];
             if !edge.equiv && !edge.from.subset_of(columns) {
@@ -72,46 +73,51 @@ impl FdSet {
         if !constants.is_empty() {
             self.add_constants(constants.clone());
         }
-        let mut retained = Vec::new();
         let mut substituted = Vec::new();
-        for mut edge in std::mem::take(&mut self.edges) {
-            if !edge.to.subset_of(columns) {
-                if edge.equiv {
-                    edge.to.intersection_with(columns);
-                    edge.from.intersection_with(columns);
-                } else if edge.strict {
-                    edge.to.intersection_with(columns);
-                } else {
-                    let removed = edge.to.difference(columns);
-                    if removed.subset_of(&constants) || removed.subset_of(&self.not_null_cols) {
+        self.edges = std::mem::take(&mut self.edges)
+            .into_iter()
+            .filter_map(|mut edge| {
+                if !edge.to.subset_of(columns) {
+                    if edge.equiv {
+                        edge.to.intersection_with(columns);
+                        edge.from.intersection_with(columns);
+                    } else if edge.strict {
                         edge.to.intersection_with(columns);
                     } else {
-                        continue;
+                        let removed = edge.to.difference(columns);
+                        if removed.subset_of(&constants) || removed.subset_of(&self.not_null_cols) {
+                            edge.to.intersection_with(columns);
+                        } else {
+                            return None;
+                        }
+                    }
+                    if !edge.is_constant() && edge.remove_columns_to_side(&constants) {
+                        return None;
+                    }
+                    if !edge.equiv {
+                        edge.to.difference_with(&edge.from);
+                        if edge.to.is_empty() {
+                            return None;
+                        }
                     }
                 }
-                if !edge.is_constant() && edge.remove_columns_to_side(&constants) {
-                    continue;
+                if !edge.from.subset_of(columns) {
+                    let removed = edge.from.difference(columns);
+                    let mapped = removed
+                        .sorted_array()
+                        .into_iter()
+                        .map(|column| replacements.get(&column).copied())
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(mapped) = mapped {
+                        edge.from.union_with(&FastIntSet::new(mapped));
+                        edge.from.difference_with(&removed);
+                        substituted.push(edge);
+                    }
+                    return None;
                 }
-                if !edge.equiv && edge.remove_columns_to_side(&edge.from.clone()) {
-                    continue;
-                }
-            }
-            if !edge.from.subset_of(columns) {
-                let removed = edge.from.difference(columns);
-                let mapped = removed
-                    .sorted_array()
-                    .into_iter()
-                    .map(|column| replacements.get(&column).copied())
-                    .collect::<Option<Vec<_>>>();
-                if let Some(mapped) = mapped {
-                    edge.from = edge.from.union(&FastIntSet::new(mapped)).difference(&removed);
-                    substituted.push(edge);
-                }
-                continue;
-            }
-            retained.push(edge);
-        }
-        self.edges = retained;
+                Some(edge)
+            })
+            .collect();
         for edge in substituted {
             self.add_projected_edge(edge);
         }

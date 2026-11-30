@@ -144,7 +144,9 @@ impl Column {
         other.unique_id == self.unique_id || self.same_virtual_expression(other)
     }
 
-    fn same_virtual_expression(&self, other: &Column) -> bool {
+    /// Whether the two generated columns have the same scalar expression and Go result type.
+    #[must_use]
+    pub fn same_virtual_expression(&self, other: &Column) -> bool {
         // Go `col.RetType.Equal(newCol.RetType)`, which ignores every flag but
         // UNSIGNED: an expression index's hidden column carries the key flag
         // of its POSITION (`MultipleKeyFlag` when it leads a key), so the
@@ -153,11 +155,12 @@ impl Column {
             (Some(left), Some(right)) => left.equal(right),
             (left, right) => left == right,
         };
-        matches!(
-            self.virtual_expr.as_deref(),
-            Some(Expression::ScalarFunction(_))
-        ) && same_type
-            && crate::constant::optional_expression_equals(&self.virtual_expr, &other.virtual_expr)
+        match (self.virtual_expr.as_deref(), other.virtual_expr.as_deref()) {
+            (Some(left @ Expression::ScalarFunction(_)), Some(right)) => {
+                same_type && left.equal(right)
+            }
+            _ => false,
+        }
     }
 
     /// Go `HashCode`: `[columnFlag, EncodeInt(UniqueID)]`, cached on first call.

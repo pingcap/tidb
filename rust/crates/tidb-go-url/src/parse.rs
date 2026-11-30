@@ -13,8 +13,9 @@ fn contains(haystack: &[u8], needle: u8) -> bool {
 }
 
 /// Go `strings.Cut`.
-fn cut(s: &[u8], sep: u8) -> (&[u8], &[u8], bool) {
-    match s.iter().position(|&c| c == sep) {
+#[inline]
+pub(super) fn cut(s: &[u8], sep: u8) -> (&[u8], &[u8], bool) {
+    match memchr::memchr(sep, s) {
         Some(i) => (&s[..i], &s[i + 1..], true),
         None => (s, b"", false),
     }
@@ -61,9 +62,17 @@ pub fn parse_request_uri(raw_url: impl AsRef<[u8]>) -> Result<URL, Error> {
     parse_inner(raw_url, true).map_err(|err| Error::url("parse", raw_url, err))
 }
 
+// Check blocks together so the compiler can compare ordinary URL bytes in parallel.
+fn contains_control_byte(raw: &[u8]) -> bool {
+    let (blocks, tail) = raw.as_chunks::<32>();
+    blocks.iter().any(|block| {
+        block.iter().fold(false, |found, byte| found | byte.is_ascii_control())
+    }) || tail.iter().any(u8::is_ascii_control)
+}
+
 /// Go `parse`.
 fn parse_inner(raw_url: &[u8], via_request: bool) -> Result<URL, Error> {
-    if raw_url.iter().any(|&b| b < b' ' || b == 0x7f) {
+    if contains_control_byte(raw_url) {
         return Err(msg("net/url: invalid control character in URL"));
     }
     if raw_url.is_empty() && via_request {

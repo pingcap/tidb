@@ -15,12 +15,11 @@
 //! Safe, closed Handle representations translated from `pkg/kv/key.go`.
 
 use crate::Key;
-use hashbrown::HashMap;
-use hashbrown::hash_map::RawEntryMut;
+use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::fmt;
-use std::hash::{BuildHasher, Hash};
+use std::hash::BuildHasher;
 use tidb_codec::{CodecError, cut_one, decode_one, encode_int};
 use tidb_datatype::Datum;
 
@@ -599,6 +598,136 @@ impl<'a> MapKey<'a> {
 type HandleValues<K, V> = HashMap<K, (Handle, V)>;
 type PartitionHandleValues<K, V> = HashMap<i64, HandleValues<K, V>>;
 
+/// Common keys are already owned by the retained handle. Use a bounded byte
+/// sample for long keys, then check the complete encoding for equality.
+#[derive(Clone, Debug)]
+struct CommonHandleValues<V> {
+    entries: HashTable<(Handle, V)>,
+    state: DefaultHashBuilder,
+    hash: CommonHash,
+    // A missing bit rules out a length. Deletions can leave harmless stale bits.
+    lengths: u64,
+}
+
+impl<V> Default for CommonHandleValues<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashTable::new(),
+            state: DefaultHashBuilder::default(),
+            hash: CommonHash::Prefix,
+            lengths: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CommonHash {
+    Prefix,
+    Word(usize),
+    Full,
+}
+
+impl CommonHash {
+    #[inline]
+    fn hash(self, state: &DefaultHashBuilder, key: &[u8]) -> u64 {
+        if key.len() <= 16 {
+            return state.hash_one(key);
+        }
+        let word = match self {
+            Self::Prefix => key.first_chunk().unwrap(),
+            Self::Word(offset) => key[offset.min(key.len() - 8)..].first_chunk().unwrap(),
+            Self::Full => return state.hash_one(key),
+        };
+        state.hash_one(u64::from_ne_bytes(*word) ^ (key.len() as u64).rotate_left(23))
+    }
+
+    fn after_collision(self, left: &[u8], right: &[u8]) -> Self {
+        if matches!(self, Self::Prefix) && left.len() == right.len() {
+            let offset = left.iter().zip(right).position(|(a, b)| a != b).unwrap();
+            return Self::Word((offset & !7).min(left.len() - 8));
+        }
+        Self::Full
+    }
+}
+
+impl<V> CommonHandleValues<V> {
+    fn key(entry: &(Handle, V)) -> &[u8] {
+        entry
+            .0
+            .as_common_handle()
+            .expect("common-handle table")
+            .encoded()
+    }
+
+    fn get(&self, key: &[u8]) -> Option<&V> {
+        if self.lengths & (1u64 << (key.len() % 64)) == 0 {
+            return None;
+        }
+        let hash = self.hash.hash(&self.state, key);
+        self.entries
+            .find(hash, |entry| {
+                tidb_goruntime::go_bytes::equal(Self::key(entry), key)
+            })
+            .map(|entry| &entry.1)
+    }
+
+    fn set(&mut self, handle: Handle, value: V) -> Option<(Handle, V)> {
+        let key = handle
+            .as_common_handle()
+            .expect("common-handle table")
+            .encoded();
+        let state = &self.state;
+        let mut hash = self.hash.hash(state, key);
+        let mut next = None;
+        if let Some(entry) = self.entries.find_mut(hash, |entry| {
+            let stored = Self::key(entry);
+            if tidb_goruntime::go_bytes::equal(stored, key) {
+                return true;
+            }
+            if !matches!(self.hash, CommonHash::Full)
+                && key.len() > 16
+                && self.hash.hash(state, stored) == hash
+            {
+                next = Some(self.hash.after_collision(stored, key));
+            }
+            false
+        }) {
+            return Some(std::mem::replace(entry, (handle, value)));
+        }
+        self.lengths |= 1u64 << (key.len() % 64);
+        if let Some(next) = next {
+            // Learn one distinguishing word. Further collisions switch this map
+            // to full hashes, bounding the number of table rebuilds.
+            let mut entries = HashTable::with_capacity(self.entries.len() + 1);
+            for entry in self.entries.drain() {
+                entries.insert_unique(next.hash(state, Self::key(&entry)), entry, |e| {
+                    next.hash(state, Self::key(e))
+                });
+            }
+            self.entries = entries;
+            self.hash = next;
+            hash = next.hash(state, key);
+        }
+        self.entries.insert_unique(hash, (handle, value), |entry| {
+            self.hash.hash(state, Self::key(entry))
+        });
+        None
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<(Handle, V)> {
+        if self.lengths & (1u64 << (key.len() % 64)) == 0 {
+            return None;
+        }
+        let hash = self.hash.hash(&self.state, key);
+        self.entries
+            .find_entry(hash, |entry| {
+                tidb_goruntime::go_bytes::equal(Self::key(entry), key)
+            })
+            .ok()
+            .map(|entry| entry.remove().0)
+    }
+}
+
 /// A generic map keyed by source Handle identity.
 ///
 /// As in Go, integer and common handles have separate maps, with one
@@ -606,20 +735,22 @@ type PartitionHandleValues<K, V> = HashMap<i64, HandleValues<K, V>>;
 #[derive(Debug, Clone)]
 pub struct HandleMap<V> {
     ints: HandleValues<i64, V>,
-    common: HandleValues<Vec<u8>, V>,
+    common: CommonHandleValues<V>,
     partition_ints: PartitionHandleValues<i64, V>,
-    partition_common: PartitionHandleValues<Vec<u8>, V>,
+    partition_common: HashMap<i64, CommonHandleValues<V>>,
     len: usize,
+    common_extra_bytes: usize,
 }
 
 impl<V> Default for HandleMap<V> {
     fn default() -> Self {
         Self {
             ints: HashMap::new(),
-            common: HashMap::new(),
+            common: CommonHandleValues::default(),
             partition_ints: HashMap::new(),
             partition_common: HashMap::new(),
             len: 0,
+            common_extra_bytes: 0,
         }
     }
 }
@@ -632,13 +763,16 @@ impl<V> HandleMap<V> {
 
     /// Returns the value having the same source Handle identity.
     pub fn get(&self, handle: &Handle) -> Option<&V> {
-        let entry = match MapKey::from_handle(handle) {
-            (None, MapKey::Int(key)) => self.ints.get(&key),
+        match MapKey::from_handle(handle) {
+            (None, MapKey::Int(key)) => self.ints.get(&key).map(|entry| &entry.1),
             (None, MapKey::Common(key)) => self.common.get(key),
-            (Some(id), MapKey::Int(key)) => self.partition_ints.get(&id)?.get(&key),
+            (Some(id), MapKey::Int(key)) => self
+                .partition_ints
+                .get(&id)?
+                .get(&key)
+                .map(|entry| &entry.1),
             (Some(id), MapKey::Common(key)) => self.partition_common.get(&id)?.get(key),
-        };
-        entry.map(|(_, value)| value)
+        }
     }
 
     /// Inserts or overwrites a Handle value and returns the previous value.
@@ -656,14 +790,12 @@ impl<V> HandleMap<V> {
                     Some(id) => self.partition_common.entry(id).or_default(),
                     None => &mut self.common,
                 };
-                let hash = map.hasher().hash_one(key);
-                match map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
-                    RawEntryMut::Occupied(mut entry) => Some(entry.insert((handle, value))),
-                    RawEntryMut::Vacant(entry) => {
-                        entry.insert_hashed_nocheck(hash, key.to_vec(), (handle, value));
-                        None
-                    }
+                let bytes = key.len();
+                let old = map.set(handle, value);
+                if old.is_none() {
+                    self.common_extra_bytes += Self::COMMON_EXTRA + bytes;
                 }
+                old
             }
         };
         self.len += usize::from(old.is_none());
@@ -672,16 +804,15 @@ impl<V> HandleMap<V> {
 
     /// Deletes a Handle value and returns it when present.
     pub fn delete(&mut self, handle: &Handle) -> Option<V> {
-        let (_, value) = match MapKey::from_handle(handle) {
+        let (removed, value) = match MapKey::from_handle(handle) {
             (None, MapKey::Int(key)) => self.ints.remove(&key),
             (None, MapKey::Common(key)) => self.common.remove(key),
-            (Some(id), MapKey::Int(key)) => {
-                remove_partition_entry(&mut self.partition_ints, id, &key)
-            }
-            (Some(id), MapKey::Common(key)) => {
-                remove_partition_entry(&mut self.partition_common, id, key)
-            }
+            (Some(id), MapKey::Int(key)) => self.partition_ints.get_mut(&id)?.remove(&key),
+            (Some(id), MapKey::Common(key)) => self.partition_common.get_mut(&id)?.remove(key),
         }?;
+        if let Some(common) = removed.as_common_handle() {
+            self.common_extra_bytes -= Self::COMMON_EXTRA + common.len();
+        }
         self.len -= 1;
         Some(value)
     }
@@ -701,9 +832,13 @@ impl<V> HandleMap<V> {
         let entries = self
             .ints
             .values()
-            .chain(self.common.values())
+            .chain(self.common.entries.iter())
             .chain(self.partition_ints.values().flat_map(HashMap::values))
-            .chain(self.partition_common.values().flat_map(HashMap::values));
+            .chain(
+                self.partition_common
+                    .values()
+                    .flat_map(|map| map.entries.iter()),
+            );
         for (handle, value) in entries {
             if !visit(handle, value) {
                 return;
@@ -714,45 +849,18 @@ impl<V> HandleMap<V> {
     /// Returns the source Go map's shallow memory-accounting value.
     #[must_use]
     pub fn mem_usage(&self) -> i64 {
-        const SIZEOF_HANDLE_MAP: usize = 32;
-        const INTEGER_ENTRY_SIZE: usize = 8 + 16;
-        const COMMON_ENTRY_SIZE: usize = 16 + 32;
-        const PARTITION_SIZE: usize = 8 + 8;
-
         let partitions = self.partition_ints.len() + self.partition_common.len();
-        let bytes = SIZEOF_HANDLE_MAP
-            .saturating_add(self.len.saturating_mul(INTEGER_ENTRY_SIZE))
-            .saturating_add(partitions.saturating_mul(PARTITION_SIZE));
-        let bytes = self
-            .common
-            .keys()
-            .chain(self.partition_common.values().flat_map(HashMap::keys))
-            .fold(bytes, |sum, key| {
-                sum.saturating_add(COMMON_ENTRY_SIZE - INTEGER_ENTRY_SIZE)
-                    .saturating_add(key.len())
-            });
+        let bytes = 32usize
+            .saturating_add(self.len.saturating_mul(Self::INT_ENTRY))
+            .saturating_add(self.common_extra_bytes)
+            .saturating_add(partitions.saturating_mul(16));
         i64::try_from(bytes).unwrap_or(i64::MAX)
     }
-}
 
-fn remove_partition_entry<K, V, Q>(
-    partitions: &mut PartitionHandleValues<K, V>,
-    id: i64,
-    key: &Q,
-) -> Option<(Handle, V)>
-where
-    K: Eq + Hash + Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-{
-    let hashbrown::hash_map::Entry::Occupied(mut partition) = partitions.entry(id) else {
-        return None;
-    };
-    let removed = partition.get_mut().remove(key)?;
-    // The Rust map's shallow charge covers partitions with live handles.
-    if partition.get().is_empty() {
-        partition.remove();
-    }
-    Some(removed)
+    // Go counts int64 + interface for integer entries and string +
+    // strHandleVal plus encoded bytes for common entries.
+    const INT_ENTRY: usize = 8 + 16;
+    const COMMON_EXTRA: usize = 16 + 32 - Self::INT_ENTRY;
 }
 
 // Go uses arbitrary encoded bytes in a string key, not a []byte key.

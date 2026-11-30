@@ -38,7 +38,7 @@
 
 use tidb_ddl_build::plan_error::{unknown_ddl_job_error, DdlPlanError};
 use tidb_ddl_build::session_context::DdlSessionContext;
-use tidb_ddl_build::index::set_global_index_version;
+use tidb_ddl_build::index::{add_index_column_flag, set_global_index_version};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -125,7 +125,7 @@ impl CreateTableBuild {
             context.enable_check_constraint(),
         )?;
         rewrite_partition_query_string(context, create, &template)?;
-        Self::check_and_split(&mb_ctx, create, &mut template)?;
+        Self::check_and_split(&mb_ctx, schema, create, &mut template)?;
         Ok(Self {
             create: create.clone(),
             schema: schema.to_owned(),
@@ -164,7 +164,7 @@ impl CreateTableBuild {
             &mb_ctx,
             self.context.enable_check_constraint(),
         )?;
-        Self::check_and_split(&mb_ctx, &self.create, &mut info)?;
+        Self::check_and_split(&mb_ctx, &self.schema, &self.create, &mut info)?;
         Ok(info)
     }
 
@@ -173,10 +173,16 @@ impl CreateTableBuild {
     /// region split policies.
     fn check_and_split(
         mb_ctx: &tidb_metabuild::Context,
+        schema: &str,
         create: &CreateTableStmt,
         info: &mut TableInfo,
     ) -> Result<(), DdlAdmissionError> {
-        tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(mb_ctx, info)?;
+        tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
+            mb_ctx,
+            info,
+            schema,
+            &create.columns,
+        )?;
         tidb_ddl_build::table_info_build::set_create_table_split_policies(create, info)
     }
 }
@@ -453,8 +459,10 @@ pub(super) fn handle_table_placement<S: MetaSnapshot>(
     info: &mut TableInfo,
     warnings: &mut Vec<tidb_context::SqlWarn>,
 ) -> Result<(), DdlPlanError> {
-    if context.placement_mode_ignore() && remove_table_placement(info) {
-        warnings.push(placement_ignored_note());
+    if context.placement_mode_ignore() {
+        if remove_table_placement(info) {
+            warnings.push(placement_ignored_note());
+        }
         return Ok(());
     }
     info.placement_policy_ref =
@@ -497,15 +505,14 @@ pub(super) fn handle_database_placement<S: MetaSnapshot>(
 fn remove_table_placement(info: &mut TableInfo) -> bool {
     let mut removed = info.placement_policy_ref.take().is_some();
     if let Some(partition) = info.partition.as_ref() {
-        let definitions = partition.read().definitions.snapshot();
-        for (index, definition) in definitions.iter().enumerate() {
-            if definition.placement_policy_ref.is_some() {
-                removed = true;
-                partition.read().definitions.update(index, |definition| {
-                    definition.placement_policy_ref = None;
-                });
+        let mut definitions = partition.read().definitions.clone();
+        definitions.with_visible_mut(|definitions| {
+            for definition in definitions {
+                if definition.placement_policy_ref.take().is_some() {
+                    removed = true;
+                }
             }
-        }
+        });
     }
     removed
 }
@@ -529,14 +536,18 @@ fn find_policy<S: MetaSnapshot>(
 /// partitions names a placement policy.
 fn placement_policy_attribute(table: &TableInfo) -> bool {
     table.placement_policy_ref.is_some()
-        || table.get_partition_info().is_some_and(|partition| {
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .iter()
-                .any(|definition| definition.placement_policy_ref.is_some())
+        || table.partition.as_ref().is_some_and(|partition| {
+            let partition = partition.read();
+            partition.enable && partition_has_placement(&partition)
         })
+}
+
+fn partition_has_placement(partition: &PartitionInfo) -> bool {
+    partition.definitions.with_visible(|definitions| {
+        definitions
+            .iter()
+            .any(|definition| definition.placement_policy_ref.is_some())
+    })
 }
 
 /// Go `CheckPlacementPolicyNotInUseFromInfoSchema`: whether any table or
@@ -5931,9 +5942,10 @@ fn build_create_table_info(
             name: CiString::new(name),
         }));
     } else if info.temp_table_type == tidb_model::TempTableType::NONE {
-        if let Some(reference) = database.read().placement_policy_ref.as_ref() {
-            info.placement_policy_ref = Some(tidb_model::GoShared::new(reference.read().clone()));
-        }
+        tidb_ddl_build::table_info_build::inherit_database_placement(
+            &mut info,
+            database.read().placement_policy_ref.as_ref(),
+        );
     }
     Ok(info)
 }
@@ -5951,12 +5963,7 @@ fn apply_create_table(
 ) -> Result<(), DdlPlanError> {
     if info.placement_policy_ref.is_some()
         || info.partition.as_ref().is_some_and(|partition| {
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .iter()
-                .any(|definition| definition.placement_policy_ref.is_some())
+            partition_has_placement(&partition.read())
         })
     {
         let policies = load_policies(txn)?;
@@ -6395,35 +6402,6 @@ fn allocate_added_index(info: &mut TableInfo, added: &mut IndexInfo) {
             );
             column.field_type = field_type;
         }
-    }
-}
-
-/// Go `AddIndexColumnFlag`: a primary key's columns take PRI; any other
-/// index flags its first column UNI (a one-column unique index) or MUL.
-fn add_index_column_flag(info: &TableInfo, index: &IndexInfo) {
-    use tidb_datatype::FieldTypeFlags;
-    let flag_column = |offset: i64, flag| {
-        if let Some(column) = usize::try_from(offset)
-            .ok()
-            .and_then(|offset| info.columns.get(offset))
-        {
-            column.write().field_type.add_flags(flag);
-        }
-    };
-    if index.primary {
-        for part in index.columns.iter_deref() {
-            flag_column(part.read().offset, FieldTypeFlags::PRI_KEY);
-        }
-        return;
-    }
-    let Some(first) = index.columns.get(0) else {
-        return;
-    };
-    let offset = first.read().offset;
-    if index.unique && index.columns.len() == 1 {
-        flag_column(offset, FieldTypeFlags::UNIQUE_KEY);
-    } else {
-        flag_column(offset, FieldTypeFlags::MULTIPLE_KEY);
     }
 }
 

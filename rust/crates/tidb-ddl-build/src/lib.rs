@@ -250,7 +250,7 @@ pub fn ttl_info_from_options(
                     ))
                 })?;
             info = Some(tidb_model::TTLInfo {
-                column_name: tidb_ast::CiString::new(column.clone()),
+                column_name: tidb_ast::CiString::from(column.as_str()),
                 // Go `getTTLInfoInOptions` restores the magnitude with
                 // `RestoreStringSingleQuotes | RestoreNameBackQuotes` and
                 // NOTHING ELSE -- in particular without
