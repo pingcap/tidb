@@ -94,13 +94,13 @@ Intervals are supported on these single-column RANGE partition keys:
 | `RANGE(YEAR(col))` | year |
 | `RANGE(UNIX_TIMESTAMP(col))` | Unix seconds |
 
-These key functions only increase as time increases, so "upper boundary at or before the converted value" means "all rows are older than the less_than time". Other expressions, such as `MONTH(col)`, repeat every year and are rejected. TIMESTAMP columns can only use `UNIX_TIMESTAMP`, because TiDB does not allow TIMESTAMP in RANGE COLUMNS or in other partition functions. A nonpartitioned table ignores partition selectors, intervals included, as it does for literal ones, so `SHOW CREATE TABLE` after `REMOVE PARTITIONING` can be replayed.
+These key functions only increase as time increases, so "upper boundary at or before the converted value" means "all rows are older than the less_than time". Other expressions, such as `MONTH(col)`, repeat every year and are rejected, including when a table that already has an interval rule is repartitioned with one. TIMESTAMP columns can only use `UNIX_TIMESTAMP`, because TiDB does not allow TIMESTAMP in RANGE COLUMNS or in other partition functions. A nonpartitioned table ignores partition selectors, intervals included, as it does for literal ones, so `SHOW CREATE TABLE` after `REMOVE PARTITIONING` can be replayed.
 
-New CREATE TABLE and ALTER TABLE ... ENGINE_ATTRIBUTE statements also reject a date literal in `less_than` on an integer RANGE key, such as `"less_than":"2023-02-01"` on `RANGE(TO_DAYS(dt))`. The partition comparison evaluates such a literal as arithmetic (2023 - 2 - 1 = 2020), so the rule would match no partition. Dates written with `-`, `/`, or `.` separators, quoted or not, with or without a time part, are rejected. CREATE TABLE ... LIKE copies the rule without checking it again.
+New CREATE TABLE and ALTER TABLE ... ENGINE_ATTRIBUTE statements also reject a date literal in `less_than` on a `RANGE(expr)` partition key, such as `"less_than":"2023-02-01"` on `RANGE(TO_DAYS(dt))`. The partition comparison evaluates such a literal as arithmetic (2023 - 2 - 1 = 2020), so the rule would match no partition. Dates written with `-`, `/`, or `.` separators, in single quotes or not, with or without a time part, are rejected. CREATE TABLE ... LIKE copies the rule without checking it again.
 
 ### Computing the Less-than Time
 
-TTL already turns `INTERVAL n unit` into a time with MySQL semantics. We reuse it: **the less_than time is computed by [`ttl/cache.EvalExpireTime`](https://github.com/pingcap/tidb/blob/727915525b98b6fabf74f4455f451cee299f4a75/pkg/ttl/cache/table.go#L204) with the current UTC time, so it follows the same `DATE_SUB` calendar arithmetic as a TTL expire time and is truncated to the second.** Subtracting one month from `2024-03-31` gives `2024-02-29`. An interval whose result is not a valid date fails with `'less_than' interval is out of range`, for example `INTERVAL 3650001 DAY`.
+TTL already turns `INTERVAL n unit` into a time with MySQL semantics. We reuse it: **the less_than time is computed by [`ttl/cache.EvalExpireTime`](https://github.com/pingcap/tidb/blob/727915525b98b6fabf74f4455f451cee299f4a75/pkg/ttl/cache/table.go#L204) with the current UTC time, so it follows the same `DATE_SUB` calendar arithmetic as a TTL expire time and is truncated to the second.** Subtracting one month from `2024-03-31` gives `2024-02-29`. An interval whose result is not a valid date fails with `'less_than' interval is out of range`, for example `INTERVAL 3650001 DAY`; a count that does not fit in a 64-bit integer already fails when the rule is parsed.
 
 UTC is used on every node, so the result does not depend on the server or session time zone. For example, a DATE boundary is midnight UTC, so a user in UTC+8 sees it cross at 08:00 local time.
 
@@ -173,7 +173,7 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 - **Job args.** `ModifyTableEngineAttributeArgs` gets an `IntervalRecalculation` field. Version 1 args append it to the argument array, and version 2 args add it as an `omitempty` JSON field. Jobs written by older versions decode with the flag false.
 - **Mixed versions.** An older DDL owner rejects a rule with an interval with `ErrStorageClassInvalidSpec` and changes nothing, and an older node fails partition DDL on a table that already has one. Nothing blocks the syntax during a rolling upgrade, so **users should only use it after all TiDB nodes are upgraded.**
 - **Downgrade.** An older version cannot evaluate interval rules when it runs partition DDL. Before downgrade, set the period to zero, let submitted jobs finish, and replace interval rules with literal rules that keep the wanted tiers. Do not remove the whole storage class setting from `ENGINE_ATTRIBUTE` instead; that moves partitions back to Standard.
-- **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on an integer RANGE key are now rejected.
+- **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on a `RANGE(expr)` key are now rejected.
 - **BR and PITR.** The rule is part of `EngineAttribute` and the tiers are part of partition metadata, so both are restored with the table.
 
 ## Test Design
@@ -209,7 +209,7 @@ We also ran the feature on a local next-generation cluster: a partition crossing
 
 ### Benchmark Tests
 
-Matching 8192 `RANGE COLUMNS(DATE)` partitions against an interval rule takes about 73 ms. A round reads metadata from the in-memory schema snapshot and does not touch user data, so DML and queries do not run this code.
+Matching 8192 `RANGE COLUMNS(DATE)` partitions against an interval rule took about 73 ms in a manual measurement. A round reads metadata from the in-memory schema snapshot and does not touch user data, so DML and queries do not run this code.
 
 ## Impacts & Risks
 
