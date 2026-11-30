@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
+	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"go.uber.org/zap"
 )
 
@@ -2158,9 +2159,12 @@ type Handle struct {
 	priv atomic.Pointer[MySQLPrivilege]
 	// Only load the active user's data to save memory
 	// username => struct{}
-	activeUsers sync.Map
-	fullData    atomic.Bool
-	globalVars  variable.GlobalVarAccessor
+	activeUsers          sync.Map
+	fullData             atomic.Bool
+	globalVars           variable.GlobalVarAccessor
+	mu                   syncutil.Mutex
+	lastUpdateAllTime    time.Time
+	lastUpdateActiveTime time.Time
 }
 
 // NewHandle returns a Handle.
@@ -2211,6 +2215,18 @@ func (h *Handle) Get() *MySQLPrivilege {
 
 // UpdateAll loads all the users' privilege info from kv storage.
 func (h *Handle) UpdateAll() error {
+	return h.mutexUpdateAll()
+}
+
+func (h *Handle) mutexUpdateAll() error {
+	startTime := time.Now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.fullData.Load() && h.lastUpdateAllTime.After(startTime) {
+		return nil
+	}
+	updateTime := time.Now()
+
 	priv := newMySQLPrivilege()
 	// Propagate the sysvar accessor like updateUsers does: decodeUserTableRow
 	// resolves legacy empty-plugin rows via default_authentication_plugin, and
@@ -2232,11 +2248,24 @@ func (h *Handle) UpdateAll() error {
 	}
 	h.priv.Store(priv)
 	h.fullData.Store(true)
+	h.lastUpdateAllTime = updateTime
 	return nil
 }
 
 // UpdateAllActive loads all the active users' privilege info from kv storage.
 func (h *Handle) UpdateAllActive() error {
+	return h.mutexUpdateAllActive()
+}
+
+func (h *Handle) mutexUpdateAllActive() error {
+	startTime := time.Now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.fullData.Load() && h.lastUpdateActiveTime.After(startTime) {
+		return nil
+	}
+	updateTime := time.Now()
+
 	h.fullData.Store(false)
 	userList := make([]string, 0, 20)
 	h.activeUsers.Range(func(key, _ any) bool {
@@ -2244,7 +2273,11 @@ func (h *Handle) UpdateAllActive() error {
 		return true
 	})
 	metrics.ActiveUser.Set(float64(len(userList)))
-	return h.updateUsers(userList)
+	if err := h.updateUsers(userList); err != nil {
+		return err
+	}
+	h.lastUpdateActiveTime = updateTime
+	return nil
 }
 
 // Update loads the privilege info from kv storage for the list of users.

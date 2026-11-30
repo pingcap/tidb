@@ -18,9 +18,13 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ngaut/pools"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
@@ -592,4 +596,119 @@ func TestDBIsVisible(t *testing.T) {
 	isVisible = p.DBIsVisible("testvisdb9", "%", "visdb")
 	require.True(t, isVisible)
 	tk.MustExec("delete from mysql.user")
+}
+
+type hookSessionPool struct {
+	util.SessionPool
+	onGet func()
+}
+
+func (p *hookSessionPool) Get() (pools.Resource, error) {
+	if p.onGet != nil {
+		p.onGet()
+	}
+	return p.SessionPool.Get()
+}
+
+func TestHandleUpdateCoalesce(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	tk := testkit.NewTestKit(t, store)
+	dom := domain.GetDomain(tk.Session())
+
+	var getCount atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var once sync.Once
+
+	pool := &hookSessionPool{
+		SessionPool: dom.SysSessionPool(),
+		onGet: func() {
+			n := getCount.Add(1)
+			if n == 1 {
+				once.Do(func() { close(firstEntered) })
+				<-releaseFirst
+			}
+		},
+	}
+	h := privileges.NewHandle(pool, tk.Session().GetSessionVars().GlobalVarsAccessor)
+
+	tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv) VALUES ("%", "coalesce_u1", "Y")`)
+
+	var firstWg sync.WaitGroup
+	firstWg.Add(1)
+	go func() {
+		defer firstWg.Done()
+		require.NoError(t, h.UpdateAll())
+	}()
+
+	<-firstEntered
+	// Modify mysql.user while the first UpdateAll is already in flight (after its updateTime).
+	tk.MustExec(`INSERT INTO mysql.user (Host, User, Select_priv) VALUES ("%", "coalesce_u2", "Y")`)
+
+	const workers = 20
+	var readyWg, doneWg sync.WaitGroup
+	readyWg.Add(workers)
+	doneWg.Add(workers)
+	for range workers {
+		go func() {
+			defer doneWg.Done()
+			readyWg.Done()
+			require.NoError(t, h.UpdateAll())
+			require.True(t, h.Get().RequestVerification(nil, "coalesce_u2", "%", "test", "", "", mysql.SelectPriv))
+		}()
+	}
+	readyWg.Wait()
+	// Give workers a brief moment to record startTime and park on h.mu before releasing the first UpdateAll.
+	time.Sleep(20 * time.Millisecond)
+	close(releaseFirst)
+
+	firstWg.Wait()
+	doneWg.Wait()
+	h.CheckFullData(t, true)
+	// First UpdateAll + one coalesced follow-up UpdateAll (far fewer than 1+workers).
+	require.LessOrEqual(t, getCount.Load(), int32(3))
+
+	// Switching to UpdateAllActive must still execute even immediately after UpdateAll,
+	// and concurrent UpdateAllActive calls must also coalesce.
+	getCount.Store(0)
+	firstActiveEntered := make(chan struct{})
+	releaseFirstActive := make(chan struct{})
+	var activeOnce sync.Once
+	pool.onGet = func() {
+		n := getCount.Add(1)
+		if n == 1 {
+			activeOnce.Do(func() { close(firstActiveEntered) })
+			<-releaseFirstActive
+		}
+	}
+
+	firstWg.Add(1)
+	go func() {
+		defer firstWg.Done()
+		require.NoError(t, h.UpdateAllActive())
+	}()
+	<-firstActiveEntered
+
+	readyWg.Add(workers)
+	doneWg.Add(workers)
+	for range workers {
+		go func() {
+			defer doneWg.Done()
+			readyWg.Done()
+			require.NoError(t, h.UpdateAllActive())
+		}()
+	}
+	readyWg.Wait()
+	time.Sleep(20 * time.Millisecond)
+	close(releaseFirstActive)
+
+	firstWg.Wait()
+	doneWg.Wait()
+	h.CheckFullData(t, false)
+	require.LessOrEqual(t, getCount.Load(), int32(3))
+
+	// Switching back to UpdateAll must reload fullData even right after UpdateAllActive.
+	pool.onGet = nil
+	require.NoError(t, h.UpdateAll())
+	h.CheckFullData(t, true)
 }
