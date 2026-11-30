@@ -633,6 +633,30 @@ impl std::fmt::Display for PrewriteEncounterLockPolicy {
 
 type CommitTimestampUpperBound = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 type CommitCallback = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+
+/// Source `TxnInfo` (`txnkv/transaction/txn.go`): what `onCommitted` hands the
+/// commit callback, marshalled in Go's field order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde_derive::Serialize)]
+pub struct TxnInfo {
+    pub txn_scope: String,
+    pub start_ts: u64,
+    pub commit_ts: u64,
+    pub txn_commit_mode: String,
+    pub async_commit_fallback: bool,
+    pub one_pc_fallback: bool,
+    #[serde(rename = "error", skip_serializing_if = "String::is_empty")]
+    pub err_msg: String,
+    pub pipelined: bool,
+    pub flush_wait_ms: i64,
+}
+
+impl TxnInfo {
+    /// Go `json.Marshal(info)`.
+    #[must_use]
+    pub fn marshal(&self) -> String {
+        serde_json::to_string(self).expect("TxnInfo marshals")
+    }
+}
 type AutoHeartbeatStarter = Arc<dyn Fn(MinCommitTsManager, bool) + Send + Sync>;
 type TxnFileResourceAccounting = (
     ResourceGroupControllerHandle,
@@ -7381,22 +7405,18 @@ impl<PdC: PdClient> Committer<PdC> {
                 "2pc"
             };
             let error = result.as_ref().err().map(ToString::to_string);
-            let mut info = serde_json::json!({
-                "txn_scope": self.settings.scope,
-                "start_ts": self.start_version.version(),
-                "commit_ts": result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
-                "txn_commit_mode": commit_mode,
-                "async_commit_fallback": self.tried_async_commit && !self.options.async_commit,
-                "one_pc_fallback": self.tried_one_pc && !self.options.try_one_pc,
-                "pipelined": self.settings.pipelined.enable,
-                "flush_wait_ms": self.pipelined_state.flush_wait_duration.as_millis() as i64,
-            });
-            if let Some(error) = &error {
-                info.as_object_mut()
-                    .expect("transaction info is an object")
-                    .insert("error".to_owned(), serde_json::Value::String(error.clone()));
-            }
-            callback(info.to_string(), error);
+            let info = TxnInfo {
+                txn_scope: self.settings.scope.clone(),
+                start_ts: self.start_version.version(),
+                commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
+                txn_commit_mode: commit_mode.to_owned(),
+                async_commit_fallback: self.tried_async_commit && !self.options.async_commit,
+                one_pc_fallback: self.tried_one_pc && !self.options.try_one_pc,
+                err_msg: error.clone().unwrap_or_default(),
+                pipelined: self.settings.pipelined.enable,
+                flush_wait_ms: self.pipelined_state.flush_wait_duration.as_millis() as i64,
+            };
+            callback(info.marshal(), error);
         }
 
         result
@@ -23580,6 +23600,11 @@ mod tests {
         let callbacks = callbacks.lock().unwrap();
         assert_eq!(callbacks.len(), 1);
         assert_eq!(callbacks[0].1, None);
+        // Go `json.Marshal(TxnInfo)`: struct field order, no `error` key.
+        assert_eq!(
+            callbacks[0].0,
+            r#"{"txn_scope":"global","start_ts":1,"commit_ts":5,"txn_commit_mode":"2pc","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}"#
+        );
         let info: serde_json::Value = serde_json::from_str(&callbacks[0].0).unwrap();
         assert_eq!(info["txn_scope"], crate::oracle::GLOBAL_TXN_SCOPE);
         assert_eq!(info["start_ts"], 1);

@@ -251,6 +251,24 @@ enum TxnIsolationLevelOneShotState {
     Use,
 }
 
+/// Go `SessionVars.LastTxnInfo`: one string the session and its
+/// transaction's `kv.CommitHook` closure both reach.
+#[derive(Clone, Debug, Default)]
+pub struct LastTxnInfo(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl LastTxnInfo {
+    /// The current value.
+    #[must_use]
+    pub fn get(&self) -> String {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// `sessVars.LastTxnInfo = info`.
+    pub fn set(&self, info: String) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = info;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionVars {
     systems: HashMap<String, String>,
@@ -568,8 +586,9 @@ pub struct SessionVars {
     /// full (with `commit_ts`) after a commit, start-only otherwise, and
     /// untouched by a statement that never took a timestamp (`SELECT 1`).
     /// Empty until the first one, as Go's is.
-    /// (Go `SessionVars.LastTxnInfo`.)
-    pub last_txn_info: String,
+    /// (Go `SessionVars.LastTxnInfo`.) Shared with the transaction's
+    /// `kv.CommitHook`, which writes it as Go's closure over `sessVars` does.
+    pub last_txn_info: LastTxnInfo,
     /// Go `SessionVars.LastCommitTS`: retained across read-only transactions.
     pub last_commit_ts: u64,
     /// Go `SessionVars.LastQueryInfo`, exposed by the read-only
@@ -834,7 +853,7 @@ impl Default for SessionVars {
     fn default() -> Self {
         Self {
             stmt_warnings: Vec::new(),
-            last_txn_info: String::new(),
+            last_txn_info: LastTxnInfo::default(),
             last_commit_ts: 0,
             last_plan_replayer_token: String::new(),
             in_plan_replayer: false,
@@ -1072,7 +1091,7 @@ impl SessionVars {
 
     /// Go `GetSession`'s `tidb_last_txn_info` getter.
     pub fn last_txn_info_value(&self) -> String {
-        self.last_txn_info.clone()
+        self.last_txn_info.get()
     }
 
     /// Go `GetSession`'s `tidb_last_query_info` getter:

@@ -29,7 +29,7 @@ pub use pessimistic::{
 };
 pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
 pub use state::{
-    CleanupBatchFailure, CleanupFailedTransaction, CommittedProtocol, CommittedTransaction,
+    CleanupBatchFailure, CleanupFailedTransaction, CommittedTransaction,
     OptimisticCommitOutcome, OptimisticTransactionReceipt, OptimisticTransactionState,
     ReadOnlyTransaction, RolledBackTransaction, SecondaryCommitFailure, TransactionCause,
     UndeterminedTransaction,

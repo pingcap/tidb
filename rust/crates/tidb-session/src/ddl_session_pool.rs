@@ -817,11 +817,8 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
     fn commit(
         self: Box<Self>,
         _buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<
-        Option<tidb_domain_core::cluster_transactions::CommittedTxnInfo>,
-        tidb_store_driver_error::sql_query_error::SqlQueryError,
-    > {
-        Ok(None)
+    ) -> Result<u64, tidb_store_driver_error::sql_query_error::SqlQueryError> {
+        Ok(0)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {

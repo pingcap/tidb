@@ -96,7 +96,29 @@ pub struct SessionTransactionOptions {
     /// (`baseTxnContextProvider.ActivateTxn`): the session's commit wait
     /// group counts every background secondary-commit goroutine.
     pub background_goroutine_lifecycle_hooks: Option<BackgroundGoroutineLifecycleHooks>,
+    /// Go `kv.CommitHook`, set at activation (`isolation/base.go`): client-go
+    /// hands it the commit's `TxnInfo` JSON, success or failure.
+    pub commit_hook: Option<CommitHook>,
 }
+
+/// Go `kv.CommitHook`'s `func(info string, err error)`. Equal when they are
+/// the same hook.
+#[derive(Clone)]
+pub struct CommitHook(pub std::sync::Arc<dyn Fn(String, Option<String>) + Send + Sync>);
+
+impl std::fmt::Debug for CommitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommitHook")
+    }
+}
+
+impl PartialEq for CommitHook {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CommitHook {}
 
 /// Go `kv.BackgroundGoroutineLifecycleHooks`' `transaction.LifecycleHooks`.
 /// Equal when they are the same hooks.
@@ -194,6 +216,9 @@ impl SessionTransactionOptions {
         if let Some(hooks) = self.background_goroutine_lifecycle_hooks {
             transaction.set_background_goroutine_lifecycle_hooks(hooks.0);
         }
+        if let Some(hook) = self.commit_hook {
+            transaction.set_commit_hook(hook);
+        }
     }
 
     /// Go `txn.SetOption(kv.BackgroundGoroutineLifecycleHooks, ...)` over the
@@ -207,6 +232,13 @@ impl SessionTransactionOptions {
                 post: Some(std::sync::Arc::new(move || post.done())),
             },
         ));
+        self
+    }
+
+    /// Go `txn.SetOption(kv.CommitHook, hook)` (`isolation/base.go`).
+    #[must_use]
+    pub fn with_commit_hook(mut self, hook: CommitHook) -> Self {
+        self.commit_hook = Some(hook);
         self
     }
 
@@ -336,6 +368,7 @@ impl From<CommitProtocol> for SessionTransactionOptions {
             commit_ts_upper_bound_check: None,
             request_source: None,
             background_goroutine_lifecycle_hooks: None,
+            commit_hook: None,
         }
     }
 }

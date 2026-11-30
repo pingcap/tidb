@@ -142,47 +142,6 @@ fn add_table_name_in_table_id_field(
     Some(format!("{key_table_id}, tableName={table_name}"))
 }
 
-/// The commit callback's `TxnInfo` (client-go `txn.go`'s `CommitHook`
-/// argument): the timestamps and protocol of a transaction that committed,
-/// which Go records as `@@tidb_last_txn_info`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CommittedTxnInfo {
-    /// The transaction's start timestamp.
-    pub start_ts: u64,
-    /// The timestamp it committed at.
-    pub commit_ts: u64,
-    /// client-go's `txn_commit_mode`: `2pc`, `async_commit` or `1pc`.
-    pub commit_mode: &'static str,
-    /// client-go's `pipelined`.
-    pub pipelined: bool,
-    /// client-go's `flush_wait_ms`.
-    pub flush_wait_ms: i64,
-}
-
-impl CommittedTxnInfo {
-    /// The info of a COMMITTED outcome; any other outcome committed nothing.
-    #[must_use]
-    pub fn from_outcome(
-        outcome: &tidb_kv::transaction::OptimisticCommitOutcome,
-    ) -> Option<Self> {
-        let tidb_kv::transaction::OptimisticCommitOutcome::Committed(committed) = outcome else {
-            return None;
-        };
-        let receipt = &committed.receipt;
-        Some(Self {
-            start_ts: receipt.start_ts,
-            commit_ts: receipt.commit_ts,
-            commit_mode: match receipt.commit_protocol {
-                tidb_kv::transaction::CommittedProtocol::TwoPhase => "2pc",
-                tidb_kv::transaction::CommittedProtocol::AsyncCommit => "async_commit",
-                tidb_kv::transaction::CommittedProtocol::OnePc => "1pc",
-            },
-            pipelined: receipt.pipelined,
-            flush_wait_ms: receipt.flush_wait_ms,
-        })
-    }
-}
-
 /// Everything a connection needs from the cluster's transaction tier: one
 /// fresh read snapshot per autocommit statement, one publication of its staged
 /// writes, and the single transaction an explicit `BEGIN` holds open.
@@ -468,11 +427,9 @@ pub trait OpenClusterTransaction: Send {
     /// empties the buffer.
     ///
     /// The error is the client-visible one: a transaction whose prewrite lost
-    /// the race against a newer commit reports 9007, as Go's does.
-    fn commit(
-        self: Box<Self>,
-        buffer: &MutationBuffer,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError>;
+    /// the race against a newer commit reports 9007, as Go's does. The value
+    /// is Go `CommitTS()`: 0 when the commit wrote nothing.
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError>;
 
     /// Ends the transaction without publishing anything.
     fn rollback(self: Box<Self>) -> Result<(), String>;
@@ -714,8 +671,8 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     // Go commits a read-only transaction without reaching the store.
-    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
-        Ok(None)
+    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+        Ok(0)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {
@@ -1336,12 +1293,14 @@ where
         SessionTransaction::snapshot_for(self, locking).map_err(|error| error.to_string())
     }
 
-    fn commit(
-        self: Box<Self>,
-        buffer: &MutationBuffer,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
         SessionTransaction::commit(*self, buffer)
-            .map(|outcome| outcome.as_ref().and_then(CommittedTxnInfo::from_outcome))
+            .map(|outcome| match outcome {
+                Some(tidb_kv::transaction::OptimisticCommitOutcome::Committed(committed)) => {
+                    committed.receipt.commit_ts
+                }
+                _ => 0,
+            })
             .map_err(sql_error)
     }
 

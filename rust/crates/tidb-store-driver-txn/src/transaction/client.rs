@@ -60,8 +60,6 @@ pub struct TikvTxn<S: PdClient> {
     /// shared).
     idx_name_cache: crate::cluster_storage::TableInfoCache,
     snapshot_read_options: Option<tidb_kv::SnapshotReadOptions>,
-    /// The commit hook's protocol, `pipelined` and `flush_wait_ms`.
-    commit_mode: Arc<std::sync::Mutex<Option<(CommittedProtocol, bool, i64)>>>,
     /// Go `KVTxn.isPessimistic`.
     pessimistic: bool,
     /// The statement timestamp locking reads and locks use (Go
@@ -145,26 +143,6 @@ impl<S: PdClient> TikvTxn<S> {
         let start_ts = transaction.start_timestamp().version();
         let snapshot_stats = Arc::new(tikv_client::SnapshotRuntimeStats::default());
         transaction.set_snapshot_runtime_stats(Some(snapshot_stats.clone()));
-        let commit_mode = Arc::new(std::sync::Mutex::new(None));
-        let observed_mode = commit_mode.clone();
-        // Go `kv.CommitHook`: client-go's `TxnInfo` of the commit.
-        transaction.set_commit_callback(move |info, _| {
-            if let Ok(info) = serde_json::from_str::<serde_json::Value>(&info) {
-                let protocol = match info["txn_commit_mode"].as_str() {
-                    Some("1pc") => Some(CommittedProtocol::OnePc),
-                    Some("async_commit") => Some(CommittedProtocol::AsyncCommit),
-                    Some("2pc") => Some(CommittedProtocol::TwoPhase),
-                    _ => None,
-                };
-                *observed_mode.lock().unwrap_or_else(|e| e.into_inner()) = protocol.map(|protocol| {
-                    (
-                        protocol,
-                        info["pipelined"].as_bool().unwrap_or(false),
-                        info["flush_wait_ms"].as_i64().unwrap_or(0),
-                    )
-                });
-            }
-        });
         let pipelined_dml = transaction.is_pipelined();
         let kv_txn =
             tikv_client::transaction::SyncTransaction::new(transaction, Arc::clone(store.runtime()));
@@ -190,7 +168,6 @@ impl<S: PdClient> TikvTxn<S> {
             _start_ts_guard: tidb_kv::inner_txn::ACTIVE_START_TS.hold(start_ts),
             authority_id,
             snapshot_read_options: None,
-            commit_mode,
             pessimistic: false,
             for_update_ts: start_ts,
             fair_locking: false,
@@ -843,12 +820,12 @@ impl<S: PdClient> TikvTxn<S> {
             OptimisticCommitOutcome::CleanupFailed(value) => &mut value.receipt,
         };
         receipt.authority_id = self.authority_id;
-        if let Some((mode, pipelined, flush_wait_ms)) = *self.commit_mode.lock().unwrap_or_else(|e| e.into_inner()) {
-            receipt.commit_protocol = mode;
-            receipt.pipelined = pipelined;
-            receipt.flush_wait_ms = flush_wait_ms;
-        }
         Ok(outcome)
+    }
+    /// Go `tikvTxn.SetOption(kv.CommitHook, ...)` (`txn_driver.go`):
+    /// client-go's `SetCommitCallback`.
+    pub fn set_commit_hook(&mut self, hook: crate::session_commit_protocol::CommitHook) {
+        self.kv_txn.inner_mut().set_commit_callback(move |info, error| (hook.0)(info, error));
     }
     /// Go `tikvTxn.CacheTableInfo`'s cache: the SQL buffer's, which the
     /// executors fill.
@@ -873,11 +850,6 @@ impl<S: PdClient> TikvTxn<S> {
         let commit_ts = self.kv_commit().map_err(|error| self.extract_key_err(error))?;
         receipt.commit_ts = commit_ts.unwrap_or_default();
         receipt.authority_id = self.authority_id;
-        if let Some((mode, pipelined, flush_wait_ms)) = *self.commit_mode.lock().unwrap_or_else(|e| e.into_inner()) {
-            receipt.commit_protocol = mode;
-            receipt.pipelined = pipelined;
-            receipt.flush_wait_ms = flush_wait_ms;
-        }
         Ok(receipt)
     }
     /// Go `tikvTxn.extractKeyErr`.

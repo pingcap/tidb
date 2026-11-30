@@ -131,6 +131,7 @@ pub fn options_from_values(
         commit_ts_upper_bound_check: None,
         request_source: None,
         background_goroutine_lifecycle_hooks: None,
+        commit_hook: None,
     }
 }
 

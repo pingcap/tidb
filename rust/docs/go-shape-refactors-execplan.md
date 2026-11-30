@@ -153,7 +153,36 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `CheckVisibility` returns client-go's error).
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
-- [ ] R2c `@@tidb_last_txn_info` through Go's `kv.CommitHook` and
+- [ ] R2c design (2026-11-30 recon). Go: `isolation/base.go:531` sets
+  `kv.CommitHook` = `func(info, _) { sessVars.LastTxnInfo = info }`;
+  client-go `KVTxn.onCommitted(err)` (`txn.go:1106`) calls it on success
+  AND failure with `json.Marshal(TxnInfo)` (struct field order, `error`
+  omitempty between `one_pc_fallback` and `pipelined`); `LazyTxn` keeps
+  `lastCommitTS = CommitTS()`. Rust today: client-rust builds the JSON
+  with `json!` (key order not Go's), `TikvTxn` parses it back into the
+  `commit_mode` slot, the receipt carries it, `CommittedTxnInfo` carries it
+  to the session, which re-formats Go's JSON on success only (a failed
+  commit leaves the started-only info; Go records the error). Steps:
+  (1) client-rust serializes a `TxnInfo` struct in Go's field order;
+  (2) `SessionVars.last_txn_info` is a cell the hook shares (Go's closure
+  captures `sessVars`); `SessionTransactionOptions.commit_hook` is Go's
+  `kv.CommitHook`, set where `base.go` sets it; `TikvTxn` hands it to
+  `set_commit_callback` (`txn_driver.go:258`); mock clusters call it with
+  the same struct; (3) `ClusterTransaction::commit` returns the commit ts
+  (Go `CommitTS()`, 0 when nothing committed); `CommittedTxnInfo`, the
+  `commit_mode` slot, the receipt's protocol fields and
+  `record_committed_txn_info` go.
+- [x] R2c done (2026-11-30): client-rust marshals Go's `TxnInfo` struct;
+  `SessionVars.last_txn_info` is a `LastTxnInfo` cell the hook shares;
+  `SessionTransactionOptions.commit_hook` (Go `kv.CommitHook`) is set at
+  activation and handed to `set_commit_callback`; the mock cluster calls it
+  as `onCommitted` does; `ClusterTransaction::commit` returns `CommitTS()`.
+  `CommittedTxnInfo`, `CommittedProtocol`, the `commit_mode` slot and the
+  receipt's protocol fields are gone. SQL-visible, as Go: a failed commit
+  records its `error` (client-go `TxnInfo.ErrMsg`). Regression: Go
+  `TestTiDBLastTxnInfo` ported (`executor_test_executor_executor_test.rs`).
+  `Undetermined` / `CleanupFailed` stay with the outcome types (R2d).
+- [ ] R2c (original scope) `@@tidb_last_txn_info` through Go's `kv.CommitHook` and
   `CommitTS()`: the receipt, `CommittedTxnInfo`, the `commit_mode` slot and
   `CleanupFailed` go; `Undetermined` is `terror.ErrResultUndetermined`.
 - [ ] R2d Callers per crate (autoid, ddl, domain, dxf, session, meta) test

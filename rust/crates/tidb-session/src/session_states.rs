@@ -187,7 +187,7 @@ impl Session {
         states.prepared_stmt_id = self.vars.prepared_statement_id;
         states.status = if self.is_autocommit() { 2 } else { 0 };
         states.current_db = self.vars.current_db.clone();
-        states.last_txn_info = self.vars.last_txn_info.clone();
+        states.last_txn_info = self.vars.last_txn_info.get();
         if self.vars.last_query_info.start_ts != 0 {
             states.last_query_info = Some(self.vars.last_query_info.clone());
         }
@@ -397,7 +397,7 @@ impl Session {
         self.vars.restore_autocommit_status(states.status);
         self.vars.prepared_statement_id = states.prepared_stmt_id;
         self.vars.current_db = states.current_db;
-        self.vars.last_txn_info = states.last_txn_info;
+        self.vars.last_txn_info.set(states.last_txn_info);
         if let Some(info) = states.last_query_info {
             self.vars.last_query_info = info;
         }

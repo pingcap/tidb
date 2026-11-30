@@ -43,7 +43,7 @@ use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_domain_core::cluster_transactions::{
-    ClusterTransactions, CommittedTxnInfo, MaxTsReadTransaction, OpenClusterTransaction,
+    ClusterTransactions, MaxTsReadTransaction, OpenClusterTransaction,
 };
 use crate::lazy_transaction::{ConstantFuture, LazyClusterTransaction, OracleFuture, TransactionOpener};
 use crate::Session;
@@ -423,6 +423,7 @@ impl TxnManager {
             .with_guarantee_linearizability(session.guarantee_linearizability())
             .with_kill_signal(session.kv_kill_signal())
             .with_commit_wait_group(session.commit_wait_group())
+            .with_commit_hook(session.commit_hook())
     }
 
     /// Ends the explicit transaction's hold on the slot (its commit or
@@ -619,6 +620,7 @@ impl TxnManager {
             .with_low_resolution_tso(session.vars().use_low_resolution_tso())
             .with_kill_signal(session.kv_kill_signal())
             .with_commit_wait_group(session.commit_wait_group())
+            .with_commit_hook(session.commit_hook())
     }
 
     /// Go `PrepareTxnCtx` for `autocommit = 0`: enters the transaction when the
@@ -759,13 +761,13 @@ impl TxnManager {
         self.buffer.restore(checkpoint.clone());
     }
 
-    /// Go `doCommitWithRetry`'s `tryReplaceWriteConflictError`, then Go's
-    /// `kv.CommitHook`: a transaction that committed records its own timestamps
-    /// as `@@tidb_last_txn_info`. One that published nothing leaves what the
-    /// statement recorded.
-    fn record_committed_txn_info(session: &mut Session, committed: Option<CommittedTxnInfo>) {
-        if let Some(committed) = committed {
-            session.record_committed_txn_info(&committed);
+    /// Go `LazyTxn.Commit`'s `lastCommitTS = CommitTS()` once the commit
+    /// succeeded; a read-only commit (0) keeps the previous one, as Go's
+    /// `CommitTxn` does. `@@tidb_last_txn_info` was written by the commit
+    /// hook.
+    fn record_commit_ts(session: &mut Session, commit_ts: u64) {
+        if commit_ts != 0 {
+            session.vars.last_commit_ts = commit_ts;
         }
     }
 
@@ -855,7 +857,7 @@ impl TxnManager {
         Session::finish_temporary_data_commit(temporary, committed.is_ok());
         let outcome = match committed {
             Ok(committed) => {
-                Self::record_committed_txn_info(session, committed);
+                Self::record_commit_ts(session, committed);
                 hooks.refresh_committed_bindings(bindings_changed);
                 Self::record_write_details(session, write_details);
                 session.publish_table_delta();
@@ -994,7 +996,7 @@ impl TxnManager {
         }
         match commit_result {
             Ok(committed) => {
-                Self::record_committed_txn_info(session, committed);
+                Self::record_commit_ts(session, committed);
                 hooks.refresh_committed_bindings(bindings_changed);
                 Self::record_write_details(session, write_details);
                 session.publish_table_delta();

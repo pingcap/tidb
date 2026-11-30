@@ -11,13 +11,32 @@
 //! publication, a snapshot taken twice.
 
 use super::super::transactions::{
-    CommittedTxnInfo, PendingClusterSnapshot, PendingClusterTransaction,
+    PendingClusterSnapshot, PendingClusterTransaction,
 };
 use super::super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error;
-use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
+use tidb_store_driver_txn::session_commit_protocol::{CommitHook, SessionTransactionOptions};
+
+/// What client-go's `onCommitted` hands a commit hook for the mock's
+/// two-phase publication; the value is Go `CommitTS()`.
+fn on_committed(hook: Option<&CommitHook>, outcome: &OptimisticCommitOutcome) -> u64 {
+    let OptimisticCommitOutcome::Committed(committed) = outcome else {
+        return 0;
+    };
+    if let Some(hook) = hook {
+        let info = tikv_client::transaction::TxnInfo {
+            txn_scope: "global".to_owned(),
+            start_ts: committed.receipt.start_ts,
+            commit_ts: committed.receipt.commit_ts,
+            txn_commit_mode: "2pc".to_owned(),
+            ..Default::default()
+        };
+        (hook.0)(info.marshal(), None);
+    }
+    committed.receipt.commit_ts
+}
 use tidb_kv::cluster_storage::{DuplicateKeyHint, SnapshotPairs};
 use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::{CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
@@ -378,6 +397,7 @@ struct MockPendingTransaction {
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     cluster: Arc<MockCluster>,
     pessimistic: bool,
+    commit_hook: Option<CommitHook>,
 }
 
 impl PendingClusterTransaction for MockPendingTransaction {
@@ -392,6 +412,7 @@ impl PendingClusterTransaction for MockPendingTransaction {
             cluster: self.cluster,
             max_ts: false,
             pessimistic: self.pessimistic,
+            commit_hook: self.commit_hook,
         }))
     }
 }
@@ -418,11 +439,12 @@ impl MockTransactions {
         buffer: &MutationBuffer,
         read_ts: Option<u64>,
         resource_group: &str,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
+        commit_hook: Option<&CommitHook>,
+    ) -> Result<u64, SqlQueryError> {
         self.0.record_resource_group(resource_group);
         let staged = buffer.snapshot();
         if staged.is_empty() {
-            return Ok(None);
+            return Ok(0);
         }
         if let Some(error) = self.0.injected_commit_failure() {
             return Err(error);
@@ -443,7 +465,7 @@ impl MockTransactions {
         let outcome = self.0.publish(staged, start_ts);
         commit_outcome_to_sql_error(&outcome).map_err(sql_error)?;
         buffer.reset();
-        Ok(CommittedTxnInfo::from_outcome(&outcome))
+        Ok(on_committed(commit_hook, &outcome))
     }
 }
 
@@ -532,7 +554,7 @@ impl ClusterTransactions for MockTransactions {
         _fair_locking: bool,
         _low_resolution: bool,
         _pipelined: Option<tikv_client::PipelinedTxnOptions>,
-        _options: SessionTransactionOptions,
+        options: SessionTransactionOptions,
     ) -> Result<Box<dyn PendingClusterTransaction>, String> {
         self.0.record_resource_group(resource_group);
         // The mock's timestamp is taken now, as the real opener dispatches
@@ -551,6 +573,7 @@ impl ClusterTransactions for MockTransactions {
             data,
             cluster: Arc::clone(&self.0),
             pessimistic,
+            commit_hook: options.commit_hook,
         }))
     }
 
@@ -559,11 +582,11 @@ impl ClusterTransactions for MockTransactions {
         mutations: Vec<tidb_kv::transaction::BufferMutation>,
         read_ts: u64,
         resource_group: &str,
-        _options: SessionTransactionOptions,
+        options: SessionTransactionOptions,
     ) -> Result<(), SqlQueryError> {
         let buffer = tidb_store_driver_txn::cluster_table_storage::mutation_buffer_from_mutations(mutations)
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
-        self.publish(&buffer, Some(read_ts), resource_group).map(|_| ())
+        self.publish(&buffer, Some(read_ts), resource_group, options.commit_hook.as_ref()).map(|_| ())
     }
 
     fn begin(
@@ -571,7 +594,7 @@ impl ClusterTransactions for MockTransactions {
         pessimistic: bool,
         _fair_locking: bool,
         resource_group: &str,
-        _options: SessionTransactionOptions,
+        options: SessionTransactionOptions,
     ) -> Result<Box<dyn OpenClusterTransaction>, String> {
         self.0.record_resource_group(resource_group);
         self.0.begun.fetch_add(1, Ordering::AcqRel);
@@ -588,6 +611,7 @@ impl ClusterTransactions for MockTransactions {
             cluster: Arc::clone(&self.0),
             max_ts: false,
             pessimistic,
+            commit_hook: options.commit_hook,
         }))
     }
 }
@@ -603,6 +627,7 @@ pub(super) struct MockSessionTransaction {
     pub(super) max_ts: bool,
     pub(super) pessimistic: bool,
     pub(super) opened_at: std::time::Instant,
+    pub(super) commit_hook: Option<CommitHook>,
 }
 
 impl OpenClusterTransaction for MockSessionTransaction {
@@ -653,10 +678,10 @@ impl OpenClusterTransaction for MockSessionTransaction {
     fn commit(
         self: Box<Self>,
         buffer: &MutationBuffer,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
+    ) -> Result<u64, SqlQueryError> {
         let staged = buffer.snapshot();
         if staged.is_empty() {
-            return Ok(None);
+            return Ok(0);
         }
         if let Some(error) = self.cluster.injected_commit_failure() {
             buffer.reset();
@@ -676,7 +701,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         let outcome = self.cluster.publish(staged, self.start_ts);
         commit_outcome_to_sql_error(&outcome).map_err(sql_error)?;
         buffer.reset();
-        Ok(CommittedTxnInfo::from_outcome(&outcome))
+        Ok(on_committed(self.commit_hook.as_ref(), &outcome))
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {

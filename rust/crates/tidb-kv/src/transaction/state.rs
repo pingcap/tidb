@@ -172,22 +172,6 @@ pub enum OptimisticTransactionState {
     Undetermined,
 }
 
-/// The protocol a transaction actually committed under.
-///
-/// This is an observation, not a request: a transaction permitted to use 1PC or
-/// async commit still records `TwoPhase` when TiKV refused, so a receipt never
-/// claims a commit point the cluster did not grant.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CommittedProtocol {
-    /// Prewrite, a PD commit timestamp, then Commit.
-    #[default]
-    TwoPhase,
-    /// Prewrite alone, committed at `max(min_commit_ts)` with no second TSO.
-    AsyncCommit,
-    /// TiKV committed the whole transaction inside the prewrite response.
-    OnePc,
-}
-
 /// What a transaction attempt did, for its caller.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OptimisticTransactionReceipt {
@@ -199,19 +183,12 @@ pub struct OptimisticTransactionReceipt {
     /// for a two-phase commit, and derived from the prewrite responses for
     /// async commit and 1PC.
     pub commit_ts: u64,
-    /// Which commit protocol the cluster actually granted.
-    pub commit_protocol: CommittedProtocol,
     /// Lexicographically smallest encoded mutation key.
     pub primary_key: Vec<u8>,
     /// Number of immutable mutations admitted by the transaction.
     pub mutation_count: usize,
     /// Source-shaped lock TTL including size and elapsed read time.
     pub lock_ttl_ms: u64,
-    /// client-go `TxnInfo.Pipelined`: a pipelined transaction committed.
-    pub pipelined: bool,
-    /// client-go `TxnInfo.FlushWaitMs`: the time a pipelined transaction
-    /// waited for its flushes.
-    pub flush_wait_ms: i64,
 }
 
 impl OptimisticTransactionReceipt {
@@ -229,12 +206,9 @@ impl OptimisticTransactionReceipt {
             authority_id,
             start_ts,
             commit_ts: 0,
-            commit_protocol: CommittedProtocol::TwoPhase,
             primary_key,
             mutation_count,
             lock_ttl_ms: 0,
-            pipelined: false,
-            flush_wait_ms: 0,
         }
     }
 }

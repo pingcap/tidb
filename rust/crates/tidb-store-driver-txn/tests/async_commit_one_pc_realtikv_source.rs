@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, CommittedProtocol, OptimisticCommitOutcome};
+use tidb_kv::transaction::{BufferMutation, OptimisticCommitOutcome};
 use tidb_store_driver_txn::transaction::{CommitProtocol, RealOptimisticTransactionOpener};
 
 /// Records the label of every RPC the transaction sends (client-go's
@@ -86,8 +86,14 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
         async_commit: true,
         one_pc: false,
     });
-    let transaction = opener.begin().expect("allocate one real start timestamp");
+    let mut transaction = opener.begin().expect("allocate one real start timestamp");
     let start_ts = transaction.start_ts();
+    // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
+    let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let slot = commit_info.clone();
+    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
+        std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),
+    ));
 
     let outcome = transaction
         .commit(
@@ -119,9 +125,9 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
         "async-commit follow-up commits failed: {:?}",
         committed.secondary_failures
     );
-    assert_eq!(
-        receipt.commit_protocol,
-        CommittedProtocol::AsyncCommit,
+    let info = commit_info.lock().unwrap().clone();
+    assert!(
+        info.contains(r#""txn_commit_mode":"async_commit""#),
         "a real TiKV must grant async commit for a two-key transaction"
     );
     assert!(
@@ -171,6 +177,12 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     });
     let mut transaction = opener.begin().expect("allocate one real start timestamp");
     let start_ts = transaction.start_ts();
+    // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
+    let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let slot = commit_info.clone();
+    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
+        std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),
+    ));
     let labels = record_rpc_labels(&mut transaction);
 
     let outcome = transaction
@@ -189,9 +201,9 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
         panic!("expected a committed 1PC outcome: {outcome:?}");
     };
     let receipt = &committed.receipt;
-    assert_eq!(
-        receipt.commit_protocol,
-        CommittedProtocol::OnePc,
+    let info = commit_info.lock().unwrap().clone();
+    assert!(
+        info.contains(r#""txn_commit_mode":"1pc""#),
         "a real TiKV must grant 1PC for a single-region single-key transaction"
     );
     assert!(receipt.commit_ts > start_ts);

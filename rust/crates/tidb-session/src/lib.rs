@@ -1760,22 +1760,13 @@ impl Session {
             .map_or(0, |source| source())
     }
 
-    /// Go's `kv.CommitHook` (`sessiontxn/isolation/base.go:510`): the cluster
-    /// transaction's own start and commit timestamps and the protocol that
-    /// committed it, recorded once the commit is done.
-    pub fn record_committed_txn_info(&mut self, committed: &tidb_domain_core::cluster_transactions::CommittedTxnInfo) {
-        let tidb_domain_core::cluster_transactions::CommittedTxnInfo {
-            start_ts,
-            commit_ts,
-            commit_mode,
-            pipelined,
-            flush_wait_ms,
-        } = *committed;
-        // Go `CommitTxn` retains LazyTxn.lastCommitTS when committing a read-only transaction.
-        if commit_ts != 0 { self.vars.last_commit_ts = commit_ts; }
-        self.vars.last_txn_info = format!(
-            "{{\"txn_scope\":\"global\",\"start_ts\":{start_ts},\"commit_ts\":{commit_ts},\"txn_commit_mode\":\"{commit_mode}\",\"async_commit_fallback\":false,\"one_pc_fallback\":false,\"pipelined\":{pipelined},\"flush_wait_ms\":{flush_wait_ms}}}"
-        );
+    /// Go's `kv.CommitHook` (`sessiontxn/isolation/base.go:531`):
+    /// `func(info string, _ error) { sessVars.LastTxnInfo = info }`.
+    pub(crate) fn commit_hook(&self) -> tidb_store_driver_txn::session_commit_protocol::CommitHook {
+        let last_txn_info = self.vars.last_txn_info.clone();
+        tidb_store_driver_txn::session_commit_protocol::CommitHook(std::sync::Arc::new(move |info, _| {
+            last_txn_info.set(info);
+        }))
     }
 
     /// [`Self::set_last_txn_info_started`] for the store transaction a server
@@ -1791,8 +1782,13 @@ impl Session {
     /// back, stale -- records the same struct with only scope and start set,
     /// zeros included, because Go marshals the whole thing.
     pub(crate) fn set_last_txn_info_started(&mut self, start_ts: u64) {
-        self.vars.last_txn_info = format!(
-            "{{\"txn_scope\":\"global\",\"start_ts\":{start_ts},\"commit_ts\":0,\"txn_commit_mode\":\"\",\"async_commit_fallback\":false,\"one_pc_fallback\":false,\"pipelined\":false,\"flush_wait_ms\":0}}"
+        self.vars.last_txn_info.set(
+            tikv_client::transaction::TxnInfo {
+                txn_scope: "global".to_owned(),
+                start_ts,
+                ..Default::default()
+            }
+            .marshal(),
         );
     }
 

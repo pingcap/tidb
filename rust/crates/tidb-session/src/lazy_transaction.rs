@@ -44,7 +44,7 @@ use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::{LockWaitTime, SchemaLeaseChecker};
 use tidb_kv::Key;
 
-use tidb_domain_core::cluster_transactions::{CommittedTxnInfo, OpenClusterTransaction, TxnFuturePreparer};
+use tidb_domain_core::cluster_transactions::{OpenClusterTransaction, TxnFuturePreparer};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 /// Opens the store transaction from the options in force at the activation
@@ -431,7 +431,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn commit(
         self: Box<Self>,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
+    ) -> Result<u64, SqlQueryError> {
         let activated = self.shared.state().open.is_some();
         // Go commits a transaction that never became valid by doing
         // nothing (`doCommitWithRetry` returns for `!txn.Valid()`). A buffer
@@ -439,7 +439,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         // activating, which the statement builders prevent; open one then so
         // they are published rather than dropped.
         if !activated && buffer.is_empty() {
-            return Ok(None);
+            return Ok(0);
         }
         let transaction = {
             let mut state = self.shared.state();

@@ -51,6 +51,7 @@ pub use transaction::SchemaVersion;
 pub use transaction::SnapshotRequestType;
 pub use transaction::SnapshotResourceGroupTagger;
 pub use transaction::Transaction;
+pub use transaction::TxnInfo;
 pub use transaction::TransactionOptions;
 pub use transaction::TransactionResourceGroupTagger;
 pub use transaction::COMMIT_MAX_BACKOFF;
