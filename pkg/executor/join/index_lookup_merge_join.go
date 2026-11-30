@@ -684,6 +684,10 @@ func (imw *innerMergeWorker) constructDatumLookupKey(task *lookUpMergeJoinTask, 
 			if terror.ErrorEqual(err, types.ErrTruncated) && (innerColType.GetType() == mysql.TypeSet || innerColType.GetType() == mysql.TypeEnum) {
 				return nil, nil
 			}
+			// A value that doesn't fit into the inner BIT column can't match any row.
+			if terror.ErrorEqual(err, types.ErrDataTooLong) && innerColType.GetType() == mysql.TypeBit {
+				return nil, nil
+			}
 			return nil, err
 		}
 		cmp, err := outerValue.Compare(sc.TypeCtx(), &innerValue, imw.KeyCollators[i])

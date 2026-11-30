@@ -84,6 +84,16 @@ select /*+ INL_JOIN(t2) */ * from t1 join t2 on t1.a = t2.a;
 select /*+ INL_HASH_JOIN(t2) */ * from t1 join t2 on t1.a = t2.a;
 select /*+ INL_MERGE_JOIN(t2) */ * from t1 join t2 on t1.a = t2.a;
 
+# Issue73931: outer value that does not fit the inner BIT column can't match
+drop table if exists bits, nums;
+create table bits (v bit(8), key(v));
+create table nums (v int);
+insert into bits values (1), (2), (3);
+insert into nums values (1), (256);
+select /*+ INL_JOIN(bits) */ hex(bits.v) from bits join nums on bits.v = nums.v;
+select /*+ INL_HASH_JOIN(bits) */ hex(bits.v) from bits join nums on bits.v = nums.v;
+select /*+ INL_MERGE_JOIN(bits) */ hex(bits.v) from bits join nums on bits.v = nums.v;
+
 # TestIssue11061
 drop table if exists t1;
 create table t1(c varchar(30), index ix_c(c(10)));

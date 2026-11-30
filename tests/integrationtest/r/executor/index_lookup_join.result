@@ -151,6 +151,20 @@ select /*+ INL_HASH_JOIN(t2) */ * from t1 join t2 on t1.a = t2.a;
 a	a
 select /*+ INL_MERGE_JOIN(t2) */ * from t1 join t2 on t1.a = t2.a;
 a	a
+drop table if exists bits, nums;
+create table bits (v bit(8), key(v));
+create table nums (v int);
+insert into bits values (1), (2), (3);
+insert into nums values (1), (256);
+select /*+ INL_JOIN(bits) */ hex(bits.v) from bits join nums on bits.v = nums.v;
+hex(bits.v)
+1
+select /*+ INL_HASH_JOIN(bits) */ hex(bits.v) from bits join nums on bits.v = nums.v;
+hex(bits.v)
+1
+select /*+ INL_MERGE_JOIN(bits) */ hex(bits.v) from bits join nums on bits.v = nums.v;
+hex(bits.v)
+1
 drop table if exists t1;
 create table t1(c varchar(30), index ix_c(c(10)));
 insert into t1 (c) values('7_chars'), ('13_characters');
