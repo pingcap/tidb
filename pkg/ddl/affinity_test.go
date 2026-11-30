@@ -1996,6 +1996,7 @@ func TestAffinityPolicy(t *testing.T) {
 
 	// The partition clause sets one group, and repeating it changes nothing.
 	tk.MustExec("alter table tp algorithm=instant partition p1 affinity_policy 'auto'")
+	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
 	tk.MustExec("alter table tp partition p1 affinity_policy 'auto'")
 	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
 
