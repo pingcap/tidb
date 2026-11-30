@@ -20,6 +20,12 @@ import (
 	"github.com/pingcap/errors"
 )
 
+// Possible parsing errors.
+var (
+	ErrUnmatchedLeftParen  = errors.New("unmatched '(' in BOOLEAN MODE query")
+	ErrUnmatchedRightParen = errors.New("unmatched ')' in BOOLEAN MODE query")
+)
+
 func pickNgramModifier(yesno int8) BooleanModifier {
 	// yesno: +1 / 0 / -1 (required / default / prohibited)
 	if yesno > 0 {
@@ -43,17 +49,14 @@ type ngramPhraseBuilder struct {
 //   - Quoted phrase is normalized into a space-joined string.
 //   - Empty quoted phrases are ignored.
 //   - Only '+' and '-' are accepted as unary operators.
-//   - '<', '>' and '~' only change relevance. As in MySQL's scanner they are
-//     operators only where '+' and '-' are, and leave a '+' or '-' before
-//     them in force: '>foo' is optional, '+>foo' required, '->foo' excluded.
-//     Elsewhere they are delimiters.
-//   - '@' is no operator to MySQL's ngram scanner, which skips it like any
-//     other delimiter, so a word after it is an ordinary word.
-//   - Operators '(' and ')' are currently unsupported.
+//   - Operators '(', ')', '<', '>', '~' and '@' are currently unsupported.
 func ParseNgramBooleanMode(input string) (*BooleanGroup, error) {
 	s := newNgramScanState(input)
 
 	root := &BooleanGroup{}
+	curGroup := root
+	var groupStack []*BooleanGroup
+
 	var curPhrase *ngramPhraseBuilder
 
 	for {
@@ -62,6 +65,9 @@ func ParseNgramBooleanMode(input string) (*BooleanGroup, error) {
 		case ngramTokEOF:
 			if curPhrase != nil {
 				return nil, errors.New("internal error: EOF in quote")
+			}
+			if len(groupStack) != 0 {
+				return nil, ErrUnmatchedLeftParen
 			}
 			return root, nil
 		case ngramTokWord:
@@ -73,26 +79,48 @@ func ParseNgramBooleanMode(input string) (*BooleanGroup, error) {
 				curPhrase.words = append(curPhrase.words, w)
 				continue
 			}
+			op := pickNgramModifier(tok.yesno)
 			word := &BooleanTerm{
 				text:     tok.text,
 				Wildcard: tok.trunc,
 			}
-			root.addClause(BooleanClause{Modifier: pickNgramModifier(tok.yesno), Expr: word})
-		case ngramTokQuoteOpen:
-			curPhrase = &ngramPhraseBuilder{modifier: pickNgramModifier(tok.yesno)}
-		case ngramTokQuoteClose:
-			if curPhrase == nil {
-				return nil, errors.New("internal error: unexpected quote close")
+			curGroup.addClause(BooleanClause{Modifier: op, Expr: word})
+		case ngramTokLParen:
+			op := pickNgramModifier(tok.yesno)
+			if tok.fromQuote {
+				groupStack = append(groupStack, curGroup)
+				curPhrase = &ngramPhraseBuilder{modifier: op}
+				continue
 			}
-			phraseText := strings.Join(curPhrase.words, " ")
-			if phraseText != "" {
-				root.addClause(BooleanClause{
-					Modifier: curPhrase.modifier,
-					Expr:     &BooleanPhrase{text: phraseText},
-				})
+
+			child := &BooleanGroup{Parenthesized: true}
+			curGroup.addClause(BooleanClause{Modifier: op, Expr: child})
+
+			groupStack = append(groupStack, curGroup)
+			curGroup = child
+		case ngramTokRParen:
+			if tok.fromQuote {
+				if curPhrase == nil {
+					return nil, errors.New("internal error: unexpected quote close")
+				}
+				phraseText := strings.Join(curPhrase.words, " ")
+				if phraseText != "" {
+					curGroup.addClause(BooleanClause{
+						Modifier: curPhrase.modifier,
+						Expr:     &BooleanPhrase{text: phraseText},
+					})
+				}
+				curPhrase = nil
+				s.inQuote = false
+			} else if curPhrase != nil {
+				return nil, errors.New("internal error: ')' in quote")
 			}
-			curPhrase = nil
-			s.inQuote = false
+
+			if len(groupStack) == 0 {
+				return nil, ErrUnmatchedRightParen
+			}
+			curGroup = groupStack[len(groupStack)-1]
+			groupStack = groupStack[:len(groupStack)-1]
 		case ngramTokUnsupportedOp:
 			return nil, errors.Errorf("unsupported operator %q in BOOLEAN MODE query", tok.op)
 		default:

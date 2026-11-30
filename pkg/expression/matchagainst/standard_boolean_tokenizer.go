@@ -27,6 +27,7 @@ const (
 	standardBooleanTokenOp
 	standardBooleanTokenTerm
 	standardBooleanTokenText
+	standardBooleanTokenNum
 )
 
 type standardBooleanToken struct {
@@ -40,6 +41,7 @@ type standardBooleanToken struct {
 //
 // It follows the InnoDB boolean lexer behavior:
 //   - Operators: * ( ) + - < > ~ @
+//   - NUM: consecutive ASCII digits after '@' (used by the phrase distance syntax "@N")
 //   - TEXT: double-quoted string on the same line ("..."), returned with quotes included
 //   - TERM: a run of bytes up to the next delimiter (whitespace, quote, operator, or '%')
 //
@@ -47,6 +49,7 @@ type standardBooleanToken struct {
 func tokenizeStandardBooleanMode(input string) ([]standardBooleanToken, error) {
 	in := []byte(input)
 	var tokens []standardBooleanToken
+	prevWasAt := false
 
 	for i := 0; i < len(in); {
 		ch := in[i]
@@ -62,26 +65,41 @@ func tokenizeStandardBooleanMode(input string) ([]standardBooleanToken, error) {
 				pos:  i,
 				op:   ch,
 			})
+			prevWasAt = ch == '@'
 			i++
+			continue
+		}
+
+		if prevWasAt && ch >= '0' && ch <= '9' {
+			j := i + 1
+			for j < len(in) && in[j] >= '0' && in[j] <= '9' {
+				j++
+			}
+			tokens = append(tokens, standardBooleanToken{
+				kind: standardBooleanTokenNum,
+				pos:  i,
+				raw:  string(in[i:j]),
+			})
+			prevWasAt = false
+			i = j
 			continue
 		}
 
 		if ch == '"' {
 			j := i + 1
-			for j < len(in) && in[j] != '"' {
+			for j < len(in) && in[j] != '"' && in[j] != '\n' {
 				j++
 			}
-			// A quote left open runs to the end of the input, as in the
-			// NGRAM parser: a search string typed by a user must not fail
-			// the statement over a stray quote. The token always carries
-			// both quotes.
-			raw := string(in[i:j]) + `"`
+			if j >= len(in) || in[j] != '"' {
+				return nil, errors.Errorf("unterminated quote at pos %d", i)
+			}
 			tokens = append(tokens, standardBooleanToken{
 				kind: standardBooleanTokenText,
 				pos:  i,
-				raw:  raw,
+				raw:  string(in[i : j+1]),
 			})
-			i = min(j+1, len(in))
+			prevWasAt = false
+			i = j + 1
 			continue
 		}
 
@@ -101,6 +119,7 @@ func tokenizeStandardBooleanMode(input string) ([]standardBooleanToken, error) {
 			pos:  i,
 			raw:  string(in[i:j]),
 		})
+		prevWasAt = false
 		i = j
 	}
 

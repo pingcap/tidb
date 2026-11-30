@@ -20,8 +20,8 @@ type ngramTokType uint8
 
 const (
 	ngramTokWord ngramTokType = iota
-	ngramTokQuoteOpen
-	ngramTokQuoteClose
+	ngramTokLParen
+	ngramTokRParen
 	ngramTokUnsupportedOp
 	ngramTokEOF
 )
@@ -45,6 +45,8 @@ type ngramToken struct {
 
 	// Unsupported operator only.
 	op rune
+
+	fromQuote bool
 }
 
 type ngramScanState struct {
@@ -65,15 +67,25 @@ func newNgramScanState(input string) *ngramScanState {
 	}
 }
 
-// isNgramWordChar must agree with the analyzer's word characters (see
-// fulltext.isTokenChar), which a word of the search string is split by again.
+// IsWordChar reports whether ch is a letter, a number or '_' in Unicode
+// 15.0.0. The table is frozen rather than taken from the Go standard library,
+// whose Unicode version follows the toolchain: a FULLTEXT index stores the
+// tokens this rule produces, so a toolchain upgrade must not change them.
+func IsWordChar(ch rune) bool {
+	return unicode.Is(unicode15WordChars, ch)
+}
+
 func isNgramWordChar(ch rune) bool {
-	return unicode.IsLetter(ch) || unicode.IsNumber(ch) || unicode.IsMark(ch) || ch == '_'
+	// MySQL's Boolean query lexer uses utf8mb4's BMP character classes,
+	// unlike its ngram DOCUMENT scanner, which retains all multibyte characters.
+	// Supplementary characters therefore delimit query words even when they
+	// are Unicode letters/numbers. Do not reuse this rule for document scanning.
+	return ch <= 0xFFFF && IsWordChar(ch)
 }
 
 func isNgramUnsupportedOp(ch rune) bool {
 	switch ch {
-	case '(', ')':
+	case '(', ')', '<', '>', '~', '@':
 		return true
 	default:
 		return false
@@ -96,12 +108,13 @@ func (s *ngramScanState) nextToken() ngramToken {
 			break
 		}
 
-		// In quote: only '"' closes the phrase.
+		// In quote: only '"' yields a synthetic ')' (quote).
 		if s.inQuote && ch == '"' {
 			s.i++
 			return ngramToken{
-				typ:   ngramTokQuoteClose,
-				yesno: yesno,
+				typ:       ngramTokRParen,
+				yesno:     yesno,
+				fromQuote: true,
 			}
 		}
 
@@ -114,20 +127,18 @@ func (s *ngramScanState) nextToken() ngramToken {
 				}
 			}
 
-			// '"' begins a phrase.
+			// '"' begins a quote group: produce synthetic '(' (quote) and set inQuote.
 			if ch == '"' {
 				s.i++
 				s.inQuote = true
 				return ngramToken{
-					typ:   ngramTokQuoteOpen,
-					yesno: yesno,
+					typ:       ngramTokLParen,
+					yesno:     yesno,
+					fromQuote: true,
 				}
 			}
 
 			// Prefix operators are only active when prevChar == ' ' and not in quote.
-			// '>', '<' and '~' only change relevance, which is not computed, but
-			// like MySQL's scanner they are consumed as operators here, leaving
-			// prevChar and a '+' or '-' before them in force.
 			if s.prevChar == ' ' {
 				switch ch {
 				case '+':
@@ -136,9 +147,6 @@ func (s *ngramScanState) nextToken() ngramToken {
 					continue
 				case '-':
 					yesno = -1
-					s.i++
-					continue
-				case '>', '<', '~':
 					s.i++
 					continue
 				}
@@ -153,11 +161,12 @@ func (s *ngramScanState) nextToken() ngramToken {
 
 	// EOF.
 	if s.i >= len(s.runes) {
-		// An unclosed quote is closed by the end of the input.
+		// Unclosed quote: auto-close with a synthetic ')' (quote).
 		if s.inQuote {
 			return ngramToken{
-				typ:   ngramTokQuoteClose,
-				yesno: 1,
+				typ:       ngramTokRParen,
+				yesno:     1,
+				fromQuote: true,
 			}
 		}
 		return ngramToken{typ: ngramTokEOF}
