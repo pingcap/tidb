@@ -89,12 +89,12 @@ func TestParseStandardBooleanMode(t *testing.T) {
 			output: "M[] S['foo'] N[]",
 		},
 		{
-			name:   "term: digits are a term",
+			name:   "term: NUM token is treated as a term",
 			input:  `123`,
 			output: "M[] S[123] N[]",
 		},
 		{
-			name:   "term: digits can also have a wildcard suffix",
+			name:   "term: NUM can also have a wildcard suffix",
 			input:  `123*`,
 			output: "M[] S[123*] N[]",
 		},
@@ -235,32 +235,25 @@ func TestParseStandardBooleanMode(t *testing.T) {
 			input:       `foo-`,
 			errContains: "unexpected token",
 		},
-		// A quote left open runs to the end of the search string, as in the
-		// NGRAM parser: text typed by a user must not fail the statement.
 		{
-			name:   `phrase: missing closing quote closes at the end`,
-			input:  `"abc`,
-			output: `M[] S["abc"] N[]`,
+			name:        `error: missing closing quote is rejected (1)`,
+			input:       `"abc`,
+			errContains: "unterminated quote",
 		},
 		{
-			name:   `phrase: missing closing quote keeps the words after it`,
-			input:  `say "hello world`,
-			output: `M[] S[say, "hello world"] N[]`,
+			name:        `error: missing closing quote is rejected (newline terminator)`,
+			input:       "\"abc\n\"",
+			errContains: "unterminated quote",
 		},
 		{
-			name:   `phrase: a newline inside a quote does not end it`,
-			input:  "\"abc\ndef\"",
-			output: "M[] S[\"abc\ndef\"] N[]",
+			name:        `error: missing closing quote is rejected in the middle`,
+			input:       `foo"bar`,
+			errContains: "unterminated quote",
 		},
 		{
-			name:   `phrase: quote opened in the middle of a word`,
-			input:  `foo"bar`,
-			output: `M[] S[foo, "bar"] N[]`,
-		},
-		{
-			name:   `phrase: lone '"' is an empty phrase and is ignored`,
-			input:  `"`,
-			output: "",
+			name:        `error: lone '"' is rejected`,
+			input:       `"`,
+			errContains: "unterminated quote",
 		},
 
 		{
@@ -298,25 +291,19 @@ func TestParseStandardBooleanMode(t *testing.T) {
 			input:       `foo)`,
 			errContains: "unexpected ')'",
 		},
-		// '<', '>' and '~' only change relevance: the clause stays optional.
 		{
-			name:   "ranking: '<' keeps the term optional",
-			input:  `<foo`,
-			output: `M[] S[<foo] N[]`,
+			name:        "error: '<' is rejected",
+			input:       `<foo`,
+			errContains: "unexpected token",
 		},
 		{
-			name:   "ranking: '>' keeps the term optional",
-			input:  `>foo`,
-			output: `M[] S[>foo] N[]`,
+			name:        "error: '>' is rejected",
+			input:       `>foo`,
+			errContains: "unexpected token",
 		},
 		{
-			name:   "ranking: '~' keeps the term optional",
-			input:  `+bar ~foo ~"a b"`,
-			output: `M[bar] S[~foo, ~"a b"] N[]`,
-		},
-		{
-			name:        "error: a ranking operator needs a term",
-			input:       `foo ~`,
+			name:        "error: '~' is rejected",
+			input:       `~foo`,
 			errContains: "unexpected token",
 		},
 		{
@@ -330,7 +317,7 @@ func TestParseStandardBooleanMode(t *testing.T) {
 			errContains: "unexpected token",
 		},
 		{
-			name:        "error: phrase distance '@N' is rejected",
+			name:        "error: phrase distance '@NUM' is rejected",
 			input:       `"hello world"@10`,
 			errContains: "unexpected token",
 		},

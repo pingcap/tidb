@@ -51,9 +51,14 @@ func dumpExpr(expr BooleanExpr) string {
 		if x.Wildcard {
 			b.WriteByte('*')
 		}
+		if x.Ignored {
+			b.WriteString("{ign}")
+		}
 		return b.String()
 	case *BooleanPhrase:
 		return fmt.Sprintf("%q", x.text)
+	case *BooleanGroup:
+		return "(" + dumpGroup(x) + ")"
 	default:
 		return "<unknown>"
 	}
@@ -158,22 +163,20 @@ func TestParseNgramBooleanMode(t *testing.T) {
 			input: "+*foo",
 			want:  "M[] S[foo] N[]",
 		},
-		// '>', '<' and '~' only change relevance: the word stays optional unless
-		// a '+' or '-' before them requires or excludes it.
 		{
-			name:  "ranking operator '>' leaves the word optional",
-			input: ">foo",
-			want:  "M[] S[foo] N[]",
+			name:            "reject unsupported operator '>'",
+			input:           ">foo",
+			wantErrContains: "unsupported operator '>'",
 		},
 		{
-			name:  "ranking operator '<' leaves the word optional",
-			input: "<bar",
-			want:  "M[] S[bar] N[]",
+			name:            "reject unsupported operator '<'",
+			input:           "<bar",
+			wantErrContains: "unsupported operator '<'",
 		},
 		{
-			name:  "ranking operator '~' leaves the word optional",
-			input: "+qux ~baz",
-			want:  "M[+qux] S[baz] N[]",
+			name:            "reject unsupported operator '~'",
+			input:           "~baz",
+			wantErrContains: "unsupported operator '~'",
 		},
 		{
 			name:            "reject unsupported operator '('",
@@ -251,54 +254,29 @@ func TestParseNgramBooleanMode(t *testing.T) {
 			want:  `M[+bar] S["foo"] N[]`,
 		},
 		{
-			name:  "'@' after a phrase is a delimiter",
-			input: `"foo"@2 bar`,
-			want:  `M[] S["foo" 2 bar] N[]`,
+			name:            "reject unsupported operator '@' after phrase",
+			input:           `"foo"@2 bar`,
+			wantErrContains: "unsupported operator '@'",
 		},
 		{
-			name:  "'@' inside a word is a delimiter",
-			input: `user@example.com`,
-			want:  `M[] S[user example com] N[]`,
+			name:            "reject unsupported operator '@'",
+			input:           `foo@bar`,
+			wantErrContains: "unsupported operator '@'",
 		},
 		{
-			name:  "'@' after a space does not carry a prefix operator",
-			input: `+foo @+bar`,
-			want:  `M[+foo] S[bar] N[]`,
+			name:            "reject unsupported operator '@' with whitespace before distance",
+			input:           `"hello" @10`,
+			wantErrContains: "unsupported operator '@'",
 		},
 		{
-			name:  "'@' at beginning is a delimiter",
-			input: `@1`,
-			want:  `M[] S[1] N[]`,
+			name:            "reject unsupported operator '@' at beginning",
+			input:           `@1`,
+			wantErrContains: "unsupported operator '@'",
 		},
 		{
-			name:  "ranking operators after '+' keep the word required",
-			input: "+>~foo",
-			want:  "M[+foo] S[] N[]",
-		},
-		{
-			name:  "ranking operator after '+' keeps the word required",
-			input: "+>apple banana",
-			want:  "M[+apple] S[banana] N[]",
-		},
-		{
-			name:  "ranking operator after '-' keeps the word excluded",
-			input: "banana ->apple",
-			want:  "M[] S[banana] N[-apple]",
-		},
-		{
-			name:  "'+' after a ranking operator still requires the word",
-			input: "<+apple",
-			want:  "M[+apple] S[] N[]",
-		},
-		{
-			name:  "a ranking operator inside a word is a delimiter",
-			input: "+apple>banana",
-			want:  "M[+apple] S[banana] N[]",
-		},
-		{
-			name:  "ranking operator before a phrase keeps it required",
-			input: `+>"foo bar"`,
-			want:  `M[+"foo bar"] S[] N[]`,
+			name:            "unsupported operators mixed with supported prefix",
+			input:           "+>~foo",
+			wantErrContains: "unsupported operator '>'",
 		},
 	}
 

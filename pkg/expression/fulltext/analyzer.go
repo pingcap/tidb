@@ -17,16 +17,16 @@ package fulltext
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
+	"github.com/pingcap/tidb/pkg/expression/matchagainst"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/util/collate"
 )
 
 // Token is the analyzed fulltext token.
@@ -39,24 +39,18 @@ type Token struct {
 // AnalyzerConfig is the fulltext analyzer configuration used for local
 // MATCH ... AGAINST evaluation.
 type AnalyzerConfig struct {
-	ParserType             model.FullTextParserType
+	ParserType model.FullTextParserType
+	// Collation is the collation of the MATCH column and is used when matching
+	// query tokens to document tokens.
+	Collation string
+	// StopwordCollation is collation_server, which MySQL uses for stopword
+	// lookups. It is deliberately independent of the MATCH column collation.
+	StopwordCollation      string
 	InnodbFtMinTokenSize   int
 	InnodbFtMaxTokenSize   int
 	InnodbFtEnableStopword bool
 	Stopwords              []string
 	NgramTokenSize         int
-}
-
-// Equal reports whether two analyzer configurations produce the same token
-// stream. Stopword order does not affect analysis; DDL stores it sorted, so an
-// order-sensitive comparison also catches malformed or non-canonical metadata.
-func (c AnalyzerConfig) Equal(other AnalyzerConfig) bool {
-	return c.ParserType == other.ParserType &&
-		c.InnodbFtMinTokenSize == other.InnodbFtMinTokenSize &&
-		c.InnodbFtMaxTokenSize == other.InnodbFtMaxTokenSize &&
-		c.InnodbFtEnableStopword == other.InnodbFtEnableStopword &&
-		c.NgramTokenSize == other.NgramTokenSize &&
-		slices.Equal(c.Stopwords, other.Stopwords)
 }
 
 // Analyzer analyzes text into fulltext tokens.
@@ -70,8 +64,23 @@ func (f analyzerFunc) Analyze(text string) ([]Token, error) {
 	return f(text)
 }
 
+type ngramAnalysisMode uint8
+
+const (
+	ngramDocument ngramAnalysisMode = iota
+	ngramQuery
+)
+
 // GetAnalyzer returns the analyzer for the selected fulltext parser type.
 func GetAnalyzer(config AnalyzerConfig) (Analyzer, error) {
+	return getAnalyzer(config, ngramDocument)
+}
+
+func getQueryAnalyzer(config AnalyzerConfig) (Analyzer, error) {
+	return getAnalyzer(config, ngramQuery)
+}
+
+func getAnalyzer(config AnalyzerConfig, ngramMode ngramAnalysisMode) (Analyzer, error) {
 	parserInfo := parserInfoFromConfig(config)
 	switch config.ParserType {
 	case model.FullTextParserTypeStandardV1:
@@ -80,7 +89,7 @@ func GetAnalyzer(config AnalyzerConfig) (Analyzer, error) {
 		}), nil
 	case model.FullTextParserTypeNgramV1:
 		return analyzerFunc(func(text string) ([]Token, error) {
-			return analyzeNgramV1(text, parserInfo), nil
+			return analyzeNgramV1(text, parserInfo, ngramMode), nil
 		}), nil
 	default:
 		return nil, fmt.Errorf("unsupported fulltext parser type: %s", config.ParserType)
@@ -88,8 +97,8 @@ func GetAnalyzer(config AnalyzerConfig) (Analyzer, error) {
 }
 
 // AnalyzerConfigFromSessionContext builds an AnalyzerConfig from the current
-// session/global sysvars. Local index-backed MATCH should prefer index-bound
-// config once it is persisted in table metadata.
+// session/global sysvars for row-wise Local MATCH. The parser type is supplied
+// by the caller; this does not read analyzer settings or data from an index.
 func AnalyzerConfigFromSessionContext(sctx sessionctx.Context, parserType model.FullTextParserType) (AnalyzerConfig, error) {
 	if sctx == nil || sctx.GetSessionVars() == nil {
 		return AnalyzerConfig{}, fmt.Errorf("missing session context for fulltext analyzer")
@@ -115,21 +124,22 @@ func AnalyzerConfigFromSessionVars(sessVars *variable.SessionVars, parserType mo
 	if err != nil {
 		return AnalyzerConfig{}, err
 	}
-	// Setting either variable checks it against the other, but two concurrent
-	// updates, or updates between the two reads above, can still give a
-	// minimum above the maximum. The STANDARD analyzer would then drop every
-	// token and a search would silently match nothing, so the pair is refused.
-	if minTokenSize > maxTokenSize {
-		return AnalyzerConfig{}, fmt.Errorf("fulltext analyzer: %s (%d) is greater than %s (%d)",
-			vardef.InnodbFtMinTokenSize, minTokenSize, vardef.InnodbFtMaxTokenSize, maxTokenSize)
-	}
 	ngramTokenSize, err := getFulltextIntSysVar(sessVars, vardef.NgramTokenSize)
+	if err != nil {
+		return AnalyzerConfig{}, err
+	}
+	stopwordCollation, err := getFulltextSysVar(sessVars, vardef.CollationServer)
 	if err != nil {
 		return AnalyzerConfig{}, err
 	}
 
 	return AnalyzerConfig{
-		ParserType:             parserType,
+		ParserType: parserType,
+		// Use the server collation as a sensible default for standalone
+		// analyzer calls. The planner replaces Collation with the MATCH
+		// column's collation while preserving StopwordCollation.
+		Collation:              stopwordCollation,
+		StopwordCollation:      stopwordCollation,
 		InnodbFtMinTokenSize:   minTokenSize,
 		InnodbFtMaxTokenSize:   maxTokenSize,
 		InnodbFtEnableStopword: variable.TiDBOptOn(enableStopword),
@@ -137,16 +147,15 @@ func AnalyzerConfigFromSessionVars(sessVars *variable.SessionVars, parserType mo
 	}, nil
 }
 
-// PreserveUnderscoreTokenize tokenizes text after TiCI's PreserveUnderscore
-// tokenizer: Unicode alphanumeric characters and '_' form tokens, and, unlike
-// there, so do the marks that combine with them; every other character is a
-// delimiter.
+// PreserveUnderscoreTokenize tokenizes STANDARD text: BMP Unicode letters,
+// numbers and '_' form tokens. Supplementary characters delimit words, as in
+// MySQL 8.0's utf8mb4 word scanner. NGRAM documents use a different scanner.
 func PreserveUnderscoreTokenize(text string) []Token {
 	tokens := make([]Token, 0)
 	tokenPos := 0
 	for i := 0; i < len(text); {
 		ch, next := runeAtByte(text, i)
-		if !isTokenChar(ch) {
+		if !isStandardTokenChar(ch) {
 			i = next
 			continue
 		}
@@ -155,7 +164,7 @@ func PreserveUnderscoreTokenize(text string) []Token {
 		j := next
 		for j < len(text) {
 			ch, next = runeAtByte(text, j)
-			if !isTokenChar(ch) {
+			if !isStandardTokenChar(ch) {
 				break
 			}
 			j = next
@@ -188,13 +197,15 @@ func AnalyzeStandardV1(sctx sessionctx.Context, text string) ([]Token, error) {
 func analyzeStandardV1(text string, parserInfo parserInfo) []Token {
 	tokens := PreserveUnderscoreTokenize(text)
 	tokens = lengthFilter(tokens, parserInfo.innodbFtMinTokenSize, parserInfo.innodbFtMaxTokenSize)
-	tokens = lowerFilter(tokens)
 	tokens = stopwordFilter(tokens, parserInfo)
+	if parserInfo.collator == nil {
+		tokens = lowerFilter(tokens)
+	}
 	return tokens
 }
 
-// AnalyzeNgramV1 runs the NGRAM_V1 analyzer:
-// PreserveUnderscore tokenizer, fixed-size ngram filter, and lower-case filter.
+// AnalyzeNgramV1 runs the NGRAM_V1 analyzer: MySQL ngram document tokenizer,
+// fixed-size ngram filter, lower-case filter, and optional stopword filter.
 func AnalyzeNgramV1(sctx sessionctx.Context, text string) ([]Token, error) {
 	config, err := AnalyzerConfigFromSessionContext(sctx, model.FullTextParserTypeNgramV1)
 	if err != nil {
@@ -207,10 +218,40 @@ func AnalyzeNgramV1(sctx sessionctx.Context, text string) ([]Token, error) {
 	return analyzer.Analyze(text)
 }
 
-func analyzeNgramV1(text string, parserInfo parserInfo) []Token {
-	tokens := PreserveUnderscoreTokenize(text)
-	tokens = ngramFilter(tokens, parserInfo.ngramTokenSize, parserInfo.ngramTokenSize)
-	tokens = lowerFilter(tokens)
+func analyzeNgramV1(text string, parserInfo parserInfo, mode ngramAnalysisMode) []Token {
+	tokens := tokenizeNgramDocument(text)
+	tokens = ngramFilter(tokens, parserInfo.ngramTokenSize, mode)
+	tokens = ngramStopwordFilter(tokens, parserInfo)
+	if parserInfo.collator == nil {
+		tokens = lowerFilter(tokens)
+	}
+	return tokens
+}
+
+// tokenizeNgramDocument follows MySQL's ngram plugin rather than STANDARD's
+// Unicode word tokenizer: valid multibyte characters (including punctuation
+// and symbols) stay in the stream; single-byte non-word characters split it.
+// Invalid UTF-8 ends the document, as in the plugin's ngram_parse.
+func tokenizeNgramDocument(text string) []Token {
+	tokens := make([]Token, 0)
+	start := 0
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			text = text[:i]
+			break
+		}
+		if size == 1 && !isTokenChar(r) {
+			if start < i {
+				tokens = append(tokens, Token{Text: text[start:i], Position: len(tokens)})
+			}
+			start = i + size
+		}
+		i += size
+	}
+	if start < len(text) {
+		tokens = append(tokens, Token{Text: text[start:], Position: len(tokens)})
+	}
 	return tokens
 }
 
@@ -219,15 +260,78 @@ type parserInfo struct {
 	innodbFtMaxTokenSize int
 	ngramTokenSize       int
 	stopwords            map[string]struct{}
+	stopwordsByLength    map[int][]string
+	stopwordKeys         map[string]struct{}
+	stopwordKeysByLength map[int]map[string]struct{}
+	collator             collate.Collator // MATCH column collation
+	stopwordCollator     collate.Collator // collation_server
+	// Zero disables the source-length shortcut for STANDARD tokens.
+	standardStopwordMaxBytes int
 }
 
 func parserInfoFromConfig(config AnalyzerConfig) parserInfo {
-	return parserInfo{
+	var collator, stopwordCollator collate.Collator
+	if config.Collation != "" {
+		collator = collate.GetCollator(config.Collation)
+	}
+	if config.StopwordCollation != "" {
+		stopwordCollator = collate.GetCollator(config.StopwordCollation)
+	}
+	stopwords := stopwordSetFromConfig(config)
+	info := parserInfo{
 		innodbFtMinTokenSize: config.InnodbFtMinTokenSize,
 		innodbFtMaxTokenSize: config.InnodbFtMaxTokenSize,
 		ngramTokenSize:       config.NgramTokenSize,
-		stopwords:            stopwordSetFromConfig(config),
+		stopwords:            stopwords,
+		stopwordsByLength:    stopwordsByLength(stopwords),
+		collator:             collator,
+		stopwordCollator:     stopwordCollator,
 	}
+	// Byte-preserving collations allow a STANDARD source byte bound. Leave
+	// other collations on the existing collation-aware lookup path.
+	if len(config.Stopwords) == 0 && stopwordCollator != nil &&
+		(collate.IsBinCollation(config.StopwordCollation) || collate.CanUseRawMemAsKey(stopwordCollator)) {
+		for word := range stopwords {
+			info.standardStopwordMaxBytes = max(info.standardStopwordMaxBytes, len(word))
+		}
+	}
+	if stopwordCollator != nil && len(stopwords) > 0 {
+		// Compile immutable keys once per analyzer, not once per document.
+		// Keep NGRAM buckets indexed by source code-point length: a collation
+		// may expand or ignore characters, so key length is not token length.
+		info.stopwordKeys = make(map[string]struct{}, len(stopwords))
+		info.stopwordKeysByLength = make(map[int]map[string]struct{}, len(info.stopwordsByLength))
+		for word := range stopwords {
+			// Some collators return equality early on invalid UTF-8. Preserve
+			// Compare semantics for standalone/custom-list callers rather than
+			// assuming key equality is equivalent for malformed strings.
+			if !utf8.ValidString(word) {
+				info.stopwordKeys = nil
+				info.stopwordKeysByLength = nil
+				break
+			}
+			key := string(stopwordCollator.Key(word))
+			info.stopwordKeys[key] = struct{}{}
+			length := charLen(word)
+			if info.stopwordKeysByLength[length] == nil {
+				info.stopwordKeysByLength[length] = make(map[string]struct{})
+			}
+			info.stopwordKeysByLength[length][key] = struct{}{}
+		}
+	}
+	return info
+}
+
+func stopwordsByLength(stopwords map[string]struct{}) map[int][]string {
+	if len(stopwords) == 0 {
+		return nil
+	}
+	byLength := make(map[int][]string)
+	for stopword := range stopwords {
+		length := charLen(stopword)
+		byLength[length] = append(byLength[length], stopword)
+	}
+	return byLength
 }
 
 // defaultInnodbStopwords mirrors INFORMATION_SCHEMA.INNODB_FT_DEFAULT_STOPWORD,
@@ -249,10 +353,11 @@ func stopwordSetFromConfig(config AnalyzerConfig) map[string]struct{} {
 	if !config.InnodbFtEnableStopword {
 		return nil
 	}
-	// An explicit list wins; otherwise the InnoDB default applies, which is
-	// what MySQL does when no stopword table is configured. Resolving
-	// innodb_ft_server_stopword_table and innodb_ft_user_stopword_table is
-	// separate work.
+	// An explicit list wins; otherwise the InnoDB default applies. Preserve
+	// custom spelling when collation_server is known so binary/case-sensitive
+	// collations can distinguish, for example, "The" from "the". The
+	// case-insensitive fallback is for standalone analyzer callers that do not
+	// provide a stopword collation.
 	if len(config.Stopwords) == 0 {
 		set := make(map[string]struct{}, len(defaultInnodbStopwords))
 		for _, word := range defaultInnodbStopwords {
@@ -262,7 +367,10 @@ func stopwordSetFromConfig(config AnalyzerConfig) map[string]struct{} {
 	}
 	set := make(map[string]struct{}, len(config.Stopwords))
 	for _, word := range config.Stopwords {
-		set[strings.ToLower(word)] = struct{}{}
+		if config.StopwordCollation == "" {
+			word = strings.ToLower(word)
+		}
+		set[word] = struct{}{}
 	}
 	return set
 }
@@ -295,13 +403,15 @@ func runeAtByte(text string, offset int) (rune, int) {
 	return ch, offset + size
 }
 
-// isTokenChar reports whether ch is part of a word: a letter, a number, an
-// underscore, or a mark. Marks are the accents, vowel signs and viramas that
-// combine with the letter before them; a word of Hindi, Thai or vocalized
-// Arabic holds one between most of its letters, so splitting at them would
-// leave nothing of the word but single letters.
 func isTokenChar(ch rune) bool {
-	return unicode.IsLetter(ch) || unicode.IsNumber(ch) || unicode.IsMark(ch) || ch == '_'
+	// The classification is frozen at Unicode 15.0.0, the version Local MATCH
+	// protocol version 2 and TiFlash use; the full-character regression test
+	// fails if it changes.
+	return matchagainst.IsWordChar(ch)
+}
+
+func isStandardTokenChar(ch rune) bool {
+	return ch <= 0xFFFF && isTokenChar(ch)
 }
 
 func lengthFilter(tokens []Token, minLen, maxLen int) []Token {
@@ -342,12 +452,95 @@ func stopwordFilter(tokens []Token, parserInfo parserInfo) []Token {
 
 	out := tokens[:0]
 	for _, token := range tokens {
-		if _, ok := parserInfo.stopwords[token.Text]; !ok {
+		// STANDARD tokens contain no trailing spaces, so PAD SPACE cannot
+		// shorten them. Keep this shortcut out of the general lookup helper.
+		if (parserInfo.standardStopwordMaxBytes > 0 && len(token.Text) > parserInfo.standardStopwordMaxBytes) ||
+			!parserInfo.isStopword(token.Text) {
 			out = append(out, token)
 		}
 	}
 	clear(tokens[len(out):])
 	return out
+}
+
+// ngramStopwordFilter drops NGRAM tokens containing an enabled stopword.
+// MySQL ignores stopwords longer than ngram_token_size for the NGRAM parser.
+// Positions are deliberately preserved so phrase offsets remain tied to the
+// original token stream.
+func ngramStopwordFilter(tokens []Token, parserInfo parserInfo) []Token {
+	if parserInfo.stopwords == nil || parserInfo.ngramTokenSize <= 0 {
+		return tokens
+	}
+
+	out := tokens[:0]
+	for _, token := range tokens {
+		if !parserInfo.containsNgramStopword(token.Text) {
+			out = append(out, token)
+		}
+	}
+	clear(tokens[len(out):])
+	return out
+}
+
+func (p parserInfo) containsNgramStopword(token string) bool {
+	for startByte := 0; startByte < len(token); {
+		for stopwordLen, stopwords := range p.stopwordsByLength {
+			if stopwordLen == 0 || stopwordLen > p.ngramTokenSize {
+				continue
+			}
+			endByte := startByte
+			matchedChars := 0
+			for matchedChars < stopwordLen && endByte < len(token) {
+				_, size := utf8.DecodeRuneInString(token[endByte:])
+				endByte += size
+				matchedChars++
+			}
+			if matchedChars != stopwordLen {
+				continue
+			}
+			candidate := token[startByte:endByte]
+			if p.stopwordCollator == nil {
+				if _, ok := p.stopwords[candidate]; ok {
+					return true
+				}
+				continue
+			}
+			// Comparing a tiny bucket avoids allocating a key for every short
+			// candidate. Use the precompiled key set only for larger buckets;
+			// this applies to all collations, not a BIN-only specialization.
+			if len(stopwords) > 2 && p.stopwordKeysByLength != nil && utf8.ValidString(candidate) {
+				if _, ok := p.stopwordKeysByLength[stopwordLen][string(p.stopwordCollator.Key(candidate))]; ok {
+					return true
+				}
+				continue
+			}
+			for _, stopword := range stopwords {
+				if p.stopwordCollator.Compare(candidate, stopword) == 0 {
+					return true
+				}
+			}
+		}
+		_, size := utf8.DecodeRuneInString(token[startByte:])
+		startByte += size
+	}
+	return false
+}
+
+func (p parserInfo) isStopword(token string) bool {
+	if p.stopwordCollator == nil {
+		_, ok := p.stopwords[strings.ToLower(token)]
+		return ok
+	}
+	if p.stopwordKeys != nil && utf8.ValidString(token) {
+		_, ok := p.stopwordKeys[string(p.stopwordCollator.Key(token))]
+		return ok
+	}
+	for stopword := range p.stopwords {
+		if p.stopwordCollator.Compare(token, stopword) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func stopwordSet(words ...string) map[string]struct{} {
@@ -358,45 +551,37 @@ func stopwordSet(words ...string) map[string]struct{} {
 	return set
 }
 
-// ngramFilter splits each word into its grams. Positions are assigned from a
-// running counter, not from the words' ordinals: a word takes one position
-// per gram start, and a word too short to yield a gram takes one position, so
-// that a phrase spanning it keeps the gap. The distance between two grams
-// then depends only on the text between them, which is what lets a phrase
-// analyzed by itself line up with the same phrase inside a longer document.
-func ngramFilter(tokens []Token, minGram, maxGram int) []Token {
-	if minGram <= 0 || maxGram < minGram {
+func ngramFilter(tokens []Token, gramSize int, mode ngramAnalysisMode) []Token {
+	if gramSize <= 0 {
 		return nil
 	}
 
 	out := make([]Token, 0)
-	nextPosition := 0
+	nextPositionBase := 0
 	for _, token := range tokens {
-		basePosition := nextPosition
+		basePosition := nextPositionBase
 		spans := utf8CharSpans(token.Text)
 		charCount := len(spans)
-		if charCount < minGram {
-			nextPosition++
+		if charCount < gramSize {
+			// A Boolean query retains a short word for collation-aware
+			// lookup. The document stream still has only fixed-size grams.
+			if mode == ngramQuery {
+				out = append(out, Token{Text: token.Text, Position: basePosition})
+				nextPositionBase++
+			}
 			continue
 		}
 
-		maxLimit := min(maxGram, charCount)
-		for startIdx := range charCount {
-			for gramLen := minGram; gramLen <= maxLimit; gramLen++ {
-				endIdx := startIdx + gramLen
-				if endIdx > charCount {
-					break
-				}
-
-				startByte := spans[startIdx].byteStart
-				endByte := spans[endIdx-1].byteEnd
-				out = append(out, Token{
-					Text:     token.Text[startByte:endByte],
-					Position: basePosition + startIdx,
-				})
-			}
+		gramCount := charCount - gramSize + 1
+		for startIdx := range gramCount {
+			startByte := spans[startIdx].byteStart
+			endByte := spans[startIdx+gramSize-1].byteEnd
+			out = append(out, Token{
+				Text:     token.Text[startByte:endByte],
+				Position: basePosition + startIdx,
+			})
 		}
-		nextPosition = basePosition + charCount - minGram + 1
+		nextPositionBase = basePosition + gramCount
 	}
 	return out
 }

@@ -15,11 +15,12 @@
 package fulltext
 
 import (
-	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/stretchr/testify/require"
 )
 
@@ -72,8 +73,8 @@ func TestBuildDocument(t *testing.T) {
 	require.Equal(t, []Token{{Text: "foo", Position: 0}, {Text: "bar", Position: 1}}, doc.Columns[0].Tokens)
 	require.Empty(t, doc.Columns[1].Tokens)
 	require.Equal(t, []int{0}, doc.Columns[2].Positions["foo"])
-	require.Equal(t, 2, doc.TokenFreq["foo"])
-	require.True(t, doc.hasToken("baz"))
+	require.Equal(t, []int{0}, doc.Columns[0].Positions["foo"])
+	require.True(t, doc.hasToken("baz", nil))
 }
 
 func TestCompileBooleanQueryStandard(t *testing.T) {
@@ -153,9 +154,21 @@ func TestCompileBooleanQueryStandard(t *testing.T) {
 			expect: false,
 		},
 		{
-			name:   "phrase gap can match with an intervening token",
+			name:   "filtered phrase word must match the original word",
 			query:  `"foo a bar"`,
 			cols:   []ColumnInput{{Text: "foo xx bar"}},
+			expect: false,
+		},
+		{
+			name:   "filtered phrase word matches the same original word",
+			query:  `"foo a bar"`,
+			cols:   []ColumnInput{{Text: "foo a bar"}},
+			expect: true,
+		},
+		{
+			name:   "leading filtered phrase word is omitted by InnoDB",
+			query:  `"a foo bar"`,
+			cols:   []ColumnInput{{Text: "foo bar"}},
 			expect: true,
 		},
 	}
@@ -164,6 +177,41 @@ func TestCompileBooleanQueryStandard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.expect, matchQueryForTest(t, standardConfigForTest(), tc.query, tc.cols))
 		})
+	}
+}
+
+func TestBooleanFilteredRequiredMySQLInnoDB(t *testing.T) {
+	config := standardConfigForTest()
+	config.InnodbFtMinTokenSize = 4
+	config.InnodbFtEnableStopword = true
+	for _, search := range []string{"+tidb +the", "+tidb +x", "+the tidb"} {
+		require.False(t, matchQueryForTest(t, config, search, []ColumnInput{{Text: "tidb the theory"}}), search)
+	}
+	require.True(t, matchQueryForTest(t, config, "+tidb +the*", []ColumnInput{{Text: "tidb theory"}}))
+	require.False(t, matchQueryForTest(t, config, "+tidb +the*", []ColumnInput{{Text: "tidb storage"}}))
+}
+
+func TestNgramPhraseVerification(t *testing.T) {
+	config := standardConfigForTest()
+	config.ParserType = model.FullTextParserTypeNgramV1
+	config.NgramTokenSize = 2
+	for _, stopwords := range []bool{false, true} {
+		config.InnodbFtEnableStopword = stopwords
+		for _, document := range []string{"foobar", "foo，bar", "foo🙃bar", "foo𞤀bar"} {
+			require.False(t, matchQueryForTest(t, config, `+"foo bar"`, []ColumnInput{{Text: document}}), document)
+		}
+		require.True(t, matchQueryForTest(t, config, `+"foo bar"`, []ColumnInput{{Text: "foo,bar"}}))
+		require.False(t, matchQueryForTest(t, config, `"quick x fox"`, []ColumnInput{{Text: "quick x fox"}}))
+	}
+	config.NgramTokenSize = 3
+	config.InnodbFtEnableStopword = true
+	for _, search := range []string{`"quick the fox"`, `"quick a fox"`} {
+		require.True(t, matchQueryForTest(t, config, search, []ColumnInput{{Text: "fox quick"}}), search)
+	}
+	require.False(t, matchQueryForTest(t, config, `"quick x fox"`, []ColumnInput{{Text: "quick x fox"}}))
+	require.False(t, matchQueryForTest(t, config, `"foo a zoo"`, []ColumnInput{{Text: "foo a zoo"}}))
+	for _, document := range []string{"foo zoo", "foo a zoo", "foo x zoo", "foo xx zoo"} {
+		require.True(t, matchQueryForTest(t, config, `"foo zoo"`, []ColumnInput{{Text: document}}), document)
 	}
 }
 
@@ -192,38 +240,25 @@ func TestCompileBooleanQueryStandardPrefix(t *testing.T) {
 	require.True(t, matchQueryForTest(t, config, "baz -foo.bar*", []ColumnInput{{Text: "baz qux"}}))
 }
 
-func TestQueryUsesPrefixPostings(t *testing.T) {
-	standard := standardConfigForTest()
-	ngram := ngramConfigForTest()
-	for _, tc := range []struct {
-		config AnalyzerConfig
-		search string
-		prefix bool
-	}{
-		{standard, "+distributed", false},
-		{standard, "+distributed -database", false},
-		{standard, `"distributed sql"`, false},
-		{standard, "distrib*", true},
-		{standard, "+distributed -datab*", true},
-		{standard, "+foo.bar*", true},
-		// An optional prefix beside a required term only ranks; its
-		// postings are read when nothing is required.
-		{standard, "+distributed datab*", false},
-		{standard, "distributed datab*", true},
-		// An NGRAM search at least as long as a gram is a phrase of exact
-		// grams, wildcard or not; only a wildcard shorter than a gram is a
-		// prefix of one.
-		{ngram, "ab", false},
-		{ngram, "abcd", false},
-		{ngram, "abc*", false},
-		{ngram, "a*", true},
-	} {
-		query, err := CompileBooleanQuery(tc.search, tc.config)
-		require.NoError(t, err, tc.search)
-		require.Equal(t, tc.prefix, query.UsesPrefixPostings(), tc.search)
-	}
-	var none *Query
-	require.False(t, none.UsesPrefixPostings())
+func TestCompileBooleanQueryUsesColumnCollation(t *testing.T) {
+	previous := collate.NewCollationEnabled()
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(previous)
+
+	config := standardConfigForTest()
+	config.Collation = "utf8mb4_bin"
+	require.False(t, matchQueryForTest(t, config, "+quick", []ColumnInput{{Text: "QUICK runner"}}))
+	require.True(t, matchQueryForTest(t, config, "+quick", []ColumnInput{{Text: "quick runner"}}))
+	require.False(t, matchQueryForTest(t, config, "+cafe", []ColumnInput{{Text: "café"}}))
+
+	config.Collation = "utf8mb4_general_ci"
+	require.True(t, matchQueryForTest(t, config, "+quick", []ColumnInput{{Text: "QUICK runner"}}))
+	require.True(t, matchQueryForTest(t, config, "+cafe", []ColumnInput{{Text: "café"}}))
+	require.True(t, matchQueryForTest(t, config, `"QUICK runner"`, []ColumnInput{{Text: "quick runner"}}))
+	require.True(t, matchQueryForTest(t, config, "qui*", []ColumnInput{{Text: "QUICK runner"}}))
+
+	config.Collation = "utf8mb4_0900_ai_ci"
+	require.True(t, matchQueryForTest(t, config, "+cafe", []ColumnInput{{Text: "CAFÉ"}}))
 }
 
 func TestCompileBooleanQueryRepeatedTokenPhraseMiss(t *testing.T) {
@@ -233,25 +268,91 @@ func TestCompileBooleanQueryRepeatedTokenPhraseMiss(t *testing.T) {
 	require.False(t, matchQueryForTest(t, standardConfigForTest(), phrase, []ColumnInput{{Text: document}}))
 }
 
-func BenchmarkRepeatedTokenPhraseMiss(b *testing.B) {
-	config := standardConfigForTest()
-	analyzer, err := GetAnalyzer(config)
-	require.NoError(b, err)
-	for _, repetitions := range []int{128, 256, 512} {
-		b.Run(fmt.Sprintf("query-%d-document-%d", repetitions, repetitions*2), func(b *testing.B) {
-			query, err := CompileBooleanQuery(
-				`"`+strings.Repeat("foo ", repetitions)+`never"`,
-				config,
-			)
-			require.NoError(b, err)
-			document := strings.TrimSpace(strings.Repeat("foo ", repetitions*2))
-			doc, err := BuildDocument([]ColumnInput{{Text: document}}, analyzer)
-			require.NoError(b, err)
-			b.ResetTimer()
-			for b.Loop() {
-				query.Match(doc)
+type preparationCountingCollator struct {
+	collate.Collator
+	compares int
+	compiles int
+}
+
+func (c *preparationCountingCollator) Compare(a, b string) int {
+	c.compares++
+	return c.Collator.Compare(a, b)
+}
+
+func (c *preparationCountingCollator) Pattern() collate.WildcardPattern {
+	return &preparationCountingPattern{WildcardPattern: c.Collator.Pattern(), owner: c}
+}
+
+type preparationCountingPattern struct {
+	collate.WildcardPattern
+	owner *preparationCountingCollator
+}
+
+func (p *preparationCountingPattern) Compile(pattern string, escape byte) {
+	p.owner.compiles++
+	p.WildcardPattern.Compile(pattern, escape)
+}
+
+func TestLocalMatchPreparesPatternsAndPhraseFailureOnce(t *testing.T) {
+	previous := collate.NewCollationEnabled()
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(previous)
+	for _, name := range []string{"utf8mb4_bin", "utf8mb4_0900_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci"} {
+		c := &preparationCountingCollator{Collator: collate.GetCollator(name)}
+		prefix := newPrefixNode("a_%\\", c)
+		require.Equal(t, 1, c.compiles)
+		doc := &Document{TokenSet: map[string]struct{}{"a_%\\tail": {}, "another": {}}}
+		for range 10 {
+			require.True(t, prefix.match(doc, c))
+		}
+		require.Equal(t, 1, c.compiles, "prefix Compile must not run per token/row")
+		phrase := buildPhraseNode([]Token{{Text: "cafe", Position: 0}, {Text: "CAFÉ", Position: 1}, {Text: "cafe", Position: 2}, {Text: "never", Position: 3}}, c).(phraseNode)
+		require.Equal(t, buildPhraseFailureWithCollator(phrase.tokens, c), phrase.failure, name)
+		column := ColumnDocument{Tokens: []Token{{Text: "zzz", Position: 0}, {Text: "zzz", Position: 1}, {Text: "zzz", Position: 2}, {Text: "zzz", Position: 3}}}
+		c.compares = 0
+		for range 10 {
+			require.False(t, phrase.matchDense(column, c))
+		}
+		require.Equal(t, 10*len(column.Tokens), c.compares, "only document comparisons; no repeated failure-table preparation")
+	}
+}
+
+func TestLocalMatchCompiledQueryConcurrentRead(t *testing.T) {
+	previous := collate.NewCollationEnabled()
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(previous)
+	for _, name := range []string{"utf8mb4_bin", "utf8mb4_0900_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci"} {
+		config := standardConfigForTest()
+		config.Collation, config.StopwordCollation = name, name
+		config.InnodbFtEnableStopword = true
+		analyzer, err := GetAnalyzer(config)
+		require.NoError(t, err)
+		for _, search := range []string{`+pre* -absent`, `+"cafe CAFÉ cafe never"`, `+"quick the fox"`, `+a_*`} {
+			query, err := CompileBooleanQuery(search, config)
+			require.NoError(t, err)
+			inputs := []string{"prefix cafe CAFÉ cafe never quick the fox a_tail", "unrelated cafe cafe cafe absent", "", "quick fox"}
+			want := make([]bool, len(inputs))
+			for i, input := range inputs {
+				doc, err := BuildDocument([]ColumnInput{{Text: input}, {IsNull: true}}, analyzer)
+				require.NoError(t, err)
+				want[i] = query.Match(doc)
 			}
-		})
+			var workers sync.WaitGroup
+			for range 8 {
+				workers.Go(func() {
+					for range 20 {
+						for i, input := range inputs {
+							doc, err := BuildDocument([]ColumnInput{{Text: input}, {IsNull: true}}, analyzer)
+							if err != nil || query.Match(doc) != want[i] {
+								t.Errorf("shared query/analyzer changed result: %s %s %q: %v", name, search, input, err)
+								return
+							}
+						}
+					}
+				})
+			}
+			workers.Wait()
+		}
 	}
 }
 
@@ -266,17 +367,63 @@ func TestCompileBooleanQueryNgram(t *testing.T) {
 	require.False(t, matchQueryForTest(t, config, "abc*", []ColumnInput{{Text: "abx"}}))
 }
 
-// TestCompileBooleanQueryNgramPhraseAcrossShortWord covers a phrase holding a
-// word too short to yield a gram: it matches the documents that hold the
-// phrase whatever text precedes it, and a phrase without the short word does
-// not match them.
-func TestCompileBooleanQueryNgramPhraseAcrossShortWord(t *testing.T) {
-	config := ngramConfigForTest()
-	for _, text := range []string{"gh x ij", "abcdef gh x ij", "x abcdef gh x ij"} {
-		require.True(t, matchQueryForTest(t, config, `"gh x ij"`, []ColumnInput{{Text: text}}), text)
-		require.False(t, matchQueryForTest(t, config, `"gh ij"`, []ColumnInput{{Text: text}}), text)
+func TestCompileBooleanQueryNgramShortWords(t *testing.T) {
+	const separator = "\u2063"
+	const wrappedFour = separator + "4" + separator
+	const wrappedTwelve = separator + "12" + separator
+	for _, collation := range []struct {
+		name             string
+		ignoresSeparator bool
+	}{
+		{"utf8mb4_bin", false},
+		{"utf8mb4_general_ci", false},
+		{"utf8mb4_unicode_ci", true},
+		{"utf8mb4_0900_ai_ci", true},
+	} {
+		t.Run(collation.name, func(t *testing.T) {
+			config := ngramConfigForTest()
+			config.Collation = collation.name
+			for _, search := range []string{"4", "+4", `"4"`, `"` + wrappedFour + `"`} {
+				for _, document := range []string{wrappedFour, separator + "45" + separator, separator + "14" + separator} {
+					require.Equal(t, collation.ignoresSeparator, matchQueryForTest(t, config, search, []ColumnInput{{Text: document}}),
+						"search=%q document=%q", search, document)
+				}
+				for _, document := range []string{"4", "45", wrappedTwelve} {
+					require.False(t, matchQueryForTest(t, config, search, []ColumnInput{{Text: document}}),
+						"search=%q document=%q", search, document)
+				}
+			}
+			require.True(t, matchQueryForTest(t, config, `"`+wrappedTwelve+`"`,
+				[]ColumnInput{{Text: separator + "123" + separator}}))
+			require.False(t, matchQueryForTest(t, config, `"4 12"`, []ColumnInput{{Text: wrappedTwelve}}))
+		})
 	}
-	require.True(t, matchQueryForTest(t, config, `"gh ij"`, []ColumnInput{{Text: "abcdef gh ij"}}))
+}
+
+func TestCompileBooleanQueryNgramStopwords(t *testing.T) {
+	config := ngramConfigForTest()
+	config.InnodbFtEnableStopword = true
+
+	// Stopwords longer than ngram_token_size are ignored by the NGRAM parser.
+	require.True(t, matchQueryForTest(t, config, "+the", []ColumnInput{{Text: "the"}}))
+	// At size 2, both grams of "caf" contain the built-in stopword "a".
+	require.False(t, matchQueryForTest(t, config, "+caf*", []ColumnInput{{Text: "cafe"}}))
+
+	// At size 3, the query gram "the" is filtered. A required term that
+	// disappears during analysis cannot match any document.
+	config.NgramTokenSize = 3
+	query, err := CompileBooleanQuery("+the", config)
+	require.NoError(t, err)
+	require.True(t, query.MatchesNothing())
+	require.False(t, matchQueryForTest(t, config, "+the", []ColumnInput{{Text: "the"}}))
+
+	// The same query and document become matchable when stopword filtering is
+	// explicitly disabled.
+	config.InnodbFtEnableStopword = false
+	query, err = CompileBooleanQuery("+the", config)
+	require.NoError(t, err)
+	require.False(t, query.MatchesNothing())
+	require.True(t, matchQueryForTest(t, config, "+the", []ColumnInput{{Text: "the"}}))
 }
 
 func TestCompileBooleanQueryNgramUnicodeNumber(t *testing.T) {
@@ -285,36 +432,26 @@ func TestCompileBooleanQueryNgramUnicodeNumber(t *testing.T) {
 	require.True(t, matchQueryForTest(t, config, "²", []ColumnInput{{Text: "²"}}))
 }
 
-func TestCompiledQueryEstimationMetadata(t *testing.T) {
-	simple, err := CompileBooleanQuery("+tidb", standardConfigForTest())
-	require.NoError(t, err)
-	require.False(t, simple.MatchesNothing())
-	require.Zero(t, simple.DocumentMatchCost())
-	term, ok := simple.SelectivityTerm()
-	require.True(t, ok)
-	require.Equal(t, "tidb", term)
-
-	filtered, err := CompileBooleanQuery("+go", standardConfigForTest())
-	require.NoError(t, err)
-	require.True(t, filtered.MatchesNothing())
-	_, ok = filtered.SelectivityTerm()
-	require.False(t, ok)
-
-	phrase, err := CompileBooleanQuery(`"tidb database"`, standardConfigForTest())
-	require.NoError(t, err)
-	require.Greater(t, phrase.MatchCost(), simple.MatchCost())
-	require.Equal(t, float64(1), phrase.DocumentMatchCost())
-	_, ok = phrase.SelectivityTerm()
-	require.False(t, ok)
-
-	sparsePhrase, err := CompileBooleanQuery(`"tidb a database"`, standardConfigForTest())
-	require.NoError(t, err)
-	require.Greater(t, sparsePhrase.DocumentMatchCost(), phrase.DocumentMatchCost())
-
-	ngram, err := CompileBooleanQuery("tidb", ngramConfigForTest())
-	require.NoError(t, err)
-	_, ok = ngram.SelectivityTerm()
-	require.False(t, ok)
+func TestCompiledQueryMatchesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		search string
+		want   bool
+	}{
+		{"+tidb", false},
+		{"+go", true},
+		{`"tidb database"`, false},
+		{`"tidb a database"`, false},
+		{"", true},
+		{"-tidb", true},
+	} {
+		t.Run(tc.search, func(t *testing.T) {
+			query, err := CompileBooleanQuery(tc.search, standardConfigForTest())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, query.MatchesNothing())
+		})
+	}
+	var nilQuery *Query
+	require.True(t, nilQuery.MatchesNothing())
 }
 
 func matchQueryForTest(t *testing.T, config AnalyzerConfig, query string, columns []ColumnInput) bool {
@@ -386,77 +523,10 @@ func TestCompileBooleanQueryMultiTokenTerm(t *testing.T) {
 	require.False(t, matches("baz -foo.bar", "baz bar"))
 	require.True(t, matches("baz -foo.bar", "baz qux"))
 
-	// A term the analyzer removes entirely still constrains nothing.
+	// A required term removed by the analyzer cannot match, as in InnoDB.
 	stopConfig := config
 	stopConfig.InnodbFtMinTokenSize = 5
 	query, err := CompileBooleanQuery("+abc", stopConfig)
 	require.NoError(t, err)
 	require.True(t, query.MatchesNothing(), "a required term that analyzes away can match nothing")
-}
-
-// TestCompileBooleanQueryRequiredTermAnalyzedAway covers a required term the
-// analyzer removes, a stopword or a word outside the token-size bounds. As in
-// MySQL, the term is dropped and the rest of the search applies; a search
-// left with no term at all matches nothing.
-func TestCompileBooleanQueryRequiredTermAnalyzedAway(t *testing.T) {
-	config := standardConfigForTest()
-	config.InnodbFtMinTokenSize = 3
-	config.InnodbFtEnableStopword = true
-	config.Stopwords = []string{"the"}
-	doc := []ColumnInput{{Text: "the go database"}}
-	other := []ColumnInput{{Text: "the go compiler"}}
-
-	for _, search := range []string{"+the +database", "+go +database", "+database +the", `+"the" +database`} {
-		query, err := CompileBooleanQuery(search, config)
-		require.NoError(t, err)
-		require.False(t, query.MatchesNothing(), search)
-		require.True(t, matchQueryForTest(t, config, search, doc), search)
-		require.False(t, matchQueryForTest(t, config, search, other), search)
-	}
-	// What remains keeps its own meaning: an optional term alone, and an
-	// excluded one.
-	require.True(t, matchQueryForTest(t, config, "+the database", doc))
-	require.False(t, matchQueryForTest(t, config, "+the database", other))
-	require.False(t, matchQueryForTest(t, config, "+go +database -the -go -database", doc))
-
-	for _, search := range []string{"+the", "+go", "+the +go", "the go", "+the -database"} {
-		query, err := CompileBooleanQuery(search, config)
-		require.NoError(t, err)
-		require.True(t, query.MatchesNothing(), search)
-		require.False(t, matchQueryForTest(t, config, search, doc), search)
-	}
-}
-
-// TestCompileBooleanQueryRankingOperators covers '~', '<' and '>', which in
-// MySQL only change a word's contribution to the relevance. MATCH is evaluated
-// here as a filter without a score, so they leave the word optional.
-func TestCompileBooleanQueryRankingOperators(t *testing.T) {
-	for _, config := range []AnalyzerConfig{standardConfigForTest(), ngramConfigForTest()} {
-		for _, op := range []string{"~", "<", ">"} {
-			require.True(t, matchQueryForTest(t, config, op+"apple", []ColumnInput{{Text: "apple pie"}}), op)
-			require.False(t, matchQueryForTest(t, config, op+"apple", []ColumnInput{{Text: "cherry pie"}}), op)
-			search := "+pie " + op + "apple"
-			require.True(t, matchQueryForTest(t, config, search, []ColumnInput{{Text: "apple pie"}}), search)
-			require.True(t, matchQueryForTest(t, config, search, []ColumnInput{{Text: "cherry pie"}}), search)
-			require.False(t, matchQueryForTest(t, config, search, []ColumnInput{{Text: "apple tart"}}), search)
-		}
-	}
-}
-
-// TestNgramQueryWithAtSign checks that an address can be searched for with
-// the NGRAM parser: '@' separates words there, as in MySQL's ngram scanner.
-func TestNgramQueryWithAtSign(t *testing.T) {
-	config := AnalyzerConfig{ParserType: model.FullTextParserTypeNgramV1, NgramTokenSize: 2}
-	analyzer, err := GetAnalyzer(config)
-	require.NoError(t, err)
-	query, err := CompileBooleanQuery("+user@example.com", config)
-	require.NoError(t, err)
-	for text, want := range map[string]bool{
-		"mail user@example.com today": true,
-		"mail admin@sample.org today": false,
-	} {
-		doc, err := BuildDocument([]ColumnInput{{Text: text}}, analyzer)
-		require.NoError(t, err)
-		require.Equal(t, want, query.Match(doc), text)
-	}
 }
