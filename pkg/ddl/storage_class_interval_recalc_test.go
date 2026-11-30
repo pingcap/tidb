@@ -469,6 +469,32 @@ func TestStorageClassIntervalRecalcDisabled(t *testing.T) {
 	require.Eventually(t, func() bool { return h.disabled.Load() == 2 }, 10*time.Second, time.Millisecond)
 	require.Len(t, h.rounds, 1, "the blocked round finishes before the disabled log")
 	waitStorageClassJobsDone(t, tk)
+
+	// The period becomes zero after a round decided to start but before it logs
+	// its start: the round reads the period again and submits nothing, although
+	// p202312 has crossed.
+	releaseStart := make(chan struct{})
+	startBlocked := make(chan struct{})
+	var blockStartOnce sync.Once
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterStorageClassIntervalRecalcRoundStarted", func() {
+		blockStartOnce.Do(func() {
+			close(startBlocked)
+			<-releaseStart
+		})
+	})
+	setMockStorageClassIntervalNow(h.now, "2026-12-01 00:00:00")
+	submittedBefore := h.submitted.Load()
+	h.period.Store(int64(time.Millisecond))
+	select {
+	case <-startBlocked:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "storage class interval recalculation round did not start")
+	}
+	h.period.Store(-1)
+	close(releaseStart)
+	require.Eventually(t, func() bool { return h.disabled.Load() == 3 }, 10*time.Second, time.Millisecond)
+	require.Equal(t, submittedBefore, h.submitted.Load())
+	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202312"])
 }
 
 // TestStorageClassIntervalRecalcUnreachableInvalidLessThan checks that a rule an

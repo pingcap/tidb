@@ -174,8 +174,7 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
-		failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
+		period := storageClassIntervalRecalcPeriod()
 		if period <= 0 {
 			if !loggedDisabled {
 				logutil.DDLLogger().Info("storage class interval recalculation disabled")
@@ -196,6 +195,12 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 	}
 }
 
+func storageClassIntervalRecalcPeriod() time.Duration {
+	period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
+	failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
+	return period
+}
+
 func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -213,8 +218,14 @@ func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
 	r.forgetFinishedJobs()
 	now := storageClassIntervalNow()
 	// The downgrade procedure treats the owner as idle when its latest
-	// recalculation line is the disabled one, so every round logs its start.
+	// recalculation line is the disabled one, so every round logs its start and
+	// then reads the period again: a period set to zero before the start line is
+	// seen here, and one set after it leaves the start line as the latest.
 	logutil.DDLLogger().Info("storage class interval recalculation round started", zap.Time("now", now))
+	failpoint.InjectCall("afterStorageClassIntervalRecalcRoundStarted")
+	if storageClassIntervalRecalcPeriod() <= 0 {
+		return
+	}
 	var tables, submitted, failed int
 	defer func() {
 		logutil.DDLLogger().Info("storage class interval recalculation round finished",
