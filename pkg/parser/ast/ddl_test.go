@@ -559,6 +559,9 @@ func TestAlterTableSpecRestore(t *testing.T) {
 
 func TestAlterTableWithSpecialCommentRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
+		{"affinity='table'", "/*T![affinity] AFFINITY = 'table' */"},
+		{"affinity_policy='fixed'", "/*T![affinity] AFFINITY_POLICY = 'fixed' */"},
+		{"partition `p 0` affinity_policy='AUTO'", "/*T![affinity] PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */"},
 		{"placement policy p1", "/*T![placement] PLACEMENT POLICY = `p1` */"},
 		{"placement policy p1 comment='aaa'", "/*T![placement] PLACEMENT POLICY = `p1` */ COMMENT = 'aaa'"},
 		{"partition p0 placement policy p1", "/*T![placement] PARTITION `p0` PLACEMENT POLICY = `p1` */"},

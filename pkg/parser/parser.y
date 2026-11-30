@@ -340,6 +340,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	addColumnarReplicaOnDemand "ADD_COLUMNAR_REPLICA_ON_DEMAND"
 	advise                     "ADVISE"
 	affinity                   "AFFINITY"
+	affinityPolicy             "AFFINITY_POLICY"
 	after                      "AFTER"
 	against                    "AGAINST"
 	ago                        "AGO"
@@ -2380,6 +2381,21 @@ AlterTableSpecSingleOpt:
 			Tp:             ast.AlterTablePartitionAttributes,
 			PartitionNames: []ast.CIStr{ast.NewCIStr($2)},
 			AttributesSpec: $3.(*ast.AttributesSpec),
+		}
+	}
+|	"AFFINITY_POLICY" EqOpt stringLit
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTableAffinityPolicy,
+			AffinityPolicy: $3,
+		}
+	}
+|	"PARTITION" Identifier "AFFINITY_POLICY" EqOpt stringLit
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTablePartitionAffinityPolicy,
+			PartitionNames: []ast.CIStr{ast.NewCIStr($2)},
+			AffinityPolicy: $5,
 		}
 	}
 |	"PARTITION" Identifier PartDefOptionList
@@ -7929,6 +7945,7 @@ UnReservedKeyword:
 |	"AUTO"
 |	"ASYNC"
 |	"AFFINITY"
+|	"AFFINITY_POLICY"
 |	"AFTER"
 |	"ALERT"
 |	"ALWAYS"
