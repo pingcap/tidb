@@ -21,13 +21,35 @@ that a Go call site ports as written: callers hold client-go's types
   (`cop_client::new_backoffer_with_vars`, nil vars = `kv.DefaultVars`); the
   task builders back off on the caller's `bo` (`sendBatch`, `ConstructMPPTasks`,
   the worker's on `retryBatchCopTask`); `mpp_backoff` is Go `bo.Backoff`.
-- [ ] R2 Commit returns Go's `error`. `kv.Transaction.Commit(ctx) error`
-  replaces `OptimisticCommitOutcome` / `TransactionCause` /
-  `OptimisticCoordinatorError` (about 550 references in 30 files: autoid, ddl,
-  domain, dxf, session, meta, store-driver-txn). Driver boundary is Go
-  `derr.ToTiDBErr`; callers test errors as Go does (`kv.ErrWriteConflict`,
-  `IsErrNotFound`, terror `Equal`). Undetermined stays Go's
-  `terror.ErrResultUndetermined`.
+- [ ] R2 Commit returns Go's `error`, replacing `OptimisticCommitOutcome` /
+  `TransactionCause` / `OptimisticCoordinatorError` (about 550 references in
+  30 files: autoid, ddl, domain, dxf, session, meta, store-driver-txn).
+  - [x] R2a (2026-11-30) `tidb-terror::error_equal` / `error_not_equal` (Go
+    `ErrorEqual`, terror.go:277: `Cause` both, identity, `RFCCode()` for two
+    terrors, else `Error()` text) with Go `TestErrorEqual`. `errors.Cause` was
+    already `root_cause` (the `source()` chain, Rust's one causer protocol);
+    `tikv_client::Error::External` now exposes the hook error as its
+    `source()`, as `Cause` unwraps `WithStack`. The carrier
+    (`Box<dyn Error + Send + Sync>`; a newtype could not implement
+    `std::error::Error`) lands with its first user in R2b.
+  - [ ] R2b One driver layer: `TikvTxn` + `TikvTransaction` collapse into Go's
+    `tikvTxn`; `Commit(ctx) -> Result<(), Error>` = `extractKeyErr`
+    (`extractKeyExistsErr` over `CacheTableInfo` / `GetTableInfo`) then
+    `ToTiDBErr`. Old `commit()` stays as a thin adapter while callers move.
+    `DuplicateKeyHint` path deleted.
+  - [ ] R2c `@@tidb_last_txn_info` through Go's `kv.CommitHook` (client-go
+    TxnInfo JSON) and `CommitTS()`: the receipt, `CommittedTxnInfo` and the
+    `commit_mode` slot go. `CleanupFailed` goes (Go cleans up in the
+    background and returns the original error); `Undetermined` is
+    `terror.ErrResultUndetermined` from `ToTiDBErr` (error.go:204).
+  - [ ] R2d Callers per crate (autoid, ddl, domain, dxf, session, meta) test
+    errors as Go does; then delete the outcome types and the adapter.
+  - [ ] R2e `Transaction` / `Storage` move to `tidb-kv` with Go's method set:
+    writes through the MemBuffer's `Set` / `Delete`, `Commit(ctx)` takes no
+    mutations.
+  - Oracle for commit error text: real-TiDB captures (write conflict,
+    duplicate entry, schema changed, undetermined); the replay compares no
+    error text.
 - [ ] R3 One `context.Context` (`tidb-go-context`): replaces
   `schemaver::Context`, serverstate `SleepContext`, `UnaryCallContext`,
   `CancelHandle`, `MppContext::check` polling; client `Cancellation` derives

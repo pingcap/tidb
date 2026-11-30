@@ -923,6 +923,25 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
 #[cfg(test)]
 mod tests {
+    /// client-go `checkSchemaValid` returns `errors.WithStack(err)`; Go
+    /// `errors.Cause` unwraps it to the checker's own error.
+    #[test]
+    fn a_hook_error_is_the_commit_errors_cause() {
+        let schema = tidb_txnkv::transaction::SchemaLeaseError {
+            error: tidb_terror::TerrorError::synthesize(
+                tidb_terror::TerrorClass::Domain,
+                tidb_terror::TerrorCode::new(8028),
+                "Information schema is changed",
+            ),
+        };
+        let error = tikv_client::Error::External(Box::new(schema.clone()));
+        assert_eq!(
+            tidb_terror::root_cause(&error).downcast_ref::<tidb_txnkv::transaction::SchemaLeaseError>(),
+            Some(&schema)
+        );
+        assert!(tidb_terror::error_equal(Some(&error), Some(&schema)));
+    }
+
     use tikv_client::proto::kvrpcpb::{KeyError, SharedLockLost};
 
     use super::{classify_cause, TikvTransactionError};

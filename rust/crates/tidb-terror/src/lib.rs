@@ -617,6 +617,65 @@ mod registered_std_tests {
     }
 }
 
+/// Source `ErrorEqual`: the two errors' causes are the same error, two
+/// terrors with one RFC code, or other errors with one message.
+pub fn error_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Error + 'static)>) -> bool {
+    let (Some(e1), Some(e2)) = (err1.map(root_cause), err2.map(root_cause)) else {
+        return err1.is_none() && err2.is_none();
+    };
+    if std::ptr::addr_eq(e1, e2) {
+        return true;
+    }
+    match (e1.downcast_ref::<TerrorError>(), e2.downcast_ref::<TerrorError>()) {
+        (Some(te1), Some(te2)) => te1.rfc_code() == te2.rfc_code(),
+        _ => e1.to_string() == e2.to_string(),
+    }
+}
+
+/// Source `ErrorNotEqual`.
+pub fn error_not_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Error + 'static)>) -> bool {
+    !error_equal(err1, err2)
+}
+
+#[cfg(test)]
+mod error_equal_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestError;
+    impl fmt::Display for TestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("test error")
+        }
+    }
+    impl Error for TestError {}
+
+    /// Go `TestErrorEqual`'s `ErrorEqual` assertions (its `errors.Trace`
+    /// lines test pingcap/errors, which has no Rust port: Rust errors
+    /// propagate with `?`).
+    #[test]
+    fn test_error_equal() {
+        let e1 = TestError;
+        let e2 = annotate(Arc::new(TestError), "annotated");
+        let e4 = TestError;
+        assert!(error_equal(Some(&e1), Some(&e2)));
+        assert!(error_equal(Some(&e1), Some(&e4)));
+
+        assert!(error_equal(None, None));
+        assert!(error_not_equal(Some(&e1), None));
+        let code1 = TerrorCode::new(9001);
+        let code2 = TerrorCode::new(9002);
+        let te1 = TerrorError::synthesize(TerrorClass::Parser, code1, "abc");
+        let te3 = TerrorError::synthesize(TerrorClass::Kv, code1, "abc");
+        let te4 = TerrorError::synthesize(TerrorClass::Kv, code2, "abc");
+        assert!(!error_equal(Some(&te1), Some(&te3)));
+        assert!(!error_equal(Some(&te3), Some(&te4)));
+        // Two terrors with one RFC code are equal whatever their messages.
+        let te5 = TerrorError::synthesize(TerrorClass::Kv, code1, "other");
+        assert!(error_equal(Some(&te3), Some(&te5)));
+    }
+}
+
 /// Source `ErrClass.EqualClass`, following context wrappers to their root cause.
 pub fn equal_class(class: TerrorClass, error: Option<&(dyn Error + 'static)>) -> bool {
     error

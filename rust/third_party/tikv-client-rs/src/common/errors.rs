@@ -218,9 +218,10 @@ pub enum Error {
     /// The error a caller-supplied hook returned, unchanged: client-go
     /// passes a hook's `error` through as is (e.g. `checkSchemaValid`
     /// returns `SchemaLeaseChecker.CheckBySchemaVer`'s error), so the caller
-    /// recognizes its own error type in the commit's error.
+    /// recognizes its own error type in the commit's error. It is the
+    /// hook error's `source()`, as `errors.Cause` unwraps `WithStack`.
     #[error("{0}")]
-    External(Box<dyn std::error::Error + Send + Sync>),
+    External(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("PessimisticLock error: {:?}", inner)]
     PessimisticLockError {
         inner: Box<Error>,
