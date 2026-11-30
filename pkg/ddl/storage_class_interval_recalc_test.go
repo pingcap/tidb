@@ -299,9 +299,16 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseJobs) }) }
 	// Release the blocked DDL workers even if an assertion below fails.
 	t.Cleanup(release)
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(*model.Job) {
-		<-releaseJobs
+	// beforeJobStep runs before each DDL job step; later steps of the test
+	// replace it.
+	var beforeJobStep atomic.Pointer[func(*model.Job)]
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if fn := beforeJobStep.Load(); fn != nil {
+			(*fn)(job)
+		}
 	})
+	blockJobs := func(*model.Job) { <-releaseJobs }
+	beforeJobStep.Store(&blockJobs)
 	h.submitted.Store(0)
 	schemaVerBefore := dom.InfoSchema().SchemaMetaVersion()
 	transitionsBefore = storageClassTransitionCount(t, tk)
@@ -339,6 +346,66 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202401"])
 	// Only the user's ALTER bumped the schema version.
 	require.Equal(t, schemaVerBefore+1, dom.InfoSchema().SchemaMetaVersion())
+
+	// Start over with the interval rule.
+	h.period.Store(int64(time.Millisecond))
+	setMockStorageClassIntervalNow(h.now, "2026-10-31 18:00:00")
+	tk.MustExec("DROP TABLE t")
+	tk.MustExec(storageClassIntervalTable)
+	h.waitFreshRounds(t, 2)
+	waitStorageClassJobsDone(t, tk)
+	require.Equal(t, map[string]string{"p202310": "IA", "p202311": "STANDARD", "p202312": "STANDARD", "pmax": "STANDARD"},
+		storageClassPartitionTiers(t, tk, "t"))
+
+	// A READ ONLY database does not block recalculation jobs.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+	tk.MustExec("ALTER DATABASE test READ ONLY = 1")
+	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
+	require.Eventually(t, func() bool {
+		return storageClassPartitionTiers(t, tk, "t")["p202311"] == "IA"
+	}, 10*time.Second, 10*time.Millisecond)
+	waitStorageClassJobsDone(t, tk)
+	tk.MustExec("ALTER DATABASE test READ ONLY = 0")
+
+	// A cancelled recalculation job releases the table, so a later round
+	// submits it again.
+	tkCancel := testkit.NewTestKit(t, store)
+	var cancelled atomic.Bool
+	cancelJob := func(job *model.Job) {
+		if job.Type == model.ActionModifyEngineAttribute && cancelled.CompareAndSwap(false, true) {
+			tkCancel.MustQuery("ADMIN CANCEL DDL JOBS " + strconv.FormatInt(job.ID, 10))
+		}
+	}
+	beforeJobStep.Store(&cancelJob)
+	h.submitted.Store(0)
+	setMockStorageClassIntervalNow(h.now, "2026-12-01 00:00:00")
+	require.Eventually(t, func() bool {
+		return storageClassPartitionTiers(t, tk, "t")["p202312"] == "IA"
+	}, 10*time.Second, 10*time.Millisecond)
+	require.True(t, cancelled.Load())
+	require.GreaterOrEqual(t, h.submitted.Load(), int64(2))
+	waitStorageClassJobsDone(t, tk)
+
+	// The partition a round wants to move is dropped before the job is
+	// submitted: the job finds no change and does nothing.
+	tk.MustExec(`ALTER TABLE t REORGANIZE PARTITION pmax INTO (PARTITION p202401 VALUES LESS THAN ('2024-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))`)
+	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202401"])
+	var verAfterDrop atomic.Int64
+	dropHook := func() {
+		testkit.NewTestKit(t, store).MustExec("ALTER TABLE test.t DROP PARTITION p202401")
+		verAfterDrop.Store(dom.InfoSchema().SchemaMetaVersion())
+	}
+	h.beforeSubmit.Store(&dropHook)
+	h.submitted.Store(0)
+	setMockStorageClassIntervalNow(h.now, "2027-01-01 00:00:00")
+	require.Eventually(t, func() bool { return verAfterDrop.Load() != 0 }, 10*time.Second, 10*time.Millisecond)
+	waitStorageClassJobsDone(t, tk)
+	h.waitFreshRounds(t, 2)
+	require.EqualValues(t, 1, h.submitted.Load())
+	require.Equal(t, map[string]string{"p202310": "IA", "p202311": "IA", "p202312": "IA", "pmax": "STANDARD"},
+		storageClassPartitionTiers(t, tk, "t"))
+	require.Equal(t, verAfterDrop.Load(), dom.InfoSchema().SchemaMetaVersion())
 }
 
 func TestStorageClassIntervalRecalcDisabled(t *testing.T) {

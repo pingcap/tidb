@@ -128,6 +128,10 @@ create table t (dt datetime) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA",
 select table_name,partition_name,TIDB_STORAGE_CLASS FROM information_schema.partitions WHERE table_name = 't' and table_schema = 'ddl__storage_class';
 -- error 8271
 alter table t ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"2023-02-01"}}';
+-- error 8271
+alter table t ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"2023/02/01 10:00:00"}}';
+-- error 8271
+alter table t ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 400 YEAR"}}';
 drop table if exists t;
 -- error 8271
 create table t (id int) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"INTERVAL 1 DAY"}}' partition by range (id) (partition p0 values less than (100));
