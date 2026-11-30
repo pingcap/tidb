@@ -142,17 +142,8 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first, got)
 
-	readDone := make(chan error, 1)
-	go func() {
-		_, readErr := conn.Read(got)
-		readDone <- readErr
-	}()
-	require.NoError(t, conn.SetReadDeadline(time.Now()))
-	select {
-	case err = <-readDone:
-	case <-time.After(time.Second):
-		t.Fatal("read deadline did not interrupt the packet handler")
-	}
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(20*time.Millisecond)))
+	_, err = conn.Read(got)
 	var netErr net.Error
 	require.ErrorAs(t, err, &netErr)
 	require.True(t, netErr.Timeout())
@@ -175,7 +166,7 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 
 	// An interrupt must let a packet read return without waiting for peer data.
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Hour)))
-	readDone = make(chan error, 1)
+	readDone := make(chan error, 1)
 	go func() {
 		_, readErr := conn.Read(got)
 		readDone <- readErr
@@ -256,4 +247,75 @@ func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 	_ = client.Close()
 	wg.Wait()
 	require.Greater(t, probes, 0)
+}
+
+type blockedReadConn struct {
+	net.Conn
+	readStarted   chan struct{}
+	releaseRead   chan struct{}
+	closeReturned chan struct{}
+}
+
+func (c *blockedReadConn) Read(b []byte) (int, error) {
+	close(c.readStarted)
+	<-c.releaseRead
+	return c.Conn.Read(b)
+}
+
+func (c *blockedReadConn) Close() error {
+	err := c.Conn.Close()
+	close(c.closeReturned)
+	return err
+}
+
+func TestBufferedReadConnCloseWaitsForReadLoop(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	underlying := &blockedReadConn{
+		Conn:          server,
+		readStarted:   make(chan struct{}),
+		releaseRead:   make(chan struct{}),
+		closeReturned: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(underlying.releaseRead) }) }
+	defer release()
+
+	conn := NewBufferedReadConn(underlying)
+	conn.StartReadLoop()
+	select {
+	case <-underlying.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("network reader did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- conn.Close() }()
+	select {
+	case <-underlying.closeReturned:
+	case <-time.After(time.Second):
+		t.Fatal("underlying connection was not closed")
+	}
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned before the network reader exited")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Close did not wait for the network reader to exit")
+	}
+}
+
+func TestBufferedReadConnStartReadLoopAfterClose(t *testing.T) {
+	_, server := newTCPConnPair(t)
+	conn := NewBufferedReadConn(server)
+	require.NoError(t, conn.Close())
+	conn.StartReadLoop()
+	if conn.readLoop.Load() != nil {
+		t.Fatal("a closed connection must not start a network reader")
+	}
 }

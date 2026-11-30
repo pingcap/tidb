@@ -1210,9 +1210,9 @@ func (s *Server) KillAllConnections() {
 			terror.Log(err)
 		}
 		if conn.bufReadConn != nil {
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
+			// Close wakes a blocked read; interrupt also prevents later reads from
+			// consuming bytes already buffered before shutdown.
+			conn.bufReadConn.InterruptRead()
 		}
 		killQuery(conn, false, false)
 	}
