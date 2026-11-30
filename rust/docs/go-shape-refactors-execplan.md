@@ -104,6 +104,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   serve meta_txn, autoid, the opener, domain and dxf.
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
+  Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
+  lines: Go `LazyTxn`'s pending state) -> `dyn OpenClusterTransaction`
+  (domain-core) -> `SessionTransaction` (store-driver-txn, Mutex'd
+  `Optimistic | Pessimistic{lock_values} | Finished`) -> `TikvTxn`; Go is
+  `LazyTxn` -> `tikvTxn{*KVTxn}`. `OpenClusterTransaction` (34 methods:
+  activation, snapshot, commit / rollback, the lock family,
+  for-update-ts, option setters) is a second Go `kv.Transaction` beside
+  `tidb_kv::kv_storage::Transaction`. Order: (1) one `kv.Transaction`
+  trait in `tidb-kv` with Go's method names, the lock family as Go's
+  `LockKeys(ctx, lockCtx, keys)` with `LockCtx`; (2) `TikvTxn` implements
+  it (Go `tikvTxn`), and `SessionTransaction`'s per-state fields
+  (`lock_values` = `LockCtx.Values`, fair locking, assertion level) move to
+  where Go keeps them; (3) `LazyClusterTransaction` holds it as `LazyTxn`
+  holds `kv.Transaction`, and `SessionTransaction` goes.
 - [x] R2c done (2026-11-30): client-rust marshals Go's `TxnInfo` struct;
   `SessionVars.last_txn_info` is a `LastTxnInfo` cell the hook shares;
   `SessionTransactionOptions.commit_hook` (Go `kv.CommitHook`) is set at
@@ -294,8 +308,9 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - [ ] R4 Tests on `tidb_session::testkit`, placed by Go test file.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
-- [ ] R6 client-rust: upstream the 7 locally patched files so the vendored
-  copy round-trips without reverse patches.
+- [x] R6 (2026-12-01): the four local client-rust patches (tonic / prost
+  0.14) are upstream as ngaut/client-rust 9b662cb (lib suite 1825 passed);
+  the patch directory is gone and the vendored copy equals upstream.
 
 ## Surprises & Discoveries
 

@@ -78,10 +78,12 @@ leader transfer and blocked shutdown pass together.
 ## The vendored client
 
 `sync-tikv-client-rs.sh` replaces `third_party/tikv-client-rs` with
-`ngaut/client-rust` master plus `third_party/patches/tikv-client-rs`, and
-regenerates its protobuf bindings. The tracked copy also carries edits made
-in place that are not in the patch set, which a sync would discard: turn them
-into patches before syncing. Name the synced commit in the commit message.
+`ngaut/client-rust` master (plus any `third_party/patches/tikv-client-rs`;
+there are none since 2026-12-01: the copy equals upstream 9b662cb) and
+regenerates its protobuf bindings (libprotoc 36.2). A client change is made
+upstream first (push to `ngaut/client-rust` master), then synced; an edit made
+only in the tracked copy is lost on the next sync. Name the synced commit in
+the commit message.
 
 Parser and lexer comparisons share `difftest`: from `rust/`, run
 `cargo nextest run --locked -p difftest`. Source-inventory
