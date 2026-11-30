@@ -241,6 +241,18 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `exhausted_backoff`; the pipelined flush's write conflict goes through
   `extractKeyErr`; the session tests' mock lock fails with client-go's
   error.
+- [ ] R2e-1 (recon 2026-11-30): `kv_storage::Transaction` gains Go
+  `kv.Mutator`'s `Set` / `Delete` (and the flag/assertion setters the
+  `BufferMutation` callers need: `SetWithFlags`, `SetAssertion`), and
+  `commit(self, call)` takes no mutations. Callers that hand mutations to
+  commit today: cluster_transactions (autocommit restricted), bootstrap
+  publish, mysql_bootstrap jobs, cluster_table_storage (2), meta_txn,
+  autoid (1), sequence (3), conflictedkv deleter; mocks in tidb-kv tests,
+  ddl-session tests, conflictedkv tests, tidb-autoid's scripted store.
+- [ ] Held (from R2g-1): Go's `handlePessimisticLockError` only fails the
+  statement for a non-retryable lock error; Rust ends the transaction for
+  one outside the statement-scoped set. Check Go's session for each such
+  error (shared lock lost, assertion, region / PD) before changing it.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations.
