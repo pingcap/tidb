@@ -266,6 +266,7 @@ const (
 	SystemUser           = "system_user"
 	User                 = "user"
 	Version              = "version"
+	VersionWithUpdate    = "version_with_update"
 	TiDBVersion          = "tidb_version"
 	TiDBIsDDLOwner       = "tidb_is_ddl_owner"
 	TiDBDecodePlan       = "tidb_decode_plan"
