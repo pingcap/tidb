@@ -812,7 +812,7 @@ impl<S: PdClient> TikvTxn<S> {
         Ok(receipt)
     }
     /// Go `tikvTxn.extractKeyErr`.
-    fn extract_key_err(&mut self, error: crate::TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {
+    pub(crate) fn extract_key_err(&mut self, error: crate::TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {
         let error = crate::driver::tikv_transaction::go_error(error);
         let source: &(dyn std::error::Error + 'static) = error.as_ref();
         if let Some(exists) = tikv_client::error::chain(source)
@@ -989,14 +989,14 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn finish_statement(
         &mut self,
         successful: bool,
-    ) -> Result<(), tidb_kv::transaction::PessimisticLockFailure> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self.is_statement_locking() {
             if successful {
                 self.done_statement_locking()
             } else {
                 self.cancel_statement_locking()
             }
-            .map_err(lock_error)?;
+            .map_err(|error| self.extract_key_err(error))?;
         }
         if let Some(stage) = self.statement_stage.take() {
             if successful {
@@ -1008,25 +1008,17 @@ impl<S: PdClient> TikvTxn<S> {
         Ok(())
     }
     /// Allocates a fresh statement timestamp and forwards the native fair retry hook.
-    pub fn advance_for_update_ts(&mut self) -> Result<u64, tidb_kv::transaction::PessimisticLockFailure> {
+    pub fn advance_for_update_ts(&mut self) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let store = &self.store;
         let timestamp = store
             .block_on(store.store().current_timestamp())
-            .map_err(|error| {
-                tidb_kv::transaction::PessimisticLockFailure::Transaction(TransactionCause::Timestamp {
-                    detail: error.to_string(),
-                })
-            })?
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?
             .version();
         if timestamp <= self.for_update_ts {
-            return Err(tidb_kv::transaction::PessimisticLockFailure::Transaction(
-                TransactionCause::Timestamp {
-                    detail: "for_update_ts did not advance".to_owned(),
-                },
-            ));
+            return Err("for_update_ts did not advance".into());
         }
         if self.is_statement_locking() {
-            self.retry_statement_locking().map_err(lock_error)?;
+            self.retry_statement_locking().map_err(|error| self.extract_key_err(error))?;
         }
         if let Some(stage) = self.statement_stage.take() {
             self.cleanup(stage);
@@ -1041,7 +1033,7 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
         call: &UnaryCallContext,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, tidb_kv::transaction::PessimisticLockFailure> {
+    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(keys, wait, call, false, false, false)
     }
     /// Locks keys and returns values from the statement lock context.
@@ -1050,7 +1042,7 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
         call: &UnaryCallContext,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, tidb_kv::transaction::PessimisticLockFailure> {
+    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(keys, wait, call, true, false, false)
     }
     /// Go `LockCtx.LockOnlyIfExists` with `InitReturnValues`: locks only the
@@ -1061,7 +1053,7 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
         call: &UnaryCallContext,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, tidb_kv::transaction::PessimisticLockFailure> {
+    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(
             keys,
             wait,
@@ -1078,7 +1070,7 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[Vec<u8>],
         wait: tidb_kv::transaction::LockWaitTime,
         call: &UnaryCallContext,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, tidb_kv::transaction::PessimisticLockFailure> {
+    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.acquire(keys, wait, call, false, false, true)
     }
     fn acquire(
@@ -1089,7 +1081,7 @@ impl<S: PdClient> TikvTxn<S> {
         return_values: bool,
         lock_only_if_exists: bool,
         in_share_mode: bool,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, tidb_kv::transaction::PessimisticLockFailure> {
+    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.calls.set(call);
         self.apply_statement_kv_context();
         self.start_statement();
@@ -1158,19 +1150,8 @@ impl<S: PdClient> TikvTxn<S> {
                         .await
                 }
             })
-            .map_err(|error| {
-                let mut failure = lock_error(crate::TikvTransactionError::Client(error));
-                if let [requested] = keys {
-                    match &mut failure {
-                        tidb_kv::transaction::PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key }
-                        | tidb_kv::transaction::PessimisticLockFailure::LockWaitTimeout { key } => {
-                            key.clone_from(requested)
-                        }
-                        _ => {}
-                    }
-                }
-                failure
-            })?;
+            // Go `tikvTxn.LockKeys`: `extractKeyErr` of client-go's error.
+            .map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
         if context.max_locked_with_conflict_ts != 0 {
             // Go `tikvTxn.generateWriteConflictForLockedWithConflict`.
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/driver/txn/lockedWithConflictOccurs");
@@ -1209,46 +1190,6 @@ impl<S: PdClient> TikvTxn<S> {
         self.finish_without_writes()
     }
 }
-fn lock_error(error: crate::TikvTransactionError) -> tidb_kv::transaction::PessimisticLockFailure {
-    if let crate::TikvTransactionError::Client(error) = &error {
-        if tikv_client::error::is_lock_acquire_fail_and_no_wait_set(error) {
-            return tidb_kv::transaction::PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key: Vec::new() };
-        }
-        if tikv_client::error::is_lock_wait_timeout(error) {
-            return tidb_kv::transaction::PessimisticLockFailure::LockWaitTimeout { key: Vec::new() };
-        }
-        fn unwrapped(error: &tikv_client::Error) -> &tikv_client::Error {
-            match error {
-                tikv_client::Error::PessimisticLockError { inner, .. } => unwrapped(inner),
-                tikv_client::Error::ExtractedErrors(errors)
-                | tikv_client::Error::MultipleKeyErrors(errors)
-                    if !errors.is_empty() =>
-                {
-                    unwrapped(&errors[0])
-                }
-                _ => error,
-            }
-        }
-        // Go `ToTiDBErr`: retain the killer signal and the statement boundary.
-        if matches!(unwrapped(error), tikv_client::Error::QueryInterruptedWithSignal(_)) {
-            if let tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) =
-                tidb_store_driver_error::driver_error::to_tidb_err(error)
-            {
-                return tidb_kv::transaction::PessimisticLockFailure::Interrupted(converted);
-            }
-        }
-        if let tikv_client::Error::Deadlock(deadlock) = unwrapped(error) {
-            return tidb_kv::transaction::PessimisticLockFailure::Deadlock(deadlock.clone());
-        }
-    }
-    match crate::driver::tikv_transaction::classify_cause(&error) {
-        TransactionCause::WriteConflict { detail, .. } => {
-            tidb_kv::transaction::PessimisticLockFailure::WriteConflict { detail }
-        }
-        cause => tidb_kv::transaction::PessimisticLockFailure::Transaction(cause),
-    }
-}
-
 impl<S: PdClient> Drop for TikvTxn<S> {
     fn drop(&mut self) {
         if self.kv_txn.inner_mut().is_valid() {

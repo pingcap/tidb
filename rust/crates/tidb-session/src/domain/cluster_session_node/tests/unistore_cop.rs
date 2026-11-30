@@ -2796,6 +2796,31 @@ fn snapshot_provider_batch_real_storage_switches_without_exposing_buffered_write
     }
 }
 
+/// Go `TestLazyUniquenessCheck`'s "DML returns error => abort txn" case
+/// (`tests/realtikvtest/pessimistictest/pessimistic_test.go`): the DELETE's
+/// pessimistic lock meets the lazily inserted duplicate in TiKV, and
+/// `tikvTxn.extractKeyExistsErr` names it from the cached table info.
+#[test]
+fn lazy_uniqueness_duplicate_found_by_a_later_lock_is_named_and_aborts() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(943)).unwrap();
+    rows(&mut session, "CREATE DATABASE lazy_lock");
+    rows(&mut session, "USE lazy_lock");
+    rows(&mut session, "CREATE TABLE t4 (id INT PRIMARY KEY, v INT, KEY i1(v))");
+    rows(&mut session, "INSERT INTO t4 VALUES (1, 1)");
+    rows(&mut session, "SET tidb_constraint_check_in_place_pessimistic=OFF");
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    rows(&mut session, "INSERT INTO t4 VALUES (1, 2), (2, 2)");
+    let error = session.node_conn().execute_write("DELETE FROM t4 WHERE id = 1").unwrap_err();
+    assert_eq!(
+        error.message,
+        "transaction aborted because lazy uniqueness check is enabled and an error occurred: \
+         [kv:1062]Duplicate entry '1' for key 't4.PRIMARY'",
+        "{error:?}"
+    );
+    assert_eq!(displayed(rows(&mut session, "SELECT * FROM t4 ORDER BY id")), vec![vec!["1", "1"]]);
+}
+
 #[test]
 fn deferred_uniqueness_batch_terminal_dml_error_aborts_prior_writes() {
     let (stack, _users) = cop_backed_stack();

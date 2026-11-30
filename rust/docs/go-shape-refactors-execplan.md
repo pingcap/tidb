@@ -222,6 +222,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   statement retry and the SQL conversion test it as Go does; (3)
   `PessimisticLockFailure`, `TransactionCause` and `classify_client_cause`
   go.
+- [x] R2g-1 (2026-11-30): `TikvTxn`'s lock calls (`acquire*`,
+  `finish_statement`, `advance_for_update_ts`) return Go's error
+  (`extractKeyErr`, with the SQL buffer's table infos as `idxNameCache`, so
+  a lock-time duplicate is named as the commit's is); the session
+  classifies it (`lock_error_action`: write conflict / retryable deadlock
+  retry, `ErrKeyExists` / no-wait / lock-wait / killed fail the statement)
+  and converts it (`lock_error_to_sql_error`: deadlock is
+  `exeerrors.ErrDeadlock`, any other `ToSQLError` through
+  `go_error_to_sql_error`). Held Go difference, not changed here: Rust ends
+  the transaction for a lock error outside the statement-scoped set; Go's
+  `handlePessimisticLockError` only fails the statement.
+- [ ] R2g-2 `PessimisticLockFailure`, `lock_failure_to_sql_error`,
+  `is_retryable_statement_failure`, `TransactionCause` and
+  `classify_client_cause` go once nothing reads them.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations.

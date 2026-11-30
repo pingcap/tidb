@@ -71,9 +71,9 @@ use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
 use tidb_store_driver_error::pessimistic_lock_error::{
-    duplicate_cause, duplicate_key_sql_error, transaction_cause_to_sql_error,
-    is_retryable_statement_failure, lock_failure_to_sql_error, locked_with_conflict_error,
-    LockSqlError, PessimisticStatementRetry,
+    go_error_to_sql_error, lock_error_action, lock_error_deadlock, lock_error_to_sql_error,
+    locked_with_conflict_error, transaction_cause_to_sql_error, LockErrorAction, LockSqlError,
+    PessimisticStatementRetry,
 };
 
 /// What one statement's lock acquisition came to -- the session layer's
@@ -233,6 +233,9 @@ fn acquire_statement_locks<S: StoreClient>(
     // KVTxn owns held-key filtering, existence checks, rollback of partial
     // lock attempts, and fair-lock retry state. TiDB only classifies the SQL
     // result and asks its statement provider for a newer read timestamp.
+    // Go `tikvTxn.extractKeyExistsErr` names a duplicate from the tables the
+    // executors cached (`CacheTableInfo`).
+    transaction.set_idx_name_cache(duplicate_hints.clone());
     let result = if in_share_mode {
         transaction.acquire_shared_locks(keys, wait, call)
     } else if lock_only_if_exists {
@@ -268,36 +271,22 @@ fn acquire_statement_locks<S: StoreClient>(
                 newly_locked: acquired.keys,
             }
         }
-        Err(failure) => {
-            if let PessimisticLockFailure::Deadlock(detail) = &failure {
-                tidb_deadlockhistory::recording::record_deadlock(detail);
+        Err(error) => {
+            let error: &(dyn std::error::Error + 'static) = error.as_ref();
+            if let Some(deadlock) = lock_error_deadlock(error) {
+                tidb_deadlockhistory::recording::record_deadlock(deadlock);
             }
-            // Go `handlePessimisticLockError`: `ErrKeyExists` fails the
-            // statement only; the transaction keeps its earlier writes and
-            // locks (StmtRollback), hinted message or not.
-            if let PessimisticLockFailure::Transaction(cause) = &failure {
-                if duplicate_cause(cause) {
-                    let value = match cause {
-                        TransactionCause::AlreadyExists { value, .. } if !value.is_empty() => value.clone(),
-                        _ => transaction.select_staged_value(cause.key()),
-                    };
-                    return LockKeysOutcome::StatementError(duplicate_key_sql_error(
-                        &duplicate_hints.extract_key_exists_err(cause.key(), &value),
-                    ));
+            // Go `handlePessimisticLockError`: a write conflict or a
+            // retryable deadlock retries the statement; `ErrKeyExists` and the
+            // lock-wait errors fail it only (StmtRollback).
+            let sql_error = lock_error_to_sql_error(error);
+            match lock_error_action(error) {
+                LockErrorAction::RetryStatement => {
+                    lock_values.current.clear();
+                    LockKeysOutcome::RetryStatement { lock_error: sql_error, newly_locked: Vec::new() }
                 }
-            }
-            if is_retryable_statement_failure(&failure) {
-                lock_values.current.clear();
-                return LockKeysOutcome::RetryStatement {
-                    lock_error: lock_failure_to_sql_error(&failure),
-                    newly_locked: Vec::new(),
-                };
-            }
-            let error = lock_failure_to_sql_error(&failure);
-            if failure.is_statement_scoped() {
-                LockKeysOutcome::StatementError(error)
-            } else {
-                LockKeysOutcome::TransactionError(error)
+                LockErrorAction::StatementError => LockKeysOutcome::StatementError(sql_error),
+                LockErrorAction::TransactionError => LockKeysOutcome::TransactionError(sql_error),
             }
         }
     }
@@ -1192,7 +1181,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         match &mut *state {
             SessionTransactionState::Pessimistic { transaction, .. } => transaction
                 .advance_for_update_ts()
-                .map_err(|error| StorageError::Backend(lock_failure_to_sql_error(&error).message)),
+                .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
             _ => Err(StorageError::Backend(
                 "only a pessimistic transaction advances its for-update timestamp".to_owned(),
             )),
@@ -2519,40 +2508,17 @@ fn schema_lease_for_keys<'a>(
 /// `handleAssertionFailure`, then `terror.ToSQLError`. A write conflict keeps
 /// its retry arguments.
 pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
-    if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) =
-        error.downcast_ref()
-    {
+    if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
         let args = crate::txn_error::new_write_conflict_args(conflict, *redaction);
         return transaction_cause_to_sql_error(&TransactionCause::WriteConflict {
             detail: args.detail(),
             args: Some(Box::new(args)),
         });
     }
-    if let Some(error) = error.downcast_ref::<tidb_terror::TerrorError>() {
-        return LockSqlError::from(tidb_terror::MysqlError::from_terror(error));
-    }
     if let Some(error) = error.downcast_ref::<OptimisticCoordinatorError>() {
         return coordinator_sql_error(error.clone());
     }
-    if let Some(schema) = tikv_client::error::chain(error)
-        .find_map(|e| e.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>())
-    {
-        return LockSqlError::from(tidb_terror::MysqlError::from_terror(&schema.error));
-    }
-    if let Some(failed) = tikv_client::error::chain(error)
-        .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
-    {
-        let failed = &failed.assertion_failed;
-        return transaction_cause_to_sql_error(&TransactionCause::AssertionFailed {
-            key: failed.key.clone(),
-            assertion: failed.assertion,
-            start_ts: failed.start_ts,
-            existing_start_ts: failed.existing_start_ts,
-            existing_commit_ts: failed.existing_commit_ts,
-            detail: String::new(),
-        });
-    }
-    LockSqlError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+    go_error_to_sql_error(error)
 }
 
 fn storage_sql_error(error: StorageError) -> LockSqlError {

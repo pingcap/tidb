@@ -994,7 +994,7 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
 /// owner.
 #[test]
 fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
-    use tidb_kv::transaction::{LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
     let mut owner = pessimistic(&store);
@@ -1006,9 +1006,10 @@ fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
     let failure = waiter
         .acquire_locks(&[b"k".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap_err();
+    // Go `ToTiDBErr`'s `ErrLockAcquireFailAndNoWaitSet`.
     assert!(
-        matches!(&failure, PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key } if key == b"k"),
-        "{failure:?}"
+        tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*failure)),
+        "{failure}"
     );
     assert!(started.elapsed() < Duration::from_secs(1));
     waiter.rollback(&call).unwrap();
@@ -1019,7 +1020,7 @@ fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
 /// owner is still alive.
 #[test]
 fn an_exhausted_lock_wait_budget_reports_a_timeout() {
-    use tidb_kv::transaction::{LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
     let mut owner = pessimistic(&store);
@@ -1034,10 +1035,8 @@ fn an_exhausted_lock_wait_budget_reports_a_timeout() {
             &call,
         )
         .unwrap_err();
-    assert!(
-        matches!(&failure, PessimisticLockFailure::LockWaitTimeout { key } if key == b"k"),
-        "{failure:?}"
-    );
+    // Go `ToTiDBErr`'s `ErrLockWaitTimeout`.
+    assert!(tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.equal(Some(&*failure)), "{failure}");
     waiter.rollback(&call).unwrap();
     owner.rollback(&call).unwrap();
 }
@@ -1047,7 +1046,7 @@ fn an_exhausted_lock_wait_budget_reports_a_timeout() {
 /// locks the key and reads the newer row.
 #[test]
 fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
-    use tidb_kv::transaction::{BufferMutation, LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::{BufferMutation, LockWaitTime};
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(5));
     let mut txn = pessimistic(&store);
@@ -1061,10 +1060,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
     let failure = txn
         .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
-    assert!(
-        matches!(failure, PessimisticLockFailure::WriteConflict { .. }),
-        "{failure:?}"
-    );
+    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*failure)), "{failure}");
     txn.advance_for_update_ts().unwrap();
     let acquired = txn
         .acquire_locks_returning_values(&[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
@@ -1082,7 +1078,7 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
 /// `KvPessimisticLock`) and locks on the statement's retry.
 #[test]
 fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
-    use tidb_kv::transaction::{LockWaitTime, PessimisticLockFailure};
+    use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = UnaryCallContext::with_timeout(Duration::from_secs(10));
     let mut first = pessimistic(&store);
@@ -1109,17 +1105,15 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     let failure = second
         .acquire_locks(&[b"k1".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
+    // Go `errors.Cause(err).(*tikverr.ErrDeadlock)`.
     assert!(
-        matches!(failure, PessimisticLockFailure::Deadlock(_)),
-        "{failure:?}"
+        tikv_client::error::chain(&*failure).any(|e| e.is::<tikv_client::DeadlockError>()),
+        "{failure}"
     );
     second.rollback(&call).unwrap();
     let (mut first, result) = waiter.join().unwrap();
     let woken = result.unwrap_err();
-    assert!(
-        matches!(woken, PessimisticLockFailure::WriteConflict { .. }),
-        "{woken:?}"
-    );
+    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*woken)), "{woken}");
     first.advance_for_update_ts().unwrap();
     first
         .acquire_locks(&[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)

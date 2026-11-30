@@ -22,7 +22,7 @@
 use std::time::Duration;
 
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::{BufferMutation, LockWaitTime, PessimisticLockFailure};
+use tidb_kv::transaction::{BufferMutation, LockWaitTime};
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -92,14 +92,15 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
             &call(),
         )
         .expect_err("a key locked by a live transaction cannot be taken");
-    match &blocked {
-        PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key } => {
-            assert_eq!(key, CONTENDED_KEY);
-        }
-        other => panic!("expected a NOWAIT lock failure from real TiKV, got {other:?}"),
-    }
+    // Go `ToTiDBErr`'s `ErrLockAcquireFailAndNoWaitSet`, which costs the
+    // statement, not the transaction.
     assert!(
-        blocked.is_statement_scoped(),
+        tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*blocked)),
+        "expected a NOWAIT lock failure from real TiKV, got {blocked}"
+    );
+    assert_eq!(
+        tidb_store_driver_error::pessimistic_lock_error::lock_error_action(&*blocked),
+        tidb_store_driver_error::pessimistic_lock_error::LockErrorAction::StatementError,
         "contention must cost the statement, not the transaction"
     );
     assert!(
@@ -125,14 +126,10 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     // The client's own TTL manager must keep the primary alive past its
     // initial twenty-second lease; no TiDB-side heartbeat task participates.
     std::thread::sleep(Duration::from_secs(21));
-    assert!(matches!(
-        waiter.acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
-            LockWaitTime::NoWait,
-            &call()
-        ),
-        Err(PessimisticLockFailure::LockAcquireFailAndNoWaitSet { .. })
-    ));
+    let still_blocked = waiter
+        .acquire_locks(&[CONTENDED_KEY.to_vec()], LockWaitTime::NoWait, &call())
+        .expect_err("the holder's lock outlives its first lease");
+    assert!(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*still_blocked)));
 
     // The holder commits through the shared two-phase engine, which releases
     // the pessimistic lock by turning it into a committed version.

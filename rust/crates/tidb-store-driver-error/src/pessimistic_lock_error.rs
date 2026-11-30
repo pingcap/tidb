@@ -31,7 +31,6 @@
 //! `GetMsg()` -- the same text without the `[class:code]` prefix.
 
 use tidb_terror::ERR_RESULT_UNDETERMINED;
-use tidb_kv::cluster_storage::DuplicateKeyHint;
 use tidb_kv::driver::transaction_error::WriteConflictArgs;
 use tidb_kv::transaction::{PessimisticLockFailure, TransactionCause};
 use crate::driver_error::to_tidb_err;
@@ -191,12 +190,104 @@ pub fn lock_failure_to_sql_error(failure: &PessimisticLockFailure) -> LockSqlErr
     }
 }
 
-/// Go `ErrKeyExists` rendered with the table's duplicate-entry hint.
-pub fn duplicate_key_sql_error(hint: &DuplicateKeyHint) -> LockSqlError {
-    LockSqlError::from(tidb_terror::MysqlError::from_terror(
-        &tidb_kv::kv_errors::ERR_KEY_EXISTS
-            .gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()]),
-    ))
+/// What the session does with a lock error (`tikvTxn.LockKeys`' error,
+/// `extractKeyErr` applied): Go `handlePessimisticLockError` and the
+/// provider's `handleAfterPessimisticLockError` retry the statement for a
+/// write conflict or a retryable deadlock; the Rust session also ends the
+/// transaction for an error that is not one of the statement-scoped ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockErrorAction {
+    /// Retry the statement under a newer `for_update_ts`.
+    RetryStatement,
+    /// Fail the statement; the transaction stays.
+    StatementError,
+    /// Fail the statement and end the transaction.
+    TransactionError,
+}
+
+/// The deadlock along a lock error's chain (Go
+/// `errors.Cause(err).(*tikverr.ErrDeadlock)`).
+#[must_use]
+pub fn lock_error_deadlock<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a tikv_client::DeadlockError> {
+    tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tikv_client::DeadlockError>())
+}
+
+/// [`LockErrorAction`] of a lock error.
+#[must_use]
+pub fn lock_error_action(error: &(dyn std::error::Error + 'static)) -> LockErrorAction {
+    if let Some(deadlock) = lock_error_deadlock(error) {
+        return if deadlock.is_retryable {
+            LockErrorAction::RetryStatement
+        } else {
+            LockErrorAction::StatementError
+        };
+    }
+    if tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error)) {
+        return LockErrorAction::RetryStatement;
+    }
+    let statement_scoped = [
+        &*tidb_kv::ERR_KEY_EXISTS,
+        &*tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET,
+        &*tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT,
+    ]
+    .iter()
+    .any(|scoped| scoped.equal(Some(error)))
+        || crate::driver_error::is_killed_error(error);
+    if statement_scoped {
+        LockErrorAction::StatementError
+    } else {
+        LockErrorAction::TransactionError
+    }
+}
+
+/// The client's error for a lock error: Go `handlePessimisticLockError`
+/// turns client-go's deadlock into `exeerrors.ErrDeadlock`; any other is
+/// the error itself through `ToSQLError`.
+#[must_use]
+pub fn lock_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+    if lock_error_deadlock(error).is_some() {
+        return LockSqlError::from(tidb_terror::MysqlError::from_terror(
+            &tidb_exeerrors::ERR_DEADLOCK.gen_with_stack_by_args(&[]),
+        ));
+    }
+    go_error_to_sql_error(error)
+}
+
+/// Go `ToSQLError` of a storage error, after the session's
+/// `handleAssertionFailure`: a terror (its cause, as `errors.Cause`) keeps
+/// its code; a schema-lease failure is the checker's own error; an
+/// assertion failure is `ErrAssertionFailed`; anything else is 1105 with
+/// its own text.
+#[must_use]
+pub fn go_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
+    if let Some(error) = tidb_terror::root_cause(error).downcast_ref::<tidb_terror::TerrorError>() {
+        return LockSqlError::from(tidb_terror::MysqlError::from_terror(error));
+    }
+    if let Some(schema) =
+        tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>())
+    {
+        return LockSqlError::from(tidb_terror::MysqlError::from_terror(&schema.error));
+    }
+    if let Some(failed) =
+        tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+    {
+        return assertion_failed_sql_error(&failed.assertion_failed);
+    }
+    LockSqlError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+}
+
+/// Go `session.handleAssertionFailure`: `ErrAssertionFailed` with every wire
+/// field, whatever the assertion's direction.
+#[must_use]
+pub fn assertion_failed_sql_error(failed: &tikv_client::proto::kvrpcpb::AssertionFailed) -> LockSqlError {
+    transaction_cause_to_sql_error(&TransactionCause::AssertionFailed {
+        key: failed.key.clone(),
+        assertion: failed.assertion,
+        start_ts: failed.start_ts,
+        existing_start_ts: failed.existing_start_ts,
+        existing_commit_ts: failed.existing_commit_ts,
+        detail: String::new(),
+    })
 }
 
 /// Go `newWriteConflictError`'s error (`ErrWriteConflict`, 9007): `detail` is
@@ -262,12 +353,6 @@ pub fn transaction_cause_to_sql_error(cause: &TransactionCause) -> LockSqlError 
             "transaction failed: {other}"
         ))),
     }
-}
-
-/// Only client-go ErrKeyExist consumes the table's duplicate-entry hint.
-/// ErrAssertionFailed is an independent consistency error in either direction.
-pub fn duplicate_cause(cause: &TransactionCause) -> bool {
-    matches!(cause, TransactionCause::AlreadyExists { .. })
 }
 
 fn shared_lock_lost_to_sql_error(start_ts: u64, key: &str) -> LockSqlError {
@@ -344,6 +429,40 @@ mod tests {
     use tikv_client::proto::{deadlock::WaitForEntry, kvrpcpb};
     use tikv_client::DeadlockError;
     use tidb_kv::transaction::{PessimisticLockFailure, TransactionCause};
+
+    /// Go `handlePessimisticLockError` / `handleAfterPessimisticLockError`:
+    /// a write conflict and a retryable deadlock retry the statement; a
+    /// non-retryable deadlock, a duplicate, the lock-wait errors and a killed
+    /// query fail only the statement; anything else ends the transaction.
+    #[test]
+    fn lock_errors_take_gos_action() {
+        use super::{lock_error_action, lock_error_to_sql_error, LockErrorAction};
+        let action = |error: &(dyn std::error::Error + 'static)| lock_error_action(error);
+        let deadlock = |is_retryable| {
+            tikv_client::Error::Deadlock(DeadlockError { deadlock: kvrpcpb::Deadlock::default(), is_retryable })
+        };
+        assert_eq!(action(&deadlock(true)), LockErrorAction::RetryStatement);
+        assert_eq!(action(&deadlock(false)), LockErrorAction::StatementError);
+        assert_eq!(lock_error_to_sql_error(&deadlock(false)).code, ERR_LOCK_DEADLOCK);
+        let conflict = tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack("Write conflict, x [try again later]".to_owned());
+        assert_eq!(action(&conflict), LockErrorAction::RetryStatement);
+        let duplicate = tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&["1".into(), "t.PRIMARY".into()]);
+        assert_eq!(action(&duplicate), LockErrorAction::StatementError);
+        for statement_scoped in [
+            tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.clone(),
+            tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.clone(),
+        ] {
+            assert_eq!(action(&statement_scoped), LockErrorAction::StatementError, "{statement_scoped}");
+        }
+        let crate::driver_error::ConvertedDriverError::Terror(killed) = crate::driver_error::to_tidb_err(
+            &tikv_client::Error::QueryInterruptedWithSignal(tikv_client::error::QueryInterruptedWithSignalError { signal: 1 }),
+        ) else {
+            panic!("a killer signal converts");
+        };
+        assert_eq!(action(&killed), LockErrorAction::StatementError);
+        let region = tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE.clone();
+        assert_eq!(action(&region), LockErrorAction::TransactionError);
+    }
 
     /// Go `session.handleAssertionFailure`'s `ErrAssertionFailed`, the
     /// commit's and the lock path's alike, whatever the direction.

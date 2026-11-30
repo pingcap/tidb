@@ -73,6 +73,26 @@ fn is(err: &(dyn std::error::Error + 'static), sentinel: StaticError) -> bool {
 }
 
 /// Go `errors.Is(err, tikverr.ErrQueryInterruptedWithSignal{Signal: signal})`.
+/// Whether `err` is one of the errors `ToTiDBErr` makes of a SQL killer
+/// signal (`QueryInterrupted`, `MaxExecTimeExceeded`,
+/// `MemoryExceedForQuery`, `MemoryExceedForInstance`,
+/// `ResourceGroupQueryRunawayInterrupted`).
+#[must_use]
+pub fn is_killed_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    tidb_terror::root_cause(err).downcast_ref::<TerrorError>().is_some_and(|error| {
+        let code = error.code().value();
+        [
+            tidb::errcode::ErrQueryInterrupted,
+            tidb::errcode::ErrMaxExecTimeExceeded,
+            tidb::errcode::ErrMemoryExceedForQuery,
+            tidb::errcode::ErrMemoryExceedForInstance,
+            tidb::errcode::ErrResourceGroupQueryRunawayInterrupted,
+        ]
+        .iter()
+        .any(|killed| code == *killed as isize)
+    })
+}
+
 fn is_interrupted(err: &(dyn std::error::Error + 'static), signal: u32) -> bool {
     find::<tikverr::QueryInterruptedWithSignalError>(err).is_some_and(|error| error.signal == signal)
 }
