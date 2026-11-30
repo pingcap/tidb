@@ -4614,18 +4614,28 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	l := sel.LockInfo
 	if l != nil && l.LockType != ast.SelectLockNone {
 		var tableList []*ast.TableName
-		if len(l.Tables) == 0 && sel.From != nil {
-			// It's for stmt like `select xxx from table t, t1 where t.a = t1.a for update`
-			nodeW := resolve.NewNodeWWithCtx(sel.From, b.resolveCtx)
-			tableList = ExtractTableList(nodeW, false)
-		} else if len(l.Tables) != 0 {
-			// It's for stmt like `select xxx from table t, t1 where t.a = t1.a for update of t`
-			tableList = l.Tables
+		hasResolvedTarget := false
+		for _, tName := range l.Tables {
+			if tNameW := b.resolveCtx.GetTableName(tName); tNameW != nil {
+				hasResolvedTarget = true
+				if !tNameW.TableInfo.IsView() {
+					tableList = append(tableList, tName)
+				}
+			}
+		}
+		// Match buildSelectLock: when OF is absent or names only CTEs, effective lock
+		// targets are this SELECT's direct FROM base tables (not views or derived queries).
+		if !hasResolvedTarget && sel.From != nil {
+			for _, tName := range collectDirectFromTables(sel.From.TableRefs) {
+				if tNameW := b.resolveCtx.GetTableName(tName); tNameW != nil && !tNameW.TableInfo.IsView() {
+					tableList = append(tableList, tName)
+				}
+			}
 		}
 		for _, tName := range tableList {
 			// CTE has no *model.HintedTable, we need to skip it.
 			tNameW := b.resolveCtx.GetTableName(tName)
-			if tNameW == nil || l.IsForShare() {
+			if tNameW == nil {
 				continue
 			}
 			// Use the already-resolved DBInfo to derive the privilege-check DB name.
@@ -4642,7 +4652,11 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 			if user := b.ctx.GetSessionVars().User; user != nil {
 				authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT with locking clause", user.AuthUsername, user.AuthHostname, tNameW.TableInfo.Name.L)
 			}
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			if l.IsForShare() {
+				b.forShareLockVisitInfo = appendVisitInfo(b.forShareLockVisitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			} else {
+				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			}
 		}
 		p, err = b.buildSelectLock(p, l)
 		if err != nil {

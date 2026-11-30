@@ -3411,6 +3411,10 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 			if cached.Stmt.SchemaVersion == is.SchemaMetaVersion() {
 				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql)
 				if rebuildErr == nil {
+					if err = plannercore.CheckPreparedPriv(ctx, s, newStmt, is); err != nil {
+						s.rollbackOnError(ctx)
+						return
+					}
 					stmtID = s.sessionVars.GetNextPreparedStmtID()
 					if err = s.sessionVars.AddPreparedStmt(stmtID, newStmt); err != nil {
 						s.rollbackOnError(ctx)
@@ -3503,16 +3507,17 @@ func (s *session) rebuildFromPrepareCache(
 		ResolveCtx: nodeW.GetResolveContext(),
 
 		// Immutable fields – safe to share with the cached template:
-		StmtDB:              cached.Stmt.StmtDB,
-		StmtText:            cached.Stmt.StmtText,
-		VisitInfos:          cached.Stmt.VisitInfos,
-		NormalizedSQL:       cached.Stmt.NormalizedSQL,
-		SQLDigest:           cached.Stmt.SQLDigest,
-		ForUpdateRead:       cached.Stmt.ForUpdateRead,
-		SnapshotTSEvaluator: cached.Stmt.SnapshotTSEvaluator,
-		StmtCacheable:       cached.Stmt.StmtCacheable,
-		UncacheableReason:   cached.Stmt.UncacheableReason,
-		SchemaVersion:       cached.Stmt.SchemaVersion,
+		StmtDB:                cached.Stmt.StmtDB,
+		StmtText:              cached.Stmt.StmtText,
+		VisitInfos:            cached.Stmt.VisitInfos,
+		ForShareLockVisitInfo: cached.Stmt.ForShareLockVisitInfo,
+		NormalizedSQL:         cached.Stmt.NormalizedSQL,
+		SQLDigest:             cached.Stmt.SQLDigest,
+		ForUpdateRead:         cached.Stmt.ForUpdateRead,
+		SnapshotTSEvaluator:   cached.Stmt.SnapshotTSEvaluator,
+		StmtCacheable:         cached.Stmt.StmtCacheable,
+		UncacheableReason:     cached.Stmt.UncacheableReason,
+		SchemaVersion:         cached.Stmt.SchemaVersion,
 
 		// Mutable containers – clone so each stmt has independent state:
 		RelateVersion: maps.Clone(cached.Stmt.RelateVersion),

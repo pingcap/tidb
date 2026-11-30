@@ -109,7 +109,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 			}
 		}()
 		privs := []mysql.PrivilegeType{mysql.SelectPriv}
-		if x.LockInfo != nil && logicalop.IsSelectForUpdateLockType(x.LockInfo.LockType) {
+		if requiresExclusiveLockPrivilege(ctx.GetSessionVars(), x.LockInfo) {
 			privs = append(privs, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv)
 		}
 		// Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
