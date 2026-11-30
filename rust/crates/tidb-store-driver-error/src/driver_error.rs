@@ -227,6 +227,15 @@ pub fn to_tidb_err(err: &(dyn std::error::Error + 'static)) -> ConvertedDriverEr
     ConvertedDriverError::Passthrough
 }
 
+/// Go `err = derr.ToTiDBErr(err)`: the TiDB error, or `err` itself.
+#[must_use]
+pub fn into_tidb_err(err: tidb_kv::Error) -> tidb_kv::Error {
+    match to_tidb_err(&*err) {
+        ConvertedDriverError::Terror(converted) => Box::new(converted),
+        ConvertedDriverError::Passthrough => err,
+    }
+}
+
 /// Go `errors.Is(err, pderr.X)`: a PD error of `definition` along the chain.
 fn is_pd_error(err: &(dyn std::error::Error + 'static), definition: tikv_client::pd_errs::Definition) -> bool {
     find::<tikv_client::pd_errs::PdError>(err).is_some_and(|error| error.definition() == definition)

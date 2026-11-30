@@ -36,7 +36,6 @@ use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{MutationBuffer, SwappableSnapshot};
 use tidb_model::{ActionType, Job};
 use tidb_store_driver_txn::transaction::StoreClient;
-use tidb_kv::transaction::OptimisticCoordinatorError;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
@@ -195,7 +194,7 @@ pub enum ClusterDdlError {
     /// The change could not be planned from the observed catalog.
     Plan(DdlPlanError),
     /// The transaction coordinator failed before or during publication.
-    Transaction(OptimisticCoordinatorError),
+    Transaction(std::sync::Arc<dyn std::error::Error + Send + Sync>),
     /// Another DDL changed the catalog between this statement's snapshot and
     /// its commit.
     ///
@@ -301,7 +300,7 @@ impl std::error::Error for ClusterDdlError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Plan(error) | Self::Backfill(error) => Some(error),
-            Self::Transaction(error) => Some(error),
+            Self::Transaction(error) => Some(&**error),
             Self::ConcurrentSchemaChange { .. }
             | Self::Commit(_)
             | Self::NotCommitted(_)
@@ -324,9 +323,9 @@ impl From<tidb_ddl_jobsubmit::JobSubmitError> for ClusterDdlError {
     }
 }
 
-impl From<OptimisticCoordinatorError> for ClusterDdlError {
-    fn from(error: OptimisticCoordinatorError) -> Self {
-        Self::Transaction(error)
+impl From<tidb_kv::Error> for ClusterDdlError {
+    fn from(error: tidb_kv::Error) -> Self {
+        Self::Transaction(std::sync::Arc::from(error))
     }
 }
 

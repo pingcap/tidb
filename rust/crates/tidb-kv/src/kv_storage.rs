@@ -20,7 +20,7 @@
 
 use crate::rpc::UnaryCallContext;
 use crate::transaction::{
-    BufferMutation, OptimisticCoordinatorError, ReadOnlyTransaction,
+    BufferMutation, ReadOnlyTransaction,
 };
 
 /// The rows served by one snapshot region.
@@ -56,7 +56,7 @@ pub trait Transaction: Send {
         &mut self,
         key: &[u8],
         call: &UnaryCallContext,
-    ) -> Result<Option<Vec<u8>>, OptimisticCoordinatorError>;
+    ) -> Result<Option<Vec<u8>>, crate::Error>;
 
     /// Go `BatchGet` at the transaction's start timestamp: the keys that
     /// exist, with their values.
@@ -64,7 +64,7 @@ pub trait Transaction: Send {
         &mut self,
         keys: &[Vec<u8>],
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::Error> {
         let mut pairs = Vec::new();
         for key in keys {
             if let Some(value) = self.get(key, call)? {
@@ -81,7 +81,7 @@ pub trait Transaction: Send {
         end: &[u8],
         limit: Option<usize>,
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError>;
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::Error>;
 
     /// [`Transaction::scan`] of `[start, end)` grouped by the regions that
     /// served it.
@@ -90,7 +90,7 @@ pub trait Transaction: Send {
         start: &[u8],
         end: &[u8],
         call: &UnaryCallContext,
-    ) -> Result<Vec<SnapshotScanRegion>, OptimisticCoordinatorError>;
+    ) -> Result<Vec<SnapshotScanRegion>, crate::Error>;
 
     /// A write into the transaction's MemBuffer with its flags and
     /// assertion (Go `GetMemBuffer().SetWithFlags` / `SetAssertion`, as the
@@ -115,7 +115,7 @@ pub trait Transaction: Send {
     /// Go `Rollback` of a transaction that wrote nothing.
     fn finish_without_writes(
         self: Box<Self>,
-    ) -> Result<ReadOnlyTransaction, OptimisticCoordinatorError>;
+    ) -> Result<ReadOnlyTransaction, crate::Error>;
 }
 
 /// Go `kv.Storage`, narrowed to `Begin` and `GetSnapshot`.
@@ -131,11 +131,11 @@ pub trait Storage: Send + Sync {
     }
 
     /// Go `Begin`: a writable transaction at a fresh timestamp.
-    fn begin(&self) -> Result<Box<dyn Transaction>, OptimisticCoordinatorError>;
+    fn begin(&self) -> Result<Box<dyn Transaction>, crate::Error>;
 
     /// Go `GetSnapshot(CurrentVersion)`: a transaction at a fresh timestamp
     /// that may only read.
-    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, OptimisticCoordinatorError>;
+    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error>;
 }
 
 /// A shared storage handle is the storage, as Go's `kv.Storage` interface
@@ -148,11 +148,11 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
         (**self).oldest_schema_version()
     }
 
-    fn begin(&self) -> Result<Box<dyn Transaction>, OptimisticCoordinatorError> {
+    fn begin(&self) -> Result<Box<dyn Transaction>, crate::Error> {
         (**self).begin()
     }
 
-    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, OptimisticCoordinatorError> {
+    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error> {
         (**self).begin_read_only()
     }
 }

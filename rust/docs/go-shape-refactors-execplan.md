@@ -266,6 +266,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `with_bound_statement` beside the lazy-uniqueness rollback. Before, Rust
   ended the transaction for assertion / region / PD lock errors (Go fails
   only the statement) and kept it after a deadlock (Go rolls it back).
+- [x] R2e-2 (2026-11-30): reads and begins return Go's error.
+  `tidb_kv::Error` (Go `error`) replaces `OptimisticCoordinatorError`
+  (deleted) on `kv_storage::Transaction` / `Storage` and `TikvTxn`; the
+  driver's read errors are `derr.ToTiDBErr(err)` (`into_tidb_err`), as
+  `tikvSnapshot` returns. `VisibilityError` is deleted: the store's
+  `CheckVisibility` returns client-go's `ErrTxnAbortedByGC` /
+  `ErrPDServerTimeout`, which `ToTiDBErr` maps to 9006 / 9001;
+  `coordinator_sql_error`, `exhausted_backoff`, `client_backoff_terminal`
+  go. Consumers read the terror cause (`root_cause`) for a SQL identity.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations.

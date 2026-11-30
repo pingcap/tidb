@@ -55,7 +55,7 @@
 //! [`ClusterSnapshot`]: tidb_kv::cluster_storage::ClusterSnapshot
 //! [`MutationBuffer`]: crate::cluster_storage::MutationBuffer
 
-use tidb_store_driver_error::coordinator::{coordinator_sql_error, engine_sql_error};
+use tidb_store_driver_error::coordinator::engine_sql_error;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -66,7 +66,7 @@ use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_hack::GoToLower;
 use tidb_kv::rpc::{UnaryCallContext, UnaryCancellation};
-use tidb_kv::transaction::{BufferMutation, LockWaitTime, OptimisticCoordinatorError, SchemaLease, SchemaLeaseChecker};
+use tidb_kv::transaction::{BufferMutation, LockWaitTime, SchemaLease, SchemaLeaseChecker};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
@@ -343,11 +343,11 @@ impl<S: StoreClient> PreparedStatementSnapshot<S> {
     /// read-only transaction HERE. `begin_read_only_at` spends no timestamp
     /// and sends no request -- it is local state over an already-shared
     /// transport -- so handing it to another thread only bought a round trip.
-    pub fn wait(self) -> Result<StatementSnapshot<S>, OptimisticCoordinatorError> {
+    pub fn wait(self) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
         let start_ts = self
             .start_ts
             .wait()
-            .map_err(|error| OptimisticCoordinatorError::Timestamp(error.to_string()))?;
+            .map_err(tidb_kv::Error::from)?;
         let transaction = self.opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
             snapshot: Some(transaction.snapshot()),
@@ -375,7 +375,7 @@ impl StatementSnapshot {
         opener: Arc<RealOptimisticTransactionOpener<S>>,
         start_ts: u64,
         timeout: Duration,
-    ) -> Result<StatementSnapshot<S>, OptimisticCoordinatorError> {
+    ) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
         let transaction = opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
             snapshot: Some(transaction.snapshot()),
@@ -392,7 +392,7 @@ impl StatementSnapshot {
         opener: Arc<RealOptimisticTransactionOpener<S>>,
         timeout: Duration,
         low_resolution: bool,
-    ) -> Result<PreparedStatementSnapshot<S>, OptimisticCoordinatorError> {
+    ) -> Result<PreparedStatementSnapshot<S>, tidb_kv::Error> {
         let start_ts = opener.prepare_read_only_start_ts(low_resolution)?;
         Ok(PreparedStatementSnapshot {
             opener,
@@ -406,7 +406,7 @@ impl StatementSnapshot {
     pub fn open<S: StoreClient>(
         opener: Arc<RealOptimisticTransactionOpener<S>>,
         timeout: Duration,
-    ) -> Result<StatementSnapshot<S>, OptimisticCoordinatorError> {
+    ) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
         StatementSnapshot::prepare(opener, timeout, false)?.wait()
     }
 }
@@ -986,7 +986,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         opener: Arc<RealOptimisticTransactionOpener<S>>,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         let options = options.into();
         let mut transaction = opener.begin_with_oracle(options.low_resolution_tso)?;
         options.apply(&mut transaction);
@@ -1016,7 +1016,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         start_ts: u64,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         Ok(Self::optimistic_opened(opener.begin_at(start_ts)?, start_ts, timeout, options))
     }
 
@@ -1028,7 +1028,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
         pipelined: tikv_client::PipelinedTxnOptions,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         Ok(Self::optimistic_opened(opener.begin_pipelined_at(start_ts, pipelined)?, start_ts, timeout, options))
     }
 
@@ -1062,7 +1062,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         start_ts: u64,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         let mut transaction = opener.begin_read_only_at(start_ts)?;
         options.into().apply(&mut transaction);
         Ok(Self {
@@ -1087,7 +1087,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         start_ts: u64,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         let mut transaction = opener.begin_at(start_ts)?;
         options.into().apply(&mut transaction);
         transaction.set_pessimistic(true);
@@ -1117,7 +1117,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         opener: Arc<RealOptimisticTransactionOpener<S>>,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         let options = options.into();
         let mut transaction = opener.begin_with_oracle(options.low_resolution_tso)?;
         options.apply(&mut transaction);
@@ -1560,7 +1560,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                 // The extra writes go into the same MemBuffer, then Go `Commit`.
                 match transaction.stage_mutations(mutations) {
                     Ok(()) => transaction.commit(&call),
-                    Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                    Err(error) => Err(error),
                 }
             }
             SessionTransactionState::Pessimistic {
@@ -1576,7 +1576,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                 // The extra writes go into the same MemBuffer, then Go `Commit`.
                 match transaction.stage_mutations(mutations) {
                     Ok(()) => transaction.commit(&call),
-                    Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                    Err(error) => Err(error),
                 }
             }
             SessionTransactionState::Finished => {
@@ -2446,18 +2446,9 @@ impl<S: StoreClient> SessionSnapshot<S> {
 /// Registered exhausted retry budgets keep their terminal SQL identity. The
 /// remaining untyped diagnostics retain the existing statement-retry heuristic;
 /// their text must not override a registered storage error.
-fn classify(error: OptimisticCoordinatorError) -> StorageError {
-    if matches!(
-        error,
-        OptimisticCoordinatorError::SnapshotBackoff { .. }
-            | OptimisticCoordinatorError::Storage(_)
-            | OptimisticCoordinatorError::Visibility(_)
-    ) {
-        let sql = coordinator_sql_error(error);
-        return StorageError::Sql(
-            tidb_terror::MysqlError::from_parts(sql.code, sql.state, sql.message)
-                .with_identity_opt(sql.identity),
-        );
+fn classify(error: tidb_kv::Error) -> StorageError {
+    if let Some(terror) = tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+        return StorageError::Sql(tidb_terror::MysqlError::from_terror(terror));
     }
     let message = error.to_string();
     let lowered = message.go_to_lower();
@@ -2517,9 +2508,6 @@ fn schema_lease_for_keys<'a>(
 pub fn commit_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
     if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
         return write_conflict_sql_error(crate::txn_error::new_write_conflict_args(conflict, *redaction));
-    }
-    if let Some(error) = error.downcast_ref::<OptimisticCoordinatorError>() {
-        return coordinator_sql_error(error.clone());
     }
     go_error_to_sql_error(error)
 }
@@ -2751,28 +2739,21 @@ mod tests {
 
     #[test]
     fn snapshot_backoff_errors_keep_their_registered_sql_identity() {
-        for (kind, code, message) in [
-            (
-                tikv_client::retry::BO_TXN_LOCK_FAST,
-                9004,
-                "Resolve lock timeout",
-            ),
-            (
-                tikv_client::retry::BO_REGION_MISS,
-                9005,
-                "Region is unavailable",
-            ),
+        // client-go's `BoTxnLockFast` / `BoRegionMiss` sentinels, through
+        // `tikvSnapshot`'s `ToTiDBErr`.
+        for (sentinel, code, message) in [
+            (tikv_client::error::StaticError::ResolveLockTimeout, 9004, "Resolve lock timeout"),
+            (tikv_client::error::StaticError::RegionUnavailable, 9005, "Region is unavailable"),
         ] {
-            let error = OptimisticCoordinatorError::SnapshotBackoff {
-                terminal: kind.terminal_error,
-                detail: "exhausted".to_owned(),
+            let error = || {
+                tidb_store_driver_error::driver_error::into_tidb_err(Box::new(tikv_client::Error::Static(sentinel)))
             };
-            let storage = classify(error.clone());
+            let storage = classify(error());
             assert!(
                 matches!(&storage, StorageError::Sql(e) if e.code == code),
                 "{storage:?}"
             );
-            for sql in [coordinator_sql_error(error), storage_sql_error(storage)] {
+            for sql in [go_error_to_sql_error(&*error()), storage_sql_error(storage)] {
                 assert_eq!(sql.code, code);
                 assert_eq!(sql.state, *b"HY000");
                 assert_eq!(sql.message, message);
@@ -2783,25 +2764,19 @@ mod tests {
     #[test]
     fn topology_and_lock_causes_are_retryable() {
         assert!(matches!(
-            classify(OptimisticCoordinatorError::SnapshotGet(
-                "region epoch is stale".to_owned()
-            )),
+            classify("region epoch is stale".into()),
             StorageError::Retryable(_)
         ));
         assert!(matches!(
-            classify(OptimisticCoordinatorError::SnapshotGet(
-                "snapshot lock retry budget exhausted".to_owned()
-            )),
+            classify("snapshot lock retry budget exhausted".into()),
             StorageError::Retryable(_)
         ));
         assert!(matches!(
-            classify(OptimisticCoordinatorError::ZeroClusterId),
+            classify("real optimistic 2PC requires a nonzero cluster ID".into()),
             StorageError::Backend(_)
         ));
         assert!(matches!(
-            classify(OptimisticCoordinatorError::SnapshotGet(
-                "encoded key is empty".to_owned()
-            )),
+            classify("encoded key is empty".into()),
             StorageError::Backend(_)
         ));
     }

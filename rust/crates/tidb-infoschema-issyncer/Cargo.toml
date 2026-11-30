@@ -37,6 +37,7 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 workspace = true
 
 [dev-dependencies]
+tikv-client.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-ast = { path = "../tidb-ast" }

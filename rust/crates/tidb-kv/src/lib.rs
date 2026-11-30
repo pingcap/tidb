@@ -74,6 +74,10 @@ mod unistore;
 mod variables;
 mod version;
 
+/// Go's `error` as a storage call returns it: a TiDB terror after the
+/// driver's `ToTiDBErr`, or the error itself.
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
 pub use assertion::AssertionOp;
 pub use batch_getter::{
     batch_get_to_get_options, with_return_commit_ts, BatchGetError, BatchGetOption,
@@ -103,7 +107,7 @@ pub use fault_injection::{
     new_injected_storage, new_injected_store, InjectedSnapshot, InjectedStore, InjectedTransaction,
     InjectionConfig, KvSnapshot, KvStorage, KvTransaction,
 };
-pub use gc_state::{StoreVisibility, VisibilityError, STALE_GC_STATE_CACHE_MESSAGE};
+pub use gc_state::StoreVisibility;
 pub use handle::{
     CommonHandle, Handle, HandleCompareError, HandleMap, IntHandle, MemAwareHandleMap,
     PartitionHandle,

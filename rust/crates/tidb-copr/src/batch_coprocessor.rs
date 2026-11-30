@@ -532,7 +532,6 @@ impl<S: tikv_client::PdClient> BatchCopIterator<S> {
     /// Go `kvStore.CheckVisibility` -> `ToTiDBErr`.
     fn check_visibility(&self) -> Result<(), QueryResponseError> {
         self.store.check_visibility(self.start_ts).map_err(|error| {
-            let error = error.into_client_error();
             match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
                 tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => {
                     sql_error(&converted)

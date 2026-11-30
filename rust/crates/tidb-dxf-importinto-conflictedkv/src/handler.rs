@@ -405,15 +405,10 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Go `common.IsRetryableError` of a store read: PD, region and backoff
-/// failures retry; a store error by its MySQL code.
-pub(crate) fn store_error(e: tidb_kv::transaction::OptimisticCoordinatorError) -> crate::Error {
-    use tidb_kv::transaction::OptimisticCoordinatorError as E;
-    let retryable = match &e {
-        E::Storage(kv) => tidb_kv::is_txn_retryable_error(Some(kv)) || tidb_lightning_common::is_retryable_error(kv),
-        E::Timestamp(_) | E::SnapshotGet(_) | E::SnapshotBackoff { .. } => true,
-        _ => false,
-    };
+/// A store call's error, retried as Go's deleter retries it:
+/// `kv.IsTxnRetryableError(err) || common.IsRetryableError(err)`.
+pub(crate) fn store_error(e: tidb_kv::Error) -> crate::Error {
+    let retryable = tidb_kv::is_txn_retryable_error(Some(&*e)) || tidb_lightning_common::is_retryable_error(&*e);
     Arc::new(StoreError { message: e.to_string(), retryable })
 }
 

@@ -28,7 +28,7 @@ use tikv_client::pd_http;
 use tikv_client::tikv::KvStore;
 use tikv_client::{PdClient, PdRpcClient};
 
-use crate::gc_state::{StoreVisibility, VisibilityError};
+use crate::gc_state::StoreVisibility;
 
 /// Go PD client `pbToGCState` without the barriers: a scope's keyspace ID
 /// (`GetKeyspaceId`, 0 for another scope kind), `NullKeyspaceID` without one.
@@ -435,10 +435,8 @@ impl<PdC: PdClient> TikvStore<PdC> {
     }
 
     /// client-go `KVStore.CheckVisibility`.
-    pub fn check_visibility(&self, start_ts: u64) -> Result<(), VisibilityError> {
-        self.store
-            .check_visibility(start_ts)
-            .map_err(VisibilityError::from_client_error)
+    pub fn check_visibility(&self, start_ts: u64) -> Result<(), tikv_client::Error> {
+        self.store.check_visibility(start_ts)
     }
 
     /// The check as the transactions opened over this store hold it; holding

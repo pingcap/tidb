@@ -68,9 +68,8 @@ use super::{
 #[derive(Debug)]
 enum NativeCopError {
     Task(CopReadTaskError),
+    /// client-go's error, `CheckVisibility`'s included.
     Client(tikv_client::Error),
-    /// Go `copIterator.Next`'s `CheckVisibility` failure.
-    Visibility(tidb_kv::VisibilityError),
     /// A TiDB error raised on the request path (the runaway checker's).
     Terror(tidb_terror::TerrorError),
     Other(String),
@@ -143,17 +142,6 @@ impl From<NativeCopError> for QueryResponseError {
             }
             // Go `kvStore.CheckVisibility` -> `ToTiDBErr`: `ErrTxnAbortedByGC`
             // (9006) or `ErrPDServerTimeout`.
-            NativeCopError::Visibility(error) => {
-                let error = error.into_client_error();
-                match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
-                    tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
-                        code: u16::try_from(converted.code().value())
-                            .expect("registered storage error fits the MySQL protocol"),
-                        message: converted.message().to_owned(),
-                    },
-                    _ => Self::Source(error.to_string()),
-                }
-            }
             NativeCopError::Terror(error) => Self::Sql {
                 code: u16::try_from(error.code().value()).expect("registered TiDB error fits the MySQL protocol"),
                 message: error.message().to_owned(),
@@ -459,12 +447,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.closed = true;
-                Err(
-                    NativeCopError::Visibility(tidb_kv::VisibilityError::from_client_error(
-                        error,
-                    ))
-                    .into(),
-                )
+                // Go `copIterator.Next`: `derr.ToTiDBErr` of the check's error.
+                Err(NativeCopError::Client(error).into())
             }
         }
     }
@@ -1230,12 +1214,10 @@ mod tests {
     /// text, a stale safe-point cache `ErrPDServerTimeout` (9001).
     #[test]
     fn visibility_failures_keep_gos_codes() {
-        let aborted = tidb_kv::VisibilityError::TxnAbortedByGc {
-            txn_start_ts: 449,
-            txn_safe_point: 450,
-        };
+        let cache = tikv_client::tikv::TxnSafePointCache::new(450, std::time::Instant::now());
+        let aborted = cache.check_visibility(449).unwrap_err();
         let expected = aborted.to_string();
-        let converted = QueryResponseError::from(NativeCopError::Visibility(aborted));
+        let converted = QueryResponseError::from(NativeCopError::Client(aborted));
         assert!(
             matches!(
                 &converted,
@@ -1243,9 +1225,10 @@ mod tests {
             ),
             "{converted:?}"
         );
-        let stale = QueryResponseError::from(NativeCopError::Visibility(
-            tidb_kv::VisibilityError::StaleGcStateCache,
-        ));
+        let stale = cache
+            .check_visibility_at(u64::MAX, std::time::Instant::now() + std::time::Duration::from_secs(100))
+            .unwrap_err();
+        let stale = QueryResponseError::from(NativeCopError::Client(stale));
         assert!(
             matches!(stale, QueryResponseError::Sql { code: 9001, .. }),
             "{stale:?}"

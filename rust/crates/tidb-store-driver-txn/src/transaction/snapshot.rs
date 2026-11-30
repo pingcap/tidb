@@ -20,7 +20,6 @@
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::OptimisticCoordinatorError;
 use tikv_client::PdClient;
 
 use super::call_interceptor::CallSlot;
@@ -233,7 +232,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         &self,
         key: &[u8],
         call: &UnaryCallContext,
-    ) -> Result<SnapshotGetResult, OptimisticCoordinatorError> {
+    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.prepare_read(call);
         let before = self.snapshot_point_rpc_counts().0;
         let value = self
@@ -253,7 +252,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         &self,
         keys: &[Vec<u8>],
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.prepare_read(call);
         Ok(self
             .read(|store| store.batch_get(keys.iter().cloned()))
@@ -271,7 +270,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         end: &[u8],
         limit: Option<usize>,
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         // Go Scanner bounds each page RPC independently while retaining the
         // caller's cancellation across the scan.
         let scan_call = UnaryCallContext::with_optional_deadline(None, call.cancellation().clone());

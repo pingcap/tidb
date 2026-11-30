@@ -8010,6 +8010,7 @@ dependencies = [
  "tidb-table",
  "tidb-terror",
  "tidb-vardef",
+ "tikv-client",
 ]
 
 [[package]]

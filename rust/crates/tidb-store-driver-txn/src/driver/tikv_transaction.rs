@@ -391,30 +391,6 @@ pub(crate) fn go_error(error: TikvTransactionError) -> Box<dyn std::error::Error
     }
 }
 
-/// client-go's backoffer ran out: the longest-slept config's sentinel
-/// (`longestSleepCfg.err`), and the text it reports, if `error` is one --
-/// directly, inside a pessimistic-lock wrapper, as the first of several key
-/// errors, or as a PD region lookup's exhausted retry.
-pub(crate) fn exhausted_backoff(error: &tikv_client::Error) -> Option<(tikv_client::retry::RetryTerminal, String)> {
-    if let Some(terminal) = tidb_store_driver_error::backoff::client_backoff_terminal(error) {
-        return Some((terminal, error.to_string()));
-    }
-    match error {
-        tikv_client::Error::PessimisticLockError { inner, .. } => exhausted_backoff(inner),
-        tikv_client::Error::ExtractedErrors(errors) | tikv_client::Error::MultipleKeyErrors(errors) => {
-            errors.first().and_then(exhausted_backoff)
-        }
-        tikv_client::Error::RegionLookupRetry(retry) => match retry.as_ref() {
-            tikv_client::retry::RetryError::Exhausted {
-                terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
-                ..
-            } => Some((tikv_client::retry::RetryTerminal::PdServerTimeout, retry.to_string())),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Pessimistic-path surface, as Go `KVTxn`'s statement-time locking.
 ///
 /// A pessimistic transaction takes its locks while statements run and then
@@ -786,10 +762,6 @@ mod tests {
         };
         let error = go(exhausted());
         assert!(error.to_string().starts_with("[tikv:9001]"), "{error}");
-        assert!(matches!(
-            super::exhausted_backoff(&exhausted()),
-            Some((tikv_client::retry::RetryTerminal::PdServerTimeout, _))
-        ));
     }
 
     // A `RegionLookupRetry` that is not a PD-timeout exhaustion has no Go
@@ -803,6 +775,5 @@ mod tests {
         };
         let error = go(cancelled());
         assert!(tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>().is_none(), "{error}");
-        assert!(super::exhausted_backoff(&cancelled()).is_none());
     }
 }

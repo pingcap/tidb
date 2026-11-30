@@ -14,14 +14,12 @@
 
 //! TiDB transaction adapters over the native client transaction engine.
 
-mod coordinator_error;
 mod mutation;
 mod mutation_plan;
 mod pessimistic;
 mod schema_lease;
 mod state;
 
-pub use coordinator_error::OptimisticCoordinatorError;
 pub use mutation::{BufferMutation, BufferMutationOp, MutationSetError};
 pub use mutation_plan::MutationPlan;
 pub use pessimistic::{

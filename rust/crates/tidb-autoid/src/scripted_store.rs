@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
-use tidb_kv::transaction::{BufferMutation, OptimisticCoordinatorError, ReadOnlyTransaction};
+use tidb_kv::transaction::{BufferMutation, ReadOnlyTransaction};
 
 type CommitError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -59,11 +59,11 @@ pub(crate) fn not_retryable() -> Result<(), CommitError> {
 struct Handle(Arc<ScriptedStore>);
 
 impl Storage for Handle {
-    fn begin(&self) -> Result<Box<dyn Transaction>, OptimisticCoordinatorError> {
+    fn begin(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
         let ts = self.0.begun.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         Ok(Box::new(Txn { store: Arc::clone(&self.0), start_ts: ts }))
     }
-    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, OptimisticCoordinatorError> {
+    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
         self.begin()
     }
 }
@@ -73,8 +73,8 @@ struct Txn {
     start_ts: u64,
 }
 
-fn unsupported() -> OptimisticCoordinatorError {
-    OptimisticCoordinatorError::SnapshotGet("unsupported".to_owned())
+fn unsupported() -> tidb_kv::Error {
+    "unsupported".into()
 }
 
 impl Transaction for Txn {
@@ -84,7 +84,7 @@ impl Transaction for Txn {
     fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
     fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
     fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
-    fn get(&mut self, _: &[u8], _: &tidb_kv::UnaryCallContext) -> Result<Option<Vec<u8>>, OptimisticCoordinatorError> {
+    fn get(&mut self, _: &[u8], _: &tidb_kv::UnaryCallContext) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         Ok(None)
     }
     fn scan(
@@ -93,7 +93,7 @@ impl Transaction for Txn {
         _: &[u8],
         _: Option<usize>,
         _: &tidb_kv::UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         Err(unsupported())
     }
     fn scan_regions(
@@ -101,7 +101,7 @@ impl Transaction for Txn {
         _: &[u8],
         _: &[u8],
         _: &tidb_kv::UnaryCallContext,
-    ) -> Result<Vec<SnapshotScanRegion>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<SnapshotScanRegion>, tidb_kv::Error> {
         Err(unsupported())
     }
     fn stage(&mut self, _: BufferMutation) -> Result<(), CommitError> {
@@ -111,7 +111,7 @@ impl Transaction for Txn {
         let next = self.store.commits.lock().unwrap().pop_front().expect("a scripted commit");
         next.map(|()| self.start_ts + 1)
     }
-    fn finish_without_writes(self: Box<Self>) -> Result<ReadOnlyTransaction, OptimisticCoordinatorError> {
+    fn finish_without_writes(self: Box<Self>) -> Result<ReadOnlyTransaction, tidb_kv::Error> {
         Err(unsupported())
     }
 }

@@ -30,7 +30,6 @@
 //! path a real overtaken read would take.
 
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_kv::VisibilityError;
 use tikv_client::PdClient as _;
 
 #[test]
@@ -72,15 +71,11 @@ fn a_start_ts_below_the_clusters_txn_safe_point_is_classified_not_hung() {
     let error = store
         .check_visibility(overtaken)
         .expect_err("a start_ts below the live txn safe point is unreadable");
+    let tikv_client::Error::TransactionAbortedByGc(aborted) = &error else {
+        panic!("client-go's ErrTxnAbortedByGC: {error:?}");
+    };
     assert_eq!(
-        error,
-        VisibilityError::TxnAbortedByGc {
-            txn_start_ts: overtaken,
-            txn_safe_point: live.txn_safe_point,
-        }
+        (aborted.transaction_start_timestamp, aborted.transaction_safe_point),
+        (overtaken, live.txn_safe_point)
     );
-    assert!(matches!(
-        error.into_client_error(),
-        tikv_client::Error::TransactionAbortedByGc(_)
-    ));
 }

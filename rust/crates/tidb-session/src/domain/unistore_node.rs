@@ -104,19 +104,16 @@ mod transaction_buffer_tests {
         let (store, _rpc) =
             embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext()).unwrap();
         let visibility = store.visibility();
-        assert_eq!(visibility(1), Ok(()));
+        assert!(visibility(1).is_ok());
 
         store
             .store()
             .update_txn_safe_point_cache(500, std::time::Instant::now());
-        assert_eq!(visibility(500), Ok(()));
-        assert_eq!(
-            visibility(499),
-            Err(tidb_kv::VisibilityError::TxnAbortedByGc {
-                txn_start_ts: 499,
-                txn_safe_point: 500,
-            })
-        );
+        assert!(visibility(500).is_ok());
+        let Err(tikv_client::Error::TransactionAbortedByGc(aborted)) = visibility(499) else {
+            panic!("client-go's ErrTxnAbortedByGC");
+        };
+        assert_eq!((aborted.transaction_start_timestamp, aborted.transaction_safe_point), (499, 500));
     }
 
     #[test]

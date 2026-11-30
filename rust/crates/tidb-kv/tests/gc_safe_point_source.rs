@@ -24,8 +24,6 @@ use std::time::{Duration, Instant};
 
 use tidb_terror::TerrorClass;
 use tidb_errno as tidb;
-use tidb_kv::transaction::OptimisticCoordinatorError;
-use tidb_kv::VisibilityError;
 use tidb_store_driver_error::driver_error::to_tidb_err;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
 use tikv_client::tikv::{TxnSafePointCache, GC_CPU_TIME_INACCURACY_BOUND, GC_STATE_CACHE_INTERVAL};
@@ -35,21 +33,16 @@ fn a_read_below_the_safe_point_reaches_sql_as_its_own_error_code() {
     // The whole point of the classification: this must not arrive as a generic
     // transport or region failure that a caller would retry forever.
     let cache = TxnSafePointCache::new(450_000_000_000, Instant::now());
-    let violation = VisibilityError::from_client_error(
-        cache
-            .check_visibility(440_000_000_000)
-            .expect_err("a start_ts below the txn safe point is not readable"),
-    );
+    let driver = cache
+        .check_visibility(440_000_000_000)
+        .expect_err("a start_ts below the txn safe point is not readable");
+    let tikv_client::Error::TransactionAbortedByGc(aborted) = &driver else {
+        panic!("client-go's ErrTxnAbortedByGC: {driver:?}");
+    };
     assert_eq!(
-        violation,
-        VisibilityError::TxnAbortedByGc {
-            txn_start_ts: 440_000_000_000,
-            txn_safe_point: 450_000_000_000,
-        }
+        (aborted.transaction_start_timestamp, aborted.transaction_safe_point),
+        (440_000_000_000, 450_000_000_000)
     );
-
-    let driver = violation.clone().into_client_error();
-    assert!(matches!(driver, tikv_client::Error::TransactionAbortedByGc(_)));
     let ConvertedDriverError::Terror(terror) = to_tidb_err(&driver) else {
         panic!("a GC-aborted read must use the TiKV error catalog")
     };
@@ -58,16 +51,7 @@ fn a_read_below_the_safe_point_reaches_sql_as_its_own_error_code() {
         terror.code().value(),
         isize::try_from(tidb::errcode::ErrTxnAbortedByGC).unwrap()
     );
-
-    // The coordinator tier keeps it separate from the catch-all read failure.
-    let coordinator = OptimisticCoordinatorError::Visibility(violation);
-    assert!(!matches!(
-        coordinator,
-        OptimisticCoordinatorError::SnapshotGet(_)
-    ));
-    assert!(coordinator
-        .to_string()
-        .starts_with("GC life time is shorter than transaction duration,"));
+    assert!(driver.to_string().starts_with("GC life time is shorter than transaction duration,"));
 }
 
 #[test]
@@ -76,18 +60,14 @@ fn a_stale_cache_is_a_pd_timeout_not_a_gc_abort() {
     // cannot prove either way: the two are diagnosed differently.
     let seeded_at = Instant::now();
     let cache = TxnSafePointCache::new(450, seeded_at);
-    let violation = VisibilityError::from_client_error(
-        cache
-            .check_visibility_at(
-                u64::MAX,
-                seeded_at + GC_STATE_CACHE_INTERVAL - GC_CPU_TIME_INACCURACY_BOUND
-                    + Duration::from_secs(1),
-            )
-            .expect_err("a cache older than the usable window proves nothing"),
-    );
-    assert_eq!(violation, VisibilityError::StaleGcStateCache);
+    let violation = cache
+        .check_visibility_at(
+            u64::MAX,
+            seeded_at + GC_STATE_CACHE_INTERVAL - GC_CPU_TIME_INACCURACY_BOUND + Duration::from_secs(1),
+        )
+        .expect_err("a cache older than the usable window proves nothing");
     assert!(matches!(
-        violation.into_client_error(),
+        violation,
         tikv_client::Error::PdServerTimeout(timeout)
             if timeout.message == "start timestamp may fall behind safe point"
     ));

@@ -18,7 +18,6 @@ use super::snapshot::TikvSnapshot;
 use super::CommitProtocol;
 use tidb_kv::transaction::*;
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_kv::gc_state::VisibilityError;
 use tidb_kv::rpc::UnaryCallContext;
 use crate::session_commit_protocol::TiDBKVFilter;
 use std::sync::Arc;
@@ -102,7 +101,7 @@ impl<S: PdClient> TikvTxn<S> {
         start_ts: u64,
         read_only: bool,
         authority_id: u64,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         Self::new_opened_with(store, start_ts, read_only, None, authority_id)
     }
 
@@ -114,11 +113,9 @@ impl<S: PdClient> TikvTxn<S> {
         read_only: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
         authority_id: u64,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         if start_ts == 0 {
-            return Err(OptimisticCoordinatorError::Timestamp(
-                "a transaction requires a nonzero start timestamp".into(),
-            ));
+            return Err("a transaction requires a nonzero start timestamp".into());
         }
         let calls = CallSlot::default();
         let transaction = Self::begin_on(store, start_ts, read_only, pipelined, &calls)?;
@@ -190,7 +187,7 @@ impl<S: PdClient> TikvTxn<S> {
         read_only: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
         calls: &CallSlot,
-    ) -> Result<tikv_client::Transaction<S>, OptimisticCoordinatorError> {
+    ) -> Result<tikv_client::Transaction<S>, tidb_kv::Error> {
         let options = TransactionOptions::new_optimistic()
             .drop_check(tikv_client::CheckLevel::Warn)
             .start_timestamp(Timestamp::from_version(start_ts));
@@ -435,32 +432,18 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn snapshot(&self) -> TikvSnapshot<S> {
         self.snapshot.clone()
     }
-    pub(crate) fn read_error(error: impl std::fmt::Display) -> OptimisticCoordinatorError {
-        OptimisticCoordinatorError::SnapshotGet(error.to_string())
+    /// A failure with no Go error of its own: its text.
+    pub(crate) fn read_error(error: impl std::fmt::Display) -> tidb_kv::Error {
+        error.to_string().into()
     }
-    fn transaction_error(error: crate::TikvTransactionError) -> OptimisticCoordinatorError {
-        match error {
-            crate::TikvTransactionError::Buffer(crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error)) => {
-                OptimisticCoordinatorError::Storage(error)
-            }
-            crate::TikvTransactionError::Client(
-                error @ tikv_client::Error::TransactionAbortedByGc(_),
-            ) => Self::client_read_error(error),
-            error => Self::read_error(error),
-        }
+    /// Go `derr.ToTiDBErr(err)` of a transaction call's failure, as
+    /// `tikvSnapshot` / `tikvTxn` return it.
+    fn transaction_error(error: crate::TikvTransactionError) -> tidb_kv::Error {
+        tidb_store_driver_error::driver_error::into_tidb_err(crate::driver::tikv_transaction::go_error(error))
     }
-    pub(crate) fn client_read_error(error: tikv_client::Error) -> OptimisticCoordinatorError {
-        // client-go `KVSnapshot`'s `CheckVisibility` failure keeps its own
-        // identity, so Go's `ToTiDBErr` gives it `ErrTxnAbortedByGC`.
-        if let tikv_client::Error::TransactionAbortedByGc(_) = &error {
-            return OptimisticCoordinatorError::Visibility(VisibilityError::from_client_error(
-                error,
-            ));
-        }
-        match crate::driver::tikv_transaction::exhausted_backoff(&error) {
-            Some((terminal, detail)) => OptimisticCoordinatorError::SnapshotBackoff { terminal, detail },
-            None => Self::read_error(error),
-        }
+    /// [`Self::transaction_error`] of client-go's error.
+    pub(crate) fn client_read_error(error: tikv_client::Error) -> tidb_kv::Error {
+        Self::transaction_error(crate::TikvTransactionError::Client(error))
     }
     /// Replace the statement's snapshot settings without changing transaction state.
     pub fn set_snapshot_read_options(&mut self, options: &tidb_kv::SnapshotReadOptions) {
@@ -561,7 +544,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<TikvSnapshot<S>, OptimisticCoordinatorError> {
+    ) -> Result<TikvSnapshot<S>, tidb_kv::Error> {
         if read_ts == self.start_ts {
             return Ok(self.snapshot.clone());
         }
@@ -578,7 +561,7 @@ impl<S: PdClient> TikvTxn<S> {
         &self,
         key: &[u8],
         call: &UnaryCallContext,
-    ) -> Result<SnapshotGetResult, OptimisticCoordinatorError> {
+    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.snapshot.get(key, call)
     }
     /// Reads at a statement timestamp.
@@ -587,7 +570,7 @@ impl<S: PdClient> TikvTxn<S> {
         key: &[u8],
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<SnapshotGetResult, OptimisticCoordinatorError> {
+    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.snapshot_at(read_ts, call)?.get(key, call)
     }
     /// Reads keys through the native union store at the start timestamp.
@@ -595,7 +578,7 @@ impl<S: PdClient> TikvTxn<S> {
         &self,
         keys: &[Vec<u8>],
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot.batch_get(keys, call)
     }
     /// Batch reads keys at a statement timestamp.
@@ -604,7 +587,7 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[Vec<u8>],
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_at(read_ts, call)?.batch_get(keys, call)
     }
     /// Scans the transaction view in key order.
@@ -614,7 +597,7 @@ impl<S: PdClient> TikvTxn<S> {
         end: &[u8],
         limit: Option<usize>,
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot.scan(start, end, limit, call)
     }
     /// Scans at a statement timestamp with cancellation shared across pages.
@@ -625,7 +608,7 @@ impl<S: PdClient> TikvTxn<S> {
         limit: Option<usize>,
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_at(read_ts, call)?.scan(start, end, limit, call)
     }
     /// Go `KVTxn.GetSnapshot()`: a read-only native transaction over the same
@@ -636,7 +619,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<tikv_client::transaction::SyncTransaction<S>, OptimisticCoordinatorError> {
+    ) -> Result<tikv_client::transaction::SyncTransaction<S>, tidb_kv::Error> {
         let scan_call = UnaryCallContext::with_optional_deadline(None, call.cancellation().clone())
             .with_rpc_interceptor(
                 self.snapshot_read_options
@@ -683,7 +666,7 @@ impl<S: PdClient> TikvTxn<S> {
         limit: Option<usize>,
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let range = (
@@ -713,7 +696,7 @@ impl<S: PdClient> TikvTxn<S> {
         key: &[u8],
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<Option<Vec<u8>>, OptimisticCoordinatorError> {
+    ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
         crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.to_vec()))
             .map_err(Self::client_read_error)
@@ -726,7 +709,7 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[Vec<u8>],
         read_ts: u64,
         call: &UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         let mut committed = self.committed_snapshot_driver(read_ts, call)?;
         let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
             .map_err(Self::client_read_error)?
@@ -768,7 +751,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn stage_mutations(
         &mut self,
         mutations: Vec<tidb_kv::transaction::BufferMutation>,
-    ) -> Result<(), OptimisticCoordinatorError> {
+    ) -> Result<(), tidb_kv::Error> {
         let stage = self.staging();
         for mutation in mutations {
             if let Err(error) = self.stage_mutation(&mutation) {
@@ -797,7 +780,7 @@ impl<S: PdClient> TikvTxn<S> {
         mut self,
         call: &UnaryCallContext,
     ) -> Result<OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>> {
-        self.finish_statement(true).map_err(Self::read_error)?;
+        self.finish_statement(true)?;
         self.calls.set(call);
         self.apply_statement_kv_context();
         let (mutation_count, primary_key) = self.staged_stats_with_primary();
@@ -834,7 +817,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// Ends the transaction and releases client-owned locks without publishing writes.
     pub fn finish_without_writes(
         mut self,
-    ) -> Result<ReadOnlyTransaction, OptimisticCoordinatorError> {
+    ) -> Result<ReadOnlyTransaction, tidb_kv::Error> {
         self.apply_statement_kv_context();
         self.kv_finish_without_writes()
             .map_err(Self::transaction_error)?;
@@ -852,7 +835,7 @@ impl<S: PdClient> TikvTxn<S> {
         start: &[u8],
         end: &[u8],
         call: &UnaryCallContext,
-    ) -> Result<Vec<SnapshotScanRegion>, OptimisticCoordinatorError> {
+    ) -> Result<Vec<SnapshotScanRegion>, tidb_kv::Error> {
         self.calls.capture_scan_pages(true);
         let result = self.snapshot_scan(start, end, None, call);
         let pages = self.calls.capture_scan_pages(false);
@@ -968,7 +951,7 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         key: &[u8],
         call: &UnaryCallContext,
-    ) -> Result<Option<Vec<u8>>, OptimisticCoordinatorError> {
+    ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         self.snapshot_get_at(key, self.for_update_ts, call)
             .map(|r| r.value)
     }
@@ -1179,7 +1162,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn rollback(
         mut self,
         call: &UnaryCallContext,
-    ) -> Result<ReadOnlyTransaction, OptimisticCoordinatorError> {
+    ) -> Result<ReadOnlyTransaction, tidb_kv::Error> {
         self.calls.set(call);
         self.apply_statement_kv_context();
         self.finish_statement(false).map_err(Self::read_error)?;
@@ -1201,6 +1184,8 @@ impl<S: PdClient> Drop for TikvTxn<S> {
 mod tests {
     use super::*;
 
+    /// Go `tikvSnapshot`'s `derr.ToTiDBErr`: an exhausted backoff's
+    /// sentinel reaches the client with its TiDB code.
     #[test]
     fn native_snapshot_errors_reach_the_sql_backoff_conversion() {
         for (error, expected_code) in [
@@ -1208,38 +1193,20 @@ mod tests {
             (tikv_client::error::ERR_RESOLVE_LOCK_TIMEOUT, 9004),
             (tikv_client::error::ERR_REGION_UNAVAILABLE, 9005),
         ] {
-            let error =
-                TikvTxn::<tikv_client::PdRpcClient>::client_read_error(error.into());
-            assert!(
-                matches!(error, OptimisticCoordinatorError::SnapshotBackoff { .. }),
-                "native backoff was flattened: {error:?}"
-            );
-            let sql = tidb_store_driver_error::coordinator::coordinator_sql_error(error);
-            assert_eq!(sql.code, expected_code);
+            let error = TikvTxn::<tikv_client::PdRpcClient>::client_read_error(error.into());
+            let sql = tidb_store_driver_error::pessimistic_lock_error::go_error_to_sql_error(&*error);
+            assert_eq!(sql.code, expected_code, "{error}");
         }
     }
 
-    /// client-go `KVSnapshot`'s `CheckVisibility` failure (`ErrTxnAbortedByGC`)
-    /// keeps its identity through a snapshot read, as Go's `ToTiDBErr`
-    /// requires, instead of becoming a generic read diagnostic.
+    /// client-go `KVSnapshot`'s `CheckVisibility` failure is
+    /// `ErrTxnAbortedByGC` (9006) after Go's `ToTiDBErr`, not a generic read
+    /// diagnostic.
     #[test]
     fn a_gc_aborted_snapshot_read_keeps_its_identity() {
         let cache = tikv_client::tikv::TxnSafePointCache::new(450, std::time::Instant::now());
         let aborted = cache.check_visibility(449).unwrap_err();
-        let expected = OptimisticCoordinatorError::Visibility(VisibilityError::TxnAbortedByGc {
-            txn_start_ts: 449,
-            txn_safe_point: 450,
-        });
-        assert_eq!(
-            TikvTxn::<tikv_client::PdRpcClient>::client_read_error(aborted),
-            expected
-        );
-        let aborted = cache.check_visibility(449).unwrap_err();
-        assert_eq!(
-            TikvTxn::<tikv_client::PdRpcClient>::transaction_error(
-                crate::TikvTransactionError::Client(aborted)
-            ),
-            expected
-        );
+        let error = TikvTxn::<tikv_client::PdRpcClient>::client_read_error(aborted);
+        assert!(error.to_string().starts_with("[tikv:9006]"), "{error}");
     }
 }

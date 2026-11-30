@@ -16,35 +16,8 @@
 
 use std::fmt;
 
-use tidb_kv::transaction::OptimisticCoordinatorError;
 
-use crate::pessimistic_lock_error::{backoff_exhausted_to_sql_error, LockSqlError};
-
-/// Preserve registered snapshot failures; other failures before a commit
-/// verdict retain the existing generic transaction diagnostic.
-pub fn coordinator_sql_error(error: OptimisticCoordinatorError) -> LockSqlError {
-    match error {
-        // Go `terror.ToSQLError`: the error's code, state and message.
-        OptimisticCoordinatorError::Storage(error) => {
-            LockSqlError::from(tidb_terror::MysqlError::from_terror(&error))
-        }
-        OptimisticCoordinatorError::SnapshotBackoff { terminal, detail } => {
-            backoff_exhausted_to_sql_error(terminal, &detail)
-        }
-        // Go `ToTiDBErr`: client-go's `ErrTxnAbortedByGC` becomes TiDB's
-        // `ErrTxnAbortedByGC` (9006) and `ErrPDServerTimeout` keeps its own.
-        OptimisticCoordinatorError::Visibility(error) => {
-            let error = error.into_client_error();
-            match crate::driver_error::to_tidb_err(&error) {
-                crate::driver_error::ConvertedDriverError::Terror(converted) => {
-                    LockSqlError::from(tidb_terror::MysqlError::from_terror(&converted))
-                }
-                _ => engine_sql_error(error.to_string()),
-            }
-        }
-        other => engine_sql_error(other.to_string()),
-    }
-}
+use crate::pessimistic_lock_error::LockSqlError;
 
 /// A failure Go reports as a plain `transaction failed` error.
 pub fn engine_sql_error(detail: impl fmt::Display) -> LockSqlError {

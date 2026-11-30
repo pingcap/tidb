@@ -17,7 +17,6 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
-pub mod backoff;
 pub mod coordinator;
 pub mod driver_error;
 pub mod pessimistic_lock_error;

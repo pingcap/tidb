@@ -877,15 +877,10 @@ fn rebase_reservation(
 /// A failed meta read as the meta reader renders it: a storage failure Go's
 /// `ToTiDBErr` gives a SQL identity reads as that error's message, anything
 /// else as a snapshot failure.
-pub fn snapshot_read_error(error: tidb_kv::transaction::OptimisticCoordinatorError) -> String {
-    use tidb_kv::transaction::OptimisticCoordinatorError;
-    match error {
-        OptimisticCoordinatorError::SnapshotBackoff { .. }
-        | OptimisticCoordinatorError::Storage(_)
-        | OptimisticCoordinatorError::Visibility(_) => {
-            tidb_store_driver_error::coordinator::coordinator_sql_error(error).message
-        }
-        other => format!("catalog snapshot read failed: {other}"),
+pub fn snapshot_read_error(error: tidb_kv::Error) -> String {
+    match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+        Some(terror) => terror.message().to_owned(),
+        None => format!("catalog snapshot read failed: {error}"),
     }
 }
 

@@ -24,11 +24,11 @@ use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
 use tidb_tablecodec::table_key::RecordHandle;
 use tidb_kv::kv_storage::{Storage, Transaction};
-use tidb_kv::transaction::{BufferMutation, BufferMutationOp, OptimisticCoordinatorError, ReadOnlyTransaction};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp, ReadOnlyTransaction};
 
 use super::*;
 
-type TxnResult<T> = std::result::Result<T, OptimisticCoordinatorError>;
+type TxnResult<T> = std::result::Result<T, tidb_kv::Error>;
 
 /// A store over one map; a transaction reads the map as it began.
 #[derive(Default)]
@@ -68,8 +68,8 @@ impl Storage for SharedStore {
     }
 }
 
-fn unsupported() -> OptimisticCoordinatorError {
-    OptimisticCoordinatorError::SnapshotGet("unsupported".to_owned())
+fn unsupported() -> tidb_kv::Error {
+    "unsupported".into()
 }
 
 impl Transaction for MemTxn {

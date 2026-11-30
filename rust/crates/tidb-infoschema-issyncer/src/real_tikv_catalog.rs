@@ -20,7 +20,6 @@ use std::time::Duration;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
 use tidb_kv::rpc::UnaryCallContext;
-use tidb_kv::transaction::OptimisticCoordinatorError;
 use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
 use tidb_kv::Key;
 
@@ -33,18 +32,10 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 /// A transaction's read failure as a catalog load reports it: a storage
 /// error Go's `ToTiDBErr` gives a SQL identity (`ErrTxnAbortedByGC`, an
 /// exhausted backoff) keeps it, the rest stay diagnostics.
-fn coordinator_catalog_error(error: OptimisticCoordinatorError) -> ClusterCatalogError {
-    match error {
-        OptimisticCoordinatorError::SnapshotBackoff { .. }
-        | OptimisticCoordinatorError::Storage(_)
-        | OptimisticCoordinatorError::Visibility(_) => {
-            let sql = tidb_store_driver_error::coordinator::coordinator_sql_error(error);
-            ClusterCatalogError::Sql(
-                tidb_terror::MysqlError::from_parts(sql.code, sql.state, sql.message)
-                    .with_identity_opt(sql.identity),
-            )
-        }
-        other => ClusterCatalogError::Snapshot(other.to_string()),
+fn coordinator_catalog_error(error: tidb_kv::Error) -> ClusterCatalogError {
+    match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+        Some(terror) => ClusterCatalogError::Sql(tidb_terror::MysqlError::from_terror(terror)),
+        None => ClusterCatalogError::Snapshot(error.to_string()),
     }
 }
 
@@ -424,13 +415,12 @@ mod tests {
     /// on unwrapped rather than as a 1105 diagnostic.
     #[test]
     fn a_gc_aborted_meta_read_keeps_its_sql_identity() {
-        let aborted = tidb_kv::VisibilityError::TxnAbortedByGc {
-            txn_start_ts: 449,
-            txn_safe_point: 450,
-        };
+        // client-go `CheckVisibility`'s `ErrTxnAbortedByGC`, through `ToTiDBErr`.
+        let cache = tikv_client::tikv::TxnSafePointCache::new(450, std::time::Instant::now());
+        let aborted = cache.check_visibility(449).unwrap_err();
         let expected = aborted.to_string();
         let ClusterCatalogError::Sql(error) =
-            coordinator_catalog_error(OptimisticCoordinatorError::Visibility(aborted))
+            coordinator_catalog_error(tidb_store_driver_error::driver_error::into_tidb_err(Box::new(aborted)))
         else {
             panic!("a GC-aborted meta read lost its SQL identity")
         };
