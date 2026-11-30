@@ -395,6 +395,7 @@ func TestIndexReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 		require.NoError(t, err)
 		require.Same(t, ranges[0], groupedRanges[0][0])
 		return &IndexReaderExecutor{
+			BaseExecutorV2: exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 0),
 			corColInAccess: true,
 			ranges:         ranges,
 			groupedRanges:  groupedRanges,
