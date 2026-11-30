@@ -116,7 +116,7 @@ Each round:
 2. For each table with an interval rule, evaluates the rules in memory with one current time for the round and collects partitions that would move from Standard to IA.
 3. If there are any, submits an `ActionModifyEngineAttribute` job with the table's current `EngineAttribute` and an `IntervalRecalculation` flag in the job args.
 
-The round only waits until the job is written to the DDL job table, not until it runs, so a later round can submit the same change again while the first job waits; the checks below make the extra job a no-op. Errors and panics in one table are logged and counted in `tidb_ddl_worker_operation_total{type="storage_class_interval_recalc_failed"}`, and the round goes on to the next table.
+The round only waits until the job is written to the DDL job table, not until it runs. **A table whose job has not finished is skipped**, so a blocked DDL queue holds at most one recalculation job per table, however long it stays blocked. The owner keeps these pending jobs in memory and drops one when the job scheduler signals that it finished, in the same way auto analyze and materialized view maintenance track their running tasks. A new owner starts with no pending jobs, so after an owner change a table can get one more job, which the checks below turn into a no-op. Errors and panics in one table are logged and counted in `tidb_ddl_worker_operation_total{type="storage_class_interval_recalc_failed"}`, and the round goes on to the next table.
 
 The rule or the clock can change while the job waits in the queue, so when the owner runs a job with the `IntervalRecalculation` flag, it checks two things before it changes metadata:
 
@@ -169,7 +169,7 @@ Unit tests drive the DDL owner's own loop with an injected current time:
 
 - A partition crosses the less_than time and the next round moves it to IA; in the next-generation kernel one TiKV transition is staged.
 - A clock that moved back submits nothing.
-- Several duplicate jobs run after the DDL queue was blocked; only the first applies and the others finish without a schema version increase.
+- While DDL execution is blocked, later rounds do not submit another job for the same table.
 - The rule changes between the round and the job; the job does not overwrite it.
 - Owner change with `ResignOwner`; the new owner runs a round at once.
 - `enable-storage-class` off and a zero period stop rounds.
@@ -205,7 +205,7 @@ Matching 8192 `RANGE COLUMNS(DATE)` partitions against an interval rule takes ab
 
 **Scheduling.** The TTL timer framework stores schedules for distributed tasks. Recalculation does not need it: each round is computed from current metadata and the current time, so no schedule or watermark needs to be persisted.
 
-**Throttling submissions.** Submitting one job at a time and waiting for each to finish would keep at most one recalculation job in the DDL queue. But a single long transaction on one table would then stop every table behind it, and data movement is already limited by the TiKV conversion controls. The design submits all jobs of a round at once.
+**Throttling submissions.** Submitting one job at a time and waiting for each to finish, as the TiFlash replica status loop does, would keep at most one recalculation job in the DDL queue. But a single long transaction on one table would then stop every table behind it, and data movement is already limited by the TiKV conversion controls. The design submits the jobs of a round at once and keeps at most one pending job per table.
 
 
 ## Unresolved Questions
