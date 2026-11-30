@@ -5015,7 +5015,8 @@ func (n *AlterTableStmt) Restore(ctx *format.RestoreCtx) error {
 		specs = append(specs, spec)
 	}
 	for i, spec := range specs {
-		if i == 0 || spec.Tp == AlterTablePartition || spec.Tp == AlterTableRemovePartitioning || spec.Tp == AlterTableImportTablespace || spec.Tp == AlterTableDiscardTablespace {
+		if i == 0 || spec.Tp == AlterTablePartition || spec.Tp == AlterTableRemovePartitioning || spec.Tp == AlterTableImportTablespace || spec.Tp == AlterTableDiscardTablespace ||
+			spec.Tp == AlterTableAffinityPolicy || spec.Tp == AlterTablePartitionAffinityPolicy {
 			ctx.WritePlain(" ")
 		} else {
 			ctx.WritePlain(", ")

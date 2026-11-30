@@ -9002,6 +9002,8 @@ func TestTableAffinityPolicy(t *testing.T) {
 		{"alter table t AFFINITY_POLICY = ''", true, "ALTER TABLE `t` AFFINITY_POLICY = ''"},
 		{"alter table t partition p0 AFFINITY_POLICY = 'auto'", true, "ALTER TABLE `t` PARTITION `p0` AFFINITY_POLICY = 'auto'"},
 		{"alter table t partition `p 1` affinity_policy 'Fixed'", true, "ALTER TABLE `t` PARTITION `p 1` AFFINITY_POLICY = 'Fixed'"},
+		{"alter table t algorithm=default affinity_policy='fixed'", true, "ALTER TABLE `t` ALGORITHM = DEFAULT AFFINITY_POLICY = 'fixed'"},
+		{"alter table t lock=none partition p0 affinity_policy='auto'", true, "ALTER TABLE `t` LOCK = NONE PARTITION `p0` AFFINITY_POLICY = 'auto'"},
 		// AFFINITY_POLICY is not a reserved word.
 		{"create table affinity_policy (affinity_policy int)", true, "CREATE TABLE `affinity_policy` (`affinity_policy` INT)"},
 
