@@ -280,6 +280,21 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
         &self.store
     }
 
+    /// The same MemDB read through `snapshot` (client-go `NewUnionStore`
+    /// over a snapshot at another version): a reader at a timestamp other
+    /// than this store's reads its own snapshot instead of moving this one
+    /// (`KVSnapshot.SetSnapshotTS`) under the store's other readers.
+    pub fn with_snapshot(&self, snapshot: Arc<crate::transaction::KvSnapshot<PdC>>) -> Self {
+        Self {
+            store: crate::UnionStore::new(
+                Arc::clone(self.store.get_mem_buffer()),
+                snapshot,
+                self.store.keyspace(),
+            ),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
     /// Runs one read of the store to completion on this wrapper's runtime,
     /// for a caller that wraps the future (a trace span, a ctx).
     pub fn block_on<'a, F, T>(&'a self, operation: impl FnOnce(&'a crate::UnionStore<PdC>) -> F) -> Result<T>

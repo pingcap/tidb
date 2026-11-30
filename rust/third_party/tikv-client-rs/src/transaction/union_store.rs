@@ -55,6 +55,10 @@ impl<PdC: PdClient> UnionStore<PdC> {
         &self.snapshot
     }
 
+    pub(crate) fn keyspace(&self) -> Keyspace {
+        self.keyspace
+    }
+
     /// The MemDB's answer for the logical `key`: `None` when it holds none,
     /// else its value (`Some(None)` for a deletion).
     fn buffered(&self, key: &Key) -> Result<Option<Option<Value>>> {

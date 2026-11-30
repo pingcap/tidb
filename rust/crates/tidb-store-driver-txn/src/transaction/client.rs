@@ -51,6 +51,10 @@ pub struct TikvTxn<S: PdClient> {
     /// Go `tikvSnapshot` over this transaction's union store: its reads,
     /// shared with every reader of the transaction.
     snapshot: TikvSnapshot<S>,
+    /// The statement's snapshot at a timestamp other than `start_ts` (Go
+    /// `getSnapshotByTS`'s `GetSnapshotWithTS`), which the statement's
+    /// readers at that timestamp share.
+    ts_snapshot: Option<TikvSnapshot<S>>,
     snapshot_read_options: Option<tidb_txnkv::SnapshotReadOptions>,
     /// The commit hook's protocol, `pipelined` and `flush_wait_ms`.
     commit_mode: Arc<std::sync::Mutex<Option<(CommittedProtocol, bool, i64)>>>,
@@ -168,6 +172,7 @@ impl<S: PdClient> TikvTxn<S> {
         );
         let mut txn = Self {
             snapshot,
+            ts_snapshot: None,
             kv_txn,
             pipelined_dml,
             read_only,
@@ -586,22 +591,44 @@ impl<S: PdClient> TikvTxn<S> {
     }
 
 
+    /// Go `baseTxnContextProvider.getSnapshotByTS`: the transaction's own
+    /// snapshot at `start_ts`; at any other timestamp a snapshot of its own
+    /// (`GetSnapshotWithTS`) under the transaction's MemDB, kept for the
+    /// statement's other readers at that timestamp. A shared snapshot is never
+    /// moved to a reader's timestamp: concurrent readers at two timestamps
+    /// (a locking and a plain branch of one UNION) would read at each other's.
+    pub fn snapshot_at(
+        &mut self,
+        read_ts: u64,
+        call: &UnaryCallContext,
+    ) -> Result<TikvSnapshot<S>, OptimisticCoordinatorError> {
+        if read_ts == self.start_ts {
+            return Ok(self.snapshot.clone());
+        }
+        if let Some(snapshot) = self.ts_snapshot.as_ref().filter(|snapshot| snapshot.read_ts() == read_ts) {
+            return Ok(snapshot.clone());
+        }
+        let reader = self.committed_snapshot_driver(read_ts, call)?;
+        let snapshot = self.snapshot.at(Arc::clone(reader.inner().get_snapshot()), read_ts);
+        self.ts_snapshot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
     /// Reads through the native union store at the transaction start timestamp.
     pub fn snapshot_get(
         &self,
         key: &[u8],
         call: &UnaryCallContext,
     ) -> Result<SnapshotGetResult, OptimisticCoordinatorError> {
-        self.snapshot_get_at(key, self.start_ts, call)
+        self.snapshot.get(key, call)
     }
-    /// Reads at a statement timestamp, invalidating cached reads when it changes.
+    /// Reads at a statement timestamp.
     pub fn snapshot_get_at(
-        &self,
+        &mut self,
         key: &[u8],
         read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<SnapshotGetResult, OptimisticCoordinatorError> {
-        self.snapshot.snapshot_get_at(key, read_ts, call)
+        self.snapshot_at(read_ts, call)?.get(key, call)
     }
     /// Reads keys through the native union store at the start timestamp.
     pub fn snapshot_batch_get(
@@ -609,16 +636,16 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[Vec<u8>],
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        self.snapshot_batch_get_at(keys, self.start_ts, call)
+        self.snapshot.batch_get(keys, call)
     }
-    /// Batch reads keys at the current statement timestamp.
+    /// Batch reads keys at a statement timestamp.
     pub fn snapshot_batch_get_at(
-        &self,
+        &mut self,
         keys: &[Vec<u8>],
         read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        self.snapshot.snapshot_batch_get_at(keys, read_ts, call)
+        self.snapshot_at(read_ts, call)?.batch_get(keys, call)
     }
     /// Scans the transaction view in key order.
     pub fn snapshot_scan(
@@ -628,18 +655,18 @@ impl<S: PdClient> TikvTxn<S> {
         limit: Option<usize>,
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        self.snapshot_scan_at(start, end, limit, self.start_ts, call)
+        self.snapshot.scan(start, end, limit, call)
     }
     /// Scans at a statement timestamp with cancellation shared across pages.
     pub fn snapshot_scan_at(
-        &self,
+        &mut self,
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
         read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        self.snapshot.snapshot_scan_at(start, end, limit, read_ts, call)
+        self.snapshot_at(read_ts, call)?.scan(start, end, limit, call)
     }
     /// Go `KVTxn.GetSnapshot()`: a read-only native transaction over the same
     /// client at `read_ts`, which has none of this transaction's staged

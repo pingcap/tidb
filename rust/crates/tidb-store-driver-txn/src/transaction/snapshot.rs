@@ -13,14 +13,15 @@
 // limitations under the License.
 
 //! Go `pkg/store/driver/txn/snapshot.go`: `tikvSnapshot`, the reads of a
-//! transaction, which every reader of the transaction shares.
+//! transaction at one timestamp, which every reader at that timestamp
+//! shares. A reader at another timestamp reads its own snapshot (Go
+//! `getSnapshotByTS` -> `GetSnapshotWithTS`), never moves a shared one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use tidb_txnkv::rpc::UnaryCallContext;
 use tidb_txnkv::transaction::OptimisticCoordinatorError;
-use tikv_client::{PdClient, Timestamp, TimestampExt};
+use tikv_client::PdClient;
 
 use super::call_interceptor::CallSlot;
 use super::client::TikvTxn;
@@ -48,9 +49,8 @@ pub struct TikvSnapshot<S: PdClient> {
     union: tikv_client::SyncUnionStore<S>,
     /// Go's `ctx` for the transaction's RPCs.
     calls: CallSlot,
-    /// The timestamp the snapshot reads at (Go `KVSnapshot.version`, set by
-    /// `SetSnapshotTS`).
-    read_ts: Arc<AtomicU64>,
+    /// The timestamp the snapshot reads at (Go `KVSnapshot.version`).
+    read_ts: u64,
     start_ts: u64,
     stats: Arc<tikv_client::SnapshotRuntimeStats>,
     state: Arc<RwLock<SnapshotState>>,
@@ -61,7 +61,7 @@ impl<S: PdClient> Clone for TikvSnapshot<S> {
         Self {
             union: self.union.clone(),
             calls: self.calls.clone(),
-            read_ts: Arc::clone(&self.read_ts),
+            read_ts: self.read_ts,
             start_ts: self.start_ts,
             stats: Arc::clone(&self.stats),
             state: Arc::clone(&self.state),
@@ -79,11 +79,32 @@ impl<S: PdClient> TikvSnapshot<S> {
         Self {
             union,
             calls,
-            read_ts: Arc::new(AtomicU64::new(start_ts)),
+            read_ts: start_ts,
             start_ts,
             stats,
             state: Arc::default(),
         }
+    }
+
+    /// This transaction's reads at `read_ts` through `snapshot`, a snapshot
+    /// at that version under the same MemDB, with the statement settings,
+    /// calls and statistics of this one (Go `getSnapshotByTS`'s snapshot,
+    /// which the statement's readers at that timestamp share).
+    pub(crate) fn at(&self, snapshot: Arc<tikv_client::transaction::KvSnapshot<S>>, read_ts: u64) -> Self {
+        Self {
+            union: self.union.with_snapshot(snapshot),
+            calls: self.calls.clone(),
+            read_ts,
+            start_ts: self.start_ts,
+            stats: Arc::clone(&self.stats),
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// The timestamp this snapshot reads at.
+    #[must_use]
+    pub const fn read_ts(&self) -> u64 {
+        self.read_ts
     }
 
     pub(crate) fn state(&self) -> RwLockWriteGuard<'_, SnapshotState> {
@@ -164,9 +185,8 @@ impl<S: PdClient> TikvSnapshot<S> {
 
     /// Prepares one read: Go passes the read the statement ctx (its deadline
     /// and interceptor, its `RUDetails`, `ExecDetails` and tagger, which
-    /// `SetOption` installs on the `KVSnapshot`), and `SetSnapshotTS` moves
-    /// the snapshot to `read_ts`.
-    fn prepare_read(&self, read_ts: u64, call: &UnaryCallContext) {
+    /// `SetOption` installs on the `KVSnapshot`).
+    fn prepare_read(&self, call: &UnaryCallContext) {
         let (interceptor, context) = {
             let state = self.read_state();
             (
@@ -206,19 +226,15 @@ impl<S: PdClient> TikvSnapshot<S> {
                 .performance
                 .enable_async_batch_get,
         );
-        if self.read_ts.swap(read_ts, Ordering::SeqCst) != read_ts {
-            snapshot.set_snapshot_timestamp(Timestamp::from_version(read_ts));
-        }
     }
 
-    /// Reads one key at a statement timestamp.
-    pub fn snapshot_get_at(
+    /// Go `tikvSnapshot.Get`: one key at this snapshot's timestamp.
+    pub fn get(
         &self,
         key: &[u8],
-        read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<SnapshotGetResult, OptimisticCoordinatorError> {
-        self.prepare_read(read_ts, call);
+        self.prepare_read(call);
         let before = self.snapshot_point_rpc_counts().0;
         let value = self
             .read(|store| store.get(key.to_vec()))
@@ -232,14 +248,13 @@ impl<S: PdClient> TikvSnapshot<S> {
         })
     }
 
-    /// Batch reads keys at a statement timestamp.
-    pub fn snapshot_batch_get_at(
+    /// Go `tikvSnapshot.BatchGet` at this snapshot's timestamp.
+    pub fn batch_get(
         &self,
         keys: &[Vec<u8>],
-        read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        self.prepare_read(read_ts, call);
+        self.prepare_read(call);
         Ok(self
             .read(|store| store.batch_get(keys.iter().cloned()))
             .map_err(TikvTxn::<S>::client_read_error)?
@@ -248,19 +263,19 @@ impl<S: PdClient> TikvSnapshot<S> {
             .collect())
     }
 
-    /// Scans at a statement timestamp with cancellation shared across pages.
-    pub fn snapshot_scan_at(
+    /// Go `tikvSnapshot.Iter` drained to `limit`, with cancellation shared
+    /// across pages.
+    pub fn scan(
         &self,
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
-        read_ts: u64,
         call: &UnaryCallContext,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
         // Go Scanner bounds each page RPC independently while retaining the
         // caller's cancellation across the scan.
         let scan_call = UnaryCallContext::with_optional_deadline(None, call.cancellation().clone());
-        self.prepare_read(read_ts, &scan_call);
+        self.prepare_read(&scan_call);
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let range = (
             Included(start.to_vec()),

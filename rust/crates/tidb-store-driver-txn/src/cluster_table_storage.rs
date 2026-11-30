@@ -514,8 +514,9 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
         let call = self.call();
         let read_ts = self.start_ts;
         let bytes = key.as_bytes();
+        debug_assert_eq!(read_ts, self.reader()?.read_ts());
         self.reader()?
-            .snapshot_get_at(bytes, read_ts, &call)
+            .get(bytes, &call)
             .map(|result| result.value)
             .map_err(classify)
     }
@@ -524,8 +525,9 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
         let call = self.call();
         let read_ts = self.start_ts;
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
+        debug_assert_eq!(read_ts, self.reader()?.read_ts());
         self.reader()?
-            .snapshot_batch_get_at(&keys, read_ts, &call)
+            .batch_get(&keys, &call)
             .map_err(classify)
     }
 
@@ -539,8 +541,9 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
         let read_ts = self.start_ts;
         let start = start.as_bytes();
         let end = end.as_bytes();
+        debug_assert_eq!(read_ts, self.reader()?.read_ts());
         self.reader()?
-            .snapshot_scan_at(start, end, limit, read_ts, &call)
+            .scan(start, end, limit, &call)
             .map_err(classify)
     }
 
@@ -2050,7 +2053,12 @@ impl<S: StoreClient> SessionSnapshot<S> {
     /// `SetOption`) and takes its reads, and the lock cache's rows for
     /// `cached` keys, under the transaction lock; the read itself runs
     /// without it, so the statement's readers read at once.
-    fn statement_reader(&self, cached: &[&[u8]]) -> Result<StatementReader<S>, StorageError> {
+    fn statement_reader(
+        &self,
+        cached: &[&[u8]],
+        read_ts: u64,
+        call: &UnaryCallContext,
+    ) -> Result<StatementReader<S>, StorageError> {
         let options = self.settings().read_options.clone();
         let locking = self.locking.load(std::sync::atomic::Ordering::Acquire);
         let mut state = self
@@ -2058,9 +2066,9 @@ impl<S: StoreClient> SessionSnapshot<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.set_snapshot_read_options(&options);
-        match &*state {
+        match &mut *state {
             SessionTransactionState::Optimistic(transaction) => Ok(StatementReader {
-                snapshot: transaction.snapshot(),
+                snapshot: transaction.snapshot_at(read_ts, call).map_err(classify)?,
                 lock_values: None,
             }),
             SessionTransactionState::Pessimistic {
@@ -2068,7 +2076,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
                 lock_values,
                 ..
             } => Ok(StatementReader {
-                snapshot: transaction.snapshot(),
+                snapshot: transaction.snapshot_at(read_ts, call).map_err(classify)?,
                 lock_values: locking.then(|| {
                     cached
                         .iter()
@@ -2223,13 +2231,13 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        let reader = self.statement_reader(&[bytes])?;
+        let reader = self.statement_reader(&[bytes], read_ts, &call)?;
         if let Some(cached) = reader.lock_values.and_then(|mut values| values.remove(bytes)) {
             return Ok(cached);
         }
         reader
             .snapshot
-            .snapshot_get_at(bytes, read_ts, &call)
+            .get(bytes, &call)
             .map(|result| result.value)
             .map_err(classify)
     }
@@ -2242,11 +2250,11 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             self.cancellation.clone(),
         );
         let lookups = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let reader = self.statement_reader(&lookups)?;
+        let reader = self.statement_reader(&lookups, read_ts, &call)?;
         let Some(lock_values) = reader.lock_values else {
             return reader
                 .snapshot
-                .snapshot_batch_get_at(&keys, read_ts, &call)
+                .batch_get(&keys, &call)
                 .map_err(classify);
         };
         let mut answered = Vec::new();
@@ -2263,7 +2271,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         }
         reader
             .snapshot
-            .snapshot_batch_get_at(&uncached, read_ts, &call)
+            .batch_get(&uncached, &call)
             .map(|mut pairs| {
                 pairs.extend(answered);
                 pairs
@@ -2282,9 +2290,9 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             Instant::now() + self.timeout,
             self.cancellation.clone(),
         );
-        self.statement_reader(&[])?
+        self.statement_reader(&[], read_ts, &call)?
             .snapshot
-            .snapshot_scan_at(start.as_bytes(), end.as_bytes(), limit, read_ts, &call)
+            .scan(start.as_bytes(), end.as_bytes(), limit, &call)
             .map_err(classify)
     }
 
