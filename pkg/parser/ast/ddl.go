@@ -4842,17 +4842,19 @@ func (n *AlterTableSpec) Restore(ctx *format.RestoreCtx) error {
 			return errors.Annotatef(err, "An error occurred while restore AlterTableSpec.AttributesSpec")
 		}
 	case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
-		_ = ctx.WriteWithSpecialComments(tidb.FeatureIDAffinity, func() error {
-			if n.Tp == AlterTablePartitionAffinityPolicy {
-				ctx.WriteKeyWord("PARTITION ")
-				ctx.WriteName(n.PartitionNames[0].O)
-				ctx.WritePlain(" ")
-			}
-			ctx.WriteKeyWord("AFFINITY_POLICY ")
-			ctx.WritePlain("= ")
-			ctx.WriteString(n.AffinityPolicy)
-			return nil
-		})
+		if n.Tp == AlterTablePartitionAffinityPolicy {
+			ctx.WriteKeyWord("PARTITION ")
+			ctx.WriteName(n.PartitionNames[0].O)
+			ctx.WritePlain(" ")
+		}
+		ctx.WriteKeyWord("AFFINITY_POLICY ")
+		ctx.WritePlain("= ")
+		// Round-trip the policy in the source SQL mode unless escaping was requested.
+		valueCtx := *ctx
+		if !n.noBackslashEscapes {
+			valueCtx.Flags |= format.RestoreStringEscapeBackslash
+		}
+		valueCtx.WriteString(n.AffinityPolicy)
 	case AlterTableCache:
 		ctx.WriteKeyWord("CACHE")
 	case AlterTableNoCache:
@@ -4991,6 +4993,18 @@ func (n *AlterTableStmt) HaveOnlyPlacementOptions() bool {
 
 // Restore implements Node interface.
 func (n *AlterTableStmt) Restore(ctx *format.RestoreCtx) error {
+	if ctx.Flags.HasTiDBSpecialCommentFlag() && len(n.Specs) > 0 {
+		switch n.Specs[len(n.Specs)-1].Tp {
+		case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
+			return ctx.WriteWithSpecialComments(tidb.FeatureIDAffinityPolicy, func() error {
+				return n.restore(ctx)
+			})
+		}
+	}
+	return n.restore(ctx)
+}
+
+func (n *AlterTableStmt) restore(ctx *format.RestoreCtx) error {
 	if ctx.Flags.HasSkipPlacementRuleForRestoreFlag() && n.HaveOnlyPlacementOptions() {
 		return nil
 	}

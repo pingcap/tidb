@@ -340,7 +340,6 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	addColumnarReplicaOnDemand "ADD_COLUMNAR_REPLICA_ON_DEMAND"
 	advise                     "ADVISE"
 	affinity                   "AFFINITY"
-	affinityPolicy             "AFFINITY_POLICY"
 	after                      "AFTER"
 	against                    "AGAINST"
 	ago                        "AGO"
@@ -1740,6 +1739,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	GlobalOrLocalOpt  "GLOBAL, LOCAL or empty"
 
 %type	<ident>
+	AffinityPolicyLiteral           "Affinity policy clause and value"
 	Identifier                      "identifier or unreserved keyword"
 	NotKeywordToken                 "Tokens not mysql keyword but treated specially"
 	UnReservedKeyword               "MySQL unreserved keywords"
@@ -1870,7 +1870,15 @@ AlterTableStmt:
 	{
 		specs := $5.([]*ast.AlterTableSpec)
 		if $6 != nil {
-			specs = append(specs, $6.(*ast.AlterTableSpec))
+			spec := $6.(*ast.AlterTableSpec)
+			if spec.Tp == ast.AlterTableAffinityPolicy || spec.Tp == ast.AlterTablePartitionAffinityPolicy {
+				if len(specs) > 1 || (len(specs) == 1 && specs[0].Tp != ast.AlterTableAlgorithm) {
+					yylex.AppendError(yylex.Errorf("AFFINITY_POLICY must be the only ALTER TABLE action"))
+					return 1
+				}
+				spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
+			}
+			specs = append(specs, spec)
 		}
 		$$ = &ast.AlterTableStmt{
 			Table: $4.(*ast.TableName),
@@ -2383,19 +2391,19 @@ AlterTableSpecSingleOpt:
 			AttributesSpec: $3.(*ast.AttributesSpec),
 		}
 	}
-|	"AFFINITY_POLICY" EqOpt stringLit
+|	AffinityPolicyLiteral
 	{
 		$$ = &ast.AlterTableSpec{
 			Tp:             ast.AlterTableAffinityPolicy,
-			AffinityPolicy: $3,
+			AffinityPolicy: $1,
 		}
 	}
-|	"PARTITION" Identifier "AFFINITY_POLICY" EqOpt stringLit
+|	"PARTITION" Identifier AffinityPolicyLiteral
 	{
 		$$ = &ast.AlterTableSpec{
 			Tp:             ast.AlterTablePartitionAffinityPolicy,
 			PartitionNames: []ast.CIStr{ast.NewCIStr($2)},
-			AffinityPolicy: $5,
+			AffinityPolicy: $3,
 		}
 	}
 |	"PARTITION" Identifier PartDefOptionList
@@ -2419,6 +2427,18 @@ LocationLabelList:
 	}
 |	"LOCATION" "LABELS" StringList
 	{
+		$$ = $3
+	}
+
+AffinityPolicyLiteral:
+	identifier EqOpt stringLit
+	{
+		// Keep AFFINITY_POLICY an ordinary identifier outside this clause.
+		first := parser.src[parser.yyVAL.offset]
+		if !strings.EqualFold($1, "AFFINITY_POLICY") || first == '`' || first == '"' {
+			yylex.AppendError(yylex.Errorf("expected AFFINITY_POLICY"))
+			return 1
+		}
 		$$ = $3
 	}
 
@@ -7945,7 +7965,6 @@ UnReservedKeyword:
 |	"AUTO"
 |	"ASYNC"
 |	"AFFINITY"
-|	"AFFINITY_POLICY"
 |	"AFTER"
 |	"ALERT"
 |	"ALWAYS"

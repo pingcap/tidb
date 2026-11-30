@@ -263,7 +263,6 @@ var Keywords = []KeywordsType{
 	{"ADD_COLUMNAR_REPLICA_ON_DEMAND", false, "unreserved"},
 	{"ADVISE", false, "unreserved"},
 	{"AFFINITY", false, "unreserved"},
-	{"AFFINITY_POLICY", false, "unreserved"},
 	{"AFTER", false, "unreserved"},
 	{"AGAINST", false, "unreserved"},
 	{"AGO", false, "unreserved"},

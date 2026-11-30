@@ -164,7 +164,6 @@ var tokenMap = map[string]int{
 	"ADMIN":                          admin,
 	"ADVISE":                         advise,
 	"AFFINITY":                       affinity,
-	"AFFINITY_POLICY":                affinityPolicy,
 	"AFTER":                          after,
 	"AGAINST":                        against,
 	"AGO":                            ago,
