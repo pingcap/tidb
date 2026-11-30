@@ -183,12 +183,25 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - [x] R2e-3 (2026-12-01): `finish_without_writes` is Go's `Rollback()
   error`; `ReadOnlyTransaction` and `OptimisticTransactionState` go. A
   failed rollback keeps its error's identity (`classify`), not its text.
+- [x] R2e-4 (2026-12-01): `TikvTxn::commit` is Go's `Commit(ctx)` then
+  `CommitTS()`, as the trait's; `OptimisticTransactionReceipt` (and the
+  full MemDB scan that filled its primary key and count on every commit)
+  goes.
+- [x] R2e-5 (2026-12-01): `kv::Storage::mvcc_commit_ts` /
+  `oldest_schema_version` go. `as_helper_storage` is Go's
+  `store.(helper.Storage)`; `HelperStorage` is Go's `helper.Storage` with
+  `Helper.GetMvccByEncodedKeyWithTS`. `meta.GetSchemaDiffCommitTS` and
+  `meta.GetOldestSchemaVersion` are ported once in `tidb-meta` over it (the
+  opener's copy of `GetOldestSchemaVersion` and meta's stand-in
+  `MvccReader` / `MvccInfo` / `MvccWrite` go; kvrpcpb's types serve).
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations. Left: `Storage::begin_read_only`
-  (Go `GetSnapshot` returns a `Snapshot`, not a transaction) and
-  `mvcc_commit_ts` / `oldest_schema_version` (Go `helper.Storage` and
-  `meta.GetOldestSchemaVersion`, not `kv.Storage`).
+  (Go `GetSnapshot` returns a `Snapshot`, not a transaction). After R3:
+  the reads take `UnaryCallContext` where Go takes `ctx`, and the generic
+  `kv_api::Snapshot` (associated types, not object-safe) is the Go
+  interface the object-safe one should become; `scan` / `scan_regions`
+  are Go `Iter` drained.
 - [x] R2f-1 (2026-12-01): `StorageError::Retryable` and the text
   heuristic behind it go: a storage error whose text mentioned
   region / epoch / lock / leader / stale / budget / deadline became 9005

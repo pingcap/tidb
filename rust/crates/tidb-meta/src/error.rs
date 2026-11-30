@@ -70,6 +70,8 @@ pub enum MetaError {
     Cancelled,
     /// Go `GetOldestSchemaVersion` found no MVCC write record.
     NoSchemaVersionWrite,
+    /// A `helper.Helper` error, or Go's `errors.New` beside one: its text.
+    Helper(String),
     /// Go `meta.ErrDBExists`.
     DatabaseExists,
     /// Go `meta.ErrDBNotExists`.
@@ -156,6 +158,7 @@ impl fmt::Display for MetaError {
             Self::NoSchemaVersionWrite => {
                 formatter.write_str("There is no Write MVCC info for the schema version key")
             }
+            Self::Helper(message) => formatter.write_str(message),
             Self::InvalidObjectId(object) => write!(formatter, "{object}.ID is invalid"),
             Self::GlobalIdExceedsLimit { generated, limit } => {
                 write!(formatter, "global id:{generated} exceeds the limit:{limit}")

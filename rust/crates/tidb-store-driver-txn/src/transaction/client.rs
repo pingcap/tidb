@@ -773,22 +773,17 @@ impl<S: PdClient> TikvTxn<S> {
         self.idx_name_cache = cache;
     }
     /// Go `tikvTxn.Commit(ctx)`: client-go's commit of the staged buffer, its
-    /// error through `tikvTxn.extractKeyErr`. The receipt is the commit's
-    /// facts the session reads afterwards (Go `CommitTS()` and the commit
-    /// hook's `TxnInfo`).
+    /// error through `tikvTxn.extractKeyErr`; then `CommitTS()` (0 when
+    /// nothing was committed).
     pub fn commit(
         mut self,
         call: &UnaryCallContext,
-    ) -> Result<OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         self.finish_statement(true)?;
         self.calls.set(call);
         self.apply_statement_kv_context();
-        let (mutation_count, primary_key) = self.staged_stats_with_primary();
-        let mut receipt = OptimisticTransactionReceipt::new(0, self.start_ts, primary_key, mutation_count);
         let commit_ts = self.kv_commit().map_err(|error| self.extract_key_err(error))?;
-        receipt.commit_ts = commit_ts.unwrap_or_default();
-        receipt.authority_id = self.authority_id;
-        Ok(receipt)
+        Ok(commit_ts.unwrap_or_default())
     }
     /// Go `tikvTxn.extractKeyErr`.
     pub(crate) fn extract_key_err(&mut self, error: crate::TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {

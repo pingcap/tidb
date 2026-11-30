@@ -336,12 +336,36 @@ fn decode_resource_group(encoded: &[u8]) -> Result<ResourceGroupInfo> {
     serde_json::from_slice(encoded).map_err(|error| MetaError::InvalidJson(error.to_string()))
 }
 
-/// Go `GetOldestSchemaVersion`.
-pub fn get_oldest_schema_version(reader: &mut impl MvccReader) -> Result<i64> {
-    let info = reader
-        .mvcc_by_encoded_key(&key::schema_version_kv_key(), u64::MAX)?
+/// Go `GetSchemaDiffCommitTS`: the commit ts of an existing schema diff
+/// (written in the same transaction as the schema change).
+pub fn get_schema_diff_commit_ts(
+    store: &dyn tidb_kv::kv_storage::Storage,
+    version: i64,
+    start_ts: u64,
+) -> Result<u64> {
+    let helper = store
+        .as_helper_storage()
+        .ok_or_else(|| MetaError::Helper("cannot get store from domain".to_owned()))?;
+    let response = helper
+        .get_mvcc_by_encoded_key_with_ts(&key::schema_diff_kv_key(version), start_ts)
+        .map_err(MetaError::Helper)?;
+    response
+        .info
+        .and_then(|info| info.writes.first().map(|write| write.commit_ts))
+        .ok_or_else(|| MetaError::Helper("There is no Write MVCC info for the schema version".to_owned()))
+}
+
+/// Go `GetOldestSchemaVersion`: the oldest schema version at the GC safe
+/// point, read from the schema version key's MVCC info.
+pub fn get_oldest_schema_version(helper: &dyn tidb_kv::kv_storage::HelperStorage) -> Result<i64> {
+    let response = helper
+        .get_mvcc_by_encoded_key_with_ts(&key::schema_version_kv_key(), u64::MAX)
+        .map_err(MetaError::Helper)?;
+    let write = response
+        .info
+        .as_ref()
+        .and_then(|info| info.writes.last())
         .ok_or(MetaError::NoSchemaVersionWrite)?;
-    let write = info.writes.last().ok_or(MetaError::NoSchemaVersionWrite)?;
     value::parse_int_value(&write.short_value)
 }
 

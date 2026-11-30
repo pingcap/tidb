@@ -8660,6 +8660,7 @@ dependencies = [
  "tidb-structure",
  "tidb-tablecodec",
  "tidb-terror",
+ "tikv-client",
 ]
 
 [[package]]

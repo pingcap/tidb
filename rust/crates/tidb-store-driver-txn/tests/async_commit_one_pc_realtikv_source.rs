@@ -124,7 +124,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
         "a real TiKV must grant async commit for a two-key transaction"
     );
     assert!(
-        receipt.commit_ts > start_ts,
+        *receipt > start_ts,
         "TiKV must answer with a min_commit_ts past the start timestamp"
     );
 
@@ -137,7 +137,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
     // `>=`, not `>`: TiKV answers with `start_ts + 1`, and PD's very next
     // allocation can be exactly that value. A snapshot at `commit_ts` still
     // sees the commit, which is the whole reason async commit may claim it.
-    assert!(reader.start_ts() >= receipt.commit_ts);
+    assert!(reader.start_ts() >= *receipt);
     for (key, expected) in [
         (ASYNC_PRIMARY_KEY, b"async-v1".as_slice()),
         (ASYNC_SECONDARY_KEY, b"async-v2".as_slice()),
@@ -151,7 +151,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
     println!(
         "async_commit_realtikv status=passed cluster_id={cluster_id} start_ts={start_ts} \
          commit_ts={}",
-        receipt.commit_ts,
+        *receipt,
     );
 }
 
@@ -196,7 +196,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
         info.contains(r#""txn_commit_mode":"1pc""#),
         "a real TiKV must grant 1PC for a single-region single-key transaction"
     );
-    assert!(receipt.commit_ts > start_ts);
+    assert!(*receipt > start_ts);
 
     // The load-bearing evidence: the transaction prewrote and sent no Commit
     // or rollback RPC after it.
@@ -224,6 +224,6 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     println!(
         "one_pc_realtikv status=passed cluster_id={cluster_id} start_ts={start_ts} \
          commit_ts={}",
-        receipt.commit_ts,
+        *receipt,
     );
 }

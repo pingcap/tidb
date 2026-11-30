@@ -322,8 +322,7 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
             &call,
         )
         .unwrap();
-    assert_eq!(outcome.start_ts, start_ts);
-    assert!(outcome.commit_ts > start_ts);
+    assert!(outcome > start_ts);
     assert_eq!(old.snapshot_get(b"a", &call).unwrap().value, None);
     old.rollback().unwrap();
     assert_eq!(store.get(b"a"), Some(b"value".to_vec()));
@@ -616,13 +615,14 @@ fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
     txn.snapshot_batch_get(&[b"b".to_vec(), b"c".to_vec()], &call)
         .unwrap();
     txn.snapshot_scan(b"d", b"z", None, &call).unwrap();
+    let outcome_start_ts = txn.start_ts();
     let outcome = txn
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"value".to_vec()).unwrap()],
             &call,
         )
         .unwrap();
-    assert!(outcome.commit_ts > outcome.start_ts, "{outcome:?}");
+    assert!(outcome > outcome_start_ts, "{outcome:?}");
 
     let sent = sent.lock().unwrap();
     assert!(!sent.gets.is_empty() && !sent.batch_gets.is_empty() && !sent.scans.is_empty());
@@ -651,13 +651,14 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
     let loser = store.facade();
     assert_eq!(loser.snapshot_get(b"a", &call).unwrap().value, None);
     let winner = store.facade();
+    let won_start_ts = winner.start_ts();
     let won = winner
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"winner".to_vec()).unwrap()],
             &call,
         )
         .unwrap();
-    assert!(won.commit_ts > won.start_ts, "{won:?}");
+    assert!(won > won_start_ts, "{won:?}");
     // The loser's read still answers at its start_ts.
     assert_eq!(loser.snapshot_get(b"a", &call).unwrap().value, None);
     let lost = loser
@@ -680,20 +681,22 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
     let first = store.facade();
     assert_eq!(first.snapshot_get(b"a", &call).unwrap().value, None);
     let other = store.facade();
+    let other_start_ts = other.start_ts();
     let other = other
         .commit_mutations(
             vec![BufferMutation::set(b"b".to_vec(), b"other".to_vec()).unwrap()],
             &call,
         )
         .unwrap();
-    assert!(other.commit_ts > other.start_ts, "{other:?}");
+    assert!(other > other_start_ts, "{other:?}");
+    let outcome_start_ts = first.start_ts();
     let outcome = first
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"first".to_vec()).unwrap()],
             &call,
         )
         .unwrap();
-    assert!(outcome.commit_ts > outcome.start_ts, "{outcome:?}");
+    assert!(outcome > outcome_start_ts, "{outcome:?}");
     assert_eq!(store.get(b"a"), Some(b"first".to_vec()));
     assert_eq!(store.get(b"b"), Some(b"other".to_vec()));
 }
@@ -710,13 +713,14 @@ fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
     let mut txn = store.facade();
     txn.add_rpc_interceptor(recorder);
     txn.set_resource_group_name("analytics");
+    let outcome_start_ts = txn.start_ts();
     let outcome = txn
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"value".to_vec()).unwrap()],
             &call,
         )
         .unwrap();
-    assert!(outcome.commit_ts > outcome.start_ts, "{outcome:?}");
+    assert!(outcome > outcome_start_ts, "{outcome:?}");
     let sent = sent.lock().unwrap();
     assert!(!sent.prewrites.is_empty() && !sent.commits.is_empty());
     for context in sent
@@ -809,6 +813,7 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     let lock_for_update_ts = sent.lock().unwrap().locks[0].for_update_ts;
     let statement_ts = txn.advance_for_update_ts().unwrap();
     assert!(statement_ts > lock_for_update_ts);
+    let outcome_start_ts = txn.start_ts();
     let outcome = txn
         .commit_mutations(
             vec![
@@ -818,7 +823,7 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
             &call,
         )
         .unwrap();
-    assert!(outcome.commit_ts > outcome.start_ts);
+    assert!(outcome > outcome_start_ts);
 
     let sent = sent.lock().unwrap();
     let prewrite = sent

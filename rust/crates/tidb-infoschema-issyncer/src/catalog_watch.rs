@@ -192,7 +192,9 @@ impl InfoCache {
         let Some(store) = self.gc_store.read().unwrap().clone() else { return; };
         let data = self.data.clone();
         let _ = std::thread::Builder::new().name("infoschema-gc".into()).spawn(move || {
-            if let Ok(Some(oldest)) = store.oldest_schema_version() { data.gc_old_version(oldest); }
+            // Go `InfoCache.gcOldVersion`: only a `helper.Storage` store.
+            let Some(helper) = store.as_helper_storage() else { return; };
+            if let Ok(oldest) = tidb_meta::transaction::get_oldest_schema_version(helper) { data.gc_old_version(oldest); }
         });
     }
 
@@ -337,7 +339,7 @@ impl InfoCache {
         if schema_ts == 0 && version > 0 {
             let store = self.gc_store.read().unwrap().clone();
             if let Some(store) = store {
-                schema_ts = store.mvcc_commit_ts(&tidb_meta::key::schema_diff_kv_key(version), start_ts).unwrap_or(0);
+                schema_ts = tidb_meta::transaction::get_schema_diff_commit_ts(&*store, version, start_ts).unwrap_or(0);
             }
         }
         let found = {

@@ -1495,10 +1495,8 @@ impl<S: StoreClient> crate::cluster_ddl::SnapshotMetaAt for StoreSnapshotMeta<S>
     }
 
     fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, DdlPlanError> {
-        use tidb_kv::kv_storage::Storage as _;
-        self.opener
-            .mvcc_commit_ts(&tidb_meta::key::schema_diff_kv_key(version), start_ts)
-            .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))
+        tidb_meta::transaction::get_schema_diff_commit_ts(&self.opener, version, start_ts)
+            .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string())))
     }
 }
 

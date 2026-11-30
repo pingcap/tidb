@@ -19,11 +19,8 @@ fn test_v2_basic_domain_loader() {
     assert!(old.is_v2());
     assert!(old.schema_commit_ts() > 0);
     assert!(old.schema_commit_ts() <= old.schema_ts());
-    assert!(
-        tidb_kv::kv_storage::Storage::oldest_schema_version(&stack.opener)
-            .unwrap()
-            .is_some()
-    );
+    let helper = tidb_kv::kv_storage::Storage::as_helper_storage(&stack.opener).unwrap();
+    tidb_meta::transaction::get_oldest_schema_version(helper).unwrap();
     let old_reader = old.v2().unwrap();
     let id = old_reader
         .table_item_by_name("v2_test", "t")

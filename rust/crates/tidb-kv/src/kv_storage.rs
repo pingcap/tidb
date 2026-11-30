@@ -116,16 +116,23 @@ pub trait Transaction: Send {
     fn rollback(self: Box<Self>) -> Result<(), crate::Error>;
 }
 
+/// Go `helper.Storage` (`pkg/store/helper`), narrowed to the one call its
+/// `Helper` serves here: `GetMvccByEncodedKeyWithTS`.
+pub trait HelperStorage: Send + Sync {
+    /// Go `Helper.GetMvccByEncodedKeyWithTS`: the key's MVCC info at
+    /// `start_ts`, resolving a lock it meets.
+    fn get_mvcc_by_encoded_key_with_ts(
+        &self,
+        encoded_key: &[u8],
+        start_ts: u64,
+    ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String>;
+}
+
 /// Go `kv.Storage`, narrowed to `Begin` and `GetSnapshot`.
 pub trait Storage: Send + Sync {
-    /// Go helper.Storage's GetMvccByEncodedKeyWithTS capability. Zero denotes
-    /// a store that cannot expose commit timestamps.
-    fn mvcc_commit_ts(&self, _key: &[u8], _start_ts: u64) -> Result<u64, String> {
-        Ok(0)
-    }
-    /// Go `meta.GetOldestSchemaVersion`; None is a store without helper.Storage.
-    fn oldest_schema_version(&self) -> Result<Option<i64>, String> {
-        Ok(None)
+    /// Go `store.(helper.Storage)`: `None` for a store that is not one.
+    fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
+        None
     }
 
     /// Go `Begin`: a writable transaction at a fresh timestamp.
@@ -139,11 +146,8 @@ pub trait Storage: Send + Sync {
 /// A shared storage handle is the storage, as Go's `kv.Storage` interface
 /// value is whatever pointer carries it.
 impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
-    fn mvcc_commit_ts(&self, key: &[u8], start_ts: u64) -> Result<u64, String> {
-        (**self).mvcc_commit_ts(key, start_ts)
-    }
-    fn oldest_schema_version(&self) -> Result<Option<i64>, String> {
-        (**self).oldest_schema_version()
+    fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
+        (**self).as_helper_storage()
     }
 
     fn begin(&self) -> Result<Box<dyn Transaction>, crate::Error> {

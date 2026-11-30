@@ -14,6 +14,7 @@
 
 //! Semantic tests for transaction-backed `pkg/meta` behavior.
 
+use tikv_client::proto::kvrpcpb::{MvccInfo, MvccWrite};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,10 +25,10 @@ use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
 use tidb_meta::transaction::{
     default_group_meta_4_test, extract_schema_and_table_name_from_job,
-    fast_unmarshal_table_name_info, iter_all_tables, is_job_match, get_oldest_schema_version,
+    fast_unmarshal_table_name_info, iter_all_tables, is_job_match, get_oldest_schema_version, get_schema_diff_commit_ts,
     split_range_int64_max, is_table_info_must_load, unescape_name, unescape_name_bytes, AutoIdGroup,
     DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats, MemoryTransaction, MetaSnapshotStore,
-    MustLoadFilterAttr, Mutator, MutatorOption, MvccInfo, MvccReader, MvccWrite,
+    MustLoadFilterAttr, Mutator, MutatorOption,
     NextGenBootTableVersion, RuConsumption, RuStats,
     NAME_EXTRACT_REGEXP,
 };
@@ -2097,66 +2098,130 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
 #[derive(Default)]
 struct RecordedMvcc {
     expected_key: Vec<u8>,
-    requested_timestamp: Option<u64>,
+    requested_timestamp: std::sync::Mutex<Option<u64>>,
     result: Option<MvccInfo>,
-    error: Option<MetaError>,
+    error: Option<String>,
 }
 
-impl MvccReader for RecordedMvcc {
-    fn mvcc_by_encoded_key(&mut self, key: &[u8], timestamp: u64) -> Result<Option<MvccInfo>> {
+impl tidb_kv::kv_storage::HelperStorage for RecordedMvcc {
+    fn get_mvcc_by_encoded_key_with_ts(
+        &self,
+        key: &[u8],
+        timestamp: u64,
+    ) -> std::result::Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
         assert_eq!(key, self.expected_key);
-        self.requested_timestamp = Some(timestamp);
+        *self.requested_timestamp.lock().unwrap() = Some(timestamp);
         if let Some(error) = self.error.clone() {
             return Err(error);
         }
-        Ok(self.result.clone())
+        Ok(tikv_client::proto::kvrpcpb::MvccGetByKeyResponse {
+            info: self.result.clone(),
+            ..Default::default()
+        })
     }
 }
 
+fn write(short_value: &[u8]) -> MvccWrite {
+    MvccWrite {
+        short_value: short_value.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// Go `GetOldestSchemaVersion` over `helper.GetMvccByEncodedKeyWithTS`.
 #[test]
 fn oldest_schema_version_reads_the_last_mvcc_short_value_at_max_ts() {
     let mut reader = RecordedMvcc {
         expected_key: key::schema_version_kv_key(),
         result: Some(MvccInfo {
-            writes: vec![
-                MvccWrite {
-                    short_value: b"9".to_vec(),
-                },
-                MvccWrite {
-                    short_value: b"10".to_vec(),
-                },
-            ],
+            writes: vec![write(b"9"), write(b"10")],
+            ..Default::default()
         }),
         ..Default::default()
     };
-    assert_eq!(get_oldest_schema_version(&mut reader).unwrap(), 10);
-    assert_eq!(reader.requested_timestamp, Some(u64::MAX));
+    assert_eq!(get_oldest_schema_version(&reader).unwrap(), 10);
+    assert_eq!(*reader.requested_timestamp.lock().unwrap(), Some(u64::MAX));
 
     reader.result = Some(MvccInfo::default());
     assert_eq!(
-        get_oldest_schema_version(&mut reader),
+        get_oldest_schema_version(&reader),
         Err(MetaError::NoSchemaVersionWrite)
     );
     reader.result = None;
     assert_eq!(
-        get_oldest_schema_version(&mut reader),
+        get_oldest_schema_version(&reader),
         Err(MetaError::NoSchemaVersionWrite)
     );
 
     reader.result = Some(MvccInfo {
-        writes: vec![MvccWrite {
-            short_value: b"not-an-int".to_vec(),
-        }],
+        writes: vec![write(b"not-an-int")],
+        ..Default::default()
     });
     assert_eq!(
-        get_oldest_schema_version(&mut reader),
+        get_oldest_schema_version(&reader),
         Err(MetaError::Structure(StructureError::InvalidIntValue))
     );
 
-    reader.error = Some(MetaError::Storage("mvcc unavailable".to_owned()));
+    // Go passes the helper's error through.
+    reader.error = Some("mvcc unavailable".to_owned());
     assert_eq!(
-        get_oldest_schema_version(&mut reader),
-        Err(MetaError::Storage("mvcc unavailable".to_owned()))
+        get_oldest_schema_version(&reader).map_err(|error| error.to_string()),
+        Err("mvcc unavailable".to_owned())
+    );
+}
+
+/// A store that is no `helper.Storage`.
+struct PlainStore;
+
+impl tidb_kv::kv_storage::Storage for PlainStore {
+    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+}
+
+/// A store that is a `helper.Storage` through `RecordedMvcc`.
+struct HelperStore(RecordedMvcc);
+
+impl tidb_kv::kv_storage::Storage for HelperStore {
+    fn as_helper_storage(&self) -> Option<&dyn tidb_kv::kv_storage::HelperStorage> {
+        Some(&self.0)
+    }
+    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+}
+
+/// Go `GetSchemaDiffCommitTS`: the first write's commit ts of the diff key at
+/// the reader's start ts; Go's two `errors.New` texts otherwise.
+#[test]
+fn schema_diff_commit_ts_reads_the_first_write_of_the_diff_key() {
+    assert_eq!(
+        get_schema_diff_commit_ts(&PlainStore, 7, 100).map_err(|error| error.to_string()),
+        Err("cannot get store from domain".to_owned())
+    );
+    let mut store = HelperStore(RecordedMvcc {
+        expected_key: key::schema_diff_kv_key(7),
+        result: Some(MvccInfo {
+            writes: vec![
+                MvccWrite { commit_ts: 90, ..Default::default() },
+                MvccWrite { commit_ts: 80, ..Default::default() },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(get_schema_diff_commit_ts(&store, 7, 100), Ok(90));
+    assert_eq!(*store.0.requested_timestamp.lock().unwrap(), Some(100));
+    store.0.result = None;
+    assert_eq!(
+        get_schema_diff_commit_ts(&store, 7, 100).map_err(|error| error.to_string()),
+        Err("There is no Write MVCC info for the schema version".to_owned())
     );
 }
 

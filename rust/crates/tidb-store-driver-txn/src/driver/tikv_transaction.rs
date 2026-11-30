@@ -531,24 +531,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         (count, bytes)
     }
 
-    /// Returns staged count and smallest key without cloning row values.
-    pub fn staged_stats_with_primary(&self) -> (usize, Vec<u8>) {
-        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
-        let mut count = 0usize;
-        let mut primary = Vec::new();
-        let mut iterator = memdb.iter(None, None);
-        while iterator.valid() {
-            if count == 0 {
-                primary = iterator.key().to_vec();
-            }
-            count += 1;
-            if iterator.next().is_err() {
-                break;
-            }
-        }
-        (count, primary)
-    }
-
     /// Every key this transaction has staged, with its value, in key order.
     /// An empty value is a deletion tombstone.
     pub fn staged_entries(&self) -> Vec<(Key, Vec<u8>)> {

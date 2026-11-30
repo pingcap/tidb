@@ -169,8 +169,7 @@ fn publish<S: StoreClient>(
     transaction.stage_mutations(write.mutations).map_err(|error| error.to_string())?;
     let commit_ts = transaction
         .commit(&call)
-        .map_err(|error| tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message)?
-        .commit_ts;
+        .map_err(|error| tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message)?;
     // Go `bootstrap(s)`'s `doDMLWorks(s)` on the bootstrap domain the DDL ran
     // on; a caller that brought its own domain runs it on that domain's
     // session itself.

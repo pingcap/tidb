@@ -285,7 +285,7 @@ fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: boo
         crate::catalog_reload::load_info_schema_for_mode(&mut snapshot, use_v2)?
     };
     if catalog.schema_meta_version() > 0 {
-        catalog.set_schema_commit_ts(opener.mvcc_commit_ts(&tidb_meta::key::schema_diff_kv_key(catalog.schema_meta_version()), lease_grant_ts).unwrap_or(0));
+        catalog.set_schema_commit_ts(tidb_meta::transaction::get_schema_diff_commit_ts(opener, catalog.schema_meta_version(), lease_grant_ts).unwrap_or(0));
     }
     transaction
         .rollback()
@@ -316,9 +316,7 @@ pub fn reload(
         // Go `getTimestampForSchemaVersionWithNonEmptyDiff`: the commit TS of
         // the version's schema diff, set before the image is built.
         cache.reload_with_ts_at(&mut snapshot, current, &|version| {
-            opener
-                .mvcc_commit_ts(&tidb_meta::key::schema_diff_kv_key(version), lease_grant_ts)
-                .unwrap_or(0)
+            tidb_meta::transaction::get_schema_diff_commit_ts(opener, version, lease_grant_ts).unwrap_or(0)
         })?
     };
     transaction

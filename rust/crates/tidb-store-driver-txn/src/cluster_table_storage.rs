@@ -1538,22 +1538,9 @@ impl<S: StoreClient> SessionTransaction<S> {
             std::mem::replace(&mut *state, SessionTransactionState::Finished)
         };
         let call = transaction_end_call();
-        let receipt = match state {
-            SessionTransactionState::Optimistic(mut transaction) => {
-                if let Some(lease) = schema_lease {
-                    transaction.set_schema_lease(lease);
-                }
-                if let Some(check) = self.commit_ts_upper_bound_check.clone() {
-                    transaction.set_commit_ts_upper_bound_check(check);
-                }
-                transaction.set_idx_name_cache(buffer.table_info_cache());
-                // The extra writes go into the same MemBuffer, then Go `Commit`.
-                match transaction.stage_mutations(mutations) {
-                    Ok(()) => transaction.commit(&call),
-                    Err(error) => Err(error),
-                }
-            }
-            SessionTransactionState::Pessimistic {
+        let commit_ts = match state {
+            SessionTransactionState::Optimistic(mut transaction)
+            | SessionTransactionState::Pessimistic {
                 mut transaction, ..
             } => {
                 if let Some(lease) = schema_lease {
@@ -1576,7 +1563,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             }
         }
         .map_err(|error| commit_sql_error(error.as_ref()))?;
-        Ok(receipt.commit_ts)
+        Ok(commit_ts)
     }
 
     /// Ends the transaction without publishing anything.

@@ -183,10 +183,11 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         )
         .unwrap(),
     ];
+    let committed_start_ts = transaction.start_ts();
     let committed = transaction
         .commit_mutations(mutations, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
         .expect("run normal optimistic 2PC");
-    assert!(committed.commit_ts > committed.start_ts);
+    assert!(committed > committed_start_ts);
 
     let readback = opener.begin().expect("allocate readback snapshot");
     let low = readback
@@ -267,6 +268,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         .expect("finish cleanup read without writes");
 
     let post_cleanup = opener.begin().expect("allocate post-cleanup write");
+    let post_cleanup_start_ts = post_cleanup.start_ts();
     let post_cleanup = post_cleanup
         .commit_mutations(
             vec![BufferMutation::set_with_flags(
@@ -279,10 +281,11 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
         .expect("write rolled-back key immediately");
-    assert!(post_cleanup.commit_ts > post_cleanup.start_ts);
+    assert!(post_cleanup > post_cleanup_start_ts);
 
     let missing_update_key = b"c28-stage-b-missing".to_vec();
     let missing_update = opener.begin().expect("allocate missing UPDATE transaction");
+    let missing_update_start_ts = missing_update.start_ts();
     let missing_update = missing_update
         .commit_mutations(
             vec![BufferMutation::put_existing(
@@ -309,13 +312,14 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
             .as_deref(),
         Some(b"low-v1".as_slice())
     );
+    let update_start_ts = update.start_ts();
     let update = update
         .commit_mutations(
             vec![BufferMutation::put_existing(LOW_KEY.to_vec(), b"low-v2".to_vec()).unwrap()],
             &UnaryCallContext::with_timeout(RPC_TIMEOUT),
         )
         .expect("commit strict existing-key update");
-    assert!(update.commit_ts > update.start_ts);
+    assert!(update > update_start_ts);
 
     let final_read = opener.begin().expect("allocate final snapshot");
     assert_eq!(
@@ -345,6 +349,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         .expect("allocate transaction newer than the real expired lock");
     assert!(older_lock_writer.start_ts() > older_lock_start_ts);
     let older_lock_wait_started = Instant::now();
+    let older_lock_outcome_start_ts = older_lock_writer.start_ts();
     let older_lock_outcome = older_lock_writer
         .commit_mutations(
             vec![BufferMutation::set_with_flags(
@@ -361,7 +366,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
         older_lock_wait_started.elapsed() >= Duration::from_millis(100),
         "real older lock must remain alive long enough to exercise cancellation-aware waiting"
     );
-    assert!(older_lock_outcome.commit_ts > older_lock_outcome.start_ts);
+    assert!(older_lock_outcome > older_lock_outcome_start_ts);
     // A transaction must classify a real later-started lock as a write
     // conflict without asking the resolver to roll it back. Committing the
     // fixture afterward proves that the coordinator left that newer lock live.
@@ -417,8 +422,8 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
 
     println!(
         "campaign28_optimistic_2pc status=passed cluster_id={cluster_id} start_ts={} commit_ts={} primary_region={} secondary_region={} rollback_start_ts={} older_lock_start_ts={} newer_lock_start_ts={} newer_lock_commit_ts={}",
-        committed.start_ts,
-        committed.commit_ts,
+        committed_start_ts,
+        committed,
         low_region,
         high_region,
         rollback_start_ts,

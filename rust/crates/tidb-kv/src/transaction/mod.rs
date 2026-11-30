@@ -18,7 +18,6 @@ mod mutation;
 mod mutation_plan;
 mod pessimistic;
 mod schema_lease;
-mod state;
 
 pub use mutation::{BufferMutation, BufferMutationOp, MutationSetError};
 pub use mutation_plan::MutationPlan;
@@ -26,5 +25,4 @@ pub use pessimistic::{
     AcquiredLocks, LockWaitTime,
 };
 pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
-pub use state::OptimisticTransactionReceipt;
 

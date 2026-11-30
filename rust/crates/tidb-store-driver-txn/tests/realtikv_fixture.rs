@@ -93,7 +93,7 @@ pub(crate) trait CommitMutations {
         self,
         mutations: Vec<tidb_kv::transaction::BufferMutation>,
         call: &tidb_kv::UnaryCallContext,
-    ) -> Result<tidb_kv::transaction::OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 impl<S: tidb_store_driver_txn::transaction::StoreClient> CommitMutations
@@ -103,7 +103,7 @@ impl<S: tidb_store_driver_txn::transaction::StoreClient> CommitMutations
         mut self,
         mutations: Vec<tidb_kv::transaction::BufferMutation>,
         call: &tidb_kv::UnaryCallContext,
-    ) -> Result<tidb_kv::transaction::OptimisticTransactionReceipt, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         self.stage_mutations(mutations)?;
         self.commit(call)
     }

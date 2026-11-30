@@ -594,27 +594,6 @@ pub struct RuStats {
     pub previous: Option<Box<DailyRuStats>>,
 }
 
-/// One MVCC write record consumed by Go `GetOldestSchemaVersion`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MvccWrite {
-    /// Inline short value of the write.
-    pub short_value: Vec<u8>,
-}
-
-/// The MVCC information needed by `GetOldestSchemaVersion`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MvccInfo {
-    /// Writes in the order returned by TiKV; Go reads the last one.
-    pub writes: Vec<MvccWrite>,
-}
-
-/// Go helper boundary used by `GetOldestSchemaVersion`.
-pub trait MvccReader {
-    /// Reads MVCC info for one encoded key at the requested timestamp.
-    fn mvcc_by_encoded_key(&mut self, key: &[u8], timestamp: u64) -> Result<Option<MvccInfo>>;
-}
-
-
 /// Go `meta.Mutator`, sharing one transaction across clonable handles.
 pub struct Mutator<T> {
     transaction: Arc<Mutex<T>>,

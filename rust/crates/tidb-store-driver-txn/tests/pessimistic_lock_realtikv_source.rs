@@ -134,6 +134,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
 
     // The holder commits through the shared two-phase engine, which releases
     // the pessimistic lock by turning it into a committed version.
+    let outcome_start_ts = holder.start_ts();
     let outcome = holder
         .commit_mutations(
             // The playground starts empty, so the locked row is genuinely new
@@ -148,8 +149,8 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
             &call(),
         )
         .expect("the holder commits");
-    let commit_ts = outcome.commit_ts;
-    assert!(commit_ts > outcome.start_ts);
+    let commit_ts = outcome;
+    assert!(commit_ts > outcome_start_ts);
     println!("pessimistic_lock_realtikv phase=released commit_ts={commit_ts}");
 
     // The waiter's original for_update_ts predates the holder's commit, so
@@ -226,7 +227,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
             &call(),
         )
         .expect("the writer commits");
-    let commit_ts = outcome.commit_ts;
+    let commit_ts = outcome;
     assert!(commit_ts > reader_for_update_ts);
     println!(
         "fair_locking_realtikv phase=newer_version_committed commit_ts={commit_ts} \

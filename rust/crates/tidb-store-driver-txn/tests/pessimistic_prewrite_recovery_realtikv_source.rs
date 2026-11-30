@@ -235,7 +235,7 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
          cluster_id={} lock_start_ts={lock_start_ts} writer_start_ts={writer_start_ts} \
          commit_ts={}",
         cluster.store.cluster_id(),
-        committed.commit_ts,
+        committed,
     );
 }
 
@@ -412,6 +412,7 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
         .begin()
         .expect("allocate a writer newer than the orphaned lock");
     assert!(writer.start_ts() > orphan_start_ts);
+    let outcome_start_ts = writer.start_ts();
     let outcome = writer
         .commit_mutations(
             vec![BufferMutation::set_with_flags(
@@ -426,7 +427,7 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
         .expect(
             "an orphaned lock that was really resolved cannot block a later writer",
         );
-    assert!(outcome.commit_ts > outcome.start_ts);
+    assert!(outcome > outcome_start_ts);
     assert_eq!(
         read_back(&cluster.opener, &secondary),
         Some(b"after-orphan-recovery".to_vec())
