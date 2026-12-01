@@ -3178,6 +3178,14 @@ func runTestInSchemaState(
 	}()
 	MustExec(ctx, t, conn1, "use test_db_state")
 
+	// Keep statements open through the DDL callback, then close them before conn1.
+	var preparedStmts []*sql.Stmt
+	defer func() {
+		for i := len(preparedStmts) - 1; i >= 0; i-- {
+			require.NoError(t, preparedStmts[i].Close())
+		}
+	}()
+
 	for i, sqlWithErr := range sqlWithErrs {
 		// Start the test txn.
 		// Step 1: begin(when i = 0).
@@ -3191,9 +3199,7 @@ func runTestInSchemaState(
 			// UPDATE stock SET c = ?, d = 'z' WHERE a= ? AND b = 'b'
 			stmt, err := conn1.PrepareContext(ctx, sqlWithErr.sql)
 			require.NoError(t, err)
-			defer func() {
-				require.NoError(t, stmt.Close())
-			}()
+			preparedStmts = append(preparedStmts, stmt)
 			sqlWithErr.stmt = stmt
 			sqlWithErrs[i] = sqlWithErr
 		}
