@@ -15,9 +15,13 @@
 package executor_test
 
 import (
+	"context"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/require"
 )
 
 func TestChecksum(t *testing.T) {
@@ -39,4 +43,23 @@ func TestChecksum(t *testing.T) {
 	// see cophandler.handleCopChecksumRequest
 	// here we only check 2 (index) * 3 (partition) requests are sent
 	tk.MustQuery("ADMIN CHECKSUM TABLE t").Check(testkit.Rows("test t 0 6 6"))
+
+	ctx := context.Background()
+	require.NoError(t, infosync.SetPDScheduleConfig(ctx, map[string]any{
+		"max-affinity-merge-region-size": float64(1024),
+	}))
+	t.Cleanup(func() {
+		_ = infosync.SetPDScheduleConfig(ctx, map[string]any{
+			"max-affinity-merge-region-size": nil,
+		})
+	})
+	require.Equal(t, uint64(1034000), executor.AffinityChecksumReadTimeoutMs(ctx))
+
+	tk.MustExec(`
+		CREATE TABLE t_affinity (
+			c1 INT PRIMARY KEY,
+			c2 INT,
+			INDEX idx(c2)
+		) AFFINITY = 'table';`)
+	tk.MustQuery("ADMIN CHECKSUM TABLE t_affinity").Check(testkit.Rows("test t_affinity 0 2 2"))
 }
