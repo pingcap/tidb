@@ -84,6 +84,42 @@ func TestParallelSort(t *testing.T) {
 		}
 		return cmp.Compare(a.value, b.value)
 	}
+	t.Run("sequential-work", func(t *testing.T) {
+		const size = 1 << 18
+		for _, pattern := range []string{"sorted-runs", "sorted", "nearly-sorted", "reverse"} {
+			t.Run(pattern, func(t *testing.T) {
+				data := make([]pair, size)
+				random := rand.New(rand.NewPCG(1, 2))
+				for i := range data {
+					data[i] = pair{key: random.Int(), value: i}
+				}
+				limit := 2 * size
+				if pattern == "sorted-runs" {
+					for start := 0; start < size; start += size / 32 {
+						slices.SortFunc(data[start:start+size/32], compare)
+					}
+					// Sampled partitions should avoid the extra comparison work
+					// of sending all concatenated runs to the sequential fallback.
+					limit = 20 * size
+				} else {
+					slices.SortFunc(data, compare)
+					if pattern == "nearly-sorted" {
+						data[100], data[101] = data[101], data[100]
+					}
+					if pattern == "reverse" {
+						slices.Reverse(data)
+					}
+				}
+				comparisons := 0
+				parallelSort(data, func(a, b *pair) int {
+					comparisons++
+					return comparePointers(a, b)
+				}, 1)
+				require.True(t, slices.IsSortedFunc(data, compare))
+				require.LessOrEqual(t, comparisons, limit)
+			})
+		}
+	})
 	t.Run("duplicate-work", func(t *testing.T) {
 		const size = 1 << 18
 		for _, cardinality := range []int{1, 8} {
@@ -258,7 +294,7 @@ func benchmarkParallelSort(b *testing.B, size int) {
 		{8, 8}, {16, 8}, {32, 8}, {64, 8}, {128, 8}, {256, 8}, {1024, 8},
 		{64, 64}, {64, 256}, {64, 1024},
 	} {
-		for _, pattern := range []string{"random", "sorted-runs", "equal", "low-cardinality"} {
+		for _, pattern := range []string{"random", "sorted", "nearly-sorted", "reverse", "sorted-runs", "equal", "low-cardinality"} {
 			prefixes := []string{"shared"}
 			if pattern == "random" || pattern == "sorted-runs" {
 				prefixes = append(prefixes, "none")
@@ -299,6 +335,14 @@ func benchmarkParallelSortCase(b *testing.B, size, keySize, valueSize int, patte
 		input[i] = kv{key: key, value: value}
 	}
 	switch pattern {
+	case "sorted", "nearly-sorted", "reverse":
+		slices.SortFunc(input, compare)
+		if pattern == "nearly-sorted" {
+			input[100], input[101] = input[101], input[100]
+		}
+		if pattern == "reverse" {
+			slices.Reverse(input)
+		}
 	case "sorted-runs":
 		for start := 0; start < size; start += size / 32 {
 			slices.SortFunc(input[start:start+size/32], compare)

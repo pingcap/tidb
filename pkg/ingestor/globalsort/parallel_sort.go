@@ -28,13 +28,17 @@ const minParallelSortSize = 4096
 // or retain its arguments. Passing pointers avoids copying large records per comparison.
 func parallelSort[T any](data []T, compare func(*T, *T) int, concurrency int) {
 	concurrency = min(concurrency, len(data)/minParallelSortSize)
-	if concurrency <= 1 {
+	if len(data) <= minParallelSortSize {
 		sort.Sort(sortSlice[T]{data, compare})
 		return
 	}
 	// Slots belong to this call and can be reused as workers finish, so an
-	// uneven partition does not strand its sibling's concurrency budget.
-	tokens := make(chan struct{}, concurrency-1)
+	// uneven partition does not strand its sibling's concurrency budget. With
+	// one worker, nil tokens keep the same partitioning path without spawning.
+	var tokens chan struct{}
+	if concurrency > 1 {
+		tokens = make(chan struct{}, concurrency-1)
+	}
 	var workers sync.WaitGroup
 	var sortRange func([]T, int)
 	sortRange = func(data []T, depth int) {
@@ -47,6 +51,13 @@ func parallelSort[T any](data []T, compare func(*T, *T) int, concurrency int) {
 		step := len(data) / len(samples)
 		for i := range samples {
 			samples[i] = &data[step/2+i*step]
+		}
+		// Preserve the standard sorter's fast path for ordered and nearly
+		// ordered sequential ranges without scanning every range first.
+		if tokens == nil && (slices.IsSortedFunc(samples[:], compare) ||
+			slices.IsSortedFunc(samples[:], func(a, b *T) int { return compare(b, a) })) {
+			sort.Sort(sortSlice[T]{data, compare})
+			return
 		}
 		slices.SortFunc(samples[:], compare)
 		// Copy the pivot before partitioning moves the sampled elements.
