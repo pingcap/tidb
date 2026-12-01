@@ -123,6 +123,7 @@ func TestStorageClassIntervalPartitionKeys(t *testing.T) {
 		`create table t (ts timestamp) partition by range (unix_timestamp(ts)) (partition p0 values less than (unix_timestamp('2023-01-01 00:00:00')))`,
 		`create table t (dt datetime) partition by range (to_seconds(dt)) (partition p0 values less than (to_seconds('2023-01-01 00:00:00')))`,
 		`create table t (dt date) partition by range (year(dt)) (partition p0 values less than (2023))`,
+		`create table t (dt date) partition by range ((to_days(dt))) (partition p0 values less than (to_days('2023-01-01')))`,
 	}
 	for _, sql := range supported {
 		tbInfo := buildStorageClassTableInfo(t, ctx, sql)
@@ -416,4 +417,16 @@ func TestSubmitJobWithoutWaitingCleansUpLateAcknowledgement(t *testing.T) {
 		_, ok := doneChMap.Load(1)
 		return !ok
 	}, 10*time.Second, time.Millisecond)
+}
+
+func TestForgetFinishedJobsStopsWhenContextEnds(t *testing.T) {
+	// The job's channel is open, so it would be looked up in the DDL history,
+	// which needs the executor this recalculator does not have.
+	r := &storageClassIntervalRecalculator{pendingJobs: map[int64]storageClassIntervalPendingJob{
+		1: {jobID: 1, done: make(chan struct{})},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.forgetFinishedJobs(ctx)
+	require.Len(t, r.pendingJobs, 1)
 }

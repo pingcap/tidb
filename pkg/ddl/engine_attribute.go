@@ -143,6 +143,16 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 		return ver, nil
 	}
+	// SQL cannot change a table in import or restore mode. The recalculation
+	// does not go through SQL, so it leaves such a table alone: a log restore
+	// replays schema changes onto it at a fixed timestamp, which a newer
+	// metadata write would hide.
+	if intervalRecalculation && tblInfo.Mode != model.TableModeNormal {
+		logutil.BgLogger().Info("storage class interval recalculation skipped, table is not in normal mode",
+			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O), zap.Stringer("mode", tblInfo.Mode))
+		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+		return ver, nil
+	}
 
 	// An older SQL node submits a new rule without the admission checks, so the
 	// owner repeats them, as the schema read-only check does.

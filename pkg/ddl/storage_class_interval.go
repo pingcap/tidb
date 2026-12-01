@@ -133,6 +133,18 @@ func errStorageClassIntervalUnsupportedPartition() error {
 		"'less_than' interval only supports RANGE COLUMNS(DATE/DATETIME), RANGE(TO_DAYS(col)), RANGE(TO_SECONDS(col)), RANGE(YEAR(col)) or RANGE(UNIX_TIMESTAMP(col)) partitions")
 }
 
+// unwrapParentheses returns expr without the parentheses around it, so that
+// RANGE ((TO_DAYS(d))) is read as RANGE (TO_DAYS(d)).
+func unwrapParentheses(expr ast.ExprNode) ast.ExprNode {
+	for {
+		p, ok := expr.(*ast.ParenthesesExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.Expr
+	}
+}
+
 // getStorageClassIntervalKeyKind returns how a less_than time maps onto the
 // partition key of tbInfo, or an error if interval selectors are unsupported.
 func getStorageClassIntervalKeyKind(tbInfo *model.TableInfo) (storageClassIntervalKeyKind, error) {
@@ -158,7 +170,7 @@ func getStorageClassIntervalKeyKind(tbInfo *model.TableInfo) (storageClassInterv
 	if err != nil {
 		return 0, errStorageClassIntervalUnsupportedPartition()
 	}
-	fn, ok := expr.(*ast.FuncCallExpr)
+	fn, ok := unwrapParentheses(expr).(*ast.FuncCallExpr)
 	if !ok || len(fn.Args) != 1 {
 		return 0, errStorageClassIntervalUnsupportedPartition()
 	}

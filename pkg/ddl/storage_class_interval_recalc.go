@@ -25,6 +25,8 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -144,13 +146,17 @@ func (r *storageClassIntervalRecalculator) forgetPendingJobs() {
 // channel is only a fast path: a job can finish without closing it, for
 // example when the commit that moves it to history returns an error, so a job
 // whose channel is open is looked up in the DDL history, as DoDDLJobWrapper
-// does when it waits for a job.
-func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
+// does when it waits for a job. It stops when ctx ends, so a slow store does
+// not hold up an owner that is stepping down.
+func (r *storageClassIntervalRecalculator) forgetFinishedJobs(ctx context.Context) {
 	for tableID, job := range r.pendingJobs {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-job.done:
 		default:
-			finished, err := r.isJobInHistory(job.jobID)
+			finished, err := r.isJobInHistory(ctx, job.jobID)
 			if err != nil {
 				logutil.DDLLogger().Warn("storage class interval recalculation cannot check a pending job",
 					zap.Int64("jobID", job.jobID), zap.Error(err))
@@ -164,13 +170,14 @@ func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
 	}
 }
 
-func (r *storageClassIntervalRecalculator) isJobInHistory(jobID int64) (bool, error) {
-	se, err := r.executor.sessPool.Get()
-	if err != nil {
-		return false, errors.Trace(err)
-	}
-	defer r.executor.sessPool.Put(se)
-	job, err := GetHistoryJobByID(se, jobID)
+func (r *storageClassIntervalRecalculator) isJobInHistory(ctx context.Context, jobID int64) (bool, error) {
+	var job *model.Job
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
+	err := kv.RunInNewTxn(ctx, r.executor.store, false, func(_ context.Context, txn kv.Transaction) error {
+		var err error
+		job, err = meta.NewReader(txn).GetHistoryDDLJob(jobID)
+		return errors.Trace(err)
+	})
 	return job != nil, errors.Trace(err)
 }
 
@@ -218,7 +225,7 @@ func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
 		metrics.DDLCounter.WithLabelValues(storageClassIntervalRecalcFailedMetric).Inc()
 		return
 	}
-	r.forgetFinishedJobs()
+	r.forgetFinishedJobs(ctx)
 	now := storageClassIntervalNow()
 	var tables, submitted, failed int
 	defer func() {
@@ -263,7 +270,7 @@ func (r *storageClassIntervalRecalculator) recalcTable(
 			logutil.DDLLogger().Warn("storage class interval recalculation panicked", zap.Stack("stack"))
 		}
 	}()
-	if _, ok := r.pendingJobs[tblInfo.ID]; ok {
+	if _, ok := r.pendingJobs[tblInfo.ID]; ok || tblInfo.Mode != model.TableModeNormal {
 		return false, nil
 	}
 	changes, err := evalStorageClassIntervalChanges(tblInfo, now)

@@ -25,9 +25,12 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
@@ -640,5 +643,101 @@ func TestStorageClassIntervalRecalcFindsFinishedJobsInHistory(t *testing.T) {
 	setMockStorageClassIntervalNow(h.now, "2026-12-01 00:00:00")
 	require.Eventually(t, func() bool {
 		return storageClassPartitionTiers(t, tk, "t")["p202312"] == "IA"
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func TestStorageClassIntervalRecalcSkipsTablesNotInNormalMode(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableStorageClass = true
+	})
+	h := enableStorageClassIntervalRecalcHooks(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+	tk.MustExec(storageClassIntervalTable)
+	tblInfo := external.GetTableByName(t, tk, "test", "t").Meta()
+	dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+
+	// Rounds skip a table in restore mode.
+	require.NoError(t, ddl.AlterTableMode(dom.DDLExecutor(), tk.Session(), model.TableModeRestore, dbInfo.ID, tblInfo.ID))
+	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
+	h.waitFreshRounds(t, 3)
+	require.Zero(t, h.submitted.Load())
+
+	// A log restore switches the table to restore mode after the round read it,
+	// so the queued job finds the table in restore mode and leaves it alone.
+	// The metadata is written directly, as the restore does, so the
+	// information schema still shows the table in normal mode.
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+	setTableModeInMeta := func(mode model.TableMode) error {
+		return kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+			m := meta.NewMutator(txn)
+			info, err := m.GetTable(dbInfo.ID, tblInfo.ID)
+			if err != nil {
+				return err
+			}
+			info.Mode = mode
+			return m.UpdateTable(dbInfo.ID, info)
+		})
+	}
+	var setRestoreModeErr error
+	var schemaVerBefore int64
+	setRestoreMode := func() {
+		schemaVerBefore = dom.InfoSchema().SchemaMetaVersion()
+		setRestoreModeErr = setTableModeInMeta(model.TableModeRestore)
+	}
+	h.beforeSubmit.Store(&setRestoreMode)
+	require.NoError(t, ddl.AlterTableMode(dom.DDLExecutor(), tk.Session(), model.TableModeNormal, dbInfo.ID, tblInfo.ID))
+	require.Eventually(t, func() bool { return h.submitted.Load() >= 1 }, 10*time.Second, time.Millisecond)
+	require.NoError(t, setRestoreModeErr)
+	waitStorageClassJobsDone(t, tk)
+	require.Equal(t, schemaVerBefore, dom.InfoSchema().SchemaMetaVersion())
+	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+		info, err := meta.NewMutator(txn).GetTable(dbInfo.ID, tblInfo.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.TableModeRestore, info.Mode)
+		tiers := make(map[string]string)
+		for _, def := range info.Partition.Definitions {
+			tiers[def.Name.L] = def.StorageClassTier
+		}
+		require.Equal(t, "STANDARD", tiers["p202311"])
+		return nil
+	}))
+
+	// Once the restore ends, a job moves the partition.
+	require.NoError(t, setTableModeInMeta(model.TableModeNormal))
+	require.Eventually(t, func() bool {
+		return storageClassPartitionTiers(t, tk, "t")["p202311"] == "IA"
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+// A read-only schema stops users from changing storage classes, but partitions
+// still move to IA on time: the move changes neither data nor table definitions.
+func TestStorageClassIntervalRecalcMovesPartitionsInReadOnlySchema(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableStorageClass = true
+	})
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+	h := enableStorageClassIntervalRecalcHooks(t)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE DATABASE ro")
+	tk.MustExec("USE ro")
+	tk.MustExec(storageClassIntervalTable)
+	tk.MustExec("ALTER DATABASE ro READ ONLY = 1")
+	tk.MustGetErrCode(`ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 1 YEAR"}}'`, errno.ErrSchemaInReadOnlyMode)
+
+	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
+	require.Eventually(t, func() bool {
+		for _, def := range external.GetTableByName(t, tk, "ro", "t").Meta().Partition.Definitions {
+			if def.Name.L == "p202311" {
+				return def.StorageClassTier == "IA"
+			}
+		}
+		return false
 	}, 10*time.Second, 10*time.Millisecond)
 }
