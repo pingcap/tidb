@@ -491,6 +491,9 @@ pub(super) fn on_exchange_table_partition(
         meta.drop_table_or_view(database_id, original_standalone_id).map_err(meta_error)?;
         meta.update_table(args.pt_schema_id, &mut partitioned).map_err(meta_error)?;
         meta.create_table_or_view(database_id, &standalone).map_err(meta_error)?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionErr").is_some_and(|val| val.bool()) {
+            return Err(DdlPlanError::plain_refusal("occur an error after updating partition id"));
+        }
         let auto_ids = tidb_meta::transaction::AutoIdGroup {
             row_id: partitioned_auto_ids.row_id.max(standalone_auto_ids.row_id),
             increment_id: partitioned_auto_ids

@@ -73,3 +73,78 @@ fn on_run_one_job_step_counts_job_steps() {
     tk.must_exec("alter table t add column c int, add column d int");
     assert_eq!(steps.load(Ordering::SeqCst), 25);
 }
+
+/// Go `TestHalfwayCancelOperations`' exchange-partition case: an error
+/// after the partition IDs are swapped (`exchangePartitionErr`), past
+/// `tidb_ddl_error_count_limit` 3, leaves both tables as they were.
+#[test]
+fn test_halfway_cancel_exchange_partition() {
+    let mut tk = TestKit::new();
+    tk.must_exec("create database cancel_job_db");
+    tk.must_exec("use cancel_job_db");
+    tk.must_exec("set @@global.tidb_ddl_error_count_limit = 3");
+    {
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/exchangePartitionErr", "return(true)");
+        tk.must_exec("create table pt(a int) partition by hash (a) partitions 2");
+        tk.must_exec("insert into pt values(1), (3), (5)");
+        tk.must_exec("create table nt(a int)");
+        tk.must_exec("insert into nt values(7)");
+        tk.must_exec_to_err("alter table pt exchange partition p1 with table nt");
+
+        tk.must_query("select * from pt").sort().check(["1", "3", "5"]);
+        tk.must_query("select * from nt").check(["7"]);
+        // Execute ddl statement reload schema.
+        tk.must_exec("alter table pt comment 'pt'");
+    }
+    tk.must_exec("set @@global.tidb_ddl_error_count_limit = default");
+
+    let mut tk = tk.new_tk();
+    tk.must_exec("use cancel_job_db");
+    // Test schema is correct.
+    tk.must_exec("select * from pt");
+
+    // clean up
+    tk.must_exec("drop database cancel_job_db");
+}
+
+/// Go `TestFailBeforeDecodeArgs` (`pkg/ddl/fail_test.go`): an ADD COLUMN
+/// step that fails before decoding its arguments (`errorBeforeDecodeArgs`,
+/// once at write reorganization) is retried, and every schema state still
+/// appears once.
+#[test]
+fn test_fail_before_decode_args() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    const FP: &str = "github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs";
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t1 (c1 int, c2 int);");
+    tk.must_exec("insert t1 values (1, 2);");
+    let first = Arc::new(AtomicBool::new(true));
+    let state_cnt = Arc::new(AtomicU64::new(0));
+    let (seen_first, seen_cnt) = (Arc::clone(&first), Arc::clone(&state_cnt));
+    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().expect("a DDL job");
+        // It can be other schema states except failed schema state.
+        // This schema state can only appear once.
+        if job.schema_state == tidb_model::SchemaState::WRITE_ONLY {
+            seen_cnt.fetch_add(1, Ordering::SeqCst);
+        } else if job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION {
+            if seen_first.swap(false, Ordering::SeqCst) {
+                tidb_failpoint::enable(FP, "return(true)").unwrap();
+            } else {
+                tidb_failpoint::disable(FP);
+            }
+        }
+    });
+    tk.must_exec("alter table t1 add column c3 int default 3");
+    // Make sure the schema state only appears once.
+    assert_eq!(state_cnt.load(Ordering::SeqCst), 1);
+    assert!(!first.load(Ordering::SeqCst), "the failpoint was armed");
+    tk.must_query("select * from t1").check(["1 2 3"]);
+    let errors = tk.must_query(
+        "select json_extract(convert(job_meta using utf8mb4), '$.err_count') from mysql.tidb_ddl_history order by job_id desc limit 1",
+    );
+    assert_ne!(errors.rows()[0][0], "0", "the step failed once before it was retried");
+    tidb_failpoint::disable(FP);
+}

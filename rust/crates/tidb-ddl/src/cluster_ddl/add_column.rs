@@ -304,6 +304,9 @@ pub(super) fn on_add_column(
     if active.job.is_rollingback() {
         return drop_column::on_drop_column(txn, catalog, active, start_ts);
     }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs").is_some_and(|val| val.bool()) {
+        return Err(DdlPlanError::plain_refusal("occur an error before decode args"));
+    }
     let AddColumnTarget {
         mut info,
         column,

@@ -821,6 +821,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   and rolls back (Rust had no recovery there). Go `TestReorgPartitionRollback`
   ported (SHOW CREATE TABLE in the server's `int` form; no leftover-key
   check). Mutation-checked.
+- [x] R5-36 (2026-12-01) `pkg/ddl`: `exchangePartitionErr` (after the
+  partition IDs are swapped; Go `TestHalfwayCancelOperations`' exchange
+  case ported) and `errorBeforeDecodeArgs` in `onAddColumn` (Go
+  `TestFailBeforeDecodeArgs` ported, plus a check that the step failed
+  once). Both mutation-checked. Left: `errorBeforeDecodeArgs` in
+  `onAddCheckConstraint`, `CheckPartitionByRangeErr` (a panic on the
+  statement path).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
