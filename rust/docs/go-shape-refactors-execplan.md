@@ -868,6 +868,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `NoLeader`, `changeEpochVersion`, `BeforeCommitWork` / `CommitWorkError`
   / `commitOneTaskErr` (Go `TestIssue62673`), `checkDropGlobalIndex`; Go
   tests ported for each, every site mutation-checked.
+- [x] R5-42 (2026-12-02) DDL sites with their Go tests, and two backfill
+  mismatches they found: the txn backfill counted a task's rows only when
+  its result reached the result loop (Go `rc.increaseRowCount` per committed
+  batch, so `ADMIN SHOW DDL JOBS` moves while a task runs:
+  `TestAddIndexRowCountUpdate`), and `writePhysicalTableRecord` persisted
+  the reorg handle when the backfill stopped, failed or finished -- Go
+  persists it only at the `4 x workers` checkpoint, so a run whose owner
+  resigned (`TestModifyColumnReorgCheckpoint`) now resumes from that
+  checkpoint instead of skipping the rest. Sites: `mockRunJobTime`
+  (`TestDDLScheduling`), `analyzeTableDone` (`TestAnalyzeOwnerResignNoReRun`),
+  `afterUpdateReorgMeta`, `afterLoadTableRanges`,
+  `afterHandleBackfillTask`, `mockCommitFailedOnDDLCommand`
+  (`TestPauseFailedOnCommit`). Also R5-41's `ru_v2_consumption` zero-value
+  test, which the R5-41 gate caught.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

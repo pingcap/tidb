@@ -5624,6 +5624,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-filter",
  "tidb-gcutil",
+ "tidb-go-rand",
  "tidb-go-time-layout",
  "tidb-gocontext",
  "tidb-goruntime",

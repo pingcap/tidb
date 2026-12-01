@@ -140,6 +140,10 @@ pub(crate) fn do_analyze_without_reorg(txn: &JobTxn<'_>, job: &Job, tbl_info: &T
 /// Go `startAnalyzeAndWait`.
 pub(crate) fn start_analyze_and_wait(txn: &JobTxn<'_>, job: &Job, tbl_info: &TableInfo) {
     let (done, timed_out, failed) = analyze_table_inner(txn, job, tbl_info, &job.schema_name.to_string());
+    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AnalyzeTableDone>(
+        "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone",
+        |f| f(job),
+    );
     if done || timed_out || failed {
         if done {
             set_analyze_state(job, analyze_state::DONE);

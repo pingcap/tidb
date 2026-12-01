@@ -1339,7 +1339,7 @@ fn last_query_info_starts_as_gos_zero_value() {
     assert_eq!(
         crate::tests_support::row_text(session.run("SELECT @@tidb_last_query_info")),
         vec![vec![
-            r#"{"txn_scope":"","start_ts":0,"for_update_ts":0,"ru_consumption":0}"#.to_owned()
+            r#"{"txn_scope":"","start_ts":0,"for_update_ts":0,"ru_consumption":0,"ru_v2_consumption":0}"#.to_owned()
         ]]
     );
 }

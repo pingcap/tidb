@@ -3466,6 +3466,9 @@ impl JobStepState {
 /// row update, which the test may replace (Go `job, &err`).
 pub type AfterUpdateJobToTable = dyn Fn(&Job, &mut Option<DdlPlanError>) + Send + Sync;
 
+/// Go `failpoint.InjectCall("analyzeTableDone", job)`'s function.
+pub type AnalyzeTableDone = dyn Fn(&Job) + Send + Sync;
+
 /// Go `updateDDLJob2Table(ctx, w.sess, job, updateRawArgs)` on the step's
 /// session, opened at the step's start timestamp.
 fn update_ddl_job_2_table(

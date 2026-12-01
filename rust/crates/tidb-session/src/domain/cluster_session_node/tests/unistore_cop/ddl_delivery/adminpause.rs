@@ -182,3 +182,35 @@ fn test_pause_cancel_and_rerun_index_stmt() {
 fn test_pause_cancel_and_rerun_partition_table_stmt() {
     run_cases(&[cases::PARTITION], false, true);
 }
+
+/// Go `pause_negative_test.go`'s `TestPauseFailedOnCommit`: a pause whose
+/// commit fails (`mockCommitFailedOnDDLCommand`) answers the commit's error,
+/// and the ADD INDEX it targeted still succeeds.
+#[test]
+fn test_pause_failed_on_commit() {
+    let (stack, _users) =
+        cop_backed_stack_with_config(|config| config.schema_lease = Duration::from_millis(600));
+    let mut tk1 = stack.factory.open_session(session_context(2907)).unwrap();
+    let tk2 = Mutex::new(stack.factory.open_session(session_context(2908)).unwrap());
+    rows(&mut tk1, "use test");
+    rows(&mut tk1, "create table t(id int)");
+    let pause_err = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&pause_err);
+    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
+        let job = arg.downcast_mut::<Job>().unwrap();
+        if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
+            && job.state == tidb_model::JobState::RUNNING
+            && job.schema_state == SchemaState::WRITE_REORGANIZATION
+        {
+            let _commit =
+                tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockCommitFailedOnDDLCommand", "return(true)");
+            *seen.lock().unwrap() =
+                Some(query_error(&mut tk2.lock().unwrap(), &format!("admin pause ddl jobs {}", job.id)));
+        }
+    });
+    rows(&mut tk1, "alter table t add index (id)");
+    assert_eq!(
+        pause_err.lock().unwrap().clone(),
+        Some((1105, "mock commit failed on admin command on ddl jobs".to_owned()))
+    );
+}

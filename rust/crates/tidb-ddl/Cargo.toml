@@ -124,6 +124,7 @@ tonic.workspace = true
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-go-rand = { path = "../tidb-go-rand" }
 [dev-dependencies]
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }

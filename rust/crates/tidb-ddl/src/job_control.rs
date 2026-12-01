@@ -195,6 +195,10 @@ pub fn process_jobs(
                 job_errs[i] = Some(JobCommandError::Sql(error));
             }
         }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCommitFailedOnDDLCommand").is_some_and(|val| val.bool()) {
+            sess.rollback();
+            return Err(MysqlError::unknown("mock commit failed on admin command on ddl jobs"));
+        }
         // A conflicting update retries the whole command.
         if let Err(error) = sess.commit(&tidb_sqlexec::BackgroundContext) {
             sess.rollback();

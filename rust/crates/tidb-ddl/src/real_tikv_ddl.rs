@@ -1644,6 +1644,11 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             explicit_source_type: String::new(),
         }),
     )?;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockRunJobTime", |val| {
+        if val.bool() {
+            std::thread::sleep(Duration::from_millis(tidb_go_rand::int31n(500) as u64));
+        }
+    });
     let start_ts = transaction.start_ts();
     // Go `w.sess`'s membuffer for this step, the step transaction's own: the
     // step's session statements stage into it, and it commits with the
