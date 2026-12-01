@@ -2,12 +2,20 @@
   "date": "2026-11-23",
   "scope": "Where the Rust rewrite's structure still differs from the Go owner it ports, from the 2026-11-23 symbol-level re-audit (method in structural-audit-2026-11-23.md).",
   "counts": {
-    "unresolved": 0,
-    "open": 0,
+    "unresolved": 1,
+    "open": 1,
     "partial": 0
   },
-  "findings": [],
-  "unresolved": 0,
-  "open": 0,
+  "findings": [
+    {
+      "id": "T35",
+      "status": "open",
+      "area": "Domain and process services",
+      "gap": "A request without a request source escapes the statement it serves: under full-suite load, `a_statements_requests_carry_its_label_as_their_source` saw three `unknown`-sourced Get/BatchGet/cop requests while `ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST` ran (once in a 5694-test run; 0 of 48 stressed repeats, 32 under 8 CPU burners). Go labels every internal request (`kv.WithInternalSourceType`); the sender is not yet identified.",
+      "go_owner": "`kv.WithInternalSourceType`, `util.RequestSource`"
+    }
+  ],
+  "unresolved": 1,
+  "open": 1,
   "partial": 0
 }

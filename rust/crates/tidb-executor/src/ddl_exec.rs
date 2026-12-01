@@ -61,6 +61,9 @@ pub trait DdlExec {
     fn ddl_to_err(&mut self, error: SqlQueryError, _stmt_schema_ver: i64) -> SqlQueryError {
         error
     }
+
+    /// Go `DDLExec.Next`'s deferred `StmtCtx.IsDDLJobInQueue.Store(false)`.
+    fn clear_ddl_job_in_queue(&mut self) {}
     /// Go `executor.ModifySchemaSetTiFlashReplica` calling its per-table method.
     fn run_set_tiflash_replica(
         &mut self,
@@ -439,8 +442,10 @@ pub trait DdlExec {
         // Go `DDLExec.Next`'s `NewTxnInStmt` (`executor/ddl.go:151`).
         self.new_txn_in_stmt()?;
         self.record_new_txn_in_stmt();
-        self.execute_ddl(sql, parsed)
-            .map_err(|error| self.ddl_to_err(error, stmt_schema_ver))?;
+        let executed = self.execute_ddl(sql, parsed).map_err(|error| self.ddl_to_err(error, stmt_schema_ver));
+        // Go `DDLExec.Next`'s deferred `StmtCtx.IsDDLJobInQueue.Store(false)`.
+        self.clear_ddl_job_in_queue();
+        executed?;
         // Go answers a DDL with an OK packet carrying no rows and no insert
         // id, whether it changed anything or was an IF [NOT] EXISTS no-op.
         Ok(WriteOutcome {

@@ -1915,13 +1915,13 @@ where
         action: tidb_model::ActionType,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
         // Go `DoDDLJobWrapper`: once the job is queued the session's
-        // `StmtCtx.IsDDLJobInQueue` is set (and `DDLExec` clears it), so the
-        // min-start-TS reporter ignores the waiting session.
+        // `StmtCtx.IsDDLJobInQueue` is set, so the min-start-TS reporter
+        // ignores the waiting session; `DDLExec.Next` clears it when the
+        // statement ends, after `toErr` read it.
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", &mut ());
         job_context.set_ddl_job_in_queue(true);
         let result = self.wait_persisted_job_done(ddl_job_id, action);
         self.scheduler.ddl_job_done_ch_map.delete(ddl_job_id);
-        job_context.set_ddl_job_in_queue(false);
         result
     }
 

@@ -893,6 +893,10 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `afterDoModifyColumnSkipReorgCheck`, `modifyColumnTypeWithData`,
   `getModifyColumnType` (Go's deferred call over the step's own args);
   `TestModifyColumnWithSkipReorg`, `TestModifyColumnIndexReorgAllowsNull`.
+  `IsDDLJobInQueue` is cleared when the DDL statement ends (Go
+  `DDLExec.Next`'s defer), not when its job wait returns: the R5-43 gate
+  caught 95 DDLs whose job failure read as never queued. Register T35
+  (an unlabelled request under full-suite load) opened.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

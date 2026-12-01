@@ -1543,6 +1543,14 @@ impl Session {
 /// Go `DDLExec` over this connection: the session's DDL state and the store
 /// steps the node takes for it.
 impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
+    fn clear_ddl_job_in_queue(&mut self) {
+        self.session
+            .process_plan_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_ddl_job_in_queue = false;
+    }
+
     /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
     fn ddl_to_err(&mut self, error: SqlQueryError, stmt_schema_ver: i64) -> SqlQueryError {
         let in_queue = self
