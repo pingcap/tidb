@@ -56,6 +56,9 @@ type tikvPostingSource struct {
 	snapshot        kv.Snapshot
 	physicalTableID int64
 	index           *model.IndexInfo
+	// terms encodes a query's tokens as the terms the index stores: sort keys
+	// under the collation the index was built with.
+	terms fulltext.TermEncoder
 	// keyPrefix is the encoded values of the index's key columns, which
 	// every entry of the index carries ahead of its term; empty when the
 	// index has none.
@@ -201,15 +204,18 @@ func (s *tikvPostingSource) term(term string, handlesOnly bool) (fulltext.Postin
 	return &rangedPostingCursor{source: s, termKey: start, handlesOnly: handlesOnly}, nil
 }
 
-// Prefix implements fulltext.PostingSource. Terms are stored in byte order
-// under the key-column values, so every term with the prefix sits in one
-// contiguous range starting at the prefix itself; the cursor stops at the
-// first term outside it, and the range ends with the key-column values.
+// Prefix implements fulltext.PostingSource. Terms are sort keys, stored in
+// byte order under the key-column values, so every term whose token the
+// collation matches to the prefix sits in one contiguous range starting at
+// the prefix's sort key (see fulltext.TermEncoder.PrefixRange); the cursor
+// stops at the first term outside it, and the range ends with the key-column
+// values.
 // The handle ranges do not apply: within the range the entries are grouped
 // by term, and each term's handles would need a seek of their own. For the
 // same reason the cursor cannot seek, and is not a fulltext.PostingSeeker.
 func (s *tikvPostingSource) Prefix(prefix string) (fulltext.PostingCursor, error) {
-	start, err := s.termKey(prefix)
+	prefixTerm, _ := s.terms.PrefixRange(prefix)
+	start, err := s.encodeTermKey(prefixTerm)
 	if err != nil {
 		return nil, err
 	}
@@ -218,15 +224,19 @@ func (s *tikvPostingSource) Prefix(prefix string) (fulltext.PostingCursor, error
 	if err != nil {
 		return nil, err
 	}
-	cursor.prefix, cursor.handlesOnly = prefix, true
+	cursor.prefix, cursor.isPrefix, cursor.handlesOnly = prefixTerm, true, true
 	return prefixPostingCursor{cursor: cursor}, nil
 }
 
 // termKey is the key prefix shared by every entry of a term: the index
 // prefix, the key-column values, and the term, encoded exactly as the write
 // path encodes them.
-func (s *tikvPostingSource) termKey(term string) (kv.Key, error) {
-	encoded, err := codec.EncodeKey(time.UTC, append([]byte(nil), s.keyPrefix...), types.NewBytesDatum([]byte(term)))
+func (s *tikvPostingSource) termKey(token string) (kv.Key, error) {
+	return s.encodeTermKey(s.terms.Term(token))
+}
+
+func (s *tikvPostingSource) encodeTermKey(term []byte) (kv.Key, error) {
+	encoded, err := codec.EncodeKey(time.UTC, append([]byte(nil), s.keyPrefix...), types.NewBytesDatum(term))
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -282,8 +292,11 @@ func appendHandleKey(key []byte, handle kv.Handle) []byte {
 type tikvPostingCursor struct {
 	source *tikvPostingSource
 	iter   kv.Iterator
-	// prefix, when set, ends the cursor at the first term without it.
-	prefix string
+	// prefix, when isPrefix is set, ends the cursor at the first term
+	// without it. It is a sort key, and can be empty: a prefix of
+	// characters the collation ignores starts every term.
+	prefix   []byte
+	isPrefix bool
 	// handlesOnly leaves the positions of each posting undecoded, for a
 	// reader that does not compare them.
 	handlesOnly bool
@@ -336,12 +349,12 @@ func (c *tikvPostingCursor) current() (kv.Handle, bool, error) {
 			}
 			continue
 		}
-		if c.prefix != "" {
+		if c.isPrefix {
 			_, term, err := tables.DecodeTiKVFullTextIndexKey(c.source.index, key)
 			if err != nil {
 				return nil, false, errors.Trace(err)
 			}
-			if !bytes.HasPrefix(term, []byte(c.prefix)) {
+			if !bytes.HasPrefix(term, c.prefix) {
 				c.done = true
 				break
 			}

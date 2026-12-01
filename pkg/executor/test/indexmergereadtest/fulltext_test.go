@@ -257,6 +257,52 @@ func TestFullTextIndexMatchAgainstNgram(t *testing.T) {
 	}
 }
 
+// TestFullTextIndexMatchAgainstCollation covers an index whose terms are sort
+// keys under its column's collation: the index finds the rows the column's
+// collation calls a match, as the scan does, for exact words, prefixes,
+// phrases and excluded words, including the extra terms a prefix range holds
+// under expansions (ß weighs as ss).
+func TestFullTextIndexMatchAgainstCollation(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("FULLTEXT indexes are held by the columnar engine on the next-gen kernel")
+	}
+	store := testkit.CreateMockStore(t)
+	docs := []string{"MySQL database", "mysql cafe", "MYSQL Café", "straße strasse", "Strasbourg", "ｆｕｌｌ text", "Full text"}
+	values := make([]string, 0, len(docs))
+	for i, doc := range docs {
+		values = append(values, fmt.Sprintf("(%d, '%s')", i+1, doc))
+	}
+	for _, c := range []struct {
+		collation string
+		// The rows of two searches, pinned so the collation demonstrably
+		// decides them.
+		mysql, cafe []string
+	}{
+		{"utf8mb4_bin", []string{"2"}, []string{"2"}},
+		{"utf8mb4_general_ci", []string{"1", "2", "3"}, []string{"2", "3"}},
+		{"utf8mb4_0900_ai_ci", []string{"1", "2", "3"}, []string{"2", "3"}},
+	} {
+		t.Run(c.collation, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec(fmt.Sprintf("create table t (id int primary key, body text collate %s, fulltext index idx (body))", c.collation))
+			tk.MustExec("insert into t values " + strings.Join(values, ","))
+			for _, search := range []string{
+				"mysql", "MySQL", "+cafe", "+Café", "caf*", "stra*", "+straße", "strass*", "ｆｕｌｌ", "full*",
+				`"mysql cafe"`, "+mysql -café", "+text -full",
+			} {
+				sql := fmt.Sprintf("select id from t use index (idx) where match(body) against('%s' in boolean mode) order by id", search)
+				mustUseFullTextIndex(t, tk, sql, "idx(body)", search)
+				tk.MustQuery(sql).Check(tk.MustQuery(fmt.Sprintf("select id from t ignore index (idx) where match(body) against('%s' in boolean mode) order by id", search)).Rows())
+			}
+			tk.MustQuery("select id from t use index (idx) where match(body) against('+mysql' in boolean mode) order by id").Check(testkit.Rows(c.mysql...))
+			tk.MustQuery("select id from t use index (idx) where match(body) against('+cafe' in boolean mode) order by id").Check(testkit.Rows(c.cafe...))
+			tk.MustExec("admin check table t")
+		})
+	}
+}
+
 // TestFullTextIndexMatchAgainstPartitioned covers a partitioned table, where
 // each partition holds its own index and the pruned partitions are scanned.
 func TestFullTextIndexMatchAgainstPartitioned(t *testing.T) {

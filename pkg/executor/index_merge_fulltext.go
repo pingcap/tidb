@@ -254,6 +254,7 @@ func (w *partialFullTextWorker) scanPhysicalTable(ctx context.Context, physicalI
 		snapshot:        e.fullTextSnapshot,
 		physicalTableID: physicalID,
 		index:           w.index,
+		terms:           fulltext.NewTermEncoder(fulltext.AnalyzerConfigFromTiKVFullTextIndex(w.index.TiKVFullText)),
 		keyPrefix:       w.keyPrefix,
 		handleRanges:    w.handleRanges,
 		stats:           w.scanStats,
