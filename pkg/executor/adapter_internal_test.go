@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -156,6 +157,37 @@ func TestRecordSetNextAfterFinish(t *testing.T) {
 	err := rs.Next(context.Background(), chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 1))
 	require.Error(t, err)
 	require.True(t, exeerrors.ErrQueryInterrupted.Equal(err), err)
+}
+
+type recordSetNextHookExecutor struct {
+	exec.BaseExecutor
+	next func() error
+}
+
+func (e *recordSetNextHookExecutor) Next(context.Context, *chunk.Chunk) error {
+	return e.next()
+}
+
+func TestRecordSetNextTimeoutDuringFetch(t *testing.T) {
+	sctx := mock.NewContext()
+	vars := sctx.GetSessionVars()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rs := &recordSet{
+		stmt: &ExecStmt{Ctx: sctx},
+		executor: &recordSetNextHookExecutor{
+			BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0),
+			next: func() error {
+				// Cancellation can wake a blocked fetch after the initial SQLKiller checks.
+				vars.SQLKiller.SendKillSignal(sqlkiller.MaxExecTimeExceeded)
+				cancel()
+				return ctx.Err()
+			},
+		},
+	}
+	err := rs.Next(ctx, rs.NewChunk(nil))
+	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err), "%v", err)
 }
 
 func TestCheckMaxExecutionTimeExceededPreservesPendingKillReason(t *testing.T) {
@@ -429,6 +461,24 @@ func TestObserveStmtFinishedOnTopProfilingIgnores(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(1), incr.ExecCount)
 	require.InDelta(t, 0.0, incr.TotalRU, 1e-9)
+}
+
+func TestRUDetailsForStatementLogPreservesUnfinalizedRU(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.BindDomainAndSchValidator(newMockDomainWithRUVersion(t, rmclient.RUVersionV2), nil)
+	stmt := &ExecStmt{Ctx: ctx}
+	ruDetails := util.NewRUDetailsWith(11, 7, 20*time.Millisecond)
+
+	unfinalized := stmt.ruDetailsForStatementLog(ruDetails, nil)
+	require.Same(t, ruDetails, unfinalized)
+	require.Equal(t, 11.0, unfinalized.RRU())
+	require.Equal(t, 7.0, unfinalized.WRU())
+
+	finalizedZero := stmt.ruDetailsForStatementLog(ruDetails, []float64{0})
+	require.NotSame(t, ruDetails, finalizedZero)
+	require.Zero(t, finalizedZero.RRU())
+	require.Zero(t, finalizedZero.WRU())
+	require.Equal(t, 20*time.Millisecond, finalizedZero.RUWaitDuration())
 }
 
 type mockResourceGroupProvider struct {

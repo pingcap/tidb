@@ -669,6 +669,7 @@ type mockPdClient struct {
 	stores  []*metapb.Store
 	regions []*router.Region
 	closed  bool
+	getTS   func(context.Context) (int64, int64, error)
 }
 
 func (c *mockPdClient) GetAllStores(ctx context.Context, opts ...opt.GetStoreOption) ([]*metapb.Store, error) {
@@ -680,6 +681,9 @@ func (c *mockPdClient) ScanRegions(ctx context.Context, key, endKey []byte, limi
 }
 
 func (c *mockPdClient) GetTS(ctx context.Context) (int64, int64, error) {
+	if c.getTS != nil {
+		return c.getTS(ctx)
+	}
 	return 1, 2, nil
 }
 
@@ -715,6 +719,7 @@ type mockImportClient struct {
 	cnt                int
 	multiIngestCheckFn func(s *metapb.Store) bool
 	apiInvokeRecorder  map[string][]uint64
+	marshalFn          func(any) ([]byte, error)
 }
 
 func newMockImportClient() *mockImportClient {
@@ -759,6 +764,7 @@ func (c *mockImportClient) MultiIngest(_ context.Context, req *sst.MultiIngestRe
 type mockWriteClient struct {
 	sst.ImportSST_WriteClient
 	writeResp *sst.WriteResponse
+	marshalFn func(any) ([]byte, error)
 }
 
 func (m mockWriteClient) Send(request *sst.WriteRequest) error {
@@ -777,9 +783,14 @@ type baseCodec interface {
 //go:linkname newContextWithRPCInfo google.golang.org/grpc.newContextWithRPCInfo
 func newContextWithRPCInfo(ctx context.Context, failfast bool, codec baseCodec, cp grpc.Compressor, comp encoding.Compressor) context.Context
 
-type mockCodec struct{}
+type mockCodec struct {
+	marshalFn func(any) ([]byte, error)
+}
 
 func (m mockCodec) Marshal(v any) ([]byte, error) {
+	if m.marshalFn != nil {
+		return m.marshalFn(v)
+	}
 	return nil, nil
 }
 
@@ -789,7 +800,7 @@ func (m mockCodec) Unmarshal(data []byte, v any) error {
 
 func (m mockWriteClient) Context() context.Context {
 	ctx := context.Background()
-	return newContextWithRPCInfo(ctx, false, mockCodec{}, nil, nil)
+	return newContextWithRPCInfo(ctx, false, mockCodec{marshalFn: m.marshalFn}, nil, nil)
 }
 
 func (m mockWriteClient) SendMsg(_ any) error {
@@ -800,7 +811,7 @@ func (c *mockImportClient) Write(ctx context.Context, opts ...grpc.CallOption) (
 	if c.apiInvokeRecorder != nil {
 		c.apiInvokeRecorder["Write"] = append(c.apiInvokeRecorder["Write"], c.store.GetId())
 	}
-	return mockWriteClient{writeResp: &sst.WriteResponse{Metas: []*sst.SSTMeta{
+	return mockWriteClient{marshalFn: c.marshalFn, writeResp: &sst.WriteResponse{Metas: []*sst.SSTMeta{
 		{RegionId: c.store.GetId()},
 	}}}, nil
 }
@@ -821,6 +832,118 @@ func (f *mockImportClientFactory) create(_ context.Context, storeID uint64) (sst
 }
 
 func (f *mockImportClientFactory) close() {}
+
+func TestUnsafeImportAndResetTS(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("skip this test on next-gen kernel")
+	}
+	ctx := context.Background()
+	regionSplitSize := int64(config.SplitRegionSize) * int64(config.MaxSplitRegionSizeRatio)
+	regionSplitKeys := int64(config.SplitRegionKeys) * int64(config.MaxSplitRegionSizeRatio)
+	physical, logical := time.Now().UnixMilli(), int64(1)
+	var tsErr, writeErr error
+	pdClient := &mockPdClient{getTS: func(context.Context) (int64, int64, error) {
+		if tsErr != nil {
+			return 0, 0, tsErr
+		}
+		allocated := logical
+		logical++
+		return physical, allocated, nil
+	}}
+	cfg := getBackendConfig(t)
+	cfg.WorkerConcurrency.Store(1)
+	local, err := NewBackendForTest(ctx, cfg, &Ingestor{pdCli: pdClient, tikvCodec: keyspace.CodecV1})
+	require.NoError(t, err)
+	local.pdCli = pdClient
+	local.splitCli = initTestSplitClient([][]byte{nil, nil}, nil)
+	local.supportMultiIngest = true
+	importClient := newMockImportClient()
+	importClient.store = &metapb.Store{Id: 1}
+	writtenTS := make([]uint64, 0, 2)
+	var writtenKVs []common.KvPair
+	importClient.marshalFn = func(v any) ([]byte, error) {
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		batch := v.(*sst.WriteRequest).GetBatch()
+		writtenTS = append(writtenTS, batch.CommitTs)
+		for _, pair := range batch.Pairs {
+			writtenKVs = append(writtenKVs, common.KvPair{Key: bytes.Clone(pair.Key), Val: bytes.Clone(pair.Value)})
+		}
+		return nil, nil
+	}
+	local.importClientFactory = &mockImportClientFactory{
+		stores: []*metapb.Store{importClient.store},
+		createClientFn: func(*metapb.Store) sst.ImportSSTClient {
+			return importClient
+		},
+	}
+	engineID := uuid.New()
+	require.NoError(t, local.OpenEngine(ctx, &backend.EngineConfig{}, engineID))
+	t.Cleanup(func() {
+		require.NoError(t, local.CloseEngine(ctx, &backend.EngineConfig{}, engineID))
+		local.Close()
+	})
+	engineVal, ok := local.engineMgr.engines.Load(engineID)
+	require.True(t, ok)
+	engine := engineVal.(*Engine)
+	expectedTS := make([]uint64, 0, 2)
+	expectedKVs := make([]common.KvPair, 0, 2)
+	for generation := range 2 {
+		pair := common.KvPair{Key: []byte{byte('a' + generation)}, Val: []byte("value")}
+		writer, err := local.LocalWriter(ctx, &backend.LocalWriterConfig{}, engineID)
+		require.NoError(t, err)
+		require.NoError(t, writer.AppendRows(ctx, nil, kv.MakeRowsFromKvPairs([]common.KvPair{pair})))
+		_, err = writer.Close(ctx)
+		require.NoError(t, err)
+		require.NoError(t, local.FlushEngine(ctx, engineID))
+		oldDB, oldTS := engine.getDB(), engine.TS
+		kvSize := int64(len(pair.Key) + len(pair.Val))
+		checkUnchanged := func() {
+			require.Same(t, oldDB, engine.getDB())
+			require.Equal(t, oldTS, engine.TS)
+			require.Equal(t, kvSize, engine.TotalSize.Load())
+			require.EqualValues(t, 1, engine.Length.Load())
+			require.EqualValues(t, generation, engine.importedKVCount.Load())
+			require.Equal(t, int64(generation)*kvSize, engine.importedKVSize.Load())
+			value, closer, err := engine.getDB().Get(pair.Key)
+			require.NoError(t, err)
+			require.Equal(t, pair.Val, value)
+			require.NoError(t, closer.Close())
+		}
+
+		tsErr = errors.New("PD unavailable")
+		require.ErrorContains(t, local.UnsafeImportAndReset(ctx, engineID, regionSplitSize, regionSplitKeys), "PD unavailable")
+		require.Equal(t, expectedTS, writtenTS, "TS allocation must fail before importing any data")
+		require.Equal(t, generation, importClient.cnt)
+		checkUnchanged()
+		tsErr = nil
+
+		if generation == 0 {
+			writeErr = errors.New("write failed")
+			require.ErrorContains(t, local.UnsafeImportAndReset(ctx, engineID, regionSplitSize, regionSplitKeys), "write failed")
+			checkUnchanged()
+			writeErr = nil
+		}
+
+		nextTS := oracle.ComposeTS(physical, logical)
+		require.NoError(t, local.UnsafeImportAndReset(ctx, engineID, regionSplitSize, regionSplitKeys))
+		expectedTS = append(expectedTS, oldTS)
+		expectedKVs = append(expectedKVs, pair)
+		require.Equal(t, expectedTS, writtenTS)
+		require.Equal(t, expectedKVs, writtenKVs)
+		require.Equal(t, generation+1, importClient.cnt)
+		require.Equal(t, nextTS, engine.TS)
+		require.NotEqual(t, oldTS, engine.TS)
+		require.NotSame(t, oldDB, engine.getDB())
+		require.Zero(t, engine.TotalSize.Load())
+		require.Zero(t, engine.Length.Load())
+		require.EqualValues(t, generation+1, engine.importedKVCount.Load())
+		require.Equal(t, int64(generation+1)*kvSize, engine.importedKVSize.Load())
+		_, _, err = engine.getDB().Get(pair.Key)
+		require.ErrorIs(t, err, pebble.ErrNotFound)
+	}
+}
 
 func TestMultiIngest(t *testing.T) {
 	allStores := []*metapb.Store{
@@ -1078,7 +1201,7 @@ func TestMultiIngest(t *testing.T) {
 			multiIngestCheckFn: testCase.multiIngestSupport,
 		}
 
-		local := &Backend{
+		local := &Ingestor{
 			pdCli: &mockPdClient{stores: stores},
 			importClientFactory: &mockImportClientFactory{
 				stores: allStores,
@@ -1216,7 +1339,8 @@ func TestCheckPeersBusy(t *testing.T) {
 		}}
 
 	createTimeStore12 := 0
-	local := &Backend{
+	local := &Ingestor{
+		bufferPool: membuf.NewPool(),
 		importClientFactory: &mockImportClientFactory{
 			stores: []*metapb.Store{
 				{Id: 11}, {Id: 12}, {Id: 13}, // region ["a", "b")
@@ -1246,9 +1370,7 @@ func TestCheckPeersBusy(t *testing.T) {
 		},
 		tikvCodec: keyspace.CodecV1,
 	}
-	var err error
-	local.engineMgr, err = newEngineManager(local.BackendConfig, local, local.logger)
-	require.NoError(t, err)
+	t.Cleanup(local.Close)
 
 	data := mockIngestData{{[]byte("a"), []byte("a")}, {[]byte("b"), []byte("b")}}
 
@@ -1348,8 +1470,9 @@ func TestNotLeaderErrorNeedUpdatePeers(t *testing.T) {
 			NotLeader: &errorpb.NotLeader{Leader: &metapb.Peer{StoreId: 11}},
 		}}
 
-	local := &Backend{
-		splitCli: initTestSplitClient3Replica([][]byte{{}, {'a'}, {}}, nil),
+	local := &Ingestor{
+		bufferPool: membuf.NewPool(),
+		splitCli:   initTestSplitClient3Replica([][]byte{{}, {'a'}, {}}, nil),
 		importClientFactory: &mockImportClientFactory{
 			stores: []*metapb.Store{
 				{Id: 1}, {Id: 2}, {Id: 3},
@@ -1375,9 +1498,7 @@ func TestNotLeaderErrorNeedUpdatePeers(t *testing.T) {
 		},
 		tikvCodec: keyspace.CodecV1,
 	}
-	var err error
-	local.engineMgr, err = newEngineManager(local.BackendConfig, local, local.logger)
-	require.NoError(t, err)
+	t.Cleanup(local.Close)
 
 	var (
 		workGroup, workerCtx = util.NewErrorGroupWithRecoverWithCtx(context.Background())
@@ -1448,8 +1569,9 @@ func TestPartialWriteIngestErrorWontPanic(t *testing.T) {
 			NotLeader: &errorpb.NotLeader{Leader: &metapb.Peer{StoreId: 11}},
 		}}
 
-	local := &Backend{
-		splitCli: initTestSplitClient3Replica([][]byte{{}, {'c'}}, nil),
+	local := &Ingestor{
+		bufferPool: membuf.NewPool(),
+		splitCli:   initTestSplitClient3Replica([][]byte{{}, {'c'}}, nil),
 		importClientFactory: &mockImportClientFactory{
 			stores: []*metapb.Store{
 				{Id: 1}, {Id: 2}, {Id: 3},
@@ -1473,9 +1595,7 @@ func TestPartialWriteIngestErrorWontPanic(t *testing.T) {
 			LocalStoreDir: path.Join(t.TempDir(), "sorted-kv"),
 		},
 	}
-	var err error
-	local.engineMgr, err = newEngineManager(local.BackendConfig, local, local.logger)
-	require.NoError(t, err)
+	t.Cleanup(local.Close)
 
 	data := mockIngestData{{[]byte("a"), []byte("a")}, {[]byte("a2"), []byte("a2")}}
 
@@ -1545,8 +1665,9 @@ func TestPartialWriteIngestBusy(t *testing.T) {
 	onceResp := &atomic.Pointer[sst.IngestResponse]{}
 	onceResp.Store(notLeaderResp)
 
-	local := &Backend{
-		splitCli: initTestSplitClient3Replica([][]byte{{}, {'c'}}, nil),
+	local := &Ingestor{
+		bufferPool: membuf.NewPool(),
+		splitCli:   initTestSplitClient3Replica([][]byte{{}, {'c'}}, nil),
 		importClientFactory: &mockImportClientFactory{
 			stores: []*metapb.Store{
 				{Id: 1}, {Id: 2}, {Id: 3},
@@ -1570,9 +1691,8 @@ func TestPartialWriteIngestBusy(t *testing.T) {
 			LocalStoreDir: path.Join(t.TempDir(), "sorted-kv"),
 		},
 	}
+	t.Cleanup(local.Close)
 	var err error
-	local.engineMgr, err = newEngineManager(local.BackendConfig, local, local.logger)
-	require.NoError(t, err)
 
 	db, tmpPath := makePebbleDB(t, nil)
 	_, engineUUID := backend.MakeUUID("ww", 0)
@@ -1708,7 +1828,7 @@ func TestSplitRangeAgain4BigRegion(t *testing.T) {
 		getSizePropertiesFn = backup
 	})
 
-	local := &Backend{
+	local := &Ingestor{
 		splitCli: initTestSplitClient(
 			[][]byte{{1}, {11}},      // we have one big region
 			panicSplitRegionClient{}, // make sure no further split region
@@ -1773,7 +1893,7 @@ func TestSplitRangeAgain4BigRegionExternalEngine(t *testing.T) {
 		t.Skip("skip this test on next-gen kernel")
 	}
 	ctx := context.Background()
-	local := &Backend{
+	local := &Ingestor{
 		splitCli: initTestSplitClient(
 			[][]byte{{1}, {11}},      // we have one big region
 			panicSplitRegionClient{}, // make sure no further split region
@@ -1794,21 +1914,22 @@ func TestSplitRangeAgain4BigRegionExternalEngine(t *testing.T) {
 
 	extEngine := globalsort.NewExternalEngine(
 		ctx,
-		memStore,
-		dataFiles,
-		statFiles,
-		[]byte{1},
-		[]byte{10},
-		keys,
-		[][]byte{{1}, {11}},
+		&globalsort.EngineConfig{
+			ExtStore:      memStore,
+			DataFiles:     dataFiles,
+			StatFiles:     statFiles,
+			StartKey:      []byte{1},
+			EndKey:        []byte{10},
+			JobKeys:       keys,
+			SplitKeys:     [][]byte{{1}, {11}},
+			TotalFileSize: 456,
+			TotalKVCount:  789,
+			CheckHotspot:  true,
+			MemCapacity:   16 * units.GiB,
+			OnDup:         engineapi.OnDuplicateKeyIgnore,
+		},
 		10,
 		123,
-		456,
-		789,
-		true,
-		16*units.GiB,
-		engineapi.OnDuplicateKeyIgnore,
-		"",
 	)
 
 	jobCh := make(chan *regionJob, 9)
@@ -1982,7 +2103,7 @@ func TestDoImport(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	l := &Backend{
+	l := &Ingestor{
 		BackendConfig: BackendConfig{
 			WorkerConcurrency: toAtomic(2),
 		},
@@ -2165,7 +2286,7 @@ func TestDoImport(t *testing.T) {
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
-		local := &Backend{
+		local := &Ingestor{
 			BackendConfig: BackendConfig{
 				WorkerConcurrency: toAtomic(2),
 			},
@@ -2240,7 +2361,7 @@ func TestDoImport(t *testing.T) {
 			data:   data,
 			ranges: []engineapi.Range{jobRange},
 		}
-		local := &Backend{
+		local := &Ingestor{
 			BackendConfig: BackendConfig{
 				WorkerConcurrency: toAtomic(1),
 			},
@@ -2331,7 +2452,7 @@ func TestDoImport(t *testing.T) {
 			ranges:        []engineapi.Range{jobRange},
 			waitForCancel: true,
 		}
-		local := &Backend{
+		local := &Ingestor{
 			BackendConfig: BackendConfig{
 				WorkerConcurrency: toAtomic(1),
 			},
@@ -2471,7 +2592,7 @@ func TestRegionJobResetRetryCounter(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	l := &Backend{
+	l := &Ingestor{
 		BackendConfig: BackendConfig{
 			WorkerConcurrency: toAtomic(2),
 		},
@@ -2529,7 +2650,7 @@ func TestCtxCancelIsIgnored(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	l := &Backend{
+	l := &Ingestor{
 		BackendConfig: BackendConfig{
 			WorkerConcurrency: toAtomic(1),
 		},
@@ -2557,7 +2678,7 @@ func TestWorkerFailedWhenGeneratingJobs(t *testing.T) {
 	initRegionKeys := [][]byte{{'c'}, {'d'}}
 
 	ctx := context.Background()
-	l := &Backend{
+	l := &Ingestor{
 		BackendConfig: BackendConfig{
 			WorkerConcurrency: toAtomic(1),
 		},
@@ -2618,7 +2739,7 @@ func TestExternalEngine(t *testing.T) {
 	dataFiles, statFiles, err := globalsort.MockExternalEngine(extStorage, keys, values)
 	require.NoError(t, err)
 
-	externalCfg := &backend.ExternalEngineConfig{
+	externalCfg := &globalsort.EngineConfig{
 		ExtStore:      extStorage,
 		DataFiles:     dataFiles,
 		StatFiles:     statFiles,
@@ -2630,9 +2751,8 @@ func TestExternalEngine(t *testing.T) {
 		TotalKVCount:  int64(config.SplitRegionKeys) + 1,
 		MemCapacity:   8 * units.GiB,
 	}
-	engineUUID := uuid.New()
 	hook := &recordScanRegionsHook{}
-	local := &Backend{
+	local := &Ingestor{
 		BackendConfig: BackendConfig{
 			WorkerConcurrency: toAtomic(2),
 			LocalStoreDir:     path.Join(t.TempDir(), "sorted-kv"),
@@ -2642,8 +2762,7 @@ func TestExternalEngine(t *testing.T) {
 		}, hook),
 		pdCli: &mockPdClient{},
 	}
-	local.engineMgr, err = newEngineManager(local.BackendConfig, local, local.logger)
-	require.NoError(t, err)
+	require.NoDirExists(t, local.LocalStoreDir)
 	jobs := make([]*regionJob, 0, 5)
 
 	jobToWorkerCh := make(chan *regionJob, 10)
@@ -2657,18 +2776,15 @@ func TestExternalEngine(t *testing.T) {
 		}
 	}()
 	go func() {
-		err2 := local.CloseEngine(
-			ctx,
-			&backend.EngineConfig{External: externalCfg},
-			engineUUID,
-		)
+		eng := globalsort.NewExternalEngine(ctx, externalCfg, local.GetWorkerConcurrency(), 123)
+		err2 := local.IngestExternalEngine(ctx, eng, int64(config.SplitRegionSize), int64(config.SplitRegionKeys))
 		require.NoError(t, err2)
-		err2 = local.ImportEngine(ctx, engineUUID, int64(config.SplitRegionSize), int64(config.SplitRegionKeys))
-		require.NoError(t, err2)
+		require.NoError(t, eng.Close())
 		close(done)
 	}()
 
 	<-done
+	require.NoDirExists(t, local.LocalStoreDir)
 
 	// no jobs left in the channel
 	require.Len(t, jobToWorkerCh, 0)
@@ -2744,20 +2860,21 @@ func TestCheckDiskAvail(t *testing.T) {
 
 func TestBackendCloseWithoutTiKVClient(t *testing.T) {
 	localStoreDir := t.TempDir()
-	b := &Backend{
+	pool := membuf.NewPool()
+	b := &Backend{Ingestor: &Ingestor{
+		bufferPool: pool,
 		BackendConfig: BackendConfig{
 			LocalStoreDir: localStoreDir,
 		},
-		engineMgr: &engineManager{
-			BackendConfig: BackendConfig{
-				LocalStoreDir: localStoreDir,
-			},
-			externalEngine: map[uuid.UUID]engineapi.Engine{},
-			bufferPool:     membuf.NewPool(),
-			logger:         log.L(),
-		},
+
 		importClientFactory: &mockImportClientFactory{},
-	}
+	}, engineMgr: &engineManager{
+		BackendConfig: BackendConfig{
+			LocalStoreDir: localStoreDir,
+		},
+		bufferPool: pool,
+		logger:     log.L(),
+	}}
 
 	require.NotPanics(t, b.Close)
 }
@@ -2803,7 +2920,7 @@ func TestGetDupeControllerInitializesTiKVClientLazily(t *testing.T) {
 		return nil, errors.New("mock kv store error")
 	}
 
-	b := &Backend{
+	b := &Backend{Ingestor: &Ingestor{
 		pdCli:     inputPDCli,
 		pdAddrs:   []string{"127.0.0.1:2379"},
 		tls:       &common.TLS{},
@@ -2811,7 +2928,7 @@ func TestGetDupeControllerInitializesTiKVClientLazily(t *testing.T) {
 		BackendConfig: BackendConfig{
 			DisablePDClientRouterClient: true,
 		},
-	}
+	}}
 
 	dupeController, err := b.GetDupeController(context.Background(), 1, nil)
 	require.Nil(t, dupeController)
@@ -2829,12 +2946,12 @@ func TestGetDupeControllerInitializesTiKVClientLazily(t *testing.T) {
 	routerClientEnabled = false
 	inputPDCli = &mockPdClient{}
 	tikvPDCli = &mockPdClient{}
-	b = &Backend{
+	b = &Backend{Ingestor: &Ingestor{
 		pdCli:     inputPDCli,
 		pdAddrs:   []string{"127.0.0.1:2379"},
 		tls:       &common.TLS{},
 		tikvCodec: keyspace.CodecV1,
-	}
+	}}
 	dupeController, err = b.GetDupeController(context.Background(), 1, nil)
 	require.Nil(t, dupeController)
 	require.ErrorContains(t, err, "mock kv store error")
@@ -2862,11 +2979,11 @@ func TestGetDupeControllerInitializesTiKVClientLazily(t *testing.T) {
 		return nil
 	}
 
-	b = &Backend{
+	b = &Backend{Ingestor: &Ingestor{
 		pdAddrs:   []string{"127.0.0.1:2379"},
 		tls:       &common.TLS{},
 		tikvCodec: keyspace.CodecV1,
-	}
+	}}
 	dupeController, err = b.GetDupeController(ctx, 1, nil)
 	require.Nil(t, dupeController)
 	require.Same(t, ctx, pdClientCtx)
@@ -3038,7 +3155,7 @@ func TestRefAllJobsBeforeSending(t *testing.T) {
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/fakeRegionJobs", "return()")
 
 	ctx := context.Background()
-	local := &Backend{
+	local := &Ingestor{
 		BackendConfig: BackendConfig{
 			WorkerConcurrency: *atomic2.NewInt32(2),
 			LocalStoreDir:     path.Join(t.TempDir(), "sorted-kv"),
@@ -3046,9 +3163,6 @@ func TestRefAllJobsBeforeSending(t *testing.T) {
 		splitCli: initTestSplitClient([][]byte{[]byte("a"), []byte("z")}, nil),
 		pdCli:    &mockPdClient{},
 	}
-	var err error
-	local.engineMgr, err = newEngineManager(local.BackendConfig, local, local.logger)
-	require.NoError(t, err)
 
 	// Create a refCountIngestData that tracks reference count
 	data := &refCountIngestData{
@@ -3258,7 +3372,7 @@ func TestRefAllJobsBeforeSending(t *testing.T) {
 
 	// Generate and send jobs
 	// The fix ensures all jobs are ref'd before sending to jobToWorkerCh
-	err = local.generateAndSendJob(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
+	err := local.generateAndSendJob(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
 	require.NoError(t, err)
 
 	// Wait for all jobs to be processed
@@ -3282,7 +3396,7 @@ func TestGenerateAndSendJobDoneAllRefedJobsOnCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	local := &Backend{}
+	local := &Ingestor{}
 	local.WorkerConcurrency.Store(1)
 
 	data := &refCountIngestData{
