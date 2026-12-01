@@ -30,6 +30,9 @@ import (
 	dmysql "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/ossstore"
+	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	tmysql "github.com/pingcap/tidb/pkg/parser/mysql"
@@ -150,7 +153,7 @@ func TestFileScanner(t *testing.T) {
 			cfg,
 		)
 		require.Error(t, err)
-		require.ErrorContains(t, err, "source="+redactedInvalidSourcePath)
+		require.ErrorContains(t, err, "source="+objstore.InvalidURLPlaceholder)
 		require.NotContains(t, err.Error(), "secret-access-key=sk")
 	})
 
@@ -535,9 +538,12 @@ func TestAuroraSourceSafety(t *testing.T) {
 		{name: "alphanumeric partitions", paths: []string{"export/db/db.users/a/part-00000-id.gz.parquet", "export/db/db.users/A1/part-00000-id.gz.parquet"}, want: "db/users"},
 		{name: "uppercase suffix", paths: []string{"prefix.with.dots/export/db/db.users/00042/PART-a.GZ.PARQUET"}, want: "db/users"},
 		{name: "literal encoded slash", paths: []string{"export/db/db.order%2Fitems/part-a.parquet"}, want: "db/order%2Fitems"},
-		{name: "ambiguous table", paths: []string{"export/db/db.order_items/1/part-a.parquet"}, err: "ambiguous"},
-		{name: "ambiguous database", paths: []string{"export/my_db/my_db.users/1/part-a.parquet"}, err: "ambiguous"},
+		{name: "underscore table", paths: []string{"export/db/db.order_items/1/part-a.parquet"}, want: "db/order_items"},
+		{name: "underscore database", paths: []string{"snap_test/snap_test.orders/1/part-00000-id.gz.parquet"}, want: "snap_test/orders"},
+		{name: "underscore database and table", paths: []string{"export/my_db/my_db.order_items/1/part-a.parquet", "export/my_db/my_db.order_items/2/part-b.parquet"}, want: "my_db/order_items"},
 		{name: "non-native space", paths: []string{"export/my db/my db.users/1/part-a.parquet"}, err: "ambiguous"},
+		{name: "non-native backtick", paths: []string{"export/db/db.order`items/1/part-a.parquet"}, err: "ambiguous"},
+		{name: "non-native quote", paths: []string{"export/db/db.order\"items/1/part-a.parquet"}, err: "ambiguous"},
 		{name: "two roots same table", paths: []string{first, "export-b/db/db.users/1/part-b.parquet"}, err: "multiple"},
 		{name: "two roots different tables", paths: []string{first, "export-b/other/other.orders/part-b.parquet"}, err: "multiple"},
 		{name: "root is full prefix", paths: []string{"prefix/a/export/db/db.users/part-a.parquet", "prefix/b/export/db/db.users/part-b.parquet"}, err: "multiple"},
@@ -602,6 +608,44 @@ type storageWithURI struct {
 }
 
 func (s *storageWithURI) URI() string { return s.uri }
+
+func TestFileScannerPreservesStorageScheme(t *testing.T) {
+	for _, scheme := range []string{"s3", "oss"} {
+		t.Run(scheme, func(t *testing.T) {
+			params := "region=cn-hangzhou&endpoint=https://oss-cn-hangzhou.aliyuncs.com&role-arn=test-role"
+			backend, err := objstore.ParseBackend(scheme+"://bucket/data?"+params, nil)
+			require.NoError(t, err)
+			options := backend.GetS3()
+			storage := s3like.NewStorage(nil, storeapi.NewBucketPrefix(options.Bucket, options.Prefix), options, nil)
+			var store storeapi.Storage = storage
+			if scheme == "oss" {
+				store = &ossstore.OSSStore{Storage: storage}
+			}
+			scanner := &fileScanner{store: store}
+			files := []mydump.FileInfo{
+				{
+					TableName: filter.Table{Schema: "db", Name: "tbl"},
+					FileMeta:  mydump.SourceFileMeta{Path: "db.tbl.001.csv", Type: mydump.SourceTypeCSV},
+				},
+				{
+					TableName: filter.Table{Schema: "db", Name: "tbl"},
+					FileMeta:  mydump.SourceFileMeta{Path: "db.tbl.002.csv", Type: mydump.SourceTypeCSV},
+				},
+			}
+			meta, err := scanner.buildTableMeta(&mydump.MDDatabaseMeta{Name: "db"},
+				&mydump.MDTableMeta{Name: "tbl", DataFiles: files},
+				map[string]mydump.FileInfo{files[0].FileMeta.Path: files[0], files[1].FileMeta.Path: files[1]})
+			require.NoError(t, err)
+			require.Equal(t, scheme+"://bucket/data/db.tbl.*.csv", meta.WildcardPath)
+			query, err := NewSQLGenerator().GenerateImportSQL(meta, &ImportOptions{
+				Format:             "csv",
+				ResourceParameters: params,
+			})
+			require.NoError(t, err)
+			require.Equal(t, "IMPORT INTO `db`.`tbl` FROM '"+scheme+"://bucket/data/db.tbl.*.csv?"+params+"' FORMAT 'csv'", query)
+		})
+	}
+}
 
 func TestAuroraWildcardURIPreservesRawKey(t *testing.T) {
 	scanner := &fileScanner{

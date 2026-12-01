@@ -355,6 +355,11 @@ type selectResult struct {
 	rootPlanID int
 
 	storeType kv.StoreType
+	// Non-nil only for MPP; follows the current coordinator after recovery.
+	// Direct ReportMPPTaskStatus reporting is selected when a Limit lies on the
+	// path above this TableReader and the coordinator address is available.
+	// Skip streamed raw summaries in that case to avoid counting both routes.
+	mppReportsDirectly func() bool
 
 	fetchDuration    time.Duration
 	durationReported bool
@@ -475,8 +480,14 @@ func (r *selectResult) fetchRespWithIntermediateResults(ctx context.Context, int
 		if err = r.ctx.SQLKiller.HandleSignal(); err != nil {
 			return err
 		}
+		// The store evaluated the expressions of the request: its warnings are
+		// recorded as the error context records those of evaluating them here.
 		for _, warning := range r.selectResp.Warnings {
-			r.ctx.AppendWarning(dbterror.ClassTiKV.Synthesize(terror.ErrCode(warning.Code), warning.Msg))
+			r.ctx.ErrCtx.AppendWarning(dbterror.ClassTiKV.Synthesize(terror.ErrCode(warning.Code), warning.Msg))
+		}
+
+		if r.mppReportsDirectly != nil && !r.mppReportsDirectly() && r.ctx.RuntimeStatsColl != nil {
+			r.ctx.RuntimeStatsColl.RecordTiFlashExecutionSummaries(r.copPlanIDs, r.selectResp.GetExecutionSummaries())
 		}
 
 		r.partialCount++
@@ -899,6 +910,7 @@ func (r *selectResult) closeAnalyze() error {
 			r.scanDetailForRaw.TotalKeys,
 			r.scanDetailForRaw.ProcessedKeys,
 			r.scanDetailForRaw.ProcessedKeysSize,
+			r.scanDetailForRaw.TotalKeysSize,
 		); ok {
 			r.ctx.RuntimeStatsColl.RecordAnalyzeScanBytes(r.rootPlanID, scanBytes)
 		}

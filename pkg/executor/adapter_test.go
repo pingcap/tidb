@@ -25,19 +25,26 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/slowlogrule"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
@@ -507,6 +514,25 @@ func TestWriteSlowLog(t *testing.T) {
 
 	tk.MustExec(`set global tidb_slow_log_rules="Succ:true"`)
 	checkWriteSlowLog(true)
+
+	t.Run("memory cancellation before next is not success", func(t *testing.T) {
+		tk.MustExec("set tidb_slow_log_threshold=0")
+		tk.MustExec("set global tidb_slow_log_rules=''")
+		tk.MustExec("set session tidb_slow_log_rules=''")
+		rs, err := tk.Exec("select * from t")
+		require.NoError(t, err)
+		require.NotNil(t, rs)
+		recorded.TakeAll()
+		killer := &tk.Session().GetSessionVars().SQLKiller
+		killer.SendKillSignal(sqlkiller.QueryMemoryExceeded)
+		err = rs.Next(context.Background(), rs.NewChunk(nil))
+		killer.Reset()
+		require.True(t, exeerrors.ErrMemoryExceedForQuery.Equal(err), err)
+		require.NoError(t, rs.Close())
+		entries := recorded.All()
+		require.Len(t, entries, 1)
+		require.Contains(t, entries[0].Message, "Succ: false")
+	})
 }
 
 func TestSlowLogMaxPerSec(t *testing.T) {
@@ -562,6 +588,45 @@ func TestSlowLogMaxPerSec(t *testing.T) {
 	tk.MustQuery(`show variables like "tidb_slow_log_max_per_sec"`).Check(
 		testkit.Rows("tidb_slow_log_max_per_sec 0"),
 	)
+}
+
+type compilePanicStmt struct {
+	ast.StmtNode
+}
+
+func (*compilePanicStmt) AcceptInPlace(ast.InPlaceVisitor) bool {
+	panic(exeerrors.ErrMemoryExceedForQuery)
+}
+
+func TestCompilePanicSQLRedaction(t *testing.T) {
+	const sql = "SELECT 'compile-secret', 12345"
+	for _, tc := range []struct {
+		mode     string
+		expected string
+	}{
+		{mode: "OFF", expected: sql},
+		{mode: "ON", expected: "select ..."},
+		{mode: "MARKER", expected: "select ‹compile-secret› , ‹12345›"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			stmt, err := parser.New().ParseOneStmt(sql, "", "")
+			require.NoError(t, err)
+			sctx := mock.NewContext()
+			sctx.GetSessionVars().EnableRedactLog = tc.mode
+			core, recorded := observer.New(zap.ErrorLevel)
+			ctx := logutil.WithLogger(context.Background(), zap.New(core))
+			compiler := executor.Compiler{Ctx: sctx}
+
+			// Raise a handled panic while preprocessing, so the real recovery log runs.
+			execStmt, err := compiler.Compile(ctx, &compilePanicStmt{StmtNode: stmt})
+			require.Nil(t, execStmt)
+			require.True(t, exeerrors.ErrMemoryExceedForQuery.Equal(err), "%v", err)
+			entries := recorded.FilterMessage("compile SQL panic").All()
+			require.Len(t, entries, 1)
+			require.Equal(t, tc.expected, entries[0].ContextMap()["SQL"])
+			require.Equal(t, sql, stmt.Text())
+		})
+	}
 }
 
 func BenchmarkCheckSlowThreshold(b *testing.B) {
@@ -718,16 +783,9 @@ func TestMaxExecutionTimeIncludesTSOWaitTime(t *testing.T) {
 			// Use range scan instead of point get to avoid optimization
 			startTime := time.Now()
 			if tc.expectTimeout {
-				err := tk.QueryToErr("select * from t where a >= 1")
-				if err != nil {
-					require.Contains(t, err.Error(), "maximum statement execution time exceeded")
-				} else {
-					pi := tk.Session().ShowProcess()
-					require.NotNil(t, pi)
-					processElapsed := time.Since(pi.Time)
-					require.GreaterOrEqual(t, processElapsed, time.Duration(tc.maxExecutionTime)*time.Millisecond,
-						"ProcessInfo elapsed time should exceed max_execution_time. Got %v", processElapsed)
-				}
+				rs, err := tk.Exec("select * from t where a >= 1")
+				require.Nil(t, rs)
+				require.ErrorContains(t, err, "maximum statement execution time exceeded")
 			} else {
 				tk.MustQuery("select * from t where a >= 1")
 			}
@@ -748,6 +806,162 @@ func TestMaxExecutionTimeIncludesTSOWaitTime(t *testing.T) {
 				require.GreaterOrEqual(t, processElapsed, expectedMinTime-skew,
 					"ProcessInfo elapsed time should include TSO wait time. Expected at least %v, got %v", expectedMinTime, processElapsed)
 			}
+		})
+	}
+}
+
+func TestDMLMaxExecutionTimeExpiresBeforeExecutorOpen(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int primary key)")
+	tk.MustExec("set @@tidb_dml_max_execution_time = 50")
+	vars := tk.Session().GetSessionVars()
+	checkReleased := func() {
+		require.Empty(t, vars.MemTracker.GetChildrenForTest())
+		require.Empty(t, vars.DiskTracker.GetChildrenForTest())
+		require.Nil(t, vars.StmtCtx.CTEStorageMap)
+	}
+	const cteQuery = "with recursive cte(n) as (select 1 union all select n+1 from cte where n<3) select n from cte"
+
+	const failpointName = "github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay"
+	func() {
+		require.NoError(t, failpoint.Enable(failpointName, "return(300)"))
+		defer func() {
+			require.NoError(t, failpoint.Disable(failpointName))
+		}()
+
+		rs, err := tk.Exec("insert into t " + cteQuery)
+		require.Nil(t, rs)
+		require.ErrorContains(t, err, "maximum statement execution time exceeded")
+		checkReleased()
+	}()
+	tk.MustQuery("select * from t").Check(testkit.Rows())
+
+	// A returned record set must keep its resources until it is closed.
+	func() {
+		rs, err := tk.Exec(cteQuery)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rs.Close()) }()
+		require.NotEmpty(t, vars.MemTracker.GetChildrenForTest())
+		require.Len(t, vars.StmtCtx.CTEStorageMap, 1)
+		rows, err := session.GetRows4Test(context.Background(), tk.Session(), rs)
+		require.NoError(t, err)
+		require.Len(t, rows, 3)
+	}()
+	checkReleased()
+
+	// Other early returns also need statement cleanup, even after executor.Close.
+	tk.MustExec("set tidb_low_resolution_tso = ON")
+	tk.MustExec("begin optimistic")
+	err := tk.ExecToErr("select * from t for update")
+	require.ErrorContains(t, err, "can not execute select for update statement")
+	checkReleased()
+	tk.MustExec("rollback")
+}
+
+type canceledBuildTxnManager struct {
+	sessiontxn.TxnManager
+	onGetForUpdateTS func()
+}
+
+type batchActivationErrorTxnManager struct {
+	sessiontxn.TxnManager
+	failActivation *bool
+}
+
+func (m batchActivationErrorTxnManager) ActivateTxn() (kv.Transaction, error) {
+	if *m.failActivation {
+		return nil, fmt.Errorf("injected transaction activation failure")
+	}
+	return m.TxnManager.ActivateTxn()
+}
+
+func TestBatchReadOnlyActivationError(t *testing.T) {
+	for _, operation := range []string{"Insert", "Delete"} {
+		for _, afterBatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/afterBatch=%t", operation, afterBatch), func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				writer := testkit.NewTestKit(t, store)
+				writer.MustExec("create table test.batch_activation(a int primary key)")
+				writer.MustExec("set global tidb_enable_batch_dml = 1")
+				defer writer.MustExec("set global tidb_enable_batch_dml = 0")
+				writer.MustExec("set tidb_dml_batch_size = 1")
+				sql := "insert into test.batch_activation values (1), (2)"
+				if operation == "Delete" {
+					writer.MustExec(sql)
+					sql = "delete from test.batch_activation"
+				}
+				writer.MustExec("set tidb_batch_" + strings.ToLower(operation) + " = 1")
+				failActivation := !afterBatch
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/afterBatch"+operation+"NewTxn", func(sessionctx.Context) {
+					failActivation = true
+				})
+				vars := writer.Session().GetSessionVars()
+				manager := sessiontxn.GetTxnManager(writer.Session())
+				defer func() { vars.TxnManager = manager }()
+				vars.TxnManager = batchActivationErrorTxnManager{TxnManager: manager, failActivation: &failActivation}
+				err := writer.ExecToErr(sql)
+				vars.TxnManager = manager
+				require.ErrorContains(t, err, "injected transaction activation failure")
+				require.Equal(t, afterBatch, exeerrors.ErrBatchInsertFail.Equal(err), "%v", err)
+				var expected []string
+				if operation == "Delete" {
+					expected = []string{"1", "2"}
+					if afterBatch {
+						expected = []string{"2"}
+					}
+				} else if afterBatch {
+					expected = []string{"1"}
+				}
+				writer.MustQuery("select * from test.batch_activation order by a").Check(testkit.Rows(expected...))
+			})
+		}
+	}
+}
+
+func (m canceledBuildTxnManager) GetStmtForUpdateTS() (uint64, error) {
+	m.onGetForUpdateTS()
+	return 0, context.Canceled
+}
+
+func TestDMLBuildCancellationPreservesTimeout(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	setup := testkit.NewTestKit(t, store)
+	setup.MustExec("use test")
+	setup.MustExec("create table build_cancel (a int primary key)")
+	setup.MustExec("insert into build_cancel values (1)")
+	for _, panicOnBuild := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%v", panicOnBuild), func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_dml_max_execution_time = 10000")
+			vars := tk.Session().GetSessionVars()
+
+			originalGetTxnManager := sessiontxn.GetTxnManager
+			t.Cleanup(func() { sessiontxn.GetTxnManager = originalGetTxnManager })
+			sessiontxn.GetTxnManager = func(sctx sessionctx.Context) sessiontxn.TxnManager {
+				manager := originalGetTxnManager(sctx)
+				if sctx.GetSessionVars() != vars {
+					return manager
+				}
+				return canceledBuildTxnManager{TxnManager: manager, onGetForUpdateTS: func() {
+					vars.SQLKiller.SendKillSignal(sqlkiller.MaxExecTimeExceeded)
+					if panicOnBuild {
+						panic(exeerrors.ErrMaxExecTimeExceeded)
+					}
+				}}
+			}
+
+			// UPDATE requests its for-update timestamp while building the executor.
+			// Cleanup must preserve the kill reason before detaching its trackers.
+			rs, err := tk.Exec("update build_cancel set a = a + 1 where a > 0")
+			sessiontxn.GetTxnManager = originalGetTxnManager
+			require.Nil(t, rs)
+			require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err), "%v", err)
+			require.Empty(t, vars.MemTracker.GetChildrenForTest())
+			require.Empty(t, vars.DiskTracker.GetChildrenForTest())
+			tk.MustQuery("select * from build_cancel").Check(testkit.Rows("1"))
 		})
 	}
 }

@@ -30,6 +30,8 @@ import (
 	"github.com/docker/go-units"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
@@ -1290,12 +1292,20 @@ func TestProcessNextGenS3Path(t *testing.T) {
 			conf.KeyspaceName = bak
 		})
 	})
+	if kerneltype.IsNextGen() {
+		originalMode := deploymode.Get()
+		require.NoError(t, deploymode.Set(deploymode.Premium))
+		t.Cleanup(func() {
+			require.NoError(t, deploymode.Set(originalMode))
+		})
+	}
 
 	for _, str := range []string{
 		"S3://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external_id=abc&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=aaa&external_id=abc&access-key=ak&secret-access-key=sk",
 		"oss://bucket?External-id=abc&role-arn=arn",
+		"tos://bucket?External-id=abc&role-arn=arn",
 		"oSS://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
@@ -1311,13 +1321,28 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?external-id=aaa&external_id=aaa&access-key=ak&secret-access-key=sk",
 		"s3://bucket?access-key=ak&secret-access-key=sk",
 		"s3://bucket?access_key=ak&secret_access_key=sk",
+		"s3://bucket?provider=tos-sdk&role-arn=arn",
 		"oss://bucket?role-arn=arn",
 		"oss://bucket?role_arn=arn",
+		"tos://bucket?access-key=ak&secret-access-key=sk",
+		"tos://bucket?external-id=aaa&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
 		err = checkNextGenS3PathWithSem(u)
 		require.NoError(t, err)
+	}
+
+	for _, str := range []string{
+		"tos://bucket?role-arn=arn",
+		"tos://bucket?role_arn=arn",
+		"TOS://bucket?role-arn=arn&access-key=ak&secret-access-key=sk",
+	} {
+		u, err := url.Parse(str)
+		require.NoError(t, err)
+		err = checkNextGenS3PathWithSem(u)
+		require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+		require.ErrorContains(t, err, "IMPORT INTO from TOS with role ARN")
 	}
 
 	for _, str := range []string{
@@ -1327,7 +1352,9 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?secret-access-key=sk",
 		"s3://bucket?profile=dev",
 		"oss://bucket",
+		"tos://bucket",
 		"oss://bucket?role-arn=",
+		"tos://bucket?role-arn=",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
@@ -1335,6 +1362,50 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
 		require.ErrorContains(t, err, "IMPORT INTO from S3-like storage without access key/secret access key or role ARN")
 	}
+
+	if kerneltype.IsClassic() {
+		return
+	}
+	require.NoError(t, deploymode.Set(deploymode.Starter))
+	for _, str := range []string{
+		"S3://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
+		"s3://bucket?external_id=abc&access-key=ak&secret-access-key=sk",
+		"s3://bucket?external-id=aaa&external_id=abc&access-key=ak&secret-access-key=sk",
+		"oss://bucket?External-id=abc&role-arn=arn",
+		"tos://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
+	} {
+		u, err := url.Parse(str)
+		require.NoError(t, err)
+		require.NoError(t, checkStarterS3Path(u))
+		require.NoError(t, checkNextGenS3PathWithSem(u))
+	}
+
+	u, err := url.Parse("tos://bucket?External-id=abc&role-arn=arn")
+	require.NoError(t, err)
+	require.NoError(t, checkStarterS3Path(u))
+	err = checkNextGenS3PathWithSem(u)
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+	require.ErrorContains(t, err, "IMPORT INTO from TOS with role ARN")
+
+	for _, str := range []string{
+		"s3://bucket?access-key=ak&secret-access-key=sk",
+		"s3://bucket?external-id=&access-key=ak&secret-access-key=sk",
+		"s3://bucket?external-id=abc&external_id=&access-key=ak&secret-access-key=sk",
+		"oss://bucket?role-arn=arn",
+		"tos://bucket?role-arn=arn",
+	} {
+		u, err := url.Parse(str)
+		require.NoError(t, err)
+		err = checkStarterS3Path(u)
+		require.ErrorContains(t, err, "external ID is required for Starter deployments")
+	}
+
+	u, err = url.Parse("s3://bucket?external-id=allowed")
+	require.NoError(t, err)
+	require.NoError(t, checkStarterS3Path(u))
+	err = checkNextGenS3PathWithSem(u)
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+	require.ErrorContains(t, err, "IMPORT INTO from S3-like storage without access key/secret access key or role ARN")
 }
 
 func TestIndexLookUpReaderTryLookUpPushDown(t *testing.T) {
@@ -1489,4 +1560,41 @@ func TestIndexLookUpReaderTryLookUpPushDown(t *testing.T) {
 	clonedForCache, ok = reader.CloneForPlanCache(ctx)
 	require.True(t, ok)
 	check(clonedForCache)
+}
+
+func TestStmtMayHaveSchemaReadOnlyTarget(t *testing.T) {
+	// A prepared statement skips the per-execution database read-only check
+	// only when this returns false, so it must hold for every statement that
+	// writes or locks, wherever the write or the lock is nested.
+	cases := []struct {
+		sql  string
+		want bool
+	}{
+		{"select a from t where a = ?", false},
+		{"select a from t where a in (select b from s) union select 1", false},
+		{"with c as (select a from t) select * from c join s on c.a = s.b", false},
+		{"select a from t for update", true},
+		{"select a from t lock in share mode", true},
+		{"select a from t where a in (select b from s for update)", true},
+		{"with c as (select a from t for update) select * from c", true},
+		{"insert into t values (?)", true},
+		{"insert into t select b from s", true},
+		{"replace into t values (?)", true},
+		{"update t set a = ? where a = ?", true},
+		{"delete from t where a = ?", true},
+		{"delete t from t join s on t.a = s.b", true},
+		{"explain analyze insert into t values (1)", true},
+		{"create table t1 (a int)", true},
+		{"alter table t add column b int", true},
+		{"truncate table t", true},
+		{"drop table t", true},
+		{"alter database d read only = 0", true},
+		{"load data infile 'x' into table t", true},
+	}
+	p := parser.New()
+	for _, tc := range cases {
+		stmt, err := p.ParseOneStmt(tc.sql, "", "")
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.want, stmtMayHaveSchemaReadOnlyTarget(stmt), tc.sql)
+	}
 }
