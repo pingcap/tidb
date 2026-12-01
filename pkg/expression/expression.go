@@ -1271,6 +1271,8 @@ func PropagateType(ctx EvalContext, evalType types.EvalType, args ...Expression)
 			}
 			if con, ok := args[0].(*Constant); ok {
 				args[0] = con.Clone()
+			} else {
+				args[0] = cloneIfShared(ctx, args[0])
 			}
 			if args[0].GetType(ctx).GetType() == mysql.TypeNewDecimal {
 				if newDecimal > mysql.MaxDecimalScale {

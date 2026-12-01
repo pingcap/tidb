@@ -414,6 +414,8 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// the user might switch the prune mode dynamically
 	pruneMode := sctx.GetSessionVars().PartitionPruneMode.Load()
+	insertStmt, isInsert := stmt.PreparedAst.Stmt.(*ast.InsertStmt)
+	hasOnDuplicate := isInsert && len(insertStmt.OnDuplicate) > 0
 
 	// precalculate the length of the hash buffer, note each time add an element to the buffer, need
 	// to update hashLen accordingly
@@ -428,8 +430,11 @@ func newPlanCacheKeyWithMatchedBinding(
 	// latestSchemaVersion + sqlMode + enableNoBackslashEscapesInLike + timeZoneOffset + isolationReadEngines + selectLimit
 	hashLen += 8 + 8 + 1 + 8 + 4 /*len(kv.TiDB.Name())*/ + 4 /*len(kv.TiKV.Name())*/ + 7 /*len(kv.TiFlash.Name())*/ + 8
 	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly +
-	// exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks + enableOnDuplicateExpressionReuse
-	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 3
+	// exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks
+	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 2
+	if hasOnDuplicate {
+		hashLen++ // enableOnDuplicateExpressionReuse
+	}
 	if len(stmt.limits) > 0 {
 		// '|' + each limit count/offset takes 8 bytes + '|'
 		hashLen += 2 + len(stmt.limits)*2*8
@@ -496,8 +501,10 @@ func newPlanCacheKeyWithMatchedBinding(
 	// this variable might affect the plan
 	hash = append(hash, bool2Byte(vars.ForeignKeyChecks))
 
-	// This variable affects INSERT ... ON DUPLICATE KEY UPDATE expression sharing.
-	hash = append(hash, bool2Byte(vars.EnableOnDuplicateExprReuse))
+	if hasOnDuplicate {
+		// This variable affects INSERT ... ON DUPLICATE KEY UPDATE expression sharing
+		hash = append(hash, bool2Byte(vars.EnableOnDuplicateExprReuse))
+	}
 
 	// "limit ?" can affect the cached plan: "limit 1" and "limit 10000" should use different plans.
 	if len(stmt.limits) > 0 {

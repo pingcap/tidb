@@ -15,7 +15,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -31,7 +30,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
-	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -201,7 +199,10 @@ func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNo
 		onDupMemo.resetPerAssignmentState()
 		onDupMemo.prepareAssignment(exprNode)
 		rewriter.onDuplicateMemo = onDupMemo
+		originalCtx := rewriter.sctx
+		rewriter.sctx = onDupMemo.shared.WithContext(originalCtx)
 		defer func() {
+			rewriter.sctx = originalCtx
 			rewriter.onDuplicateMemo = nil
 			rewriter.onDuplicateMemoDisableDepth = 0
 			onDupMemo.resetPerAssignmentState()
@@ -415,17 +416,17 @@ type expressionRewriter struct {
 
 // onDuplicateExprMemo caches rewritten expression subtrees across ON DUPLICATE KEY UPDATE assignments.
 type onDuplicateExprMemo struct {
-	// cache maps a restored AST subtree key to the expression produced by the expression rewriter.
+	// cache maps an AST subtree key to the expression produced by the expression rewriter.
 	cache map[string]expression.Expression
+	// shared includes cached nodes and their children, including implicit casts.
+	shared expression.SharedExpressions
 	// frames mirrors the AST visitor stack and carries memo state from Enter to Leave.
-	frames []onDuplicateMemoFrame
-	// restoreBuf and restoreCtx are reused to build memo keys without per-node RestoreCtx allocations.
-	restoreBuf bytes.Buffer
-	restoreCtx *format.RestoreCtx
+	frames     []onDuplicateMemoFrame
+	keyBuilder onDuplicateExprKeyBuilder
 
 	// keyableNodes contains subtrees that are worth building keys for in the current assignment.
 	keyableNodes map[ast.Node]struct{}
-	// depthFrames is a temporary stack used by prepareAssignment to calculate subtree depths.
+	// depthFrames is a temporary stack used by prepareAssignment to track subtree depths and eligibility.
 	depthFrames []onDuplicateExprDepthFrame
 }
 
@@ -447,11 +448,14 @@ type onDuplicateMemoFrame struct {
 type onDuplicateExprDepthFrame struct {
 	// maxChildDepth tracks the largest child expression depth while walking bottom-up.
 	maxChildDepth int
+	// hasUnreusableFunction tracks functions that must not be reused even if folding removes them.
+	hasUnreusableFunction bool
 }
 
 func newOnDuplicateExprMemo() *onDuplicateExprMemo {
 	return &onDuplicateExprMemo{
 		cache:        make(map[string]expression.Expression),
+		shared:       make(expression.SharedExpressions),
 		keyableNodes: make(map[ast.Node]struct{}),
 	}
 }
@@ -483,6 +487,9 @@ func (p *onDuplicateExprReusePreparer) Enter(in ast.Node) (ast.Node, bool) {
 func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 	frame := p.memo.depthFrames[len(p.memo.depthFrames)-1]
 	p.memo.depthFrames = p.memo.depthFrames[:len(p.memo.depthFrames)-1]
+	if call, ok := in.(*ast.FuncCallExpr); ok && (call.Schema.L != "" || !expression.IsFunctionSafeToReuse(call.FnName.L)) {
+		frame.hasUnreusableFunction = true
+	}
 
 	depth := frame.maxChildDepth
 	if _, ok := in.(ast.ExprNode); ok {
@@ -491,7 +498,7 @@ func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 	if depth > maxOnDuplicateExprReuseKeyDepth+1 {
 		depth = maxOnDuplicateExprReuseKeyDepth + 1
 	}
-	if depth <= maxOnDuplicateExprReuseKeyDepth && isOnDuplicateFunctionLikeExprNode(in) {
+	if !frame.hasUnreusableFunction && depth <= maxOnDuplicateExprReuseKeyDepth && isOnDuplicateFunctionLikeExprNode(in) {
 		p.memo.keyableNodes[in] = struct{}{}
 	}
 	if len(p.memo.depthFrames) > 0 {
@@ -499,6 +506,7 @@ func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 		if depth > parentFrame.maxChildDepth {
 			parentFrame.maxChildDepth = depth
 		}
+		parentFrame.hasUnreusableFunction = parentFrame.hasUnreusableFunction || frame.hasUnreusableFunction
 	}
 	return in, true
 }
@@ -533,24 +541,11 @@ func (m *onDuplicateExprMemo) buildKey(node ast.Node) (string, bool) {
 		}
 	}
 	const unsafeFlags = ast.FlagHasSubquery | ast.FlagHasAggregateFunc | ast.FlagHasWindowFunc |
-		ast.FlagHasVariable | ast.FlagHasParamMarker
+		ast.FlagHasVariable | ast.FlagHasParamMarker | ast.FlagHasDefault
 	if exprNode.GetFlag()&unsafeFlags != 0 {
 		return "", false
 	}
-	m.restoreBuf.Reset()
-	const restoreFlags = format.DefaultRestoreFlags
-	if m.restoreCtx == nil {
-		m.restoreCtx = format.NewRestoreCtx(restoreFlags, &m.restoreBuf)
-	} else {
-		m.restoreCtx.Flags = restoreFlags
-		m.restoreCtx.In = &m.restoreBuf
-		m.restoreCtx.DefaultDB = ""
-		m.restoreCtx.CTERestorer = format.CTERestorer{}
-	}
-	if err := node.Restore(m.restoreCtx); err != nil {
-		return "", false
-	}
-	return m.restoreBuf.String(), true
+	return m.keyBuilder.build(node)
 }
 
 func (er *expressionRewriter) ctxStackLen() int {
@@ -706,7 +701,8 @@ func (er *expressionRewriter) Enter(inNode ast.Node) bool {
 	er.astNodeStack = append(er.astNodeStack, inNode)
 	if er.onDuplicateMemo != nil {
 		frame := onDuplicateMemoFrame{stackLen: er.ctxStackLen()}
-		if _, ok := inNode.(*ast.SetCollationExpr); ok {
+		switch node := inNode.(type) {
+		case *ast.SetCollationExpr:
 			// SetCollationExpr is produced by expressions like `expr COLLATE utf8mb4_bin`.
 			// Its Leave mutates or wraps the rewritten child expression with explicit collation and
 			// coercibility. If assignments such as `(if(...) COLLATE utf8mb4_bin)` and
@@ -714,6 +710,13 @@ func (er *expressionRewriter) Enter(inNode ast.Node) bool {
 			// assignment could overwrite the other's FieldType collation. Disable memo for the
 			// whole COLLATE subtree so those side effects stay local to each assignment.
 			frame.disableMemo = true
+		case *ast.FuncCallExpr:
+			// Children must be rewritten with this scope's folding rules.
+			_, frame.disableMemo = expression.DisableFoldFunctions[node.FnName.L]
+		case *ast.CaseExpr:
+			_, frame.disableMemo = expression.DisableFoldFunctions[ast.Case]
+		}
+		if frame.disableMemo {
 			er.onDuplicateMemoDisableDepth++
 		}
 		if er.onDuplicateMemoDisableDepth == 0 {
@@ -2108,6 +2111,7 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 	if hasOnDupFrame && onDupFrame.valid && er.ctxStackLen() == onDupFrame.stackLen+1 {
 		expr := er.ctxStack[len(er.ctxStack)-1]
 		if !expression.IsMutableEffectsExpr(expr) {
+			er.onDuplicateMemo.shared.Mark(expr)
 			er.onDuplicateMemo.cache[onDupFrame.key] = expr
 		}
 	}

@@ -32,6 +32,7 @@ go_library(
         "memtable_predicate_extractor.go",
         "mview_refresh_builder.go",
         "mview_refresh_lookup.go",
+        "on_duplicate_expr_key.go",
         "optimizer.go",
         "pb_to_plan.go",
         "plan.go",

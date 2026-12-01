@@ -259,6 +259,9 @@ func (ctx *EvalContext) CtxID() uint64 {
 	return ctx.id
 }
 
+// MayHaveSharedExpressions returns false for the base static context.
+func (ctx *EvalContext) MayHaveSharedExpressions() bool { return false }
+
 // SQLMode returns the sql mode
 func (ctx *EvalContext) SQLMode() mysql.SQLMode {
 	return ctx.sqlMode

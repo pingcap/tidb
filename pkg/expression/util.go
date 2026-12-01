@@ -1407,20 +1407,23 @@ func (pc *ParamMarkerInPrepareChecker) Leave(ast.Node) (proceed bool) {
 	return true
 }
 
-// DisableParseJSONFlag4Expr disables ParseToJSONFlag for `expr` except Column.
+// DisableParseJSONFlag4Expr disables ParseToJSONFlag for `expr` except Column,
+// returning an isolated expression when the input may be shared.
 // We should not *PARSE* a string as JSON under some scenarios. ParseToJSONFlag
 // is 0 for JSON column yet(as well as JSON correlated column), so we can skip
 // it. Moreover, Column.RetType refers to the infoschema, if we modify it, data
 // race may happen if another goroutine read from the infoschema at the same
 // time.
-func DisableParseJSONFlag4Expr(ctx EvalContext, expr Expression) {
+func DisableParseJSONFlag4Expr(ctx EvalContext, expr Expression) Expression {
 	if _, isColumn := expr.(*Column); isColumn {
-		return
+		return expr
 	}
 	if _, isCorCol := expr.(*CorrelatedColumn); isCorCol {
-		return
+		return expr
 	}
+	expr = cloneIfShared(ctx, expr)
 	expr.GetType(ctx).SetFlag(expr.GetType(ctx).GetFlag() & ^mysql.ParseToJSONFlag)
+	return expr
 }
 
 // ConstructPositionExpr constructs PositionExpr with the given ParamMarkerExpr.

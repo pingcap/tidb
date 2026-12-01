@@ -361,6 +361,8 @@ func TestPreparedPlanCachePlanSelectionRegressions(t *testing.T) {
 	runPreparedPlanCacheLeftJoinRangeScan(t, tk)
 	runPreparedPlanCacheInlJoinRangeScan(t, tk)
 	runPreparedPlanCachePointGetSafety(t, tk)
+
+	t.Run("OnDuplicateUpdateExpressionReuseKey", testPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse)
 }
 
 func TestPreparedPlanCacheWarningRegressions(t *testing.T) {
@@ -2669,7 +2671,7 @@ func testNonPreparedCoalesceNested(t *testing.T) {
 	}
 }
 
-func TestPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse(t *testing.T) {
+func testPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse(t *testing.T) {
 	ctx := coretestsdk.MockContext()
 	sql := `insert into t values (?, ?, ?) on duplicate key update
 		c2 = if(values(c2) > c2 and values(c3) > 0, values(c2), c2),
@@ -2698,4 +2700,19 @@ func TestPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse(t *testing.T) {
 	keyWithoutReuse := buildKey(false)
 	require.NotEqual(t, keyWithReuse, keyWithoutReuse)
 	require.Equal(t, keyWithReuse, buildKey(true))
+
+	for _, sql := range []string{
+		"select * from t where c1 = ?",
+		"update t set c2 = ? where c1 = ?",
+		"delete from t where c1 = ?",
+		"insert into t values (?, ?, ?)",
+		"insert into t select * from s where c1 = ?",
+		"replace into t values (?, ?, ?)",
+	} {
+		stmtNode, err := parser.New().ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		stmt.PreparedAst.Stmt = stmtNode
+		stmt.StmtText = sql
+		require.Equal(t, buildKey(true), buildKey(false), sql)
+	}
 }

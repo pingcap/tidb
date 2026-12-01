@@ -1865,6 +1865,7 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	if arg0IsCon && arg0IsInt && arg1Type.GetType() == mysql.TypeYear && !arg0.Value.IsNull() {
 		adjusted, failed := types.AdjustYear(arg0.Value.GetInt64(), false)
 		if failed == nil {
+			arg0 = cloneIfShared(ctx.GetEvalCtx(), arg0).(*Constant)
 			arg0.Value.SetInt64(adjusted)
 			finalArg0 = arg0
 		}
@@ -1873,6 +1874,7 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	if arg1IsCon && arg1IsInt && arg0Type.GetType() == mysql.TypeYear && !arg1.Value.IsNull() {
 		adjusted, failed := types.AdjustYear(arg1.Value.GetInt64(), false)
 		if failed == nil {
+			arg1 = cloneIfShared(ctx.GetEvalCtx(), arg1).(*Constant)
 			arg1.Value.SetInt64(adjusted)
 			finalArg1 = arg1
 		}
@@ -2007,7 +2009,7 @@ func (c *compareFunctionClass) generateCmpSigs(ctx BuildContext, args []Expressi
 	if tp == types.ETJson {
 		// In compare, if we cast string to JSON, we shouldn't parse it.
 		for i := range args {
-			DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+			args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 		}
 	}
 	bf.tp.SetFlen(1)
