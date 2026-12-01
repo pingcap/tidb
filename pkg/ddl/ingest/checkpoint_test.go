@@ -201,7 +201,7 @@ func TestCheckpointManagerResumeReorg(t *testing.T) {
 	require.True(t, mgr.IsKeyProcessed([]byte{'1', '9'}))
 	require.False(t, mgr.IsKeyProcessed([]byte{'2', '9'}))
 	localCnt, globalNextKey := mgr.TotalKeyCount(), mgr.NextStartKey()
-	require.Equal(t, 0, localCnt)
+	require.Equal(t, 200, localCnt)
 	require.EqualValues(t, []byte{'1', '9'}, globalNextKey)
 	require.EqualValues(t, 123456, mgr.GetImportTS())
 
@@ -221,7 +221,7 @@ func TestCheckpointManagerResumeReorg(t *testing.T) {
 	cpJSON, err := json.Marshal(reorgMeta.Checkpoint)
 	require.NoError(t, err)
 	distMgr, err := ingest.NewCheckpointManagerForDistTask(
-		ctx, 1, 1, tmpFolder, nil,
+		ctx, 1, 1, tmpFolder, &mockGetTSClient{pts: 20, lts: 0},
 		func(context.Context, int64, any) error { return nil },
 		func(context.Context, int64) (string, error) { return string(cpJSON), nil },
 	)
@@ -229,7 +229,14 @@ func TestCheckpointManagerResumeReorg(t *testing.T) {
 	defer distMgr.Close()
 	require.True(t, distMgr.IsKeyProcessed([]byte{'1', '9'}))
 	require.False(t, distMgr.IsKeyProcessed([]byte{'2', '9'}))
-	require.Equal(t, 0, distMgr.TotalKeyCount())
+	require.Equal(t, 200, distMgr.TotalKeyCount())
 	require.EqualValues(t, []byte{'1', '9'}, distMgr.NextStartKey())
 	require.EqualValues(t, 123456, distMgr.GetImportTS())
+
+	// Quota-triggered import before task 0 finishes retains the imported baseline without failing.
+	distMgr.AddChunk(0, []byte{'3', '9'})
+	distMgr.UpdateChunk(0, 10, false)
+	require.NoError(t, distMgr.AdvanceWatermark(true))
+	require.EqualValues(t, []byte{'1', '9'}, distMgr.NextStartKey())
+	require.Equal(t, 200, distMgr.TotalKeyCount())
 }

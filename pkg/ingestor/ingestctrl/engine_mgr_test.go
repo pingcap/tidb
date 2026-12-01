@@ -135,6 +135,7 @@ func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
 	t.Cleanup(pool.Destroy)
 	em, err := newEngineManager(backendConfig, storeHelper, log.Wrap(zap.New(observedCore)), pool)
 	require.NoError(t, err)
+	defer em.close()
 
 	ctx := context.Background()
 	engineID := uuid.New()
@@ -178,30 +179,30 @@ func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
 	require.Empty(t, em.engineFileSizes())
 
 	// If an engine entry already exists in em.engines (loaded == true) and reopen fails,
-	// openEngine clears engine.db before unlocking so db is closed once and retry succeeds.
+	// openEngine clears engine.db before unlocking so db is closed once, flush/cleanup
+	// return errorEngineClosed instead of dereferencing nil db, and retry succeeds.
 	loadedID := uuid.New()
-	existing := &Engine{
-		UUID:         loadedID,
-		sstDir:       engineSSTDir(backendConfig.LocalStoreDir, loadedID),
-		sstMetasChan: make(chan metaOrFlush, 64),
-		ctx:          ctx,
-		cancel:       func() {},
-		logger:       log.L(),
-	}
-	em.engines.Store(loadedID, existing)
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID))
+	existingVal, ok := em.engines.Load(loadedID)
+	require.True(t, ok)
+	existing := existingVal.(*Engine)
+	require.NoError(t, existing.Close())
+
 	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
 	require.ErrorContains(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID), "pd get ts failed")
 	require.Nil(t, existing.getDB())
+	require.ErrorIs(t, em.flushAllEngines(ctx), errorEngineClosed)
 
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(1), int64(0), nil)
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(2), int64(0), nil)
 	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID))
-	require.NotNil(t, existing.getDB())
 	em.cleanupAllLocalEngines(ctx)
 	require.Empty(t, em.engineFileSizes())
 
 	var nilBackend *Backend
 	nilBackend.CleanupAllLocalEngines(ctx)
 	(&Backend{}).CleanupAllLocalEngines(ctx)
-
-	em.close()
 }

@@ -521,6 +521,8 @@ func (s *CheckpointManager) resumeOrInitCheckpoint() error {
 
 		s.importedKeyLowWatermark = cp.GlobalSyncKey
 		s.importedKeyCnt = cp.GlobalKeyCount
+		s.flushedKeyLowWatermark = cp.GlobalSyncKey
+		s.flushedKeyCnt = cp.GlobalKeyCount
 		s.ts = cp.TS
 		folderNotEmpty := false
 		if s.allowLocalResume {
