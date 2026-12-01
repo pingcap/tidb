@@ -187,6 +187,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   successful statement's value answers the next locking read with no read
   RPC; a failed statement's does not. The retry clear has no observable
   beyond one read RPC (mutant survives).
+- Held (2026-12-01): fair locking starts at the first lock of a
+  statement (the provider sets the switch; the driver arms it), not in
+  `OnPessimisticStmtStart` itself: Rust runs that hook before the executor
+  build that activates the transaction, while Go runs it after (so Go's
+  `p.txn != nil` always holds there). Equivalent; moving the hook after the
+  build is part of the adapter's restructure.
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
@@ -410,6 +416,28 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   client `Cancellation` derives from it, retiring `mpp_backoff`'s external
   wait.
 - [ ] R4 Tests on `tidb_session::testkit`, placed by Go test file.
+- [ ] R5-1 (recon 2026-12-01) `pkg/sessiontxn/isolation`'s seven
+  failpoints come with Go's TSO-count tests
+  (`pkg/sessiontxn/txn_rc_tso_optimize_test.go`,
+  `TestRcTSOCmdCount*`), a precise differential of when the providers
+  request timestamps. Go counts `requestTsoFromPD` in `newOracleFuture`
+  (the request is sent when the future is made): `prepareTxn` (the start
+  ts), RR `getForUpdateTs`, RC `getOracleFuture` (made by
+  `prepareStmtTS`, which the warm-up runs: `AdviseWarmup` from the
+  planner's `AdviseTxnWarmup` and from
+  `AdviseOptimizeWithPlanAndThenWarmUp`, after the advice may already have
+  set the constant future); `RequestTsoFromPD` counts `updateForUpdateTS`
+  (`CurrentVersion`, not a future). Rust requests lazily (the deferred
+  snapshot's source asks at its first read), so its count differs where a
+  statement prepares but does not use a timestamp. Steps: (a) Go
+  `sessiontxn/failpoint.go`'s counters as session state (`TsoCounters`, Go
+  keeps them in `sctx` values) reached through `TxnContext`; (b)
+  `TxnContext::new_oracle_future` starts the request when made
+  (`get_timestamp_async`) and the RC provider's `prepareStmtTS` makes it at
+  warm-up, as Go; (c) the four failpoint sites plus
+  `CallOnStmtRetry`, `injectTSOWaitDelay`,
+  `injectOptimisticTxnRetryable`; (d) port the four `TestRcTSOCmdCount*`
+  tests and fix what they show.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
