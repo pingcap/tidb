@@ -745,7 +745,7 @@ func (b *builtinInet6AtonSig) evalString(ctx EvalContext, row chunk.Row) (string
 	ip := net.ParseIP(val)
 	if ip == nil {
 		ec := errCtx(ctx)
-		err = ec.HandleError(errWrongValueForType.FastGenByArgs("string", val, "inet6_aton"))
+		err = ec.HandleError(errWrongValueForType.FastGenByArgs("string", types.HackedStr(val), "inet6_aton"))
 		return "", true, err
 	}
 

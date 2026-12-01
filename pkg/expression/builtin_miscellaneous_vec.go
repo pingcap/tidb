@@ -591,7 +591,7 @@ func (b *builtinInet6AtonSig) vecEvalString(ctx EvalContext, input *chunk.Chunk,
 		ip := net.ParseIP(val)
 		if ip == nil {
 			ec := errCtx(ctx)
-			if err := ec.HandleError(errWrongValueForType.FastGenByArgs("string", val, "inet6_aton")); err != nil {
+			if err := ec.HandleError(errWrongValueForType.FastGenByArgs("string", types.HackedStr(val), "inet6_aton")); err != nil {
 				return err
 			}
 			result.AppendNull()
