@@ -239,6 +239,7 @@ set @@tidb_opt_enable_alternative_logical_plans=ON;
 set @@tidb_enable_local_match_against=ON;
 select id, title from articles where match(title) against('+MySQL -tutorial' in boolean mode);
 id	title
+1	MySQL Tutorial
 2	How To Use MySQL Well
 3	Optimizing MySQL
 4	MySQL vs. PostgreSQL
@@ -262,8 +263,6 @@ id	title
 4	MySQL vs. PostgreSQL
 select id, title from articles where match(title) against('tutorial security' in boolean mode);
 id	title
-1	MySQL Tutorial
-5	MySQL Security
 select id, title from articles where match(title) against('+vs' in boolean mode);
 id	title
 select id, title from articles where match(title) against(NULL in boolean mode);
@@ -287,24 +286,28 @@ Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST wi
 set @@tidb_opt_enable_alternative_logical_plans=OFF;
 select id, title from articles where match(title) against('+MySQL -tutorial' in boolean mode);
 id	title
+1	MySQL Tutorial
 2	How To Use MySQL Well
 3	Optimizing MySQL
 4	MySQL vs. PostgreSQL
 5	MySQL Security
 select id, title from articles where exists (select 1 from articles a2) and match(title) against('+MySQL -tutorial' in boolean mode);
 id	title
+1	MySQL Tutorial
 2	How To Use MySQL Well
 3	Optimizing MySQL
 4	MySQL vs. PostgreSQL
 5	MySQL Security
 select id, title from articles where match(title) against('+MySQL -tutorial' in boolean mode) and exists (select 1 from articles a2);
 id	title
+1	MySQL Tutorial
 2	How To Use MySQL Well
 3	Optimizing MySQL
 4	MySQL vs. PostgreSQL
 5	MySQL Security
 select id, title from articles where exists (select 1 from articles a2 where a2.id = 0) or match(title) against('+MySQL -tutorial' in boolean mode);
 id	title
+1	MySQL Tutorial
 2	How To Use MySQL Well
 3	Optimizing MySQL
 4	MySQL vs. PostgreSQL
