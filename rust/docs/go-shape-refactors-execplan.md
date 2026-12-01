@@ -464,6 +464,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   pass with Go's exact counts (495; all eleven Extra sections).
   Open (e): EXECUTE looks up the plan cache before the provider's
   `OnStmtStart` publishes the advisor, so a miss's warm-up is lost
+  (`cluster_session_node::execute_prepared`: a query starts its provider
+  before the lookup, a write only after; a deferred "pending warm-up" flag
+  run at the advisor's publication did not reach the prepared INSERT's
+  miss -- the write's provider start must move before the lookup, as Go's
+  `ExecuteStmt` orders it)
   (`TestRcTSOCmdCountForPrepareExecuteNormal` 397 vs 398, ignored;
   `...PrepareExecuteExtra` not yet ported, same cause). Not isolated by a
   test: `stmtUseStartTS` (mutant survives; the ported tests run explicit
