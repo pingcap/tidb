@@ -474,10 +474,6 @@ func checkStorageClassPartitionScope(tbInfo *model.TableInfo, partitions []model
 				return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'less_than' only supports single-column RANGE partitions")
 			}
 		}
-		// Parse the value even if no partition reaches this rule, such as when names_in names every partition.
-		if err := checkStorageClassLessThanValue(tbInfo, *def.LessThan); err != nil {
-			return err
-		}
 	}
 	if len(def.ValuesIn) > 0 {
 		if tbInfo.Partition.Type != ast.PartitionTypeList {
@@ -489,6 +485,38 @@ func checkStorageClassPartitionScope(tbInfo *model.TableInfo, partitions []model
 					return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'values_in' only supports single-column LIST partitions")
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// checkStorageClassLessThanValues rejects a new rule whose 'less_than' value
+// cannot be compared with the RANGE partition key of tbInfo, even if no
+// partition reaches the rule, such as when names_in names every partition. Only
+// new CREATE/ALTER requests are checked: a stored rule keeps being evaluated
+// only as far as partitions reach it, so partition DDL on a table an older
+// version accepted does not start failing.
+func checkStorageClassLessThanValues(engineAttribute string, tbInfo *model.TableInfo) error {
+	if engineAttribute == "" || tbInfo == nil || tbInfo.Partition == nil || tbInfo.Partition.Type != ast.PartitionTypeRange {
+		return nil
+	}
+	attr, err := model.ParseEngineAttributeFromString(engineAttribute)
+	if err != nil {
+		return dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
+	}
+	if attr.StorageClass == nil {
+		return nil
+	}
+	settings, err := BuildStorageClassSettingsFromJSON(attr.StorageClass)
+	if err != nil {
+		return err
+	}
+	for _, def := range settings.Defs {
+		if def.LessThan == nil {
+			continue
+		}
+		if err := checkStorageClassLessThanValue(tbInfo, *def.LessThan); err != nil {
+			return err
 		}
 	}
 	return nil

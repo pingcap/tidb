@@ -345,16 +345,23 @@ partition p0 values in (1, 2), partition p1 values in (3, 4))`)
 		&model.StorageClassDef{Tier: ia, ValuesIn: []string{"2", "4"}},
 		&model.StorageClassDef{Tier: std, NamesIn: []string{"p0"}}))
 
-	// An invalid less_than is rejected even when no partition reaches its rule.
+	// A new rule with an invalid less_than is rejected even when no partition
+	// reaches it, but a stored one does not fail partition maintenance, such as
+	// ADD PARTITION on a table an older version accepted.
 	invalid := "abc"
+	maxValue := "MAXVALUE"
 	oneRange := buildStorageClassTableInfo(t, ctx, `create table t (id int) partition by range (id) (partition p0 values less than (100))`)
-	err := BuildStorageClassForPartitions(oneRange.Partition.Definitions, oneRange, &model.StorageClassSettings{Defs: []*model.StorageClassDef{
-		{Tier: ia, LessThan: &invalid}, {Tier: std, NamesIn: []string{"p0"}}}})
-	require.ErrorContains(t, err, "invalid 'less_than' value")
+	require.Equal(t, map[string]string{"p0": std}, tiers(oneRange,
+		&model.StorageClassDef{Tier: std, LessThan: &maxValue}, &model.StorageClassDef{Tier: ia, LessThan: &invalid}))
+	require.ErrorContains(t, checkStorageClassLessThanValues(
+		`{"storage_class": [{"tier": "STANDARD", "less_than": "MAXVALUE"}, {"tier": "IA", "less_than": "abc"}]}`, oneRange),
+		"invalid 'less_than' value")
 	dateTable := buildStorageClassTableInfo(t, ctx, `create table t (d date) partition by range columns (d) (partition p0 values less than ('2020-01-01'))`)
-	err = BuildStorageClassForPartitions(dateTable.Partition.Definitions, dateTable, &model.StorageClassSettings{Defs: []*model.StorageClassDef{
-		{Tier: std, NamesIn: []string{"p0"}}, {Tier: ia, LessThan: &invalid}}})
-	require.ErrorContains(t, err, "invalid 'less_than' value")
+	require.Equal(t, map[string]string{"p0": std}, tiers(dateTable,
+		&model.StorageClassDef{Tier: std, NamesIn: []string{"p0"}}, &model.StorageClassDef{Tier: ia, LessThan: &invalid}))
+	require.ErrorContains(t, checkStorageClassLessThanValues(
+		`{"storage_class": [{"tier": "STANDARD", "names_in": ["p0"]}, {"tier": "IA", "less_than": "abc"}]}`, dateTable),
+		"invalid 'less_than' value")
 	// DEFAULT is a plain string on a string RANGE COLUMNS key.
 	defaultValue := "DEFAULT"
 	stringTable := buildStorageClassTableInfo(t, ctx, `create table t (c varchar(20)) partition by range columns (c) (
