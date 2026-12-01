@@ -265,6 +265,10 @@ func (hg *Histogram) ConvertTo(tctx types.Context, tp *types.FieldType) (*Histog
 	iter := chunk.NewIterator4Chunk(hg.Bounds)
 	for row := iter.Begin(); row != iter.End(); row = iter.Next() {
 		d := row.GetDatum(0, hg.Tp)
+		if zero, ok := EnumZeroValueFromBlobBound(d, tp); ok {
+			hist.Bounds.AppendDatum(0, &zero)
+			continue
+		}
 		d, err := d.ConvertTo(tctx, tp)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -273,6 +277,33 @@ func (hg *Histogram) ConvertTo(tctx types.Context, tp *types.FieldType) (*Histog
 	}
 	hist.Buckets = hg.Buckets
 	return hist, nil
+}
+
+// EnumZeroValueFromBlobBound handles a histogram bound of an ENUM column that holds the invalid value.
+//
+// An ENUM column can hold the invalid value (index 0) when a value that is not in the list is written
+// in a non-strict SQL mode. Its name is the empty string, so a bound with this value is stored as an
+// empty blob, and an empty string cannot be converted back to ENUM unless it is one of the elements.
+//
+// If `d` is such a bound, it returns the zero value of ENUM and true. Otherwise, it returns false and
+// the caller should convert `d` in the normal way.
+func EnumZeroValueFromBlobBound(d types.Datum, tp *types.FieldType) (types.Datum, bool) {
+	if tp.GetType() != mysql.TypeEnum {
+		return types.Datum{}, false
+	}
+	if k := d.Kind(); k != types.KindString && k != types.KindBytes {
+		return types.Datum{}, false
+	}
+	if len(d.GetBytes()) != 0 {
+		return types.Datum{}, false
+	}
+	// The empty string can also be a valid element of the ENUM. Keep the normal conversion in this case.
+	if _, err := types.ParseEnumName(tp.GetElems(), "", tp.GetCollate()); err == nil {
+		return types.Datum{}, false
+	}
+	var zero types.Datum
+	zero.SetMysqlEnum(types.Enum{}, tp.GetCollate())
+	return zero, true
 }
 
 // Len is the number of buckets in the histogram.
