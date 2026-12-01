@@ -859,7 +859,7 @@ func TestUnsafeImportAndResetTS(t *testing.T) {
 	local.supportMultiIngest = true
 	importClient := newMockImportClient()
 	importClient.store = &metapb.Store{Id: 1}
-	var writtenTS []uint64
+	writtenTS := make([]uint64, 0, 2)
 	var writtenKVs []common.KvPair
 	importClient.marshalFn = func(v any) ([]byte, error) {
 		if writeErr != nil {
@@ -887,8 +887,8 @@ func TestUnsafeImportAndResetTS(t *testing.T) {
 	engineVal, ok := local.engineMgr.engines.Load(engineID)
 	require.True(t, ok)
 	engine := engineVal.(*Engine)
-	var expectedTS []uint64
-	var expectedKVs []common.KvPair
+	expectedTS := make([]uint64, 0, 2)
+	expectedKVs := make([]common.KvPair, 0, 2)
 	for generation := range 2 {
 		pair := common.KvPair{Key: []byte{byte('a' + generation)}, Val: []byte("value")}
 		writer, err := local.LocalWriter(ctx, &backend.LocalWriterConfig{}, engineID)
