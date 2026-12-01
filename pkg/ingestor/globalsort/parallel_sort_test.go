@@ -254,82 +254,107 @@ func BenchmarkParallelSort(b *testing.B) {
 }
 
 func benchmarkParallelSort(b *testing.B, size int) {
+	for _, kvSize := range []struct{ key, value int }{
+		{8, 8}, {16, 8}, {32, 8}, {64, 8}, {128, 8}, {256, 8}, {1024, 8},
+		{64, 64}, {64, 256}, {64, 1024},
+	} {
+		for _, pattern := range []string{"random", "sorted-runs", "equal", "low-cardinality"} {
+			prefixes := []string{"shared"}
+			if pattern == "random" || pattern == "sorted-runs" {
+				prefixes = append(prefixes, "none")
+			}
+			for _, prefix := range prefixes {
+				name := fmt.Sprintf("%s/key=%d/value=%d/prefix=%s", pattern, kvSize.key, kvSize.value, prefix)
+				b.Run(name, func(b *testing.B) {
+					// Allocate only selected fixtures, especially for large keys and values.
+					benchmarkParallelSortCase(b, size, kvSize.key, kvSize.value, pattern, prefix)
+				})
+			}
+		}
+	}
+}
+
+func benchmarkParallelSortCase(b *testing.B, size, keySize, valueSize int, pattern, prefix string) {
 	type kv struct {
 		key   []byte
 		value []byte
 	}
 	compare := func(a, b kv) int { return bytes.Compare(a.key, b.key) }
-	for _, keySize := range []int{16, 256} {
-		keys := make([]byte, size*keySize)
-		values := make([]byte, size*8)
-		original := make([]kv, size)
-		random := rand.New(rand.NewPCG(1, 2))
-		for i := range original {
-			key := keys[i*keySize : (i+1)*keySize]
-			binary.BigEndian.PutUint64(key[keySize-8:], random.Uint64())
-			value := values[i*8 : (i+1)*8]
-			binary.BigEndian.PutUint64(value, uint64(i))
-			original[i] = kv{key: key, value: value}
+	keys := make([]byte, size*keySize)
+	values := make([]byte, size*valueSize)
+	input := make([]kv, size)
+	random := rand.New(rand.NewPCG(1, 2))
+	for i := range input {
+		key := keys[i*keySize : (i+1)*keySize]
+		start := 0
+		if prefix == "shared" {
+			// Compare the full shared prefix before reaching the random suffix.
+			start = keySize - 8
 		}
-		for _, pattern := range []string{"random", "sorted-runs", "equal", "low-cardinality"} {
-			input := slices.Clone(original)
-			switch pattern {
-			case "sorted-runs":
-				for start := 0; start < size; start += size / 32 {
-					slices.SortFunc(input[start:start+size/32], compare)
-				}
-			case "equal", "low-cardinality":
-				// Use distinct buffers so equal-key comparisons still read the bytes.
-				duplicateKeys := make([]byte, size*keySize)
-				for i := range input {
-					key := duplicateKeys[i*keySize : (i+1)*keySize]
-					keyIndex := 0
-					if pattern == "low-cardinality" {
-						keyIndex = random.IntN(8)
-					}
-					copy(key, original[keyIndex].key)
-					input[i].key = key
-				}
-			}
-			for _, concurrency := range []int{1, 2, 8} {
-				name := fmt.Sprintf("%s/key=%d/concurrency=%d", pattern, keySize, concurrency)
-				b.Run(name+"/parallelSort", func(b *testing.B) {
-					data := make([]kv, size)
-					b.ReportAllocs()
-					b.SetBytes(int64(size * keySize))
-					b.ResetTimer()
-					for range b.N {
-						b.StopTimer()
-						copy(data, input)
-						b.StartTimer()
-						parallelSort(data, func(a, b *kv) int { return bytes.Compare(a.key, b.key) }, concurrency)
-					}
-				})
-				b.Run(name+"/sorty", func(b *testing.B) {
-					originalMaxGor := sorty.MaxGor
-					sorty.MaxGor = uint64(concurrency)
-					b.Cleanup(func() { sorty.MaxGor = originalMaxGor })
-					data := make([]kv, size)
-					lessSwap := func(i, k, r, s int) bool {
-						if bytes.Compare(data[i].key, data[k].key) < 0 {
-							if r != s {
-								data[r], data[s] = data[s], data[r]
-							}
-							return true
-						}
-						return false
-					}
-					b.ReportAllocs()
-					b.SetBytes(int64(size * keySize))
-					b.ResetTimer()
-					for range b.N {
-						b.StopTimer()
-						copy(data, input)
-						b.StartTimer()
-						sorty.Sort(len(data), lessSwap)
-					}
-				})
-			}
+		for offset := start; offset < keySize; offset += 8 {
+			binary.BigEndian.PutUint64(key[offset:], random.Uint64())
 		}
+		value := values[i*valueSize : (i+1)*valueSize]
+		binary.BigEndian.PutUint64(value, uint64(i))
+		input[i] = kv{key: key, value: value}
+	}
+	switch pattern {
+	case "sorted-runs":
+		for start := 0; start < size; start += size / 32 {
+			slices.SortFunc(input[start:start+size/32], compare)
+		}
+	case "equal", "low-cardinality":
+		// Use distinct buffers so equal-key comparisons still read the bytes.
+		sampleKeys := slices.Clone(keys[:8*keySize])
+		for i := range input {
+			keyIndex := 0
+			if pattern == "low-cardinality" {
+				keyIndex = random.IntN(8)
+			}
+			copy(input[i].key, sampleKeys[keyIndex*keySize:(keyIndex+1)*keySize])
+		}
+	}
+	for _, concurrency := range []int{1, 2, 4, 8} {
+		name := fmt.Sprintf("concurrency=%d", concurrency)
+		b.Run(name+"/parallelSort", func(b *testing.B) {
+			data := make([]kv, size)
+			b.ReportAllocs()
+			b.SetBytes(int64(size * (keySize + valueSize)))
+			b.ResetTimer()
+			for range b.N {
+				b.StopTimer()
+				copy(data, input)
+				b.StartTimer()
+				parallelSort(data, func(a, b *kv) int { return bytes.Compare(a.key, b.key) }, concurrency)
+			}
+			b.StopTimer()
+			require.True(b, slices.IsSortedFunc(data, compare))
+		})
+		b.Run(name+"/sorty", func(b *testing.B) {
+			originalMaxGor := sorty.MaxGor
+			sorty.MaxGor = uint64(concurrency)
+			b.Cleanup(func() { sorty.MaxGor = originalMaxGor })
+			data := make([]kv, size)
+			lessSwap := func(i, k, r, s int) bool {
+				if bytes.Compare(data[i].key, data[k].key) < 0 {
+					if r != s {
+						data[r], data[s] = data[s], data[r]
+					}
+					return true
+				}
+				return false
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(size * (keySize + valueSize)))
+			b.ResetTimer()
+			for range b.N {
+				b.StopTimer()
+				copy(data, input)
+				b.StartTimer()
+				sorty.Sort(len(data), lessSwap)
+			}
+			b.StopTimer()
+			require.True(b, slices.IsSortedFunc(data, compare))
+		})
 	}
 }
