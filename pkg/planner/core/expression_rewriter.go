@@ -2883,10 +2883,22 @@ func (er *expressionRewriter) matchAgainstToExpression(v *ast.MatchAgainst) {
 //
 // The analyzer configuration is frozen into the plan. It is resolved from
 // session variables with the STANDARD parser, which matches MySQL's default
-// for a FULLTEXT index declared without WITH PARSER.
+// for a FULLTEXT index declared without WITH PARSER, and compares words under
+// the MATCH column's collation.
 func (er *expressionRewriter) matchAgainstToLocalBuiltin(v *ast.MatchAgainst, numCols, stackLen int) {
 	against := er.ctxStack[stackLen-1]
 	cols := er.ctxStack[stackLen-numCols-1 : stackLen-1]
+
+	// Words are equal when the MATCH column's collation says so, as in
+	// InnoDB. One MATCH compares with one collation, so its columns must
+	// share it; otherwise the order they are listed in would change the result.
+	columnCollation := cols[0].GetType(er.sctx.GetEvalCtx()).GetCollate()
+	for _, column := range cols[1:] {
+		if column.GetType(er.sctx.GetEvalCtx()).GetCollate() != columnCollation {
+			er.err = expression.ErrNotSupportedYet.GenWithStackByArgs("MATCH ... AGAINST over columns of different collations")
+			return
+		}
+	}
 
 	args := make([]expression.Expression, 0, 1+numCols)
 	args = append(args, against)
@@ -2914,6 +2926,7 @@ func (er *expressionRewriter) matchAgainstToLocalBuiltin(v *ast.MatchAgainst, nu
 		er.err = err
 		return
 	}
+	config.Collation = columnCollation
 	// The variables can change before a later execution, and the plan cache
 	// key does not hold them; a cached plan would search with the analyzer,
 	// and the matches-nothing result, of this one.
