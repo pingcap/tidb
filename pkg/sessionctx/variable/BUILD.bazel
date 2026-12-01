@@ -114,10 +114,18 @@ go_test(
     shard_count = 50,
     deps = [
         "//pkg/config",
+<<<<<<< HEAD
         "//pkg/executor",
         "//pkg/kv",
         "//pkg/parser",
         "//pkg/parser/auth",
+=======
+        "//pkg/config/kerneltype",
+        "//pkg/executor/join/joinversion",
+        "//pkg/infoschema/issyncer/mdldef",
+        "//pkg/kv",
+        "//pkg/meta/model",
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "//pkg/planner/core",
@@ -137,7 +145,11 @@ go_test(
         "//pkg/util/timeutil",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_stretchr_testify//require",
+<<<<<<< HEAD
         "@com_github_tikv_client_go_v2//util",
+=======
+        "@com_github_tikv_client_go_v2//oracle",
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
         "@io_opencensus_go//stats/view",
         "@org_uber_go_goleak//:goleak",
     ],
