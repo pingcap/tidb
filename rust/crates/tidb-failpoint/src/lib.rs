@@ -109,7 +109,35 @@ pub fn enable(name: &str, terms: &str) -> Result<(), String> {
         cfg!(feature = "failpoints"),
         "failpoint {name} is enabled in a build without tidb-failpoint/failpoints"
     );
-    fail::cfg(name, terms)
+    fail::cfg(name, &go_panic_terms(terms))
+}
+
+/// Go failpoint `actPanic`: `panic(fmt.Sprintf("failpoint panic: %v", val))`
+/// with a value, `panic("failpoint panic")` without. `fail` panics with the
+/// action's raw argument (or its own text), so each `panic` term is given
+/// Go's message.
+fn go_panic_terms(terms: &str) -> String {
+    terms
+        .split("->")
+        .map(|term| {
+            let action_start = term
+                .char_indices()
+                .find(|&(_, c)| !(c.is_ascii_digit() || c == '.' || c == '%' || c == '*'))
+                .map_or(term.len(), |(index, _)| index);
+            let (prefix, action) = term.split_at(action_start);
+            if action == "panic" {
+                return format!("{prefix}panic(failpoint panic)");
+            }
+            match action.strip_prefix("panic(").and_then(|rest| rest.strip_suffix(')')) {
+                Some(value) => {
+                    let value = go_quoted_string(value).unwrap_or_else(|| value.to_owned());
+                    format!("{prefix}panic(failpoint panic: {value})")
+                }
+                None => term.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("->")
 }
 
 /// The functions `enable_call` registers, by failpoint name.
@@ -260,6 +288,21 @@ mod tests {
         assert_eq!(eval(name).unwrap().int(), -3);
         disable(name);
         assert_eq!(eval(name), None);
+    }
+
+    /// Go `actPanic`: `failpoint panic: <val>`, or `failpoint panic`.
+    #[test]
+    fn panic_terms_panic_with_gos_message() {
+        let name = "github.com/pingcap/tidb/pkg/failpoint/panic";
+        let message = |terms: &str| {
+            let _guard = enable_for_test(name, terms);
+            let payload = std::panic::catch_unwind(|| eval(name)).expect_err("the failpoint panics");
+            payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        };
+        assert_eq!(message("panic(\"x y\")").as_deref(), Some("failpoint panic: x y"));
+        assert_eq!(message("panic").as_deref(), Some("failpoint panic"));
+        assert_eq!(message("1*panic(3)").as_deref(), Some("failpoint panic: 3"));
+        assert_eq!(go_panic_terms("2*return(1)->panic"), "2*return(1)->panic(failpoint panic)");
     }
 
     type Borrowing = dyn Fn(&str, &mut Option<String>) + Send + Sync;

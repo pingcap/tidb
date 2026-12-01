@@ -545,6 +545,9 @@ impl MergeInnerGroup {
 
     fn close(&mut self) {
         self.read_back = Chunk::default();
+        // Go `MergeJoinTable.finish`'s `testMergeJoinRowContainerSpill`
+        // waits for the asynchronous spill; this spill is synchronous.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", |_| {});
         self.rows.close();
     }
 
@@ -808,6 +811,8 @@ fn build_outer_task<C: Columns>(
 ) -> Result<OuterBatch, ExecError> {
     let (init_cap, max_chunk_size) = (outer_child.init_cap(), outer_child.max_chunk_size());
     let mut outer = OuterBatch::new(outer_types, init_cap, max_chunk_size);
+    // Go `outerWorker.buildTask`.
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
     let mut reserved_rows = 0;
     let mut required_rows = match adaptive.as_deref() {
         Some(adaptive) => {
@@ -1152,6 +1157,8 @@ fn index_task_probes<C: Columns>(
                 continue;
             };
             let mut probe: Vec<Datum> = plan.probe_keys.iter().map(|at| hash_key[*at].clone()).collect();
+            // Go `innerWorker.constructLookupContent`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             if row_idx == 0 {
                 if let Some(inner_worker) = &inner_worker {
                     inner_worker.0.consume(tidb_datatype::estimated_mem_usage(&probe, num_rows))?;
@@ -1391,7 +1398,10 @@ fn fetch_index_inner<C: Columns>(
         let done = loop {
             shared.memory.check().map_err(ExecError::from)?;
             let mut chunk = inner.rows.alloc_chunk();
-            source.next(&mut chunk)?;
+            let fetched = source.next(&mut chunk);
+            // Go `innerWorker.fetchInnerResults`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            fetched?;
             if chunk.num_rows() == 0 {
                 drop(chunk);
                 inner.account(&shared.memory)?;
@@ -1916,6 +1926,23 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
     fn hash_build_is_left(&self) -> bool {
         self.hash_build_is_left
             .unwrap_or(self.kind == JoinKind::Right)
+    }
+
+    /// The kill check Go's `join2Chunk` (`join2ChunkForOuterHashJoin` when
+    /// the outer side builds) makes for each probe chunk.
+    fn check_probe_chunk_kill(&self) -> Result<(), ExecError> {
+        self.memory.check().map_err(ExecError::from)?;
+        let name = if self.hash_builds_preserved_side() {
+            "github.com/pingcap/tidb/pkg/executor/join/killedInJoin2ChunkForOuterHashJoin"
+        } else {
+            "github.com/pingcap/tidb/pkg/executor/join/killedInJoin2Chunk"
+        };
+        let mut interrupted = false;
+        tidb_failpoint::inject(name, |value| interrupted = value.bool());
+        if interrupted {
+            return Err(ExecError::from(tidb_exeerrors::ERR_QUERY_INTERRUPTED.fast_gen_by_args(&[])));
+        }
+        Ok(())
     }
 
     fn hash_builds_preserved_side(&self) -> bool {
@@ -2500,6 +2527,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 &self.disk_tracker,
             );
             if self.memory.tmp_storage_on_oom() {
+                // Go `MergeJoinTable.init`'s `testMergeJoinRowContainerSpill`
+                // takes `ActionSpillForTest`, whose only difference is a wait
+                // group for the asynchronous spill; this spill is synchronous,
+                // so the action is the same.
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", |_| {});
                 let action: ArcAction = inner_group.rows.action_spill();
                 self.memory
                     .session_tracker()
@@ -2522,6 +2554,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let tracker = Arc::clone(&self.tracker);
         let memory = self.memory.clone();
         loop {
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             if self
                 .merge_state
                 .as_ref()
@@ -2834,6 +2867,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 return Ok(());
             }
             self.fill_probe_chunk()?;
+            if !self.hash.as_ref().is_some_and(|hash| hash.probe_done) {
+                // Go `ProbeWorkerV1.runJoinWorker`.
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                self.check_probe_chunk_kill()?;
+            }
             self.drain_probe_chunk(req)?;
             if req.num_rows() > 0 {
                 return Ok(());
@@ -3149,6 +3187,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             } else {
                 self.right_exec_mut().next(&mut input)
             };
+            // Go `fetchProbeSideChunks`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            let fetched = fetched.and_then(|()| crate::trigger_intest(2));
             let hash = self
                 .hash
                 .as_mut()
@@ -3167,6 +3208,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             }
             hash.parallel_probe_windows = hash.parallel_probe_windows.saturating_add(1);
             inputs.push(input);
+            // Go `ProbeWorkerV1.runJoinWorker`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            if let Err(error) = self.check_probe_chunk_kill() {
+                failure = Some(error);
+                break;
+            }
         }
         if inputs.is_empty() || failure.is_some() {
             let mut output = output;
@@ -4004,6 +4051,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         // the cancellation that was already registered -- errno 8175, which
         // is exactly what this executor did before spilling existed.
         if self.memory.tmp_storage_on_oom() {
+            // Go `testRowContainerSpill` takes `ActionSpillForTest` and waits
+            // for its asynchronous spill; this spill is synchronous, so the
+            // action is the same.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill", |_| {});
             let action: ArcAction = table.action_spill();
             self.memory
                 .session_tracker()
@@ -4025,12 +4076,44 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         // returned.
         let max_chunk_size = self.meta.max_chunk_size();
         let mut next_chunk_cap = self.meta.init_cap().max(1);
-        loop {
+        let mut injected = Ok(());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
+            if value.bool() {
+                injected = Err(ExecError::internal("issue30289 build return error"));
+            }
+        });
+        injected?;
+        let mut stop = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
+            if value.bool() {
+                if self.memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
+                    let _ = self.tracker.consume(170 * 1024 * 1024);
+                }
+                stop = true;
+            }
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+            if value.bool() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        while !stop {
+            crate::issue59377_intest()?;
+            crate::trigger_intest(2)?;
             let chunk_cap = next_chunk_cap.min(max_chunk_size);
             let mut chunk =
                 self.meta
                     .new_chunk_with_capacity(build.ret_field_types(), chunk_cap, max_chunk_size);
-            build.next(&mut chunk)?;
+            let mut fetched = build.next(&mut chunk);
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+                if value.bool() {
+                    fetched = Err(ExecError::internal("issue51998 build return error"));
+                }
+            });
+            fetched?;
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             let rows = chunk.num_rows();
             if rows == 0 {
                 break;
@@ -4062,27 +4145,29 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                         .map(|result| result.0)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                table
-                    .put_chunk_selected(
-                        chunk,
-                        indexing_keys,
-                        &build_types,
-                        build_is_left,
-                        &selected,
-                        na_mode,
-                    )
-                    .map_err(build_error)?;
+                let put = table.put_chunk_selected(
+                    chunk,
+                    indexing_keys,
+                    &build_types,
+                    build_is_left,
+                    &selected,
+                    na_mode,
+                );
+                // Go `BuildHashTableForList`.
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                put.map_err(build_error)?;
             } else {
-                table
-                    .put_chunk_selected(
-                        chunk,
-                        indexing_keys,
-                        &build_types,
-                        build_is_left,
-                        &[],
-                        na_mode,
-                    )
-                    .map_err(build_error)?;
+                let put = table.put_chunk_selected(
+                    chunk,
+                    indexing_keys,
+                    &build_types,
+                    build_is_left,
+                    &[],
+                    na_mode,
+                );
+                // Go `BuildHashTableForList`.
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                put.map_err(build_error)?;
             }
             self.memory.check().map_err(ExecError::from)?;
         }
@@ -4162,6 +4247,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             self.right_exec_mut()
         };
         let result = probe.next(&mut chunk);
+        // Go `fetchProbeSideChunks` (its first chunk's `issue30289` reset
+        // has nothing to do here: the build finished before this fetch).
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+        let result = result.and_then(|()| crate::trigger_intest(2));
         let selected = if !self.outer_filter.is_empty()
             && self.filter_is_left != self.hash_build_is_left()
         {

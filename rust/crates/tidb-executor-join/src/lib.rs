@@ -1455,9 +1455,12 @@ impl HashJoinV2Exec {
             })
             .collect();
 
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/createTasksPanic");
+
         let mut tasks = Vec::new();
         if is_balanced {
             for (part_idx, &segments_len) in segment_lengths.iter().enumerate() {
+                let _ = trigger_intest(5);
                 tasks.push(BuildTask {
                     partition_idx: part_idx,
                     seg_start_idx: 0,
@@ -1569,4 +1572,38 @@ fn collect_inner_join_candidates(
     }
     joined_chk.set_in_complete_chunk(was_incomplete);
     result
+}
+
+/// Go `issue59377Intest`.
+pub(crate) fn issue59377_intest() -> Result<(), tidb_driver_error::ExecError> {
+    let mut err = Ok(());
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/Issue59377", |_| {
+        err = Err(tidb_driver_error::ExecError::internal("Random failpoint error is triggered"));
+    });
+    err
+}
+
+/// Go `triggerIntest`.
+pub(crate) fn trigger_intest(err_probability: i32) -> Result<(), tidb_driver_error::ExecError> {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/slowWorkers", |value| {
+        if value.bool() {
+            let num = tidb_go_rand::int31n(100_000);
+            if num < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(num as u64));
+            }
+        }
+    });
+
+    let mut err = Ok(());
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/panicOrError", |value| {
+        if value.bool() {
+            let num = tidb_go_rand::int31n(100_000);
+            if num < err_probability / 2 {
+                panic!("Random failpoint panic");
+            } else if num < err_probability {
+                err = Err(tidb_driver_error::ExecError::internal("Random failpoint error is triggered"));
+            }
+        }
+    });
+    err
 }

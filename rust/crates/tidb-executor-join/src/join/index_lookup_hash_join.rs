@@ -238,6 +238,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
 
     /// Go `getResultFromChannel` + `handleResult`.
     fn handle_result(req: &mut Chunk, result: Option<HashJoinResult>) -> Result<(), ExecError> {
+        // Go's `ctx.Done()` branch waits here (`TestIssue49692`) for a
+        // worker's panic error to be recorded before reading it, so the
+        // panic and not the context's cancel is returned. A worker here sends
+        // its error on the result channel itself, so there is no race to wait
+        // out.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/TestIssue49692", |_| {});
         if let Some(result) = result {
             let (mut chk, src) = result?;
             req.swap_columns(&mut chk);
@@ -274,7 +280,8 @@ impl<C: Columns> HashJoinOuterWorker<C> {
             Ok(Err(error)) => error,
             Err(panic) => {
                 self.finished.store(true, Ordering::SeqCst);
-                ExecError::internal(format!("IndexHashJoinOuterWorker panicked: {}", panic_message(&panic)))
+                // Go `finishJoinWorkers`: `fmt.Errorf("%v", r)`.
+                ExecError::internal(panic_message(&panic))
             }
         };
         match result_ch {
@@ -299,8 +306,9 @@ impl<C: Columns> HashJoinOuterWorker<C> {
             if self.finished.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/TestIssue30211");
             // Go's hash join never publishes its parent's required rows.
-            let outer = build_outer_task(
+            let mut outer = build_outer_task(
                 child,
                 &self.shared.outer_types,
                 &self.outer_filter,
@@ -311,7 +319,16 @@ impl<C: Columns> HashJoinOuterWorker<C> {
                 self.max_batch_size,
                 0,
                 None,
-            )?;
+            );
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinOuterWorkerErr", |_| {
+                outer = Err(ExecError::internal("mockIndexHashJoinOuterWorkerErr"));
+            });
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIssue54055_1", |value| {
+                if value.bool() {
+                    outer = Err(ExecError::internal("testIssue54055_1"));
+                }
+            });
+            let outer = outer?;
             if outer.rows.len() == 0 {
                 return Ok(());
             }
@@ -332,6 +349,9 @@ impl<C: Columns> HashJoinOuterWorker<C> {
                 return Ok(());
             }
             if let Some(result_rx) = result_rx {
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIssue20779", |_| {
+                    panic!("testIssue20779");
+                });
                 if task_ch.send(result_rx).is_err() {
                     return Ok(());
                 }
@@ -374,10 +394,8 @@ impl<C: Columns> HashJoinInnerWorker<C> {
             let outcome = catch_unwind(AssertUnwindSafe(|| self.handle_task(task, join_chk)))
                 .unwrap_or_else(|panic| {
                     self.finished.store(true, Ordering::SeqCst);
-                    Err(ExecError::internal(format!(
-                        "IndexHashJoinInnerWorker panicked: {}",
-                        panic_message(&panic)
-                    )))
+                    // Go `finishJoinWorkers`: `fmt.Errorf("%v", r)`.
+                    Err(ExecError::internal(panic_message(&panic)))
                 });
             match outcome {
                 Ok(chk) => join_chk = chk,
@@ -396,9 +414,17 @@ impl<C: Columns> HashJoinInnerWorker<C> {
                 }
             }
         }
+        let mut injected = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinInnerWorkerErr", |_| {
+            injected = Some(ExecError::internal("mockIndexHashJoinInnerWorkerErr"));
+        });
         // Go: an unordered worker's last partial chunk goes to the result
         // channel when its task channel closes.
         if let Some(result_ch) = &self.result_ch {
+            if let Some(error) = injected {
+                let _ = result_ch.send(Err(error));
+                return;
+            }
             if join_chk.num_rows() > 0 {
                 let _ = result_ch.send(Ok((join_chk, self.resource_tx.clone())));
             }
@@ -408,6 +434,12 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     /// Go `indexHashJoinInnerWorker.handleTask`: returns the join chunk the
     /// worker holds afterwards.
     fn handle_task(&mut self, mut task: IndexHashJoinTask, join_chk: Chunk) -> Result<Chunk, ExecError> {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIssue54055_2", |value| {
+            if value.bool() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                panic!("testIssue54055_2");
+            }
+        });
         let lookup_map = self.build_hash_table_for_outer_result(&task.outer)?;
         let ordered = task.result_ch.is_some();
         let source = Arc::clone(&self.source);
@@ -417,15 +449,19 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         // Go `task.outerRowStatus`, kept across the task's inner windows.
         let mut status = FastBytesMap::default();
         let outer = &mut task.outer;
-        handle_lookup(&shared, &source, outer, max_fetch_rows, |outer, inner, done| {
+        let mut looked_up = handle_lookup(&shared, &source, outer, max_fetch_rows, |outer, inner, done| {
             if ordered {
                 return Ok(());
             }
             let chk = join_chk.take().expect("the worker holds a join chunk");
             join_chk = Some(self.do_join_unordered(outer, &lookup_map, inner, done, chk, &mut status)?);
             Ok(())
-        })
-        .and_then(|inner| {
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/IndexHashJoinFetchInnerResultsErr", |_| {
+            looked_up = Err(ExecError::internal("IndexHashJoinFetchInnerResultsErr"));
+        });
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+        looked_up.and_then(|inner| {
             let chk = join_chk.take().expect("the worker holds a join chunk");
             if !ordered {
                 return Ok(chk);
@@ -457,6 +493,8 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     /// Go `buildHashTableForOuterResult`: every outer row passing the outer
     /// filter and carrying no NULL in a `=` key.
     fn build_hash_table_for_outer_result(&self, outer: &OuterBatch) -> Result<OuterLookupMap, ExecError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/IndexHashJoinBuildHashTablePanic");
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
         let started = std::time::Instant::now();
         let mut lookup_map = OuterLookupMap::default();
         for index in 0..outer.len() {
@@ -467,10 +505,11 @@ impl<C: Columns> HashJoinInnerWorker<C> {
             if self.has_null_in_join_key(&self.outer_hash, row) {
                 continue;
             }
-            lookup_map
-                .entry(Self::hash_of(&self.outer_hash, row)?)
-                .or_default()
-                .push(outer.ptrs[index]);
+            let mut hashed = Self::hash_of(&self.outer_hash, row);
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinBuildErr", |_| {
+                hashed = Err(ExecError::internal("mockIndexHashJoinBuildErr"));
+            });
+            lookup_map.entry(hashed?).or_default().push(outer.ptrs[index]);
         }
         if let Some(stats) = &self.shared.stats {
             stats.record_build(started.elapsed());
@@ -564,7 +603,15 @@ impl<C: Columns> HashJoinInnerWorker<C> {
                         cursor += 1;
                     }
                     if chk.is_full() {
-                        chk = self.send(chk, &result_ch)?;
+                        // Go `joinMatchedInnerRow2Chunk`.
+                        result_ch
+                            .send(Ok((chk, self.resource_tx.clone())))
+                            .map_err(|_| ExecError::internal("the index hash join stopped"))?;
+                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/join/joinMatchedInnerRow2Chunk", &mut ());
+                        chk = self
+                            .resource_rx
+                            .recv()
+                            .map_err(|_| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))?;
                     }
                 }
             }
@@ -608,7 +655,11 @@ impl<C: Columns> HashJoinInnerWorker<C> {
             for row_idx in 0..inner.rows.num_rows_of_chunk(chk_idx) {
                 let inner_ptr = RowPtr::new(chk_idx as u32, row_idx as u32);
                 let inner_row = inner.rows.get_row(inner_ptr);
-                for outer_ptr in self.get_matched_outer_rows(inner_row, outer, lookup_map, &none)? {
+                let mut matched = self.get_matched_outer_rows(inner_row, outer, lookup_map, &none);
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/TestIssue31129", |_| {
+                    matched = Err(ExecError::internal("TestIssue31129"));
+                });
+                for outer_ptr in matched? {
                     matched_inner.entry(ptr_key(outer_ptr)).or_default().push(inner_ptr);
                 }
             }

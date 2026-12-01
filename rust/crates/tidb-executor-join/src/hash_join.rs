@@ -1950,6 +1950,8 @@ impl BuildTable {
 
     /// Go `hashRowContainer.Close`.
     pub fn close(&mut self) {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/issue60926");
+
         let _ = self.rows.mem_tracker().consume(-self.bucket_bytes);
         self.bucket_bytes = 0;
         self.buckets = HashBuckets::default();

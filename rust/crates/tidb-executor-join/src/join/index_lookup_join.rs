@@ -407,6 +407,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
                 .map_err(|error| ExecError::internal(format!("index lookup join outer worker: {error}")))?,
         );
         for _ in 0..concurrency {
+            // Go `newInnerWorker`.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/inlNewInnerPanic", |value| {
+                if value.bool() {
+                    panic!("test inlNewInnerPanic");
+                }
+            });
             // Go `newInnerWorker`: each worker's copy of the ranges is
             // charged to the statement for as long as the statement runs.
             self.shared
@@ -488,7 +494,8 @@ impl<C: Columns> OuterWorker<C> {
             Ok(Err(error)) => error,
             Err(panic) => {
                 self.finished.store(true, Ordering::SeqCst);
-                ExecError::internal(format!("outerWorker panicked: {}", panic_message(&panic)))
+                // Go `util.GetRecoverError(r)`.
+                ExecError::internal(panic_message(&panic))
             }
         };
         let (done_tx, done_rx) = sync_channel(1);
@@ -506,6 +513,8 @@ impl<C: Columns> OuterWorker<C> {
             if self.finished.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/TestIssue30211");
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             let parent_required = if self.is_outer_join {
                 self.required_rows.load(Ordering::SeqCst)
             } else {
@@ -553,7 +562,8 @@ fn inner_worker_run<C: Columns>(
         let result = catch_unwind(AssertUnwindSafe(|| handle_task(shared, source, outer, charge)))
             .unwrap_or_else(|panic| {
                 finished.store(true, Ordering::SeqCst);
-                Err(ExecError::internal(format!("innerWorker panicked: {}", panic_message(&panic))))
+                // Go `util.GetRecoverError(r)`.
+                Err(ExecError::internal(panic_message(&panic)))
             });
         let _ = done.send(result);
     }

@@ -551,7 +551,10 @@ impl ProbeFetcher {
                     .chunk
                     .set_required_rows(request.required_rows as isize, self.max_chunk_size);
             }
-            source.next(&mut request.chunk)?;
+            let fetched = source.next(&mut request.chunk);
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            fetched?;
+            crate::trigger_intest(2)?;
             self.memory.check()?;
             if self.is_closed() {
                 Ok(FetchResult::Closed)

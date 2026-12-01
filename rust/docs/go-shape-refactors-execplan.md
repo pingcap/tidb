@@ -529,6 +529,27 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   server cursor) and the serial sort's kill site (Go reaches it only with
   `IsUnparallel`). Not ported yet: Go `TestRandomPanicConsume` (needs the
   `store/copr` and `executor/join` `ConsumeRandomPanic` sites).
+- [x] R5-5 (2026-12-01) `pkg/executor/join`: 30 of 32 failpoints. Hash
+  join V2 (`triggerIntest`/`issue59377Intest` at every Go call site, the
+  fetchers' `ConsumeRandomPanic`/`issue30289`/`issue51998`/`issue42662_1`/
+  `errorFetchBuildSideRowsMockOOMPanic`, the build/probe/createTasks
+  panics, the spill helper's), V1 (`killedInJoin2Chunk*` as the per-probe-
+  chunk kill check, `testRowContainerSpill`, `issue60926`), the index
+  lookup and index hash joins, and the merge join. `tidb-failpoint` now
+  gives a `panic` term Go's message (`failpoint panic: <val>`, Go
+  `actPanic`). The index joins' recovered worker panics carried a
+  `outerWorker panicked: ` (etc.) prefix Go does not have
+  (`GetRecoverError` / `fmt.Errorf("%v", r)`); removed. Sites with nothing
+  to do in Rust (the merge/V1 `ActionSpillForTest` choice: the spill is
+  synchronous; `TestIssue49692`: no context-cancel race) are kept as
+  documented empty injects. Left: `mockIndexMergeJoinOOMPanic`,
+  `testIssue18068` (Go `IndexLookUpMergeJoin`, which has no Rust
+  executor). Tests: Go `TestSplitPartitionPanic`,
+  `TestProcessOneProbeChunkPanic`, `TestCreateTasksPanic`,
+  `TestBuildHashTablePanic`, `TestIssue30289`, `TestIssue51998`,
+  `TestIssue20270`, `TestIssue18572_1/2/3`, `TestIssue31129`,
+  `TestIssue20779`, `TestIssue30211`, `TestIssue59377`,
+  `TestHashJoinRandomFail` (on the existing spill harness).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
