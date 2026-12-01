@@ -335,7 +335,14 @@ impl tidb_pdhelper::ApproximateTableCountProvider
         }
         // Go's concurrent cache releases its lock before invoking PD or
         // restricted SQL, so concurrent misses may load the same key twice.
-        let loaded = match self.transactions.record_region_stats(physical_id) {
+        let mut region_stats = self.transactions.record_region_stats(physical_id);
+        // Go `getApproximateTableCountFromStorage`'s
+        // `calcSampleRateByStorageCount`: PD answers one region of a million
+        // keys.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
+            region_stats = Ok(Some(tidb_pdhelper::RegionCountStats { count: 1, storage_keys: 1_000_000 }));
+        }
+        let loaded = match region_stats {
             Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
             Ok(Some(_)) => {
                 exact_physical_row_count(self.transactions.as_ref(), resource_group, physical_id)

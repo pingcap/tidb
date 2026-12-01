@@ -57,7 +57,7 @@ pub fn create_binding<S: BindingOperatorSession + ?Sized>(
     session: &S,
     bindings: &[Binding],
 ) -> Result<(), DriverError> {
-    for binding in bindings {
+    for (i, binding) in bindings.iter().enumerate() {
         let update_ts = session.now_timestamp(0);
         exec(
             session,
@@ -98,6 +98,11 @@ pub fn create_binding<S: BindingOperatorSession + ?Sized>(
                 digest(&binding.plan_digest),
             ],
         )?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/bindinfo/CreateGlobalBindingNthFail")
+            .is_some_and(|value| value.int() == i as i64)
+        {
+            return Err(plain_error("An injected error"));
+        }
         // Go `execRows(sctx, "show warnings")`: a warning the insert raised
         // fails the operation with its message (`GetString(2)`).
         let warnings = exec_rows(session, "show warnings", &[])?;

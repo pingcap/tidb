@@ -31,24 +31,6 @@ use std::sync::Arc;
 use crate::infoschema_reader::datetime_datum;
 use crate::memtable_reader::go_uptime_string;
 
-/// What Go's `mockClusterLogServerInfo` failpoint replaces.
-#[cfg(any(test, feature = "test-util"))]
-pub mod mock {
-    use std::sync::{Mutex, PoisonError};
-    use tidb_domain::cluster_topology::ClusterServer;
-
-    static CLUSTER_LOG_SERVER_INFO: Mutex<Option<Vec<ClusterServer>>> = Mutex::new(None);
-
-    /// Go `failpoint.Enable("mockClusterLogServerInfo", ...)`: the servers
-    /// `CLUSTER_LOG` asks, in place of the cluster's.
-    pub fn set_cluster_log_server_info(servers: Option<Vec<ClusterServer>>) {
-        *CLUSTER_LOG_SERVER_INFO.lock().unwrap_or_else(PoisonError::into_inner) = servers;
-    }
-
-    pub(super) fn cluster_log_server_info() -> Option<Vec<ClusterServer>> {
-        CLUSTER_LOG_SERVER_INFO.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-}
 
 impl ViewerState {
     /// Go `SQLDigestTextRetriever` over this node and, with `global`, its
@@ -237,13 +219,27 @@ impl ViewerState {
         let Some((client, servers)) = self.cluster_diagnostics_servers(ctx, &matches)? else {
             return Ok(Vec::new());
         };
-        #[cfg(any(test, feature = "test-util"))]
-        let servers = mock::cluster_log_server_info().map_or(servers, |servers| {
-            servers
-                .into_iter()
+        // Go `mockClusterLogServerInfo`: `type,address,statusAddr` triples
+        // (`parseFailpointServerInfo`) in place of the cluster's servers.
+        let servers = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockClusterLogServerInfo")
+            .map(|value| value.string())
+            .filter(|servers| !servers.is_empty())
+        {
+            Some(mocked) => mocked
+                .split(';')
+                .map(|server| {
+                    let parts: Vec<&str> = server.split(',').collect();
+                    tidb_domain::cluster_topology::ClusterServer {
+                        server_type: parts[0].to_owned(),
+                        address: parts[1].to_owned(),
+                        status_address: parts[2].to_owned(),
+                        ..Default::default()
+                    }
+                })
                 .filter(|server| matches(&server.server_type, &server.address))
-                .collect()
-        });
+                .collect(),
+            None => servers,
+        };
         let request = tidb_proto::diagnosticspb::SearchLogRequest {
             start_time: extractor.start_time,
             end_time: extractor.end_time,

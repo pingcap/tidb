@@ -22,7 +22,6 @@ use std::sync::MutexGuard;
 
 use chrono::{DateTime, Datelike as _, Duration, Timelike as _, Utc};
 use tidb_datatype::{CoreTime, Datum, Time, TimeType};
-use tidb_executor::calibrate_resource::mock;
 
 use crate::tests_support::row_text;
 use crate::Session;
@@ -56,7 +55,11 @@ struct CalibrateContext {
     instances: Vec<&'static str>,
     mock_data: HashMap<String, Vec<Vec<Datum>>>,
     _mocks: MutexGuard<'static, ()>,
+    failpoints: Vec<tidb_failpoint::Guard>,
 }
+
+const MOCK_CLUSTER_INFO: &str = "github.com/pingcap/tidb/pkg/infoschema/mockClusterInfo";
+const CALIBRATE_RESOURCE: &str = "github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/";
 
 const METRICS_DATA: &str = "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
 # TYPE process_cpu_seconds_total counter
@@ -86,14 +89,37 @@ impl CalibrateContext {
             ],
             mock_data: HashMap::new(),
             _mocks: mocks,
+            failpoints: Vec::new(),
         };
         context.session.run("SET GLOBAL tidb_enable_resource_control='ON'").unwrap();
-        mock::set_cluster_info(Some(context.instances.join(";")));
-        mock::set_metrics_response(Some(METRICS_DATA.to_owned()));
-        mock::set_gomaxprocs(Some(8));
-        mock::set_metrics_data_filter(true);
+        context.set_cluster_info(true);
+        use base64::Engine as _;
+        let metrics = base64::engine::general_purpose::STANDARD.encode(METRICS_DATA);
+        context.enable(&format!("{CALIBRATE_RESOURCE}mockMetricsResponse"), &format!("return({metrics:?})"));
+        context.set_gomaxprocs(8);
+        context.enable(&format!("{CALIBRATE_RESOURCE}mockMetricsDataFilter"), "return");
+        context.enable("github.com/pingcap/tidb/pkg/executor/mockMetricsTableData", "return");
         context.set_metrics();
         context
+    }
+
+    fn enable(&mut self, name: &str, terms: &str) {
+        self.failpoints.push(tidb_failpoint::enable_for_test(name, terms));
+    }
+
+    /// Go `mockClusterInfo` over the instances, or off.
+    fn set_cluster_info(&mut self, on: bool) {
+        if on {
+            let servers = self.instances.join(";");
+            self.enable(MOCK_CLUSTER_INFO, &format!("return({servers:?})"));
+        } else {
+            tidb_failpoint::disable(MOCK_CLUSTER_INFO);
+        }
+    }
+
+    /// Go `mockGOMAXPROCS`.
+    fn set_gomaxprocs(&mut self, procs: usize) {
+        self.enable(&format!("{CALIBRATE_RESOURCE}mockGOMAXPROCS"), &format!("return({procs})"));
     }
 
     fn set_metrics(&self) {
@@ -114,7 +140,7 @@ impl CalibrateContext {
 
     fn add_tiflash(&mut self) {
         self.instances.push("tiflash,127.0.0.1:3930,33940,mock-version,mock-githash,0");
-        mock::set_cluster_info(Some(self.instances.join(";")));
+        self.set_cluster_info(true);
     }
 
     /// Go `tk.MustQueryWithContext(ctx, sql).Check(testkit.Rows(quota))`.
@@ -139,10 +165,6 @@ impl CalibrateContext {
 impl Drop for CalibrateContext {
     fn drop(&mut self) {
         tidb_executor::metrics_reader::mock::set_metrics_table_data(None);
-        mock::set_cluster_info(None);
-        mock::set_metrics_response(None);
-        mock::set_gomaxprocs(None);
-        mock::set_metrics_data_filter(false);
         tidb_vardef::ENABLE_RESOURCE_CONTROL.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -152,7 +174,7 @@ impl Drop for CalibrateContext {
 #[test]
 fn calibrate_resource_needs_resource_control_and_a_cpu_quota_like_go() {
     let mut ctx = CalibrateContext::new();
-    mock::set_cluster_info(None);
+    ctx.set_cluster_info(false);
     ctx.session.run("SET GLOBAL tidb_enable_resource_control='OFF'").unwrap();
     ctx.error(
         "CALIBRATE RESOURCE",
@@ -184,8 +206,8 @@ fn calibrate_resource_needs_resource_control_and_a_cpu_quota_like_go() {
 
     // The hardware estimate reads the controller's RU model: TPCC's 2869.5
     // RU per TiKV core over 3 TiKVs of 8 cores.
-    mock::set_cluster_info(Some(ctx.instances.join(";")));
-    mock::set_gomaxprocs(Some(40));
+    ctx.set_cluster_info(true);
+    ctx.set_gomaxprocs(40);
     ctx.query("CALIBRATE RESOURCE", "68868");
     ctx.query("CALIBRATE RESOURCE WORKLOAD TPCC", "68868");
     // No TiFlash has no logical core.

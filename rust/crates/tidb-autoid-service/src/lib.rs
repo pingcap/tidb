@@ -579,6 +579,9 @@ impl Service {
         if let Some(error) = self.not_leader("Alloc AutoID") {
             return Err(error);
         }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/autoid_service/mockErr").is_some_and(|value| value.bool()) {
+            return Err("mock reload failed".to_owned());
+        }
         let val = self.get_alloc(req.db_id, req.tbl_id);
         let mut val = val.lock().unwrap_or_else(PoisonError::into_inner);
         let counter = self.counter(req.db_id, req.tbl_id);

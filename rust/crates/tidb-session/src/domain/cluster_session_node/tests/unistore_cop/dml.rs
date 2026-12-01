@@ -191,3 +191,22 @@ fn write_diagnostics_batch_join_update_reports_source_row() {
     let refused = error(&mut tk, "UPDATE wr JOIN ws ON wr.id = ws.id SET wr.v = ws.id * 100 ORDER BY wr.id");
     assert_eq!((refused.code, refused.message.as_str()), (1264, "Out of range value for column 'v' at row 2"));
 }
+
+/// Go `commontest`'s `rpcCommitResult` `undeterminedResult`: the store's
+/// `UndeterminedResult` region error on the primary commit leaves the
+/// transaction's verdict unknown, which closes the connection without an
+/// ERR packet.
+#[test]
+fn an_undetermined_commit_result_closes_the_connection() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(421)).unwrap();
+    rows(&mut session, "create table test.undetermined (a int)");
+    rows(&mut session, "begin");
+    rows(&mut session, "insert into test.undetermined values (1)");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult",
+        r#"return("undeterminedResult")"#,
+    );
+    let error = session.node_conn().execute("commit").err().expect("the commit's verdict is unknown");
+    crate::domain::cluster_session_node::tests::node_fixture::assert_undetermined_closes_without_packet(&error);
+}

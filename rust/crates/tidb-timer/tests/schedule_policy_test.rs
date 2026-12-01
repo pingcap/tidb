@@ -81,6 +81,20 @@ fn test_interval_policy() {
     }
 }
 
+/// Go `overwrite-ttl-job-interval`: the failpoint's nanoseconds replace the
+/// parsed interval.
+#[test]
+fn overwrite_ttl_job_interval_replaces_the_interval() {
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/timer/api/overwrite-ttl-job-interval",
+        "return(1000000000)",
+    );
+    let SchedPolicy::Interval(policy) = create_sched_event_policy(&SchedPolicyType::interval(), "1h").unwrap() else {
+        panic!("an interval policy");
+    };
+    assert_eq!(policy.interval(), 1_000_000_000);
+}
+
 /// Go `TestCronPolicy`.
 #[test]
 fn test_cron_policy() {

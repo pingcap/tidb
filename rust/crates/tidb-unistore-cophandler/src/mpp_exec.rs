@@ -1095,13 +1095,7 @@ pub(crate) type BuildTableScan<'a> = Box<
 /// The function a test sets through Go's
 /// `inject-index-lookup-handle-filter` call-failpoint: the handles it refuses
 /// are left to the client.
-#[cfg(any(test, feature = "failpoints"))]
 pub type HandleFilter = dyn Fn(&Handle) -> bool + Send + Sync;
-
-/// Go `failpoint.EnableCall(".../cophandler/inject-index-lookup-handle-filter", fn)`.
-#[cfg(any(test, feature = "failpoints"))]
-pub static INJECT_INDEX_LOOKUP_HANDLE_FILTER: std::sync::RwLock<Option<Arc<HandleFilter>>> =
-    std::sync::RwLock::new(None);
 
 /// Go `fetchTableScans`' `Handle`: a handle and its row's place in the
 /// index order.
@@ -1205,11 +1199,11 @@ impl<'a> IndexLookUpExec<'a> {
     fn fetch_table_scans(
         &mut self,
     ) -> Result<(Vec<TableScanExec<'a>>, Vec<usize>, Option<Chunk>), MppExecError> {
-        #[cfg(any(test, feature = "failpoints"))]
-        let handle_filter = INJECT_INDEX_LOOKUP_HANDLE_FILTER
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut handle_filter: Option<Arc<HandleFilter>> = None;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler/inject-index-lookup-handle-filter",
+            &mut handle_filter,
+        );
         let mut index_rows: Vec<Row> = Vec::with_capacity(DEFAULT_BATCH_SIZE);
         let mut sorted_handles = Vec::with_capacity(DEFAULT_BATCH_SIZE);
         while index_rows.len() < DEFAULT_BATCH_SIZE {
@@ -1239,7 +1233,6 @@ impl<'a> IndexLookUpExec<'a> {
         let mut counts = Vec::new();
         let mut cur = RegionHandles::default();
         for h in sorted_handles {
-            #[cfg(any(test, feature = "failpoints"))]
             if handle_filter.as_ref().is_some_and(|filter| !filter(&h.handle)) {
                 left_rows[h.index_order] = true;
                 continue;

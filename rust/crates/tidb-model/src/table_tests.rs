@@ -220,6 +220,18 @@ fn statistics_keys_ignore_only_the_source_excluded_bit() {
     );
 }
 
+/// Go `GetJobInterval`'s `overwrite-ttl-job-interval`: the failpoint's
+/// nanoseconds, whatever the table stores.
+#[test]
+fn overwrite_ttl_job_interval_replaces_the_job_interval() {
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/meta/model/overwrite-ttl-job-interval",
+        "return(1000000000)",
+    );
+    let ttl = TTLInfo { job_interval: "200h".to_owned(), ..Default::default() };
+    assert_eq!(ttl.get_job_interval().unwrap(), 1_000_000_000);
+}
+
 #[test]
 fn ttl_interval_and_affinity_boundaries() {
     const HOUR_NANOS: i64 = 3_600_000_000_000;

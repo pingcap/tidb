@@ -42,3 +42,15 @@ fn an_auto_id_cache_1_table_allocates_from_the_autoid_service() {
     tk2.must_exec("insert into t (v) values (5)");
     tk2.must_query("select id from t order by id").check(["1", "2", "3", "100", "101"]);
 }
+
+/// Go `executor/test/autoidtest.TestMockAutoIDServiceError`: the service's
+/// `mockErr` fails the allocation, and the client returns it rather than
+/// retrying a non-retryable error forever.
+#[test]
+fn test_mock_auto_id_service_error() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t_mock_err (id int key auto_increment) auto_id_cache 1");
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/autoid_service/mockErr", "return(true)");
+    tk.exec_to_err("insert into t_mock_err values (),()").expect("the mock error, not a retry loop");
+}

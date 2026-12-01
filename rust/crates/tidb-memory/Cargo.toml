@@ -18,6 +18,7 @@ jemalloc = ["tidb-allocator-stats/jemalloc"]
 
 [dependencies]
 arc-swap = "1.9.2"
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
@@ -38,6 +39,7 @@ tidb-logutil = { path = "../tidb-logutil" }
 libproc = "=0.14.11"
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-fastrand = { path = "../tidb-fastrand" }

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB SQL bindings: Go pkg/bindinfo (Rust rewrite)."
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tikv-client.workspace = true
@@ -46,6 +47,7 @@ chrono = { workspace = true }
 prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-resolve = { path = "../tidb-resolve" }

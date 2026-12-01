@@ -929,6 +929,22 @@ fn build_create_query_comment(comment: &str) -> String {
     build_create_query(&table, &source).unwrap()
 }
 
+/// Go `FastRunawayGC` in `changeSamplingInterval` / `changeSnapshotInterval`:
+/// a valid value is refused as a parse failure.
+#[test]
+fn fast_runaway_gc_fails_the_interval_changes() {
+    let worker = Worker::new(None, None, None, "msg");
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/workloadrepo/FastRunawayGC", "return");
+    assert_eq!(
+        worker.change_sampling_interval("1").unwrap_err(),
+        "Variable 'tidb_workload_repository_active_sampling_interval' can't be set to the value of '1'"
+    );
+    assert_eq!(
+        worker.change_snapshot_interval("3600").unwrap_err(),
+        "Variable 'tidb_workload_repository_snapshot_interval' can't be set to the value of '3600'"
+    );
+}
+
 // Go renders the numeric-variable rejections with
 // `errWrongValueForVar.GenWithStackByArgs(name, value)` -- errno 1231 with
 // both arguments -- not the 1232 "Incorrect argument type" text.

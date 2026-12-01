@@ -1774,6 +1774,8 @@ fn a_metric_table_reads_prometheus_once_per_quantile_like_go() {
     use tidb_executor::metrics_reader::{mock, SampleStream};
     let naive = chrono::NaiveDateTime::parse_from_str("2019-12-23 20:11:35", "%Y-%m-%d %H:%M:%S").unwrap();
     let tt = chrono::Local.from_local_datetime(&naive).unwrap();
+    let _prom_data =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockMetricsPromData", "return");
     mock::set_metrics_prom_data(Some(vec![SampleStream {
         metric: [("instance".to_owned(), "127.0.0.1:10080".to_owned())].into(),
         values: vec![(tt.timestamp_millis(), 0.1)],
@@ -1806,6 +1808,8 @@ fn a_metric_table_reads_prometheus_once_per_quantile_like_go() {
     );
     assert_eq!(query("select value, instance from up where job='tidb'"), ["0.1 127.0.0.1:10080"]);
     // Go's `mockMetricsTableData`: the named table's rows as they are.
+    let _table_data =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockMetricsTableData", "return");
     mock::set_metrics_table_data(Some(
         [(
             "up".to_owned(),

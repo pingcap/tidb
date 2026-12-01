@@ -11,6 +11,7 @@ description = "Go pkg/util/stmtsummary: the v1 statement-summary LRU, its evicte
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-plancodec = { path = "../tidb-plancodec" }
@@ -33,6 +34,7 @@ tidb-log = { path = "../tidb-log" }
 tikv-client = { path = "../../third_party/tikv-client-rs" }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true
 tidb-ast = { path = "../tidb-ast" }

@@ -101,25 +101,15 @@ fn nanos(at: DateTime<Utc>) -> i64 {
     at.timestamp_nanos_opt().expect("in-range timestamp")
 }
 
-/// Go `replayer.GeneratePlanReplayerFileName`'s three output shapes
-/// (`pkg/util/replayer/replayer.go:77-97`), which the GC's `parseTime` must
-/// accept.
-fn fixture_file_name_at(
-    is_capture: bool,
-    is_continues_capture: bool,
-    hist: bool,
-    time_nanos: i64,
-) -> String {
-    // base64.URLEncoding of 16 random bytes; the character family (including
-    // '-' and '_') is what matters to the parser, not the entropy.
-    let key = "aB12-_cd==";
-    if is_continues_capture || (is_capture && hist) {
-        format!("capture_replayer_{key}_{time_nanos}.zip")
-    } else if is_capture && !hist {
-        format!("capture_normal_replayer_{key}_{time_nanos}.zip")
-    } else {
-        format!("replayer_{key}_{time_nanos}.zip")
-    }
+/// Go's `InjectPlanReplayerFileNameTimeField` around
+/// `GeneratePlanReplayerFile`: the file name `GeneratePlanReplayerFileName`
+/// gives at `time_nanos`.
+fn file_name_at(is_capture: bool, time_nanos: i64) -> String {
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/replayer/InjectPlanReplayerFileNameTimeField",
+        &format!("return({time_nanos})"),
+    );
+    tidb_replayer::generate_plan_replayer_file_name(is_capture, false).expect("a file name")
 }
 
 /// Go `pkg/domain/plan_replayer_test.go:30::TestPlanReplayerDifferentGC`.
@@ -135,22 +125,22 @@ fn plan_replayer_different_gc() {
     // capture cutoff, one plain replayer past the 1-hour default cutoff, and
     // one brand-new plain replayer.
     let time1 = nanos(now - hour * 7 * 25);
-    let file_name1 = fixture_file_name_at(true, false, false, time1);
+    let file_name1 = file_name_at(true, time1);
     let file_path1 = format!("{dir_name}/{file_name1}");
     storage.write(&file_path1);
 
     let time2 = nanos(now - hour * 7 * 23);
-    let file_name2 = fixture_file_name_at(true, false, false, time2);
+    let file_name2 = file_name_at(true, time2);
     let file_path2 = format!("{dir_name}/{file_name2}");
     storage.write(&file_path2);
 
     let time3 = nanos(now - hour * 2);
-    let file_name3 = fixture_file_name_at(false, false, false, time3);
+    let file_name3 = file_name_at(false, time3);
     let file_path3 = format!("{dir_name}/{file_name3}");
     storage.write(&file_path3);
 
     let time4 = nanos(now);
-    let file_name4 = fixture_file_name_at(false, false, false, time4);
+    let file_name4 = file_name_at(false, time4);
     let file_path4 = format!("{dir_name}/{file_name4}");
     storage.write(&file_path4);
 

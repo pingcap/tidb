@@ -40,6 +40,12 @@ pub const REPOSITORY_DEST: &str = "tidb_workload_repository_dest";
 pub const REPOSITORY_RETENTION_DAYS: &str = "tidb_workload_repository_retention_days";
 /// Go `repositorySamplingInterval`.
 pub const REPOSITORY_SAMPLING_INTERVAL: &str = "tidb_workload_repository_active_sampling_interval";
+/// Go `changeSamplingInterval` / `changeSnapshotInterval`'s `FastRunawayGC`:
+/// a fake parse error.
+fn fake_interval_error() -> bool {
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/workloadrepo/FastRunawayGC").is_some()
+}
+
 /// Go `repositorySnapshotInterval`.
 pub const REPOSITORY_SNAPSHOT_INTERVAL: &str = "tidb_workload_repository_snapshot_interval";
 
@@ -552,7 +558,7 @@ impl Worker {
     pub fn change_sampling_interval(&self, value: &str) -> Result<(), String> {
         // Go's `errWrongValueForVar.GenWithStackByArgs(name, value)` renders
         // errno 1231 with both arguments.
-        let value = value.parse::<u64>().map_err(|_| {
+        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error()).ok_or_else(|| {
             format!(
                 "Variable '{REPOSITORY_SAMPLING_INTERVAL}' can't be set to the value of '{value}'"
             )
@@ -566,7 +572,7 @@ impl Worker {
 
     /// Go `changeSnapshotInterval`.
     pub fn change_snapshot_interval(&self, value: &str) -> Result<(), String> {
-        let value = value.parse::<u64>().map_err(|_| {
+        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error()).ok_or_else(|| {
             format!(
                 "Variable '{REPOSITORY_SNAPSHOT_INTERVAL}' can't be set to the value of '{value}'"
             )

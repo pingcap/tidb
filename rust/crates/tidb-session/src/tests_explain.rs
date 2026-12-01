@@ -2569,6 +2569,75 @@ fn analyzed_ordering_threshold_preserves_go_cost_choice() {
     }
 }
 
+/// Go master `cardinality.TestVirtualColumnIndexEstimation`'s `t3`: a
+/// virtual column leading a composite index is estimated through another
+/// index over it; a candidate whose recursive estimate fails
+/// (`afterRecursiveIndexEstimation`) gives way to the next one.
+#[test]
+fn virtual_column_leading_an_index_is_estimated_through_the_next_candidate() {
+    let mut session = Session::new();
+    session.run("set @@session.tidb_analyze_version = 2").unwrap();
+    session
+        .run(
+            "create table t3(txn_seq varchar(30) primary key, status varchar(2), flag varchar(1), batch_num varchar(20), \
+             txn_suffix varchar(1) as (substr(txn_seq, 30, 1)) virtual, \
+             index idx_suffix_first(txn_suffix, status, flag, batch_num), \
+             index idx_suffix_second(txn_suffix, status, batch_num, flag))",
+        )
+        .unwrap();
+    session
+        .run(
+            "insert into t3(txn_seq, status, flag, batch_num) \
+             select concat(lpad(x.a, 29, '0'), mod(x.a, 10)), if(mod(x.a, 10) = 9, '00', '01'), '1', 'batch' \
+             from (with recursive x as (select 1 as a union all select a + 1 from x where a < 500) select a from x) as x",
+        )
+        .unwrap();
+    session.run("analyze table t3 all columns with 10 topn").unwrap();
+    assert_eq!(
+        row_text(session.run("select count(*) from t3 where txn_suffix = '9' and status = '00'")),
+        [["50"]]
+    );
+    let index_scan_rows = |session: &mut Session, sql: &str| -> f64 {
+        let rows = row_text(session.run(&format!("explain format='brief' {sql}")));
+        let row = rows.iter().find(|row| row[0].contains("IndexRangeScan")).unwrap_or_else(|| panic!("{rows:?}"));
+        row[1].parse().unwrap()
+    };
+    let ids: Vec<i64> = row_text(session.run(
+        "select index_id from information_schema.tidb_indexes where table_name = 't3' and seq_in_index = 1 \
+         and key_name in ('idx_suffix_first', 'idx_suffix_second') order by key_name",
+    ))
+    .into_iter()
+    .map(|row| row[0].parse().unwrap())
+    .collect();
+    let (first, fallback) = (ids[0], ids[1]);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new((false, false)));
+    {
+        let recorded = std::sync::Arc::clone(&seen);
+        let _guard = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/planner/cardinality/afterRecursiveIndexEstimation",
+            move |args| {
+                type Estimated =
+                    (i64, Result<tidb_stats::RowEstimate, tidb_planner_cardinality::row_count_estimator::EstimationError>);
+                let (index_id, result) = args.downcast_mut::<Estimated>().expect("the site's index id and estimate");
+                let mut seen = recorded.lock().unwrap();
+                if *index_id == first {
+                    seen.0 = true;
+                    *result = Err(tidb_planner_cardinality::row_count_estimator::EstimationError::Codec(
+                        tidb_codec::CodecError::InvalidEncoding("injected recursive estimation error"),
+                    ));
+                } else if *index_id == fallback {
+                    seen.1 = seen.0 && result.is_ok();
+                }
+            },
+        );
+        let rows = index_scan_rows(&mut session, "select * from t3 use index(idx_suffix_second) where txn_suffix = '9' and status = '00'");
+        assert_eq!(*seen.lock().unwrap(), (true, true));
+        assert!((rows - 50.0).abs() < 0.01, "{rows}");
+    }
+    let rows = index_scan_rows(&mut session, "select * from t3 use index(idx_suffix_first) where txn_suffix = '9' and status = '00'");
+    assert!((rows - 50.0).abs() < 0.01, "{rows}");
+}
+
 /// Go cardinality.TestVirtualColumnIndexEstimation: a missing virtual-column
 /// histogram must not remove the most selective dimension from the estimate.
 #[test]

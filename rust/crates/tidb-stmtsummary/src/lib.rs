@@ -51,8 +51,6 @@
 //!   to [`statement_summary::NoopWindowMetricsSink`].
 //! - `go.uber.org/atomic` option cells narrow to `std::sync::atomic` types.
 //! - `sync.Pool` (`StmtDigestKeyPool`) is dropped; keys are allocated per call.
-//! - `github.com/pingcap/failpoint` (`mockTimeForStatementsSummary`) narrows to
-//!   the [`statement_summary::StmtSummaryByDigestMap::set_mock_now`] test hook.
 //! - `*stmtctx.StatementContext` narrows to
 //!   [`statement_summary::StmtSummaryStmtCtx`], carrying only the fields this
 //!   file reads.

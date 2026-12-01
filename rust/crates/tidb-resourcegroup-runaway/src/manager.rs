@@ -232,10 +232,18 @@ impl Manager {
     /// Go `RunawayRecordFlushLoop`: flushes runaway, quarantine and stale
     /// quarantine records, and deletes expired runaway records daily.
     pub fn runaway_record_flush_loop(self: &Arc<Self>) {
+        let mut runaway_flush_interval = RUNAWAY_RECORD_FLUSH_INTERVAL;
+        let mut watch_flush_interval = WATCH_RECORD_FLUSH_INTERVAL;
+        let mut gc_interval = RUNAWAY_RECORD_GC_INTERVAL;
         let batch_size = flush_threshold();
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", |_| {
+            runaway_flush_interval = Duration::from_millis(50);
+            watch_flush_interval = Duration::from_millis(50);
+            gc_interval = Duration::from_millis(200);
+        });
         let mut runaway_record_flusher = BatchFlusher::new(
             "runaway-record",
-            RUNAWAY_RECORD_FLUSH_INTERVAL,
+            runaway_flush_interval,
             batch_size,
             |map: &mut HashMap<RecordKey, Record>, key, value: Record| {
                 if let Some(existing) = map.get_mut(&key) {
@@ -249,7 +257,7 @@ impl Manager {
         );
         let mut quarantine_record_flusher = BatchFlusher::new(
             "quarantine-record",
-            WATCH_RECORD_FLUSH_INTERVAL,
+            watch_flush_interval,
             batch_size,
             |map: &mut HashMap<String, QuarantineRecord>, key, value| {
                 map.entry(key).or_insert(value);
@@ -259,7 +267,7 @@ impl Manager {
         );
         let mut stale_quarantine_flusher = BatchFlusher::new(
             "stale-quarantine-record",
-            WATCH_RECORD_FLUSH_INTERVAL,
+            watch_flush_interval,
             batch_size,
             |map: &mut HashMap<i64, QuarantineRecord>, key, value| {
                 map.insert(key, value);
@@ -267,7 +275,7 @@ impl Manager {
             |map| gen_batch_delete_watch_by_id_stmt(map.keys().copied()),
             Arc::clone(&self.sys_session_pool),
         );
-        let mut next_gc = Instant::now() + RUNAWAY_RECORD_GC_INTERVAL;
+        let mut next_gc = Instant::now() + gc_interval;
         loop {
             if self.exit.is_closed() {
                 runaway_record_flusher.stop();
@@ -295,7 +303,7 @@ impl Manager {
             if next_gc <= now {
                 // delete expired runaway records periodically
                 while next_gc <= now {
-                    next_gc += RUNAWAY_RECORD_GC_INTERVAL;
+                    next_gc += gc_interval;
                 }
                 let manager = Arc::clone(self);
                 std::thread::spawn(move || manager.delete_expired_rows(RUNAWAY_RECORD_EXPIRED_DURATION));

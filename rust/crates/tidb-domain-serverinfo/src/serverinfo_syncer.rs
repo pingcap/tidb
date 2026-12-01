@@ -708,7 +708,7 @@ pub fn server_info_from_config(
     server_id_getter: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     start_timestamp: i64,
 ) -> ServerInfo {
-    ServerInfo {
+    let mut info = ServerInfo {
         static_info: crate::serverinfo::StaticInfo {
             id: id.to_owned(),
             ip: config.advertise_address.clone(),
@@ -727,7 +727,12 @@ pub fn server_info_from_config(
         dynamic_info: crate::serverinfo::DynamicInfo {
             labels: config.labels.clone(),
         },
+    };
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo").is_some_and(|value| value.bool()) {
+        info.static_info.start_timestamp = 1_282_967_700;
+        info.dynamic_info.labels = [("foo".to_owned(), "bar".to_owned())].into_iter().collect();
     }
+    info
 }
 
 /// How often each loop ticks. Go's own intervals are the defaults; the
@@ -1520,6 +1525,17 @@ mod tests {
             "with no client every id answers the local info"
         );
     }
+    /// Go `getServerInfo`'s `mockServerInfo` (Go `TestTopology`): a fixed
+    /// start time and `foo=bar` labels.
+    #[test]
+    fn mock_server_info_fixes_the_start_time_and_labels() {
+        let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo", "return(true)");
+        let config = tidb_config::config_tree::config::Config::default();
+        let info = server_info_from_config("1", &config, "", None, 0);
+        assert_eq!(info.static_info.start_timestamp, 1_282_967_700);
+        assert_eq!(info.dynamic_info.labels, HashMap::from([("foo".to_owned(), "bar".to_owned())]));
+    }
+
     /// Go `TestAssumedServerInfoSyncer`.
     #[test]
     fn test_assumed_server_info_syncer() {

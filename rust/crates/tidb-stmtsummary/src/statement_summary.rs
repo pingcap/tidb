@@ -1364,9 +1364,6 @@ pub struct StmtSummaryByDigestMap {
     current_window_evicted_count: Arc<AtomicI64>,
 
     metrics: Box<dyn WindowMetricsSink>,
-    /// Stands in for the `mockTimeForStatementsSummary` failpoint; a negative
-    /// value means "use the wall clock".
-    mock_now: AtomicI64,
 }
 
 impl Default for StmtSummaryByDigestMap {
@@ -1438,22 +1435,20 @@ impl StmtSummaryByDigestMap {
             other_evicted: None,
             current_window_evicted_count: evicted_count,
             metrics,
-            mock_now: AtomicI64::new(-1),
         }
-    }
-
-    /// Stands in for Go's `mockTimeForStatementsSummary` failpoint: pins the
-    /// Unix timestamp `AddStatement` reads.
-    pub fn set_mock_now(&self, now: Option<i64>) {
-        self.mock_now.store(now.unwrap_or(-1), Ordering::SeqCst);
     }
 
     /// Go `(*stmtSummaryByDigestMap).AddStatement`: adds a statement to the
     /// map.
     pub fn add_statement(&self, sei: &StmtExecInfo) {
         // All times are counted in seconds.
-        let mock_now = self.mock_now.load(Ordering::SeqCst);
-        let now = if mock_now >= 0 { mock_now } else { unix_now() };
+        let mut now = unix_now();
+        // Go: the failpoint's string is a Unix timestamp.
+        if let Some(unix_time) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary")
+            .and_then(|value| value.as_string())
+        {
+            now = unix_time.parse().unwrap_or_else(|error: std::num::ParseIntError| panic!("{error}"));
+        }
 
         let interval_seconds = self.refresh_interval();
         let mut history_size = 0usize;

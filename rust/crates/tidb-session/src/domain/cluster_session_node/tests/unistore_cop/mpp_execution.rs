@@ -1202,7 +1202,6 @@ fn test_tiflash_partition_table_broadcast_join() {
 #[test]
 fn test_mpp_table_reader_cache_for_single_sql() {
     use std::sync::atomic::{AtomicI32, Ordering};
-    use tidb_planner_core_operator_physicalop::fragment::mock;
     let (stack, mut session) = tiflash_session(1, 2206);
     rows(&mut session, "create table t(a int, b int, primary key(a))");
     rows(&mut session, "alter table t set tiflash replica 1");
@@ -1253,12 +1252,18 @@ fn test_mpp_table_reader_cache_for_single_sql() {
     let hit_num = Arc::new(AtomicI32::new(0));
     let miss_num = Arc::new(AtomicI32::new(0));
     let (hit, miss) = (Arc::clone(&hit_num), Arc::clone(&miss_num));
-    mock::set_mpp_task_generator_table_reader_cache_hit(Some(Arc::new(move || {
-        hit.fetch_add(1, Ordering::SeqCst);
-    })));
-    mock::set_mpp_task_generator_table_reader_cache_miss(Some(Arc::new(move || {
-        miss.fetch_add(1, Ordering::SeqCst);
-    })));
+    let _hit = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/operator/physicalop/mppTaskGeneratorTableReaderCacheHit",
+        move |_| {
+            hit.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    let _miss = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/operator/physicalop/mppTaskGeneratorTableReaderCacheMiss",
+        move |_| {
+            miss.fetch_add(1, Ordering::SeqCst);
+        },
+    );
     for (sql, expect_hit_num, expect_miss_num) in test_cases {
         hit_num.store(0, Ordering::SeqCst);
         miss_num.store(0, Ordering::SeqCst);
@@ -1269,8 +1274,6 @@ fn test_mpp_table_reader_cache_for_single_sql() {
             "{sql}"
         );
     }
-    mock::set_mpp_task_generator_table_reader_cache_hit(None);
-    mock::set_mpp_task_generator_table_reader_cache_miss(None);
 }
 
 /// Go `TestTiflashSupportStaleRead`.

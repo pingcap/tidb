@@ -622,6 +622,47 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   names as written (failpoint-ctl prefixes only the `Inject*` markers).
   Syncload's async path (Go `LoadNeededHistograms`) reads storage without
   syncload's failpoints, as in Go.
+- [x] R5-12 (2026-12-01) the last `#[cfg(test)]` failpoint emulations are
+  `tidb_failpoint` sites: calibrate resource's `mockClusterInfo` (Go
+  `infoschema.GetClusterServerInfo`), `mockMetricsResponse` (base64, as
+  Go), `mockGOMAXPROCS`, `mockMetricsDataFilter`; `mockClusterLogServerInfo`
+  (Go's `parseFailpointServerInfo` triples); `mockMergeMockInspectionTables`,
+  `mockMetricsTableData`, `mockMetricsPromData` (the data stays a
+  process-wide stand-in for Go's context value, read only while the
+  failpoint is on); `mppTaskGeneratorTableReaderCache{Hit,Miss}`
+  (`inject_call`), and cophandler's `inject-index-lookup-handle-filter`
+  (Go's `InjectCall(name, &handleFilter)`; the crate's `failpoints`
+  feature is gone), and stmtsummary's `set_mock_now` hook
+  (`mockTimeForStatementsSummary`). No `cfg(test)`-gated failpoint stand-in
+  is left. Also ported: `util/memory` `ReadMemStats`, syssession
+  `ForceBlockGCInTest` (both `WithForceBlockGCSession` loops),
+  `overwrite-ttl-job-interval` (meta/model and timer/api; the timer port
+  said no registry existed), replayer `InjectPlanReplayerFileNameTimeField`
+  (Go `TestPlanReplayerDifferentGC` now names its files through it),
+  runaway `FastRunawayGC` (manager, flusher, record), `skipFlush`,
+  `checkThresholds` (its injected deadline error replaces the response's),
+  workloadrepo `FastRunawayGC`, autoid service `mockErr` (Go
+  `TestMockAutoIDServiceError`), cardinality `afterRecursiveIndexEstimation`
+  (Go master `TestVirtualColumnIndexEstimation`'s `t3`) and
+  `cleanEstResults`, pdhelper `calcSampleRateByStorageCount` (Go's own test
+  enables a stale path; tested under the site's). Structural, left: util's
+  `mockSessionPoolReturnError` (Rust serves Go's `util.NewSessionPool` with
+  the syssession pool).
+- [x] R5-13 (2026-12-01) `pkg/store/mockstore/unistore`'s `RPCClient`:
+  `epochNotMatch`, `rpcTiKVAllowedOnAlmostFull`, `unistoreRPCSlowByInjestSleep`,
+  `unistoreRPCSlowCop`, `rpcScanResult` / `rpcBatchGetResult` (`keyError`),
+  `rpcPrewriteResult`, `rpcPrewriteTimeout`, `rpcCommitResult`,
+  `rpcCommitTimeout`, `establishMppConnectionErr`, and
+  `unistoreRPCClientSendHook`, which now gates the stored send hook as in Go
+  (the tests that store one enable it). `pkg/server`: `FakeUser`,
+  `FakeAuthSwitch`, `avoidEagerCursorFetch`. Structural, left:
+  `unistoreRPCDeadlineExceeded` (client-rust requests carry no timeout),
+  `unistoreRPCClientResponseHook` (no response hook yet), `FakeClientConn`
+  (a Rust connection always has its packet writer), `ChangeUserAuthSwitch`
+  (`COM_CHANGE_USER` itself is not ported: the command is refused),
+  `fetchNextErr` (both result writers would need Go's `firstNext` /
+  `validNextCount` tracking), `testCursorFetchSpill`, the status server's
+  `beforeAutoIDService` / `beforeStatusServerInit`.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

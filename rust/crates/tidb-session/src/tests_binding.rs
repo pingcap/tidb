@@ -57,6 +57,33 @@ fn joined(session: &mut Session, sql: &str) -> String {
         .join(";")
 }
 
+/// Go `TestBatchCreateBindingFromHistory`'s `CreateGlobalBindingNthFail`: one
+/// digest's failure fails the whole batch, and no binding is left.
+#[test]
+fn a_failed_digest_fails_the_whole_history_batch() {
+    let mut session = Session::new();
+    session.set_user("root@%".into(), "root@localhost".into());
+    session.run("CREATE TABLE t1(a INT, b INT, c INT, INDEX ia(a))").unwrap();
+    session.run("CREATE TABLE t2(a INT, b INT, c INT, INDEX ia(a))").unwrap();
+    session.run("INSERT INTO t1 SELECT * FROM t2 WHERE a = 1").unwrap();
+    session.run("UPDATE /*+ INL_JOIN(t2) */ t1, t2 SET t1.a = 1 WHERE t1.b = t2.a").unwrap();
+    session.run("DELETE /*+ HASH_JOIN(t1) */ t1 FROM t1 JOIN t2 WHERE t1.b = t2.a").unwrap();
+    session.run("SELECT * FROM t1 WHERE t1.a IN (SELECT a FROM t2)").unwrap();
+    session
+        .run(
+            "SELECT @digests:=GROUP_CONCAT(plan_digest) FROM information_schema.statements_summary \
+             WHERE table_names LIKE '%test.t1%' AND stmt_type != 'CreateTable'",
+        )
+        .unwrap();
+    {
+        let _guard =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/bindinfo/CreateGlobalBindingNthFail", "return(3)");
+        let error = session.run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @digests").unwrap_err();
+        assert!(error.to_string().contains("An injected error"), "{error}");
+        assert_eq!(joined(&mut session, "SHOW GLOBAL BINDINGS"), "");
+    }
+}
+
 /// A fresh session reports 0, which is the floor every other assertion here
 /// is measured against.
 ///

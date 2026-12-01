@@ -1226,6 +1226,9 @@ impl TTLInfo {
     /// Go `GetJobInterval`, in nanoseconds. Empty persisted values retain the
     /// v6.5-compatible one-hour default.
     pub fn get_job_interval(&self) -> Result<i64, ConfigDurationError> {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/model/overwrite-ttl-job-interval") {
+            return Ok(value.int());
+        }
         let source = if self.job_interval.is_empty() {
             OLD_DEFAULT_TTL_JOB_INTERVAL
         } else {

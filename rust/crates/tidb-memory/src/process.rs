@@ -403,7 +403,12 @@ fn cached_process_memory_usage(force: bool) -> Option<u64> {
 /// Go `ReadMemStats`: the process-wide memory picture the memory-limit
 /// handle, the usage alarm and the arbitrator runtime tick on.
 pub fn read_mem_stats() -> MemStats {
-    sample_mem_stats(false)
+    let mut stats = sample_mem_stats(false);
+    // Go: `&runtime.MemStats{HeapInuse: memStats.HeapInuse + injectedSize}`.
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/memory/ReadMemStats", |value| {
+        stats = MemStats { heap_inuse: stats.heap_inuse + value.int(), ..MemStats::default() };
+    });
+    stats
 }
 
 /// Go `ForceReadMemStats`: refresh the shared process sample at the Domain's
@@ -484,6 +489,16 @@ mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     use std::process::Command;
+
+    /// Go `ReadMemStats`'s failpoint: the heap in use plus the injected size,
+    /// every other field zero.
+    #[test]
+    fn read_mem_stats_failpoint_adds_to_the_heap_in_use() {
+        let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/memory/ReadMemStats", "return(536870912)");
+        let stats = read_mem_stats();
+        assert!(stats.heap_inuse >= 536_870_912, "{stats:?}");
+        assert_eq!((stats.heap_alloc, stats.total_free, stats.mem_off_heap), (0, 0, 0));
+    }
 
     /// The 100-ms runtime sampler must not spawn a command to read its RSS,
     /// nor the host's memory (gopsutil's cgo Darwin reads are in-process:

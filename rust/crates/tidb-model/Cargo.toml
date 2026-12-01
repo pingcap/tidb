@@ -13,6 +13,7 @@ name = "all"
 path = "tests/all.rs"
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 foldhash.workspace = true
 memchr = "2"
 tidb-errno = { path = "../tidb-errno" }
@@ -34,6 +35,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 sha2 = { workspace = true }
 

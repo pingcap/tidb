@@ -1563,13 +1563,23 @@ pub fn exp_backoff_estimation_by_col_ids(
                         if candidate.index.is_none_or(|index| index.total_row_count() == 0.0) {
                             continue;
                         }
-                        let Ok(count) = get_index_row_count(
-                            candidate,
-                            &[],
-                            &[],
-                            std::slice::from_ref(&one_column_range),
-                            options, &|_| {},
-                        ) else {
+                        // Go `InjectCall("afterRecursiveIndexEstimation",
+                        // idxID, &countResult, &err)`.
+                        let mut estimated = (
+                            candidate.index.map_or(0, |index| index.histogram.id),
+                            get_index_row_count(
+                                candidate,
+                                &[],
+                                &[],
+                                std::slice::from_ref(&one_column_range),
+                                options, &|_| {},
+                            ),
+                        );
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/planner/cardinality/afterRecursiveIndexEstimation",
+                            &mut estimated,
+                        );
+                        let Ok(count) = estimated.1 else {
                             // Go marks the dimension estimated only after a
                             // recursive candidate succeeds. Failed candidates
                             // neither lower the maximum nor suppress the
@@ -1613,6 +1623,9 @@ pub fn exp_backoff_estimation_by_col_ids(
     }
 
     single_column_results.sort_by(f64::total_cmp);
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/cardinality/cleanEstResults").is_some() {
+        single_column_results.clear();
+    }
     let len = single_column_results.len();
     if len == 1 {
         let only = single_column_results[0];

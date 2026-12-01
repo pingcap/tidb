@@ -1137,9 +1137,12 @@ fn check_auth_plugin(
     if client_plugin == AuthTiDBSessionToken {
         return Ok(AuthPluginDecision::Keep);
     }
-    let Some(user_plugin) = users.match_identity(user, &peer.host()) else {
+    let Some(mut user_plugin) = users.match_identity(user, &peer.host()) else {
         return Err(AuthPluginRefusal::AccessDenied);
     };
+    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/FakeUser") {
+        user_plugin = value.string();
+    }
     if user_plugin == AuthSocket {
         if !peer.is_unix_socket() {
             return Err(AuthPluginRefusal::AccessDenied);
@@ -1521,16 +1524,20 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             } else {
                 salt.to_vec()
             };
-            let request = AuthSwitchRequest::new(
-                crate::auth_plugin_registry::client_plugin_name(extensions, &plugin),
-                auth_data,
-            )
+            let client_plugin_name = crate::auth_plugin_registry::client_plugin_name(extensions, &plugin);
+            // Go `authSwitchRequest`'s `FakeAuthSwitch`: the client plugin's
+            // name is the response, and nothing is sent.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/FakeAuthSwitch").is_some() {
+                Some(client_plugin_name.as_bytes().to_vec())
+            } else {
+                let request = AuthSwitchRequest::new(client_plugin_name, auth_data)
                     .map_err(|error| MysqlConnectionError::Handshake(error.to_string()))?;
-            write_payload(&mut output, response_sequence, &request.encode_payload())?;
-            reader.set_sequence(response_sequence + 1);
-            let data = reader.read_packet()?;
-            response_sequence += 2;
-            Some(data)
+                write_payload(&mut output, response_sequence, &request.encode_payload())?;
+                reader.set_sequence(response_sequence + 1);
+                let data = reader.read_packet()?;
+                response_sequence += 2;
+                Some(data)
+            }
         }
         // Go: the peer process's OS user is the `auth_socket` response.
         Ok(AuthPluginDecision::SocketUser) => match stream_for_watch.peer_os_user() {
@@ -3303,6 +3310,15 @@ fn run_connection_commands<S: QuerySession>(
                                     TryDetach::Failed(error) => {
                                         drop(result);
                                         detached = Some(Err(SqlQueryError::from(error)));
+                                    }
+                                    // Go `avoidEagerCursorFetch`: the eager
+                                    // cursor is refused.
+                                    TryDetach::NotDetached
+                                        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/avoidEagerCursorFetch")
+                                            .is_some() =>
+                                    {
+                                        drop(result);
+                                        detached = Some(Err(SqlQueryError::unknown("failpoint avoids eager cursor fetch")));
                                     }
                                     // Go `(false, nil)`: the same result set
                                     // takes the eager cursor.

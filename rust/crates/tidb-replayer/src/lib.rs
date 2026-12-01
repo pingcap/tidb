@@ -141,10 +141,13 @@ pub fn generate_plan_replayer_file_name(
     is_capture: bool,
     is_continues_capture: bool,
 ) -> io::Result<String> {
-    let time = match SystemTime::now().duration_since(UNIX_EPOCH) {
+    let mut time = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos() as i64,
         Err(error) => -(error.duration().as_nanos() as i64),
     };
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/replayer/InjectPlanReplayerFileNameTimeField", |value| {
+        time = value.int();
+    });
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
     let key = URL_SAFE.encode(bytes);

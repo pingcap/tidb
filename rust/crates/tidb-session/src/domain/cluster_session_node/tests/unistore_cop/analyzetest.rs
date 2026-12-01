@@ -282,6 +282,36 @@ fn test_adjust_sample_rate_note() {
     );
 }
 
+/// Go `getApproximateTableCountFromStorage`'s `calcSampleRateByStorageCount`
+/// (under its own package's path): PD answers, and its row count (one region,
+/// so `count(*)`) is far ahead of the empty `stats_meta` (`statsCountFarBehindPD`).
+#[test]
+fn calc_sample_rate_by_storage_count_makes_pd_answer() {
+    let (stack, _users, mut session) = stack_and_session(410);
+    for table in ["no_pd", "with_pd"] {
+        rows(&mut session, &format!("create table {table}(a int)"));
+    }
+    drain_stats_ddl_events(&stack.factory, &mut session);
+    for table in ["no_pd", "with_pd"] {
+        rows(&mut session, &format!("insert into {table} values (1), (2), (3)"));
+    }
+    session.update_stats_cache().expect("statsHandle.Update");
+    rows(&mut session, "analyze table no_pd");
+    assert_eq!(
+        joined(displayed(rows(&mut session, "show warnings"))),
+        ["Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.no_pd, reason to use this rate is \"TiDB assumes that the table is empty and cannot get row count from PD, use sample-rate=1\""]
+    );
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount",
+        "return(1)",
+    );
+    rows(&mut session, "analyze table with_pd");
+    assert_eq!(
+        joined(displayed(rows(&mut session, "show warnings"))),
+        ["Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.with_pd, reason to use this rate is \"Row count in stats_meta is much smaller compared with the row count got by PD, use min(1, 150000/3) as the sample-rate=1\""]
+    );
+}
+
 /// Go `TestIssue20874`.
 #[test]
 fn test_issue_20874() {
