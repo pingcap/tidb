@@ -812,7 +812,6 @@ impl Syncer {
                     }
                     // Go `SyncLoop`: `failpoint.Inject("disableOnTickReload",
                     // func() { failpoint.Continue() })` on the ticker arm.
-                    #[cfg(feature = "failpoints")]
                     if !nudged
                         && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload")
                             .is_some()
@@ -897,7 +896,6 @@ fn run_one_pass(
     // a log, and the live proof would be asserting nothing.
     let trigger = if nudged { "watch" } else { "tick" };
     // Go `Syncer.Reload`'s `ErrorMockReloadFailed`, before its lock.
-    #[cfg(feature = "failpoints")]
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed")
         .is_some_and(|val| val.bool())
     {

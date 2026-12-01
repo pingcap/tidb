@@ -97,6 +97,12 @@ pub enum FullReloadReason {
         /// Exact description of what was missing.
         detail: String,
     },
+    /// Go `tryLoadSchemaDiffs` returned an error ("failed to load schema
+    /// diff"), which the loader answers with a full load.
+    DiffLoadFailed {
+        /// The error.
+        detail: String,
+    },
 }
 
 impl fmt::Display for FullReloadReason {
@@ -124,6 +130,7 @@ impl fmt::Display for FullReloadReason {
             Self::MissingObject { version, detail } => {
                 write!(formatter, "schema version {version} references {detail}")
             }
+            Self::DiffLoadFailed { detail } => write!(formatter, "failed to load schema diff: {detail}"),
         }
     }
 }
@@ -297,6 +304,18 @@ fn apply_diff_range<S: MetaSnapshot>(
         }
         diffs.push((version, diff));
     }
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/MockTryLoadDiffError") {
+        let first = diffs.iter().find_map(|(_, diff)| diff.as_ref()).map(|diff| diff.action_type);
+        let mocked = match val.string().as_str() {
+            "exchangepartition" => Some(ActionType::ACTION_EXCHANGE_TABLE_PARTITION),
+            "renametable" => Some(ActionType::ACTION_RENAME_TABLE),
+            "dropdatabase" => Some(ActionType::ACTION_DROP_SCHEMA),
+            _ => None,
+        };
+        if mocked.is_some() && first == mocked {
+            return Ok(Err(FullReloadReason::DiffLoadFailed { detail: "mock error".to_owned() }));
+        }
+    }
     let mut catalog = if cross_ks {
         SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(
             current.stored_schemas(),
@@ -372,6 +391,8 @@ fn apply_diff_range<S: MetaSnapshot>(
             changes.phy_tbl_ids.extend(ids);
         }
     }
+    let mut version = catalog.schema_meta_version();
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs", &mut version);
     Ok(Ok(ReloadedCatalog::Diffs {
         previous_version: loaded,
         catalog,
@@ -1122,7 +1143,6 @@ pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(snapshot: &mut S, use
 
 /// Go `applyCreateTable`'s failpoint `repairFetchCreateTable`: a repair test
 /// loads its mock bad `TableInfo` into `RepairInfo` instead of the schema.
-#[cfg(feature = "failpoints")]
 fn repair_fetch_create_table(
     db_info: &GoShared<tidb_model::db::DBInfo>,
     table: &tidb_model::table_info::TableInfo,
@@ -1136,14 +1156,6 @@ fn repair_fetch_create_table(
         && REPAIR_INFO.check_and_fetch_repaired_table(db_info, &GoShared::new(table.clone()))
 }
 
-#[cfg(not(feature = "failpoints"))]
-fn repair_fetch_create_table(
-    _db_info: &GoShared<tidb_model::db::DBInfo>,
-    _table: &tidb_model::table_info::TableInfo,
-    _tp: ActionType,
-) -> bool {
-    false
-}
 
 /// Go `applyDropTable`'s catalog effect; an absent table is a no-op that
 /// answers nothing (`builder.go:969-971`), an absent database is Go's

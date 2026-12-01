@@ -739,6 +739,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `onGenGIDRetry` on both retries. Go tests ported: `TestGenGlobalIDFail`,
   `TestAddBatchJobError`, `TestGenGIDAndInsertJobsWithRetry` (its retry
   count; the done-channel and global-ID arithmetic are not checked).
+- [x] R5-22 (2026-12-01) `pkg/infoschema/issyncer`: `MockTryLoadDiffError`
+  (a failed diff load falls back to a full load, a new
+  `FullReloadReason::DiffLoadFailed`), `afterLoadSchemaDiffs`;
+  `tidb-failpoint` is a plain dependency (the `failpoints` feature only
+  turns it on), so the `cfg(feature)` gates and the no-op
+  `repair_fetch_create_table` twin are gone. Left:
+  `failed-fetch-schemas-with-tables`, `mock-load-schema-long-time` (no Go
+  test).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
