@@ -291,6 +291,19 @@ impl LazyClusterTransaction {
         Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, constant)
     }
 
+    /// Go `EnterNewTxn(EnterNewTxnBeforeStmt)` for an `autocommit = 0`
+    /// transaction: entered UNPREPARED (`isTxnPrepared` is false until the
+    /// warm-up's `prepareTxn` or the activation requests its timestamp).
+    #[must_use]
+    pub fn new_unprepared(
+        pessimistic: bool,
+        options: SessionTransactionOptions,
+        buffer: MutationBuffer,
+        oracle: OracleFuture,
+    ) -> Self {
+        Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, None)
+    }
+
     fn unprepared(self, oracle: OracleFuture, constant: Option<ConstantFuture>) -> Self {
         {
             let mut state = self.shared.state();

@@ -418,6 +418,32 @@ fn update_schema_if_necessary(
 /// Go preprocessor's `stmtTp == TypeSelect` when it reaches the statement's
 /// tables, which is when `staleReadProcessor.OnSelectTable` runs: a SELECT,
 /// or an EXPLAIN of one (`ExplainStmt` sets no statement type of its own).
+/// Each table's `AS OF`, in the order Go's preprocessor visits them, taken
+/// off the statement.
+struct StripAsOf {
+    taken: Vec<Option<tidb_ast::Expr>>,
+}
+
+impl StripAsOf {
+    fn strip(stmt: &mut Stmt) -> Self {
+        let mut visitor = Self { taken: Vec::new() };
+        tidb_ast::Visitable::accept(stmt, &mut visitor);
+        visitor
+    }
+}
+
+impl tidb_ast::Visitor for StripAsOf {
+    fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
+            self.taken.push(table_ref.as_of.take().map(|expr| *expr));
+        }
+        false
+    }
+    fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        true
+    }
+}
+
 fn reads_as_select(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Query(_) => true,
@@ -1378,24 +1404,8 @@ impl Session {
         &mut self,
         stmt: &Stmt,
     ) -> Result<Option<PendingExecution>, DriverError> {
-        /// Each table's `AS OF`, in the order Go's preprocessor visits them.
-        struct StripAsOf {
-            taken: Vec<Option<tidb_ast::Expr>>,
-        }
-        impl tidb_ast::Visitor for StripAsOf {
-            fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-                if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
-                    self.taken.push(table_ref.as_of.take().map(|expr| *expr));
-                }
-                false
-            }
-            fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-                true
-            }
-        }
         let mut stripped = stmt.clone();
-        let mut visitor = StripAsOf { taken: Vec::new() };
-        tidb_ast::Visitable::accept(&mut stripped, &mut visitor);
+        let visitor = StripAsOf::strip(&mut stripped);
         if visitor.taken.iter().all(Option::is_none) {
             return Ok(None);
         }
@@ -1704,9 +1714,13 @@ impl Session {
         // Go `resolveExecuteStmt`: an EXECUTE of a statement PREPAREd as a
         // stale read reads where its evaluator says.
         if prepared.is_some() {
-            if let Some(evaluator) = self.executing_snapshot_ts_evaluator {
-                let ts = self.executing_prepared_stale_read_ts(evaluator)?;
-                return self.run_statement_as_of(ts, stmt, true);
+            match self.executing_snapshot_ts_evaluator {
+                // The statement's own `AS OF`, evaluated below.
+                None | Some(tidb_planner::plan_cache_utils::SnapshotTsEvaluator::AsOf) => {}
+                Some(evaluator) => {
+                    let ts = self.executing_prepared_stale_read_ts(evaluator)?;
+                    return self.run_statement_as_of(ts, stmt, true);
+                }
             }
         }
         // A statement whose table references carry `AS OF TIMESTAMP` runs
@@ -3026,31 +3040,103 @@ impl Session {
         Ok((ts != 0).then_some(ts))
     }
 
-    /// Go `staleReadProcessor.OnSelectTable` as PREPARE's preprocess runs it,
-    /// for the evaluator it leaves on `PlanCacheStmt.SnapshotTSEvaluator`:
-    /// in a transaction there is none (`evaluateFromTxn`), a table read
-    /// `AS OF` keeps its expression, and otherwise `@@tx_read_ts` (used, as
-    /// `UseTxnReadTS` marks it) or `tidb_read_staleness` fixes it. External
-    /// timestamps leave none (`setEvaluatedTSWithoutEvaluator`).
-    pub(crate) fn prepared_snapshot_ts_evaluator(
+    /// Go `staleReadProcessor` as PREPARE's preprocess runs it over a
+    /// SELECT's tables (`OnSelectTable`, `updateStateFromStaleReadProcessor`):
+    /// the evaluator it leaves on `PlanCacheStmt.SnapshotTSEvaluator`, and
+    /// the snapshot's information schema PREPARE plans against when the
+    /// statement reads stale. In a transaction the transaction's schema
+    /// stands (`evaluateFromTxn`). Otherwise the first table's `AS OF`,
+    /// `@@tx_read_ts` (used, as `UseTxnReadTS` marks it), `tidb_read_staleness`
+    /// or an external timestamp (which leaves no evaluator,
+    /// `setEvaluatedTSWithoutEvaluator`) fixes the read, and every later
+    /// table must name the same instant.
+    pub(crate) fn prepare_stale_read(
         &mut self,
         statement: &Stmt,
         preprocessed: &tidb_planner::preprocess::PreprocessorReturn,
-    ) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
+    ) -> Result<
+        (
+            Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+            Option<SessionExtendedInfoSchema>,
+        ),
+        DriverError,
+    > {
         use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
-        if !reads_as_select(statement)
-            || preprocessed.table_names.is_empty()
-            || preprocessed.has_as_of
-            || self.in_transaction()
-        {
-            return None;
+        let as_of_error = |cause: &str| {
+            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+        };
+        if !reads_as_select(statement) || preprocessed.table_names.is_empty() {
+            return Ok((None, None));
         }
+        // Go `SessionVars.InTxn`: the status flag, which the implicit
+        // transaction a protocol PREPARE plans under leaves clear.
+        if self.server_status_in_trans() {
+            if preprocessed.has_as_of {
+                return Err(as_of_error("as of timestamp can't be set in transaction."));
+            }
+            return Ok((None, None));
+        }
+        let mut tables = Vec::new();
+        if preprocessed.has_as_of {
+            tables = StripAsOf::strip(&mut statement.clone()).taken;
+        }
+        let mut tables = tables.into_iter();
+        // The first table evaluates the processor.
+        let stmt_ts = match tables.next().flatten() {
+            Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
+            None => 0,
+        };
+        // Go `evaluateFromStmtTSOrSysVariable`.
         let txn_read_ts = self.vars.use_txn_read_ts();
-        if txn_read_ts > 0 {
-            return Some(SnapshotTsEvaluator::Ts(txn_read_ts));
+        if txn_read_ts > 0 && stmt_ts > 0 {
+            return Err(as_of_error("can't use select as of while already set transaction as of"));
         }
-        let staleness = self.read_staleness_seconds();
-        (staleness != 0).then_some(SnapshotTsEvaluator::ReadStaleness(staleness))
+        let (ts, evaluator) = if stmt_ts > 0 {
+            (stmt_ts, Some(SnapshotTsEvaluator::AsOf))
+        } else if txn_read_ts > 0 {
+            (txn_read_ts, Some(SnapshotTsEvaluator::Ts(txn_read_ts)))
+        } else {
+            let staleness = self.read_staleness_seconds();
+            if staleness != 0 {
+                (
+                    self.calculate_ts_with_read_staleness(staleness)?,
+                    Some(SnapshotTsEvaluator::ReadStaleness(staleness)),
+                )
+            } else if let Some(ts) = self.external_read_ts()? {
+                (ts, None)
+            } else {
+                (0, None)
+            }
+        };
+        // Every later table names the statement's instant.
+        for expr in tables {
+            let table_ts = match expr {
+                Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
+                None => 0,
+            };
+            if table_ts != stmt_ts {
+                return Err(as_of_error("can not set different time in the as of"));
+            }
+        }
+        if ts == 0 {
+            return Ok((None, None));
+        }
+        Ok((evaluator, Some(self.snapshot_info_schema_at(ts)?)))
+    }
+
+    /// Go `GetSessionSnapshotInfoSchema`: the information schema at `ts`,
+    /// the one `@@tx_read_ts` or `tidb_snapshot` already loaded when it is
+    /// that instant's. The store refuses a future ts.
+    fn snapshot_info_schema_at(&mut self, ts: u64) -> Result<SessionExtendedInfoSchema, DriverError> {
+        if let Some((selected, catalog)) = &self.snapshot_schema {
+            if *selected == ts {
+                return Ok(catalog.clone());
+            }
+        }
+        let provider = self.snapshot_schema_provider.clone().ok_or_else(|| {
+            DriverError::unsupported("stale reads require the store's snapshot schema provider")
+        })?;
+        provider(ts, self.current_resource_group(), false)
     }
 
     /// Sets the evaluator of the prepared statement an EXECUTE runs (Go
@@ -3076,6 +3162,7 @@ impl Session {
             return Err(as_of_error("as of timestamp can't be set in transaction."));
         }
         let stmt_ts = match evaluator {
+            SnapshotTsEvaluator::AsOf => unreachable!("the statement's own AS OF is evaluated with it"),
             SnapshotTsEvaluator::Ts(ts) => ts,
             SnapshotTsEvaluator::ReadStaleness(seconds) => self.calculate_ts_with_read_staleness(seconds)?,
         };

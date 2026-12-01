@@ -833,10 +833,13 @@ pub trait PlanCacheSessionContext {
 
 /// Go `PlanCacheStmt.SnapshotTSEvaluator`: how every EXECUTE of a statement
 /// PREPAREd as a stale read finds its read ts, as the PREPARE's stale read
-/// processor left it. A table read `AS OF` needs none here: its expression is
-/// retained in the statement and evaluated again by each EXECUTE.
+/// processor left it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotTsEvaluator {
+    /// Go `OnSelectTable`'s `parseAndValidateAsOf` over the table's `AS OF`:
+    /// the expression the retained statement carries, evaluated again by
+    /// each EXECUTE.
+    AsOf,
     /// Go `setEvaluatedTS`'s evaluator: the `@@tx_read_ts` PREPARE used.
     Ts(u64),
     /// Go `getTsEvaluatorFromReadStaleness`: `CalculateTsWithReadStaleness`

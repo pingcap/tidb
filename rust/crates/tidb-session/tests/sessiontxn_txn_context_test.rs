@@ -460,6 +460,35 @@ fn test_txn_context_for_prepare_execute() {
     tk.must_exec("rollback");
 }
 
+/// Go `TestStaleReadInPrepare`.
+#[test]
+fn test_stale_read_in_prepare() {
+    let (setup, _fp) = setup_txn_context_test();
+    let mut tk = setup.new_tk();
+    tk.must_exec("use test");
+
+    tk.must_exec("create table tt (id int primary key, v int)");
+    tk.must_exec("insert into tt values(1, 10)");
+    tk.must_exec("do sleep(0.1)");
+    tk.must_exec("set @a=now(6)");
+    tk.must_exec("do sleep(0.1)");
+
+    let (st, _, _, error) = tk.prepare_stmt("select v from tt where id=1");
+    assert!(error.is_none(), "{error:?}");
+
+    tk.must_exec("update tt set v=11 where id=1");
+    execute_prepared(&mut tk, st, &["11"]);
+
+    tk.must_exec("set @@tx_read_ts=@a");
+    execute_prepared(&mut tk, st, &["10"]);
+
+    tk.must_exec("update tt set v=12 where id=1");
+    tk.must_exec("set @@tx_read_ts=''");
+    execute_prepared(&mut tk, st, &["12"]);
+    execute_prepared(&mut tk, st, &["12"]);
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+}
+
 /// Go `requireSnapshotInfoSchemaVersion`: the session's snapshot
 /// information schema has `version`.
 fn require_snapshot_info_schema_version(tk: &mut TestKit, version: u64) {
@@ -467,10 +496,20 @@ fn require_snapshot_info_schema_version(tk: &mut TestKit, version: u64) {
     assert_eq!(tk.session().info_schema_version().unwrap(), version as i64);
 }
 
-/// Go `TestTxnContextForStaleReadInPrepare`. Go's checks of each
-/// `PlanCacheStmt`'s `SnapshotTSEvaluator` / `SchemaVersion` read planner
-/// internals this port does not expose; the paths, schemas and rows are
-/// checked as Go checks them.
+/// Go `checkPreparedStmtSnapshotState`'s evaluator half. Its
+/// `SchemaVersion` half reads Go's `SchemaMetaVersion`, where this port's
+/// prepared statement keeps the catalog's mutation counter (the plan cache's
+/// key); PREPARE's stale schema is checked by its effect in
+/// `test_prepare_resolves_names_at_the_stale_read`.
+fn check_prepared_stmt_snapshot_state(
+    (evaluator, _): (Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>, u64),
+    _expected_schema_version: u64,
+    expect_snapshot_evaluator: bool,
+) {
+    assert_eq!(expect_snapshot_evaluator, evaluator.is_some(), "{evaluator:?}");
+}
+
+/// Go `TestTxnContextForStaleReadInPrepare`.
 #[test]
 fn test_txn_context_for_stale_read_in_prepare() {
     let (setup, _fp) = setup_txn_context_test();
@@ -489,6 +528,10 @@ fn test_txn_context_for_stale_read_in_prepare() {
     assert!(error.is_none(), "{error:?}");
     let (stmt_id2, _, _, error) = tk.prepare_stmt("select * from t1 as of timestamp @a where id=1 ");
     assert!(error.is_none(), "{error:?}");
+    check_prepared_stmt_snapshot_state(tk.prepared_stmt_snapshot_state(stmt_id1), 0, false);
+    check_prepared_stmt_snapshot_state(tk.prepared_stmt_snapshot_state(stmt_id2), is1, true);
+    check_prepared_stmt_snapshot_state(tk.prepared_name_snapshot_state("s1"), 0, false);
+    check_prepared_stmt_snapshot_state(tk.prepared_name_snapshot_state("s2"), is1, true);
 
     // change schema
     tk.must_exec("use test");
@@ -503,6 +546,8 @@ fn test_txn_context_for_stale_read_in_prepare() {
     tk.must_exec("set @@tx_read_ts=@a");
     tk.must_exec("prepare s3 from 'select * from t1 where id=1 '");
     tk.must_exec("set @@tx_read_ts=''");
+    check_prepared_stmt_snapshot_state(tk.prepared_stmt_snapshot_state(stmt_id3), is1, true);
+    check_prepared_stmt_snapshot_state(tk.prepared_name_snapshot_state("s3"), is1, true);
 
     // tx_read_ts
     tk.must_exec("set @@tx_read_ts=@a");
@@ -548,4 +593,236 @@ fn test_txn_context_for_stale_read_in_prepare() {
     do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| execute_prepared(tk, stmt_id1, &["1 11"]));
     tk.session().set_assert_txn_info_schema(None);
     tk.must_exec("set @@tx_read_ts=''");
+}
+
+/// Go `TestTxnContextPreparedStmtWithForUpdate` (classic kernel: Go skips it
+/// under next-gen, where MDL is always on).
+#[test]
+fn test_txn_context_prepared_stmt_with_for_update() {
+    let (setup, _fp) = setup_txn_context_test();
+    let mut tk = setup.new_tk();
+    tk.must_exec("set global tidb_enable_metadata_lock=0");
+    tk.must_exec("use test");
+
+    let is1 = setup.schema_version();
+
+    let (stmt_id1, _, _, error) = tk.prepare_stmt("select * from t1 where id=1 for update");
+    assert!(error.is_none(), "{error:?}");
+    tk.must_exec("prepare s from 'select * from t1 where id=1 for update'");
+    tk.must_exec("begin pessimistic");
+
+    // change schema
+    let mut tk2 = setup.new_tk();
+    tk2.must_exec("use test");
+    tk2.must_exec("alter table t1 add column(c int default 100)");
+    tk2.must_exec("update t1 set v=11 where id=1");
+
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1 for update").check(["1 11"]);
+    });
+
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| execute_prepared(tk, stmt_id1, &["1 11"]));
+
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("execute s").check(["1 11"]);
+    });
+
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("rollback");
+}
+
+/// Go `TestStillWriteConflictAfterRetry` (issue 35459), every
+/// `testfork` pick.
+#[test]
+fn test_still_write_conflict_after_retry() {
+    use tidb_sessiontxn::failpoint::{BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN, BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR};
+    let (setup, _fp) = setup_txn_context_test();
+
+    let queries = [
+        "select * from t1 for update",
+        "select * from t1 where id=1 for update",
+        "select * from t1 where id in (1, 2, 3) for update",
+        "select * from t1 where id=1 and v>0 for update",
+        "select * from t1 where id=1 for update union select * from t1 where id=1 for update",
+        "update t1 set v=v+1",
+        "update t1 set v=v+1 where id=1",
+        "update t1 set v=v+1 where id=1 and v>0",
+        "update t1 set v=v+1 where id in (1, 2, 3)",
+        "update t1 set v=v+1 where id in (1, 2, 3) and v>0",
+    ];
+
+    for isolation in ["REPEATABLE-READ", "READ-COMMITTED"] {
+        for autocommit in [0, 1] {
+            for query in queries {
+                let mut tk = setup.new_tk();
+                tk.must_exec("use test");
+                tk.must_exec("truncate table t1");
+                tk.must_exec("insert into t1 values(1, 10)");
+                // Fair locking avoids conflicting again after retry in this case. Disable it for this test.
+                tk.must_exec("set @@tidb_pessimistic_txn_fair_locking = 0");
+                let mut tk2 = SteppedTestKit::new(setup.new_tk());
+
+                tk2.must_exec("use test");
+                tk2.must_exec("set @@tidb_txn_mode = 'pessimistic'");
+                tk2.must_exec("set @@tidb_pessimistic_txn_fair_locking = 0");
+                tk2.must_exec(&format!("set tx_isolation = '{isolation}'"));
+                tk2.must_exec(&format!("set autocommit={autocommit}"));
+                if autocommit == 1 {
+                    tk2.must_exec("begin");
+                }
+
+                tk2.set_break_points(&[BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN, BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR]);
+
+                let is_select = query.starts_with("select");
+                if is_select {
+                    tk2.stepped_must_query(query);
+                } else {
+                    tk2.stepped_must_exec(query);
+                }
+
+                // Pause the session before the executor first run and then update the record in another session
+                tk2.expect_stop_on_break_point(BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN);
+                tk.must_exec("update t1 set v=v+1");
+
+                // Session continues, it should get a lock error and retry, we pause the session before the executor's next run
+                // and then update the record in another session again.
+                tk2.continue_().expect_stop_on_break_point(BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR);
+                tk.must_exec("update t1 set v=v+1");
+
+                // Because the record is updated by another session again, when this session continues, it will get a lock error again.
+                tk2.continue_().expect_stop_on_break_point(BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR);
+                tk2.continue_().expect_idle();
+                if is_select {
+                    tk2.get_query_result().check(["1 12"]);
+                } else {
+                    tk2.must_exec("commit");
+                    tk2.must_query("select * from t1").check(["1 13"]);
+                }
+                tk2.must_exec("rollback");
+            }
+        }
+    }
+}
+
+/// Go `TestOptimisticTxnRetryInPessimisticMode` (pessimistic-auto-commit
+/// off, the default), every `testfork` pick.
+#[test]
+fn test_optimistic_txn_retry_in_pessimistic_mode() {
+    use tidb_sessiontxn::failpoint::{BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN, BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR};
+    let (setup, _fp) = setup_txn_context_test();
+
+    let queries = [
+        "update t1 set v=v+1",
+        "update t1 set v=v+1 where id=1",
+        "update t1 set v=v+1 where id=1 and v>0",
+        "update t1 set v=v+1 where id in (1, 2, 3)",
+        "update t1 set v=v+1 where id in (1, 2, 3) and v>0",
+    ];
+
+    for conflict_after_transfer in [true, false] {
+        for double_conflict_after_transfer in [true, false] {
+            // Only conflictAfterTransfer being true allows doubleConflictAfterTransfer being true.
+            if !conflict_after_transfer && double_conflict_after_transfer {
+                continue;
+            }
+            for query in queries {
+                let mut tk = setup.new_tk();
+                tk.must_exec("use test");
+                tk.must_exec("truncate table t1");
+                tk.must_exec("insert into t1 values(1, 10)");
+                let mut tk2 = SteppedTestKit::new(setup.new_tk());
+
+                tk2.must_exec("use test");
+                tk2.must_exec("set @@tidb_txn_mode = 'pessimistic'");
+                tk2.must_exec("set autocommit = 1");
+
+                // If `tidb_pessimistic_txn_fair_locking` is enabled, the double conflict case is
+                // avoided. Disable it to run this test.
+                if double_conflict_after_transfer {
+                    tk2.must_exec("set @@tidb_pessimistic_txn_fair_locking = 0");
+                }
+
+                tk2.set_break_points(&[BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN, BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR]);
+
+                tk2.stepped_must_exec(query);
+
+                // Pause the session before the executor first run and then update the record in another session
+                tk2.expect_stop_on_break_point(BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN);
+                // After this update, tk2's statement will encounter write conflict. As it's an autocommit transaction,
+                // it will transfer to pessimistic transaction mode.
+                tk.must_exec("update t1 set v=v+1");
+
+                if conflict_after_transfer {
+                    tk2.continue_().expect_stop_on_break_point(BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN);
+                    tk.must_exec("update t1 set v=v+1");
+
+                    if double_conflict_after_transfer {
+                        // Session continues, it should get a lock error and retry, we pause the session before the executor's next run
+                        // and then update the record in another session again.
+                        tk2.continue_().expect_stop_on_break_point(BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR);
+                        tk.must_exec("update t1 set v=v+1");
+                    }
+
+                    // Because the record is updated by another session again, when this session continues, it will get a lock error again.
+                    tk2.continue_().expect_stop_on_break_point(BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR);
+                    tk2.continue_().expect_idle();
+
+                    if double_conflict_after_transfer {
+                        tk2.must_query("select * from t1").check(["1 14"]);
+                    } else {
+                        tk2.must_query("select * from t1").check(["1 13"]);
+                    }
+                } else {
+                    tk2.continue_().expect_stop_on_break_point(BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN);
+                    tk2.continue_().expect_idle();
+
+                    tk2.must_query("select * from t1").check(["1 12"]);
+                }
+                tk2.must_exec("rollback");
+            }
+        }
+    }
+}
+
+/// Go `Preprocess(..., InPrepare)`'s stale read processor: PREPARE resolves
+/// its names against the stale read's information schema, and refuses an
+/// `AS OF` where the processor does. `./gorun-master` answers each of these
+/// the same way (a table created after `@a` does not exist to a PREPARE
+/// under `@@tx_read_ts=@a`).
+#[test]
+fn test_prepare_resolves_names_at_the_stale_read() {
+    let (setup, _fp) = setup_txn_context_test();
+    let mut tk = setup.new_tk();
+    tk.must_exec("use test");
+    tk.must_exec("begin");
+    tk.must_exec("set @a=tidb_parse_tso(@@tidb_current_ts)");
+    tk.must_exec("commit");
+    tk.must_exec("create table t9 (id int)");
+
+    tk.must_exec("set @@tx_read_ts=@a");
+    let error = tk.exec_to_err("prepare p9 from 'select * from t9'").expect("t9 is not in the stale schema");
+    assert_eq!(error.code, 1146, "{error:?}");
+    tk.must_exec("set @@tx_read_ts=@a");
+    let (_, _, _, error) = tk.prepare_stmt("select * from t9");
+    assert_eq!(error.expect("t9 is not in the stale schema").code, 1146);
+    tk.must_exec("set @@tx_read_ts=''");
+    tk.must_exec("prepare p9 from 'select * from t9'");
+    let (_, _, _, error) = tk.prepare_stmt("select * from t9");
+    assert!(error.is_none(), "{error:?}");
+    // A protocol PREPARE builds its plan as `PREPARE ... FROM` does.
+    let (_, _, _, error) = tk.prepare_stmt("select * from no_such_table");
+    assert_eq!(error.expect("refused at PREPARE").message, "Table 'test.no_such_table' doesn't exist");
+
+    tk.must_exec("set @@tx_read_ts=@a");
+    let error = tk.exec_to_err("prepare p1 from 'select * from t1 as of timestamp @a'").expect("refused");
+    assert_eq!(error.message, "invalid as of timestamp: can't use select as of while already set transaction as of");
+    tk.must_exec("set @@tx_read_ts=''");
+
+    tk.must_exec("begin");
+    let error = tk.exec_to_err("prepare p1 from 'select * from t1 as of timestamp @a'").expect("refused");
+    assert_eq!(error.message, "invalid as of timestamp: as of timestamp can't be set in transaction.");
+    tk.must_exec("rollback");
+
+    tk.must_exec("prepare p1 from 'select * from t1 as of timestamp @a'");
 }

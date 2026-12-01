@@ -19,6 +19,15 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Go `BreakPointBeforeExecutorFirstRun`: the stop point where the session
+/// stops before the executor's first run. Only for tests.
+pub const BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN: &str = "beforeExecutorFirstRun";
+
+/// Go `BreakPointOnStmtRetryAfterLockError`: the stop point where the
+/// session stops after `OnStmtRetry` when a lock error happens. Only for
+/// tests.
+pub const BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR: &str = "lockErrorAndThenOnStmtRetryCalled";
+
 /// Go `TsoRequestCount`, `TsoWaitCount`, `TsoUseConstantCount` and
 /// `CallOnStmtRetryCount`.
 #[derive(Debug, Default)]

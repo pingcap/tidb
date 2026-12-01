@@ -1144,7 +1144,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn lock_error_retry_breakpoint(&self) {
-        tidb_breakpoint::inject(&*self.session, "lockErrorAndThenOnStmtRetryCalled");
+        tidb_breakpoint::inject(&*self.session, tidb_sessiontxn::failpoint::BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR);
     }
 
     fn take_execution_lock_failure(&self) -> Option<StatementLockFailure> {

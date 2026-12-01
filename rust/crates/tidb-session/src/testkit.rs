@@ -29,6 +29,9 @@ use tidb_terror::MysqlError;
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 use crate::{Session, StmtResult};
 
+mod stepped;
+pub use stepped::SteppedTestKit;
+
 /// Go `testkit.TestKit`: one connection to a mock store.
 pub struct TestKit {
     session: Session,
@@ -156,6 +159,35 @@ impl TestKit {
             Ok(_) => (TkResult::nil(), None),
             Err(error) => (TkResult::nil(), Some(error.to_mysql_error())),
         }
+    }
+
+    /// Go `GetPreparedStmtByID(stmtID)`'s `SnapshotTSEvaluator` and
+    /// `SchemaVersion`.
+    pub fn prepared_stmt_snapshot_state(
+        &self,
+        stmt_id: u32,
+    ) -> (Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>, u64) {
+        let prepared = self
+            .prepared
+            .get(stmt_id as usize - 1)
+            .and_then(Option::as_ref)
+            .and_then(crate::domain::session_api::PreparedGeneral::prepared_ast)
+            .unwrap_or_else(|| panic!("prepared statement {stmt_id} not found"));
+        (prepared.snapshot_ts_evaluator(), prepared.schema_version())
+    }
+
+    /// Go `GetPreparedStmtByName(name)`'s `SnapshotTSEvaluator` and
+    /// `SchemaVersion`.
+    pub fn prepared_name_snapshot_state(
+        &mut self,
+        name: &str,
+    ) -> (Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>, u64) {
+        let prepared = self
+            .session()
+            .prepared_statements
+            .get(name)
+            .unwrap_or_else(|| panic!("prepared statement {name} not found"));
+        (prepared.snapshot_ts_evaluator, prepared.schema_version)
     }
 
     /// Go `tk.Session().DropPreparedStmt(stmtID)`.

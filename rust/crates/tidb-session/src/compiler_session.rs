@@ -18,12 +18,18 @@
 use crate::*;
 
 impl tidb_executor::compiler::CompilerSession for Session {
-    fn prepare_snapshot_ts_evaluator(
+    fn prepare_stale_read(
         &mut self,
         statement: &tidb_ast::Stmt,
         preprocessed: &tidb_planner::preprocess::PreprocessorReturn,
-    ) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
-        self.prepared_snapshot_ts_evaluator(statement, preprocessed)
+    ) -> Result<
+        (
+            Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+            Option<SessionExtendedInfoSchema>,
+        ),
+        DriverError,
+    > {
+        Session::prepare_stale_read(self, statement, preprocessed)
     }
 
 

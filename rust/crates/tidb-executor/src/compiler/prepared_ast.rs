@@ -117,6 +117,12 @@ impl PreparedAst {
         error
     }
 
+    /// Go `PlanCacheStmt.SchemaVersion`.
+    #[must_use]
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Go `planCachePreprocess`: retain the schema version after successful preprocessing.
     pub fn set_schema_version(&self, version: u64) {
         self.schema_version
@@ -231,12 +237,31 @@ pub trait PreparedAstCompile: super::CompilerSession {
         let preprocessed =
             tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
                 .map_err(crate::driver::planner_error_to_driver)?;
-        let snapshot_ts_evaluator = self.prepare_snapshot_ts_evaluator(&statement, &preprocessed);
+        let (snapshot_ts_evaluator, stale_info_schema) =
+            self.prepare_stale_read(&statement, &preprocessed)?;
         let parameter_count = crate::parsed_parameter_count(&statement);
         let privilege_requests = self.collect_table_privileges(&statement, true)?;
         let planner_context = self.statement_context_for_stmt(&statement, false);
+        // Go `GeneratePlanCacheStmtWithAST`'s build: a PREPARE of what does
+        // not plan is refused now, against the schema it resolves in.
+        {
+            use super::prepared::PrepareExec as _;
+            let validated_query = self.prepare_validated_query(&statement)?;
+            let catalog = match &stale_info_schema {
+                Some(catalog) => catalog.clone(),
+                None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
+            };
+            self.check_prepare_plan(validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
+        }
         let (dml_plan, select_plan, cacheable) = {
-            let catalog = self.lock_catalog()?;
+            let guard;
+            let catalog = match &stale_info_schema {
+                Some(catalog) => catalog,
+                None => {
+                    guard = self.lock_catalog()?;
+                    &*guard
+                }
+            };
             let cacheable = {
                 let mut candidate = statement.clone();
                 self.prepared_statement_cacheable(&mut candidate, &catalog)
@@ -272,8 +297,12 @@ pub trait PreparedAstCompile: super::CompilerSession {
         // Go `GeneratePlanCacheStmtWithAST` ends with `checkPreparedPriv`:
         // PREPARE itself is refused without the statement's privileges.
         self.check_table_privilege_requests(&privilege_requests)?;
+        let schema_version = match &stale_info_schema {
+            Some(catalog) => catalog.schema_version(),
+            None => self.lock_catalog()?.schema_version(),
+        };
         Ok(PreparedAst::from_parsed(
-            self.lock_catalog()?.schema_version(),
+            schema_version,
             sql.to_owned(),
             statement,
             parameter_count,

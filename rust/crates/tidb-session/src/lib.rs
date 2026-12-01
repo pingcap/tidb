@@ -1350,7 +1350,7 @@ impl Session {
         {
             return;
         }
-        tidb_breakpoint::inject(self, "beforeExecutorFirstRun");
+        tidb_breakpoint::inject(self, tidb_sessiontxn::failpoint::BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN);
     }
 }
 

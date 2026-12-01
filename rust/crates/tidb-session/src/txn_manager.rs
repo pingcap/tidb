@@ -713,10 +713,6 @@ impl TxnManager {
         let counters = Arc::clone(session.tso_counters());
         let last_commit_ts = Arc::clone(&session.last_commit_ts_cell);
         let opener: TransactionOpener = Box::new(move |options| {
-            // Go `prepareTxn`'s `newOracleFuture`.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
-                counters.tso_request_count_inc();
-            }
             let transaction =
                 transactions.begin(pessimistic, fair_locking, &resource_group, options)?;
             // Go `txnFuture.wait`.
@@ -728,12 +724,21 @@ impl TxnManager {
             }
             Ok(transaction)
         });
+        // Go `prepareTxn`'s future is the warm-up's (or the activation's);
+        // until then the transaction is not prepared.
+        let oracle: OracleFuture = Box::new(move |_pipelined| {
+            // Go `prepareTxn`'s `newOracleFuture`.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
+                counters.tso_request_count_inc();
+            }
+            opener
+        });
         let isolation = session.isolation_for_provider();
-        self.set_explicit(Box::new(LazyClusterTransaction::new(
+        self.set_explicit(Box::new(LazyClusterTransaction::new_unprepared(
             pessimistic,
             Self::statement_transaction_options(session),
             self.buffer.clone(),
-            opener,
+            oracle,
         )), pessimistic, &isolation);
         self.pin_schema(session, schema_version);
     }
