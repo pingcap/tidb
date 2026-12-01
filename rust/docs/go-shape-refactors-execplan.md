@@ -882,6 +882,17 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `afterHandleBackfillTask`, `mockCommitFailedOnDDLCommand`
   (`TestPauseFailedOnCommit`). Also R5-41's `ru_v2_consumption` zero-value
   test, which the R5-41 gate caught.
+- [x] R5-43 (2026-12-02) Go `DDLExec.toErr`, and the mock store's schema
+  validator: a DDL that fails before its job is queued (or with
+  `ErrTableNotExists` after) answers `ErrInfoSchemaChanged` when the
+  statement's schema is outdated (Go `TestParallelDDLBeforeRunDDLJob`:
+  Rust answered "Duplicate column name"). The unistore node built its
+  validator but never bound it to its sessions, so mock-store commits also
+  skipped Go's schema lease check; Go's mock domain has one. Sites:
+  `afterGetSchemaAndTableByIdent`, `beforeDoModifyColumnSkipReorgCheck`,
+  `afterDoModifyColumnSkipReorgCheck`, `modifyColumnTypeWithData`,
+  `getModifyColumnType` (Go's deferred call over the step's own args);
+  `TestModifyColumnWithSkipReorg`, `TestModifyColumnIndexReorgAllowsNull`.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

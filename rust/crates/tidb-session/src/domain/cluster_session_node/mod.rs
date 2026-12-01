@@ -1543,6 +1543,38 @@ impl Session {
 /// Go `DDLExec` over this connection: the session's DDL state and the store
 /// steps the node takes for it.
 impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
+    /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
+    fn ddl_to_err(&mut self, error: SqlQueryError, stmt_schema_ver: i64) -> SqlQueryError {
+        let in_queue = self
+            .session
+            .process_plan_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_ddl_job_in_queue;
+        let table_not_exists = error.identity == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity());
+        if in_queue && !table_not_exists {
+            return error;
+        }
+        // Go `e.Ctx().Txn(true)`'s start timestamp.
+        let check_ts = match self.node.transactions.fresh_timestamp() {
+            Ok(ts) => ts,
+            Err(active_error) => {
+                tidb_logutil::bg_logger().error(
+                    "active txn failed",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error.to_string()))],
+                );
+                return error;
+            }
+        };
+        let Some(checker) = self.commit_hooks().schema_lease_checker() else {
+            return error;
+        };
+        match checker.check_schema_ver(check_ts, stmt_schema_ver) {
+            Err(schema_info_err) => SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema_info_err.error)),
+            Ok(()) => error,
+        }
+    }
+
     fn run_set_tiflash_replica(
         &mut self,
         sql: &str,

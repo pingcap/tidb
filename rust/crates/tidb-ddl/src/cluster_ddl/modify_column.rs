@@ -1421,7 +1421,23 @@ fn plan_modify_column_step(
             )
         })?;
     let mut args = args.read().clone();
-    let mut target = get_modify_column_info(txn, active, &mut args)?;
+    let step = plan_modify_column_step_with_args(txn, catalog, active, start_ts, outcome, counter_writes, &mut args);
+    // Go's deferred `failpoint.InjectCall("getModifyColumnType",
+    // args.ModifyColumnType)`: the kind the step decided.
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", &mut args.modify_column_type.clone());
+    step
+}
+
+fn plan_modify_column_step_with_args(
+    txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    start_ts: u64,
+    outcome: Option<&ReorgOutcome>,
+    counter_writes: &mut Vec<BufferMutation>,
+    args: &mut tidb_model::ModifyColumnArgs,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let mut target = get_modify_column_info(txn, active, args)?;
     let new = args
         .column
         .as_ref()
@@ -1482,14 +1498,14 @@ fn plan_modify_column_step(
                 txn,
                 active,
                 &mut target,
-                &mut args,
+                args,
                 start_ts,
             )?,
             modify_type::INDEX_REORG => rollback_modify_column_job_with_index_reorg(
                 txn,
                 active,
                 &mut target,
-                &mut args,
+                args,
                 start_ts,
             )?,
             _ => {
@@ -1549,7 +1565,7 @@ fn plan_modify_column_step(
                 txn,
                 active,
                 &mut target,
-                &mut args,
+                args,
                 &new,
                 outcome,
                 start_ts,
@@ -1600,24 +1616,24 @@ fn plan_modify_column_step(
         ));
     }
     if args.modify_column_type == modify_type::INDEX_REORG {
-        initialize_changing_indexes(&mut args, &mut target, &new)
+        initialize_changing_indexes(args, &mut target, &new)
             .map_err(|error| cancel_ddl_job(active, error))?;
         return do_modify_column_index_reorg(
             txn,
             active,
             &mut target,
-            &mut args,
+            args,
             outcome,
             start_ts,
         );
     }
-    let changing = get_changing_col(&mut args, &mut target, &new)
+    let changing = get_changing_col(args, &mut target, &new)
         .map_err(|error| cancel_ddl_job(active, error))?;
     do_modify_column_type_with_data(
         txn,
         active,
         &mut target,
-        &mut args,
+        args,
         changing,
         outcome,
         start_ts,
@@ -2238,7 +2254,10 @@ fn do_modify_column_with_check(
         active.job.state = JobState::ROLLINGBACK;
         return Err(column_in_change(&old, new.id));
     }
+    // For the first time we get here, just add the flag and check the
+    // existing data in the next round.
     if !has_modify_flag(&old) {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck", &mut ());
         return mark_modifying(txn, active, target, args, new, start_ts);
     }
     match checked_outcome(active, outcome) {
@@ -2255,6 +2274,7 @@ fn do_modify_column_with_check(
             Err(checked_refusal(code, message))
         }
         Some(None) => {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck", &mut ());
             if let Some(step) = revertible_point(txn, active, target, args, start_ts)? {
                 return Ok(step);
             }
@@ -2859,6 +2879,10 @@ fn do_modify_column_index_reorg(
                 .iter()
                 .map(|index| index.read().clone_like_go())
                 .collect();
+            tidb_failpoint::inject_call_ref::<crate::cluster_ddl::ModifyColumnTypeWithData>(
+                "github.com/pingcap/tidb/pkg/ddl/modifyColumnTypeWithData",
+                |f| f(&active.job, args),
+            );
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::DELETE_ONLY => match checked_outcome(active, outcome) {
@@ -3123,6 +3147,10 @@ fn do_modify_column_type_with_data(
                 .iter()
                 .map(|index| index.read().clone_like_go())
                 .collect();
+            tidb_failpoint::inject_call_ref::<crate::cluster_ddl::ModifyColumnTypeWithData>(
+                "github.com/pingcap/tidb/pkg/ddl/modifyColumnTypeWithData",
+                |f| f(&active.job, args),
+            );
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::DELETE_ONLY => {

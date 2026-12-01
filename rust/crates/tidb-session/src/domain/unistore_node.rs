@@ -837,7 +837,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         None,
     ))
     .with_stats_owner(stats_owner)
-    .with_schema_pins(schema_pins);
+    .with_schema_pins(schema_pins)
+    // Go `NewDomain`: the domain's one validator, which every session's
+    // commit and `DDLExec.toErr` check against.
+    .with_schema_validator(Arc::clone(&schema_validator));
     let factory = match spill_storage {
         Some(storage) => factory.with_spill_storage(storage),
         None => factory,

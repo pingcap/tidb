@@ -36,6 +36,10 @@ pub(crate) fn add_column_with_info<S: MetaSnapshot>(
     job_context: &dyn DdlSessionContext,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
+    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AfterGetSchemaAndTableByIdent>(
+        "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
+        |f| f(job_context),
+    );
     let stored = stored.read();
     let (mut added, _) = match build_add_column(
         &stored,

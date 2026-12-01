@@ -52,6 +52,15 @@ fn ddl_error(error: &tidb_ddl_build::plan_error::DdlPlanError) -> DriverError {
 /// The connection Go's `DDLExec` runs over: the session (Go `sctx`) and the
 /// store-side steps its node takes for it.
 pub trait DdlExec {
+    /// Go `DDLExec.Next`'s error path: "If the owner return ErrTableNotExists
+    /// error when running this DDL, it may be caused by schema changed,
+    /// otherwise, ErrTableNotExists can be returned before putting this DDL
+    /// job to the job queue" -- then `toErr` answers `ErrInfoSchemaChanged`
+    /// when the statement's schema (`stmt_schema_ver`) is outdated. A
+    /// connection without a schema validator answers the error as it is.
+    fn ddl_to_err(&mut self, error: SqlQueryError, _stmt_schema_ver: i64) -> SqlQueryError {
+        error
+    }
     /// Go `executor.ModifySchemaSetTiFlashReplica` calling its per-table method.
     fn run_set_tiflash_replica(
         &mut self,
@@ -424,10 +433,14 @@ pub trait DdlExec {
     /// leaves the earlier writes committed, as Go's does.
     fn run_ddl_exec(&mut self, sql: &str, parsed: &Stmt) -> Result<WriteOutcome, SqlQueryError> {
         self.begin_ddl_statement(parsed).map_err(map_error)?;
+        // Go `DDLExec.is`: the information schema the statement was built
+        // against.
+        let stmt_schema_ver = self.published_catalog().schema_meta_version();
         // Go `DDLExec.Next`'s `NewTxnInStmt` (`executor/ddl.go:151`).
         self.new_txn_in_stmt()?;
         self.record_new_txn_in_stmt();
-        self.execute_ddl(sql, parsed)?;
+        self.execute_ddl(sql, parsed)
+            .map_err(|error| self.ddl_to_err(error, stmt_schema_ver))?;
         // Go answers a DDL with an OK packet carrying no rows and no insert
         // id, whether it changed anything or was an IF [NOT] EXISTS no-op.
         Ok(WriteOutcome {

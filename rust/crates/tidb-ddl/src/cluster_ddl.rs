@@ -3466,6 +3466,14 @@ impl JobStepState {
 /// row update, which the test may replace (Go `job, &err`).
 pub type AfterUpdateJobToTable = dyn Fn(&Job, &mut Option<DdlPlanError>) + Send + Sync;
 
+/// Go `failpoint.InjectCall("modifyColumnTypeWithData", job, args)`'s
+/// function.
+pub type ModifyColumnTypeWithData = dyn Fn(&Job, &tidb_model::ModifyColumnArgs) + Send + Sync;
+
+/// Go `failpoint.InjectCall("afterGetSchemaAndTableByIdent", ctx)`'s
+/// function: the statement's session.
+pub type AfterGetSchemaAndTableByIdent = dyn Fn(&dyn DdlSessionContext) + Send + Sync;
+
 /// Go `failpoint.InjectCall("analyzeTableDone", job)`'s function.
 pub type AnalyzeTableDone = dyn Fn(&Job) + Send + Sync;
 

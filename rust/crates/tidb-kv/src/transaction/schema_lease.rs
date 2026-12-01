@@ -58,6 +58,17 @@ pub trait SchemaLeaseChecker: Send + Sync {
         check_ts: u64,
         related_physical_table_ids: &[i64],
     ) -> Result<(), SchemaLeaseError>;
+
+    /// Go `domain.NewSchemaChecker(validator, schemaVer, nil, true).Check(txnTS)`
+    /// (`DDLExec.toErr`): whether a statement planned at `schema_ver` ran on
+    /// an outdated schema, with no tables to narrow the check.
+    ///
+    /// # Errors
+    ///
+    /// The rendered `ErrInfoSchemaChanged` or `ErrInfoSchemaExpired`.
+    fn check_schema_ver(&self, _check_ts: u64, _schema_ver: i64) -> Result<(), SchemaLeaseError> {
+        Ok(())
+    }
 }
 
 /// What one transaction carries to its commit: the session's checker and
