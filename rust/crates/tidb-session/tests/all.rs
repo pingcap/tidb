@@ -121,6 +121,7 @@ mod ddl_integration_reorg_backfill_source;
 mod ddl_placement_policy_test;
 mod ddl_sequence_source;
 mod ddl_table_max_handle_source;
+mod ddl_tests_partition_db_partition_test;
 mod ddl_tests_partition_global_index_version_test;
 mod ddl_tests_partition_reorg_partition_leftover_index_test;
 mod ddl_tests_partition_reorg_partition_test;

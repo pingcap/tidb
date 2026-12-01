@@ -902,6 +902,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   found the owner's IF [NOT] EXISTS job warning built from the error's
   Display, so `SHOW WARNINGS` read "Note 1060 [schema:1060]Duplicate column
   name 'b'"; Go stores the error itself and shows its message.
+- [x] R5-45 (2026-12-02) `exchangePartitionAutoID` (Go
+  `TestExchangePartitionAutoID`: a row written into the partitioned table
+  while the exchange step's transaction is open moves both tables' auto IDs
+  past it); DXF's `initDistTaskLoop` transactions run under
+  `kv.InternalDistTask` (the manager's context and the
+  `InitializeRateLimiterParam` RunInNewTxn); register T35/T36 opened.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
