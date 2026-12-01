@@ -92,7 +92,7 @@ func testReadAndCompare(
 		loaded.build(ctx)
 
 		// check kvs sorted
-		parallelSort(loaded.kvs, func(a, b simplesst.KVPair) int {
+		parallelSort(loaded.kvs, func(a, b *simplesst.KVPair) int {
 			return bytes.Compare(a.Key, b.Key)
 		}, 8)
 		for _, kv := range loaded.kvs {

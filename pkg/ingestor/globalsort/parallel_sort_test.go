@@ -34,12 +34,13 @@ import (
 
 func TestParallelSort(t *testing.T) {
 	t.Run("partition", func(t *testing.T) {
+		compare := func(a, b *int) int { return cmp.Compare(*a, *b) }
 		for _, input := range [][]int{nil, {1}, {1, 1, 1}, {0, 1, 2, 3}, {3, 1, 2, 0, 1}} {
 			want := slices.Clone(input)
 			slices.Sort(want)
 			for _, pivot := range []int{-1, 0, 1, 2, 3, 4} {
 				data := slices.Clone(input)
-				boundary := partitionForSort(data, pivot, cmp.Compare[int])
+				boundary := partitionForSort(data, &pivot, compare)
 				require.GreaterOrEqual(t, boundary, 0)
 				require.LessOrEqual(t, boundary, len(data))
 				for _, value := range data[:boundary] {
@@ -52,7 +53,7 @@ func TestParallelSort(t *testing.T) {
 				require.Equal(t, want, data)
 
 				data = slices.Clone(input)
-				lower, upper := partitionEqualForSort(data, pivot, cmp.Compare[int])
+				lower, upper := partitionEqualForSort(data, &pivot, compare)
 				require.GreaterOrEqual(t, lower, 0)
 				require.LessOrEqual(t, lower, upper)
 				require.LessOrEqual(t, upper, len(data))
@@ -76,6 +77,7 @@ func TestParallelSort(t *testing.T) {
 		value int
 	}
 	compare := func(a, b pair) int { return cmp.Compare(a.key, b.key) }
+	comparePointers := func(a, b *pair) int { return cmp.Compare(a.key, b.key) }
 	comparePair := func(a, b pair) int {
 		if order := compare(a, b); order != 0 {
 			return order
@@ -95,9 +97,9 @@ func TestParallelSort(t *testing.T) {
 					want := slices.Clone(data)
 					slices.SortFunc(want, comparePair)
 					var comparisons atomic.Int64
-					parallelSort(data, func(a, b pair) int {
+					parallelSort(data, func(a, b *pair) int {
 						comparisons.Add(1)
-						return compare(a, b)
+						return comparePointers(a, b)
 					}, concurrency)
 					require.True(t, slices.IsSortedFunc(data, compare))
 					// Equal keys should leave the recursion together. Allow pivot
@@ -149,7 +151,7 @@ func TestParallelSort(t *testing.T) {
 				for _, concurrency := range []int{-1, 0, 1, 2, 3, 8, math.MaxInt} {
 					t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
 						data := slices.Clone(original)
-						parallelSort(data, compare, concurrency)
+						parallelSort(data, comparePointers, concurrency)
 						require.True(t, slices.IsSortedFunc(data, compare))
 						// Equal keys need not retain their order, but their values must stay attached.
 						slices.SortFunc(data, comparePair)
@@ -190,7 +192,8 @@ func TestParallelSortConcurrency(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			var lowerEntered, upperEntered atomic.Bool
-			parallelSort(call.data, func(a, b int) int {
+			parallelSort(call.data, func(aPtr, bPtr *int) int {
+				a, b := *aPtr, *bPtr
 				active := call.active.Add(1)
 				for previous := call.maxActive.Load(); active > previous; previous = call.maxActive.Load() {
 					if call.maxActive.CompareAndSwap(previous, active) {
@@ -299,7 +302,7 @@ func benchmarkParallelSort(b *testing.B, size int) {
 						b.StopTimer()
 						copy(data, input)
 						b.StartTimer()
-						parallelSort(data, compare, concurrency)
+						parallelSort(data, func(a, b *kv) int { return bytes.Compare(a.key, b.key) }, concurrency)
 					}
 				})
 				b.Run(name+"/sorty", func(b *testing.B) {

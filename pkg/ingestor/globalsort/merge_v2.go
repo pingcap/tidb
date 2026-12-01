@@ -155,7 +155,7 @@ func MergeOverlappingFilesV2(
 		loaded.build(ctx)
 		readTime := time.Since(now)
 		now = time.Now()
-		parallelSort(loaded.kvs, func(a, b simplesst.KVPair) int {
+		parallelSort(loaded.kvs, func(a, b *simplesst.KVPair) int {
 			return bytes.Compare(a.Key, b.Key)
 		}, concurrency)
 		sortTime := time.Since(now)

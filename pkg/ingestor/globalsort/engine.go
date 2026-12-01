@@ -335,7 +335,7 @@ func (e *Engine) loadRangeBatchData(
 	readDurHist.Observe(readSecond)
 
 	sortStart := time.Now()
-	parallelSort(e.memKVsAndBuffers.kvs, func(a, b simplesst.KVPair) int {
+	parallelSort(e.memKVsAndBuffers.kvs, func(a, b *simplesst.KVPair) int {
 		failpoint.InjectCall("duringSortKVs", e)
 		return bytes.Compare(a.Key, b.Key)
 	}, int(e.workerConcurrency.Load())*2)

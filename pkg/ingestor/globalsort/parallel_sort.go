@@ -17,17 +17,19 @@ package globalsort
 import (
 	"math/bits"
 	"slices"
+	"sort"
 	"sync"
 )
 
 const minParallelSortSize = 4096
 
 // parallelSort sorts data in place using at most max(concurrency, 1) goroutines,
-// including the caller. compare must support concurrent calls.
-func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
+// including the caller. compare must support concurrent calls and must not modify
+// or retain its arguments. Passing pointers avoids copying large records per comparison.
+func parallelSort[T any](data []T, compare func(*T, *T) int, concurrency int) {
 	concurrency = min(concurrency, len(data)/minParallelSortSize)
 	if concurrency <= 1 {
-		slices.SortFunc(data, compare)
+		sort.Sort(sortSlice[T]{data, compare})
 		return
 	}
 	// Slots belong to this call and can be reused as workers finish, so an
@@ -37,22 +39,23 @@ func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
 	var sortRange func([]T, int)
 	sortRange = func(data []T, depth int) {
 		if len(data) <= minParallelSortSize || depth == 0 {
-			slices.SortFunc(data, compare)
+			sort.Sort(sortSlice[T]{data, compare})
 			return
 		}
 		// Sample across the range to balance concatenated sorted file runs.
-		var samples [31]T
+		var samples [31]*T
 		step := len(data) / len(samples)
 		for i := range samples {
-			samples[i] = data[step/2+i*step]
+			samples[i] = &data[step/2+i*step]
 		}
 		slices.SortFunc(samples[:], compare)
-		pivot := samples[len(samples)/2]
+		// Copy the pivot before partitioning moves the sampled elements.
+		pivot := *samples[len(samples)/2]
 		var lower, upper int
-		if compare(samples[len(samples)/2-1], pivot) == 0 || compare(pivot, samples[len(samples)/2+1]) == 0 {
+		if compare(samples[len(samples)/2-1], &pivot) == 0 || compare(&pivot, samples[len(samples)/2+1]) == 0 {
 			// Duplicate pivot samples suggest a large equal range. Exclude it
 			// from recursion instead of repeatedly scanning and swapping it.
-			lower, upper = partitionEqualForSort(data, pivot, compare)
+			lower, upper = partitionEqualForSort(data, &pivot, compare)
 		} else {
 			// Keep the two-way partition for mostly distinct keys to avoid
 			// moving every non-equal element through the three-way partition.
@@ -63,9 +66,9 @@ func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
 				middle := len(data) / 2
 				done := make(chan int, 1)
 				go func() {
-					done <- partitionForSort(data[:middle], pivot, compare)
+					done <- partitionForSort(data[:middle], &pivot, compare)
 				}()
-				right := partitionForSort(data[middle:], pivot, compare)
+				right := partitionForSort(data[middle:], &pivot, compare)
 				left := <-done
 				// Return the partition slot before scheduling either child.
 				<-tokens
@@ -77,7 +80,7 @@ func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
 				}
 				boundary = left + right
 			default:
-				boundary = partitionForSort(data, pivot, compare)
+				boundary = partitionForSort(data, &pivot, compare)
 			}
 			lower, upper = boundary, boundary
 		}
@@ -111,13 +114,14 @@ func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
 
 // partitionForSort returns a split where data[:split] <= pivot <= data[split:].
 // The pivot need not occur in data, since each half is partitioned independently.
-func partitionForSort[T any](data []T, pivot T, compare func(T, T) int) int {
+// pivot must not point into data, which is rearranged during partitioning.
+func partitionForSort[T any](data []T, pivot *T, compare func(*T, *T) int) int {
 	left, right := 0, len(data)-1
 	for left <= right {
-		for left <= right && compare(data[left], pivot) < 0 {
+		for left <= right && compare(&data[left], pivot) < 0 {
 			left++
 		}
-		for left <= right && compare(data[right], pivot) > 0 {
+		for left <= right && compare(&data[right], pivot) > 0 {
 			right--
 		}
 		if left > right {
@@ -133,10 +137,11 @@ func partitionForSort[T any](data []T, pivot T, compare func(T, T) int) int {
 
 // partitionEqualForSort groups data into keys less than, equal to, and greater
 // than pivot. The returned bounds enclose the equal range, which may be empty.
-func partitionEqualForSort[T any](data []T, pivot T, compare func(T, T) int) (lower, upper int) {
+// pivot must not point into data, which is rearranged during partitioning.
+func partitionEqualForSort[T any](data []T, pivot *T, compare func(*T, *T) int) (lower, upper int) {
 	upper = len(data)
 	for next := 0; next < upper; {
-		switch order := compare(data[next], pivot); {
+		switch order := compare(&data[next], pivot); {
 		case order < 0:
 			data[lower], data[next] = data[next], data[lower]
 			lower++
@@ -150,3 +155,13 @@ func partitionEqualForSort[T any](data []T, pivot T, compare func(T, T) int) (lo
 	}
 	return lower, upper
 }
+
+// sortSlice keeps sequential sorting on the same pointer-based comparison path.
+type sortSlice[T any] struct {
+	data    []T
+	compare func(*T, *T) int
+}
+
+func (s sortSlice[T]) Len() int           { return len(s.data) }
+func (s sortSlice[T]) Less(i, j int) bool { return s.compare(&s.data[i], &s.data[j]) < 0 }
+func (s sortSlice[T]) Swap(i, j int)      { s.data[i], s.data[j] = s.data[j], s.data[i] }
