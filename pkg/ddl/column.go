@@ -1251,18 +1251,6 @@ func listIndicesWithColumn(colName string, indices []*model.IndexInfo) []*model.
 	return ret
 }
 
-// GetColumnForeignKeyInfo returns the wanted foreign key info
-func GetColumnForeignKeyInfo(colName string, fkInfos []*model.FKInfo) *model.FKInfo {
-	for _, fkInfo := range fkInfos {
-		for _, col := range fkInfo.Cols {
-			if col.L == colName {
-				return fkInfo
-			}
-		}
-	}
-	return nil
-}
-
 // AllocateColumnID allocates next column ID from TableInfo.
 func AllocateColumnID(tblInfo *model.TableInfo) int64 {
 	tblInfo.MaxColumnID++

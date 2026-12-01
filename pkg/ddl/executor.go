@@ -996,13 +996,6 @@ func checkTooLongColumn(col ast.CIStr) error {
 	return nil
 }
 
-func checkTooLongForeignKey(fk ast.CIStr) error {
-	if utf8.RuneCountInString(fk.L) > mysql.MaxForeignKeyIdentifierLen {
-		return dbterror.ErrTooLongIdent.GenWithStackByArgs(fk)
-	}
-	return nil
-}
-
 func getDefaultCollationForUTF8MB4(cs string, defaultUTF8MB4Coll string) string {
 	if cs == charset.CharsetUTF8MB4 {
 		return defaultUTF8MB4Coll
@@ -2999,6 +2992,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	if t.Meta().Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("ALTER TABLE PARTITIONING of a table with AFFINITY option")
 	}
+	if err = checkTablePartitioningForeignKeys(e.infoCache.GetLatest(), schema.Name.L, meta); err != nil {
+		return err
+	}
 
 	piOld := meta.GetPartitionInfo()
 	var partNames []string
@@ -3670,7 +3666,7 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 	return nil
 }
 
-func checkExchangePartition(pt *model.TableInfo, nt *model.TableInfo) error {
+func checkExchangePartition(is infoschema.InfoSchema, ntSchema string, pt *model.TableInfo, nt *model.TableInfo) error {
 	if nt.IsView() || nt.IsSequence() {
 		return errors.Trace(dbterror.ErrCheckNoSuchTable)
 	}
@@ -3685,8 +3681,8 @@ func checkExchangePartition(pt *model.TableInfo, nt *model.TableInfo) error {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("EXCHANGE PARTITION of a table with AFFINITY option")
 	}
 
-	if len(nt.ForeignKeys) > 0 {
-		return errors.Trace(dbterror.ErrPartitionExchangeForeignKey.GenWithStackByArgs(nt.Name))
+	if err := checkExchangePartitionForeignKeys(is, ntSchema, nt); err != nil {
+		return err
 	}
 	if err := checkExchangePartitionMaterializedViewConstraints(pt, "partitioned table"); err != nil {
 		return err
@@ -3739,7 +3735,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 	if metadef.IsReservedID(ntMeta.ID) || isSystemTableInNextGen(ntSchema.Name.L, ntMeta.Name.L) {
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Exchange partition on system table '%s.%s'", ntSchema.Name.L, ntMeta.Name.L))
 	}
-	err = checkExchangePartition(ptMeta, ntMeta)
+	err = checkExchangePartition(e.infoCache.GetLatest(), ntSchema.Name.L, ptMeta, ntMeta)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -4936,14 +4932,12 @@ func (e *executor) dropTableObject(
 		if tableObjectType == tableObject {
 			jobType = model.ActionDropTable
 			fkCheck = ctx.GetSessionVars().ForeignKeyChecks
-			for _, tn := range objects {
-				if referredFK := checkTableHasForeignKeyReferred(is, tn.Schema.L, tn.Name.L, objectIdents, fkCheck); referredFK != nil {
-					return errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(tn.Name, referredFK.ChildFKName, referredFK.ChildTable))
-				}
+			var err error
+			objects, err = prepareDropTablesWithForeignKeys(is, objects, objectIdents, fkCheck)
+			if err != nil {
+				return err
 			}
-			if fkCheck {
-				objects = orderDropTableObjectsByForeignKey(is, objects)
-			}
+			failpoint.InjectCall("afterPlanForeignKeyDrop")
 		}
 		switch tableObjectType {
 		case materializedViewObject:
@@ -5083,74 +5077,6 @@ func (e *executor) dropTableObject(
 		}
 	}
 	return nil
-}
-
-// orderDropTableObjectsByForeignKey orders children before their referenced
-// parents. Each table is dropped by an independent DDL job, so this prevents a
-// referring child from being renamed between an earlier parent job and its own
-// later job. Cycles retain their input order and are rejected by the owner-side
-// foreign-key check unless foreign_key_checks is disabled.
-func orderDropTableObjectsByForeignKey(is infoschema.InfoSchema, objects []*ast.TableName) []*ast.TableName {
-	objectIndex := make(map[schemaAndTable]int, len(objects))
-	for i, object := range objects {
-		objectIndex[schemaAndTable{schema: object.Schema.L, table: object.Name.L}] = i
-	}
-
-	children := make([][]int, len(objects))
-	indegree := make([]int, len(objects))
-	edges := make(map[[2]int]struct{})
-	for childIdx, child := range objects {
-		childTable, err := is.TableByName(context.Background(), child.Schema, child.Name)
-		if err != nil {
-			continue
-		}
-		for _, fk := range childTable.Meta().ForeignKeys {
-			if fk.Version < model.FKVersion1 {
-				continue
-			}
-			parentSchema := fk.RefSchema.L
-			if parentSchema == "" {
-				parentSchema = child.Schema.L
-			}
-			parentIdx, ok := objectIndex[schemaAndTable{schema: parentSchema, table: fk.RefTable.L}]
-			if !ok || childIdx == parentIdx {
-				continue
-			}
-			edge := [2]int{childIdx, parentIdx}
-			if _, ok := edges[edge]; ok {
-				continue
-			}
-			edges[edge] = struct{}{}
-			children[childIdx] = append(children[childIdx], parentIdx)
-			indegree[parentIdx]++
-		}
-	}
-
-	ordered := make([]*ast.TableName, 0, len(objects))
-	processed := make([]bool, len(objects))
-	for len(ordered) < len(objects) {
-		selected := -1
-		for i := range objects {
-			if !processed[i] && indegree[i] == 0 {
-				selected = i
-				break
-			}
-		}
-		if selected < 0 {
-			for i, object := range objects {
-				if !processed[i] {
-					ordered = append(ordered, object)
-				}
-			}
-			break
-		}
-		processed[selected] = true
-		ordered = append(ordered, objects[selected])
-		for _, parentIdx := range children[selected] {
-			indegree[parentIdx]--
-		}
-	}
-	return ordered
 }
 
 func buildDropTableInvolvingSchemaInfo(
@@ -6157,102 +6083,6 @@ func buildIndexPreSplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, 
 // LastReorgMetaFastReorgDisabled is used for test.
 var LastReorgMetaFastReorgDisabled bool
 
-func buildFKInfo(fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef, cols []*table.Column) (*model.FKInfo, error) {
-	if len(keys) != len(refer.IndexPartSpecifications) {
-		return nil, infoschema.ErrForeignKeyNotMatch.GenWithStackByArgs(fkName, "Key reference and table reference don't match")
-	}
-	if err := checkTooLongForeignKey(fkName); err != nil {
-		return nil, err
-	}
-	if err := checkTooLongSchema(refer.Table.Schema); err != nil {
-		return nil, err
-	}
-	if err := checkTooLongTable(refer.Table.Name); err != nil {
-		return nil, err
-	}
-
-	// all base columns of stored generated columns
-	baseCols := make(map[string]struct{})
-	for _, col := range cols {
-		if col.IsGenerated() && col.GeneratedStored {
-			for name := range col.Dependences {
-				baseCols[name] = struct{}{}
-			}
-		}
-	}
-
-	fkInfo := &model.FKInfo{
-		Name:      fkName,
-		RefSchema: refer.Table.Schema,
-		RefTable:  refer.Table.Name,
-		Cols:      make([]ast.CIStr, len(keys)),
-	}
-	if vardef.EnableForeignKey.Load() {
-		fkInfo.Version = model.FKVersion1
-	}
-
-	for i, key := range keys {
-		// Check add foreign key to generated columns
-		// For more detail, see https://dev.mysql.com/doc/refman/8.0/en/innodb-foreign-key-constraints.html#innodb-foreign-key-generated-columns
-		for _, col := range cols {
-			if col.Name.L != key.Column.Name.L {
-				continue
-			}
-			if col.IsGenerated() {
-				// Check foreign key on virtual generated columns
-				if !col.GeneratedStored {
-					return nil, infoschema.ErrForeignKeyCannotUseVirtualColumn.GenWithStackByArgs(fkInfo.Name.O, col.Name.O)
-				}
-
-				// Check wrong reference options of foreign key on stored generated columns
-				switch refer.OnUpdate.ReferOpt {
-				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					//nolint: gosec
-					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs("ON UPDATE " + refer.OnUpdate.ReferOpt.String())
-				}
-				switch refer.OnDelete.ReferOpt {
-				case ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					//nolint: gosec
-					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs("ON DELETE " + refer.OnDelete.ReferOpt.String())
-				}
-				continue
-			}
-			// Check wrong reference options of foreign key on base columns of stored generated columns
-			if _, ok := baseCols[col.Name.L]; ok {
-				switch refer.OnUpdate.ReferOpt {
-				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					return nil, infoschema.ErrCannotAddForeign
-				}
-				switch refer.OnDelete.ReferOpt {
-				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					return nil, infoschema.ErrCannotAddForeign
-				}
-			}
-		}
-		col := table.FindCol(cols, key.Column.Name.O)
-		if col == nil {
-			return nil, dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(key.Column.Name)
-		}
-		if mysql.HasNotNullFlag(col.GetFlag()) && (refer.OnDelete.ReferOpt == ast.ReferOptionSetNull || refer.OnUpdate.ReferOpt == ast.ReferOptionSetNull) {
-			return nil, infoschema.ErrForeignKeyColumnNotNull.GenWithStackByArgs(col.Name.O, fkName)
-		}
-		fkInfo.Cols[i] = key.Column.Name
-	}
-
-	fkInfo.RefCols = make([]ast.CIStr, len(refer.IndexPartSpecifications))
-	for i, key := range refer.IndexPartSpecifications {
-		if err := checkTooLongColumn(key.Column.Name); err != nil {
-			return nil, err
-		}
-		fkInfo.RefCols[i] = key.Column.Name
-	}
-
-	fkInfo.OnDelete = int(refer.OnDelete.ReferOpt)
-	fkInfo.OnUpdate = int(refer.OnUpdate.ReferOpt)
-
-	return fkInfo, nil
-}
-
 func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
@@ -6284,7 +6114,7 @@ func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName
 	if err != nil {
 		return err
 	}
-	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
+	if !hasForeignKeySupportingIndex(t.Meta(), t.Meta().Indices, fkInfo.Cols, true, false) {
 		// Need to auto create index for fk cols
 		if ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
 			ctx.GetSessionVars().StmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
@@ -6346,14 +6176,7 @@ func (e *executor) DropForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName a
 		return errors.Trace(infoschema.ErrTableNotExists.GenWithStackByArgs(ti.Schema, ti.Name))
 	}
 
-	foundFK := false
-	for _, fk := range t.Meta().ForeignKeys {
-		if fk.Name.L == fkName.L {
-			foundFK = true
-			break
-		}
-	}
-	if !foundFK {
+	if model.FindFKInfoByName(t.Meta().ForeignKeys, fkName.L) == nil {
 		return infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
 	}
 

@@ -153,7 +153,7 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
-			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, args)
+			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, tblInfo.Name, args)
 			if err != nil {
 				return ver, err
 			}
@@ -1342,105 +1342,6 @@ func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, t
 	}
 
 	return ver, nil
-}
-
-func adjustForeignKeyChildTableInfoAfterRenameTable(
-	infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job,
-	fkh *foreignKeyHelper, tblInfo *model.TableInfo,
-	oldSchemaName, oldTableName, newTableName ast.CIStr, newSchemaID int64) error {
-	if !vardef.EnableForeignKey.Load() || newTableName.L == oldTableName.L {
-		return nil
-	}
-	is := infoCache.GetLatest()
-	newDB, ok := is.SchemaByID(newSchemaID)
-	if !ok {
-		job.State = model.JobStateCancelled
-		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", newSchemaID))
-	}
-	referredFKs := is.GetTableReferredForeignKeys(oldSchemaName.L, oldTableName.L)
-	if len(referredFKs) == 0 {
-		return nil
-	}
-	fkh.addLoadedTable(oldSchemaName.L, oldTableName.L, newDB.ID, tblInfo)
-	err := adjustReferredForeignKeysAfterRename(is, t, fkh, referredFKs, newDB.Name, newTableName)
-	if err != nil {
-		return err
-	}
-	return updateLoadedForeignKeyTables(t, fkh)
-}
-
-func adjustForeignKeyChildTableInfoAfterRenameTables(
-	is infoschema.InfoSchema,
-	t *meta.Mutator,
-	fkh *foreignKeyHelper,
-	firstRenameByTableID, finalRenameByTableID map[int64]*model.RenameTableArgs,
-	renamedTableByID map[int64]schemaIDAndTableInfo,
-) error {
-	if !vardef.EnableForeignKey.Load() {
-		return nil
-	}
-
-	// The InfoSchema referred-FK map describes table names before the statement.
-	// Register each renamed object under its original name, but point to the
-	// TableInfo at its final location so child tables renamed earlier in the same
-	// statement are updated in place.
-	for tableID, firstRename := range firstRenameByTableID {
-		renamedTable := renamedTableByID[tableID]
-		fkh.addLoadedTable(firstRename.OldSchemaName.L, firstRename.OldTableName.L,
-			renamedTable.schemaID, renamedTable.tblInfo)
-	}
-
-	for tableID, firstRename := range firstRenameByTableID {
-		referredFKs := is.GetTableReferredForeignKeys(firstRename.OldSchemaName.L, firstRename.OldTableName.L)
-		if len(referredFKs) == 0 {
-			continue
-		}
-		finalRename := finalRenameByTableID[tableID]
-		newDB, ok := is.SchemaByID(finalRename.NewSchemaID)
-		if !ok {
-			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", finalRename.NewSchemaID))
-		}
-		if err := adjustReferredForeignKeysAfterRename(
-			is, t, fkh, referredFKs, newDB.Name, finalRename.NewTableName); err != nil {
-			return err
-		}
-	}
-	return updateLoadedForeignKeyTables(t, fkh)
-}
-
-func adjustReferredForeignKeysAfterRename(
-	is infoschema.InfoSchema,
-	t *meta.Mutator,
-	fkh *foreignKeyHelper,
-	referredFKs []*model.ReferredFKInfo,
-	newSchemaName, newTableName ast.CIStr,
-) error {
-	for _, referredFK := range referredFKs {
-		childTableInfo, err := fkh.getTableFromStorage(is, t, referredFK.ChildSchema, referredFK.ChildTable)
-		if err != nil {
-			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
-				continue
-			}
-			return err
-		}
-		childFKInfo := model.FindFKInfoByName(childTableInfo.tblInfo.ForeignKeys, referredFK.ChildFKName.L)
-		if childFKInfo == nil {
-			continue
-		}
-		childFKInfo.RefSchema = newSchemaName
-		childFKInfo.RefTable = newTableName
-	}
-	return nil
-}
-
-func updateLoadedForeignKeyTables(t *meta.Mutator, fkh *foreignKeyHelper) error {
-	for _, info := range fkh.loaded {
-		err := updateTable(t, info.schemaID, info.tblInfo, false)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // We split the renaming table job into two steps:

@@ -17,6 +17,7 @@ package ddl
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"slices"
 	"strings"
 	"testing"
@@ -568,4 +569,85 @@ func TestMaterializedViewShadowTableExpiration(t *testing.T) {
 			require.Equal(t, tc.expired, isMaterializedViewShadowTableExpired(tc.name, now))
 		})
 	}
+}
+
+func TestForeignKeyDropOrderInvariants(t *testing.T) {
+	for seed := int64(0); seed < 1000; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		n := 2 + rng.Intn(30)
+		tables := make([]*model.TableInfo, n)
+		var edges [][2]int
+		var objects []*ast.TableName
+		for i := range tables {
+			tables[i] = &model.TableInfo{ID: int64(i + 1), Name: ast.NewCIStr(fmt.Sprintf("t%d", i))}
+			for j := 0; j < i; j++ {
+				if rng.Intn(4) == 0 {
+					edges = append(edges, [2]int{i, j})
+					tables[i].ForeignKeys = append(tables[i].ForeignKeys, &model.FKInfo{Version: model.FKVersion1, RefSchema: ast.NewCIStr("test"), RefTable: tables[j].Name})
+				}
+			}
+			for k := 0; k < 1+rng.Intn(4); k++ {
+				objects = append(objects, &ast.TableName{Schema: ast.NewCIStr("test"), Name: tables[i].Name})
+			}
+		}
+		rng.Shuffle(len(objects), func(i, j int) { objects[i], objects[j] = objects[j], objects[i] })
+		deps := make(foreignKeyDependencies)
+		for _, edge := range edges {
+			parent := schemaAndTable{schema: "test", table: tables[edge[1]].Name.L}
+			deps[parent] = append(deps[parent], &model.ReferredFKInfo{
+				ChildSchema: ast.NewCIStr("test"), ChildTable: tables[edge[0]].Name,
+			})
+		}
+		var removed []ast.Ident
+		selected := make([]bool, n)
+		for i, tbl := range tables {
+			selected[i] = rng.Intn(2) == 0
+			if selected[i] {
+				removed = append(removed, ast.Ident{Schema: ast.NewCIStr("test"), Name: tbl.Name})
+			}
+		}
+		blocked := false
+		for _, edge := range edges {
+			blocked = blocked || (selected[edge[1]] && !selected[edge[0]])
+		}
+		require.Equal(t, blocked, deps.checkDrop(removed) != nil, "seed=%d", seed)
+		ordered, err := deps.orderDropTables(objects)
+		require.NoError(t, err, "seed=%d", seed)
+		require.ElementsMatch(t, objects, ordered, "seed=%d", seed)
+		first, last := map[string]int{}, map[string]int{}
+		for i, o := range ordered {
+			if _, ok := first[o.Name.L]; !ok {
+				first[o.Name.L] = i
+			}
+			last[o.Name.L] = i
+		}
+		for _, edge := range edges {
+			require.Less(t, last[tables[edge[0]].Name.L], first[tables[edge[1]].Name.L], "seed=%d edge=%v", seed, edge)
+		}
+	}
+
+	cycleDeps := foreignKeyDependencies{
+		{schema: "test", table: "a"}: {{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("b"), ChildFKName: ast.NewCIStr("fk_b")}},
+		{schema: "test", table: "b"}: {{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("a"), ChildFKName: ast.NewCIStr("fk_a")}},
+	}
+	_, err := cycleDeps.orderDropTables([]*ast.TableName{
+		{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("unrelated")},
+		{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("a")},
+		{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("b")},
+	})
+	require.True(t, dbterror.ErrForeignKeyCannotDropParent.Equal(err))
+}
+
+func TestForeignKeyStateUsesConstraintIdentity(t *testing.T) {
+	target := &model.FKInfo{Name: ast.NewCIStr("target"), State: model.StateWriteOnly}
+	other := &model.FKInfo{Name: ast.NewCIStr("other"), State: model.StatePublic}
+	tbl := &model.TableInfo{ForeignKeys: []*model.FKInfo{target, other}}
+	for _, state := range []model.SchemaState{model.StateWriteReorganization, model.StatePublic} {
+		require.NoError(t, setForeignKeyState(tbl, ast.NewCIStr("TARGET"), state))
+		require.Equal(t, state, target.State)
+		require.Equal(t, model.StatePublic, other.State)
+	}
+	require.Error(t, setForeignKeyState(tbl, ast.NewCIStr("missing"), model.StateNone))
+	require.Equal(t, model.StatePublic, target.State)
+	require.Equal(t, model.StatePublic, other.State)
 }

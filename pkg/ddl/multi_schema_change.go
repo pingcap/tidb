@@ -568,32 +568,6 @@ func checkNeedAnalyze(job *model.Job, tblInfo *model.TableInfo) bool {
 	return false
 }
 
-func checkOperateDropIndexUseByForeignKey(info *model.MultiSchemaInfo, t table.Table) error {
-	var remainIndexes, droppingIndexes []*model.IndexInfo
-	tbInfo := t.Meta()
-	for _, idx := range tbInfo.Indices {
-		dropping := false
-		for _, name := range info.DropIndexes {
-			if name.L == idx.Name.L {
-				dropping = true
-				break
-			}
-		}
-		if dropping {
-			droppingIndexes = append(droppingIndexes, idx)
-		} else {
-			remainIndexes = append(remainIndexes, idx)
-		}
-	}
-
-	for _, fk := range info.AddForeignKeys {
-		if droppingIdx := model.FindIndexByColumnsForForeignKey(tbInfo, droppingIndexes, fk.Cols...); droppingIdx != nil && model.FindIndexByColumnsForForeignKey(tbInfo, remainIndexes, fk.Cols...) == nil {
-			return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(droppingIdx.Name)
-		}
-	}
-	return nil
-}
-
 func buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints(baseTableInfo *model.TableInfo, info *model.MultiSchemaInfo) *model.TableInfo {
 	effectiveBaseTableInfo := baseTableInfo.Clone()
 	for _, subJob := range info.SubJobs {
