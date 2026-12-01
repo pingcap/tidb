@@ -352,7 +352,6 @@ func fetchTempIndexVals(
 ) (tempIdxResult, error) {
 	startTime := time.Now()
 	buffers.reset()
-	taskDone := false
 	oprStartTime := startTime
 	idxPrefix := tbl.IndexPrefix()
 	var lastKey kv.Key
@@ -363,9 +362,7 @@ func fetchTempIndexVals(
 			logSlowOperations(oprEndTime.Sub(oprStartTime), "iterate temporary index in merge process", 0)
 			oprStartTime = oprEndTime
 
-			taskDone = indexKey.Cmp(end) >= 0
-
-			if taskDone || buffers.len() >= batchCnt {
+			if indexKey.Cmp(end) >= 0 {
 				return false, nil
 			}
 
@@ -407,10 +404,11 @@ func fetchTempIndexVals(
 			}
 
 			lastKey = indexKey
-			return true, nil
+			// Stop on the last processed key so a full batch does not fetch another scan page.
+			return buffers.len() < batchCnt, nil
 		})
 
-	taskDone = buffers.len() == 0
+	taskDone := buffers.len() == 0
 	var nextKey kv.Key
 	if taskDone {
 		nextKey = end
