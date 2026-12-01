@@ -908,6 +908,10 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   past it); DXF's `initDistTaskLoop` transactions run under
   `kv.InternalDistTask` (the manager's context and the
   `InitializeRateLimiterParam` RunInNewTxn); register T35/T36 opened.
+- [x] R5-46 (2026-12-02) `SetGlobalIndexVersion` (Go `setGlobalIndexVersion`);
+  Go `TestGlobalIndexVersion0` ported: a legacy-format global index after
+  EXCHANGE PARTITION collides on duplicate `_tidb_rowid`s (13 vs 14 rows,
+  8223, assertion failures) exactly as Go's does.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

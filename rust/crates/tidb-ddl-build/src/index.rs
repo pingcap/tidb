@@ -410,6 +410,13 @@ pub fn set_global_index_version(table: &TableInfo, index: &mut IndexInfo) {
         index.unique,
         || has_nullable_index_column(table, index),
     );
+    if index.global_index_version == tidb_model::index::GLOBAL_INDEX_VERSION_V1 {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/SetGlobalIndexVersion", |val| {
+            if let Some(version) = val.as_int() {
+                index.global_index_version = version as u8;
+            }
+        });
+    }
 }
 
 /// Resolve all key parts against the first matching table column, including

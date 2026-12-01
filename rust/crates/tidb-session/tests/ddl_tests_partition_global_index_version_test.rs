@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl/tests/partition/global_index_version_test.go`.
+//! Go `pkg/ddl/tests/partition/global_index_version_test.go`
+//! (`TestGlobalIndexTruncatePartitionMVIndexKeepTakeoverEntry`, `TestGlobalIndexVersion0`).
 
 use crate::support::testkit::{enable_failpoint, TestKit};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,4 +100,96 @@ fn test_global_index_truncate_partition_mv_index_keep_takeover_entry() {
     tk.must_exec("INSERT INTO t_cleanup VALUES (12, 1, '[]'), (13, 2, NULL), (14, 3, '[7, 8]')");
     tk.must_query("SELECT p FROM t_cleanup WHERE c = 3 AND 7 MEMBER OF (j)").check(["14"]);
     tk.must_exec("ADMIN CHECK TABLE t_cleanup");
+}
+
+/// The global index version of `index` on `table` (Go `IndexInfo.GlobalIndexVersion`).
+fn index_version(tk: &TestKit, table: &str, index: &str) -> (bool, u8) {
+    let tidb_infoschema::TableEntry::Kv(tbl) = tk.get_table_by_name("test", table) else {
+        panic!("{table} is not a KV table");
+    };
+    let meta_cell = tbl.meta();
+    let meta = meta_cell.read();
+    let idx = meta
+        .indices
+        .iter_deref()
+        .find(|idx| idx.read().name.original() == index)
+        .unwrap_or_else(|| panic!("index {index} not found"))
+        .read()
+        .clone();
+    (idx.global, idx.global_index_version)
+}
+
+/// Go `TestGlobalIndexVersion0`: a global index forced to the legacy key
+/// format (`SetGlobalIndexVersion`) after EXCHANGE PARTITION collides on
+/// duplicate `_tidb_rowid`s; later global indexes get V1, local and clustered
+/// ones the legacy format.
+#[test]
+fn test_global_index_version0() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec(
+        "CREATE TABLE tp (
+		a INT,
+		b INT,
+		PRIMARY KEY (a) NONCLUSTERED
+	) PARTITION BY RANGE (a) (
+		PARTITION p0 VALUES LESS THAN (100),
+		PARTITION p1 VALUES LESS THAN (200)
+	)",
+    );
+    tk.must_exec("CREATE TABLE t (a INT, b INT,PRIMARY KEY (a) NONCLUSTERED)");
+    tk.must_exec("insert into tp (a,b) values (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9)");
+    tk.must_exec("insert into t (a,b) values (101,1),(102,2),(103,3),(104,4),(105,15),(106,16),(107,17),(108,18),(109,19)");
+    tk.must_exec("ALTER TABLE tp EXCHANGE PARTITION p1 WITH TABLE t");
+    tk.must_exec("delete from tp where a in (2,103,4,105)");
+    let all = [
+        "1 1 1", "101 1 1", "102 2 2", "104 4 4", "106 16 6", "107 17 7", "108 18 8", "109 19 9", "3 3 3", "5 5 5",
+        "6 6 6", "7 7 7", "8 8 8", "9 9 9",
+    ];
+    tk.must_query("select *,_tidb_rowid from tp").sort().check(all);
+
+    {
+        let _v0 = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/SetGlobalIndexVersion", "return(0)");
+        tk.must_exec("create index idx_b on tp(b) global");
+    }
+    tk.must_query("select count(*) from tp use index(idx_b)").check(["13"]);
+    tk.must_query("select count(*) from tp ignore index(idx_b)").check(["14"]);
+    tk.must_contain_err_msg("admin check table tp", "data inconsistency in table: tp, index: idx_b, handle:");
+
+    tk.must_contain_err_msg("update tp set b = 16 where a = 6", "assertion failed: key: ");
+    tk.must_contain_err_msg("update tp set b = 7 where b = 17", "assertion failed: key: ");
+    tk.must_query("select b,_tidb_rowid from tp where b in (7,16)").sort().check(["16 6", "7 7"]);
+    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1").sort().check(["101 1 1"]);
+    tk.must_query("select a,b,_tidb_rowid from tp ignore index(idx_b) where b = 1").sort().check(["1 1 1", "101 1 1"]);
+    tk.must_exec("update tp set b = 22 where a = 1");
+    tk.must_exec("update tp set b = 1 where a = 1");
+    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1").sort().check(["1 1 1"]);
+
+    tk.must_exec("delete from tp where a = 101");
+    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1").check(Vec::<&str>::new());
+    tk.must_query("select a,b,_tidb_rowid from tp ignore index(idx_b) where b = 1").check(["1 1 1"]);
+    tk.must_contain_err_msg("delete from tp where a = 1", "assertion failed: key: ");
+
+    assert_eq!(index_version(&tk, "tp", "idx_b"), (true, tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY));
+
+    // A non-global index and a unique global index.
+    tk.must_exec("CREATE INDEX idx_a ON tp(a)");
+    tk.must_exec("CREATE UNIQUE INDEX idx_ab ON tp(a,b) GLOBAL");
+    assert_eq!(index_version(&tk, "tp", "idx_a"), (false, 0));
+    // Version V1 is now default for unique nullable indexes.
+    assert_eq!(index_version(&tk, "tp", "idx_ab"), (true, tidb_model::index::GLOBAL_INDEX_VERSION_V1));
+
+    // Clustered tables get V0 global indexes.
+    tk.must_exec(
+        "CREATE TABLE tpc (
+		a INT,
+		b INT,
+		PRIMARY KEY (a) CLUSTERED
+	) PARTITION BY RANGE (a) (
+		PARTITION p0 VALUES LESS THAN (100),
+		PARTITION p1 VALUES LESS THAN (200)
+	)",
+    );
+    tk.must_exec("CREATE INDEX idx_b ON tpc(b) GLOBAL");
+    assert_eq!(index_version(&tk, "tpc", "idx_b"), (true, tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY));
 }
