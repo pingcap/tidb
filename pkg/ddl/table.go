@@ -2267,6 +2267,21 @@ func onAlterTableAffinity(jobCtx *jobContext, job *model.Job) (ver int64, err er
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
+		if oldAffinity == nil {
+			// Creation can reuse groups whose deletion failed when affinity was disabled.
+			groupIDs, err := affinityPolicyGroupIDs(jobCtx.store.GetCodec(), tblInfo, nil)
+			if err != nil {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(err)
+			}
+			// Older PD versions without the policy API only support the default behavior.
+			if err = setAffinityPolicyInPD(jobCtx, tblInfo, groupIDs, ast.TableAffinityPolicyAuto); err != nil && errors.Cause(err) != affinity.ErrPolicyNotSupported {
+				if !affinity.IsRetryablePolicyError(err) {
+					job.State = model.JobStateCancelled
+				}
+				return ver, errors.Trace(err)
+			}
+		}
 	}
 
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)

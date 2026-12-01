@@ -81,6 +81,7 @@ type truncateAffinityPDClient struct {
 	notFoundCreates   atomic.Int64
 	deleteCalls       atomic.Int64
 	failPolicy        atomic.Bool
+	policyChunkSize   atomic.Int64 // Commit this many groups before injecting a policy failure.
 	policyCalls       atomic.Int64
 	failAffinityAPI   atomic.Bool
 	getAllTimeouts    atomic.Int64
@@ -252,6 +253,11 @@ func (c *truncateAffinityPDClient) GetAffinityGroups(ctx context.Context, ids []
 func (c *truncateAffinityPDClient) UpdateAffinityGroupPolicies(ctx context.Context, ids []string, policy string) (map[string]*pdhttp.AffinityGroupState, error) {
 	c.policyCalls.Add(1)
 	if c.failPolicy.Load() {
+		if chunkSize := int(c.policyChunkSize.Load()); chunkSize > 0 && len(ids) > chunkSize {
+			if err := c.manager.UpdateAffinityGroupPolicies(ctx, ids[:chunkSize], policy); err != nil {
+				return nil, err
+			}
+		}
 		return nil, fmt.Errorf("request pd http api failed with status: '500 Internal Server Error', body: 'injected policy failure'")
 	}
 	if err := c.manager.UpdateAffinityGroupPolicies(ctx, ids, policy); err != nil {
@@ -2068,6 +2074,62 @@ func TestAffinityPolicyTransientError(t *testing.T) {
 	require.Equal(t, "synced", s.tk.MustQuery("admin show ddl jobs 1").Rows()[0][11])
 }
 
+func TestAffinityPolicyPartialCommitOnCancellation(t *testing.T) {
+	s := newAffinityDDLTest(t)
+	s.tk.MustExec("create table t(a int) affinity='partition' partition by hash(a) partitions 2")
+	errorLimit := vardef.GetDDLErrorCountLimit()
+	t.Cleanup(func() { vardef.SetDDLErrorCountLimit(errorLimit) })
+	s.tk.MustExec("set global tidb_ddl_error_count_limit = 1")
+	s.cli.policyChunkSize.Store(1)
+	s.cli.failPolicy.Store(true)
+
+	const alter = "alter table t affinity_policy='fixed'"
+	const show = "show affinity where Table_name = 't'"
+	require.Error(t, s.tk.ExecToErr(alter))
+	job := s.tk.MustQuery("admin show ddl jobs 1").Rows()[0]
+	require.Equal(t, "alter table affinity policy", job[3])
+	require.Equal(t, "cancelled", job[11])
+	// Two DDL attempts exhaust four PD requests each before cancellation.
+	require.EqualValues(t, 8, s.cli.policyCalls.Load())
+
+	// Cancellation preserves policies in the committed PD chunk. Repeating the
+	// same ALTER TABLE ... AFFINITY_POLICY converges all partitions idempotently.
+	policies := []string{"fixed", "auto"}
+	ids := affinityGroupIDsOf(t, s.dom, "t")
+	if ids[0] > ids[1] { // The DDL sends group IDs to PD in sorted order.
+		policies[0], policies[1] = policies[1], policies[0]
+	}
+	rows := s.tk.MustQuery(show).Sort().Rows()
+	require.Len(t, rows, 2)
+	require.Equal(t, []any{"p0", "p1"}, []any{rows[0][2], rows[1][2]})
+	require.Equal(t, []any{policies[0], policies[1]}, []any{rows[0][8], rows[1][8]})
+
+	s.cli.failPolicy.Store(false)
+	s.tk.MustExec(alter)
+	rows = s.tk.MustQuery(show).Sort().Rows()
+	require.Len(t, rows, 2)
+	require.Equal(t, []any{"fixed", "fixed"}, []any{rows[0][8], rows[1][8]})
+}
+
+func TestAffinityReenableResetsPolicyAfterDeleteFailure(t *testing.T) {
+	s := newAffinityDDLTest(t)
+	s.tk.MustExec("create table t(a int) affinity='table'")
+	s.tk.MustExec("alter table t affinity_policy='fixed'")
+	ids := affinityGroupIDsOf(t, s.dom, "t")
+
+	s.cli.failDelete.Store(true)
+	s.tk.MustExec("alter table t affinity=''")
+	const show = "show affinity where Table_name = 't'"
+	s.tk.MustQuery(show).Check(testkit.Rows())
+	require.Positive(t, s.cli.deleteCalls.Load())
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, ids))
+
+	s.tk.MustExec("alter table t affinity='table'")
+	rows := s.tk.MustQuery(show).Rows()
+	require.Len(t, rows, 1)
+	require.Equal(t, "auto", rows[0][8])
+}
+
 func TestAffinityPolicy(t *testing.T) {
 	ddlutil.EmulatorGCDisable()
 	t.Cleanup(ddlutil.EmulatorGCEnable)
@@ -2156,7 +2218,7 @@ func TestAffinityPolicy(t *testing.T) {
 	tk.MustExec("alter table tp affinity = ''")
 	tk.MustGetErrMsg("alter table tp affinity_policy = 'fixed'", "[ddl:8266]Can not set AFFINITY_POLICY on a table without AFFINITY.")
 	tk.MustExec("alter table tp affinity = 'partition'")
-	require.Equal(t, []string{"", "", ""}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+	require.Equal(t, []string{"auto", "auto", "auto"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
 }
 
 // TestAffinityPolicyResolvedWhenRun checks that a policy job resolves the
