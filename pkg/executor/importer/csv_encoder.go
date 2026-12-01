@@ -33,7 +33,7 @@ import (
 // csvEncoder owns one worker's scratch space. Full-length ordinary indexes
 // share one comparable key fragment per column.
 type csvEncoder struct {
-	*rowPreparer
+	*TableKVEncoder
 	directRow      []types.Datum
 	notNullOffsets []int
 	columns        []csvColumn
@@ -62,27 +62,27 @@ type csvIndex struct {
 	entries      []kv.Entry
 }
 
-func newCSVEncoder(rows *rowPreparer, tbl table.Table) *csvEncoder {
+func newCSVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *csvEncoder {
 	t := tbl.Meta()
 	if t.IsCommonHandle || t.State != model.StatePublic || t.Partition != nil ||
 		t.TempTableType != model.TempTableNone || t.TableCacheStatusType != model.TableCacheStatusDisable ||
 		t.ExchangePartitionInfo != nil || len(t.Constraints) > 0 || len(t.ForeignKeys) > 0 {
 		return nil
 	}
-	ctx := rows.SessionCtx.GetTableCtx()
-	if !ctx.GetRowEncodingConfig().RowEncoder.Enable || ctx.EnableMutationChecker() || len(t.Columns) != len(rows.Columns) {
+	ctx := tableEncoder.SessionCtx.GetTableCtx()
+	if !ctx.GetRowEncodingConfig().RowEncoder.Enable || ctx.EnableMutationChecker() || len(t.Columns) != len(tableEncoder.Columns) {
 		return nil
 	}
 	// fillRow appends the implicit row handle after all table columns. An
 	// integer clustered primary key supplies the handle from its own offset.
 	p := &csvEncoder{
-		rowPreparer:  rows,
-		columns:      make([]csvColumn, len(t.Columns)),
-		handleOffset: len(t.Columns),
-		recordPrefix: tbl.RecordPrefix(),
-		keyCodec:     codec.NewEncoder(tbl.UseNewCollate()),
+		TableKVEncoder: tableEncoder,
+		columns:        make([]csvColumn, len(t.Columns)),
+		handleOffset:   len(t.Columns),
+		recordPrefix:   tbl.RecordPrefix(),
+		keyCodec:       codec.NewEncoder(tbl.UseNewCollate()),
 	}
-	for i, c := range rows.Columns {
+	for i, c := range tableEncoder.Columns {
 		if c.State != model.StatePublic || c.ChangeStateInfo != nil || c.ChangingFieldType != nil || c.Offset != i {
 			return nil
 		}
@@ -126,8 +126,8 @@ func newCSVEncoder(rows *rowPreparer, tbl table.Table) *csvEncoder {
 		return nil
 	}
 	if p.canCastDirectly() {
-		p.directRow = make([]types.Datum, len(rows.Columns))
-		for i, col := range rows.Columns {
+		p.directRow = make([]types.Datum, len(tableEncoder.Columns))
+		for i, col := range tableEncoder.Columns {
 			if mysql.HasNotNullFlag(col.GetFlag()) || mysql.HasPreventNullInsertFlag(col.GetFlag()) {
 				p.notNullOffsets = append(p.notNullOffsets, i)
 			}
