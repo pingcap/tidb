@@ -112,15 +112,6 @@ func getStreamAggs(lp base.LogicalPlan, prop *property.PhysicalProperty) []base.
 
 	allTaskTypes := prop.GetAllPossibleChildTaskTypes()
 	streamAggs := make([]base.PhysicalPlan, 0, len(la.PossibleProperties.Orders)*(len(allTaskTypes)-1)+len(allTaskTypes))
-	vars := la.SCtx().GetSessionVars()
-	// Read the switch last because the getter records it as relevant to the plan.
-	enableSkipScan := len(groupByCols) > 0 && prop.IndexJoinProp == nil &&
-		vars.SQLMode.HasOnlyFullGroupBy() && vars.GetEnableSkipScan()
-	var skipTarget *expression.Column
-	var skipDesc bool
-	if enableSkipScan {
-		skipTarget, skipDesc, enableSkipScan = getSkipScanAggRequirement(la.AggFuncs, groupByCols, desc)
-	}
 	childProp := &property.PhysicalProperty{
 		ExpectedCnt:   math.Max(prop.ExpectedCnt*la.InputCount/la.StatsInfo().RowCount, prop.ExpectedCnt),
 		NoCopPushDown: prop.NoCopPushDown,
@@ -153,21 +144,23 @@ func getStreamAggs(lp base.LogicalPlan, prop *property.PhysicalProperty) []base.
 			*copiedChildProperty = *childProp // It's ok to not deep copy the "cols" field.
 			copiedChildProperty.TaskTp = taskTp
 
-			makeStreamAgg := func(child *property.PhysicalProperty) base.PhysicalPlan {
-				baseAgg := BasePhysicalAgg{
-					GroupByItems: append([]expression.Expression(nil), la.GroupByItems...),
-					AggFuncs:     append([]*aggregation.AggFuncDesc(nil), la.AggFuncs...),
-				}
-				return baseAgg.InitForStream(la.SCtx(), la.StatsInfo().ScaleByExpectCnt(la.SCtx().GetSessionVars(), prop.ExpectedCnt), la.QueryBlockOffset(), la.Schema().Clone(), child)
+			streamAggs = append(streamAggs, buildStreamAgg(la, prop, copiedChildProperty))
+		}
+	}
+	vars := la.SCtx().GetSessionVars()
+	if !vars.StmtCtx.DisableSkipScan && prop.IndexJoinProp == nil && vars.GetEnableSkipScan() {
+		if skipProp := buildSkipScanProperty(la, desc); skipProp != nil && prop.IsPrefix(skipProp) {
+			taskTypes := []property.TaskType{property.CopSingleReadTaskType, property.RootTaskType}
+			if prop.NoCopPushDown {
+				taskTypes = []property.TaskType{property.RootTaskType}
 			}
-			streamAggs = append(streamAggs, makeStreamAgg(copiedChildProperty))
-			if enableSkipScan {
-				req := copiedChildProperty.CloneEssentialFields()
-				req.SortItems = property.SortItemsFromCols(groupOrder, skipDesc)
-				if prop.IsPrefix(req) {
-					req.SkipScanInfo = &property.SkipScanInfo{TargetCol: skipTarget}
-					streamAggs = append(streamAggs, makeStreamAgg(req))
-				}
+			for _, tp := range taskTypes {
+				req := skipProp.CloneEssentialFields()
+				req.SkipScanInfo = skipProp.SkipScanInfo
+				req.TaskTp = tp
+				req.ExpectedCnt = childProp.ExpectedCnt
+				req.NoCopPushDown = prop.NoCopPushDown
+				streamAggs = append(streamAggs, buildStreamAgg(la, prop, req))
 			}
 		}
 	}
@@ -177,6 +170,39 @@ func getStreamAggs(lp base.LogicalPlan, prop *property.PhysicalProperty) []base.
 		streamAggs = append(streamAggs, getEnforcedStreamAggs(la, prop)...)
 	}
 	return streamAggs
+}
+
+func buildStreamAgg(la *logicalop.LogicalAggregation, prop, childProp *property.PhysicalProperty) base.PhysicalPlan {
+	baseAgg := BasePhysicalAgg{
+		GroupByItems: append([]expression.Expression(nil), la.GroupByItems...),
+		AggFuncs:     append([]*aggregation.AggFuncDesc(nil), la.AggFuncs...),
+	}
+	return baseAgg.InitForStream(la.SCtx(), la.StatsInfo().ScaleByExpectCnt(la.SCtx().GetSessionVars(), prop.ExpectedCnt),
+		la.QueryBlockOffset(), la.Schema().Clone(), childProp)
+}
+
+// buildSkipScanProperty returns the strict request in GROUP BY order.
+func buildSkipScanProperty(la *logicalop.LogicalAggregation, desc bool) *property.PhysicalProperty {
+	cols := la.GetGroupByCols()
+	vars := la.SCtx().GetSessionVars()
+	if len(cols) == 0 || len(cols) != len(la.GroupByItems) || !vars.SQLMode.HasOnlyFullGroupBy() {
+		return nil
+	}
+	for _, agg := range la.AggFuncs {
+		if agg.Mode == aggregation.FinalMode {
+			return nil
+		}
+	}
+	target, desc, ok := getSkipScanAggRequirement(la.AggFuncs, cols, desc)
+	if !ok {
+		return nil
+	}
+	return &property.PhysicalProperty{
+		TaskTp:       property.RootTaskType,
+		ExpectedCnt:  math.MaxFloat64,
+		SortItems:    property.SortItemsFromCols(cols, desc),
+		SkipScanInfo: &property.SkipScanInfo{TargetCol: target},
+	}
 }
 
 // getSkipScanAggRequirement checks whether the aggregate expressions can use Skip Scan.

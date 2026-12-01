@@ -4400,6 +4400,7 @@ func (b *PlanBuilder) pushTableHints(hints []*ast.TableOptimizerHint, currentLev
 	if err != nil {
 		return
 	}
+	sessionVars.StmtCtx.DisableSkipScan = sessionVars.StmtCtx.DisableSkipScan || planHints.DisableSkipScan
 	b.tableHintInfo = append(b.tableHintInfo, planHints)
 	b.subQueryHintFlags |= subQueryHintFlags
 }
@@ -4417,6 +4418,54 @@ func (b *PlanBuilder) popTableHints() {
 		b.ctx.GetSessionVars().StmtCtx.SetHintWarning(warning)
 	}
 	b.tableHintInfo = b.tableHintInfo[:len(b.tableHintInfo)-1]
+}
+
+func (b *PlanBuilder) bindSkipScanHints(ds *logicalop.DataSource, tblName ast.CIStr) {
+	hints := b.TableHints()
+	if hints == nil {
+		return
+	}
+	warn := b.ctx.GetSessionVars().StmtCtx.SetHintWarning
+	for i := range hints.NoSkipScan {
+		hint := &hints.NoSkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("no_skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		if len(hint.IndexHint.IndexNames) == 0 {
+			ds.NoSkipScan = true
+		}
+		ds.NoSkipScanIndexes = append(ds.NoSkipScanIndexes, hint.IndexHint.IndexNames...)
+	}
+	var forced *h.HintedIndex
+	for i := range hints.SkipScan {
+		hint := &hints.SkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.IndexHint.IndexNames) != 1 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable, specify exactly one index", hint.IndexString()))
+			continue
+		}
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		forced = hint
+	}
+	if forced != nil {
+		ds.SkipScanHint = forced.IndexHint.IndexNames[0].L
+		if !ds.MarkSkipScanHintPath(ds.AllPossibleAccessPaths) && (ds.TableInfo.GetPartitionInfo() == nil ||
+			ds.TableInfo.FindIndexByName(ds.SkipScanHint) == nil) {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable because the named index is unavailable", forced.IndexString()))
+			ds.SkipScanHint = ""
+		}
+	}
 }
 
 // TableHints returns the *TableHintInfo of PlanBuilder.
@@ -5438,6 +5487,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		IS:                     b.is,
 		IsForUpdateRead:        b.isForUpdateRead,
 	}.Init(b.ctx, b.getSelectOffset())
+	b.bindSkipScanHints(ds, tblName)
 	var handleCols util.HandleCols
 	schema := expression.NewSchema(make([]*expression.Column, 0, countCnt)...)
 	names := make([]*types.FieldName, 0, countCnt)
