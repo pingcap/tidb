@@ -500,7 +500,7 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 		if err != nil {
 			// should ignore ErrSubtaskNotFound
 			// since it only means that the subtask not owned by current task executor.
-			if !goerrors.Is(err, storage.ErrSubtaskNotFound) && !goerrors.Is(err, context.Canceled) {
+			if !goerrors.Is(err, storage.ErrSubtaskNotFound) {
 				e.logger.Warn("start subtask meets error", zap.Error(err))
 			}
 			return errors.Trace(err)
@@ -781,36 +781,19 @@ func (e *BaseTaskExecutor) updateSubtaskStateAndErrorImpl(ctx context.Context, e
 // the update will fail and task executor should not run the subtask.
 func (e *BaseTaskExecutor) startSubtask(ctx context.Context, subtaskID int64) error {
 	start := time.Now()
-	retryCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if e.drainCh != nil {
-		go func() {
-			select {
-			case <-e.drainCh:
-				cancel()
-			case <-retryCtx.Done():
-			}
-		}()
-	}
 	// retry for 3+6+12+24+(30-4)*30 ~= 825s ~= 14 minutes
 	backoffer := backoff.NewExponential(scheduler.RetrySQLInterval, 2, scheduler.RetrySQLMaxInterval)
-	err := handle.RunWithRetry(retryCtx, scheduler.RetrySQLTimes, backoffer, e.logger,
-		func(_ context.Context) (bool, error) {
-			if e.draining.Load() {
-				return false, context.Canceled
-			}
+	err := handle.RunWithRetry(ctx, scheduler.RetrySQLTimes, backoffer, e.logger,
+		func(ctx context.Context) (bool, error) {
 			err := e.taskTable.StartSubtask(ctx, subtaskID, e.execID)
 			if goerrors.Is(err, storage.ErrSubtaskNotFound) {
 				// No need to retry.
 				return false, err
 			}
-			if err != nil && e.draining.Load() {
-				return false, context.Canceled
-			}
 			return true, err
 		},
 	)
-	if err != nil && !goerrors.Is(err, storage.ErrSubtaskNotFound) && !goerrors.Is(err, context.Canceled) {
+	if err != nil && !goerrors.Is(err, storage.ErrSubtaskNotFound) {
 		e.logger.Error("failed to start subtask", zap.Int64("subtaskID", subtaskID),
 			zap.Duration("takes", time.Since(start)), zap.Error(err))
 	}
