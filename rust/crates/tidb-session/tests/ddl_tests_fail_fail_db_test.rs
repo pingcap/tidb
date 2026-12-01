@@ -202,3 +202,37 @@ fn test_cancel_add_index_job_error() {
     .check(["4 rollback DDL job error count exceed the limit 3, cancelled it now"]);
     tk.must_exec("set @@global.tidb_ddl_error_count_limit = default");
 }
+
+/// Go `TestUpdateHandleFailed`: an ADD INDEX whose reorg handle fails to
+/// persist once (`errorUpdateReorgHandle`) retries and builds the index.
+/// Go counts the failure on the job; Rust's owner runs the reorganization
+/// outside the job step and retries it there, so this port checks (not in
+/// Go) that the failure cost the job one more step than the same ADD INDEX
+/// without it.
+#[test]
+fn test_update_handle_failed() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    let steps = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&steps);
+    let _steps = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        if job.downcast_mut::<tidb_model::Job>().expect("a DDL job").type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut tk = TestKit::new();
+    tk.must_exec("create database if not exists test_handle_failed");
+    tk.must_exec("use test_handle_failed");
+    tk.must_exec("create table t(a int primary key, b int, c int)");
+    tk.must_exec("insert into t values(-1, 1, 1)");
+    tk.must_exec("alter table t add index idx_c(c)");
+    let baseline = steps.swap(0, Ordering::SeqCst);
+    {
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/errorUpdateReorgHandle", "1*return");
+        tk.must_exec("alter table t add index idx_b(b)");
+    }
+    tk.must_query("select count(*) from t use index(idx_b)").check(["1"]);
+    tk.must_exec("admin check index t idx_b");
+    assert_eq!(steps.load(Ordering::SeqCst), baseline + 1, "the failed reorg handle cost one more step");
+    tk.must_exec("drop database test_handle_failed");
+}

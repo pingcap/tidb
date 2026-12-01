@@ -488,6 +488,13 @@ where
         Ok((ReorgResult::Initialized(start_ts), Vec::new()))
     })?;
     if let Some(handle) = initialized {
+        // Go `getReorgInfo`, before `InitDDLReorgHandle`.
+        if !reorg.merging
+            && reorg.partition_phase.is_none()
+            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorUpdateReorgHandle").is_some()
+        {
+            return Err(ClusterDdlError::backfill_message("occur an error when update reorg handle".to_owned()));
+        }
         let se = sess_pool
             .open_sql_session()
             .map_err(DdlPlanError::from_mysql_error)?;

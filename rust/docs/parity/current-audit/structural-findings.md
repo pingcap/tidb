@@ -5,7 +5,7 @@ Re-audited against the tree on 2026-11-23; the [JSON register](structural-findin
 rows. A repaired finding is removed, not kept. The method and the live probes behind the rows
 are in [structural-audit-2026-11-23.md](structural-audit-2026-11-23.md).
 
-**0 unresolved: 0 open, 0 partial.**
+**1 unresolved: 1 open, 0 partial.**
 
 A row states the remaining gap only.
 
@@ -31,6 +31,7 @@ A row states the remaining gap only.
 
 | ID | Status | Remaining gap | Go owner |
 | --- | --- | --- | --- |
+| T34 | open | An owner-side reorganization error is not the job's: `run_add_index_reorg` runs outside the job step, so an error from initializing or running the reorganization (`init_reorg`'s reorg handle, a storage failure) propagates out of the step loop and the step is run again, uncounted. Go's `getReorgInfo` / `runReorgJob` errors are the step's error, `countForError` counts them, and past `tidb_ddl_error_count_limit` the job rolls back; Rust retries a persistent one forever (seen with `errorUpdateReorgHandle`, R5-38). | `ddl.getReorgInfo`, `ddl.(*worker).runReorgJob`, `ddl.(*worker).countForError` |
 
 ### Planner and bindings
 

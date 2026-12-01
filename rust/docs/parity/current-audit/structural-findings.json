@@ -2,12 +2,20 @@
   "date": "2026-11-23",
   "scope": "Where the Rust rewrite's structure still differs from the Go owner it ports, from the 2026-11-23 symbol-level re-audit (method in structural-audit-2026-11-23.md).",
   "counts": {
-    "unresolved": 0,
-    "open": 0,
+    "unresolved": 1,
+    "open": 1,
     "partial": 0
   },
-  "findings": [],
-  "unresolved": 0,
-  "open": 0,
+  "findings": [
+    {
+      "id": "T34",
+      "status": "open",
+      "area": "DDL",
+      "gap": "An owner-side reorganization error is not the job's: `run_add_index_reorg` runs outside the job step, so an error from initializing or running the reorganization (`init_reorg`'s reorg handle, a storage failure) propagates out of the step loop and the step is run again, uncounted. Go's `getReorgInfo` / `runReorgJob` errors are the step's error, `countForError` counts them, and past `tidb_ddl_error_count_limit` the job rolls back; Rust retries a persistent one forever (seen with `errorUpdateReorgHandle`, R5-38).",
+      "go_owner": "`ddl.getReorgInfo`, `ddl.(*worker).runReorgJob`, `ddl.(*worker).countForError`"
+    }
+  ],
+  "unresolved": 1,
+  "open": 1,
   "partial": 0
 }

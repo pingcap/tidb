@@ -833,6 +833,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   ported (an ADD INDEX cancelled at delete only whose rollback conversion
   keeps failing ends "rollback DDL job error count exceed the limit 3,
   cancelled it now", history error count 4). Mutation-checked.
+- [x] R5-38 (2026-12-01) `pkg/ddl`: `errorUpdateReorgHandle` (`getReorgInfo`,
+  before `InitDDLReorgHandle`); Go `TestUpdateHandleFailed` ported. Go
+  counts the failure on the job; Rust retries the owner-side reorg step
+  uncounted (register T34), so the port checks the extra step instead.
+  Mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
