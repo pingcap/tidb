@@ -47,10 +47,6 @@ func (a *mockAllocator) freeAll() {
 
 func TestGlobalMemoryTuner(t *testing.T) {
 	require.True(t, intest.InTest)
-	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/util/gctuner/testMemoryLimitTuner", "return(true)"))
-	defer func() {
-		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/util/gctuner/testMemoryLimitTuner"))
-	}()
 	// Close GOGCTuner
 	gogcTuner := EnableGOGCTuner.Load()
 	EnableGOGCTuner.Store(false)
@@ -78,6 +74,15 @@ func TestGlobalMemoryTuner(t *testing.T) {
 			runtime.GC()
 			return !GlobalMemoryLimitTuner.nextGCTriggeredByMemoryLimit.Load()
 		}, 5*time.Second, 100*time.Millisecond)
+	}()
+
+	// Hold fallback until the extra allocations are released, even if the test
+	// is descheduled past the normal reset interval.
+	const resetFailpoint = "github.com/pingcap/tidb/pkg/util/gctuner/testMemoryLimitTuner"
+	require.NoError(t, failpoint.Enable(resetFailpoint, "pause"))
+	defer func() {
+		// Unblock reset before the cleanup above waits for the tuner to exit.
+		require.NoError(t, failpoint.Disable(resetFailpoint))
 	}()
 
 	allocator := &mockAllocator{}
@@ -109,20 +114,17 @@ func TestGlobalMemoryTuner(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond)
 	memoryLimitGCTotal := memory.MemoryLimitGCTotal.Load()
 	memory100mb := allocator.alloc(100 << 20)
-	// This window used to assert "no GC at all" via NumGC, but that is inherently
-	// timing-sensitive: unrelated background GCs (or test harness GCs) can happen
-	// here without violating the intent of this test.
-	//
-	// What we really need to assert is: while MemoryLimit is in fallback mode,
-	// allocating more memory should not immediately cause an extra *memory-limit*
-	// GC/adjust cycle.
+	// Background GCs are allowed, but another memory-limit adjustment must not
+	// start while reset is paused.
 	require.Never(t, func() bool {
+		runtime.GC()
 		return memoryLimitGCTotal != memory.MemoryLimitGCTotal.Load()
 	}, 500*time.Millisecond, 100*time.Millisecond)
 
 	allocator.free(memory210mb)
 	allocator.free(memory100mb)
 	runtime.GC()
+	require.NoError(t, failpoint.Disable(resetFailpoint))
 	// Trigger GC in 80% again
 	require.Eventually(t, func() bool {
 		return GlobalMemoryLimitTuner.calcMemoryLimit(GlobalMemoryLimitTuner.GetPercentage()) == debug.SetMemoryLimit(-1)
