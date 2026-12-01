@@ -753,6 +753,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   a store-backed stand-in. Left: `MockDelOwnerKey` (Go's `mockDelOwnerKey`
   and the full `TestSetAndGetOwnerOpValue` are unported),
   `beforeElectionCampaign` (an etcd session argument).
+- [x] R5-24 (2026-12-01) `pkg/ddl`: `renameTableErr`, which completes Go
+  master `TestRenameTableRevision` and found a mismatch: Rust's batched
+  rename writes turned a same-schema rename into `UpdateTable`, whose
+  `Revision++` moved the table's revision by 2 where Go's
+  `DropTableOrView` + `CreateTableOrView` moves it by 1. The rename's meta
+  writes now replay Go's in order (`TableWrite::{Drop, Create, Update}`).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

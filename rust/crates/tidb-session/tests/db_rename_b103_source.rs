@@ -122,8 +122,7 @@ fn rename_revision_info(tk: &crate::support::testkit::TestKit, db: &str, name: &
 
 /// Go master `TestRenameTableRevision` (#73233): a rename keeps the table ID
 /// and advances its revision, so cached plans bound to the old name-to-ID
-/// mapping are invalidated. The failed-rename half drives Go's
-/// `renameTableErr` failpoint, which Rust's rename has no site for.
+/// mapping are invalidated, and a failed rename keeps neither change.
 #[test]
 fn rename_table_revision() {
     for enable_fk in [true, false] {
@@ -155,6 +154,21 @@ fn rename_table_revision() {
         assert_eq!((before1.0, before2.0), (after1.0, after2.0));
         assert!(after1.1 > before1.1 && after2.1 > before2.1);
         tk.must_query("select t1.a,t2.a from t1 join t2").check(["1 2"]);
+
+        // The first rename has already written an increased revision when the
+        // second rename fails. Neither change may survive the failed job.
+        let (before1, before2) = (rename_revision_info(&tk, "test", "t1"), rename_revision_info(&tk, "test", "t2"));
+        {
+            let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/renameTableErr", r#"return("fail_name")"#);
+            let err = tk.must_exec_to_err("rename table t1 to tmp, t2 to fail_name").to_string();
+            assert!(err.contains("occur an error after renaming table"), "{err}");
+        }
+        assert_eq!(before1, rename_revision_info(&tk, "test", "t1"));
+        assert_eq!(before2, rename_revision_info(&tk, "test", "t2"));
+        tk.must_query("select t1.a,t2.a from t1 join t2").check(["1 2"]);
+        // A successful retry must read the original durable revision.
+        check_rename(&mut tk, "rename table t1 to tmp", ("test", "t1"), ("test", "tmp"));
+        assert_eq!(before1.1 + 1, rename_revision_info(&tk, "test", "tmp").1);
         tk.must_exec("set global tidb_enable_foreign_key = on");
     }
 }
