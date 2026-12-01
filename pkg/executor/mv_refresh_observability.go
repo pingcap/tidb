@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -947,6 +948,7 @@ func enableInternalSQLScanUserTableForPlan(sctx sessionctx.Context) func() {
 }
 
 func (e *RefreshMaterializedViewDryRunExec) prepareMVRefreshObserveInternalSession(sctx sessionctx.Context) (func(), error) {
+	failpoint.InjectCall("beforeMVRefreshObserveInternalSessionPrepare", sctx)
 	restoreExecutionVars, err := applyRefreshExecutionSessionVars(
 		sctx.GetSessionVars(),
 		captureRefreshExecutionSessionVars(e.Ctx().GetSessionVars()),
@@ -959,6 +961,7 @@ func (e *RefreshMaterializedViewDryRunExec) prepareMVRefreshObserveInternalSessi
 	return func() {
 		restoreObserve()
 		restoreExecutionVars()
+		failpoint.InjectCall("afterMVRefreshObserveInternalSessionRestore", sctx)
 	}, nil
 }
 

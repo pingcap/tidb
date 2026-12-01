@@ -1129,6 +1129,45 @@ func TestMaterializedViewRefreshOutOfPlaceObserveLoadShadowPlanUsesBuildSQL(t *t
 		for _, outputMLog := range []bool{false, true} {
 			t.Run(fmt.Sprintf("output_mlog=%t", outputMLog), func(t *testing.T) {
 				dryRunTK := testkit.NewTestKit(t, mvRefreshDryRunStore{store})
+				prepareRefreshTiFlashSessionVarsForTest(t, dryRunTK)
+				dryRunTK.MustExec("set @@session.tidb_mv_maintain_mem_quota = 268435456")
+				dryRunTK.MustExec("set @@session.tidb_mv_maintain_isolation_read_engines = 'tikv'")
+
+				type internalSessionState struct {
+					executionVars                   variable.MViewExecutionSessionVars
+					restricted, maintenance         bool
+					planRestricted, planMaintenance bool
+				}
+				captureState := func(sctx sessionctx.Context) internalSessionState {
+					sessVars := sctx.GetSessionVars()
+					planVars := sctx.GetPlanCtx().GetSessionVars()
+					return internalSessionState{
+						executionVars:   variable.CaptureAppliedMViewExecutionSessionVars(sessVars),
+						restricted:      sessVars.InRestrictedSQL,
+						maintenance:     sessVars.InMaterializedViewMaintenance,
+						planRestricted:  planVars.InRestrictedSQL,
+						planMaintenance: planVars.InMaterializedViewMaintenance,
+					}
+				}
+				var internalSession sessionctx.Context
+				var before internalSessionState
+				prepared, restored := 0, 0
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/beforeMVRefreshObserveInternalSessionPrepare", func(sctx sessionctx.Context) {
+					require.Nil(t, internalSession)
+					internalSession = sctx
+					before = captureState(sctx)
+					// GetSysSession marks borrowed sessions as restricted before preparation.
+					require.True(t, before.restricted)
+					require.False(t, before.maintenance)
+					require.NotEqual(t, variable.CaptureMViewExecutionSessionVars(dryRunTK.Session().GetSessionVars()), before.executionVars)
+					prepared++
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/afterMVRefreshObserveInternalSessionRestore", func(sctx sessionctx.Context) {
+					require.Same(t, internalSession, sctx)
+					require.Equal(t, before, captureState(sctx))
+					internalSession = nil
+					restored++
+				})
 				if outputMLog {
 					tk.MustExec("create materialized view log on mv_oop_dry_run (a, s, cnt)")
 				}
@@ -1159,6 +1198,15 @@ func TestMaterializedViewRefreshOutOfPlaceObserveLoadShadowPlanUsesBuildSQL(t *t
 					require.False(t, dryRunTK.Session().GetSessionVars().InRestrictedSQL)
 					require.False(t, dryRunTK.Session().GetSessionVars().InMaterializedViewMaintenance)
 				}
+				require.Equal(t, 2, prepared)
+				require.Equal(t, prepared, restored)
+
+				// No TiFlash replica is available, so optimization fails after preparing the internal session.
+				dryRunTK.MustExec("set @@session.tidb_mv_maintain_isolation_read_engines = 'tiflash'")
+				require.ErrorContains(t, dryRunTK.QueryToErr("refresh materialized view test.mv_oop_dry_run complete out of place dry run"), "No access path for table 't_mv_oop_dry_run'")
+				require.Equal(t, 3, prepared)
+				require.Equal(t, prepared, restored)
+				require.Nil(t, internalSession)
 			})
 		}
 		require.ErrorContains(t, tk.ExecToErr("explain import into t_mv_oop_dry_run from (select a, b from t_mv_oop_dry_run)"), "IMPORT INTO on tables with materialized view log")
