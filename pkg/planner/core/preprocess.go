@@ -649,11 +649,15 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		}
 	case *ast.UpdateStmt:
 		p.stmtTp = TypeUpdate
+		p.err = checkCommitTSWrite(nil, node.List)
 	case *ast.InsertStmt:
 		p.stmtTp = TypeInsert
 		// handle the insert table name imminently
 		// insert into t with t ..., the insert can not see t here. We should hand it before the CTE statement
 		p.handleTableName(node.Table.TableRefs.Left.(*ast.TableSource).Source.(*ast.TableName))
+		if p.err == nil {
+			p.err = checkCommitTSWrite(node.Columns, node.OnDuplicate)
+		}
 	case *ast.ExecuteStmt:
 		p.stmtTp = TypeExecute
 		p.resolveExecuteStmt(node)
@@ -794,6 +798,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.checkDropSequenceGrammar(node)
 	case *ast.FuncCastExpr:
 		p.checkFuncCastExpr(node)
+	case *ast.JSONSumCrc32Expr:
+		if node.Tp.ArrayType().GetType() == mysql.TypeGeometry {
+			p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("spatial type casts")
+		}
 	case *ast.FuncCallExpr:
 		if node.FnName.L == ast.NextVal || node.FnName.L == ast.LastVal || node.FnName.L == ast.SetVal {
 			p.flag |= inSequenceFunction
@@ -816,6 +824,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		if v, ok := node.Source.(*ast.TableName); ok && v.TableSample != nil {
 			switch v.TableSample.SampleMethod {
 			case ast.SampleMethodTypeTiDBRegion:
+				if v.TableSample.Expr != nil || v.TableSample.RepeatableSeed != nil {
+					p.err = expression.ErrInvalidTableSample.GenWithStackByArgs("REGIONS sampling does not support sample size or REPEATABLE")
+				}
 			default:
 				p.err = expression.ErrInvalidTableSample.GenWithStackByArgs("Only supports REGIONS sampling method")
 			}
@@ -870,17 +881,24 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 	case *ast.Constraint:
 		// Used in ALTER TABLE or CREATE TABLE
 		p.checkConstraintGrammar(node)
-	case *ast.ColumnName:
-		if node.Name.L == model.ExtraCommitTSName.L &&
-			(p.stmtTp == TypeSelect || p.stmtTp == TypeSetOpr || p.stmtTp == TypeUpdate || p.stmtTp == TypeDelete) &&
-			!p.sctx.GetSessionVars().EnableMView {
-			p.err = plannererrors.ErrInternal.GenWithStack("Usage of column name '%s' is not supported for now",
-				model.ExtraCommitTSName.O)
-		}
 	default:
 		p.flag &= ^parentIsJoin
 	}
 	return p.err != nil
+}
+
+// checkCommitTSWrite checks the explicit write targets of INSERT and UPDATE.
+func checkCommitTSWrite(columns []*ast.ColumnName, assignments []*ast.Assignment) error {
+	checkCommitTSColumnFunc := func(col *ast.ColumnName) bool {
+		return col.Name.L == model.ExtraCommitTSName.L
+	}
+	if slices.ContainsFunc(columns, checkCommitTSColumnFunc) || slices.ContainsFunc(assignments, func(assign *ast.Assignment) bool {
+		return checkCommitTSColumnFunc(assign.Column)
+	}) {
+		return plannererrors.ErrInternal.GenWithStack("Usage of column name '%s' is not supported for now",
+			model.ExtraCommitTSName.O)
+	}
+	return nil
 }
 
 // EraseLastSemicolon removes last semicolon of sql.
@@ -1718,6 +1736,10 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 }
 
 func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
+	if stmt.Tp == ast.ConstraintSpatial {
+		p.err = dbterror.ErrUnsupportedIndexType.FastGen("SPATIAL index is not supported")
+		return
+	}
 	// Rewrite VECTOR INDEX into COLUMNAR INDEX
 	if stmt.Tp == ast.ConstraintVector {
 		if stmt.Option.Tp != ast.IndexTypeInvalid && stmt.Option.Tp != ast.IndexTypeHNSW {
@@ -2546,6 +2568,10 @@ func (p *preprocessor) resolveCreateSequenceStmt(stmt *ast.CreateSequenceStmt) {
 }
 
 func (p *preprocessor) checkFuncCastExpr(node *ast.FuncCastExpr) {
+	if node.Tp.ArrayType().GetType() == mysql.TypeGeometry {
+		p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("spatial type casts")
+		return
+	}
 	if node.Tp.EvalType() == types.ETDecimal {
 		if node.Tp.GetFlen() >= node.Tp.GetDecimal() && node.Tp.GetFlen() <= mysql.MaxDecimalWidth && node.Tp.GetDecimal() <= mysql.MaxDecimalScale {
 			// valid
@@ -2849,6 +2875,16 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		if err != nil {
 			return nil, err
 		}
+		if tbl.Meta().ID != tableInfo.ID || hasNewColumnID(tableInfo, tbl.Meta()) {
+			// The table was replaced under a new ID, for example by TRUNCATE
+			// TABLE or EXCHANGE PARTITION, or has a column under an ID the
+			// transaction's schema does not have, for example after a MODIFY
+			// COLUMN that rewrites the rows. The DDL moved the masking policies
+			// to the new IDs, which the transaction's schema has no policy for,
+			// so resolve the policies of the table in the schema it was taken
+			// from.
+			se.SetMaskingPolicySchema(tableInfo.ID, tbl.Meta().ID, latestIS)
+		}
 		curTxn, err := sctx.Txn(false)
 		if err != nil {
 			return nil, err
@@ -2877,6 +2913,31 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		}
 	}
 	return tbl, nil
+}
+
+// hasNewColumnID reports whether newInfo has a public column whose ID is not
+// a public column of oldInfo. During an online MODIFY COLUMN the new column
+// takes its ID before it becomes public, and the policy moves to that ID only
+// when it does, so only public columns are compared.
+func hasNewColumnID(oldInfo, newInfo *model.TableInfo) bool {
+	if oldInfo == newInfo || oldInfo.UpdateTS == newInfo.UpdateTS {
+		return false
+	}
+	public := make(map[int64]struct{}, len(oldInfo.Columns))
+	for _, col := range oldInfo.Columns {
+		if col.State == model.StatePublic {
+			public[col.ID] = struct{}{}
+		}
+	}
+	for _, col := range newInfo.Columns {
+		if col.State != model.StatePublic {
+			continue
+		}
+		if _, ok := public[col.ID]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 func isTxnPipelined(sctx base.PlanContext) bool {

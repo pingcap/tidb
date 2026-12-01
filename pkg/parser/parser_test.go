@@ -116,7 +116,7 @@ func TestSimple(t *testing.T) {
 		"delayed", "high_priority", "low_priority",
 		"cumeDist", "denseRank", "firstValue", "lag", "lastValue", "lead", "nthValue", "ntile",
 		"over", "percentRank", "rank", "row", "rows", "rowNumber", "window", "linear",
-		"match", "until", "placement", "tablesample", "failedLoginAttempts", "passwordLockTime",
+		"masking", "match", "until", "placement", "tablesample", "failedLoginAttempts", "passwordLockTime",
 		// TODO: support the following keywords
 		// "with",
 	}
@@ -5702,6 +5702,91 @@ func TestType(t *testing.T) {
 	RunTest(t, table, false, false)
 }
 
+func TestGeometryType(t *testing.T) {
+	table := []testCase{
+		// The nine spellings, case-insensitive. Both collection spellings are one type.
+		{"create table t (a Geometry, b point, c LineString, d POLYGON, e MultiPoint, f multilinestring, g MULTIPOLYGON, h GeometryCollection, i GeomCollection)", true, "CREATE TABLE `t` (`a` GEOMETRY,`b` POINT,`c` LINESTRING,`d` POLYGON,`e` MULTIPOINT,`f` MULTILINESTRING,`g` MULTIPOLYGON,`h` GEOMCOLLECTION,`i` GEOMCOLLECTION)"},
+		{"alter table t add column p point, modify column l linestring, change column a b geomcollection", true, "ALTER TABLE `t` ADD COLUMN `p` POINT, MODIFY COLUMN `l` LINESTRING, CHANGE COLUMN `a` `b` GEOMCOLLECTION"},
+		// No length, charset, sign or BINARY attribute.
+		{"create table t (p point(10))", false, ""},
+		{"create table t (p point unsigned)", false, ""},
+		{"create table t (p point binary)", false, ""},
+		{"create table t (p point character set utf8mb4)", false, ""},
+		{"create table t (p point charset binary)", false, ""},
+
+		// SRID in any position among the column attributes.
+		{"create table t (p point srid 4326)", true, "CREATE TABLE `t` (`p` POINT SRID 4326)"},
+		{"create table t (p point SRID 4326 not null, q point not null srid 0)", true, "CREATE TABLE `t` (`p` POINT SRID 4326 NOT NULL,`q` POINT NOT NULL SRID 0)"},
+		{"create table t (p point default null srid 0 comment 'c' srid 4326)", true, "CREATE TABLE `t` (`p` POINT DEFAULT NULL SRID 0 COMMENT 'c' SRID 4326)"},
+		{"create table t (p point as (point(1, 2)) stored srid 0)", true, "CREATE TABLE `t` (`p` POINT GENERATED ALWAYS AS(POINT(1, 2)) STORED SRID 0)"},
+		{"alter table t add column p point srid 4326, modify column q geometry srid 0, change column r s polygon srid 4326", true, "ALTER TABLE `t` ADD COLUMN `p` POINT SRID 4326, MODIFY COLUMN `q` GEOMETRY SRID 0, CHANGE COLUMN `r` `s` POLYGON SRID 4326"},
+		// Accepted on any column type here; DDL rejects it on a non-geometry column.
+		{"create table t (a int srid 4326)", true, "CREATE TABLE `t` (`a` INT SRID 4326)"},
+		// mysqldump writes the attribute in a version comment.
+		{"create table t (p point not null /*!80003 SRID 4326 */)", true, "CREATE TABLE `t` (`p` POINT NOT NULL SRID 4326)"},
+
+		// SRID takes an unsigned decimal or a hex literal, up to 4294967295.
+		{"create table t (p point srid 04326)", true, "CREATE TABLE `t` (`p` POINT SRID 4326)"},
+		{"create table t (p point srid 4294967295)", true, "CREATE TABLE `t` (`p` POINT SRID 4294967295)"},
+		{"create table t (p point srid 0x10E6, q point srid 0x10e6)", true, "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)"},
+		{"create table t (p point srid X'10E6', q point srid x'10e6')", true, "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)"},
+		{"create table t (p point srid 0x0000000000000000000010E6, q point srid 0xFFFFFFFF)", true, "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4294967295)"},
+		{"create table t (p point srid X'', q point srid 0x00)", true, "CREATE TABLE `t` (`p` POINT SRID 0,`q` POINT SRID 0)"},
+		{"create table t (p point srid)", false, ""},
+		{"create table t (p point srid 4326.0)", false, ""},
+		{"create table t (p point srid 4.326e3)", false, ""},
+		{"create table t (p point srid 18446744073709551616)", false, ""},
+		{"create table t (p point srid 0X10E6)", false, ""},
+		{"create table t (p point srid b'1000011100110')", false, ""},
+		{"create table t (p point srid 0b1000011100110)", false, ""},
+		{"create table t (p point srid -1)", false, ""},
+		{"create table t (p point srid +4326)", false, ""},
+		{"create table t (p point srid '4326')", false, ""},
+		{"create table t (p point srid (4326))", false, ""},
+		{"create table t (p point srid 0 + 4326)", false, ""},
+		{"create table t (p point srid (0 + 4326))", false, ""},
+		{"create table t (p point srid cast(4326 as unsigned))", false, ""},
+		{"create table t (p point srid @v)", false, ""},
+
+		// Every new keyword is non-reserved.
+		{"create table geometry (geometry geometry, point point, linestring linestring, polygon polygon, multipoint multipoint, multilinestring multilinestring, multipolygon multipolygon, geometrycollection geometrycollection, geomcollection geomcollection, srid int srid 0)", true, "CREATE TABLE `geometry` (`geometry` GEOMETRY,`point` POINT,`linestring` LINESTRING,`polygon` POLYGON,`multipoint` MULTIPOINT,`multilinestring` MULTILINESTRING,`multipolygon` MULTIPOLYGON,`geometrycollection` GEOMCOLLECTION,`geomcollection` GEOMCOLLECTION,`srid` INT SRID 0)"},
+		{"select geometry, srid, geomcollection as geometrycollection from srid as linestring", true, "SELECT `geometry`,`srid`,`geomcollection` AS `geometrycollection` FROM `srid` AS `linestring`"},
+
+		// The constructor names stay callable; GEOMETRY and SRID are not functions.
+		{"select Point(1, 2), LineString(Point(0, 0), Point(1, 1)), Polygon(LineString(Point(0, 0), Point(1, 0), Point(0, 1), Point(0, 0)))", true, "SELECT POINT(1, 2),LINESTRING(POINT(0, 0), POINT(1, 1)),POLYGON(LINESTRING(POINT(0, 0), POINT(1, 0), POINT(0, 1), POINT(0, 0)))"},
+		{"select MultiPoint(p), MultiLineString(l), MultiPolygon(y), GeometryCollection(p, l), GeomCollection(p, l)", true, "SELECT MULTIPOINT(`p`),MULTILINESTRING(`l`),MULTIPOLYGON(`y`),GEOMETRYCOLLECTION(`p`, `l`),GEOMCOLLECTION(`p`, `l`)"},
+		{"select Geometry(p)", false, ""},
+		{"select SRID(p)", false, ""},
+
+		// Spatial indexes as table constraints, as mysqldump writes them.
+		{"create table t (g point not null srid 4326, spatial key sk (g))", true, "CREATE TABLE `t` (`g` POINT NOT NULL SRID 4326,SPATIAL `sk`(`g`))"},
+		{"create table t (g geometry not null, spatial index (g), spatial (g) comment 'c' invisible)", true, "CREATE TABLE `t` (`g` GEOMETRY NOT NULL,SPATIAL(`g`),SPATIAL(`g`) COMMENT 'c' INVISIBLE)"},
+		{"alter table t add spatial index ai (g), add spatial key (g)", true, "ALTER TABLE `t` ADD SPATIAL `ai`(`g`), ADD SPATIAL(`g`)"},
+		{"create spatial index si on t (g)", true, "CREATE SPATIAL INDEX `si` ON `t` (`g`)"},
+		{"create table t (g point not null spatial)", false, ""},
+
+		// Spatial casts take the eight subtype spellings, not GEOMETRY, and no SRID.
+		{"select cast(g as point), cast(g as LineString), convert(g, polygon), cast(g as multipoint), cast(g as multilinestring), cast(g as multipolygon), cast(g as geometrycollection), cast(g as geomcollection) from t", true, "SELECT CAST(`g` AS POINT),CAST(`g` AS LINESTRING),CONVERT(`g`, POLYGON),CAST(`g` AS MULTIPOINT),CAST(`g` AS MULTILINESTRING),CAST(`g` AS MULTIPOLYGON),CAST(`g` AS GEOMCOLLECTION),CAST(`g` AS GEOMCOLLECTION) FROM `t`"},
+		{"select cast(0x00000000010100000000000000000000000000000000000000 as point)", true, "SELECT CAST(x'00000000010100000000000000000000000000000000000000' AS POINT)"},
+		{"select cast(g as point array) from t", true, "SELECT CAST(`g` AS POINT ARRAY) FROM `t`"},
+		{"select cast(g as geometry) from t", false, ""},
+		{"select cast(g as point srid 4326) from t", false, ""},
+	}
+	RunTest(t, table, false, false)
+
+	p := parser.New()
+	for _, src := range []string{
+		"create table t (p point srid 4294967296)",
+		"create table t (p point srid 18446744073709551615)",
+		"create table t (p point srid 0x100000000)",
+		"create table t (p point srid X'010000000000000000')",
+		"alter table t add column p point srid 4294967296",
+	} {
+		_, _, err := p.Parse(src, "", "")
+		require.EqualError(t, err, "[parser:1690]SRID value is out of range in 'SRID'", src)
+	}
+}
+
 func TestPrivilege(t *testing.T) {
 	table := []testCase{
 		// for create user
@@ -5856,6 +5941,9 @@ func TestPrivilege(t *testing.T) {
 		{"GRANT EXECUTE ON PROCEDURE mydb.myproc TO 'someuser'@'somehost'", true, "GRANT EXECUTE ON PROCEDURE `mydb`.`myproc` TO `someuser`@`somehost`"},
 		{"GRANT APPLICATION_PASSWORD_ADMIN,AUDIT_ADMIN ON *.* TO 'root'@'localhost'", true, "GRANT APPLICATION_PASSWORD_ADMIN, AUDIT_ADMIN ON *.* TO `root`@`localhost`"},
 		{"GRANT LOAD FROM S3, SELECT INTO S3, INVOKE LAMBDA, INVOKE SAGEMAKER, INVOKE COMPREHEND ON *.* TO 'root'@'localhost'", true, "GRANT LOAD FROM S3, SELECT INTO S3, INVOKE LAMBDA, INVOKE SAGEMAKER, INVOKE COMPREHEND ON *.* TO `root`@`localhost`"},
+		{"GRANT CREATE MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT CREATE MASKING POLICY ON *.* TO `security_admin`@`%`"},
+		{"GRANT ALTER MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT ALTER MASKING POLICY ON *.* TO `security_admin`@`%`"},
+		{"GRANT DROP MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT DROP MASKING POLICY ON *.* TO `security_admin`@`%`"},
 		{"GRANT PROXY ON 'localuser'@'localhost' TO 'externaluser'@'somehost'", true, "GRANT PROXY ON `localuser`@`localhost` TO `externaluser`@`somehost`"},
 		{"GRANT PROXY ON ''@'' TO 'root'@'localhost' WITH GRANT OPTION", true, "GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION"},
 		{"GRANT PROXY ON 'proxied_user' TO 'proxy_user1', 'proxy_user2'", true, "GRANT PROXY ON `proxied_user`@`%` TO `proxy_user1`@`%`, `proxy_user2`@`%`"},
@@ -5879,6 +5967,9 @@ func TestPrivilege(t *testing.T) {
 		{"REVOKE EXECUTE ON FUNCTION db.func FROM 'user'@'localhost'", true, "REVOKE EXECUTE ON FUNCTION `db`.`func` FROM `user`@`localhost`"},
 		{"REVOKE EXECUTE ON PROCEDURE db.func FROM 'user'@'localhost'", true, "REVOKE EXECUTE ON PROCEDURE `db`.`func` FROM `user`@`localhost`"},
 		{"REVOKE APPLICATION_PASSWORD_ADMIN,AUDIT_ADMIN ON *.* FROM 'root'@'localhost'", true, "REVOKE APPLICATION_PASSWORD_ADMIN, AUDIT_ADMIN ON *.* FROM `root`@`localhost`"},
+		{"REVOKE CREATE MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE CREATE MASKING POLICY ON *.* FROM `security_admin`@`%`"},
+		{"REVOKE ALTER MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE ALTER MASKING POLICY ON *.* FROM `security_admin`@`%`"},
+		{"REVOKE DROP MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE DROP MASKING POLICY ON *.* FROM `security_admin`@`%`"},
 		{"revoke all privileges, grant option from u1", true, "REVOKE ALL, GRANT OPTION ON *.* FROM `u1`@`%`"},                             // special case syntax
 		{"revoke all privileges, grant option from u1, u2, u3", true, "REVOKE ALL, GRANT OPTION ON *.* FROM `u1`@`%`, `u2`@`%`, `u3`@`%`"}, // special case syntax
 	}
