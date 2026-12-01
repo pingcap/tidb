@@ -23,7 +23,9 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
 	lightningkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
+	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -171,7 +173,7 @@ func TestKVEncoderCastEnumErrorMessage(t *testing.T) {
 	require.Contains(t, err.Error(), "Data truncated")
 }
 
-func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.SQLMode) *importer.TableKVEncoder {
+func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.SQLMode, configure ...func(*importer.LoadDataController)) *importer.TableKVEncoder {
 	t.Helper()
 	// TableImporter builds the worker table from the controller's TableInfo.
 	worker, err := tables.TableFromMetaWithCollate(tbl.UseNewCollate(), lightningkv.NewPanickingAllocators(false), tbl.Meta())
@@ -182,6 +184,9 @@ func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.
 	}
 	for _, col := range ctrl.InsertColumns {
 		ctrl.FieldMappings = append(ctrl.FieldMappings, &importer.FieldMapping{Column: col})
+	}
+	for _, setup := range configure {
+		setup(ctrl)
 	}
 	cfg := &encode.EncodingConfig{
 		Table: worker, Logger: log.L(),
@@ -255,15 +260,120 @@ func TestCSVEncoder(t *testing.T) {
 	}
 }
 
+func TestCSVEncoderRowPreparation(t *testing.T) {
+	tests := []struct {
+		name, schema string
+		rows         [][]types.Datum
+		counts       []int
+	}{
+		{"unsigned clustered", "id bigint unsigned primary key clustered, s varchar(32), key(s)",
+			[][]types.Datum{types.MakeDatums("18446744073709551615", "a"), types.MakeDatums("9223372036854775808", "b")}, []int{2, 2}},
+		{"implicit row handle", "v double, e enum('a','b'), j json, key(v,e),key(e)",
+			[][]types.Datum{types.MakeDatums("1.5", "a", `{"a":1}`), types.MakeDatums("-1.25", "b", "[]")}, []int{3, 3}},
+		{"nonclustered primary", "id varchar(32) primary key nonclustered, v float, key(v)",
+			[][]types.Datum{types.MakeDatums("abc", "3.5"), types.MakeDatums("xyz", "0")}, []int{3, 3}},
+		{"auto increment", "id bigint primary key clustered auto_increment, v int, key(v)",
+			[][]types.Datum{types.MakeDatums(nil, "7"), types.MakeDatums("9000000", "8"), types.MakeDatums(nil, "9")}, []int{2, 2, 2}},
+		{"auto random", "id bigint primary key clustered auto_random(5), v int, key(v)",
+			[][]types.Datum{types.MakeDatums(nil, "7"), types.MakeDatums("1152921504615846976", "8"), types.MakeDatums(nil, "9")}, []int{2, 2, 2}},
+		{"generated columns", "id bigint primary key clustered, x int default 5, v int as (x+1), s int as (x+2) stored, key(v),key(s)",
+			[][]types.Datum{types.MakeDatums("42"), types.MakeDatums("7", "10")}, []int{3, 3}},
+		{"mixed indexes", "id bigint primary key clustered, s varchar(32), n int, key(s,n),unique key(s(2)),key(n) where n is not null",
+			[][]types.Datum{types.MakeDatums("1", "杭州abc", "2"), types.MakeDatums("2", "杭州xyz", nil), types.MakeDatums("3", nil, "4")}, []int{4, 3, 4}},
+		{"multi-valued", "id bigint primary key clustered, j json, n int, index((cast(j as signed array))),key(n)",
+			[][]types.Datum{types.MakeDatums("1", "[1,2,2,3]", "1"), types.MakeDatums("2", "[]", "3"), types.MakeDatums("3", "[4]", "4")}, []int{5, 2, 3}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := newKVEncoderTestTable(t, "create table t("+tc.schema+") charset=utf8mb4 collate=utf8mb4_general_ci")
+			fast := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables)
+			ref := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mysql.ModeStrictAllTables)
+			require.True(t, fast.UsesCSVEncoder())
+			for i, row := range tc.rows {
+				rowID := int64(100 + i)
+				want, err := ref.Encode(row, rowID)
+				require.NoError(t, err)
+				got, err := fast.Encode(row, rowID)
+				require.NoError(t, err)
+				require.Len(t, got.Pairs, tc.counts[i])
+				require.Equal(t, want.Pairs, got.Pairs)
+				for _, ty := range []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoIncrementType, autoid.AutoRandomType} {
+					require.Equal(t, ref.TableAllocators().Get(ty).Base(), fast.TableAllocators().Get(ty).Base())
+				}
+			}
+			if tc.name == "auto increment" {
+				require.EqualValues(t, 9000000, fast.TableAllocators().Get(autoid.AutoIncrementType).Base())
+			}
+			if tc.name == "auto random" {
+				require.EqualValues(t, 9000000, fast.TableAllocators().Get(autoid.AutoRandomType).Base())
+			}
+		})
+	}
+}
+
+// The post-import allocator uses the worker's maximum ID for later SQL inserts.
+func TestCSVEncoderAutoIncrementAfterRebase(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id bigint primary key clustered auto_increment, a double, index(a))")
+	dom, err := session.GetDomain(store)
+	require.NoError(t, err)
+	ctx := context.Background()
+	db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tbl, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr("t"))
+	require.NoError(t, err)
+	mode := mysql.ModeStrictAllTables | mysql.ModeNoAutoValueOnZero
+	en := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mode)
+	ref := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mode)
+	require.True(t, en.UsesCSVEncoder())
+	for i, id := range []any{nil, "0", "9000000"} {
+		row := types.MakeDatums(id, "1.5")
+		want, err := ref.Encode(row, int64(i+1))
+		require.NoError(t, err)
+		got, err := en.Encode(row, int64(i+1))
+		require.NoError(t, err)
+		require.Equal(t, want.Pairs, got.Pairs)
+	}
+	alloc := en.TableAllocators()
+	bases := map[autoid.AllocatorType]int64{
+		autoid.AutoIncrementType: alloc.Get(autoid.AutoIncrementType).Base(),
+		autoid.RowIDAllocType:    alloc.Get(autoid.RowIDAllocType).Base(),
+	}
+	require.NoError(t, common.RebaseTableAllocators(ctx, bases, dom, db.ID, tbl.Meta()))
+	tk.MustExec("insert into t(a) values (2.5)")
+	tk.MustQuery("select id from t").Check(testkit.Rows("9000001"))
+}
+
+func TestCSVEncoderMappedFields(t *testing.T) {
+	tbl := newKVEncoderTestTable(t, "create table t(id bigint primary key clustered, n int default 17, s varchar(32), key(n,s))")
+	stmt, err := parser.New().ParseOneStmt("import into t(s,@v) set id=@v+1 from 'file.csv'", "", "")
+	require.NoError(t, err)
+	imp := stmt.(*ast.ImportIntoStmt)
+	configure := func(c *importer.LoadDataController) {
+		cols := tbl.VisibleCols()
+		c.FieldMappings = []*importer.FieldMapping{{Column: cols[2]}, {UserVar: imp.ColumnsAndUserVars[1].UserVar}}
+		c.ColumnAssignments = imp.ColumnAssignments
+		c.InsertColumns = []*table.Column{cols[2], cols[0]}
+	}
+	fast := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables, configure)
+	ref := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mysql.ModeStrictAllTables, configure)
+	require.True(t, fast.UsesCSVEncoder())
+	for _, row := range [][]types.Datum{types.MakeDatums("xyz", "41"), types.MakeDatums(nil, "12")} {
+		want, err := ref.Encode(row, 1)
+		require.NoError(t, err)
+		got, err := fast.Encode(row, 1)
+		require.NoError(t, err)
+		require.Equal(t, want.Pairs, got.Pairs)
+	}
+}
+
 func TestCSVEncoderFallback(t *testing.T) {
 	oldCheckConstraint := vardef.EnableCheckConstraint.Swap(true)
 	t.Cleanup(func() { vardef.EnableCheckConstraint.Store(oldCheckConstraint) })
 	for _, schema := range []string{
-		"id bigint, a varchar(32), key(a)",
 		"id varchar(32) primary key clustered, a int, key(a)",
-		"id bigint primary key clustered auto_increment, a int, key(a)",
-		"id bigint primary key clustered, a varchar(32), key(a(3))",
-		"id bigint primary key clustered, a int, b int as (a+1), key(b)",
 		"id bigint primary key clustered, a int, check (a>0), key(a)",
 	} {
 		tbl := newKVEncoderTestTable(t, "create table t("+schema+")")

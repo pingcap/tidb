@@ -43,6 +43,7 @@ type TableKVEncoder struct {
 	// Following cache use to avoid `runtime.makeslice`.
 	insertColumnRowCache []types.Datum
 	rowCache             []types.Datum
+	recordBuf            []types.Datum
 	hasValueCache        []bool
 }
 
@@ -92,6 +93,7 @@ func newTableKVEncoderInner(
 
 	return &TableKVEncoder{
 		BaseKVEncoder:     baseKVEncoder,
+		recordBuf:         baseKVEncoder.GetOrCreateRecord(),
 		columnAssignments: colAssignExprs,
 		fieldMappings:     fieldMappings,
 		insertColumns:     insertColumns,
@@ -105,18 +107,17 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 	// when generating error such as mysql.ErrDataOutOfRange, the data will be part of the error, causing the buf
 	// unable to release. So we truncate the warnings here.
 	defer en.TruncateWarns()
-	if en.csv != nil && len(row) == len(en.csv.columns) {
-		return en.csv.encode(en, row, rowID)
+	if en.csv != nil {
+		record, err := en.csv.prepareRow(en, row, rowID)
+		if err != nil {
+			return nil, err
+		}
+		return en.csv.encode(en, record, row, rowID)
 	}
-	return en.encodeTableRow(row, rowID)
-}
-
-func (en *TableKVEncoder) encodeTableRow(row []types.Datum, rowID int64) (*kv.Pairs, error) {
 	record, err := en.parserData2TableData(row, rowID)
 	if err != nil {
 		return nil, err
 	}
-
 	return en.Record2KV(record, row, rowID)
 }
 
@@ -190,43 +191,36 @@ func (en *TableKVEncoder) parserData2TableData(parserData []types.Datum, rowID i
 		row = append(row, d)
 	}
 
-	// a new row buffer will be allocated in getRow
-	newRow, err := en.getRow(row, hasValue, rowID)
-	if err != nil {
+	if err := en.castInputRow(en.rowCache, row); err != nil {
 		return nil, err
 	}
-
-	return newRow, nil
+	return en.fillRow(en.rowCache, hasValue, rowID)
 }
 
-// getRow gets the row which from `insert into select from` or `load data`.
-// The input values from these two statements are datums instead of
-// expressions which are used in `insert into set x=y`.
-// copied from InsertValues
-func (en *TableKVEncoder) getRow(vals []types.Datum, hasValue []bool, rowID int64) ([]types.Datum, error) {
-	row := en.rowCache
+// castInputRow stores each input at its table column offset.
+func (en *TableKVEncoder) castInputRow(row, vals []types.Datum) error {
 	for i := range en.insertColumns {
 		casted, err := table.CastColumnValue(en.SessionCtx.GetExprCtx(), vals[i], en.insertColumns[i].ToInfo(), false, false)
 		if err != nil {
-			return nil, en.LogKVConvertFailed(vals, i, en.insertColumns[i].ToInfo(), err)
+			return en.LogKVConvertFailed(vals, i, en.insertColumns[i].ToInfo(), err)
 		}
 
 		offset := en.insertColumns[i].Offset
 		row[offset] = casted
 	}
 
-	return en.fillRow(row, hasValue, rowID)
+	return nil
 }
 
 func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int64) ([]types.Datum, error) {
 	var value types.Datum
 	var err error
 
-	record := en.GetOrCreateRecord()
+	record := en.recordBuf[:0]
 	for i, col := range en.Columns {
 		var theDatum *types.Datum
 		doCast := true
-		if hasValue[i] {
+		if hasValue == nil || hasValue[i] {
 			theDatum = &row[i]
 			doCast = false
 		}

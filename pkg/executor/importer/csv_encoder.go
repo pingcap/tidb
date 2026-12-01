@@ -15,8 +15,10 @@
 package importer
 
 import (
+	"slices"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/kv"
 	lightningkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -28,143 +30,174 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 )
 
-// csvEncoder owns one worker's scratch space. Each indexed column produces one
-// comparable key fragment per row, even when several indexes share the column.
+// csvEncoder owns one worker's scratch space. Full-length ordinary indexes
+// share one comparable key fragment per column.
 type csvEncoder struct {
-	columns      []csvColumn
-	indexes      []csvIndex
-	primaryKey   int
-	recordPrefix kv.Key
-	keyCodec     codec.Encoder
+	directRow      []types.Datum
+	notNullOffsets []int
+	columns        []csvColumn
+	indexes        []csvIndex
+	handleOffset   int
+	recordPrefix   kv.Key
+	keyCodec       codec.Encoder
 }
 
 type csvColumn struct {
-	info     *model.ColumnInfo
-	indexed  bool
-	omitNull bool
-	value    types.Datum
-	key      []byte
+	id              int64
+	store, omitNull bool
+	indexed         bool
+	key             []byte
 }
 
 type csvIndex struct {
+	// Special local indexes use their table implementation for truncation,
+	// predicate evaluation and multi-value expansion.
+	general      table.Index
 	offsets      []int
 	prefix       kv.Key
 	unique       bool
 	valueEncoder tablecodec.IndexValueEncoderV0
 	values       []types.Datum
-	key, value   []byte
+	entries      []kv.Entry
 }
 
 func newCSVEncoder(en *TableKVEncoder, tbl table.Table) *csvEncoder {
 	t := tbl.Meta()
-	// Other handles, constraints and online schema changes require Table.AddRecord.
-	if !t.PKIsHandle || t.State != model.StatePublic || t.Partition != nil || t.AutoRandomBits != 0 ||
+	if t.IsCommonHandle || t.State != model.StatePublic || t.Partition != nil ||
 		t.TempTableType != model.TempTableNone || t.TableCacheStatusType != model.TableCacheStatusDisable ||
-		t.ExchangePartitionInfo != nil || len(t.Constraints) > 0 || len(t.ForeignKeys) > 0 || len(t.Indices) == 0 {
+		t.ExchangePartitionInfo != nil || len(t.Constraints) > 0 || len(t.ForeignKeys) > 0 {
 		return nil
 	}
 	ctx := en.SessionCtx.GetTableCtx()
-	if !ctx.GetRowEncodingConfig().RowEncoder.Enable || ctx.EnableMutationChecker() {
+	if !ctx.GetRowEncodingConfig().RowEncoder.Enable || ctx.EnableMutationChecker() || len(t.Columns) != len(en.Columns) {
 		return nil
 	}
-	n := len(t.Columns)
-	if len(en.columnAssignments) != 0 || len(en.fieldMappings) != n || len(en.insertColumns) != n || len(en.Columns) != n {
-		return nil
-	}
-	p := &csvEncoder{columns: make([]csvColumn, n), primaryKey: -1, recordPrefix: tbl.RecordPrefix(), keyCodec: codec.NewEncoder(tbl.UseNewCollate())}
+	// fillRow appends the implicit row handle after all table columns. An
+	// integer clustered primary key supplies the handle from its own offset.
+	p := &csvEncoder{columns: make([]csvColumn, len(t.Columns)), handleOffset: len(t.Columns), recordPrefix: tbl.RecordPrefix(), keyCodec: codec.NewEncoder(tbl.UseNewCollate())}
 	for i, c := range en.Columns {
-		// The controller and the worker build separate table.Column wrappers around
-		// the same ColumnInfo. Variables, reordered fields and omitted columns use the general encoder.
-		field := en.fieldMappings[i].Column
-		if field == nil || field.ToInfo() != c.ToInfo() || en.insertColumns[i].ToInfo() != c.ToInfo() || c.Offset != i || !canEncodeCSVColumn(c) {
+		if c.State != model.StatePublic || c.ChangeStateInfo != nil || c.ChangingFieldType != nil || c.Offset != i {
 			return nil
 		}
-		if c.IsPKHandleColumn(t) {
-			if mysql.HasUnsignedFlag(c.GetFlag()) {
-				return nil
-			}
-			p.primaryKey = i
+		pk := c.IsPKHandleColumn(t)
+		if pk {
+			p.handleOffset = i
 		}
-		p.columns[i] = csvColumn{info: c.ToInfo(), omitNull: c.GetDefaultValue() == nil && c.GetOriginDefaultValue() == nil}
+		p.columns[i] = csvColumn{id: c.ID, store: !pk && !c.IsVirtualGenerated(), omitNull: c.GetDefaultValue() == nil && c.GetOriginDefaultValue() == nil}
 	}
-	if p.primaryKey < 0 {
-		return nil
-	}
-	for _, idx := range t.Indices {
-		if idx.Primary || idx.State != model.StatePublic || idx.BackfillState != model.BackfillStateInapplicable ||
-			idx.Global || idx.MVIndex || idx.IsColumnarIndex() || idx.HasCondition() || idx.HasPrefixIndex() {
+	for _, index := range tbl.Indices() {
+		idx := index.Meta()
+		if idx.State != model.StatePublic || idx.BackfillState != model.BackfillStateInapplicable || idx.Global {
 			return nil
 		}
-		restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
-		index := csvIndex{unique: idx.Unique, prefix: tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID),
-			valueEncoder: tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID), values: make([]types.Datum, len(idx.Columns))}
 		for _, col := range idx.Columns {
 			if col.UseChangingType {
 				return nil
 			}
-			index.offsets = append(index.offsets, col.Offset)
-			p.columns[col.Offset].indexed = true
 		}
-		p.indexes = append(p.indexes, index)
+		// Table.AddRecord skips columnar indexes when emitting TiKV mutations.
+		if idx.IsColumnarIndex() {
+			continue
+		}
+		plan := csvIndex{values: make([]types.Datum, len(idx.Columns))}
+		if idx.HasPrefixIndex() || idx.HasCondition() || idx.MVIndex {
+			plan.general = index
+		} else {
+			plan.unique = idx.Unique
+			plan.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
+			restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
+			plan.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
+			plan.entries = make([]kv.Entry, 1)
+			for _, col := range idx.Columns {
+				plan.offsets = append(plan.offsets, col.Offset)
+				p.columns[col.Offset].indexed = true
+			}
+		}
+		p.indexes = append(p.indexes, plan)
+	}
+	if len(p.indexes) == 0 {
+		return nil
+	}
+	if p.canCastDirectly(en) {
+		p.directRow = make([]types.Datum, len(en.Columns))
+		for i, col := range en.Columns {
+			if mysql.HasNotNullFlag(col.GetFlag()) || mysql.HasPreventNullInsertFlag(col.GetFlag()) {
+				p.notNullOffsets = append(p.notNullOffsets, i)
+			}
+		}
 	}
 	return p
 }
 
-func canEncodeCSVColumn(c *table.Column) bool {
-	if c.State != model.StatePublic || c.Hidden || c.IsGenerated() || c.ChangeStateInfo != nil || c.ChangingFieldType != nil || mysql.HasAutoIncrementFlag(c.GetFlag()) {
+// Fully supplied columns in table order need only a cast when the table
+// generates neither IDs nor column values.
+func (p *csvEncoder) canCastDirectly(en *TableKVEncoder) bool {
+	t := en.TableMeta()
+	if !t.PKIsHandle || t.ContainsAutoRandomBits() || t.GetAutoIncrementColInfo() != nil ||
+		len(en.GenCols) != 0 || len(en.columnAssignments) != 0 || len(en.fieldMappings) != len(p.columns) || len(en.insertColumns) != len(p.columns) {
 		return false
 	}
-	switch c.GetType() {
-	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeVarchar,
-		mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp, mysql.TypeNewDecimal:
-		return true
-	default:
-		return false
+	for i, c := range en.Columns {
+		f := en.fieldMappings[i].Column
+		if f == nil || f.ToInfo() != c.ToInfo() || en.insertColumns[i].ToInfo() != c.ToInfo() {
+			return false
+		}
 	}
+	return true
 }
 
-func (p *csvEncoder) encode(en *TableKVEncoder, row []types.Datum, rowID int64) (*lightningkv.Pairs, error) {
-	ctx := en.SessionCtx.GetExprCtx()
-	loc := ctx.GetEvalCtx().Location()
+func (p *csvEncoder) prepareRow(en *TableKVEncoder, source []types.Datum, rowID int64) ([]types.Datum, error) {
+	if p.directRow == nil || len(source) != len(p.directRow) {
+		return en.parserData2TableData(source, rowID)
+	}
+	if err := en.castInputRow(p.directRow, source); err != nil {
+		return nil, err
+	}
+	for _, off := range p.notNullOffsets {
+		if p.directRow[off].IsNull() {
+			// All fields were supplied. Let fillRow apply the session's bad-NULL policy.
+			return en.fillRow(p.directRow, nil, rowID)
+		}
+	}
+	return p.directRow, nil
+}
+
+func (p *csvEncoder) encode(en *TableKVEncoder, row, source []types.Datum, rowID int64) (*lightningkv.Pairs, error) {
+	ctx := en.SessionCtx.GetExprCtx().GetEvalCtx()
+	loc := ctx.Location()
 	tableCtx := en.SessionCtx.GetTableCtx()
-	record := tableCtx.GetMutateBuffers().GetEncodeRowBufferWithCap(len(row))
-	for i, input := range row {
-		col := &p.columns[i]
-		value, err := table.CastColumnValue(ctx, input, col.info, false, false)
-		if err != nil {
-			return nil, en.LogKVConvertFailed(row, i, col.info, err)
+	record := tableCtx.GetMutateBuffers().GetEncodeRowBufferWithCap(len(p.columns))
+	for i := range p.columns {
+		c := &p.columns[i]
+		if c.store && !(c.omitNull && row[i].IsNull()) {
+			record.AddColVal(c.id, row[i])
 		}
-		if value.IsNull() && (mysql.HasNotNullFlag(col.info.GetFlag()) || mysql.HasPreventNullInsertFlag(col.info.GetFlag())) {
-			// Preserve the general encoder's SQL-mode handling and ordering of errors.
-			return en.encodeTableRow(row, rowID)
-		}
-		col.value = value
-		if i != p.primaryKey && !(col.omitNull && value.IsNull()) {
-			record.AddColVal(col.info.ID, value)
-		}
-		if col.indexed {
-			col.key, err = p.keyCodec.EncodeKey(loc, col.key[:0], value)
+		if c.indexed {
+			var err error
+			c.key, err = p.keyCodec.EncodeKey(loc, c.key[:0], row[i])
 			if err != nil {
-				return en.encodeTableRow(row, rowID)
+				return en.Record2KV(row, source, rowID)
 			}
 		}
 	}
-	handle := kv.IntHandle(p.columns[p.primaryKey].value.GetInt64())
-	// Finish fallible index encoding before publishing any KV to the session.
+	handle := kv.IntHandle(row[p.handleOffset].GetInt64())
+	// Fall back with the prepared row before publishing any KV. Re-evaluating
+	// SET expressions, defaults or generated IDs here could change their values.
 	for i := range p.indexes {
-		if err := p.indexes[i].encode(loc, p.columns, handle); err != nil {
-			return en.encodeTableRow(row, rowID)
+		if err := p.indexes[i].encode(ctx.ErrCtx(), loc, row, p.columns, handle); err != nil {
+			return en.Record2KV(row, source, rowID)
 		}
 	}
 	buf := en.SessionCtx.Txn().GetMemBuffer()
 	key := tablecodec.EncodeRecordKey(p.recordPrefix, handle)
-	if err := record.WriteMemBufferEncoded(tableCtx.GetRowEncodingConfig(), loc, ctx.GetEvalCtx().ErrCtx(), buf, key, handle); err != nil {
+	if err := record.WriteMemBufferEncoded(tableCtx.GetRowEncodingConfig(), loc, ctx.ErrCtx(), buf, key, handle); err != nil {
 		return nil, err
 	}
 	for i := range p.indexes {
-		index := &p.indexes[i]
-		if err := buf.Set(index.key, index.value); err != nil {
-			return nil, err
+		for _, entry := range p.indexes[i].entries {
+			if err := buf.Set(entry.Key, entry.Value); err != nil {
+				return nil, err
+			}
 		}
 	}
 	pairs := en.SessionCtx.TakeKvPairs()
@@ -176,23 +209,49 @@ func (p *csvEncoder) encode(en *TableKVEncoder, row []types.Datum, rowID int64) 
 	return pairs, nil
 }
 
-func (idx *csvIndex) encode(loc *time.Location, columns []csvColumn, handle kv.IntHandle) error {
-	idx.key = append(idx.key[:0], idx.prefix...)
+func (idx *csvIndex) encode(ec errctx.Context, loc *time.Location, row []types.Datum, columns []csvColumn, handle kv.IntHandle) error {
+	if idx.general != nil {
+		return idx.encodeGeneral(ec, loc, row, handle)
+	}
+	entry := &idx.entries[0]
+	entry.Key = append(entry.Key[:0], idx.prefix...)
 	distinct := idx.unique
 	for i, offset := range idx.offsets {
-		col := &columns[offset]
-		idx.key = append(idx.key, col.key...)
-		idx.values[i] = col.value
-		if col.value.IsNull() {
+		entry.Key = append(entry.Key, columns[offset].key...)
+		idx.values[i] = row[offset]
+		if row[offset].IsNull() {
 			distinct = false
 		}
 	}
 	// Non-unique keys and unique keys containing NULL include the row handle.
 	if !distinct {
-		idx.key = append(idx.key, codec.IntHandleFlag)
-		idx.key = codec.EncodeInt(idx.key, handle.IntValue())
+		entry.Key = append(entry.Key, codec.IntHandleFlag)
+		entry.Key = codec.EncodeInt(entry.Key, handle.IntValue())
 	}
 	var err error
-	idx.value, err = idx.valueEncoder.Encode(loc, distinct, false, idx.values, handle, idx.value)
+	entry.Value, err = idx.valueEncoder.Encode(loc, distinct, false, idx.values, handle, entry.Value)
 	return err
+}
+
+func (idx *csvIndex) encodeGeneral(ec errctx.Context, loc *time.Location, row []types.Datum, handle kv.IntHandle) error {
+	idx.entries = idx.entries[:0]
+	matches, err := idx.general.MeetPartialCondition(row)
+	if err != nil || !matches {
+		return err
+	}
+	idx.values, err = idx.general.FetchValues(row, idx.values)
+	if err != nil {
+		return err
+	}
+	iter := idx.general.GenIndexKVIter(ec, loc, idx.values, handle, nil)
+	for iter.Valid() {
+		n := len(idx.entries)
+		idx.entries = slices.Grow(idx.entries, 1)[:n+1]
+		entry := &idx.entries[n]
+		entry.Key, entry.Value, _, err = iter.Next(entry.Key, entry.Value)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
