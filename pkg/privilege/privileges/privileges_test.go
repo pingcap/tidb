@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/session"
@@ -2244,9 +2245,9 @@ func TestGrantEvent(t *testing.T) {
 }
 
 func TestSkipGrantTable(t *testing.T) {
-	save := config.GetGlobalConfig()
+	// Register before the mock store so its config cleanup runs first.
+	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(c *config.Config) { c.Security.SkipGrantTable = true })
-	defer config.StoreGlobalConfig(save)
 
 	store := createStoreAndPrepareDB(t)
 
@@ -2524,12 +2525,11 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 }
 
 func TestNilHandleInSkipWithGrant(t *testing.T) {
-	config.GetGlobalConfig().Security.SkipGrantTable = true
+	t.Cleanup(config.RestoreFunc())
+	savedSkipWithGrant := privileges.SkipWithGrant
+	t.Cleanup(func() { privileges.SkipWithGrant = savedSkipWithGrant })
+	config.UpdateGlobal(func(c *config.Config) { c.Security.SkipGrantTable = true })
 	privileges.SkipWithGrant = true
-	defer func() {
-		config.GetGlobalConfig().Security.SkipGrantTable = false
-		privileges.SkipWithGrant = false
-	}()
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	// check ConnectionVerification
@@ -2820,13 +2820,13 @@ func TestInsertValuesSubqueryChecksSelectPrivilege(t *testing.T) {
 	// exactly like `INSERT ... SELECT` does.
 	err := tk.ExecToErr(`INSERT INTO insert_subq_atk.exfil VALUES (1, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
 	require.Error(t, err)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
 	require.Contains(t, err.Error(), "SELECT command denied")
 	require.Contains(t, err.Error(), "'victim'")
 
 	// The same read through INSERT ... SELECT is already checked.
 	err = tk.ExecToErr(`INSERT INTO insert_subq_atk.exfil SELECT id, secret FROM insert_subq_secret.victim`)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied))
 
 	// Once SELECT is granted the statement is allowed and the value is written.
 	rootTk.MustExec(`GRANT SELECT ON insert_subq_secret.* TO 'insert_subq_low'@'%'`)
@@ -3210,14 +3210,33 @@ func TestColumnPrivilegesWithPlanCache(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "colreader", Hostname: "%"}, nil, nil, nil))
 	tk.MustExec("set tidb_enable_non_prepared_plan_cache=1")
-	tk.MustExec("prepare s from 'select value from test.colcache where id=?'")
+	const byID = "select value from test.colcache where id="
+	tk.MustExec("prepare s from '" + byID + "?'")
 	for _, test := range []struct{ id, value, cached string }{{"1", "10", "0"}, {"2", "20", "1"}} {
-		tk.MustQuery("select value from test.colcache where id=" + test.id).Check(testkit.Rows(test.value))
+		tk.MustQuery(byID + test.id).Check(testkit.Rows(test.value))
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(test.cached))
 		tk.MustExec("set @id=" + test.id)
 		tk.MustQuery("execute s using @id").Check(testkit.Rows(test.value))
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(test.cached))
 	}
+	// Check the stored column requirements of both warm plans against the new grants.
+	vars := tk.Session().GetSessionVars()
+	prepared, err := vars.GetPreparedStmtByName("s")
+	require.NoError(t, err)
+	node, err := session.ParseWithParams4Test(t.Context(), tk.Session(), byID+"2")
+	require.NoError(t, err)
+	cacheKey, _, err := plannercore.GetParamSQLFromAST(node)
+	require.NoError(t, err)
+	nonPrepared := vars.GetNonPreparedPlanCacheStmt(cacheKey)
+	pm := privilege.GetPrivilegeManager(tk.Session())
+	root.MustExec("revoke select(value) on test.colcache from colreader")
+	for _, stmt := range []any{prepared, nonPrepared} {
+		require.IsType(t, (*plannercore.PlanCacheStmt)(nil), stmt)
+		err := plannercore.CheckPrivilege(vars.ActiveRoles, pm, stmt.(*plannercore.PlanCacheStmt).VisitInfos)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
+	}
+	root.MustExec("grant select(value) on test.colcache to colreader")
+
 	// The metadata used by EXECUTE follows the new table schema.
 	root.MustExec("alter table test.colcache add column extra int default 3")
 	root.MustExec("grant select(extra, other) on test.colcache to colreader")

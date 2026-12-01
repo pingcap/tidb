@@ -74,6 +74,7 @@ go_test(
         "//pkg/parser/auth",
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
+        "//pkg/planner/core",
         "//pkg/privilege",
         "//pkg/session",
         "//pkg/sessionctx",
