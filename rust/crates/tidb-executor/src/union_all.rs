@@ -55,6 +55,8 @@ pub struct UnionExec {
     initialized: bool,
     /// Go `mu.maxOpenedChildID`.
     max_opened_child_id: Arc<Mutex<i64>>,
+    /// Go `childInFlightForTest`.
+    child_in_flight_for_test: Arc<std::sync::atomic::AtomicI32>,
 }
 
 /// Go `unionWorkerResult`.
@@ -81,6 +83,7 @@ impl UnionExec {
             workers: Vec::new(),
             initialized: false,
             max_opened_child_id: Arc::new(Mutex::new(-1)),
+            child_in_flight_for_test: Arc::default(),
         }
     }
 
@@ -120,6 +123,8 @@ impl UnionExec {
                 finished: finished.clone(),
                 stop_fetch_data: Arc::clone(&self.stop_fetch_data),
                 max_opened_child_id: Arc::clone(&self.max_opened_child_id),
+                concurrency: self.concurrency,
+                child_in_flight_for_test: Arc::clone(&self.child_in_flight_for_test),
             };
             // Go's `go e.resultPuller(ctx, i)` inherits the statement's
             // profiler labels.
@@ -146,7 +151,11 @@ struct ResultPuller {
     finished: Receiver<()>,
     stop_fetch_data: Arc<AtomicBool>,
     max_opened_child_id: Arc<Mutex<i64>>,
+    concurrency: usize,
+    child_in_flight_for_test: Arc<std::sync::atomic::AtomicI32>,
 }
+
+const ISSUE21441: &str = "github.com/pingcap/tidb/pkg/executor/unionexec/issue21441";
 
 impl ResultPuller {
     /// Go `resultPuller`, its recovered panic sent as the worker's error.
@@ -167,6 +176,7 @@ impl ResultPuller {
     }
 
     fn pull(&self) {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/unionexec/pauseUnionExecResultPuller");
         for (child_id, child) in &self.child_ids {
             {
                 let mut max_opened = self.max_opened_child_id.lock().unwrap_or_else(PoisonError::into_inner);
@@ -186,6 +196,9 @@ impl ResultPuller {
                     return;
                 }
             }
+            tidb_failpoint::inject(ISSUE21441, |_| {
+                self.child_in_flight_for_test.fetch_add(1, Ordering::SeqCst);
+            });
             loop {
                 if self.stop_fetch_data.load(Ordering::SeqCst) {
                     return;
@@ -203,6 +216,11 @@ impl ResultPuller {
                     break;
                 }
                 let failed = err.is_some();
+                tidb_failpoint::inject(ISSUE21441, |_| {
+                    if self.child_in_flight_for_test.load(Ordering::SeqCst) as usize > self.concurrency {
+                        panic!("the count of child in flight is larger than e.concurrency unexpectedly");
+                    }
+                });
                 if !self.send_result(UnionWorkerResult { chk: Some(chk), err, src: self.worker_id }) {
                     return;
                 }
@@ -211,6 +229,9 @@ impl ResultPuller {
                     return;
                 }
             }
+            tidb_failpoint::inject(ISSUE21441, |_| {
+                self.child_in_flight_for_test.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     }
 

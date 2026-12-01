@@ -1447,13 +1447,21 @@ impl<'a> BucketForMerging<'a> {
     }
 
     fn from_topn(entry: &'a TopNMergeEntry, options: PartitionMergeOptions) -> Self {
+        let mut ndv = 0;
+        // Go names this failpoint with a full path, which failpoint-ctl then
+        // prefixes with the package path; its tests enable the bare path, so
+        // the site never fires there.
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/statistics/github.com/pingcap/pkg/statistics/enableTopNNDV",
+            |_| ndv = 1,
+        );
         debug_assert!(options.analyze_version <= crate::stats_version::VERSION_2);
         Self {
             lower_bound: &entry.value,
             upper_bound: &entry.value,
             count: entry.count as i64,
             repeat: entry.count as i64,
-            ndv: 0,
+            ndv,
             disjoint_ndv: 0,
         }
     }

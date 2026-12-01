@@ -161,6 +161,7 @@ mod executor_test_oomtest_oom_test;
 mod executor_test_plancache_plan_cache_test;
 mod executor_test_seqtest_prepared_test;
 mod executor_test_seqtest_seq_executor_test;
+mod executor_executor_failpoint_test;
 mod explain_analyze_shape_source;
 mod explain_plan_source;
 mod expression_default_fold_source;

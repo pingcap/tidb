@@ -1684,6 +1684,23 @@ fn transaction_observation_batch_summary_completion_visibility_and_physical_iden
         )));
 }
 
+/// Go `skipExtractor`: the memory table keeps every predicate, so the
+/// filter stays a Selection above the scan instead of the extractor's
+/// `table_schema:[...]`.
+#[test]
+fn skip_extractor_keeps_the_predicates_above_the_memory_table() {
+    let mut session = Session::new();
+    let sql = "explain select table_name from information_schema.tables where table_schema = 'test'";
+    let extracted = row_text(session.run(sql));
+    assert!(!extracted.iter().any(|row| row[0].contains("Selection")), "{extracted:?}");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/operator/logicalop/skipExtractor",
+        "return(true)",
+    );
+    let skipped = row_text(session.run(sql));
+    assert!(skipped.iter().any(|row| row[0].contains("Selection")), "{skipped:?}");
+}
+
 /// Go's `buildDataSource` makes a virtual table a `LogicalMemTable` in every
 /// scope, so a stored table filtered by a subquery over
 /// `information_schema` reads the memory table there too, and the memory

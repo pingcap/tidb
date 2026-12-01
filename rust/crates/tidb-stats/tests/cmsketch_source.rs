@@ -31,7 +31,7 @@ use tidb_stats::{
     decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, encode_cmsketch_and_topn,
     encode_cmsketch_without_topn, find_top_n, get_merged_topn_from_sorted_slice, hash_bytes,
     merge_topn, merge_topn_and_update_cmsketch, new_cmsketch_and_topn,
-    new_cmsketch_and_topn_with_tie_stabilization, query_top_n, query_value, sort_topn_meta,
+    query_top_n, query_value, sort_topn_meta,
     topn_between_count, topn_decoded_string, topn_display_string, topn_lower_bound,
     topn_meta_compare, topn_min_count, topn_total_count, CmsSketch, CmsSketchProto,
     CmsSketchProtoRow, CmsSketchProtoTopN, CodecError, Hash128, MergeError, SharedTopNBytes, TopN,
@@ -1229,11 +1229,14 @@ fn source_query_value_flattens_temporal_values_before_sketch_lookup() {
 #[test]
 fn source_query_bytes_failpoint_returns_the_scripted_go_int_conversion() {
     let cms = CmsSketch::new(5, 2_048);
-    assert_eq!(
-        cms.query_bytes_with_failpoint(b"ignored", Some(-1)),
-        u64::MAX
-    );
-    assert_eq!(cms.query_bytes_with_failpoint(b"ignored", Some(7)), 7);
+    assert_eq!(cms.query_bytes(b"ignored"), 0);
+    let path = "github.com/pingcap/tidb/pkg/statistics/mockQueryBytesMaxUint64";
+    {
+        let _guard = tidb_failpoint::enable_for_test(path, "return(-1)");
+        assert_eq!(cms.query_bytes(b"ignored"), u64::MAX);
+    }
+    let _guard = tidb_failpoint::enable_for_test(path, "return(7)");
+    assert_eq!(cms.query_bytes(b"ignored"), 7);
 }
 
 #[test]
@@ -1875,17 +1878,15 @@ fn source_topn_zero_limit_clears_destination_before_spill() {
 
 #[test]
 fn source_optional_topn_stabilization_orders_equal_counts_by_bytes() {
-    let sample = vec![
-        b"c".to_vec(),
-        b"a".to_vec(),
-        b"b".to_vec(),
-        b"c".to_vec(),
-        b"a".to_vec(),
-        b"b".to_vec(),
-    ];
+    // Ten values of equal count: without the byte order for ties, which two
+    // the TopN keeps follows the counting map's order.
+    let sample: Vec<Vec<u8>> = (b'a'..=b'j').rev().flat_map(|value| [vec![value], vec![value]]).collect();
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/statistics/StabilizeV1AnalyzeTopN",
+        "return(true)",
+    );
     let (_, topn, _, _) =
-        new_cmsketch_and_topn_with_tie_stabilization(5, 2_048, &sample, 1, 60, true)
-            .expect("sample builds");
+        new_cmsketch_and_topn(5, 2_048, &sample, 1, 60).expect("sample builds");
     let topn = topn.expect("threshold enables TopN");
     assert_eq!(topn.entries()[0].encoded, b"a");
     assert_eq!(topn.entries()[1].encoded, b"b");

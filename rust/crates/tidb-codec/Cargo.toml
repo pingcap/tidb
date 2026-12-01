@@ -10,6 +10,7 @@ autotests = false
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-rowcodec = { path = "../tidb-rowcodec" }
 
@@ -18,6 +19,7 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-chunk = { path = "../tidb-chunk" }

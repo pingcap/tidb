@@ -143,6 +143,10 @@ impl Domain {
     pub fn init_dist_task_loop(self: &Arc<Self>) -> Result<DistTaskLoop, String> {
         let task_manager = Arc::new(TaskManager::new(self.dxf_session_pool()));
         tidb_dxf_storage::set_task_manager(Some(Arc::clone(&task_manager)));
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask").is_some() {
+            let (_, manager_cancel) = Context::with_cancel(&Context::background());
+            return Ok(DistTaskLoop { exit: None, manager_cancel, handle: None, metering: None });
+        }
 
         if tidb_config_kerneltype::is_next_gen() && self.store_keyspace() != "SYSTEM" {
             let pool=self.get_ks_sess_pool(tidb_keyspace::SYSTEM)?;

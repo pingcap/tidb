@@ -1428,6 +1428,26 @@ impl AnalysisPriorityQueue {
         let mut next_dml = started + DML_CHANGES_FETCH_INTERVAL;
         let mut next_duration = started + LAST_ANALYSIS_DURATION_REFRESH_INTERVAL;
         let mut next_retry = started + MUST_RETRY_JOB_REQUEUE_INTERVAL;
+
+        // Go: processes DML changes every 10ms for 5s without watching for
+        // Close, so a Close that held the lock while waiting for `run` would
+        // deadlock.
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/priorityqueue/tryBlockCloseAnalysisPriorityQueue",
+            |_| {
+                let wait_for = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < wait_for {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let _ = self.process_dml_changes();
+                }
+            },
+        );
+
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/priorityqueue/panicInAnalysisPriorityQueueRun",
+            |_| panic!("panic injected in AnalysisPriorityQueue.run"),
+        );
+
         loop {
             let next = next_dml.min(next_duration).min(next_retry);
             match receiver.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -2864,6 +2884,57 @@ mod tests {
             valid_to_analyze(NO_RECORD, NO_RECORD),
             (true, String::new())
         );
+    }
+
+    fn initialized_queue() -> Arc<AnalysisPriorityQueue> {
+        let source = Arc::new(MockJobContext {
+            inventory: Mutex::new(Some(inventory(Vec::new(), PartitionPruneMode::Dynamic))),
+            succeed: Mutex::new(true),
+            ..MockJobContext::default()
+        });
+        let queue = AnalysisPriorityQueue::new(source);
+        queue.initialize().unwrap();
+        queue
+    }
+
+    /// Go `TestConcurrentCloseAndBackgroundOperations`: Close does not
+    /// deadlock while `run` keeps processing DML changes.
+    #[test]
+    fn close_does_not_deadlock_with_background_dml_processing() {
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/priorityqueue/tryBlockCloseAnalysisPriorityQueue",
+            "return(true)",
+        );
+        let queue = initialized_queue();
+        let (done, closed) = mpsc::channel();
+        let closer = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            closer.close();
+            let _ = done.send(());
+        });
+        closed
+            .recv_timeout(Duration::from_secs(20))
+            .expect("Close() timed out - likely deadlock detected");
+        assert!(!queue.is_initialized());
+    }
+
+    /// Go `TestPanicAndRecoverInQueueRun`: a panic in `run` resets the queue,
+    /// and Close returns.
+    #[test]
+    fn a_panic_in_run_resets_the_queue() {
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/priorityqueue/panicInAnalysisPriorityQueueRun",
+            "return(true)",
+        );
+        let queue = initialized_queue();
+        // The recovered panic resets the queue before anyone closes it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.is_initialized() {
+            assert!(Instant::now() < deadline, "the run panic did not reset the queue");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        queue.close();
+        assert!(!queue.is_initialized());
     }
 
     #[test]

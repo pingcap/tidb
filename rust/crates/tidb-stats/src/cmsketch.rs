@@ -401,18 +401,13 @@ impl CmsSketch {
         }
     }
 
-    /// Queries an encoded value through the source count/noise boundary.
+    /// Go `(*CMSketch).QueryBytes`. Its `mockQueryBytesMaxUint64` failpoint
+    /// returns `uint64(val.(int))`, so a negative value wraps.
     pub fn query_bytes(&self, bytes: &[u8]) -> u64 {
-        self.query_bytes_with_failpoint(bytes, None)
-    }
-
-    /// Exact seam for Go's `mockQueryBytesMaxUint64` failpoint. The Go
-    /// injection asserts an `int` value and converts it to `uint64`, so a
-    /// negative scripted value wraps instead of being rejected.
-    #[must_use]
-    pub fn query_bytes_with_failpoint(&self, bytes: &[u8], mock_value: Option<i64>) -> u64 {
-        if let Some(mock_value) = mock_value {
-            return mock_value as u64;
+        if let Some(value) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/mockQueryBytesMaxUint64")
+        {
+            return value.int() as u64;
         }
         self.query_hashed(hash_bytes(bytes))
     }
@@ -515,11 +510,7 @@ struct TopNBuildHelper {
     actual_num_top: u32,
 }
 
-fn new_topn_helper(
-    sample: &[Vec<u8>],
-    num_top: u32,
-    stabilize_equal_counts: bool,
-) -> TopNBuildHelper {
+fn new_topn_helper(sample: &[Vec<u8>], num_top: u32) -> TopNBuildHelper {
     let mut counts: HashMap<Vec<u8>, u64> = HashMap::with_capacity(sample.len());
     for value in sample {
         let count = counts.entry(value.clone()).or_default();
@@ -530,12 +521,15 @@ fn new_topn_helper(
         .into_iter()
         .map(|(encoded, count)| TopNEntry { encoded, count })
         .collect();
-    // The source default is a stable count-only sort. Its optional
-    // StabilizeV1AnalyzeTopN failpoint adds encoded-byte ordering for ties.
     sorted.sort_by_key(|entry| std::cmp::Reverse(entry.count));
-    if stabilize_equal_counts {
-        sorted.sort_by(topn_meta_compare);
-    }
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/StabilizeV1AnalyzeTopN", |value| {
+        if value.bool() {
+            // The earlier TopN entry modifies the CMSketch and so the later
+            // entries' row counts: order ties by bytes to make analyze v1
+            // stats deterministic.
+            sorted.sort_by(topn_meta_compare);
+        }
+    });
     let sample_ndv = sorted.len() as u32;
     let num_top = num_top.min(sample_ndv);
     let mut actual_num_top = 0_u32;
@@ -627,27 +621,10 @@ pub fn new_cmsketch_and_topn(
     num_top: u32,
     row_count: u64,
 ) -> Option<(CmsSketch, Option<TopN>, u64, u64)> {
-    new_cmsketch_and_topn_with_tie_stabilization(depth, width, sample, num_top, row_count, false)
-}
-
-/// Builds a sampled sketch while explicitly controlling the source's
-/// `StabilizeV1AnalyzeTopN` behavior.
-///
-/// Production callers should normally use [`new_cmsketch_and_topn`]. This
-/// entry point exists for analyze-v1 stabilization and exact source tests.
-#[must_use]
-pub fn new_cmsketch_and_topn_with_tie_stabilization(
-    depth: u32,
-    width: u32,
-    sample: &[Vec<u8>],
-    num_top: u32,
-    row_count: u64,
-    stabilize_equal_counts: bool,
-) -> Option<(CmsSketch, Option<TopN>, u64, u64)> {
     if row_count == 0 || sample.is_empty() {
         return None;
     }
-    let helper = new_topn_helper(sample, num_top, stabilize_equal_counts);
+    let helper = new_topn_helper(sample, num_top);
     let row_count = row_count.max(sample.len() as u64);
     let (estimate_ndv, scale_ratio) = calculate_estimate_ndv(
         helper.sample_size,

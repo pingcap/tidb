@@ -569,6 +569,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
                     continue;
                 }
             }
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/syncload/handleOneItemTaskPanic");
             let started = std::time::Instant::now();
             // Go `handleOneItemTask`: `SPool().WithSession`, the statement
             // context at high priority.
@@ -2092,10 +2093,12 @@ impl Domain {
             .as_ref()
             .ok_or_else(|| "statistics owner is not initialized".to_owned())?;
         let notifier = Arc::clone(self.ddl_notifier.get_or_init(|| {
-            ddl_notifier::build_notifier(
+            let mut notifier = ddl_notifier::build_notifier(
                 self,
                 stats_lease.reload_interval().unwrap_or(Duration::ZERO),
-            )
+            );
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/domain/afterDDLNotifierCreated", &mut notifier);
+            notifier
         }));
         owner.set_listener(Arc::new(tidb_owner::ListenersWrapper::new(vec![
             notifier as Arc<dyn tidb_owner::Listener>,
@@ -2364,11 +2367,16 @@ impl StatsUsageWorkers {
                 lease.saturating_mul(100).saturating_add(jitter()),
                 |factory| factory.dump_col_stats_usage_to_kv(),
             ));
+            // Go `deltaUpdateTickerWorker`.
+            let mut update_duration = lease.saturating_mul(20).saturating_add(jitter());
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/domain/deltaUpdateDuration", |_| {
+                update_duration = Duration::from_secs(20);
+            });
             threads.push(spawn_usage_worker(
                 "stats-delta-dump",
                 Weak::clone(&weak),
                 Arc::clone(&stop),
-                lease.saturating_mul(20).saturating_add(jitter()),
+                update_duration,
                 |factory| factory.dump_stats_delta_to_kv(false, &[]),
             ));
         }

@@ -125,8 +125,12 @@ pub(crate) fn decode_packed_decimal(input: &[u8]) -> Result<(&[u8], MyDecimal, u
     }
 }
 
+/// The prologue of Go `DecodeDecimal`, which both decoders share.
 #[inline]
 fn decimal_header(input: &[u8]) -> Result<(&[u8], u8, u8), CodecError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/codec/errorInDecodeDecimal").is_some_and(|value| value.bool()) {
+        return Err(CodecError::InvalidEncoding("gofail error"));
+    }
     if input.len() < 3 {
         return Err(CodecError::InsufficientBytes);
     }

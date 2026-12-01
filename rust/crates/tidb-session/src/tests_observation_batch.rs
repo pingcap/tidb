@@ -33,6 +33,27 @@ fn observation_batch_completed_sql_reaches_summary_reader() {
     );
 }
 
+/// Go `TestStmtSummaryTable`'s `mockPlanRowCount`: the summary's plan shows
+/// the failpoint's row count for every operator of the select.
+#[test]
+fn mock_plan_row_count_reaches_the_summary_plan() {
+    let mut session = Session::new();
+    session.set_user("root@%".into(), "root@localhost".into());
+    session.run("create table mock_rows (a int, b varchar(10), key k(a))").unwrap();
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/mockPlanRowCount", "return(100)");
+    session.run("select * from mock_rows where a=2").unwrap();
+    let (_, rows) = tests_support::query_text(
+        &mut session,
+        "select plan from information_schema.statements_summary where digest_text like 'select * from `mock_rows`%'",
+    );
+    let plan = &rows[0][0];
+    let operators: Vec<&str> = plan.lines().skip(1).collect();
+    assert_eq!(operators.len(), 3, "{plan}");
+    for operator in operators {
+        assert_eq!(operator.split('\t').nth(3).map(str::trim), Some("100"), "{plan}");
+    }
+}
+
 #[derive(Default)]
 struct Capture(std::sync::Mutex<StatementStatsMap>);
 impl Collector for Capture {

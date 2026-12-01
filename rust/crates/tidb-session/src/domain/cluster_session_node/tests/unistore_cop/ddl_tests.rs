@@ -6370,6 +6370,71 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
     assert_eq!(column.histogram.ndv, 3);
 }
 
+/// Go `syncload.TestConcurrentLoadHistWithPanicAndFail`: while
+/// `mockReadStatsForOnePanic` / `mockReadStatsForOneFail` (or
+/// `handleOneItemTaskPanic`) is on, loading an evicted column fails and the
+/// column stays unloaded; once it is off, the same load succeeds.
+#[test]
+fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
+    use tidb_stats_handle_syncload::sync_load::StatisticsItemLoader as _;
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(315)).unwrap();
+    rows(&mut session, "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a), KEY idx (b))");
+    rows(&mut session, "INSERT INTO test.t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)");
+    rows(&mut session, "ANALYZE TABLE test.t ALL COLUMNS");
+    let table_id = match rows(
+        &mut session,
+        "SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't'",
+    )[0][0]
+    {
+        Datum::Int(id) => id,
+        ref other => panic!("table id: {other:?}"),
+    };
+    let stats = &stack.factory.stats;
+    let c_column = 3;
+    let item = tidb_model::StatsLoadItem {
+        table_item_id: tidb_model::TableItemID { table_id, id: c_column, is_index: false, is_sync_load_failed: false },
+        full_load: true,
+    };
+    let loader = tidb_domain_core::domain::ClusterStatisticsItemLoader {
+        domain: Arc::downgrade(&stack.factory),
+        catalog: Arc::clone(&stack.factory.catalog),
+        stats: Arc::clone(stats),
+        global_vars: stack.factory.global_vars.clone(),
+    };
+    for (path, terms) in [
+        ("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOnePanic", "panic"),
+        ("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail", "return(true)"),
+        ("github.com/pingcap/tidb/pkg/statistics/handle/syncload/handleOneItemTaskPanic", "panic"),
+    ] {
+        let evicted = Arc::new(stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable));
+        evicted.hist_coll.drop_evicted();
+        stats.publish_analyzed_table(table_id, evicted);
+        assert!(stats.get(table_id).unwrap().column_load_needed(c_column, true).1);
+        {
+            let _guard = tidb_failpoint::enable_for_test(path, terms);
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loader.load_items(std::slice::from_ref(&item))
+            }));
+            // A panic inside the statistics session is Go `CallWithSCtx`'s
+            // recovered error; outside it, the worker's (`handle_task`).
+            match (terms, failed) {
+                ("return(true)", Ok(Err(error))) => assert_eq!(error, "gofail ReadStatsForOne error"),
+                ("panic", Ok(Err(error))) => assert!(error.contains("panic"), "{path}: {error}"),
+                ("panic", Err(_)) => {}
+                (_, other) => panic!("{path}: {:?}", other.map(|result| result.map(|_| ()))),
+            }
+            assert!(stats.get(table_id).unwrap().column_load_needed(c_column, true).1, "{path}");
+        }
+        loader.load_items(std::slice::from_ref(&item)).expect("the item loads once the failpoint is off");
+        let table = stats.get(table_id).unwrap();
+        assert!(!table.column_load_needed(c_column, true).1, "{path}");
+        let column = table.hist_coll.get_column(c_column).unwrap();
+        let column = column.read().unwrap();
+        assert!(column.histogram.len() + column.top_n.as_ref().map_or(0, |top_n| top_n.num()) > 0);
+    }
+}
+
 /// Go `workloadlearning.TestSaveReadTableCostMetrics`.
 #[test]
 fn workload_learning_saves_read_table_cost_metrics() {

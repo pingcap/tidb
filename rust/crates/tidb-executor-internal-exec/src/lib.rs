@@ -265,26 +265,32 @@ impl ExecutorMeta {
     /// Go `InitCap`.
     #[must_use]
     pub fn init_cap(&self) -> usize {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap") {
+            return value.int() as usize;
+        }
         self.init_cap
     }
 
     /// Go `MaxChunkSize`.
     #[must_use]
     pub fn max_chunk_size(&self) -> usize {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize") {
+            return value.int() as usize;
+        }
         self.max_chunk_size
     }
 
     /// Go `NewChunk`: a result chunk for this operator's output types.
     #[must_use]
     pub fn new_chunk(&self) -> Chunk {
-        self.new_chunk_with_capacity(&self.ret_field_types, self.init_cap, self.max_chunk_size)
+        self.new_chunk_with_capacity(&self.ret_field_types, self.init_cap(), self.max_chunk_size())
     }
 
     /// Go `exec.NewFirstChunk` over this executor: `chunk.New` with its own
     /// types and sizes, never from the `AllocPool`.
     #[must_use]
     pub fn new_first_chunk(&self) -> Chunk {
-        Chunk::new(&self.ret_field_types, self.init_cap, self.max_chunk_size)
+        Chunk::new(&self.ret_field_types, self.init_cap(), self.max_chunk_size())
     }
 
     /// Go `NewChunkWithCapacity`: `AllocPool.Alloc(fields, capacity,
@@ -315,5 +321,23 @@ pub fn new_chunk_with_alloc_pool(
     match alloc_pool {
         Some(pool) => pool.alloc(fields, capacity, max_chunk_size).into_pooled_chunk(),
         None => Chunk::new(fields, capacity, max_chunk_size),
+    }
+}
+
+#[cfg(test)]
+mod chunk_allocator_failpoint_tests {
+    use super::*;
+
+    /// Go `initCap` / `maxChunkSize`: the failpoint's value replaces the
+    /// executor's chunk sizing.
+    #[test]
+    fn chunk_size_failpoints_override_the_executor_sizes() {
+        let meta = ExecutorMeta::new(Schema::default(), 1, 32, 1024);
+        assert_eq!((meta.init_cap(), meta.max_chunk_size()), (32, 1024));
+        let _init_cap = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap", "return(2)");
+        let _max_chunk_size =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize", "return(4)");
+        assert_eq!((meta.init_cap(), meta.max_chunk_size()), (2, 4));
+        assert_eq!(meta.new_first_chunk().capacity(), 2);
     }
 }

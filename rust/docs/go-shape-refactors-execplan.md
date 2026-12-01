@@ -565,9 +565,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `mockTiFlashStreamCountUsingMinLogicalCores`, `mockPreferredBuildIndex`,
   `MockOnlyEnableIndexHashJoinV2`, `forceIndexMergeKeepOrder`,
   `CheckMPPWindowSchemaLength`, `BuildDataSourceFailed`); the dispatch
-  context now carries `InRestrictedSQL`, which two of them read. Left:
-  `mockPlanRowCount` (it rewrites the plan's stats while encoding; the
-  Rust encoder reads an immutable plan). Tests: Go `TestIssue52902`,
+  context now carries `InRestrictedSQL`, which two of them read
+  (`mockPlanRowCount` followed in R5-11). Tests: Go `TestIssue52902`,
   `TestIndexMergeLimitNotPushedOnPartialSideButKeepOrder`,
   `TestShowColumnsWithSubQueryView`. Found by the last: a view's column
   types were built with subquery preprocessing on (Go builds them with
@@ -604,6 +603,25 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb-stats-handle-storage::table_size_stats` (Go's package), the reader
   asks for column sizes only when a size column is requested, and
   PARTITIONS prunes its columns.
+- [x] R5-11 (2026-12-01) the rest of `pkg/statistics` that Go master keeps
+  (`StabilizeV1AnalyzeTopN`, `mockQueryBytesMaxUint64` -- the two seams'
+  explicit parameters are gone --, `enableTopNNDV` under failpoint-ctl's
+  prefixed name, syncload's three, the priority queue's two, lockstats'
+  `mockStatsVersion`, autoanalyze's `DebugAnalyzeJobOperations`), five of
+  `pkg/domain` (`skipLoadSysVarCacheLoop`, `deltaUpdateDuration`,
+  `skipPeriodicStatsRefresh`, `afterDDLNotifierCreated`,
+  `MockDisableDistTask`), and `errorInDecodeDecimal`, `initCap` /
+  `maxChunkSize`, union's `issue21441` / `pauseUnionExecResultPuller`,
+  `skipExtractor`, `mockPlanRowCount` (on the encoder's operator rows, the
+  binary plan too, as Go's write to the plan's stats reaches both). Not
+  ported: usage's `panic-when-record-historical-stats-meta` (Go master
+  removed historical stats), `GetReplicaReadUnadjusted` (Rust adjusts the
+  replica read at statement setup, not in one getter), autoid's
+  `mockAutoIDChange` / `mockAutoIDCustomize` (the Rust allocator does not
+  size steps with `NextStep`). The audit now takes `Eval` / `EvalContext`
+  names as written (failpoint-ctl prefixes only the `Inject*` markers).
+  Syncload's async path (Go `LoadNeededHistograms`) reads storage without
+  syncload's failpoints, as in Go.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

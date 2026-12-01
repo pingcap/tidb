@@ -372,6 +372,63 @@ fn auto_analyze_window_check_kills_only_outside_the_window_like_go() {
     tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.untracker(PROCESS_ID);
 }
 
+/// Go `afterDDLNotifierCreated` (the notifier testkit registers its handlers
+/// there): called once with the domain's notifier.
+#[test]
+fn after_ddl_notifier_created_sees_the_domains_notifier() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let _guard = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/domain/afterDDLNotifierCreated",
+        move |notifier| {
+            let notifier = notifier
+                .downcast_mut::<Arc<tidb_ddl_notifier::DdlNotifier>>()
+                .expect("the site passes the notifier");
+            recorded.lock().unwrap().push(Arc::as_ptr(notifier) as usize);
+        },
+    );
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    stack
+        .factory
+        .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)
+        .expect("stats owner campaigns");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+}
+
+/// Go `startStatsLoading` under `skipPeriodicStatsRefresh` (the SQL
+/// integration-test runner): the initial load runs, later ticks refresh
+/// nothing, so a flushed delta does not reach the cache.
+#[test]
+fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh",
+        "return(true)",
+    );
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut session = stack.factory.open_session(session_context(141)).expect("session opens");
+    rows(&mut session, "CREATE TABLE test.refreshed (a INT)");
+    rows(&mut session, "INSERT INTO test.refreshed VALUES (1), (2)");
+    rows(&mut session, "ANALYZE TABLE test.refreshed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while stack._stats_reloader.stats().passes == 0 {
+        assert!(std::time::Instant::now() < deadline, "the initial stats load did not run");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let reloads = stack._stats_reloader.stats().reloads;
+    let passes = stack._stats_reloader.stats().passes;
+    rows(&mut session, "INSERT INTO test.refreshed VALUES (3)");
+    rows(&mut session, "FLUSH STATS_DELTA *.*");
+    // Without the failpoint the next tick reads the new stats_meta version.
+    while stack._stats_reloader.stats().passes < passes + 2 {
+        assert!(std::time::Instant::now() < deadline, "the periodic tick did not run");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(stack._stats_reloader.stats().reloads, reloads);
+}
+
 #[test]
 fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path() {
     let (stack, _users) =

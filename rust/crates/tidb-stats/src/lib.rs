@@ -83,7 +83,7 @@ pub use cmsketch::{
     decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, decode_topn_rows,
     encode_cmsketch_and_topn, encode_cmsketch_without_topn, find_top_n,
     get_merged_topn_from_sorted_slice, merge_topn, merge_topn_and_update_cmsketch,
-    new_cmsketch_and_topn, new_cmsketch_and_topn_with_tie_stabilization, query_top_n,
+    new_cmsketch_and_topn, query_top_n,
     sort_topn_meta, topn_between_count, topn_lower_bound, topn_meta_compare, topn_min_count,
     topn_total_count, CodecError,
 };

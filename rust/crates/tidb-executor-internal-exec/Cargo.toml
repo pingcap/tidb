@@ -11,6 +11,7 @@ description = "TiDB pkg/executor/internal/exec (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
@@ -34,6 +35,7 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 crossbeam-channel = "0.5"
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-model = { path = "../tidb-model" }

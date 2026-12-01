@@ -6,7 +6,8 @@ A crate ports the Go packages its modules claim (the first Go file or
 package their `//!` docs name, as go-port-census.py reads them). For each
 such package, every `failpoint.Inject` / `InjectCall` / `InjectContext` /
 `Eval` / `EvalContext` / `Enabled` name in its non-test Go files is
-expected, as the string `github.com/pingcap/tidb/<pkg>/<name>`, somewhere in
+expected, as the string `github.com/pingcap/tidb/<pkg>/<name>` (the name as
+written for the runtime `Eval` / `EvalContext`), somewhere in
 the workspace's non-test Rust sources (the port may live in a sibling
 crate). A missing one is a Go test hook the port cannot be driven through.
 
@@ -33,8 +34,12 @@ census = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(census)
 
 FAILPOINT = re.compile(
-    r'failpoint\.(?:Inject|InjectCall|InjectContext|Eval|EvalContext|Enabled)\(\s*(?:ctx\s*,\s*)?"([^"]+)"'
+    r'failpoint\.(Inject|InjectCall|InjectContext|Eval|EvalContext|Enabled)\(\s*(?:ctx\s*,\s*)?"([^"]+)"'
 )
+# failpoint-ctl rewrites only the marker functions, prefixing the name with
+# the package path (`_curpkg_`); the runtime `Eval` / `EvalContext` take the
+# name as written.
+MARKERS = {"Inject", "InjectCall", "InjectContext"}
 
 
 def claimed_packages():
@@ -79,7 +84,7 @@ def go_failpoints(go_root, package):
             text = open(os.path.join(directory, name), encoding="utf-8").read()
         except UnicodeDecodeError:
             continue
-        names.update(FAILPOINT.findall(text))
+        names.update((function in MARKERS, name) for function, name in FAILPOINT.findall(text))
     return names
 
 
@@ -104,9 +109,9 @@ def main():
     missing = collections.defaultdict(list)
     total = 0
     for package in sorted(claimed_packages()):
-        for name in sorted(go_failpoints(go_root, package)):
+        for marker, name in sorted(go_failpoints(go_root, package), key=lambda entry: entry[1]):
             total += 1
-            path = f"github.com/pingcap/tidb/{package}/{name}"
+            path = f"github.com/pingcap/tidb/{package}/{name}" if marker else name
             if path not in text:
                 missing[package].append(name)
     count = sum(len(v) for v in missing.values())

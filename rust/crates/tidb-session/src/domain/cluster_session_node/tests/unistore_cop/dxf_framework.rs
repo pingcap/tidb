@@ -52,6 +52,20 @@ fn check_task_state_step(task: &Task, state: &TaskState, step: Step) {
 }
 
 /// Go `TestTaskTable`.
+/// Go `MockDisableDistTask` (TestHandle and the other DXF tests that drive
+/// their own scheduler): InitDistTaskLoop sets the task manager and returns
+/// before computing the node resource or starting the framework.
+#[test]
+fn mock_disable_dist_task_stops_after_the_task_manager() {
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)");
+    let (stack, _users) = cop_backed_stack();
+    set_task_manager(None);
+    let _dist_task_loop = stack.factory.init_dist_task_loop().unwrap();
+    assert!(tidb_dxf_storage::get_task_manager().is_ok());
+    // Go `init`'s default, which the full loop replaces with this node's.
+    assert_eq!(tidb_dxf_storage::get_node_resource(), NodeResource::new(8, 16 << 30, 100 << 30));
+}
+
 #[test]
 fn test_task_table() {
     let (_stack, gm) = init_table_test();

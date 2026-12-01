@@ -11,6 +11,7 @@ description = "TiDB auto-analyze priority queue package."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-logutil = { path = "../tidb-logutil" }
 hashbrown.workspace = true
 tikv-client.workspace = true
@@ -25,4 +26,5 @@ tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-ast = { path = "../tidb-ast" }
