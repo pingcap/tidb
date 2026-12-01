@@ -29,13 +29,13 @@ const DefaultReaderSize = 16 * 1024
 // BufferedReadConn is a net.Conn compatible structure that reads from bufio.Reader.
 type BufferedReadConn struct {
 	net.Conn
-	readMu sync.Mutex
-	rb     *bufio.Reader
+	rb           *bufio.Reader
+	readDeadline time.Time
+	readMu       sync.Mutex
 
 	// Deadline changes must not race with the probe's temporary deadline. This
 	// lock is separate from readMu so a deadline can interrupt a blocked Read.
-	deadlineMu   sync.Mutex
-	readDeadline time.Time
+	deadlineMu sync.Mutex
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
