@@ -48,28 +48,17 @@ type StoreHelper interface {
 	GetTiKVCodec() tikvclient.Codec
 }
 
-type engineUUIDLock struct {
-	mu   sync.Mutex
-	refs int
-}
-
 // engineManager manages local engines. External engines are owned by their
 // callers, see Ingestor.IngestExternalEngine.
 type engineManager struct {
 	BackendConfig
 	StoreHelper
-	engines     sync.Map // sync version of map[uuid.UUID]*Engine
-	uuidLocksMu sync.Mutex
-	uuidLocks   map[uuid.UUID]*engineUUIDLock
+	engines sync.Map // sync version of map[uuid.UUID]*Engine
 	// bufferPool is borrowed from Ingestor and outlives local engines.
 	bufferPool  *membuf.Pool
 	duplicateDB *pebble.DB
 	keyAdapter  common.KeyAdapter
 	logger      log.Logger
-
-	// beforeOpenRollbackCleanupForTest pauses openEngine rollback after closing
-	// Pebble and before removing directories in unit tests.
-	beforeOpenRollbackCleanupForTest func(uuid.UUID)
 }
 
 func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.Logger, bufferPool *membuf.Pool) (_ *engineManager, err error) {
@@ -101,31 +90,6 @@ func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.
 		keyAdapter:    keyAdapter,
 		logger:        logger,
 	}, nil
-}
-
-func (em *engineManager) lockEngineUUID(engineUUID uuid.UUID) func() {
-	em.uuidLocksMu.Lock()
-	if em.uuidLocks == nil {
-		em.uuidLocks = make(map[uuid.UUID]*engineUUIDLock)
-	}
-	entry := em.uuidLocks[engineUUID]
-	if entry == nil {
-		entry = &engineUUIDLock{}
-		em.uuidLocks[engineUUID] = entry
-	}
-	entry.refs++
-	em.uuidLocksMu.Unlock()
-
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		em.uuidLocksMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(em.uuidLocks, engineUUID)
-		}
-		em.uuidLocksMu.Unlock()
-	}
 }
 
 // rlock read locks a local file and returns the Engine instance if it exists.
@@ -264,22 +228,13 @@ func openPebbleDB(dbPath string, opts *pebble.Options) (*pebble.DB, error) {
 
 // openEngine must be called with holding mutex of Engine.
 func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) (retErr error) {
-	unlockUUID := em.lockEngineUUID(engineUUID)
-	defer unlockUUID()
-
-	dbPath := filepath.Join(em.LocalStoreDir, engineUUID.String())
-	dbExistedBefore := common.IsDirExists(dbPath)
 	db, err := em.openEngineDB(engineUUID, false)
 	if err != nil {
 		return err
 	}
-	dbOwnedByEngine := false
 	defer func() {
-		if retErr != nil && !dbOwnedByEngine {
+		if retErr != nil {
 			_ = db.Close()
-			if !dbExistedBefore {
-				_ = os.RemoveAll(dbPath)
-			}
 		}
 	}()
 
@@ -289,57 +244,50 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 			return errors.Trace(err)
 		}
 	}
-	sstExistedBefore := common.IsDirExists(sstDir)
-	if !sstExistedBefore {
+	if !common.IsDirExists(sstDir) {
 		if err := os.Mkdir(sstDir, 0o750); err != nil {
 			return errors.Trace(err)
 		}
 	}
-	engineCtx, cancel := context.WithCancel(ctx)
 
-	e, loaded := em.engines.LoadOrStore(engineUUID, &Engine{
-		UUID:               engineUUID,
-		sstDir:             sstDir,
-		sstMetasChan:       make(chan metaOrFlush, 64),
-		ctx:                engineCtx,
-		cancel:             cancel,
-		config:             cfg.Local,
-		tableInfo:          cfg.TableInfo,
-		duplicateDetection: em.DupeDetectEnabled,
-		dupDetectOpt:       em.DuplicateDetectOpt,
-		duplicateDB:        em.duplicateDB,
-		keyAdapter:         em.keyAdapter,
-		logger:             log.Wrap(logutil.Logger(ctx)),
-	})
+	var engine *Engine
+	e, loaded := em.engines.Load(engineUUID)
 	if loaded {
-		cancel()
-	}
-	engine := e.(*Engine)
-	engine.lock(importMutexStateOpen)
-	defer engine.unlock()
-	engine.db.Store(db)
-	dbOwnedByEngine = true
-	engine.sstIngester = dbSSTIngester{e: engine}
-	defer func() {
-		if retErr != nil {
-			if !loaded {
-				em.engines.Delete(engineUUID)
+		engine = e.(*Engine)
+		engine.lock(importMutexStateOpen)
+		defer func() {
+			if retErr != nil {
+				engine.db.Store(nil)
+			}
+			engine.unlock()
+		}()
+	} else {
+		engineCtx, cancel := context.WithCancel(ctx)
+		defer func() {
+			if retErr != nil {
 				cancel()
-			} else {
-				engine.closed.Store(true)
 			}
-			_ = engine.Close()
-			if em.beforeOpenRollbackCleanupForTest != nil {
-				em.beforeOpenRollbackCleanupForTest(engineUUID)
-			}
-			if !dbExistedBefore {
-				_ = os.RemoveAll(dbPath)
-			}
-			if !sstExistedBefore {
-				_ = os.RemoveAll(sstDir)
-			}
+		}()
+		engine = &Engine{
+			UUID:               engineUUID,
+			sstDir:             sstDir,
+			sstMetasChan:       make(chan metaOrFlush, 64),
+			ctx:                engineCtx,
+			cancel:             cancel,
+			config:             cfg.Local,
+			tableInfo:          cfg.TableInfo,
+			duplicateDetection: em.DupeDetectEnabled,
+			dupDetectOpt:       em.DuplicateDetectOpt,
+			duplicateDB:        em.duplicateDB,
+			keyAdapter:         em.keyAdapter,
+			logger:             log.Wrap(logutil.Logger(ctx)),
 		}
-	}()
+		engine.lock(importMutexStateOpen)
+		defer engine.unlock()
+	}
+
+	engine.db.Store(db)
+	engine.sstIngester = dbSSTIngester{e: engine}
 	if err = engine.loadEngineMeta(); err != nil {
 		return errors.Trace(err)
 	}
@@ -353,6 +301,9 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 	}
 	engine.wg.Add(1)
 	go engine.ingestSSTLoop()
+	if !loaded {
+		em.engines.Store(engineUUID, engine)
+	}
 	return nil
 }
 
@@ -412,9 +363,6 @@ func (em *engineManager) resetEngine(
 	engineUUID uuid.UUID,
 	skipAllocTS bool,
 ) error {
-	unlockUUID := em.lockEngineUUID(engineUUID)
-	defer unlockUUID()
-
 	// the only way to reset the engine + reclaim the space is to delete and reopen it 🤷
 	localEngine := em.lockEngine(engineUUID, importMutexStateClose)
 	if localEngine == nil {
@@ -463,9 +411,6 @@ func (em *engineManager) allocateTSIfNotExists(ctx context.Context, engine *Engi
 
 // cleanupEngine cleanup the engine and reclaim the space.
 func (em *engineManager) cleanupEngine(ctx context.Context, engineUUID uuid.UUID) error {
-	unlockUUID := em.lockEngineUUID(engineUUID)
-	defer unlockUUID()
-
 	localEngine := em.lockEngine(engineUUID, importMutexStateClose)
 	// release this engine after import success
 	if localEngine == nil {

@@ -103,9 +103,7 @@ const (
 	// the lower threshold of max open files for pebble db.
 	openFilesLowerThreshold = 128
 
-	// DuplicateDBName is the Pebble directory name used for local duplicate detection.
-	DuplicateDBName = "duplicates"
-	duplicateDBName = DuplicateDBName
+	duplicateDBName = "duplicates"
 	scanRegionLimit = 128
 )
 
