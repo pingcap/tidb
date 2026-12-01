@@ -71,19 +71,11 @@ func TestAffinityCreatePDHTTPStatus(t *testing.T) {
 		{"truncated conflict", http.StatusConflict, body, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var getCalls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				switch {
 				case req.URL.Path != pdhttp.AffinityGroups:
 					t.Errorf("unexpected PD request: %s %s", req.Method, req.URL)
 					w.WriteHeader(http.StatusInternalServerError)
-				case req.Method == http.MethodGet:
-					getCalls.Add(1)
-					ids := req.URL.Query()["ids"]
-					if len(ids) != 1 || ids[0] != "g1" {
-						t.Errorf("expected GET with ids=g1, got ids=%v", ids)
-					}
-					_, _ = io.WriteString(w, `{"affinity_groups":{"g1":{"id":"g1","range_count":1}}}`)
 				case req.Method == http.MethodPost && req.URL.Query().Get("skip_exist_check") == "true":
 					if tt.truncated {
 						w.Header().Set("Content-Length", strconv.Itoa(len(tt.body)+1))
@@ -105,17 +97,15 @@ func TestAffinityCreatePDHTTPStatus(t *testing.T) {
 				"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
 			}
 			err := affinity.NewPDManager(client).CreateAffinityGroupsIfNotExists(context.Background(), groups)
-			if tt.status == http.StatusConflict {
-				require.EqualValues(t, 1, getCalls.Load())
-				require.NoError(t, err)
-				return
-			}
-			require.Zero(t, getCalls.Load())
-			require.EqualError(t, err, "[domain:8243]"+tt.body)
-			require.True(t, ErrHTTPServiceError.Equal(err))
 			var statusError interface{ HTTPStatusCode() int }
 			require.ErrorAs(t, err, &statusError)
 			require.Equal(t, tt.status, statusError.HTTPStatusCode())
+			if tt.truncated {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				require.EqualError(t, err, "[domain:8243]"+tt.body)
+				require.True(t, ErrHTTPServiceError.Equal(err))
+			}
 		})
 	}
 
@@ -178,7 +168,7 @@ func TestAffinityGetPDHTTPNotFound(t *testing.T) {
 			result, err := affinity.GetGroupStates(context.Background(), ids)
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			require.EqualValues(t, 1, scanCalls.Load())
+			require.Zero(t, scanCalls.Load())
 			if firstBatchOK {
 				require.EqualValues(t, 2, batchCalls.Load())
 				require.Len(t, result, 1)
@@ -209,6 +199,39 @@ func TestPDResponseHandlerPlacementCompatibility(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
+}
+
+func TestAffinityCallsAgainstPDWithoutAffinityAPI(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	discovery := servicediscovery.NewMockServiceDiscovery([]string{server.URL}, nil)
+	require.NoError(t, discovery.Init())
+	cli := pdhttp.NewClientWithServiceDiscovery("test", discovery)
+	defer cli.Close()
+	_, err := GlobalInfoSyncerInit(context.TODO(), "test", func() uint64 { return 1 }, nil, nil, nil, cli, keyspace.CodecV1, false, nil)
+	require.NoError(t, err)
+	defer affinity.InitManager(nil)
+
+	groups := map[string][]pdhttp.AffinityGroupKeyRange{
+		"_tidb_t_1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
+	}
+	err = affinity.CreateGroupsIfNotExists(context.Background(), groups)
+	require.True(t, ErrHTTPServiceError.Equal(err))
+	var statusError interface{ HTTPStatusCode() int }
+	require.ErrorAs(t, err, &statusError)
+	require.Equal(t, http.StatusNotFound, statusError.HTTPStatusCode())
+	// Reads and forced deletes see no groups, as before.
+	got, err := affinity.GetGroups(context.Background(), []string{"_tidb_t_1"})
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoError(t, affinity.DeleteGroups(context.Background(), []string{"_tidb_t_1"}))
+
+	// Other PD calls still treat 404 as no data.
+	bundle, err := GetRuleBundle(context.Background(), "TiDB_DDL_1")
+	require.NoError(t, err)
+	require.True(t, bundle.IsEmpty())
 }
 
 func TestPutBundlesRetry(t *testing.T) {

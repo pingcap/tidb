@@ -700,6 +700,8 @@ func TestRebuild(t *testing.T) {
 	taskEqual(t, tasks[2], regionIDs[0], 0, "a", "m")
 	taskEqual(t, tasks[1], regionIDs[1], 0, "m", "q")
 	taskEqual(t, tasks[0], regionIDs[2], 0, "q", "z")
+
+	t.Run("checksum_rebuild_keeps_read_timeout", testChecksumCopRebuildKeepsReadTimeout)
 }
 
 func buildCopRanges(keys ...string) *KeyRanges {
@@ -2084,4 +2086,94 @@ func testStoreBatchCopRPCTimeout(t *testing.T) {
 		timeout := sendStoreBatch(t, func(*kv.Request) {})
 		require.Equal(t, coprReqTimeout, timeout)
 	})
+}
+
+// checksumReadTimeoutRecorder records the RPC budget of every checksum cop
+// request and optionally fails the first one with a region error, so the test
+// can observe the budget of the rebuilt attempt through the real client-go
+// send path.
+type checksumReadTimeoutRecorder struct {
+	tikv.Client
+	copTimeouts  []time.Duration
+	failFirstCop bool
+}
+
+func (c *checksumReadTimeoutRecorder) SendRequest(
+	ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration,
+) (*tikvrpc.Response, error) {
+	if req.Type == tikvrpc.CmdCop {
+		c.copTimeouts = append(c.copTimeouts, timeout)
+		if c.failFirstCop {
+			c.failFirstCop = false
+			// A plain epoch-not-match with no replacement regions: client-go
+			// invalidates the cached region and reports the error upwards, so
+			// TiDB copr rebuilds the task without poisoning the region cache.
+			return &tikvrpc.Response{
+				Resp: &coprocessor.Response{
+					RegionError: &errorpb.Error{
+						EpochNotMatch: &errorpb.EpochNotMatch{},
+					},
+				},
+			}, nil
+		}
+		return &tikvrpc.Response{Resp: &coprocessor.Response{}}, nil
+	}
+	return c.Client.SendRequest(ctx, addr, req, timeout)
+}
+
+func testChecksumCopRebuildKeepsReadTimeout(t *testing.T) {
+	sendWithRegionErrRebuild := func(t *testing.T, tp int64, readTimeoutMs uint64) []time.Duration {
+		mockClient, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+		require.NoError(t, err)
+		testutils.BootstrapWithMultiRegions(cluster, []byte("m"))
+		recorder := &checksumReadTimeoutRecorder{Client: mockClient, failFirstCop: true}
+		tikvStore, err := tikv.NewTestTiKVStore(recorder, pdClient, nil, nil, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, tikvStore.Close()) })
+		copStore, err := NewStore(tikvStore, nil)
+		require.NoError(t, err)
+		t.Cleanup(copStore.Close)
+
+		ctx := context.Background()
+		req := &kv.Request{
+			Tp:                    tp,
+			StoreType:             kv.TiKV,
+			KeyRanges:             kv.NewNonPartitionedKeyRanges(BuildKeyRanges("a", "z")),
+			TiKVClientReadTimeout: readTimeoutMs,
+		}
+		resp := (&CopClient{store: copStore}).Send(ctx, req, kv.NewVariables(nil), &kv.ClientSendOption{})
+		defer func() { require.NoError(t, resp.Close()) }()
+
+		for {
+			result, err := resp.Next(ctx)
+			require.NoError(t, err)
+			if result == nil {
+				break
+			}
+		}
+		return recorder.copTimeouts
+	}
+
+	coprReqTimeout := config.GetGlobalConfig().TiKVClient.CoprReqTimeout
+
+	// A checksum request carrying a deadline above CoprReqTimeout must keep
+	// that deadline across region-error rebuilds instead of re-arming the 60s
+	// livelock.
+	timeouts := sendWithRegionErrRebuild(t, kv.ReqTypeChecksum, 256000)
+	require.GreaterOrEqual(t, len(timeouts), 2)
+	for _, timeout := range timeouts {
+		require.Equal(t, 256000*time.Millisecond, timeout)
+	}
+
+	// Short hedging timeouts (<= CoprReqTimeout) and non-checksum requests
+	// keep falling back to CoprReqTimeout on rebuild.
+	shortChecksumTimeouts := sendWithRegionErrRebuild(t, kv.ReqTypeChecksum, 500)
+	require.GreaterOrEqual(t, len(shortChecksumTimeouts), 2)
+	require.Equal(t, 500*time.Millisecond, shortChecksumTimeouts[0])
+	require.Equal(t, coprReqTimeout, shortChecksumTimeouts[1])
+
+	dagTimeouts := sendWithRegionErrRebuild(t, kv.ReqTypeDAG, 256000)
+	require.GreaterOrEqual(t, len(dagTimeouts), 2)
+	require.Equal(t, 256000*time.Millisecond, dagTimeouts[0])
+	require.Equal(t, coprReqTimeout, dagTimeouts[1])
 }

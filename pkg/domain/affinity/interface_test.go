@@ -54,6 +54,7 @@ func TestAffinityCreateRetry(t *testing.T) {
 		{"503_then_success", []error{pdStatusErr(http.StatusServiceUnavailable)}, 2},
 		{"network_then_success", []error{errors.New("connection reset")}, 2},
 		{"client_error", []error{pdStatusErr(http.StatusBadRequest)}, 1},
+		{"unsupported_pd", []error{pdStatusErr(http.StatusNotFound)}, 1},
 		{"retry_limit", []error{pdStatusErr(503), pdStatusErr(503), pdStatusErr(503), pdStatusErr(503)}, maxRetryTimes + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,3 +110,67 @@ func TestAffinityRetryCancelledContext(t *testing.T) {
 		}
 	}
 }
+
+func (m *retryAffinityManager) CreateReplacementAffinityGroupsIfNotExists(ctx context.Context, _ map[string][]pdhttp.AffinityGroupKeyRange, _ map[string]string) error {
+	return m.operation(ctx)
+}
+
+func TestAffinityReplacementRetry(t *testing.T) {
+	groups := map[string][]pdhttp.AffinityGroupKeyRange{"g2": {}}
+	calls := 0
+	manager = &retryAffinityManager{operation: func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return pdStatusErr(http.StatusServiceUnavailable)
+		}
+		return nil
+	}}
+	t.Cleanup(func() { InitManager(nil) })
+	require.NoError(t, CreateReplacementGroupsIfNotExists(context.Background(), groups, map[string]string{"g2": "g1"}))
+	require.Equal(t, 2, calls)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls = 0
+	require.ErrorIs(t, CreateReplacementGroupsIfNotExists(ctx, groups, nil), context.Canceled)
+	require.Zero(t, calls)
+}
+
+func TestIsUnsupportedError(t *testing.T) {
+	require.False(t, IsUnsupportedError(nil))
+	for _, statusCode := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		require.True(t, IsUnsupportedError(pdStatusErr(statusCode)))
+		require.True(t, IsUnsupportedError(&statusCodeErr{error: errors.New("test"), statusCode: statusCode}))
+		require.True(t, IsUnsupportedError(errors.Trace(&statusCodeErr{error: errors.New("test"), statusCode: statusCode})))
+	}
+	for _, statusCode := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		require.False(t, IsUnsupportedError(&statusCodeErr{error: errors.New("Not Implemented"), statusCode: statusCode}))
+	}
+
+	// Without a PD response status, the error may come from the transport, for
+	// example a proxy rejecting CONNECT, so PD may still support the API.
+	require.False(t, IsUnsupportedError(errors.New(`Post "https://pd:2379/pd/api/v2/affinity-groups": Method Not Allowed`)))
+	require.False(t, IsUnsupportedError(errors.New("proxyconnect tcp: 405 Method Not Allowed")))
+	require.False(t, IsUnsupportedError(errors.New("proxyconnect tcp: 501 Not Implemented")))
+	require.False(t, IsUnsupportedError(errors.New("404 page not found")))
+	require.False(t, IsUnsupportedError(pdHTTPServiceErr("404 page not found")))
+
+	require.False(t, IsUnsupportedError(pdStatusErr(http.StatusInternalServerError)))
+	require.False(t, IsUnsupportedError(pdStatusErr(http.StatusServiceUnavailable)))
+	require.False(t, IsUnsupportedError(pdStatusErr(http.StatusBadRequest)))
+	require.False(t, IsUnsupportedError(fmt.Errorf("request pd http api failed with status: '500 Internal Server Error', body: 'unsupported internal state'")))
+	require.False(t, IsUnsupportedError(fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'unsupported temporarily'")))
+	require.False(t, IsUnsupportedError(pdHTTPServiceErr("affinity api unsupported")))
+	require.False(t, IsUnsupportedError(errors.New("unsupported codec error")))
+	require.False(t, IsUnsupportedError(context.DeadlineExceeded))
+	require.False(t, IsUnsupportedError(errors.New("dial tcp 127.0.0.1:2379: connect: connection refused")))
+	require.False(t, IsUnsupportedError(pdHTTPServiceErr("mock service error")))
+}
+
+// statusCodeErr carries a PD response status like the InfoSyncer PD HTTP
+// response handler does.
+type statusCodeErr struct {
+	error
+	statusCode int
+}
+
+func (err *statusCodeErr) HTTPStatusCode() int { return err.statusCode }

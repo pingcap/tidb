@@ -1237,6 +1237,8 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 			ast.AlterTableDropStatistics,
 			ast.AlterTableAttributes,
 			ast.AlterTablePartitionAttributes,
+			ast.AlterTableAffinityPolicy,
+			ast.AlterTablePartitionAffinityPolicy,
 			ast.AlterTableCache,
 			ast.AlterTableNoCache:
 		default:

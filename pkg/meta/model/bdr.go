@@ -97,6 +97,7 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionAlterCheckConstraint,
 		ActionRenameTables,
 		ActionAlterTableAttributes,
+		ActionAlterTableAffinityPolicy,
 		ActionAlterTablePartitionAttributes,
 		ActionAlterTablePartitionPlacement,
 		ActionModifySchemaDefaultPlacement,

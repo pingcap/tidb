@@ -559,6 +559,7 @@ func TestAlterTableSpecRestore(t *testing.T) {
 
 func TestAlterTableWithSpecialCommentRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
+		{"affinity='table'", "/*T![affinity] AFFINITY = 'table' */"},
 		{"placement policy p1", "/*T![placement] PLACEMENT POLICY = `p1` */"},
 		{"placement policy p1 comment='aaa'", "/*T![placement] PLACEMENT POLICY = `p1` */ COMMENT = 'aaa'"},
 		{"partition p0 placement policy p1", "/*T![placement] PARTITION `p0` PLACEMENT POLICY = `p1` */"},
@@ -568,6 +569,13 @@ func TestAlterTableWithSpecialCommentRestore(t *testing.T) {
 		return node.(*AlterTableStmt).Specs[0]
 	}
 	runNodeRestoreTestWithFlags(t, testCases, "ALTER TABLE t %s", extractNodeFunc, format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
+
+	policies := []NodeRestoreTestCase{
+		{"ALTER TABLE t affinity_policy='fixed'", "/*T![affinity_policy] ALTER TABLE `t` AFFINITY_POLICY = 'fixed' */"},
+		{"ALTER TABLE t algorithm=default partition `p 0` affinity_policy='AUTO'", "/*T![affinity_policy] ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */"},
+	}
+	runNodeRestoreTestWithFlags(t, policies, "%s", func(node Node) Node { return node },
+		format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
 }
 
 func TestAlterTableOptionRestore(t *testing.T) {

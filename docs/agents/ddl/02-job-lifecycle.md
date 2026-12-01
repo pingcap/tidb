@@ -77,8 +77,23 @@ Rolling back the DDL transaction does not undo changes a step has made in PD.
 Affinity groups follow two rules:
 
 - Groups that the new metadata replaces stay until the job commits as done.
-  TRUNCATE TABLE and ALTER TABLE ... AFFINITY delete the old groups in the
-  done-job branch of `transitOneJobStep`.
+  `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
+  `transitOneJobStep`. `DROP TABLE` (including materialized views and logs),
+  `DROP DATABASE`, `TRUNCATE TABLE`, `TRUNCATE PARTITION`, and materialized view
+  out-of-place cutover defer deletion until `GCWorker.doGCAffinityGroups` runs
+  after the GC safe point. Single-table jobs rebuild group IDs from the finished
+  job's table and partition metadata. `DROP DATABASE` records tri-state
+  `HasAffinityTables` (`*bool`) alongside `AllDroppedTableIDs`: explicitly
+  `false` skips PD affinity listing altogether, while `true` and `nil` (for
+  example after an older DDL owner re-encodes `DropSchemaArgs` without the
+  flag) query PD for the current keyspace and keep `mysql.gc_delete_range` rows
+  pending on transient PD errors so later GC passes retry and delete every
+  retired group. During a rolling upgrade, `transitOneJobStep` falls back to
+  post-commit deletion until every TiDB server advertises `gc_affinity_groups`.
+  Leftover groups depend on the still-open reconcile in
+  [pingcap/tidb#73928](https://github.com/pingcap/tidb/pull/73928) only when an
+  older GC leader consumes `mysql.gc_delete_range` rows first (after handover
+  to an older DDL owner or a timed-out fallback cleanup).
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It
@@ -95,7 +110,8 @@ Affinity groups follow two rules:
   error count limit.
   PD deletion is best effort and uses a 10-second timeout from the DDL owner's
   context. If deletion fails or times out, the worker logs the failure and
-  continues cancellation, so unused groups may remain in PD.
+  continues cancellation; any leftover orphan groups in PD are later reclaimed
+  by the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
 
 ## Schema version + diff and cluster-wide synchronization
 
