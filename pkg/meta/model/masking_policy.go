@@ -26,10 +26,10 @@ type MaskingPolicyAlterAction byte
 
 // Persisted masking policy alter actions. Keep these values stable across branches.
 const (
-	MaskingPolicyAlterEnable     MaskingPolicyAlterAction = 59
-	MaskingPolicyAlterDisable    MaskingPolicyAlterAction = 60
-	MaskingPolicyAlterExpression MaskingPolicyAlterAction = 62
-	MaskingPolicyAlterRestrictOn MaskingPolicyAlterAction = 63
+	MaskingPolicyAlterEnable     MaskingPolicyAlterAction = 61
+	MaskingPolicyAlterDisable    MaskingPolicyAlterAction = 62
+	MaskingPolicyAlterExpression MaskingPolicyAlterAction = 64
+	MaskingPolicyAlterRestrictOn MaskingPolicyAlterAction = 65
 )
 
 // MaskingPolicyStatus is the status of a masking policy.
