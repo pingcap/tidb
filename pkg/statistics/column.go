@@ -18,7 +18,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
-	"github.com/pingcap/tidb/pkg/planner/util/debugtrace"
 	"github.com/pingcap/tidb/pkg/statistics/asyncload"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -139,20 +138,7 @@ func (c *Column) MemoryUsage() CacheItemMemoryUsage {
 func ColumnStatsIsInvalid(colStats *Column, sctx planctx.PlanContext, histColl *HistColl, cid int64) (res bool) {
 	var totalCount float64
 	var ndv int64
-	var inValidForCollPseudo, essentialLoaded bool
-	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
-		debugtrace.EnterContextCommon(sctx)
-		defer func() {
-			debugtrace.RecordAnyValuesWithNames(sctx,
-				"IsInvalid", res,
-				"InValidForCollPseudo", inValidForCollPseudo,
-				"TotalCount", totalCount,
-				"NDV", ndv,
-				"EssentialLoaded", essentialLoaded,
-			)
-			debugtrace.LeaveContextCommon(sctx)
-		}()
-	}
+	var essentialLoaded bool
 	if sctx != nil {
 		stmtctx := sctx.GetSessionVars().StmtCtx
 		// Internal pseudo columns (eg: _tidb_rowid with ID -1) don't have persisted column stats.
@@ -170,13 +156,9 @@ func ColumnStatsIsInvalid(colStats *Column, sctx planctx.PlanContext, histColl *
 		}
 	}
 	if histColl.Pseudo {
-		inValidForCollPseudo = true
 		return true
 	}
 	if colStats == nil {
-		totalCount = -1
-		ndv = -1
-		essentialLoaded = false
 		return true
 	}
 	// In some cases, some statistics in column would be evicted

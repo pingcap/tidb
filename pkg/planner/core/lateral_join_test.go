@@ -556,7 +556,7 @@ func TestLateralJoinDecorrelateWithUSINGAndON(t *testing.T) {
 
 	// Run DecorrelateSolver on the plan.
 	solver := &DecorrelateSolver{}
-	optimized, _, err := solver.Optimize(ctx, lp, nil)
+	optimized, _, err := solver.Optimize(ctx, lp)
 	require.NoError(t, err)
 
 	// The LATERAL subquery correlates on t2.a, so it must remain a LogicalApply

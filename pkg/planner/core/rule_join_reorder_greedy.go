@@ -21,7 +21,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
-	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/util/intest"
 )
 
@@ -50,9 +49,9 @@ type greedyJoinResult struct {
 //
 // For the nodes and join trees which don't have a join equal condition to
 // connect them, we make a bushy join tree to do the cartesian joins finally.
-func (s *joinReorderGreedySolver) solve(joinNodePlans []base.LogicalPlan, tracer *joinReorderTrace) (base.LogicalPlan, error) {
+func (s *joinReorderGreedySolver) solve(joinNodePlans []base.LogicalPlan) (base.LogicalPlan, error) {
 	var err error
-	s.curJoinGroup, err = s.generateJoinOrderNode(joinNodePlans, tracer)
+	s.curJoinGroup, err = s.generateJoinOrderNode(joinNodePlans)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +59,7 @@ func (s *joinReorderGreedySolver) solve(joinNodePlans []base.LogicalPlan, tracer
 	if s.leadingJoinGroup != nil {
 		// We have a leading hint to let some tables join first. The result is stored in the s.leadingJoinGroup.
 		// We generate jrNode separately for it.
-		leadingJoinNodes, err = s.generateJoinOrderNode([]base.LogicalPlan{s.leadingJoinGroup}, tracer)
+		leadingJoinNodes, err = s.generateJoinOrderNode([]base.LogicalPlan{s.leadingJoinGroup})
 		if err != nil {
 			return nil, err
 		}
@@ -82,7 +81,7 @@ func (s *joinReorderGreedySolver) solve(joinNodePlans []base.LogicalPlan, tracer
 		initialJoinGroup := cloneJrNodes(s.curJoinGroup)
 		initialOtherConds := slices.Clone(s.otherConds)
 		bestResult, _, err := chooseBestGreedyStart(2, func(startIdx int) (*greedyJoinResult, error) {
-			return s.solveWithStart(initialJoinGroup, initialOtherConds, startIdx, joinNodeNum, tracer)
+			return s.solveWithStart(initialJoinGroup, initialOtherConds, startIdx, joinNodeNum)
 		})
 		if err != nil {
 			return nil, err
@@ -91,14 +90,14 @@ func (s *joinReorderGreedySolver) solve(joinNodePlans []base.LogicalPlan, tracer
 			return bestResult.plan, nil
 		}
 	}
-	plan, _, err := s.solveWithStartInPlace(joinNodeNum, tracer)
+	plan, _, err := s.solveWithStartInPlace(joinNodeNum)
 	return plan, err
 }
 
-func (s *joinReorderGreedySolver) solveWithStart(joinGroup []*jrNode, otherConds []expression.Expression, startIdx, joinNodeNum int, tracer *joinReorderTrace) (*greedyJoinResult, error) {
+func (s *joinReorderGreedySolver) solveWithStart(joinGroup []*jrNode, otherConds []expression.Expression, startIdx, joinNodeNum int) (*greedyJoinResult, error) {
 	s.curJoinGroup = moveGreedyStartToFront(cloneJrNodes(joinGroup), startIdx)
 	s.otherConds = slices.Clone(otherConds)
-	plan, cumCost, err := s.solveWithStartInPlace(joinNodeNum, tracer)
+	plan, cumCost, err := s.solveWithStartInPlace(joinNodeNum)
 	if err != nil {
 		return nil, err
 	}
@@ -108,11 +107,11 @@ func (s *joinReorderGreedySolver) solveWithStart(joinGroup []*jrNode, otherConds
 	}, nil
 }
 
-func (s *joinReorderGreedySolver) solveWithStartInPlace(joinNodeNum int, tracer *joinReorderTrace) (base.LogicalPlan, float64, error) {
+func (s *joinReorderGreedySolver) solveWithStartInPlace(joinNodeNum int) (base.LogicalPlan, float64, error) {
 	var cartesianGroup []base.LogicalPlan
 	var cumCost float64
 	for len(s.curJoinGroup) > 0 {
-		newNode, err := s.constructConnectedJoinTree(tracer)
+		newNode, err := s.constructConnectedJoinTree()
 		if err != nil {
 			return nil, 0, err
 		}
@@ -132,7 +131,7 @@ func (s *joinReorderGreedySolver) solveWithStartInPlace(joinNodeNum int, tracer 
 	return s.makeBushyJoin(cartesianGroup), cumCost, nil
 }
 
-func (s *joinReorderGreedySolver) constructConnectedJoinTree(tracer *joinReorderTrace) (*jrNode, error) {
+func (s *joinReorderGreedySolver) constructConnectedJoinTree() (*jrNode, error) {
 	curJoinTree := s.curJoinGroup[0]
 	s.curJoinGroup = s.curJoinGroup[1:]
 	for {
@@ -141,7 +140,7 @@ func (s *joinReorderGreedySolver) constructConnectedJoinTree(tracer *joinReorder
 		var finalRemainOthers, remainOthersOfWhateverValidOne []expression.Expression
 		var bestJoin, whateverValidOne base.LogicalPlan
 		for i, node := range s.curJoinGroup {
-			newJoin, remainOthers := s.checkConnectionAndMakeJoin(curJoinTree.p, node.p, tracer.opt)
+			newJoin, remainOthers := s.checkConnectionAndMakeJoin(curJoinTree.p, node.p)
 			if newJoin == nil {
 				continue
 			}
@@ -153,7 +152,7 @@ func (s *joinReorderGreedySolver) constructConnectedJoinTree(tracer *joinReorder
 			whateverValidOneIdx = i
 			remainOthersOfWhateverValidOne = remainOthers
 			curCost := s.calcJoinCumCost(newJoin, curJoinTree, node)
-			tracer.appendLogicalJoinCost(newJoin, curCost)
+
 			if bestCost > curCost {
 				bestCost = curCost
 				bestJoin = newJoin
@@ -184,12 +183,12 @@ func (s *joinReorderGreedySolver) constructConnectedJoinTree(tracer *joinReorder
 	return curJoinTree, nil
 }
 
-func (s *joinReorderGreedySolver) checkConnectionAndMakeJoin(leftPlan, rightPlan base.LogicalPlan, opt *optimizetrace.LogicalOptimizeOp) (base.LogicalPlan, []expression.Expression) {
+func (s *joinReorderGreedySolver) checkConnectionAndMakeJoin(leftPlan, rightPlan base.LogicalPlan) (base.LogicalPlan, []expression.Expression) {
 	leftPlan, rightPlan, usedEdges, joinType := s.checkConnection(leftPlan, rightPlan)
 	if len(usedEdges) == 0 {
 		return nil, nil
 	}
-	return s.makeJoin(leftPlan, rightPlan, usedEdges, joinType, opt)
+	return s.makeJoin(leftPlan, rightPlan, usedEdges, joinType)
 }
 
 func cloneJrNodes(nodes []*jrNode) []*jrNode {

@@ -189,7 +189,6 @@ go_test(
         "//pkg/session/types",
         "//pkg/sessionctx/variable",
         "//pkg/sessiontxn",
-        "//pkg/statistics/handle/ddl/testutil",
         "//pkg/store/mockstore",
         "//pkg/store/mockstore/unistore",
         "//pkg/testkit",

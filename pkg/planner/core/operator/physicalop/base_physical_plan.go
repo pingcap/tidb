@@ -22,11 +22,9 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/baseimpl"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
-	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/size"
-	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/pingcap/tipb/go-tipb"
 )
 
@@ -65,29 +63,13 @@ func (p *BasePhysicalPlan) Schema() *expression.Schema {
 	return p.children[0].Schema()
 }
 
-// BuildPlanTrace implements Plan BuildPlanTrace interface.
-func (p *BasePhysicalPlan) BuildPlanTrace() *tracing.PlanTrace {
-	tp := ""
-	info := ""
-	if p.Self != nil {
-		tp = p.Self.TP()
-		info = p.Self.ExplainInfo()
-	}
-
-	planTrace := &tracing.PlanTrace{ID: p.ID(), TP: tp, ExplainInfo: info}
-	for _, child := range p.Children() {
-		planTrace.Children = append(planTrace.Children, child.BuildPlanTrace())
-	}
-	return planTrace
-}
-
 // ******************************* end implementation of Plan interface *********************************
 
 // *************************** start implementation of PhysicalPlan interface ***************************
 
 // GetPlanCostVer1 implements the base.PhysicalPlan.<0th> interface.
 // which calculates the cost of the plan if it has not been calculated yet and returns the cost.
-func (p *BasePhysicalPlan) GetPlanCostVer1(taskType property.TaskType, option *optimizetrace.PlanCostOption) (float64, error) {
+func (p *BasePhysicalPlan) GetPlanCostVer1(taskType property.TaskType, option *costusage.PlanCostOption) (float64, error) {
 	costFlag := option.CostFlag
 	if p.PlanCostInit && !costusage.HasCostFlag(costFlag, costusage.CostFlagRecalculate) {
 		// just calculate the cost once and always reuse it
@@ -107,7 +89,7 @@ func (p *BasePhysicalPlan) GetPlanCostVer1(taskType property.TaskType, option *o
 
 // GetPlanCostVer2 implements the base.PhysicalPlan.<1st> interface.
 // which calculates the cost of the plan if it has not been calculated yet and returns the cost.
-func (p *BasePhysicalPlan) GetPlanCostVer2(taskType property.TaskType, option *optimizetrace.PlanCostOption) (costusage.CostVer2, error) {
+func (p *BasePhysicalPlan) GetPlanCostVer2(taskType property.TaskType, option *costusage.PlanCostOption) (costusage.CostVer2, error) {
 	if p.PlanCostInit && !costusage.HasCostFlag(option.CostFlag, costusage.CostFlagRecalculate) {
 		return p.PlanCostVer2, nil
 	}
@@ -192,24 +174,6 @@ func (*BasePhysicalPlan) ExplainNormalizedInfo() string {
 // Clone implements the base.PhysicalPlan.<14th> interface.
 func (p *BasePhysicalPlan) Clone(base.PlanContext) (base.PhysicalPlan, error) {
 	return nil, errors.Errorf("%T doesn't support cloning", p.Self)
-}
-
-// AppendChildCandidate implements the base.PhysicalPlan.<15th> interface.
-func (p *BasePhysicalPlan) AppendChildCandidate(op *optimizetrace.PhysicalOptimizeOp) {
-	if len(p.Children()) < 1 {
-		return
-	}
-	childrenID := make([]int, 0)
-	for _, child := range p.Children() {
-		childCandidate := &tracing.CandidatePlanTrace{
-			PlanTrace: &tracing.PlanTrace{TP: child.TP(), ID: child.ID(),
-				ExplainInfo: child.ExplainInfo()},
-		}
-		op.AppendCandidate(childCandidate)
-		child.AppendChildCandidate(op)
-		childrenID = append(childrenID, child.ID())
-	}
-	op.GetTracer().Candidates[p.ID()].PlanTrace.AppendChildrenID(childrenID...)
 }
 
 // MemoryUsage implements the base.PhysicalPlan.<16th> interface.
