@@ -96,11 +96,15 @@ pub fn gc_stats<C: StatsSessionContext + ?Sized>(
     // To make sure that all the deleted tables' schema and stats info have
     // been acknowledged to all tidb, we only garbage collect version before
     // 10 lease.
-    let offset = duration_to_ts(lease.saturating_mul(10));
+    let mut offset = duration_to_ts(lease.saturating_mul(10));
     let now = now_ts();
     if now < offset {
         return Ok(());
     }
+
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/storage/injectGCStatsLastTSOffset", |value| {
+        offset = u64::try_from(value.int()).unwrap_or(0);
+    });
     let gc_ver = now - offset;
     let last_gc = get_last_gc_timestamp(sctx)?;
     let (rows, _) = exec_rows(

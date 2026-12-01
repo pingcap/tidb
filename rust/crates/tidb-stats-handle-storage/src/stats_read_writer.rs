@@ -125,7 +125,13 @@ fn update_stats_meta_ver_and_last_hist_update_ver(
     physical_id: i64,
 ) -> Result<u64, SqlQueryError> {
     wrap_txn(pool, |sctx| {
-        update::update_stats_meta_ver_and_last_hist_update_ver(sctx, physical_id)
+        let mut result = update::update_stats_meta_ver_and_last_hist_update_ver(sctx, physical_id);
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/storage/failToSaveStats", |value| {
+            if value.bool() {
+                result = Err("mock update stats meta version failed".into());
+            }
+        });
+        result
     })
 }
 
@@ -150,7 +156,14 @@ pub fn handle_slow_stats_saving(
     start: Instant,
 ) -> Result<(), SqlQueryError> {
     let elapsed = start.elapsed();
-    if !is_stats_meta_write_too_slow(lease, elapsed) {
+    let mut is_load_interval_exceeded = is_stats_meta_write_too_slow(lease, elapsed);
+    // Use failpoint to simulate slow saving.
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/storage/slowStatsSaving", |value| {
+        if value.bool() {
+            is_load_interval_exceeded = true;
+        }
+    });
+    if !is_load_interval_exceeded {
         return Ok(());
     }
     let logger = tidb_stats_handle_logutil::stats_logger();

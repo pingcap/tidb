@@ -10948,6 +10948,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-configtypes",
  "tidb-datatype",
+ "tidb-failpoint",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
@@ -11054,9 +11055,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "tidb-config",
- "tidb-datatype",
  "tidb-failpoint",
- "tidb-infoschema",
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-stats",
@@ -11065,7 +11064,6 @@ dependencies = [
  "tidb-stats-handle-cache-metrics",
  "tidb-stats-handle-metrics",
  "tidb-stats-handle-util",
- "tidb-table",
  "tidb-vardef",
 ]
 

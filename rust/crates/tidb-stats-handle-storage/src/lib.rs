@@ -23,6 +23,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod table_size_stats;
 pub mod cluster_stats_load;
 pub mod cluster_stats_write;
 pub mod cluster_load_stats;

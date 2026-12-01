@@ -6405,13 +6405,13 @@ fn workload_learning_accumulates_metrics_by_table_id() {
     assert_eq!((test2.read_frequency, test2.table_scan_time, test2.table_mem_usage, test2.table_read_cost), (2, 20, 20, 0.0));
 }
 
-/// Go `cache.TableRowStatsCache` is one process-wide cache whose
-/// `UpdateByID` reads both `mysql.stats_meta` and `mysql.stats_histograms`
-/// on the domain's sessions and only adds to the cache: a `TABLE_ROWS`-only
-/// query in one session caches the column lengths a later `DATA_LENGTH`
-/// query in another session serves after the histogram rows are gone.
+/// Go master's `storage.GetTableSizeStats` reads `mysql.stats_meta` and
+/// `mysql.stats_histograms` per statement (Go removed the process-wide
+/// `cache.TableRowStatsCache`, issue 69818): once the histogram rows are gone,
+/// another session's `DATA_LENGTH` no longer has the variable-width column's
+/// size, only the fixed-width `INT` (8 bytes × 2 rows).
 #[test]
-fn the_table_size_cache_is_gos_process_wide_cache_over_both_reads() {
+fn table_sizes_are_read_per_statement_not_from_a_process_cache() {
     let (stack, _users) = cop_backed_stack();
     let mut first = stack.factory.open_session(session_context(308)).unwrap();
     rows(&mut first, "CREATE TABLE test.sized (id INT PRIMARY KEY, v VARCHAR(64))");
@@ -6441,7 +6441,7 @@ fn the_table_size_cache_is_gos_process_wide_cache_over_both_reads() {
           WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'sized')",
     );
     let mut second = stack.factory.open_session(session_context(309)).unwrap();
-    assert_eq!(length(&mut second), expected);
+    assert_eq!(length(&mut second), [["16"]]);
 }
 
 /// Go `ttl/session.ExecuteSQL` then `GetSessionVars().StmtCtx.AffectedRows()`,

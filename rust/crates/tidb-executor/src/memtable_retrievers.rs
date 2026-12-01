@@ -1239,25 +1239,25 @@ mod tests {
 pub fn table_storage_statistics_catalog_of(
     mut scratch: crate::SessionExtendedInfoSchema,
     stats_handle: &tidb_stats_handle::StatsHandle,
-    table_storage_stats: Option<&dyn tidb_stats_handle_cache::table_size_stats::TableStorageStatsProvider>,
+    table_storage_stats: Option<&dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>,
+    need_col_length: bool,
 ) -> Result<crate::SessionExtendedInfoSchema, DriverError> {
     let estimates = match table_storage_stats {
         Some(provider) => {
-            let physical_ids = tidb_stats_handle_cache::table_size_stats::physical_table_ids(&scratch);
-            match provider.load_table_row_stats(&physical_ids) {
+            let physical_ids = tidb_stats_handle_storage::table_size_stats::physical_table_ids(&scratch);
+            match provider.load_table_row_stats(&physical_ids, need_col_length) {
                 Ok(row_stats) => {
-                    tidb_stats_handle_cache::table_size_stats::table_storage_estimates_from_row_stats(
+                    tidb_stats_handle_storage::table_size_stats::table_storage_estimates_from_row_stats(
                         &scratch, &row_stats,
                     )
                 }
-                // The production provider already mirrors Go's
-                // warn-and-serve-cache refresh, so it never returns Err;
-                // a seam provider that does is served with zero size
-                // columns for this statement rather than failing the
-                // query, matching Go's reader never failing on a stats
-                // refresh error. Go has no line for it: its refresh
-                // warning is the provider's.
-                Err(_) => {
+                // Go `buildTableSizeStats`: a statistics read failure only
+                // affects the size columns, which read zero.
+                Err(error) => {
+                    tidb_logutil::bg_logger().warn(
+                        "cannot read stats for tables",
+                        &[tidb_logutil::zap_error(error)],
+                    );
                     scratch.clear_table_storage_statistics();
                     return Ok(scratch);
                 }
@@ -1284,13 +1284,13 @@ pub fn table_storage_statistics_catalog_of(
 /// statement was built with and a snapshot of what the viewer may see.
 pub struct InformationSchemaRetriever {
     visibility: SchemaVisibility,
-    table_storage_stats: Option<std::sync::Arc<dyn tidb_stats_handle_cache::table_size_stats::TableStorageStatsProvider>>,
+    table_storage_stats: Option<std::sync::Arc<dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>>,
 }
 
 impl InformationSchemaRetriever {
     pub fn new(
         visibility: SchemaVisibility,
-        table_storage_stats: Option<std::sync::Arc<dyn tidb_stats_handle_cache::table_size_stats::TableStorageStatsProvider>>,
+        table_storage_stats: Option<std::sync::Arc<dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>>,
     ) -> Self {
         Self {
             visibility,
@@ -1316,14 +1316,15 @@ impl crate::mem_table_retrieval::MemTableRetriever for InformationSchemaRetrieve
         catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        // Go `updateStatsCacheIfNeed`: the size columns of TABLES and
-        // PARTITIONS are read from the table-size cache, refreshed first.
+        // Go `buildTableSizeStats`: the size columns of TABLES and
+        // PARTITIONS are read per statement, only when requested.
         let sized;
-        let catalog = if read.update_stats_cache_if_need() {
+        let catalog = if let Some(need_col_length) = read.table_size_stats_need_col_length() {
             sized = table_storage_statistics_catalog_of(
                 catalog.clone(),
                 ctx.stats_handle(),
                 self.table_storage_stats.as_deref(),
+                need_col_length,
             )?;
             &sized
         } else {

@@ -590,6 +590,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   IO and CPU workers' panics and errors, `PanicSameTime`/`ErrorSameTime` in
   both). Tests: Go's six `TestGlobalStats*` failpoint tests (ANALYZE
   survives each).
+- [x] R5-10 (2026-12-01) `pkg/statistics/handle/storage` (all six:
+  `slowStatsSaving`, `failToSaveStats`, `injectGCStatsLastTSOffset`,
+  `getColLengthTables`, `before{Histogram,TopN}FromStorageWithParams`) and
+  `pkg/statistics/handle` (all four: `beforeInitStats(Lite)`,
+  `mockBucketsLoadMemoryLimit`, `SkipSystemTableCheck`). Found by Go
+  `TestTableRowsOnlySkipsColumnLengthRead`: Go master replaced the
+  process-wide `cache.TableRowStatsCache` with a per-statement
+  `storage.GetTableSizeStats(sctx, needColLength, ids)` and made
+  `information_schema.PARTITIONS` column-prunable (issue 69818); Rust kept
+  the old cache and read `mysql.stats_histograms` for a `TABLE_ROWS`-only
+  query. Ported: the cache is gone, the size estimates moved to
+  `tidb-stats-handle-storage::table_size_stats` (Go's package), the reader
+  asks for column sizes only when a size column is requested, and
+  PARTITIONS prunes its columns.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

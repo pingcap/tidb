@@ -257,7 +257,7 @@ use tidb_domain_core::domain::GlobalIdGenerator;
 
 use tidb_meta::BdrRoleStore;
 
-use tidb_stats_handle_cache::table_size_stats::TableStorageStatsProvider;
+use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 
 

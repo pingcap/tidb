@@ -16,9 +16,6 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 [dependencies]
 tidb-logutil = { path = "../tidb-logutil" }
 arc-swap = "1.9.2"
-tidb-datatype = { path = "../tidb-datatype" }
-tidb-infoschema = { path = "../tidb-infoschema" }
-tidb-table = { path = "../tidb-table" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 tidb-config = { path = "../tidb-config" }
 tidb-stats = { path = "../tidb-stats" }

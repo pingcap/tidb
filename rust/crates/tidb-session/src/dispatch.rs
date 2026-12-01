@@ -678,17 +678,15 @@ impl Session {
             .expect("validated positive scan concurrency")
     }
 
-    /// The catalog `information_schema.TABLES` / `PARTITIONS` read their size
-    /// columns from: the statement's own schema image, with each table's
-    /// sizes estimated from Go `TableRowStatsCache` through the node's
-    /// provider, which serves
-    /// its cache when a refresh fails; the in-process store answers from its
-    /// own table statistics.
+    /// The catalog `SHOW TABLE STATUS` reads its size columns from (Go runs
+    /// it over every column of `information_schema.tables`): the statement's
+    /// own schema image, with each table's sizes estimated from Go
+    /// `storage.GetTableSizeStats` through the node's provider; the
+    /// in-process store answers from its own table statistics.
     ///
-    /// Go's `setDataFromTables` / `setDataFromPartitions` walk the
-    /// statement's InfoSchema and refresh the cache for exactly those
-    /// physical IDs (`updateStatsCacheIfNeed(sctx, tbls)`), so a table the
-    /// statement's snapshot holds is sized even when a later DDL dropped it.
+    /// Go's reader reads exactly the physical IDs the statement's InfoSchema
+    /// holds, so a table the statement's snapshot holds is sized even when a
+    /// later DDL dropped it.
     pub(crate) fn table_storage_statistics_catalog(
         &mut self,
     ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError> {
@@ -697,6 +695,7 @@ impl Session {
             scratch,
             &self.stats_handle,
             self.table_storage_stats.as_deref(),
+            true,
         )
     }
 

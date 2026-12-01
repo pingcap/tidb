@@ -709,6 +709,7 @@ fn init_stats_lite_with_session(
     cache: &StatsCacheImpl,
     table_ids: &[i64],
 ) -> Result<(), SqlExecError> {
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/beforeInitStatsLite");
     let start = std::time::Instant::now();
     init_stats_meta(sctx, is, cache, table_ids)?;
     // initStatsMeta adds tables without an internal wait; the histogram
@@ -732,6 +733,8 @@ fn init_stats_with_session(
     INIT_STATS_PERCENTAGE.store(0.0);
     let _done = scopeguard(|| INIT_STATS_PERCENTAGE.store(100.0));
     let total_memory = tidb_memory::mem_total().map_err(|error| Box::new(error) as SqlExecError)?;
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/beforeInitStats");
+
     let start = std::time::Instant::now();
     let max_table_id = init_stats_meta(sctx, is, cache, table_ids)?;
     // initStatsMeta adds tables without an internal wait; the histogram
@@ -776,6 +779,12 @@ fn init_stats_with_session(
 
     let start = std::time::Instant::now();
     // Go `initStatsBucketsAndCalcPreScalar` / `initStatsBucketsConcurrently`.
+    let mut total_memory = total_memory;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/mockBucketsLoadMemoryLimit", |value| {
+        if let Some(limit) = value.as_int() {
+            total_memory = u64::try_from(limit).unwrap_or(0);
+        }
+    });
     if !is_full_cache(cache, total_memory) {
         {
             let (pool, cache) = (Arc::clone(pool), Arc::clone(cache));

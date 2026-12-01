@@ -48,9 +48,9 @@ use tidb_ddl::worker::ClusterDdl;
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_stats_handle_syncload::stats_watch::SharedStats;
 use tidb_sessmgr::ProcessRegistry;
-use tidb_stats_handle_cache::table_size_stats::TableStorageStatsProvider;
+use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_privilege::PrivilegeRegistry;
-use tidb_stats_handle_cache::{StatsTableRowSizeSource, TableHistId};
+use tidb_stats_handle_storage::table_size_stats::TableHistId;
 
 use crate::bdr_role_store;
 use crate::cluster_account_seam::ClusterAccountWriter;
@@ -137,7 +137,7 @@ pub struct ClusterTableStorageStatsProvider {
     pub domain: Weak<Domain>,
 }
 
-/// Go `TableRowStatsCache.UpdateByID`'s two restricted reads, each its own
+/// Go `storage.GetTableSizeStats`'s two restricted reads, each its own
 /// statement on one of the domain's system sessions.
 struct SessionSizeReads<'a> {
     pool: &'a dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
@@ -174,11 +174,9 @@ fn row_i64(row: &[tidb_datatype::Datum], index: usize) -> i64 {
     }
 }
 
-impl StatsTableRowSizeSource for SessionSizeReads<'_> {
-    type Error = String;
-
+impl SessionSizeReads<'_> {
     /// Go `getRowCountTables`.
-    fn read_row_counts(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, Self::Error> {
+    fn read_row_counts(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
         let sql = if ids.is_empty() {
             "select table_id, count from mysql.stats_meta".to_owned()
         } else {
@@ -192,7 +190,10 @@ impl StatsTableRowSizeSource for SessionSizeReads<'_> {
     }
 
     /// Go `getColLengthTables`.
-    fn read_column_lengths(&self, ids: &[i64]) -> Result<Vec<(TableHistId, u64)>, Self::Error> {
+    fn read_column_lengths(&self, ids: &[i64]) -> Result<Vec<(TableHistId, u64)>, String> {
+        // Signals that mysql.stats_histograms is about to be read, letting tests
+        // assert that TABLE_ROWS-only queries skip this read. See issue #69818.
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/statistics/handle/storage/getColLengthTables", &mut ());
         let sql = if ids.is_empty() {
             "select table_id, hist_id, tot_col_size from mysql.stats_histograms where is_index = 0"
                 .to_owned()
@@ -211,15 +212,13 @@ impl StatsTableRowSizeSource for SessionSizeReads<'_> {
 }
 
 impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
+    /// Go `storage.GetTableSizeStats`, on one of the domain's system
+    /// sessions, per statement.
     fn load_table_row_stats(
         &self,
         physical_ids: &[i64],
-    ) -> Result<tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot, String> {
-        let cache = &*tidb_stats_handle_cache::TABLE_ROW_STATS_CACHE;
-        // Go `updateStatsCacheIfNeed` + `TableRowStatsCache.UpdateByID`
-        // (`executor/infoschema_reader.go:671`): refresh the cache for every
-        // physical ID the statement's schema holds first. A failed read only
-        // warns -- the reader then serves the cache's previous values.
+        need_col_length: bool,
+    ) -> Result<tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot, String> {
         let domain = self.domain.upgrade();
         let pool = domain.as_ref().map(|domain| domain.advanced_sys_session_pool());
         let source = SessionSizeReads {
@@ -227,17 +226,15 @@ impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
                 session_pool: pool.as_ref(),
             },
         };
-        if let Err(error) = cache.update_by_id(&source, physical_ids) {
-            // Go `updateStatsCacheIfNeed`.
-            tidb_logutil::bg_logger().warn(
-                "cannot update stats cache for tables",
-                &[tidb_logutil::zap_error(error)],
-            );
-        }
-        let (rows, lengths) = cache.snapshot();
-        Ok(tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot {
-            table_rows: rows.into_iter().collect(),
-            column_lengths: lengths.into_iter().collect(),
+        let table_rows = source.read_row_counts(physical_ids)?;
+        let column_lengths = if need_col_length {
+            source.read_column_lengths(physical_ids)?
+        } else {
+            Vec::new()
+        };
+        Ok(tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot {
+            table_rows: table_rows.into_iter().collect(),
+            column_lengths: column_lengths.into_iter().collect(),
         })
     }
 }

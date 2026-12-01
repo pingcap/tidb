@@ -2279,9 +2279,10 @@ fn table_sizes_are_estimated_over_the_statements_pinned_schema() {
         fn load_table_row_stats(
             &self,
             physical_ids: &[i64],
-        ) -> Result<tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot, String> {
+            _need_col_length: bool,
+        ) -> Result<tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot, String> {
             self.requested.lock().unwrap().push(physical_ids.to_vec());
-            Ok(tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot {
+            Ok(tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot {
                 table_rows: self.rows.clone(),
                 column_lengths: Default::default(),
             })

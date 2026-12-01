@@ -197,8 +197,6 @@ use tidb_planner::transaction_control::{
 };
 use tidb_kv::transaction::SchemaLeaseChecker;
 
-use tidb_stats_handle_cache::StatsTableRowCache;
-
 use tidb_domain_core::cluster_account_seam::ClusterAccountWriter;
 #[cfg(test)]
 use tidb_executor::cluster_analyze_seam::ClusterAnalyze;

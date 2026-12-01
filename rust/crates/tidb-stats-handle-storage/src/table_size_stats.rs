@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `cache.TableRowStatsCache`'s storage estimates
-//! (`pkg/statistics/handle/cache/stats_table_row_cache.go`) over the
-//! statement's catalog: what `information_schema.TABLES` and `PARTITIONS`
-//! report as `TABLE_ROWS`, `AVG_ROW_LENGTH`, `DATA_LENGTH` and
-//! `INDEX_LENGTH`.
+//! Go `storage.TableSizeStats`'s estimates
+//! (`pkg/statistics/handle/storage/table_size_stats.go`; Go master removed
+//! the process-wide `cache.TableRowStatsCache` for it) over the statement's
+//! catalog: what `information_schema.TABLES` and `PARTITIONS` report as
+//! `TABLE_ROWS`, `AVG_ROW_LENGTH`, `DATA_LENGTH` and `INDEX_LENGTH`.
 //!
 //! Go reads `mysql.stats_meta.count` and the column histograms'
 //! `tot_col_size`. The in-process store keeps both in the catalog's table
 //! statistics, the same source `SHOW STATS_META` reads; a cluster node hands
-//! in its size cache as a [`TableRowStatsSnapshot`]. Either way the tables
+//! in its per-statement reads as a [`TableRowStatsSnapshot`]. Either way the tables
 //! walked are the statement's own schema.
 
 use tidb_table::tables::TableCommon;
@@ -230,12 +230,21 @@ impl SizeStats<'_> {
     }
 }
 
-/// Fresh restricted-storage boundary used by Go's information-schema
-/// `TableSizeStats` reader: the node's `cache.TableRowStatsCache`.
+/// Go `tableHistID`: the `(table_id, hist_id)` key of one variable-width
+/// column's stored size.
+pub type TableHistId = (i64, i64);
+
+/// The restricted-storage boundary Go's information-schema reader reads its
+/// size columns through.
 pub trait TableStorageStatsProvider: Send + Sync {
-    /// Go `updateStatsCacheIfNeed` + the cache read after it: refreshes the
-    /// size cache for `physical_ids` -- the statement's own tables and
-    /// partitions -- and answers what the cache then holds. A read failure is
-    /// warning-only at the caller.
-    fn load_table_row_stats(&self, physical_ids: &[i64]) -> Result<TableRowStatsSnapshot, String>;
+    /// Go `storage.GetTableSizeStats`: the row counts of `physical_ids` --
+    /// the statement's own tables and partitions -- from `mysql.stats_meta`
+    /// and, when `need_col_length`, their column sizes from
+    /// `mysql.stats_histograms` (issue 69818). Read per statement; a read
+    /// failure is warning-only at the caller.
+    fn load_table_row_stats(
+        &self,
+        physical_ids: &[i64],
+        need_col_length: bool,
+    ) -> Result<TableRowStatsSnapshot, String>;
 }
