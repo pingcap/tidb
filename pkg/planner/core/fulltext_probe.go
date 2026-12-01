@@ -215,7 +215,9 @@ func fullTextProbeKeys(ds *logicalop.DataSource, idx *model.IndexInfo, keyPrefix
 	if ds.TableInfo.TempTableType != model.TempTableNone || tableHasDirtyContent(ds.SCtx(), ds.TableInfo) {
 		return nil, "", "", false
 	}
-	termValues, err := codec.EncodeKey(time.UTC, append([]byte(nil), keyPrefix...), types.NewBytesDatum([]byte(term)))
+	// The index stores each term as the token's sort key under its collation.
+	encoded := fulltext.NewTermEncoder(fulltext.AnalyzerConfigFromTiKVFullTextIndex(idx.TiKVFullText)).Term(term)
+	termValues, err := codec.EncodeKey(time.UTC, append([]byte(nil), keyPrefix...), types.NewBytesDatum(encoded))
 	if err != nil {
 		return nil, "", "", false
 	}
