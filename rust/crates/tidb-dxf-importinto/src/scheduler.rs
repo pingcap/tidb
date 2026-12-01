@@ -305,9 +305,12 @@ impl ImportScheduler {
 
     /// Go `startJob`.
     fn start_job(&self, ctx: &Context, meta: &TaskMeta, step: &str) -> Result<(), Error> {
-        with_retry(self, ctx, false, &mut |se| {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforeJobStarted", &mut meta.job_id.clone());
+        let result = with_retry(self, ctx, false, &mut |se| {
             importer_job::start_job(ctx, se.sql_executor().as_ref(), meta.job_id, step).map_err(crate::driver)
-        })
+        });
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncAfterJobStarted", &mut ());
+        result
     }
 
     /// Go `checkImportJobNotCancelled`: a next-gen job may have been taken
@@ -597,7 +600,13 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
             }
             IMPORT_STEP_POST_PROCESS => {
                 self.switch_tikv_2_normal_mode(ctx, task);
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/clearLastSwitchTime", |_| {
+                    *lock(&self.last_switch_time) = None;
+                });
                 self.job_2_step(ctx, &meta, importer_job::JOB_STEP_VALIDATING)?;
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/failWhenDispatchPostProcessSubtask").is_some() {
+                    return Err(plain("injected error after ImportStepImport"));
+                }
                 let metas = h.get_previous_subtask_metas(task.base.id, source_step).map_err(|e| Arc::new(e) as Error)?;
                 let conflicts = h
                     .get_previous_subtask_metas(task.base.id, IMPORT_STEP_COLLECT_CONFLICTS)

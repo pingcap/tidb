@@ -121,14 +121,13 @@ pub fn get_all_tikv_stores_with_retry(
     with_retry(
         ctx,
         || {
-            const FP: &str = "github.com/pingcap/tidb/br/pkg/conn/";
-            if tidb_failpoint::eval(&format!("{FP}hint-GetAllTiKVStores-error")).is_some_and(|v| v.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-error").is_some_and(|v| v.bool()) {
                 return Err(errors::grpc(tonic::Status::unknown("Retryable error")));
             }
-            if tidb_failpoint::eval(&format!("{FP}hint-GetAllTiKVStores-grpc-cancel")).is_some_and(|v| v.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-grpc-cancel").is_some_and(|v| v.bool()) {
                 return Err(errors::grpc(tonic::Status::cancelled("Cancel Retry")));
             }
-            if tidb_failpoint::eval(&format!("{FP}hint-GetAllTiKVStores-ctx-cancel")).is_some_and(|v| v.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-ctx-cancel").is_some_and(|v| v.bool()) {
                 return Err(Arc::new(tidb_gocontext::CtxError::Canceled));
             }
             stores = get_all_tikv_stores(ctx, pd_client, behavior)?;

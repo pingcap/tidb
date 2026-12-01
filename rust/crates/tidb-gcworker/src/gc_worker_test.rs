@@ -21,7 +21,7 @@
 //! is client-go's `MockOracle`, which tests move forward.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1980,17 +1980,23 @@ fn test_unified_gc_in_multi_batches_of_keyspaces(
     }
 
     let s = create_gc_worker_suite_with(None, keyspaces);
-    s.job()
-        .load_keyspaces_batch_size
-        .store(load_batch_size, Ordering::Release);
+    let _batch_size = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize",
+        &format!("return({load_batch_size})"),
+    );
+    let batch_count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&batch_count);
+    let _batch_count = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount",
+        move |count| {
+            observed.store(*count.downcast_mut::<usize>().expect("the batch count"), Ordering::Release);
+        },
+    );
     s.split_at_keys(&splits);
     s.job().resolve_locks(100, 10).unwrap();
     assert_eq!(expected, collect_and_merge_ranges(&s.kv));
     assert_eq!(count as usize * 2 + 6, scan_lock_count(&s.kv));
-    assert_eq!(
-        expected_batch_count,
-        s.job().load_keyspaces_batch_count.load(Ordering::Acquire)
-    );
+    assert_eq!(expected_batch_count, batch_count.load(Ordering::Acquire));
 }
 
 #[test]
@@ -2017,6 +2023,18 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_multi_batches_of_keyspaces_mu
 ) {
     // Batches: [max-5, -4, -3], [-2, -1, max].
     test_unified_gc_in_multi_batches_of_keyspaces(MAX_KEYSPACE_ID_FOR_TEST - 5, 6, 1, 3, 2);
+}
+
+/// Go `runGCJob`'s `mockRunGCJobFail`: the job fails before it starts.
+#[test]
+fn mock_run_gc_job_fail_fails_the_job() {
+    let s = create_gc_worker_suite();
+    s.set_sync_wait_time(Duration::ZERO);
+    let concurrency = GcConcurrency { v: 1, is_auto: false };
+    let safe_point = s.must_alloc_ts();
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail", "return");
+    let error = s.job().run_gc_job(safe_point, concurrency).unwrap_err();
+    assert!(error.to_string().contains("mock failure of runGCJoB"), "{error}");
 }
 
 #[test]

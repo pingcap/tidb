@@ -272,10 +272,6 @@ pub(crate) struct GcJobContext {
     pub(crate) desc: String,
     pub(crate) keyspace_id: u32,
     pub(crate) deps: GcWorkerDeps,
-    /// Go's `overrideLoadKeyspacesBatchSize` failpoint.
-    pub(crate) load_keyspaces_batch_size: std::sync::atomic::AtomicU32,
-    /// Go's `getLoadKeyspacesBatchCount` failpoint observation.
-    pub(crate) load_keyspaces_batch_count: AtomicUsize,
 }
 
 /// Go `GCWorker`: periodically triggers the GC process on TiKV.
@@ -330,10 +326,6 @@ impl GcWorker {
                 desc,
                 keyspace_id,
                 deps,
-                load_keyspaces_batch_size: std::sync::atomic::AtomicU32::new(
-                    LOAD_ALL_KEYSPACES_FOR_UNIFIED_GC_BATCH_SIZE,
-                ),
-                load_keyspaces_batch_count: AtomicUsize::new(0),
             }),
             gc_is_running: false,
             last_finish: Instant::now(),
@@ -1029,6 +1021,9 @@ impl GcJobContext {
     /// then as the new GC safe point (every snapshot at or above it stays
     /// consistent).
     pub(crate) fn run_gc_job(&self, safe_point: u64, concurrency: GcConcurrency) -> GcResult<()> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail").is_some() {
+            return Err(GcError::new("mock failure of runGCJoB"));
+        }
         let start = Instant::now();
         gc_worker_counter("run_job");
 
@@ -1190,6 +1185,12 @@ impl GcJobContext {
             } else {
                 self.do_unsafe_destroy_range_request(&range.start_key, &range.end_key)
             };
+            let result =
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed").is_some() {
+                    Ok(Default::default())
+                } else {
+                    result
+                };
             if let Err(error) = result {
                 logger().warn(
                     "delete range failed on range",
@@ -1513,19 +1514,27 @@ impl GcJobContext {
         // `ResolveLocksForRange` takes the inclusive maximum start ts of the
         // locks to resolve, while GC at a txn safe point keeps every
         // transaction with start ts >= the txn safe point valid.
+        let mut scan_limit = tikv_client::tikv::GC_SCAN_LOCK_LIMIT;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/lowScanLockLimit", |_| scan_limit = 3);
         let runner = self.deps.kv.resolve_locks_runner(
             &runner_name,
             concurrency,
             txn_safe_point.wrapping_sub(1),
-            tikv_client::tikv::GC_SCAN_LOCK_LIMIT,
+            scan_limit,
         );
 
         let is_null_keyspace = keyspace_meta.is_none();
-        let batch_size = self.load_keyspaces_batch_size.load(Ordering::Acquire);
+        let mut batch_size = LOAD_ALL_KEYSPACES_FOR_UNIFIED_GC_BATCH_SIZE;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize", |value| {
+            batch_size = u32::try_from(value.int()).unwrap_or_else(|_| {
+                panic!("invalid argument for failpoint overrideLoadKeyspacesBatchSize: expected integer, got {value:?}")
+            });
+        });
         let mut batch_count = 0usize;
-        let record_batch_count = |count: usize| {
-            self.load_keyspaces_batch_count
-                .store(count, Ordering::Release);
+        // Go's deferred `InjectCall("getLoadKeyspacesBatchCount", n)`: tests
+        // count the batches loaded.
+        let record_batch_count = |mut count: usize| {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount", &mut count);
         };
 
         let mut keyspace_batch = Vec::new();

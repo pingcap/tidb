@@ -266,6 +266,9 @@ impl RegionTaskEnvelope {
     }
 }
 
+/// Go `rangesPerTask`: the most ranges one copTask sends.
+const RANGES_PER_TASK: usize = 25000;
+
 /// Builds source-shaped coprocessor tasks from immutable request metadata and
 /// normalized region topology.
 ///
@@ -333,7 +336,16 @@ fn build_sorted_region_tasks(
     // at the first request range for every bucket turns a large index-join
     // lookup into O(regions * buckets * ranges) work.
     let mut range_cursor = 0;
-    let mut hint_cursor = 0;
+    // Go `origRangeIdx`.
+    let mut orig_range_idx = 0;
+    // Go `rangesPerTaskLimit`: TiKV refuses a too large message, so one task
+    // carries at most this many ranges.
+    let mut ranges_per_task_limit = RANGES_PER_TASK;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", |val| {
+        if let Some(v) = val.as_int() {
+            ranges_per_task_limit = usize::try_from(v).unwrap_or(RANGES_PER_TASK);
+        }
+    });
     for region in topology {
         let bounds = [region.start_key.as_slice(), region.end_key.as_slice()];
         let bucket_keys;
@@ -349,12 +361,9 @@ fn build_sorted_region_tasks(
             if fragments.is_empty() {
                 continue;
             }
-            let mut paging = metadata.paging.enabled;
-            let mut paging_size = if paging { metadata.paging.min_size } else { 0 };
-            if paging && metadata.limit_size != 0 && metadata.limit_size < paging_size {
-                paging = false;
-                paging_size = 0;
-            }
+            // If this is a paging request, the paging size starts at
+            // minPagingSize and grows every task.
+            let mut paging_size = if metadata.paging.enabled { metadata.paging.min_size } else { 0 };
             let response_channel_capacity = if metadata.keep_order {
                 if metadata.paging.enabled || metadata.paging.size_bytes > 0 {
                     18
@@ -364,27 +373,55 @@ fn build_sorted_region_tasks(
             } else {
                 0
             };
-            tasks.push(RegionTaskEnvelope {
-                region_id: region.region_id,
-                region_epoch: region.region_epoch,
-                peer: region.peer,
-                ranges: fragments,
-                task_id: 0,
-                versioned_ranges: Vec::new(),
-                buckets_version: region.buckets_version,
-                paging,
-                paging_size,
-                row_count_hint: hints.map_or(-1, |hints| {
-                    row_count_hint_for_bucket(&bucket, ranges, hints, &mut hint_cursor)
-                }),
-                response_channel_capacity,
-                store_busy_threshold_ms: u64::try_from(metadata.store_busy_threshold_ns)
-                    .unwrap_or(0)
-                    / 1_000_000,
-                tikv_client_read_timeout_ms: metadata.tikv_client_read_timeout_ms,
-                batch_task_list: Vec::new(),
-                store_batch_eligible: region.store_batch_eligible,
-            });
+            let r_len = fragments.len();
+            let mut i = 0;
+            while i < r_len {
+                let next_i = (i + ranges_per_task_limit).min(r_len);
+                let row_count_hint = hints.map_or(-1, |hints| {
+                    row_count_hint(
+                        fragments.ref_at(i).start_key.as_bytes(),
+                        fragments.ref_at(next_i - 1).end_key.as_bytes(),
+                        ranges,
+                        hints,
+                        &mut orig_range_idx,
+                    )
+                });
+                let mut paging = metadata.paging.enabled;
+                let mut task_paging_size = paging_size;
+                if paging {
+                    if metadata.limit_size != 0 && metadata.limit_size < paging_size {
+                        // disable paging for small limit.
+                        paging = false;
+                        task_paging_size = 0;
+                    } else {
+                        paging_size = tidb_paging::grow_paging_size(paging_size, metadata.paging.max_size);
+                    }
+                }
+                tasks.push(RegionTaskEnvelope {
+                    region_id: region.region_id,
+                    region_epoch: region.region_epoch,
+                    peer: region.peer,
+                    ranges: if i == 0 && next_i == r_len {
+                        fragments.clone()
+                    } else {
+                        fragments.slice(i, next_i)
+                    },
+                    task_id: 0,
+                    versioned_ranges: Vec::new(),
+                    buckets_version: region.buckets_version,
+                    paging,
+                    paging_size: task_paging_size,
+                    row_count_hint,
+                    response_channel_capacity,
+                    store_busy_threshold_ms: u64::try_from(metadata.store_busy_threshold_ns)
+                        .unwrap_or(0)
+                        / 1_000_000,
+                    tikv_client_read_timeout_ms: metadata.tikv_client_read_timeout_ms,
+                    batch_task_list: Vec::new(),
+                    store_batch_eligible: region.store_batch_eligible,
+                });
+                i = next_i;
+            }
         }
     }
 
@@ -556,26 +593,31 @@ fn min_end<'a>(left: &'a [u8], right: &'a [u8]) -> &'a [u8] {
     }
 }
 
-fn row_count_hint_for_bucket(
-    bucket: &Range<&[u8]>,
+/// Go `buildCopTasks`' row count hint of one task: the hints of the
+/// request ranges from `origRangeIdx` that start at or before the task's
+/// last end key, stepping back one range when the previous one reaches past
+/// the task's start key.
+fn row_count_hint(
+    start_key: &[u8],
+    end_key: &[u8],
     originals: &[impl Borrow<KeyRange>],
     hints: &[usize],
-    cursor: &mut usize,
+    orig_range_idx: &mut usize,
 ) -> i64 {
-    while originals
-        .get(*cursor)
-        .is_some_and(|range| ends_before_bucket(range.borrow(), bucket))
-    {
-        *cursor += 1;
+    // move to the previous range if startKey of current range is lower than
+    // endKey of previous location.
+    if *orig_range_idx > 0 && originals[*orig_range_idx - 1].borrow().end_key.as_bytes() > start_key {
+        *orig_range_idx -= 1;
     }
-    let start = *cursor;
-    originals[start..]
-        .iter()
-        .map(Borrow::borrow)
-        .zip(&hints[start..])
-        .take_while(|(original, _)| !starts_at_or_after_bucket_end(original, bucket))
-        .map(|(_, hint)| i64::try_from(*hint).unwrap_or(i64::MAX))
-        .sum()
+    let mut hint = 0i64;
+    for next_orig_range_idx in *orig_range_idx..originals.len() {
+        if originals[next_orig_range_idx].borrow().start_key.as_bytes() > end_key {
+            *orig_range_idx = next_orig_range_idx;
+            break;
+        }
+        hint = hint.saturating_add(i64::try_from(hints[next_orig_range_idx]).unwrap_or(i64::MAX));
+    }
+    hint
 }
 
 fn coverage_scan<'a>(

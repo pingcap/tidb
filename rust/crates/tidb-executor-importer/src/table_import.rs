@@ -314,6 +314,11 @@ pub fn verify_checksum(
     if plan.checksum == PostOpLevel::Off {
         return Ok(());
     }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/retryableError").is_some() {
+        return Err(VerifyChecksumError::Remote(super::import::plain(
+            tidb_lightning_common::WriteTooSlow.to_string(),
+        )));
+    }
     let remote = match get_remote() {
         Ok(remote) => remote,
         Err(e) if plan.checksum != PostOpLevel::Optional => return Err(VerifyChecksumError::Remote(e)),
@@ -374,6 +379,11 @@ pub fn remote_checksum_table_by_sql(
             se.set_distsql_scan_concurrency((plan.distsql_scan_concurrency / factor).max(MIN_DISTSQL_SCAN_CONCURRENCY));
             let rows = se.exec_sql(&sql)?;
             let row = rows.first().ok_or_else(|| super::import::plain("empty checksum result"))?;
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/errWhenChecksum").is_some() {
+                return Err(super::import::plain(
+                    "occur an error when checksum, coprocessor task terminated due to exceeding the deadline",
+                ));
+            }
             let text = |i: usize| row.get(i).and_then(|d| d.sql_string().ok()).unwrap_or_default();
             Ok(RemoteChecksum {
                 schema: text(0),
@@ -779,6 +789,11 @@ impl TableImporter {
                 return Err(e.to_string().into());
             }
         };
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/mockImportFromSelectErr").is_some() {
+            close_and_cleanup_engine(ctx, index_engine);
+            let _ = closed_data.cleanup(ctx);
+            return Err("mock import from select error".to_owned().into());
+        }
         let data_kv_count = match self.import_and_cleanup(ctx, &closed_data) {
             Ok(count) => count,
             Err(e) => {

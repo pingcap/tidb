@@ -47,6 +47,7 @@ path = "tests/all.rs"
 workspace = true
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-copr-metrics = { path = "../tidb-copr-metrics" }

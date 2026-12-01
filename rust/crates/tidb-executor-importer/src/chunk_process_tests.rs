@@ -317,6 +317,35 @@ fn import_selected_rows_writes_the_rows_kvs() {
     assert_eq!(*client.label_calls.lock().unwrap(), ["set", "delete", "set", "delete"]);
 }
 
+/// Go `ImportSelectedRows`' `mockImportFromSelectErr` (Go
+/// `TestImportFromSelectCleanup`): the closed data engine is not imported,
+/// and nothing reaches TiKV.
+#[test]
+fn mock_import_from_select_err_fails_before_the_data_engine_import() {
+    use tidb_datatype::Datum;
+    let line = include_str!("../testdata/import_into_chunk_go.jsonl").lines().next().unwrap();
+    let rec: Value = serde_json::from_str(line).unwrap();
+    let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
+    let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
+    let stmt = import("import into t from select * from s");
+    let mut plan = Plan::new_import_plan(&stmt, 2, "").unwrap();
+    plan.sql_mode = tidb_mysql::get_sql_mode(rec["sql_mode"].as_str().unwrap()).unwrap().0;
+    plan.table_info = Some(meta.clone());
+    let args = ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
+    let ctrl = LoadDataController::new(plan, table, args).unwrap();
+    let client = std::sync::Arc::new(RecordingImportClient::default());
+    let ti = super::table_import::TableImporter::new(ctrl, "select-err-test", client.clone(), Vec::new()).unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    tx.send(super::chunk_process::QueryChunk { rows: vec![vec![Datum::Int(1), Datum::Int(2), Datum::Int(3)]], row_id_offset: 0 })
+        .unwrap();
+    drop(tx);
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/importer/mockImportFromSelectErr", "return(true)");
+    let error = ti.import_selected_rows(&Context::background(), &rx).err().expect("the mock import error");
+    ti.close();
+    assert!(format!("{error:?}").contains("mock import from select error"), "{error:?}");
+    assert!(client.pairs.lock().unwrap().is_empty());
+}
+
 /// Go `IndexRouteWriter.AppendRows`: only `kv.GroupedPairs` is accepted;
 /// a writer is made per index on its first pair.
 #[test]

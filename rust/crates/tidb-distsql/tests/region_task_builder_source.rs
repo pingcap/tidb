@@ -739,3 +739,23 @@ fn store_batch_children_preserve_each_region_bucket_version_on_wire() {
     assert_eq!(tasks[1].batch_task_list[0].region_id, 3);
     assert_eq!(tasks[1].batch_task_list[0].task_id, 3);
 }
+
+/// Go `buildCopTasks`' `rangesPerTaskLimit` (`setRangesPerTask` lowers Go's
+/// 25,000): a region's ranges split into tasks of at most that many, each
+/// with the row count hint of the request ranges it reaches and a paging
+/// size that grows task by task.
+#[test]
+fn ranges_per_task_splits_a_region_into_tasks() {
+    let _limit =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", "return(2)");
+    let topo = topology(&["", ""]);
+    let request = request(&["a", "b", "c", "d", "e", "f"], Some(vec![1, 2, 3]));
+    let mut metadata = request.metadata().clone();
+    metadata.paging.enabled = true;
+    metadata.paging.min_size = 128;
+    metadata.paging.max_size = 50000;
+    let tasks = transport_request(metadata).build_region_tasks(&topo).unwrap();
+    assert_tasks(&tasks, &[(1, &[("a", "b"), ("c", "d")]), (1, &[("e", "f")])]);
+    assert_eq!(tasks.iter().map(|task| task.row_count_hint).collect::<Vec<_>>(), [3, 3]);
+    assert_eq!(tasks.iter().map(|task| task.paging_size).collect::<Vec<_>>(), [128, 256]);
+}

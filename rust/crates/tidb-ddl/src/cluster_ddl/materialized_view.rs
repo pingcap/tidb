@@ -1932,14 +1932,13 @@ pub fn init_create_materialized_view_build_session(
         }
     };
     let applied = tidb_variable::mview_execution::capture_applied_m_view_execution_session_vars(vars);
-    const DDL_FP: &str = "github.com/pingcap/tidb/pkg/ddl/";
-    tidb_failpoint::inject_call(&format!("{DDL_FP}createMaterializedViewBuildMaintainMemQuotaApplied"), &mut applied.maintain_mem_quota.clone());
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildMaintainMemQuotaApplied", &mut applied.maintain_mem_quota.clone());
     tidb_failpoint::inject_call(
-        &format!("{DDL_FP}createMaterializedViewBuildTiFlashSessionVarsApplied"),
+        "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildTiFlashSessionVarsApplied",
         &mut (applied.tiflash_max_threads, applied.fine_grained_stream_count, applied.fine_grained_batch_size),
     );
     tidb_failpoint::inject_call(
-        &format!("{DDL_FP}createMaterializedViewBuildTiFlashSpillSessionVarsApplied"),
+        "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildTiFlashSpillSessionVarsApplied",
         &mut (
             applied.tiflash_max_bytes_before_ext_join,
             applied.tiflash_max_bytes_before_ext_agg,
@@ -1949,7 +1948,7 @@ pub fn init_create_materialized_view_build_session(
         ),
     );
     tidb_failpoint::inject_call(
-        &format!("{DDL_FP}createMaterializedViewBuildImportSessionVarsApplied"),
+        "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildImportSessionVarsApplied",
         &mut (applied.import_threads, applied.import_disk_quota.clone()),
     );
     Ok(CreateMViewBuildSessionRestore { execution, mview })

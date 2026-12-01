@@ -507,6 +507,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .map(|span| tidb_tracing::with_thread_span(Some(span)));
         self.check_active()?;
         let prepared = self.runtime.activate_attempt(attempt_id)?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError").is_some_and(|value| value.bool()) {
+            return Err(NativeCopError::Other("mock handleTaskOnce error".to_owned()));
+        }
         let task = prepared.task();
         let epoch = task
             .region_epoch
@@ -521,6 +524,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             self.trace.as_ref(),
             self.cluster_id,
         );
+        if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/sleepCoprRequest") {
+            std::thread::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
+        }
         // Go `handleTaskOnce`: `RunawayChecker.BeforeCopRequest(req)`.
         if let Some(checker) = &self.metadata.runaway_checker {
             checker
@@ -532,6 +538,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stamp(&mut context);
+        // Go `handleTaskOnce` without a `RequestAttemptLimiter`:
+        // `failpoint.InjectCall("onBeforeSendReqCtx", req)`.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx").is_some() {
+            let mut req = prepared.request().to_proto();
+            req.context = Some(context.clone());
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx", &mut req);
+        }
         let backoffer = self.backoffer(logical_task_id);
         // Go `handleTaskOnce`: `worker.kvclient.Stats` collects the task's
         // physical RPCs and `costTime` is the send's wall time.
@@ -1046,8 +1059,10 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
             concurrency = tasks - small.min(tasks);
         }
         concurrency = concurrency.max(1);
-        // A read the runaway checker cooled down runs slowly.
-        if self.cooled_down() {
+        // issue56916 is about the cooldown of the runaway checker may block
+        // the SQL execution. A read the runaway checker cooled down runs
+        // slowly.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/issue56916").is_some() || self.cooled_down() {
             concurrency = 1;
             extra = 0;
         }

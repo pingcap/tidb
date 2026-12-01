@@ -47,12 +47,11 @@ const MV_TASK_HIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Go master `errMVTaskCanceledManually`.
 pub const ERR_MV_TASK_CANCELED_MANUALLY: &str = "materialized view task canceled manually";
 
-const FP: &str = "github.com/pingcap/tidb/pkg/executor/";
 
 /// Go master `getMVTaskMonitorPollInterval` / `getMVTaskHistHeartbeatInterval`:
 /// the interval, or the failpoint's milliseconds.
 fn interval(failpoint: &str, default: Duration) -> Duration {
-    tidb_failpoint::eval(&format!("{FP}{failpoint}"))
+    tidb_failpoint::eval(failpoint)
         .and_then(|value| value.as_int())
         .and_then(|millis| u64::try_from(millis).ok())
         .map_or(default, Duration::from_millis)
@@ -231,8 +230,8 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
     let done = std::thread::Builder::new()
         .name(monitor_name.clone())
         .spawn(move || {
-            let poll_interval = interval("mockMVTaskMonitorPollInterval", MV_TASK_MONITOR_POLL_INTERVAL);
-            let heartbeat_interval = interval("mockMVTaskHistHeartbeatInterval", MV_TASK_HIST_HEARTBEAT_INTERVAL);
+            let poll_interval = interval("github.com/pingcap/tidb/pkg/executor/mockMVTaskMonitorPollInterval", MV_TASK_MONITOR_POLL_INTERVAL);
+            let heartbeat_interval = interval("github.com/pingcap/tidb/pkg/executor/mockMVTaskHistHeartbeatInterval", MV_TASK_HIST_HEARTBEAT_INTERVAL);
             let mut next_heartbeat_at = Instant::now() + heartbeat_interval;
             loop {
                 if let Some(writer) = &heartbeat_writer {
@@ -248,7 +247,7 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
                     }
                 }
                 let polled = poller(&mut session);
-                tidb_failpoint::inject_call(&format!("{FP}mvTaskMonitorPolled"), &mut monitor_name.clone());
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvTaskMonitorPolled", &mut monitor_name.clone());
                 match polled {
                     Err(error) => {
                         if !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
@@ -258,7 +257,7 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
                     }
                     Ok((true, requester)) => {
                         controller.request_manual_cancel_by_requester(&requester);
-                        tidb_failpoint::inject_call(&format!("{FP}mvTaskCancelWatcherRequested"), &mut monitor_name.clone());
+                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvTaskCancelWatcherRequested", &mut monitor_name.clone());
                         return;
                     }
                     Ok((false, _)) => {}

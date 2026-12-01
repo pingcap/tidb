@@ -663,6 +663,46 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `fetchNextErr` (both result writers would need Go's `firstNext` /
   `validNextCount` tracking), `testCursorFetchSpill`, the status server's
   `beforeAutoIDService` / `beforeStatusServerInit`.
+- [x] R5-14 (2026-12-01) failpoint names are literal full paths: the
+  materialized-view refresh / purge / task / compare sites, the DDL's
+  `createMaterializedViewBuild*Applied`, br's `hint-GetAllTiKVStores-*` and
+  backup response errors built their names with `format!` and a prefix
+  constant, which the audit (and a reader grepping for Go's name) cannot
+  see. Go master's missing count fell 490 -> 438 with no new site. Left
+  dynamic, as in Go: `breakpoint` and unistore's `BatchCopRpcErr<addr>`.
+- [x] R5-15 (2026-12-01) `pkg/store/gcworker`: `overrideLoadKeyspacesBatchSize`
+  and `getLoadKeyspacesBatchCount` replace the job context's two test
+  fields (a seam for the same failpoints), `lowScanLockLimit`,
+  `mockRunGCJobFail`, `ignoreDeleteRangeFailed`. Left: `mockHistoryJob` /
+  `mockHistoryJobForGC` (they build a `model.Job` with `FillFinishedArgs`;
+  the Rust tests inject the history job through the session seam).
+- [x] R5-16 (2026-12-01) `pkg/executor/importer`: `amplifyRealSize`,
+  `skipEstimateCompressionForParquet`, `setLastImportJobID` (with Go's
+  `TestLastImportJobID`), `retryableError`, `errWhenChecksum` (Go
+  `TestChecksumTable`'s retry cases), `mockImportFromSelectErr`. Left:
+  `waitCtxDone` (Rust `VerifyChecksum` takes no context),
+  `mockDataEngineImportErr`, `afterDiskQuotaImport`,
+  `mockDisableAsyncPrepare`.
+- [x] R5-17 (2026-12-01) `pkg/dxf/importinto`: `syncBeforeJobStarted` /
+  `syncAfterJobStarted`, `clearLastSwitchTime`,
+  `failWhenDispatchPostProcessSubtask`, `beforeSortChunk` /
+  `syncBeforeSortChunk`, `syncBeforePostProcess`, `waitBeforePostProcess`.
+  Left: `mockWriteIngestSpecs` (Go returns a fixed plan spec list).
+- [x] R5-18 (2026-12-01) `pkg/store/copr`: `handleTaskOnceError`,
+  `sleepCoprRequest`, `issue56916`, `batchCopRegionError`,
+  `onBeforeSendReqCtx` (the limiter-free branch: Rust has no copr request
+  limiter), `setRangesPerTask` with Go's `rangesPerTask` itself: a region's
+  ranges split into tasks of at most 25,000 (paging size growing per task,
+  Go's per-task row count hint), where Rust refused a read past 25,000
+  ranges. Every cop read now carries the session's connection id and
+  alias (Go `SetConnIDAndConnAlias`; Rust set them on TiFlash reads only).
+  Tests: Go `TestCoprocessorBatchByStore`,
+  `TestCoprocessorBlockIssues56916`. Left: `disable-collect-execution`
+  (Rust collects cop runtime stats without Go's `worker.stats == nil`
+  gate), `CtxCancelBeforeReceive` (no ctx on `Response::next`),
+  `panicInSplitKeyRangesByBuckets` (no separate bucket-split pass),
+  `ConsumeRandomPanic`, `onBeforeAcquireCoprRequestLimiter` (no limiter),
+  the commented-out `ticase-*` / `testRateLimitAction*` tests.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

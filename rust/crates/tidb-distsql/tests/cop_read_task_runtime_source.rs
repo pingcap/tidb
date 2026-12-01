@@ -287,14 +287,6 @@ fn unsupported_request_shapes_fail_before_task_or_cache_mutation() {
             expected
         );
     }
-
-    let too_many = vec![range("a", "b"); 25_001];
-    assert_eq!(
-        prepare(&metadata(too_many), &valid_topology, None)
-            .unwrap_err()
-            .kind(),
-        "too_many_ranges"
-    );
 }
 
 /// Go `copIterator`: each task carries the REMAINING `tidb_max_keys_read`

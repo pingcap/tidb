@@ -166,6 +166,8 @@ fn statement_scan_plan<'a>(
         memory_tracker: None,
         session_mem_tracker: Arc::clone(statement.memory.session_tracker()),
         enabled_rate_limit_action: statement.enabled_rate_limit_action,
+        connection_id: 0,
+        connection_alias: String::new(),
         tidb: None,
         tiflash: None,
     }
@@ -315,9 +317,9 @@ pub(crate) fn open_table_read<'a>(
             partition_id_and_ranges: read.partition_id_and_ranges,
             batch_cop: read.batch_cop,
             schema_version: read.schema_version,
-            connection_id: read.connection_id,
-            connection_alias: read.connection_alias,
         }),
+        connection_id: read.connection_id,
+        connection_alias: read.connection_alias,
         ..statement_scan_plan(statement, read.dag.into(), read.key_ranges)
     };
     scan_result(|| open_scan(client, plan))
@@ -356,8 +358,6 @@ struct TiFlashRequest {
     partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
     batch_cop: bool,
     schema_version: i64,
-    connection_id: u64,
-    connection_alias: String,
 }
 
 /// Everything needed to open one response on the query worker.
@@ -438,6 +438,10 @@ struct RemoteScanPlan<'a> {
     keys_read: crate::KeysReadBudget,
     /// The statement's consumer of per-response execution details.
     cop_response_sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    /// Go `RequestBuilder.SetConnIDAndConnAlias`, which every reader calls,
+    /// whatever its store.
+    connection_id: u64,
+    connection_alias: String,
     /// Set for a read of the `kv.TiFlash` store.
     tidb: Option<TiDbRequest>,
     tiflash: Option<TiFlashRequest>,
@@ -550,6 +554,7 @@ fn open_scan(
         tidb_config::config_tree::config::get_txn_scope_from_config(),
     ));
     builder.set_key_ranges(plan.key_ranges);
+    builder.set_connection(plan.connection_id, plan.connection_alias);
     if let Some(tidb) = plan.tidb {
         builder.set_store_type(tidb_kv::StoreType::TiDb);
         if let Some(server_id) = tidb.server_id {
@@ -562,7 +567,6 @@ fn open_scan(
             .set_store_type(tidb_kv::StoreType::TiFlash)
             .set_allow_batch_cop(tiflash.batch_cop)
             .set_schema_version(tiflash.schema_version)
-            .set_connection(tiflash.connection_id, tiflash.connection_alias)
             .set_partition_id_and_ranges(tiflash.partition_id_and_ranges);
     }
     builder

@@ -145,3 +145,149 @@ fn bare_count_star_over_covering_primary_answers() {
     assert_eq!(q(&mut tk, "SELECT COUNT(*) FROM t USE INDEX (PRIMARY)"), [["1"]]);
     assert_eq!(q(&mut tk, "SELECT 1 FROM t LIMIT 1"), [["1"]]);
 }
+
+/// Go `TestCoprocessorBatchByStore`: one range per task (`setRangesPerTask`)
+/// over split regions, batched by store at every `tidb_store_batch_size`, with
+/// and without paging, and again when every batched task falls back on a
+/// region error (`batchCopRegionError`).
+#[test]
+fn test_coprocessor_batch_by_store() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 871);
+    exec_all(&mut tk, &[
+        "drop table if exists t, t1",
+        "create table t(id int primary key, c1 int, c2 int, key i(c1))",
+        "create table t1(id int primary key, c1 int, c2 int, key i(c1)) partition by range(id) (
+    	partition p0 values less than(10000),
+    	partition p1 values less than (50000),
+    	partition p2 values less than (100000))",
+    ]);
+    for i in 0..10 {
+        exec_all(&mut tk, &[
+            &format!("insert into t values({}, {}, {})", i * 10000, i * 10000, i % 2),
+            &format!("insert into t1 values({}, {}, {})", i * 10000, i * 10000, i % 2),
+        ]);
+    }
+    assert_eq!(q(&mut tk, "split table t between (0) and (100000) regions 20"), [["20", "1"]]);
+    assert_eq!(q(&mut tk, "split table t1 between (0) and (100000) regions 20"), [["60", "1"]]);
+    let _ranges_per_task =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", "return(1)");
+    let ranges = [
+        "(c1 >= 0 and c1 < 5000)",
+        "(c1 >= 10000 and c1 < 15000)",
+        "(c1 >= 20000 and c1 < 25000)",
+        "(c1 >= 30000 and c1 < 35000)",
+        "(c1 >= 40000 and c1 < 45000)",
+        "(c1 >= 50000 and c1 < 55000)",
+        "(c1 >= 60000 and c1 < 65000)",
+        "(c1 >= 70000 and c1 < 75000)",
+        "(c1 >= 80000 and c1 < 85000)",
+        "(c1 >= 90000 and c1 < 95000)",
+    ];
+    let even_rows = [
+        ["0", "0", "0"],
+        ["20000", "20000", "0"],
+        ["40000", "40000", "0"],
+        ["60000", "60000", "0"],
+        ["80000", "80000", "0"],
+    ];
+    let odd_rows = [
+        ["10000", "10000", "1"],
+        ["30000", "30000", "1"],
+        ["50000", "50000", "1"],
+        ["70000", "70000", "1"],
+        ["90000", "90000", "1"],
+    ];
+    let mut reverse_odd_rows = odd_rows;
+    reverse_odd_rows.reverse();
+    let sorted = |mut rows: Vec<Vec<String>>| {
+        rows.sort();
+        rows
+    };
+    for table in ["t", "t1"] {
+        let base_sql =
+            format!("select * from {table} force index(i) where id < 100000 and ({})", ranges.join(" or "));
+        for paging in ["on", "off"] {
+            rows(&mut tk, &format!("set session tidb_enable_paging={paging}"));
+            for size in 0..10 {
+                rows(&mut tk, &format!("set session tidb_store_batch_size={size}"));
+                for region_error in [false, true] {
+                    // every batched task will get region error and fallback.
+                    let _region_error = region_error.then(|| {
+                        tidb_failpoint::enable_for_test(
+                            "github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError",
+                            "return",
+                        )
+                    });
+                    let context = format!("{table} paging={paging} size={size} region_error={region_error}");
+                    assert_eq!(sorted(q(&mut tk, &format!("{base_sql} and c2 = 0"))), even_rows, "{context}");
+                    assert_eq!(sorted(q(&mut tk, &format!("{base_sql} and c2 = 1"))), odd_rows, "{context}");
+                    assert_eq!(q(&mut tk, &format!("{base_sql} and c2 = 0 order by c1 asc")), even_rows, "{context}");
+                    assert_eq!(
+                        q(&mut tk, &format!("{base_sql} and c2 = 1 order by c1 desc")),
+                        reverse_odd_rows,
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Go `TestCoprocessorBlockIssues56916`: a read cooled down to one worker
+/// and no small-task workers (`issue56916`) still finishes.
+#[test]
+fn test_coprocessor_block_issues_56916() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 872);
+    let _issue56916 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/issue56916", "return");
+    exec_all(&mut tk, &[
+        "use test",
+        "drop table if exists t_cooldown",
+        "create table t_cooldown (id int auto_increment, k int, unique index(id));",
+        "insert into t_cooldown (k) values (1);",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "split table t_cooldown by (1),(2),(3),(4),(5),(6),(7),(8),(9),(10);",
+    ]);
+    let contains_one = |rows: Vec<Vec<String>>| rows.iter().flatten().any(|cell| cell.contains('1'));
+    assert!(contains_one(q(&mut tk, "select * from t_cooldown use index(id) where id > 0 and id < 10")));
+    assert!(contains_one(q(
+        &mut tk,
+        "select * from t_cooldown use index(id) where id between 1 and 10 or id between 124660 and 132790;"
+    )));
+}
+
+/// Go `handleTaskOnce`'s `onBeforeSendReqCtx` (as Go
+/// `TestIndexLookUpPushDownCopTask` hooks it): every coprocessor request
+/// reaches the hook before it is sent, carrying the session's alias.
+#[test]
+fn on_before_send_req_ctx_sees_every_coprocessor_request() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 873);
+    exec_all(&mut tk, &[
+        "create table t_before_send(id int primary key, a int, b int, index a(a))",
+        "insert into t_before_send values(1,10,100),(2,20,200),(3,30,300)",
+        "set @@tidb_session_alias='test_before_send_req_ctx'",
+    ]);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooked = Arc::clone(&seen);
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
+        move |req: &mut dyn std::any::Any| {
+            let req = req.downcast_mut::<tidb_proto::CoprocessorRequest>().expect("a coprocessor request");
+            if req.connection_alias == "test_before_send_req_ctx" {
+                hooked.lock().unwrap().push(req.tp);
+            }
+        },
+    );
+    assert_eq!(q(&mut tk, "select * from t_before_send use index(a) where a > 0 order by id"), [
+        ["1", "10", "100"],
+        ["2", "20", "200"],
+        ["3", "30", "300"],
+    ]);
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "no coprocessor request reached the hook");
+}

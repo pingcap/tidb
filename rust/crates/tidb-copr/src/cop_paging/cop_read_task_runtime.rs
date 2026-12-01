@@ -46,8 +46,6 @@ use tidb_kv::RequestType;
 use crate::response_channel::ResponseChannelEvent;
 use tidb_kv::StoreType;
 
-const MAX_RANGES_PER_TASK_BUILD: usize = 25_000;
-
 /// One immutable request attempt prepared before a transport owner exists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedCopReadTask {
@@ -377,8 +375,6 @@ pub enum CopReadTaskError {
     MaxKeysRead,
     /// No request ranges were supplied.
     MissingRanges,
-    /// The source guard rejects more than 25,000 ranges per task build.
-    TooManyRanges,
     /// Region or bucket topology is malformed, stale, outside, or incomplete.
     InvalidTopology,
     /// A response did not match a currently active attempt.
@@ -409,7 +405,6 @@ impl CopReadTaskError {
             Self::PartitionedRanges => "partitioned_ranges",
             Self::MaxKeysRead => "max_keys_read",
             Self::MissingRanges => "missing_ranges",
-            Self::TooManyRanges => "too_many_ranges",
             Self::InvalidTopology => "invalid_topology",
             Self::UnmatchedResponse => "unmatched_response",
             Self::DuplicateResponse => "duplicate_response",
@@ -1136,7 +1131,11 @@ impl CopReadTaskRuntime {
             let task = pending.remove(&batch.task_id).ok_or_else(|| {
                 CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
             })?;
-            if let Some(region_error) = &batch.region_error {
+            let region_error = batch.region_error.clone().or_else(|| {
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
+                    .map(|_| Box::default())
+            });
+            if let Some(region_error) = &region_error {
                 remains.push(BatchedRemain {
                     task,
                     cause: BatchedRemainCause::RegionError(format!("{region_error:?}")),
@@ -1442,15 +1441,6 @@ pub(super) fn validate_request(metadata: &KvRequestMetadata) -> Result<(), CopRe
         .ok_or(CopReadTaskError::MissingRanges)?;
     if ranges.is_partitioned() || ranges.partitions().len() != 1 {
         return Err(CopReadTaskError::PartitionedRanges);
-    }
-    let ranges = ranges
-        .partitions()
-        .first()
-        .ok_or(CopReadTaskError::MissingRanges)?;
-    // Go `buildCopTasks` over no ranges builds no task: the request reads
-    // nothing.
-    if ranges.len() > MAX_RANGES_PER_TASK_BUILD {
-        return Err(CopReadTaskError::TooManyRanges);
     }
     Ok(())
 }

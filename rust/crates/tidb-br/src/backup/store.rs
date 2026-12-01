@@ -291,13 +291,11 @@ fn do_send_backup(
 /// A response error a failpoint injects.
 fn inject_response_error(resp: &mut BackupResponse) {
     for name in [
-        "backup-timeout-error",
-        "backup-storage-error",
-        "tikv-rw-error",
+        "github.com/pingcap/tidb/br/pkg/backup/backup-timeout-error",
+        "github.com/pingcap/tidb/br/pkg/backup/backup-storage-error",
+        "github.com/pingcap/tidb/br/pkg/backup/tikv-rw-error",
     ] {
-        if let Some(v) =
-            tidb_failpoint::eval(&format!("github.com/pingcap/tidb/br/pkg/backup/{name}"))
-        {
+        if let Some(v) = tidb_failpoint::eval(name) {
             resp.error = Some(backup::Error {
                 msg: v.string(),
                 detail: None,

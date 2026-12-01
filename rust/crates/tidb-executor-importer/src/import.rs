@@ -1023,6 +1023,11 @@ fn estimate_format_size_expansion_ratio(
     if tp != tidb_lightning_mydump::SourceType::Parquet {
         return Ok(1.0);
     }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/skipEstimateCompressionForParquet")
+        .is_some_and(|value| value.as_bool() == Some(true))
+    {
+        return Ok(2.0);
+    }
     let (rows, row_size) = tidb_dumpformat_parquetfile::sample_statistics_from_parquet(ctx, file_path, store.clone())
         .map_err(plain)?;
     if row_size == 0.0 || rows == 0 {
@@ -1267,7 +1272,16 @@ impl LoadDataController {
             self.plan.check_non_csv_format_options()?;
         }
         self.plan.total_file_size = data_files.iter().map(|f| f.file_size).sum();
-        self.total_real_size = data_files.iter().map(|f| f.real_size).sum();
+        self.total_real_size = data_files
+            .iter()
+            .map(|f| {
+                let mut real_size = f.real_size;
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/importer/amplifyRealSize", |value| {
+                    real_size *= value.int();
+                });
+                real_size
+            })
+            .sum();
         self.data_files = data_files;
         Ok(())
     }

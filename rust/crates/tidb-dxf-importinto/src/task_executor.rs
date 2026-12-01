@@ -495,9 +495,11 @@ impl ImportStepExecutor {
 /// Go `importMinimalTaskExecutor.Run`'s `errorWhenSortChunk` failpoint
 /// before a chunk is encoded.
 fn sort_chunk_failpoint() -> Result<(), Error> {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/beforeSortChunk", |_| {});
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/errorWhenSortChunk").is_some() {
         return Err(plain("occur an error when sort chunk"));
     }
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforeSortChunk", &mut ());
     Ok(())
 }
 
@@ -1015,6 +1017,7 @@ impl table_import::AllocatorRebaser for StoreRebaser {
 impl PostProcessStepExecutor {
     /// Go `postProcess`.
     fn post_process(&self, ctx: &Context, meta: &PostProcessStepMeta) -> Result<(), Error> {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforePostProcess", &mut self.meta.job_id.clone());
         let plan = &self.meta.plan;
         let store = crate::import_store()?;
         let max_ids = meta
@@ -1061,6 +1064,7 @@ impl StepExecutor for PostProcessStepExecutor {
     /// Go `RunSubtask`.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> StepResult<()> {
         let meta: PostProcessStepMeta = proto::unmarshal(&subtask.meta).map_err(step_err)?;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/waitBeforePostProcess", |_| std::thread::sleep(std::time::Duration::from_secs(5)));
         self.post_process(ctx, &meta).map_err(step_err)
     }
 
