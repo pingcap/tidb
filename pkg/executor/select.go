@@ -187,17 +187,32 @@ func (*globalPanicOnExceed) GetPriority() int64 {
 	return memory.DefPanicPriority
 }
 
-// SelectLockExec locks the selected row handles before returning each chunk.
+// SelectLockExec represents a select lock executor.
+// It collects selected row keys during scan and locks them in a single doLockKeys
+// call at child EOF so statement-level pessimistic locking stays atomic.
 type SelectLockExec struct {
 	exec.BaseExecutor
 
 	Lock *ast.SelectLockInfo
+	keys []kv.Key
 
 	// The children may be a join of multiple tables, so we need a map.
 	tblID2Handle map[int64][]plannerutil.HandleCols
 
 	// Keyed by the first handle column's UniqueID to distinguish references in a self-join.
 	physIDColByHandle map[int64]*expression.Column
+}
+
+// Open implements the Executor Open interface.
+func (e *SelectLockExec) Open(ctx context.Context) error {
+	e.keys = e.keys[:0]
+	return e.BaseExecutor.Open(ctx)
+}
+
+// Close implements the Executor Close interface.
+func (e *SelectLockExec) Close() error {
+	e.keys = nil
+	return e.BaseExecutor.Close()
 }
 
 // Next implements the Executor Next interface.
@@ -212,48 +227,53 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		return nil
 	}
 
-	// An empty locking read must still mark the transaction as ineligible for automatic retry.
-	var keys []kv.Key
-	iter := chunk.NewIterator4Chunk(req)
-	for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-		for tblID, cols := range e.tblID2Handle {
-			for _, col := range cols {
-				nullHandle := false
-				for c := range col.IterColumns() {
-					if row.IsNull(c.Index) {
-						nullHandle = true
-						break
+	if req.NumRows() > 0 {
+		iter := chunk.NewIterator4Chunk(req)
+		for row := iter.Begin(); row != iter.End(); row = iter.Next() {
+			for tblID, cols := range e.tblID2Handle {
+				for _, col := range cols {
+					nullHandle := false
+					for c := range col.IterColumns() {
+						if row.IsNull(c.Index) {
+							nullHandle = true
+							break
+						}
 					}
-				}
-				if nullHandle {
-					// Unmatched side of an outer join has NULL handle columns;
-					// do not synthesize a lock key (for example IntHandle(0)).
-					continue
-				}
-				handle, err := col.BuildHandle(e.Ctx().GetSessionVars().StmtCtx, row)
-				if err != nil {
-					return err
-				}
-				physTblID := tblID
-				if pid := e.physIDColByHandle[col.GetCol(0).UniqueID]; pid != nil {
-					if row.IsNull(pid.Index) {
+					if nullHandle {
+						// Unmatched side of an outer join has NULL handle columns;
+						// do not synthesize a lock key (for example IntHandle(0)).
 						continue
 					}
-					physTblID = row.GetInt64(pid.Index)
-					if physTblID == 0 {
-						// select * from t1 left join t2 on t1.c = t2.c for update
-						// The join right side might be added NULL in left join
-						// In that case, physTblID is 0, so skip adding the lock.
-						//
-						// Note, we can't distinguish whether it's the left join case,
-						// or a bug that TiKV return without correct physical ID column.
-						continue
+					handle, err := col.BuildHandle(e.Ctx().GetSessionVars().StmtCtx, row)
+					if err != nil {
+						return err
 					}
+					physTblID := tblID
+					if pid := e.physIDColByHandle[col.GetCol(0).UniqueID]; pid != nil {
+						if row.IsNull(pid.Index) {
+							continue
+						}
+						physTblID = row.GetInt64(pid.Index)
+						if physTblID == 0 {
+							// select * from t1 left join t2 on t1.c = t2.c for update
+							// The join right side might be added NULL in left join
+							// In that case, physTblID is 0, so skip adding the lock.
+							//
+							// Note, we can't distinguish whether it's the left join case,
+							// or a bug that TiKV return without correct physical ID column.
+							continue
+						}
+					}
+					e.keys = append(e.keys, tablecodec.EncodeRowKeyWithHandle(physTblID, handle))
 				}
-				keys = append(keys, tablecodec.EncodeRowKeyWithHandle(physTblID, handle))
 			}
 		}
+		return nil
 	}
+
+	// An empty locking read must still mark the transaction as ineligible for automatic retry.
+	keys := e.keys
+	e.keys = nil
 	lockWaitTime := e.Ctx().GetSessionVars().LockWaitTimeout
 	switch e.Lock.LockType {
 	case ast.SelectLockForUpdateNoWait, ast.SelectLockForShareNoWait:

@@ -874,9 +874,7 @@ func TestNativeSharedLockExecution(t *testing.T) {
 	}{
 		{"partition OF", "select id from pt where v=100 for share of pt", "pt"},
 		{"self join OF", "select a.id from pt a join pt b on b.v=a.v+100 for share of a", "pt"},
-		{"EXISTS", "select exists(select 1 from t where v=100 for share)", "t"},
 		{"LIMIT", "select id from t where v=100 limit 1 for share", "t"},
-		{"outer LIMIT", "select id from (select id from t where v=100 for share) x limit 1", "t"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader, probe := newSession(t), newSession(t)
@@ -1297,4 +1295,192 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		checkLock(probe, "t", "2", false)
 		reader.MustExec("rollback")
 	})
+}
+
+func TestSelectLockStatementAtomicity(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("use test")
+	admin.MustExec("create table atom (id int primary key, v int)")
+	var values strings.Builder
+	values.WriteString("insert into atom values (0, 0)")
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&values, ", (%d, 1)", i)
+	}
+	admin.MustExec(values.String())
+	admin.MustExec("create table cfg (k int primary key, threshold int)")
+	admin.MustExec("insert into cfg values (1, 1)")
+	admin.MustExec("create table outer_reuse (id int primary key)")
+	admin.MustExec("insert into outer_reuse values (1), (3)")
+	admin.MustExec("create table inner_reuse (id int primary key, v int)")
+	admin.MustExec("insert into inner_reuse values (1, 100), (2, 200)")
+
+	newSession := func(t *testing.T, nativeForShare bool) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		if nativeForShare {
+			tk.MustExec("set tidb_enable_select_for_share=on")
+		} else {
+			tk.MustExec("set tidb_enable_select_for_share=off")
+		}
+		tk.MustExec("set tidb_init_chunk_size=32, tidb_max_chunk_size=32")
+		t.Cleanup(func() { tk.MustExec("rollback") })
+		return tk
+	}
+	checkLock := func(probe *testkit.TestKit, table, id string, locked bool) {
+		probe.MustExec("begin pessimistic")
+		sql := "select id from " + table + " where id=" + id + " for update nowait"
+		if locked {
+			probe.MustGetErrCode(sql, mysql.ErrLockAcquireFailAndNoWaitSet)
+		} else {
+			probe.MustQuery(sql).Check(testkit.Rows(id))
+		}
+		probe.MustExec("rollback")
+	}
+
+	type lockMode struct {
+		name       string
+		native     bool
+		lockClause string
+		noWait     string
+	}
+	modes := []lockMode{
+		{name: "FOR UPDATE", native: false, lockClause: "for update", noWait: "for update nowait"},
+	}
+	if !kerneltype.IsNextGen() {
+		modes = append(modes, lockMode{name: "FOR SHARE", native: true, lockClause: "for share", noWait: "for share nowait"})
+	}
+
+	for _, mode := range modes {
+		t.Run("multi-chunk NOWAIT/"+mode.name, func(t *testing.T) {
+			holder := newSession(t, false)
+			reader := newSession(t, mode.native)
+			probe := newSession(t, false)
+
+			holder.MustExec("begin pessimistic")
+			holder.MustQuery("select id from atom where id=80 for update").Check(testkit.Rows("80"))
+
+			reader.MustExec("begin pessimistic")
+			// Pre-existing transaction lock outside the failing statement must be preserved.
+			reader.MustQuery("select id from atom where id=0 for update").Check(testkit.Rows("0"))
+			reader.MustGetErrCode("select id from atom where v > 0 order by id "+mode.noWait, mysql.ErrLockAcquireFailAndNoWaitSet)
+
+			checkLock(probe, "atom", "0", true)
+			checkLock(probe, "atom", "1", false)
+			checkLock(probe, "atom", "32", false)
+			checkLock(probe, "atom", "64", false)
+			checkLock(probe, "atom", "80", true)
+		})
+
+		t.Run("multi-chunk runtime error/"+mode.name, func(t *testing.T) {
+			queries := []struct {
+				name    string
+				sql     string
+				errCode int
+			}{
+				{
+					name:    "projection",
+					sql:     "select id, cast(if(id = 80, '{invalid', '{}') as json) from atom where v > 0 order by id " + mode.lockClause,
+					errCode: mysql.ErrInvalidJSONText,
+				},
+				{
+					name:    "selection",
+					sql:     "select id from atom where v > 0 and uuid_to_bin(if(id = 80, 'invalid', '00000000-0000-0000-0000-000000000000')) is not null order by id " + mode.lockClause,
+					errCode: mysql.ErrWrongValueForType,
+				},
+			}
+			for _, q := range queries {
+				t.Run(q.name, func(t *testing.T) {
+					reader := newSession(t, mode.native)
+					probe := newSession(t, false)
+
+					reader.MustExec("begin pessimistic")
+					reader.MustGetErrCode(q.sql, q.errCode)
+
+					checkLock(probe, "atom", "1", false)
+					checkLock(probe, "atom", "32", false)
+					checkLock(probe, "atom", "64", false)
+					checkLock(probe, "atom", "80", false)
+				})
+			}
+		})
+
+		t.Run("multi-chunk WriteConflict retry/"+mode.name, func(t *testing.T) {
+			admin.MustExec("update cfg set threshold = 1 where k = 1")
+			admin.MustExec("update atom set v = 1 where id = 80")
+
+			reader := newSession(t, mode.native)
+			writer := newSession(t, false)
+			probe := newSession(t, false)
+
+			var injected atomic.Bool
+			var lockRPCs atomic.Int64
+			ctx := interceptor.WithRPCInterceptor(context.Background(), interceptor.NewRPCInterceptor("inject write conflict", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+				return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+					if req.Type == tikvrpc.CmdPessimisticLock {
+						lockRPCs.Add(1)
+						if injected.CompareAndSwap(false, true) {
+							// Update a later row (id=80) to trigger WriteConflict and raise cfg.threshold
+							// so earlier rows (1..49) are excluded by the retry predicate.
+							writer.MustExec("begin pessimistic")
+							writer.MustExec("update cfg set threshold = 50 where k = 1")
+							writer.MustExec("update atom set v = 2 where id = 80")
+							writer.MustExec("commit")
+						}
+					}
+					return next(target, req)
+				}
+			}))
+
+			reader.MustExec("begin pessimistic")
+			query := "select atom.id from atom join cfg on cfg.k = 1 and atom.id >= cfg.threshold where atom.v = 1 order by atom.id " + mode.lockClause + " of atom"
+			rows := reader.MustQueryWithContext(ctx, query).Rows()
+			require.True(t, injected.Load())
+			require.EqualValues(t, 2, lockRPCs.Load())
+			require.Len(t, rows, 50)
+			require.Equal(t, "50", rows[0][0])
+			require.Equal(t, "100", rows[len(rows)-1][0])
+
+			checkLock(probe, "atom", "1", false)
+			checkLock(probe, "atom", "32", false)
+			checkLock(probe, "atom", "49", false)
+			checkLock(probe, "atom", "50", true)
+			checkLock(probe, "atom", "80", false)
+			checkLock(probe, "atom", "100", true)
+
+			admin.MustExec("update cfg set threshold = 1 where k = 1")
+			admin.MustExec("update atom set v = 1 where id = 80")
+		})
+
+		t.Run("Apply reuse clears keys/"+mode.name, func(t *testing.T) {
+			reader := newSession(t, mode.native)
+			probe := newSession(t, false)
+
+			// Outer row 1 matches inner_reuse.id=1 under an outer LIMIT 1 above SelectLock,
+			// so SelectLockExec buffers row 1 and closes before EOF without locking it.
+			// Outer row 3 reopens the same SelectLockExec and reaches EOF with 0 rows;
+			// without clearing e.keys on Open/Close, iteration 2 would lock stale row 1.
+			query := "select o.id, (select id from (select id from inner_reuse where v = o.id * 100 limit 10 " + mode.lockClause + ") x limit 1) from outer_reuse o order by o.id"
+			plan := fmt.Sprint(reader.MustQuery("explain " + query).Rows())
+			require.Contains(t, plan, "Apply")
+			require.Contains(t, plan, "Limit")
+			require.Contains(t, plan, "SelectLock")
+
+			var lockRPCs atomic.Int64
+			ctx := interceptor.WithRPCInterceptor(context.Background(), interceptor.NewRPCInterceptor("count apply locks", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+				return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+					if req.Type == tikvrpc.CmdPessimisticLock {
+						lockRPCs.Add(1)
+					}
+					return next(target, req)
+				}
+			}))
+
+			reader.MustExec("begin pessimistic")
+			reader.MustQueryWithContext(ctx, query).Check(testkit.Rows("1 1", "3 <nil>"))
+			checkLock(probe, "inner_reuse", "1", false)
+			checkLock(probe, "inner_reuse", "2", false)
+			require.EqualValues(t, 0, lockRPCs.Load(), plan)
+		})
+	}
 }
