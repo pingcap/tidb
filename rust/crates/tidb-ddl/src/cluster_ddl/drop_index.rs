@@ -303,6 +303,9 @@ pub(super) fn on_drop_index(
         index_ids.push(removed.id);
         remove_index_and_hidden_columns(&mut info, &removed);
     }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
+        panic!("panic test in cancelling add index");
+    }
     let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::DONE,

@@ -107,6 +107,7 @@ mod db_integration_b103_source;
 mod db_integration_ddl_types_source;
 mod db_rename_b103_source;
 mod db_table_b103_source;
+mod ddl_column_type_change_test;
 mod ddl_fail_injection_source;
 mod ddl_integration_reorg_backfill_source;
 mod ddl_placement_policy_test;

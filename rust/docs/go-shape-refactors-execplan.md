@@ -771,6 +771,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - [x] R5-27 (2026-12-01) `pkg/ddl`: `beforeInitReorgMeta` (the hook may
   change the reorg meta the job carries; a session test sets concurrency
   1 and reads it back from the history job). Mutation-checked.
+- [x] R5-28 (2026-12-01) `pkg/ddl`: `mockExceedErrorLimit` in
+  `onDropIndex` (a panic at delete-reorg -> absent) and `onCreateTable`.
+  Go `TestDDLExitWhenCancelMeetPanic` ported (error count 4, `ddl:-1`,
+  Go's message; Go compares `err.Error()` with the "[ddl:-1]" prefix the
+  wire message lacks), plus a create-table test. Both mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
