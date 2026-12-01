@@ -4,6 +4,9 @@
 set tidb_cost_model_version=1;
 set @@tidb_opt_enable_alternative_logical_plans=ON;
 drop table if exists articles;
+# title and body take TiDB's default collation, utf8mb4_bin, under which words
+# compare case-sensitively, as MySQL compares them under a binary collation:
+# -tutorial does not exclude "Tutorial".
 create table articles (id int primary key, title varchar(200), body text);
 insert into articles values
   (1, 'MySQL Tutorial', 'This tutorial provides a basic MySQL tutorial'),
