@@ -241,15 +241,20 @@ func BuildAffinityGroupDefinitionsForTest(
 // groups (for example after deletion on drop/truncate or PD-side group loss).
 // Recovery rescues data that GC deletes soon, so a failure here does not cancel
 // it. The tables are recovered without some of their groups, and the job returns
-// a warning that names them, so the groups can be created again with ALTER TABLE
-// ... AFFINITY. It runs after the checks that can cancel the recovery step, and
+// a warning that names some of them, so the groups can be created again with
+// ALTER TABLE ... AFFINITY. It runs after the checks that can cancel the recovery step, and
 // creating groups is idempotent, so retrying the step is safe. If a retry is
 // cancelled after an earlier attempt created groups, the groups are kept: the
 // same table ID may be recovered by another job, whose groups they then are.
 // A later recovery or ALTER TABLE ... AFFINITY of the table takes them over.
 func createRecoveredTablesAffinityGroups(jobCtx *jobContext, job *model.Job, recoverInfos []*model.RecoverTableInfo) {
-	failedTables := make([]string, 0, len(recoverInfos))
-	var firstErr error
+	// The warning is stored in the job, whose size is limited, so it only counts
+	// the failed tables and names some of them. The log has all tables and errors.
+	const maxTablesInWarning = 5
+	var (
+		failedCount int
+		tableSample []string
+	)
 	for _, recoverInfo := range recoverInfos {
 		if jobCtx.stepCtx != nil && jobCtx.stepCtx.Err() != nil {
 			return
@@ -270,13 +275,14 @@ func createRecoveredTablesAffinityGroups(jobCtx *jobContext, job *model.Job, rec
 			continue
 		}
 		logutil.DDLLogger().Error("failed to create affinity groups of a recovered table",
-			zap.Int64("jobID", job.ID), zap.Int64("tableID", recoverInfo.TableInfo.ID), zap.Error(err))
-		failedTables = append(failedTables, recoverInfo.TableInfo.Name.O)
-		if firstErr == nil {
-			firstErr = err
+			zap.Int64("jobID", job.ID), zap.Int64("tableID", recoverInfo.TableInfo.ID),
+			zap.String("tableName", recoverInfo.TableInfo.Name.O), zap.Error(err))
+		failedCount++
+		if len(tableSample) < maxTablesInWarning {
+			tableSample = append(tableSample, recoverInfo.TableInfo.Name.O)
 		}
 	}
-	if len(failedTables) == 0 {
+	if failedCount == 0 {
 		// Drop the warning of an earlier attempt of this step.
 		id := dbterror.ClassDDL.Synthesize(terror.CodeUnknown, "").ID()
 		job.Mu.Lock()
@@ -288,8 +294,8 @@ func createRecoveredTablesAffinityGroups(jobCtx *jobContext, job *model.Job, rec
 		return
 	}
 	warn := dbterror.ClassDDL.Synthesize(terror.CodeUnknown, fmt.Sprintf(
-		"failed to create affinity groups for recovered tables %s in job %d, run ALTER TABLE ... AFFINITY to create them again: %v",
-		strings.Join(failedTables, ", "), job.ID, firstErr))
+		"failed to create affinity groups for %d recovered table(s) in job %d, including %s; run ALTER TABLE ... AFFINITY to create them again, and see the TiDB log for all tables and errors",
+		failedCount, job.ID, strings.Join(tableSample, ", ")))
 	job.Mu.Lock()
 	if job.ReorgMeta == nil {
 		job.ReorgMeta = &model.DDLReorgMeta{}

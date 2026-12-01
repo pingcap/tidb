@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1839,7 +1840,7 @@ func TestAffinityRecoverWhenGroupCreationFails(t *testing.T) {
 	})
 	// The recovery is not cancelled; it warns about the table without groups.
 	tk.MustExec("flashback database rec")
-	tk.MustQuery("show warnings").CheckContain("failed to create affinity groups for recovered tables b")
+	tk.MustQuery("show warnings").CheckContain("failed to create affinity groups for 1 recovered table(s)")
 	tk.MustQuery("select * from rec.a order by x").Check(testkit.Rows("1", "2"))
 	tk.MustQuery("select * from rec.b").Check(testkit.Rows("3"))
 	checkAffinityGroupsInPD(t, dom, "rec", "a", true)
@@ -1849,6 +1850,45 @@ func TestAffinityRecoverWhenGroupCreationFails(t *testing.T) {
 	testfailpoint.Disable(t, fp)
 	tk.MustExec("alter table rec.b affinity = 'table'")
 	checkAffinityGroupsInPD(t, dom, "rec", "b", true)
+}
+
+func TestAffinityRecoverWarningIsBounded(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
+	defer resetGC()
+	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
+	require.NoError(t, gcutil.EnableGC(tk.Session()))
+
+	const tableCount = 8
+	tk.MustExec("create database rec")
+	for i := range tableCount {
+		tk.MustExec(fmt.Sprintf("create table rec.t%d(x int) affinity = 'table'", i))
+	}
+	tk.MustExec("drop database rec")
+
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeCreateRecoveredTableAffinityGroups",
+		func(_ *model.TableInfo, err *error) {
+			*err = errors.New(strings.Repeat("x", 64<<10))
+		})
+	// The PD error alone exceeds the entry size limit, so it must not be stored in the job.
+	origLimit := kv.TxnEntrySizeLimit.Load()
+	kv.TxnEntrySizeLimit.Store(64 << 10)
+	t.Cleanup(func() { kv.TxnEntrySizeLimit.Store(origLimit) })
+	tk.MustExec("flashback database rec")
+
+	warnings := tk.MustQuery("show warnings").Rows()
+	require.Len(t, warnings, 1)
+	msg := warnings[0][2].(string)
+	require.Contains(t, msg, fmt.Sprintf("failed to create affinity groups for %d recovered table(s)", tableCount))
+	named := 0
+	for i := range tableCount {
+		require.True(t, dom.InfoSchema().TableExists(ast.NewCIStr("rec"), ast.NewCIStr(fmt.Sprintf("t%d", i))))
+		if strings.Contains(msg, fmt.Sprintf("t%d", i)) {
+			named++
+		}
+	}
+	require.Equal(t, 5, named)
 }
 
 func TestAffinityRecoverRetriesGroupCreation(t *testing.T) {
