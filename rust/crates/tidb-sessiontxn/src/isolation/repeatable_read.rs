@@ -72,15 +72,12 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         Ok(())
     }
 
-    // Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`.
     fn on_pessimistic_stmt_end(
         &mut self,
         _cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), SqlQueryError> {
-        self.txn
-            .finish_pessimistic_statement(is_successful)
-            .map_err(SqlQueryError::unknown)
+        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
     }
 
     fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
@@ -153,6 +150,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     // retry fetches a fresh one when it next reads (here, the deferred
     // snapshot's first read).
     fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+        super::on_stmt_retry(&*self.txn);
         self.retry_ts = self.latest_for_update_ts;
         self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
         self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)

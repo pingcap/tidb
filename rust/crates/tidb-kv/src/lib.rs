@@ -24,6 +24,7 @@ use tidb_jemalloc as _;
 
 mod assertion;
 // Go `pkg/kv` modules folded in from tidb-kv (ExecPlan B2).
+pub mod pessimistic_lock_cache;
 pub mod tikv_region_store;
 pub mod lock_waits;
 pub mod tiflash_system_table;

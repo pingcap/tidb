@@ -84,15 +84,12 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         Ok(())
     }
 
-    // Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`.
     fn on_pessimistic_stmt_end(
         &mut self,
         _cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), SqlQueryError> {
-        self.txn
-            .finish_pessimistic_statement(is_successful)
-            .map_err(SqlQueryError::unknown)
+        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
     }
 
     fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
@@ -154,6 +151,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     // one a lock error's `updateForUpdateTS` fetched when there is one, and
     // fair locking retries.
     fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+        super::on_stmt_retry(&*self.txn);
         if self.latest_for_update_ts.is_none() {
             super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
         }

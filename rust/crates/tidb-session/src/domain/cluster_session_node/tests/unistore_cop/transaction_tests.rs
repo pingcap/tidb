@@ -2670,6 +2670,69 @@ fn pessimistic_lock_requests_carry_the_statement_sql_digest() {
     session.node_conn().control_transaction("ROLLBACK").expect("rollback");
 }
 
+/// Go `TxnCtx`'s pessimistic lock cache across statements: a successful
+/// statement's locked values join the transaction's cache
+/// (`OnPessimisticStmtEnd` -> `FlushStmtPessimisticLockCache`), so a later
+/// locking point read of the same row answers from it with no read request
+/// (`PointGetExecutor.get`); a failed statement's values go
+/// (`CurrentStmtPessimisticLockCache = nil`), so the next one reads the row.
+#[test]
+fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1331)).expect("session opens");
+    rows(&mut session, "CREATE TABLE test.lockcache (id int primary key, v int)");
+    rows(&mut session, "INSERT INTO test.lockcache VALUES (1, 10), (2, 20)");
+    let table_id: i64 = displayed(rows(
+        &mut session,
+        "SELECT TIDB_TABLE_ID FROM information_schema.tables \
+         WHERE table_schema = 'test' AND table_name = 'lockcache'",
+    ))[0][0]
+        .parse()
+        .expect("table id");
+    fn is_row_of(table_id: i64, key: &[u8]) -> bool {
+        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key)).is_ok_and(|(table, _)| table == table_id)
+    }
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        use tikv_client::proto::kvrpcpb;
+        let any = request.as_any();
+        let read = if let Some(get) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            get.keys.iter().any(|key| is_row_of(table_id, key))
+        } else if let Some(get) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+            is_row_of(table_id, &get.key)
+        } else {
+            false
+        };
+        if read {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    let mut reads_of = |session: &mut Session, sql: &str| {
+        reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        let result = displayed(rows(session, sql));
+        (result, reads.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE");
+    assert_eq!(
+        reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE"),
+        (vec![vec!["1".to_owned(), "10".to_owned()]], 0),
+        "a successful statement's locked value answers the next one"
+    );
+    // Locks row 2 with its value, then fails on the duplicate key.
+    let error = session
+        .node_conn()
+        .execute_write("UPDATE test.lockcache SET id = 1 WHERE id = 2")
+        .expect_err("a duplicate key");
+    assert_eq!(error.code, 1062, "{error:?}");
+    let (result, read) = reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 2 FOR UPDATE");
+    assert_eq!(result, vec![vec!["2".to_owned(), "20".to_owned()]]);
+    assert!(read > 0, "a failed statement's locked value is not cached");
+    stack.rpc.set_send_hook(None);
+    session.node_conn().control_transaction("ROLLBACK").expect("rollback");
+}
+
 /// Go SelectLockExec locks the rows the range produces, including a LIMIT
 /// winner. A contender must replay the range after that winner is deleted.
 #[test]

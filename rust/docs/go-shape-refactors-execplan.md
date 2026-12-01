@@ -172,6 +172,21 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `InShareMode` (unistore has no shared locks; realtikv), `LockExpired`,
   the wait start kept across retries; `Killed` is also reached through
   `KVVars.Killed`, as in Go.
+- [x] R2b-5 step 2a (2026-12-01): Go `TxnCtx`'s pessimistic lock cache
+  (`pessimisticLockCache` / `CurrentStmtPessimisticLockCache`) is
+  `tidb_kv::pessimistic_lock_cache::PessimisticLockCache`, one per
+  transaction, shared with its statement snapshots, which read it where
+  Go's `BufferBatchGetter` reads `PessimisticLockCacheGetter` (after the
+  MemBuffer, only `if e.lock`) and fill it from a locking point read's
+  returned values (`IterateValuesNotLocked`); the providers own its
+  lifecycle as Go's base providers do (`OnPessimisticStmtEnd` flushes or
+  clears, `OnStmtRetry` clears). `SessionTransactionState::Pessimistic`
+  no longer carries `lock_values`. Held: the cache is filled by the lock
+  call that asked for values rather than by the executor after it (only
+  Go's PointGet / BatchPointGet ask, so the two coincide). Test: a
+  successful statement's value answers the next locking read with no read
+  RPC; a failed statement's does not. The retry clear has no observable
+  beyond one read RPC (mutant survives).
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710

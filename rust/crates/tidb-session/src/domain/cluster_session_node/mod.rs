@@ -482,7 +482,12 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `TransactionContext.GetKeyInPessimisticLockCache`.
     pub fn get_key_in_pessimistic_lock_cache(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.node.txn.explicit().and_then(|txn| txn.get_key_in_pessimistic_lock_cache(key))
+        self.node
+            .txn
+            .explicit()
+            .and_then(|txn| txn.pessimistic_lock_cache())
+            .and_then(|cache| cache.get_key_in_pessimistic_lock_cache(key))
+            .flatten()
     }
 
     /// The same session and store half for a shorter borrow, as a step that

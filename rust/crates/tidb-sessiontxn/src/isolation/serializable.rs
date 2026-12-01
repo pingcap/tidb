@@ -51,15 +51,17 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
         Ok(())
     }
 
-    // Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`.
     fn on_pessimistic_stmt_end(
         &mut self,
         _cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), SqlQueryError> {
-        self.txn
-            .finish_pessimistic_statement(is_successful)
-            .map_err(SqlQueryError::unknown)
+        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
+    }
+
+    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
+        super::on_stmt_retry(&*self.txn);
+        Ok(())
     }
 
     // Go `getStmtReadTSFunc = getStmtForUpdateTSFunc = getTxnStartTS`.

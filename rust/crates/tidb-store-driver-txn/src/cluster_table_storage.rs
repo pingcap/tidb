@@ -55,7 +55,6 @@
 //! [`ClusterSnapshot`]: tidb_kv::cluster_storage::ClusterSnapshot
 //! [`MutationBuffer`]: crate::cluster_storage::MutationBuffer
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -188,7 +187,7 @@ pub fn stage_mutations(
 /// the session layer can do.
 fn acquire_statement_locks<S: StoreClient>(
     transaction: &mut TikvTxn<S>,
-    lock_values: &mut PessimisticLockCache,
+    lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
     keys: &[Vec<u8>],
     duplicate_hints: &TableInfoCache,
@@ -206,7 +205,11 @@ fn acquire_statement_locks<S: StoreClient>(
             if let Some(detail) = &acquired.lock_keys_detail {
                 accumulate_lock_keys_detail(detail);
             }
-            lock_values.current.extend(acquired.values);
+            // Go `PointGetExecutor.lockKeyBase` / `BatchPointGetExec`:
+            // `IterateValuesNotLocked` -> `TxnCtx.SetPessimisticLockCache`.
+            for (key, value) in acquired.values {
+                lock_cache.set_pessimistic_lock_cache(key, value);
+            }
             LockKeysOutcome::Locked {
                 for_update_ts: acquired.for_update_ts,
             }
@@ -218,10 +221,7 @@ fn acquire_statement_locks<S: StoreClient>(
             // lock-wait errors fail it only (StmtRollback).
             let sql_error = lock_error_to_sql_error(error);
             match lock_error_action(error) {
-                LockErrorAction::RetryStatement => {
-                    lock_values.current.clear();
-                    LockKeysOutcome::RetryStatement { lock_error: sql_error }
-                }
+                LockErrorAction::RetryStatement => LockKeysOutcome::RetryStatement { lock_error: sql_error },
                 LockErrorAction::StatementError => LockKeysOutcome::StatementError(sql_error),
             }
         }
@@ -647,6 +647,9 @@ where
     /// shared with every handle of this transaction and taken by the
     /// statement owner when the statement fails.
     statement_lock_failure: StatementLockFailureSlot,
+    /// Go `TxnCtx`'s pessimistic lock cache, shared with the statement
+    /// snapshots that read and fill it.
+    pessimistic_lock_cache: Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>,
     /// The executor buffer bound to this transaction, whose duplicate hints
     /// name a key a statement lock finds already present (Go builds the 1062
     /// text from the key and schema: `ExtractKeyExistsErrFromHandle`).
@@ -659,26 +662,12 @@ where
 /// keep the current one (`optimizeForNotFetchingLatestTS`).
 pub type ForUpdateTsSource = Arc<dyn Fn() -> Result<Option<u64>, String> + Send + Sync>;
 
-/// Go TxnCtx's transaction cache and CurrentStmtPessimisticLockCache.
-#[derive(Default)]
-struct PessimisticLockCache {
-    previous: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    current: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-}
-impl PessimisticLockCache {
-    fn get(&self, key: &[u8]) -> Option<&Option<Vec<u8>>> {
-        self.current.get(key).or_else(|| self.previous.get(key))
-    }
-}
-
 enum SessionTransactionState<S: StoreClient> {
     Optimistic(TikvTxn<S>),
     /// A transaction in pessimistic mode (Go's `onTxnActiveFunc` sets
-    /// `kv.Pessimistic` when the transaction activates), with the values its
-    /// statement locks returned.
+    /// `kv.Pessimistic` when the transaction activates).
     Pessimistic {
         transaction: TikvTxn<S>,
-        lock_values: PessimisticLockCache,
     },
     Finished,
 }
@@ -714,22 +703,18 @@ fn lock_pessimistic<S: StoreClient>(
     state: &mut SessionTransactionState<S>,
     fair_locking: bool,
     timeout: Duration,
+    lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
     keys: &[Vec<u8>],
     duplicate_hints: &TableInfoCache,
 ) -> Option<LockKeysOutcome> {
     arm_fair_locking(state, fair_locking);
-    let SessionTransactionState::Pessimistic {
-        transaction,
-        lock_values,
-        ..
-    } = state
-    else {
+    let SessionTransactionState::Pessimistic { transaction } = state else {
         return None;
     };
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
     let lock_started = Instant::now();
-    let outcome = acquire_statement_locks(transaction, lock_values, lock_ctx, keys, duplicate_hints, &call);
+    let outcome = acquire_statement_locks(transaction, lock_cache, lock_ctx, keys, duplicate_hints, &call);
     if matches!(outcome, LockKeysOutcome::TransactionError(_)) {
         let _ = finish_session_transaction(state);
     } else {
@@ -761,13 +746,10 @@ impl<S: StoreClient> fmt::Debug for SessionTransaction<S> {
 }
 
 impl<S: StoreClient> SessionTransaction<S> {
-    /// Go `TransactionContext.GetKeyInPessimisticLockCache`.
-    pub fn get_key_in_pessimistic_lock_cache(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*state {
-            SessionTransactionState::Pessimistic { lock_values, .. } => lock_values.get(key).cloned().flatten(),
-            _ => None,
-        }
+    /// Go `TxnCtx`'s pessimistic lock cache of this transaction.
+    #[must_use]
+    pub fn pessimistic_lock_cache(&self) -> &Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache> {
+        &self.pessimistic_lock_cache
     }
 
     /// Bind executor staging to the client's own transaction buffer.
@@ -888,6 +870,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         })
     }
@@ -936,6 +919,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         }
     }
@@ -962,6 +946,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         })
     }
@@ -982,7 +967,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             statement_count: std::cell::Cell::new(0),
             state: Arc::new(Mutex::new(SessionTransactionState::Pessimistic {
                 transaction,
-                lock_values: PessimisticLockCache::default(),
             })),
             start_ts,
             timeout,
@@ -991,6 +975,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         })
     }
@@ -1015,7 +1000,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             statement_count: std::cell::Cell::new(0),
             state: Arc::new(Mutex::new(SessionTransactionState::Pessimistic {
                 transaction,
-                lock_values: PessimisticLockCache::default(),
             })),
             start_ts,
             timeout,
@@ -1024,6 +1008,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         })
     }
@@ -1132,6 +1117,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             &mut state,
             self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
+            &self.pessimistic_lock_cache,
             lock_ctx,
             &keys,
             &duplicate_hints,
@@ -1158,20 +1144,10 @@ impl<S: StoreClient> SessionTransaction<S> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let SessionTransactionState::Pessimistic {
-            transaction,
-            lock_values,
-            ..
-        } = &mut *state
-        {
+        if let SessionTransactionState::Pessimistic { transaction } = &mut *state {
             transaction
                 .finish_statement(successful)
                 .map_err(|e| StorageError::Backend(e.to_string()))?;
-            if successful {
-                lock_values.previous.append(&mut lock_values.current);
-            } else {
-                lock_values.current.clear();
-            }
         }
         Ok(())
     }
@@ -1231,6 +1207,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             locking: std::sync::atomic::AtomicBool::new(locking),
             fair_locking: Arc::clone(&self.fair_locking),
             statement_lock_failure: Arc::clone(&self.statement_lock_failure),
+            pessimistic_lock_cache: Arc::clone(&self.pessimistic_lock_cache),
             bound_buffer: Arc::clone(&self.bound_buffer),
         }
     }
@@ -1553,6 +1530,9 @@ struct SessionSnapshot<S: StoreClient> {
     fair_locking: Arc<std::sync::atomic::AtomicBool>,
     /// See [`SessionTransaction::take_statement_lock_failure`].
     statement_lock_failure: StatementLockFailureSlot,
+    /// Go `TxnCtx`'s pessimistic lock cache, shared with the statement
+    /// snapshots that read and fill it.
+    pessimistic_lock_cache: Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>,
     /// See `SessionTransaction::bound_buffer`.
     bound_buffer: Arc<Mutex<Option<MutationBuffer>>>,
 }
@@ -1621,17 +1601,16 @@ impl<S: StoreClient> SessionSnapshot<S> {
                 snapshot: transaction.snapshot_at(read_ts, call).map_err(classify)?,
                 lock_values: None,
             }),
-            SessionTransactionState::Pessimistic {
-                transaction,
-                lock_values,
-                ..
-            } => Ok(StatementReader {
+            SessionTransactionState::Pessimistic { transaction } => Ok(StatementReader {
                 snapshot: transaction.snapshot_at(read_ts, call).map_err(classify)?,
+                // Go `GetKeyInPessimisticLockCache`, only `if e.lock`.
                 lock_values: locking.then(|| {
                     cached
                         .iter()
                         .filter_map(|key| {
-                            lock_values.get(*key).map(|value| (key.to_vec(), value.clone()))
+                            self.pessimistic_lock_cache
+                                .get_key_in_pessimistic_lock_cache(key)
+                                .map(|value| (key.to_vec(), value))
                         })
                         .collect()
                 }),
@@ -1925,6 +1904,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             &mut state,
             self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
+            &self.pessimistic_lock_cache,
             lock_ctx,
             &keys,
             &hints,
@@ -2012,6 +1992,7 @@ fn storage_sql_error(error: StorageError) -> LockSqlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     // Go `tikvTxn.Commit`'s error (`extractKeyErr`) through the session's
     // `handleAssertionFailure` and `ToSQLError`.
@@ -2104,6 +2085,7 @@ mod tests {
             locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         };
         assert_eq!(ClusterSnapshot::start_ts(&snapshot), 10);
@@ -2235,6 +2217,7 @@ mod tests {
             locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         };
         assert_eq!(
@@ -2255,6 +2238,7 @@ mod tests {
             locking: std::sync::atomic::AtomicBool::new(false),
             fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             statement_lock_failure: Arc::default(),
+            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Arc::default(),
         };
         assert_eq!(

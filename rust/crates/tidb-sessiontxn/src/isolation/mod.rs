@@ -55,6 +55,33 @@ pub(crate) fn for_update_ts_source(
     })
 }
 
+/// Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`: the
+/// statement's fair-locking scope ends (done when it succeeded, cancelled
+/// when it failed), then its pessimistic lock cache joins the transaction's
+/// (`FlushStmtPessimisticLockCache`) or goes.
+pub(crate) fn on_pessimistic_stmt_end(
+    txn: &dyn OpenClusterTransaction,
+    is_successful: bool,
+) -> Result<(), SqlQueryError> {
+    txn.finish_pessimistic_statement(is_successful).map_err(SqlQueryError::unknown)?;
+    if let Some(cache) = txn.pessimistic_lock_cache() {
+        if is_successful {
+            cache.flush_stmt_pessimistic_lock_cache();
+        } else {
+            cache.clear_current_stmt_pessimistic_lock_cache();
+        }
+    }
+    Ok(())
+}
+
+/// Go `baseTxnContextProvider.OnStmtRetry`: the retried statement's lock
+/// cache goes (`TxnCtx.CurrentStmtPessimisticLockCache = nil`).
+pub(crate) fn on_stmt_retry(txn: &dyn OpenClusterTransaction) {
+    if let Some(cache) = txn.pessimistic_lock_cache() {
+        cache.clear_current_stmt_pessimistic_lock_cache();
+    }
+}
+
 /// Go `baseTxnContextProvider.getTxnStartTS`: activates the transaction.
 pub(crate) fn txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, SqlQueryError> {
     txn.activate().map_err(SqlQueryError::unknown)?;
