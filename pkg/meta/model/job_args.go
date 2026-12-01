@@ -2069,6 +2069,30 @@ func GetAlterTableAffinityArgs(job *Job) (*AlterTableAffinityArgs, error) {
 	return getOrDecodeArgs[*AlterTableAffinityArgs](&AlterTableAffinityArgs{}, job)
 }
 
+// AlterTableAffinityPolicyArgs is the argument for ActionAlterTableAffinityPolicy.
+type AlterTableAffinityPolicyArgs struct {
+	// Policy is the balance policy to set, auto or fixed.
+	Policy string `json:"policy"`
+	// PartitionNames names the partitions whose affinity groups take the policy.
+	// It is empty for all the groups of the table. The names are resolved to
+	// partition IDs when the job runs, after the jobs queued before it, such as
+	// a TRUNCATE PARTITION that gives a partition a new ID.
+	PartitionNames []ast.CIStr `json:"partition_names,omitempty"`
+}
+
+func (a *AlterTableAffinityPolicyArgs) getArgsV1(*Job) []any {
+	return []any{a}
+}
+
+func (a *AlterTableAffinityPolicyArgs) decodeV1(job *Job) error {
+	return errors.Trace(job.decodeArgs(a))
+}
+
+// GetAlterTableAffinityPolicyArgs gets the args for ActionAlterTableAffinityPolicy.
+func GetAlterTableAffinityPolicyArgs(job *Job) (*AlterTableAffinityPolicyArgs, error) {
+	return getOrDecodeArgs[*AlterTableAffinityPolicyArgs](&AlterTableAffinityPolicyArgs{}, job)
+}
+
 // AlterTableSetRegionSplitPolicyArgs is the arguments for ActionAlterTableSetRegionSplitPolicy
 type AlterTableSetRegionSplitPolicyArgs struct {
 	// IndexName is the index name, empty string means table policy.

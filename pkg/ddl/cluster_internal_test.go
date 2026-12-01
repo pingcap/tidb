@@ -81,3 +81,11 @@ func TestFlashbackChecksEveryTargetOfRenameTables(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestFlashbackSupportedAffinityActions(t *testing.T) {
+	for _, action := range []model.ActionType{model.ActionAlterTableAffinity, model.ActionAlterTableAffinityPolicy} {
+		t.Run(action.String(), func(t *testing.T) {
+			require.True(t, isFlashbackSupportedDDLAction(action))
+		})
+	}
+}

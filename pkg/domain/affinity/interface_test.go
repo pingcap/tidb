@@ -109,3 +109,27 @@ func TestAffinityRetryCancelledContext(t *testing.T) {
 		}
 	}
 }
+
+func (m *retryAffinityManager) CreateReplacementAffinityGroupsIfNotExists(ctx context.Context, _ map[string][]pdhttp.AffinityGroupKeyRange, _ map[string]string) error {
+	return m.operation(ctx)
+}
+
+func TestAffinityReplacementRetry(t *testing.T) {
+	groups := map[string][]pdhttp.AffinityGroupKeyRange{"g2": {}}
+	calls := 0
+	manager = &retryAffinityManager{operation: func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return pdStatusErr(http.StatusServiceUnavailable)
+		}
+		return nil
+	}}
+	t.Cleanup(func() { InitManager(nil) })
+	require.NoError(t, CreateReplacementGroupsIfNotExists(context.Background(), groups, map[string]string{"g2": "g1"}))
+	require.Equal(t, 2, calls)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls = 0
+	require.ErrorIs(t, CreateReplacementGroupsIfNotExists(ctx, groups, nil), context.Canceled)
+	require.Zero(t, calls)
+}

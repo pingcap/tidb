@@ -69,9 +69,10 @@ type truncateAffinityPDClient struct {
 	createCalls       atomic.Int64
 	createFailures    atomic.Int64
 	notFoundCreates   atomic.Int64
-	legacyPD          atomic.Bool
-	attemptedGroups   sync.Map
 	deleteCalls       atomic.Int64
+	failPolicy        atomic.Bool
+	policyChunkSize   atomic.Int64 // Commit this many groups before injecting a policy failure.
+	policyCalls       atomic.Int64
 	nilDeleteContext  atomic.Bool
 	deleteHasDeadline atomic.Bool
 	afterCreate       func(context.Context) error
@@ -140,17 +141,6 @@ func (c *truncateAffinityPDClient) CreateAffinityGroups(ctx context.Context, gro
 	}
 	if c.partialCreateLimit.Load() > 0 && c.partialCreateSkip.Add(-1) < 0 {
 		return c.createPartially(ctx, groups, int(c.partialCreateLimit.Swap(0)))
-	}
-	if c.legacyPD.Load() {
-		conflict := false
-		for id := range groups {
-			c.attemptedGroups.Store(id, struct{}{})
-			_, exists := c.labelRules.Load(id)
-			conflict = conflict || exists
-		}
-		if conflict {
-			return nil, fmt.Errorf("request pd http api failed with status: '409 Conflict', body: 'affinity group already exists'")
-		}
 	}
 	if err := c.manager.CreateAffinityGroupsIfNotExists(ctx, groups); err != nil {
 		return nil, err
@@ -232,6 +222,22 @@ func (c *truncateAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context
 }
 
 func (c *truncateAffinityPDClient) GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
+	return c.manager.GetAffinityGroups(ctx, ids)
+}
+
+func (c *truncateAffinityPDClient) UpdateAffinityGroupPolicies(ctx context.Context, ids []string, policy string) (map[string]*pdhttp.AffinityGroupState, error) {
+	c.policyCalls.Add(1)
+	if c.failPolicy.Load() {
+		if chunkSize := int(c.policyChunkSize.Load()); chunkSize > 0 && len(ids) > chunkSize {
+			if err := c.manager.UpdateAffinityGroupPolicies(ctx, ids[:chunkSize], policy); err != nil {
+				return nil, err
+			}
+		}
+		return nil, fmt.Errorf("request pd http api failed with status: '500 Internal Server Error', body: 'injected policy failure'")
+	}
+	if err := c.manager.UpdateAffinityGroupPolicies(ctx, ids, policy); err != nil {
+		return nil, err
+	}
 	return c.manager.GetAffinityGroups(ctx, ids)
 }
 
@@ -577,17 +583,15 @@ func TestAffinityTruncatePartitionWithStaleIDs(t *testing.T) {
 			db, ok := s.dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
 			require.True(t, ok)
 			job, args := buildTruncatePartitionJob(db, before, oldIDs, nil)
-			s.cli.legacyPD.Store(true)
 			beforeCalls := s.cli.createCalls.Load()
 			s.tk.MustExec("alter table p truncate partition p0")
 			afterFirst := s.persisted(t, before.ID)
 			firstID := afterFirst.Partition.Definitions[0].ID
 			require.NotEqual(t, oldIDs[0], firstID)
-			_, attempted := s.cli.attemptedGroups.Load(ddl.GetPartitionAffinityGroupID(s.store.GetCodec(), before.ID, firstID))
-			require.True(t, attempted)
-			_, attempted = s.cli.attemptedGroups.Load(ddl.GetPartitionAffinityGroupID(s.store.GetCodec(), before.ID, before.Partition.Definitions[1].ID))
-			require.True(t, attempted, "preparation includes untouched groups so missing groups can be backfilled")
-			require.Equal(t, int64(2), s.cli.createCalls.Load()-beforeCalls, "preparation retries with the replacement only after a batch conflict")
+			require.Contains(t, s.cli.lastCreatedGroups.Load(), ddl.GetPartitionAffinityGroupID(s.store.GetCodec(), before.ID, firstID))
+			require.Contains(t, s.cli.lastCreatedGroups.Load(), ddl.GetPartitionAffinityGroupID(s.store.GetCodec(), before.ID, before.Partition.Definitions[1].ID),
+				"preparation includes untouched groups so missing groups can be backfilled")
+			require.EqualValues(t, 1, s.cli.createCalls.Load()-beforeCalls, "preparation sends one idempotent request")
 			s.tk.MustExec("insert into p values (2,2)")
 
 			var writeOnlyTable atomic.Pointer[model.TableInfo]
@@ -608,7 +612,7 @@ func TestAffinityTruncatePartitionWithStaleIDs(t *testing.T) {
 			exec := s.dom.DDLExecutor().(ddl.ExecutorForTest)
 			beforeCalls = s.cli.createCalls.Load()
 			require.NoError(t, exec.DoDDLJobWrapper(se, ddl.NewJobWrapperWithArgs(job, args, false)))
-			require.Equal(t, int64(len(oldIDs)), s.cli.createCalls.Load()-beforeCalls, "after the preparation batch conflicts, only missing groups need another POST")
+			require.EqualValues(t, 1, s.cli.createCalls.Load()-beforeCalls, "the queued job sends one idempotent request")
 			require.Eventually(t, func() bool { return len(events) == 2 }, 10*time.Second, 10*time.Millisecond)
 			// Discard the notification for the first truncate, which made p0's queued ID stale.
 			<-events
@@ -1795,7 +1799,7 @@ func TestAffinityPDInteraction(t *testing.T) {
 	}
 	checkAffinityGroupsInPD(t, dom, "test", "t1", false)
 
-	// A group can still conflict after PD has removed its last key range.
+	// A group without any remaining key ranges is not valid.
 	t.Run("alter rejects group with zero ranges", func(t *testing.T) {
 		ctx := context.Background()
 		tbl, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t1"))
@@ -1803,13 +1807,11 @@ func TestAffinityPDInteraction(t *testing.T) {
 		id := ddl.GetTableAffinityGroupID(store.GetCodec(), tbl.Meta().ID)
 		require.NoError(t, cli.manager.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{id: nil}))
 		cli.labelRules.Store(id, []pdhttp.AffinityGroupKeyRange(nil))
-		cli.legacyPD.Store(true)
 		t.Cleanup(func() {
-			cli.legacyPD.Store(false)
 			require.NoError(t, cli.BatchDeleteAffinityGroups(ctx, []string{id}, true))
 		})
 
-		require.ErrorContains(t, tk.ExecToErr("alter table t1 affinity = 'table'"), "409 Conflict")
+		require.ErrorContains(t, tk.ExecToErr("alter table t1 affinity = 'table'"), "PD returned no valid affinity group state")
 		tbl, err = dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t1"))
 		require.NoError(t, err)
 		require.Nil(t, tbl.Meta().Affinity, "failed ALTER must not publish affinity")
@@ -1924,6 +1926,289 @@ func TestAffinityDropDatabase(t *testing.T) {
 	require.Empty(t, groups, "all affinity groups should be deleted after dropping database")
 }
 
+// affinityPolicies returns the balance policy of each group in PD, or
+// "missing" for a group that PD does not have.
+func affinityPolicies(t *testing.T, ids []string) []string {
+	groups, err := affinity.GetGroups(context.Background(), ids)
+	require.NoError(t, err)
+	policies := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if group, ok := groups[id]; ok {
+			policies = append(policies, group.BalancePolicy)
+		} else {
+			policies = append(policies, "missing")
+		}
+	}
+	return policies
+}
+
+// affinityGroupIDsOf returns the affinity group IDs of a table, in the order of its partitions.
+func affinityGroupIDsOf(t *testing.T, dom *domain.Domain, name string) []string {
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(name))
+	require.NoError(t, err)
+	codec := dom.Store().GetCodec()
+	pi := tbl.Meta().GetPartitionInfo()
+	if pi == nil {
+		return []string{ddl.GetTableAffinityGroupID(codec, tbl.Meta().ID)}
+	}
+	ids := make([]string, 0, len(pi.Definitions))
+	for _, def := range pi.Definitions {
+		ids = append(ids, ddl.GetPartitionAffinityGroupID(codec, tbl.Meta().ID, def.ID))
+	}
+	return ids
+}
+
+func TestAffinityPolicyTransientError(t *testing.T) {
+	s := newAffinityDDLTest(t)
+	s.tk.MustExec("create table t(a int) affinity='partition' partition by hash(a) partitions 2")
+	s.cli.failPolicy.Store(true)
+	var failedState atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionAlterTableAffinityPolicy && s.cli.failPolicy.Swap(false) {
+			failedState.Store(int64(job.State))
+		}
+	})
+	err := s.tk.ExecToErr("alter table t affinity_policy='fixed'")
+	require.Equal(t, int64(model.JobStateRunning), failedState.Load())
+	require.NoError(t, err)
+	// Four HTTP failures exhaust the manager retries; the next worker attempt succeeds.
+	require.EqualValues(t, 5, s.cli.policyCalls.Load())
+	require.Equal(t, []string{"fixed", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, s.dom, "t")))
+	require.Equal(t, "synced", s.tk.MustQuery("admin show ddl jobs 1").Rows()[0][11])
+}
+
+func TestAffinityPolicyPartialCommitOnCancellation(t *testing.T) {
+	s := newAffinityDDLTest(t)
+	s.tk.MustExec("create table t(a int) affinity='partition' partition by hash(a) partitions 2")
+	errorLimit := vardef.GetDDLErrorCountLimit()
+	t.Cleanup(func() { vardef.SetDDLErrorCountLimit(errorLimit) })
+	s.tk.MustExec("set global tidb_ddl_error_count_limit = 1")
+	s.cli.policyChunkSize.Store(1)
+	s.cli.failPolicy.Store(true)
+
+	const alter = "alter table t affinity_policy='fixed'"
+	const show = "show affinity where Table_name = 't'"
+	require.Error(t, s.tk.ExecToErr(alter))
+	job := s.tk.MustQuery("admin show ddl jobs 1").Rows()[0]
+	require.Equal(t, "alter table affinity policy", job[3])
+	require.Equal(t, "cancelled", job[11])
+	// Two DDL attempts exhaust four PD requests each before cancellation.
+	require.EqualValues(t, 8, s.cli.policyCalls.Load())
+
+	// Cancellation preserves policies in the committed PD chunk. Repeating the
+	// same ALTER TABLE ... AFFINITY_POLICY converges all partitions idempotently.
+	policies := []string{"fixed", "auto"}
+	ids := affinityGroupIDsOf(t, s.dom, "t")
+	if ids[0] > ids[1] { // The DDL sends group IDs to PD in sorted order.
+		policies[0], policies[1] = policies[1], policies[0]
+	}
+	rows := s.tk.MustQuery(show).Sort().Rows()
+	require.Len(t, rows, 2)
+	require.Equal(t, []any{"p0", "p1"}, []any{rows[0][2], rows[1][2]})
+	require.Equal(t, []any{policies[0], policies[1]}, []any{rows[0][8], rows[1][8]})
+
+	s.cli.failPolicy.Store(false)
+	s.tk.MustExec(alter)
+	rows = s.tk.MustQuery(show).Sort().Rows()
+	require.Len(t, rows, 2)
+	require.Equal(t, []any{"fixed", "fixed"}, []any{rows[0][8], rows[1][8]})
+}
+
+func TestAffinityReenableResetsPolicyAfterDeleteFailure(t *testing.T) {
+	s := newAffinityDDLTest(t)
+	s.tk.MustExec("create table t(a int) affinity='table'")
+	s.tk.MustExec("alter table t affinity_policy='fixed'")
+	ids := affinityGroupIDsOf(t, s.dom, "t")
+
+	s.cli.failDelete.Store(true)
+	s.tk.MustExec("alter table t affinity=''")
+	const show = "show affinity where Table_name = 't'"
+	s.tk.MustQuery(show).Check(testkit.Rows())
+	require.Positive(t, s.cli.deleteCalls.Load())
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, ids))
+
+	s.tk.MustExec("alter table t affinity='table'")
+	rows := s.tk.MustQuery(show).Rows()
+	require.Len(t, rows, 1)
+	require.Equal(t, "auto", rows[0][8])
+}
+
+func TestAffinityPolicy(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	affinity.InitManager(nil)
+	t.Cleanup(func() { affinity.InitManager(nil) })
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tp(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than maxvalue)")
+	tk.MustExec("create table t(a int) affinity='table'")
+	tk.MustExec("create table tn(a int)")
+	tk.MustExec("create table tnp(a int) partition by hash(a) partitions 2")
+	showCreate := tk.MustQuery("show create table tp").Rows()
+
+	// New groups have no policy, which PD reads as auto.
+	require.Equal(t, []string{"", "", ""}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+
+	// The table clause sets every group, and the value is case-insensitive.
+	tk.MustExec("alter table tp algorithm=default affinity_policy = 'FIXED'")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	require.Equal(t, []string{"fixed", "fixed", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+	job := tk.MustQuery("admin show ddl jobs 1").Rows()[0]
+	require.Equal(t, "alter table affinity policy", job[3])
+	require.Equal(t, "synced", job[11])
+
+	// The partition clause sets one group, and repeating it changes nothing.
+	tk.MustExec("alter table tp algorithm=instant partition p1 affinity_policy 'auto'")
+	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+	tk.MustExec("alter table tp partition p1 affinity_policy 'auto'")
+	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+
+	// PD does not balance the group of a table with AFFINITY='table'.
+	tk.MustExec("alter table t affinity_policy = 'fixed'")
+	warnings := tk.MustQuery("show warnings").Rows()
+	require.Len(t, warnings, 1)
+	require.Equal(t, "Note", warnings[0][0])
+	require.Contains(t, warnings[0][2], "PD does not balance the affinity group of a table with AFFINITY='table'")
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "t")))
+
+	// LIKE copies the affinity level. Its new groups use the default policy.
+	tk.MustExec("create table tp_copy like tp")
+	require.Equal(t, []string{"", "", ""}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp_copy")))
+
+	// Invalid statements change nothing.
+	tk.MustGetErrMsg("alter table tp affinity_policy = ''", "[ddl:8266]AFFINITY_POLICY must be 'auto' or 'fixed', got ''")
+	tk.MustGetErrMsg("alter table tp affinity_policy = 'manual'", "[ddl:8266]AFFINITY_POLICY must be 'auto' or 'fixed', got 'manual'")
+	tk.MustGetErrMsg("alter table tn affinity_policy = 'fixed'", "[ddl:8266]Can not set AFFINITY_POLICY on a table without AFFINITY.")
+	tk.MustGetErrMsg("alter table tnp partition p0 affinity_policy = 'fixed'", "[ddl:8266]Can not set AFFINITY_POLICY on a table without AFFINITY.")
+	tk.MustGetErrMsg("alter table t partition p0 affinity_policy = 'fixed'", "[ddl:8266]Can not set AFFINITY_POLICY on a partition of a table with AFFINITY='table'.")
+	tk.MustContainErrMsg("alter table tp partition p9 affinity_policy = 'fixed'", "Unknown partition 'p9'")
+	tk.MustContainErrMsg("alter table missing affinity_policy = 'fixed'", "doesn't exist")
+	tk.MustContainErrMsg("alter table tp add column b int affinity_policy = 'auto'", "AFFINITY_POLICY must be the only ALTER TABLE action")
+	tk.MustContainErrMsg("alter table tp lock=none partition p0 affinity_policy = 'auto'", "AFFINITY_POLICY must be the only ALTER TABLE action")
+	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+	tk.MustQuery("show create table tp").Check(showCreate)
+
+	// TRUNCATE PARTITION and TRUNCATE TABLE keep the policies.
+	oldIDs := affinityGroupIDsOf(t, dom, "tp")
+	tk.MustExec("alter table tp truncate partition p0, p1")
+	newIDs := affinityGroupIDsOf(t, dom, "tp")
+	require.NotEqual(t, oldIDs[:2], newIDs[:2])
+	require.Equal(t, oldIDs[2], newIDs[2])
+	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, newIDs))
+	require.Equal(t, []string{"missing", "missing"}, affinityPolicies(t, oldIDs[:2]))
+	tk.MustExec("truncate table tp")
+	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+	tk.MustExec("truncate table t")
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "t")))
+
+	// A missing group fails the statement, which changes no group, and
+	// ALTER TABLE ... AFFINITY with the same level creates the missing group.
+	ids := affinityGroupIDsOf(t, dom, "tp")
+	require.NoError(t, affinity.DeleteGroups(context.Background(), ids[1:2]))
+	tk.MustContainErrMsg("alter table tp affinity_policy = 'auto'",
+		"an affinity group of table tp does not exist in PD, and ALTER TABLE ... AFFINITY = 'partition' creates the missing groups")
+	require.Equal(t, "cancelled", tk.MustQuery("admin show ddl jobs 1").Rows()[0][11])
+	require.Equal(t, []string{"fixed", "missing", "fixed"}, affinityPolicies(t, ids))
+	tk.MustExec("alter table tp affinity = 'partition'")
+	require.Equal(t, []string{"fixed", "", "fixed"}, affinityPolicies(t, ids))
+	tk.MustExec("alter table tp affinity_policy = 'auto'")
+	require.Equal(t, []string{"auto", "auto", "auto"}, affinityPolicies(t, ids))
+
+	// Removing AFFINITY deletes the groups with their policies.
+	tk.MustExec("alter table tp affinity_policy = 'fixed'")
+	tk.MustExec("alter table tp affinity = ''")
+	tk.MustGetErrMsg("alter table tp affinity_policy = 'fixed'", "[ddl:8266]Can not set AFFINITY_POLICY on a table without AFFINITY.")
+	tk.MustExec("alter table tp affinity = 'partition'")
+	require.Equal(t, []string{"auto", "auto", "auto"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+}
+
+// TestAffinityPolicyResolvedWhenRun checks that a policy job resolves the
+// partition when it runs: a TRUNCATE PARTITION queued before it gives the
+// partition a new group, and the job sets the policy of the new group.
+func TestAffinityPolicyResolvedWhenRun(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	affinity.InitManager(nil)
+	t.Cleanup(func() { affinity.InitManager(nil) })
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tp(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	tkPolicy := testkit.NewTestKit(t, store)
+	tkPolicy.MustExec("use test")
+	tkCheck := testkit.NewTestKit(t, store)
+
+	var once atomic.Bool
+	policyDone := make(chan error, 1)
+	queued := make(chan error, 1)
+	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+		if job.Type != model.ActionTruncateTablePartition || job.SchemaState != model.StateWriteOnly || !once.CompareAndSwap(false, true) {
+			return
+		}
+		// Queue the policy job while the TRUNCATE job holds the table.
+		go func() { policyDone <- tkPolicy.ExecToErr("alter table tp partition p0 affinity_policy = 'fixed'") }()
+		for range 500 {
+			rows := tkCheck.MustQuery("admin show ddl jobs where job_type = 'alter table affinity policy' and state = 'queueing'").Rows()
+			if len(rows) == 1 {
+				queued <- nil
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		queued <- errors.New("the policy job is not queued")
+	})
+	oldIDs := affinityGroupIDsOf(t, dom, "tp")
+	tk.MustExec("alter table tp truncate partition p0")
+	testfailpoint.Disable(t, beforeStep)
+	require.NoError(t, <-queued)
+	require.NoError(t, <-policyDone)
+	newIDs := affinityGroupIDsOf(t, dom, "tp")
+	require.NotEqual(t, oldIDs[0], newIDs[0])
+	require.Equal(t, []string{"fixed", ""}, affinityPolicies(t, newIDs))
+}
+
+// TestAffinityTruncatePartitionInheritsPolicyWhenFinishing checks that the new
+// groups take the policies of the old ones when TRUNCATE PARTITION creates
+// them as it finishes, as a job started by an older TiDB version does.
+func TestAffinityTruncatePartitionInheritsPolicyWhenFinishing(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	affinity.InitManager(nil)
+	t.Cleanup(func() { affinity.InitManager(nil) })
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tp(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	tk.MustExec("alter table tp partition p0 affinity_policy = 'fixed'")
+
+	var once atomic.Bool
+	deleted := make(chan error, 1)
+	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+		if job.Type != model.ActionTruncateTablePartition || job.SchemaState != model.StateDeleteReorganization || !once.CompareAndSwap(false, true) {
+			return
+		}
+		// An older owner leaves the prepared flag unset and may have published
+		// the replacement without having created its group.
+		args, err := model.GetTruncateTableArgs(job)
+		if err != nil {
+			deleted <- err
+			return
+		}
+		args.AffinityGroupsPrepared = false
+		job.FillArgs(args)
+		if _, err := job.Encode(true); err != nil {
+			deleted <- err
+			return
+		}
+		ids := make([]string, 0, len(args.NewPartitionIDs))
+		for _, id := range args.NewPartitionIDs {
+			ids = append(ids, ddl.GetPartitionAffinityGroupID(store.GetCodec(), job.TableID, id))
+		}
+		deleted <- affinity.DeleteGroups(context.Background(), ids)
+	})
+	tk.MustExec("alter table tp truncate partition p0")
+	testfailpoint.Disable(t, beforeStep)
+	require.NoError(t, <-deleted)
+	require.Equal(t, []string{"fixed", ""}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
+}
+
 func TestAffinityCreateTransient503(t *testing.T) {
 	s := newAffinityDDLTest(t)
 	s.cli.fail503Once.Store(true)
@@ -1936,6 +2221,38 @@ func TestAffinityCreateTransient503(t *testing.T) {
 	s.tk.MustExec("alter table retry_alter affinity='table'")
 	require.EqualValues(t, 2, s.cli.createFailures.Load())
 	checkAffinityGroupsInPD(t, s.dom, "test", "retry_alter", true)
+}
+
+func TestAffinityReplacementTransient503(t *testing.T) {
+	for _, partition := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partition=%v", partition), func(t *testing.T) {
+			s := newAffinityDDLTest(t)
+			createSQL := "create table retry_truncate(a int) affinity='table'"
+			truncateSQL := "truncate table retry_truncate"
+			if partition {
+				createSQL = "create table retry_truncate(a int) affinity='partition' partition by range(a) (partition p0 values less than(10), partition p1 values less than maxvalue)"
+				truncateSQL = "alter table retry_truncate truncate partition p0"
+			}
+			s.tk.MustExec(createSQL)
+			s.tk.MustExec("insert into retry_truncate values(1),(11)")
+			before := s.tableInfo(t, "retry_truncate")
+			s.cli.fail503Once.Store(true)
+			s.tk.MustExec(truncateSQL)
+			require.EqualValues(t, 1, s.cli.createFailures.Load())
+			after := s.tableInfo(t, "retry_truncate")
+			require.Equal(t, after, s.persisted(t, after.ID).Clone())
+			if partition {
+				require.NotEqual(t, before.Partition.Definitions[0].ID, after.Partition.Definitions[0].ID)
+				require.Equal(t, before.Partition.Definitions[1].ID, after.Partition.Definitions[1].ID)
+				s.tk.MustQuery("select * from retry_truncate").Check(testkit.Rows("11"))
+			} else {
+				require.NotEqual(t, before.ID, after.ID)
+				s.tk.MustQuery("select * from retry_truncate").Check(testkit.Rows())
+			}
+			checkAffinityGroupsInPD(t, s.dom, "test", "retry_truncate", true)
+			s.tk.MustExec("admin check table retry_truncate")
+		})
+	}
 }
 
 func TestAffinityPartitionRetryAfterAsyncNotify(t *testing.T) {

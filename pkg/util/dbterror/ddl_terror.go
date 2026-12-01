@@ -540,6 +540,13 @@ var (
 	)
 	// ErrInvalidTableAffinity is returned when set an invalid affinity value on a table
 	ErrInvalidTableAffinity = ClassDDL.NewStd(mysql.ErrInvalidAffinityOption)
+	// ErrInvalidAffinityPolicy is returned when AFFINITY_POLICY has a value other than auto or fixed.
+	// errors.toml documents the code with the greatest of its messages, which
+	// stays the message of ErrInvalidTableAffinity.
+	ErrInvalidAffinityPolicy = ClassDDL.NewStdErr(
+		mysql.ErrInvalidAffinityOption,
+		parser_mysql.Message("AFFINITY_POLICY must be 'auto' or 'fixed', got %s", nil),
+	)
 	// ErrForbiddenDDL is returned when a DDL operation is forbidden.
 	ErrForbiddenDDL = ClassDDL.NewStd(mysql.ErrForbiddenDDL)
 	// ErrAccessSystemDBRejected is returned when access system database is rejected.
