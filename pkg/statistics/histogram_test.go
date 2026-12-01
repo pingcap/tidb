@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
@@ -48,6 +49,78 @@ func TestValueToString4InvalidKey(t *testing.T) {
 	res, err := ValueToString(nil, &datum, 3, nil)
 	require.NoError(t, err)
 	require.Equal(t, "(1, 0.5, \x14)", res)
+}
+
+func TestConvertBlobHistogramToEnum(t *testing.T) {
+	tctx := UTCWithAllowInvalidDateCtx
+	blobTp := types.NewFieldType(mysql.TypeBlob)
+	newEnumTp := func(elems ...string) *types.FieldType {
+		tp := types.NewFieldType(mysql.TypeEnum)
+		tp.SetCharset(charset.CharsetUTF8MB4)
+		tp.SetCollate(charset.CollationUTF8MB4)
+		tp.SetElems(elems)
+		return tp
+	}
+	newBlobHist := func(bounds ...string) *Histogram {
+		hist := NewHistogram(0, 0, 0, 0, blobTp, len(bounds), 0)
+		for i, bound := range bounds {
+			d := types.NewBytesDatum([]byte(bound))
+			hist.AppendBucket(&d, &d, int64(i+1), 1)
+		}
+		return hist
+	}
+
+	testCases := []struct {
+		tp *types.FieldType
+		// expectedLowestIndex is the index of the ENUM value that the empty bound is converted to.
+		expectedLowestIndex uint64
+	}{
+		// The empty string is not an element of the ENUM, so the empty bound is the invalid value.
+		{newEnumTp("a", "b"), 0},
+		// The empty string is an element of the ENUM.
+		{newEnumTp("", "a", "b"), 1},
+	}
+	for _, testCase := range testCases {
+		blobHist := newBlobHist("", "a", "b")
+		enumHist, err := blobHist.ConvertTo(tctx, testCase.tp)
+		require.NoError(t, err)
+		require.Equal(t, 3, enumHist.Len())
+		for i := range enumHist.Len() {
+			for _, bound := range []*types.Datum{enumHist.GetLower(i), enumHist.GetUpper(i)} {
+				require.Equal(t, types.KindMysqlEnum, bound.Kind())
+				require.Equal(t, testCase.expectedLowestIndex+uint64(i), bound.GetMysqlEnum().Value)
+			}
+		}
+		// It's converted back to the same bounds.
+		convertedBack, err := enumHist.ConvertTo(tctx, blobTp)
+		require.NoError(t, err)
+		require.True(t, HistogramEqual(blobHist, convertedBack, true))
+	}
+
+	// A non-empty bound that is not in the list is still an error.
+	_, err := newBlobHist("a", "x").ConvertTo(tctx, newEnumTp("a", "b"))
+	require.Error(t, err)
+
+	emptyBound := types.NewBytesDatum(nil)
+	// Only an empty bound is handled.
+	_, ok := EnumZeroValueFromBlobBound(types.NewBytesDatum([]byte("a")), newEnumTp("a", "b"))
+	require.False(t, ok)
+	_, ok = EnumZeroValueFromBlobBound(types.NewIntDatum(0), newEnumTp("a", "b"))
+	require.False(t, ok)
+	// Only the ENUM type is handled.
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, types.NewFieldType(mysql.TypeVarchar))
+	require.False(t, ok)
+	setTp := types.NewFieldType(mysql.TypeSet)
+	setTp.SetElems([]string{"a", "b"})
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, setTp)
+	require.False(t, ok)
+	// The normal conversion is used if the empty string is an element of the ENUM.
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, newEnumTp("", "a"))
+	require.False(t, ok)
+	zero, ok := EnumZeroValueFromBlobBound(emptyBound, newEnumTp("a", "b"))
+	require.True(t, ok)
+	require.Equal(t, types.KindMysqlEnum, zero.Kind())
+	require.Equal(t, types.Enum{}, zero.GetMysqlEnum())
 }
 
 type bucket4Test struct {
