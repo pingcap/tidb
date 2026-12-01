@@ -31,6 +31,7 @@ type balanceTestCase struct {
 	subtasks          []*proto.SubtaskBase
 	eligibleNodes     []string
 	maxNodeCount      int
+	nonPreemptible    bool
 	initUsedSlots     map[string]int
 	expectedSubtasks  []*proto.SubtaskBase
 	expectedUsedSlots map[string]int
@@ -112,6 +113,119 @@ func TestBalanceOneTask(t *testing.T) {
 				{ID: 2, ExecID: "tidb2", State: proto.SubtaskStatePending},
 			},
 			expectedUsedSlots: map[string]int{"tidb1": 8, "tidb2": 16},
+		},
+		// for a non-preemptible task, running subtasks stay on live tidb1 (lacking slots)
+		// and live tidb4 (ineligible, e.g. after a background node joins), while their
+		// pending subtasks and dead tidb3's running subtask move to tidb2.
+		{
+			subtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending},
+				{ID: 3, ExecID: "tidb3", State: proto.SubtaskStateRunning},
+				{ID: 4, ExecID: "tidb4", State: proto.SubtaskStateRunning},
+				{ID: 5, ExecID: "tidb4", State: proto.SubtaskStatePending},
+			},
+			eligibleNodes:  []string{"tidb1", "tidb2"},
+			nonPreemptible: true,
+			initUsedSlots:  map[string]int{"tidb1": 8, "tidb2": 0, "tidb4": 0},
+			expectedSubtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStateRunning},
+				{ID: 4, ExecID: "tidb4", State: proto.SubtaskStateRunning},
+				{ID: 5, ExecID: "tidb2", State: proto.SubtaskStatePending},
+			},
+			expectedUsedSlots: map[string]int{"tidb1": 24, "tidb2": 16, "tidb4": 16},
+		},
+		// retained running subtasks outside adjustedNodes are excluded from averageSubtaskCnt,
+		// so the 3 remaining pending subtasks balance 2:1 across tidb2 and tidb5 instead of 3:0.
+		{
+			subtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb4", State: proto.SubtaskStateRunning},
+				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 5, ExecID: "tidb2", State: proto.SubtaskStatePending},
+			},
+			eligibleNodes:  []string{"tidb2", "tidb5"},
+			nonPreemptible: true,
+			initUsedSlots:  map[string]int{"tidb1": 0, "tidb2": 0, "tidb4": 0, "tidb5": 0},
+			expectedSubtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb4", State: proto.SubtaskStateRunning},
+				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 5, ExecID: "tidb5", State: proto.SubtaskStatePending},
+			},
+			expectedUsedSlots: map[string]int{"tidb1": 16, "tidb2": 16, "tidb4": 16, "tidb5": 16},
+		},
+		// After maxNodeCount is capped at 2, tidb1 (outside eligible) and tidb2 (inside eligible)
+		// both run protected subtasks, so only tidb2 can accept pending subtasks from tidb3.
+		{
+			subtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb2", State: proto.SubtaskStateRunning},
+				{ID: 3, ExecID: "tidb3", State: proto.SubtaskStatePending},
+				{ID: 4, ExecID: "tidb3", State: proto.SubtaskStatePending},
+			},
+			eligibleNodes:  []string{"tidb3", "tidb2"},
+			maxNodeCount:   2,
+			nonPreemptible: true,
+			initUsedSlots:  map[string]int{"tidb1": 0, "tidb2": 0, "tidb3": 0},
+			expectedSubtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb2", State: proto.SubtaskStateRunning},
+				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
+			},
+			expectedUsedSlots: map[string]int{"tidb1": 16, "tidb2": 16, "tidb3": 0},
+		},
+		// When maxNodeCount shrinks from 3 to 1 while 3 eligible nodes run protected subtasks,
+		// limit stays 1 (tidb1): running subtasks on tidb2/tidb3 stay, while their pending
+		// subtasks consolidate onto tidb1.
+		{
+			subtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending},
+				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStateRunning},
+				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 5, ExecID: "tidb3", State: proto.SubtaskStateRunning},
+				{ID: 6, ExecID: "tidb3", State: proto.SubtaskStatePending},
+			},
+			eligibleNodes:  []string{"tidb1", "tidb2", "tidb3"},
+			maxNodeCount:   1,
+			nonPreemptible: true,
+			initUsedSlots:  map[string]int{"tidb1": 0, "tidb2": 0, "tidb3": 0},
+			expectedSubtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending},
+				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStateRunning},
+				{ID: 4, ExecID: "tidb1", State: proto.SubtaskStatePending},
+				{ID: 5, ExecID: "tidb3", State: proto.SubtaskStateRunning},
+				{ID: 6, ExecID: "tidb1", State: proto.SubtaskStatePending},
+			},
+			expectedUsedSlots: map[string]int{"tidb1": 16, "tidb2": 16, "tidb3": 16},
+		},
+		// Scale out for a non-preemptible task with maxNodeCount=2 across 3 eligible nodes:
+		// tidb1 is inside eligibleNodes (runningOutside=0), so limit stays 2 (tidb1 + tidb2).
+		{
+			subtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending},
+				{ID: 3, ExecID: "tidb1", State: proto.SubtaskStatePending},
+				{ID: 4, ExecID: "tidb1", State: proto.SubtaskStatePending},
+			},
+			eligibleNodes:  []string{"tidb1", "tidb2", "tidb3"},
+			maxNodeCount:   2,
+			nonPreemptible: true,
+			initUsedSlots:  map[string]int{"tidb1": 0, "tidb2": 0, "tidb3": 0},
+			expectedSubtasks: []*proto.SubtaskBase{
+				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+				{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending},
+				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStatePending},
+				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
+			},
+			expectedUsedSlots: map[string]int{"tidb1": 16, "tidb2": 16, "tidb3": 0},
 		},
 		// running subtasks are not re-scheduled if the node is eligible, we leave it un-balanced.
 		// task executor should mark those subtasks as pending, then we can balance them.
@@ -275,7 +389,12 @@ func TestBalanceOneTask(t *testing.T) {
 				mockTaskMgr.EXPECT().UpdateSubtasksExecIDs(gomock.Any(), gomock.Any()).Return(nil)
 			}
 			mockScheduler := mock.NewMockScheduler(ctrl)
-			mockScheduler.EXPECT().GetTask().Return(&proto.Task{TaskBase: proto.TaskBase{ID: 1, RequiredSlots: 16, MaxNodeCount: c.maxNodeCount}}).Times(2)
+			mockScheduler.EXPECT().GetTask().Return(&proto.Task{TaskBase: proto.TaskBase{
+				ID:            1,
+				RequiredSlots: 16,
+				MaxNodeCount:  c.maxNodeCount,
+				ExtraParams:   proto.ExtraParams{NonPreemptible: c.nonPreemptible},
+			}}).Times(2)
 			mockScheduler.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil)
 
 			slotMgr := newSlotManager()
@@ -293,6 +412,38 @@ func TestBalanceOneTask(t *testing.T) {
 			require.True(t, ctrl.Satisfied())
 		})
 	}
+
+	t.Run("non-preemptible node limit after scope change", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		taskMgr := mock.NewMockTaskManager(ctrl)
+		manager := NewManager(ctx, nil, taskMgr, "1", proto.NodeResourceForTest)
+		manager.slotMgr.updateCapacity(16)
+		manager.nodeMgr.nodes.Store(&[]proto.ManagedNode{{ID: "tidb1"}, {ID: "tidb2", Role: "background"}})
+		sch := mock.NewMockScheduler(ctrl)
+		sch.EXPECT().GetTask().Return(&proto.Task{TaskBase: proto.TaskBase{
+			ID:            1,
+			RequiredSlots: 16,
+			MaxNodeCount:  1,
+			ExtraParams:   proto.ExtraParams{NonPreemptible: true},
+		}}).AnyTimes()
+		sch.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil).Times(2)
+		manager.addScheduler(1, sch)
+
+		running := &proto.SubtaskBase{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning}
+		pending := &proto.SubtaskBase{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending}
+		taskMgr.EXPECT().GetUsedSlotsOnNodes(ctx).Return(map[string]int{"tidb1": 16}, nil).AnyTimes()
+		taskMgr.EXPECT().GetActiveSubtasks(ctx, int64(1)).Return([]*proto.SubtaskBase{running, pending}, nil)
+		manager.balancer.balance(ctx, manager)
+		require.Equal(t, "tidb1", pending.ExecID)
+		require.Equal(t, map[string]int{"tidb1": 16, "tidb2": 0}, manager.balancer.currUsedSlots)
+
+		// Once the running subtask finishes, the background node can take the pending one.
+		taskMgr.EXPECT().GetActiveSubtasks(ctx, int64(1)).Return([]*proto.SubtaskBase{pending}, nil)
+		taskMgr.EXPECT().UpdateSubtasksExecIDs(ctx, []*proto.SubtaskBase{pending}).Return(nil)
+		manager.balancer.balance(ctx, manager)
+		require.Equal(t, "tidb2", pending.ExecID)
+		require.Equal(t, map[string]int{"tidb1": 0, "tidb2": 16}, manager.balancer.currUsedSlots)
+	})
 
 	t.Run("scheduler err or no instance", func(t *testing.T) {
 		mockTaskMgr := mock.NewMockTaskManager(ctrl)
@@ -470,6 +621,53 @@ func TestBalanceMultipleTasks(t *testing.T) {
 	for _, c := range taskCases {
 		require.Equal(t, c.expectedSubtasks, c.subtasks)
 	}
+
+	// When higher-ranking task 20 leaves less than 16 free slots on every node,
+	// non-preemptible task 21 (16 slots, running on tidb1) skips balancing via early
+	// return and still charges tidb1 in currUsedSlots, steering lower-ranking task 22
+	// onto tidb2 instead of overloaded tidb1.
+	manager = NewManager(ctx, nil, mockTaskMgr, "1", proto.NodeResourceForTest)
+	manager.slotMgr.updateCapacity(16)
+	manager.nodeMgr.nodes.Store(&[]proto.ManagedNode{{ID: "tidb1"}, {ID: "tidb2"}})
+	b = newBalancer(Param{
+		taskMgr: manager.taskMgr,
+		nodeMgr: manager.nodeMgr,
+		slotMgr: manager.slotMgr,
+	})
+	sch20 := mock.NewMockScheduler(ctrl)
+	sch21 := mock.NewMockScheduler(ctrl)
+	sch22 := mock.NewMockScheduler(ctrl)
+	sch20.EXPECT().GetTask().Return(&proto.Task{TaskBase: proto.TaskBase{ID: 20, RequiredSlots: 8}}).AnyTimes()
+	sch21.EXPECT().GetTask().Return(&proto.Task{TaskBase: proto.TaskBase{
+		ID:            21,
+		RequiredSlots: 16,
+		ExtraParams:   proto.ExtraParams{NonPreemptible: true},
+	}}).AnyTimes()
+	sch22.EXPECT().GetTask().Return(&proto.Task{TaskBase: proto.TaskBase{ID: 22, RequiredSlots: 8}}).AnyTimes()
+	manager.addScheduler(20, sch20)
+	manager.addScheduler(21, sch21)
+	manager.addScheduler(22, sch22)
+	subtasks20 := []*proto.SubtaskBase{
+		{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
+		{ID: 2, ExecID: "tidb2", State: proto.SubtaskStateRunning},
+	}
+	subtasks21 := []*proto.SubtaskBase{{ID: 3, ExecID: "tidb1", State: proto.SubtaskStateRunning}}
+	subtasks22 := []*proto.SubtaskBase{{ID: 4, ExecID: "tidb1", State: proto.SubtaskStatePending}}
+	gomock.InOrder(
+		sch20.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil),
+		mockTaskMgr.EXPECT().GetActiveSubtasks(gomock.Any(), int64(20)).Return(subtasks20, nil),
+		mockTaskMgr.EXPECT().GetUsedSlotsOnNodes(gomock.Any()).Return(map[string]int{"tidb1": 24, "tidb2": 8}, nil),
+		sch21.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil),
+		mockTaskMgr.EXPECT().GetActiveSubtasks(gomock.Any(), int64(21)).Return(subtasks21, nil),
+		sch22.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil),
+		mockTaskMgr.EXPECT().GetActiveSubtasks(gomock.Any(), int64(22)).Return(subtasks22, nil),
+		mockTaskMgr.EXPECT().UpdateSubtasksExecIDs(gomock.Any(), gomock.Any()).Return(nil),
+	)
+	b.balance(ctx, manager)
+	require.True(t, ctrl.Satisfied())
+	require.Equal(t, "tidb1", subtasks21[0].ExecID)
+	require.Equal(t, "tidb2", subtasks22[0].ExecID)
+	require.Equal(t, map[string]int{"tidb1": 24, "tidb2": 16}, b.currUsedSlots)
 }
 
 func TestBalancerUpdateUsedNodes(t *testing.T) {

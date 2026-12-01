@@ -47,11 +47,17 @@ func TestTaskStep(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"prepare_mode":1}`, string(data))
 
+	data, err = json.Marshal(ExtraParams{NonPreemptible: true})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"non_preemptible":true}`, string(data))
+
 	var extraParams ExtraParams
 	require.NoError(t, json.Unmarshal([]byte(`{}`), &extraParams))
 	require.Equal(t, PrepareModeDisabled, extraParams.PrepareMode)
-	require.NoError(t, json.Unmarshal([]byte(`{"prepare_mode":1}`), &extraParams))
+	require.False(t, extraParams.NonPreemptible)
+	require.NoError(t, json.Unmarshal([]byte(`{"prepare_mode":1,"non_preemptible":true}`), &extraParams))
 	require.Equal(t, PrepareModeRequired, extraParams.PrepareMode)
+	require.True(t, extraParams.NonPreemptible)
 }
 
 func TestTaskIsDone(t *testing.T) {

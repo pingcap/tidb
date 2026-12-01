@@ -619,6 +619,79 @@ func TestTaskExecutorRun(t *testing.T) {
 		require.True(t, e.ctrl.Satisfied())
 	})
 
+	t.Run("drain finishes current subtask and exits before next pending subtask", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).Return(nil)
+		e.taskTable.EXPECT().StartSubtask(gomock.Any(), e.pendingSubtask1.ID, "id").Return(nil)
+		e.stepExecutor.EXPECT().RunSubtask(gomock.Any(), e.pendingSubtask1).DoAndReturn(func(ctx context.Context, _ *proto.Subtask) error {
+			e.taskExecutor.Drain()
+			// Drain must not cancel the running subtask's context.
+			require.NoError(t, ctx.Err())
+			return nil
+		})
+		e.taskTable.EXPECT().FinishSubtask(gomock.Any(), "id", e.pendingSubtask1.ID, gomock.Any()).Return(nil)
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+		// Run returns immediately on the next loop iteration without querying GetTaskByID again.
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
+	t.Run("drain after retryable error demotes running subtask back to pending", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).Return(nil)
+		e.taskTable.EXPECT().StartSubtask(gomock.Any(), e.pendingSubtask1.ID, "id").Return(nil)
+		retryErr := errors.New("transient error")
+		e.stepExecutor.EXPECT().RunSubtask(gomock.Any(), e.pendingSubtask1).DoAndReturn(func(context.Context, *proto.Subtask) error {
+			e.taskExecutor.Drain()
+			return retryErr
+		})
+		e.taskExecExt.EXPECT().IsRetryableError(retryErr).Return(true)
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
+			Return([]*proto.Subtask{e.runningSubtask2}, nil)
+		e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true)
+		e.taskTable.EXPECT().RunningSubtasksBack2Pending(
+			gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
+	t.Run("drain wakes up idle backoff immediately", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		origCheck, origMax := SubtaskCheckInterval, MaxSubtaskCheckInterval
+		SubtaskCheckInterval, MaxSubtaskCheckInterval = 10*time.Second, 10*time.Second
+		t.Cleanup(func() {
+			SubtaskCheckInterval, MaxSubtaskCheckInterval = origCheck, origMax
+		})
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
+		done := make(chan struct{})
+		go func() {
+			e.taskExecutor.Run()
+			close(done)
+		}()
+		// Let Run enter the 10s checkInterval select, then verify Drain wakes it up.
+		time.Sleep(20 * time.Millisecond)
+		e.taskExecutor.Drain()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Drain did not wake up idle backoff")
+		}
+		require.True(t, e.ctrl.Satisfied())
+	})
+
 	t.Run("subtask scheduled away right before we start it", func(t *testing.T) {
 		e := newTaskExecutorRunEnv(t)
 		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)

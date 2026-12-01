@@ -366,6 +366,18 @@ func (mr *MockTaskExecutorMockRecorder) Close() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockTaskExecutor)(nil).Close))
 }
 
+// Drain mocks base method.
+func (m *MockTaskExecutor) Drain() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Drain")
+}
+
+// Drain indicates an expected call of Drain.
+func (mr *MockTaskExecutorMockRecorder) Drain() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Drain", reflect.TypeOf((*MockTaskExecutor)(nil).Drain))
+}
+
 // GetTaskBase mocks base method.
 func (m *MockTaskExecutor) GetTaskBase() *proto.TaskBase {
 	m.ctrl.T.Helper()
