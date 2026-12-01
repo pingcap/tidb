@@ -1067,5 +1067,10 @@ func convertBoundFromBlob(ctx types.Context, blob types.Datum, tp *types.FieldTy
 		ret.SetMysqlBit(types.NewBinaryLiteralFromUint(uintValue, byteSize))
 		return ret, errors.Trace(err)
 	}
+	// For `ENUM` type, the invalid value (index 0) is stored as an empty blob, which cannot be converted back to
+	// `ENUM` by `ConvertTo`.
+	if ret, ok := statistics.EnumZeroValueFromBlobBound(blob, tp); ok {
+		return ret, nil
+	}
 	return blob.ConvertTo(ctx, tp)
 }
