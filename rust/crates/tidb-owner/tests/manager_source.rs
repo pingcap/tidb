@@ -271,17 +271,28 @@ fn test_set_and_get_owner_op_value() {
     owner.close();
 }
 
+/// Go `TestGetOwnerOpValueBeforeSet`: the mock manager without an etcd
+/// client reads the process-wide op value, which `MockNotSetOwnerOp` keeps
+/// from being set.
 #[test]
 fn test_get_owner_op_value_before_set() {
-    let store = Arc::new(FakeStore::default());
-    let owner = manager(Arc::clone(&store), "one", "/owner-none");
-    owner.campaign_owner(&[2]).unwrap();
-    wait_until(|| owner.is_owner());
+    let not_set = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp", "return(true)");
+    let owner_mgr = tidb_owner::MockManager::new(Context::background(), "1", None, "/owner/key");
+    owner_mgr.campaign_owner(&[]).unwrap();
+    wait_until(|| owner_mgr.is_owner());
+
+    // test set/get owner info
+    assert_eq!(owner_mgr.get_owner_id(&Context::background()).unwrap(), owner_mgr.id());
+    assert_eq!(get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(), OpType::NONE);
+    owner_mgr.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap();
+    assert_eq!(get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(), OpType::NONE);
+    drop(not_set);
+    owner_mgr.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap();
     assert_eq!(
-        get_owner_op_value(&Context::background(), Some(&*store), "/owner-none").unwrap(),
-        OpType::NONE
+        get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(),
+        OpType::SYNC_UPGRADING_STATE
     );
-    owner.close();
+    owner_mgr.close();
 }
 
 #[test]

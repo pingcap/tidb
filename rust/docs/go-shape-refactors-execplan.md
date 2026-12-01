@@ -747,6 +747,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `repair_fetch_create_table` twin are gone. Left:
   `failed-fetch-schemas-with-tables`, `mock-load-schema-long-time` (no Go
   test).
+- [x] R5-23 (2026-12-01) `pkg/owner`: the mock manager's
+  `MockNotSetOwnerOp`; `test_get_owner_op_value_before_set` is now Go's
+  `TestGetOwnerOpValueBeforeSet` (mock manager, no etcd client) instead of
+  a store-backed stand-in. Left: `MockDelOwnerKey` (Go's `mockDelOwnerKey`
+  and the full `TestSetAndGetOwnerOpValue` are unported),
+  `beforeElectionCampaign` (an etcd session argument).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
