@@ -591,6 +591,11 @@ func TestCreateMaterializedViewRefreshInfoRunningAndSuccess(t *testing.T) {
 		if err != nil || ts == 0 {
 			return false
 		}
+		// Refresh info is committed before the DDL transaction publishes the view.
+		// Wait for schema visibility before checking operations on the building view.
+		if _, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_state")); err != nil {
+			return false
+		}
 		mviewID, initTS = id, ts
 		return true
 	}, 30*time.Second, 100*time.Millisecond)
