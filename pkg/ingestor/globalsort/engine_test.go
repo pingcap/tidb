@@ -334,7 +334,7 @@ func TestEngineSortConcurrency(t *testing.T) {
 	})
 	outputs := make([]chan engineapi.DataAndRanges, 2)
 	results := make([]chan error, 2)
-	var observedMaxGor []uint64
+	observedMaxGor := make([]uint64, 0, 4)
 	for i := range 2 {
 		e := NewExternalEngine(ctx, &EngineConfig{
 			ExtStore: store, DataFiles: dataFiles, StatFiles: statFiles,

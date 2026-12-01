@@ -101,7 +101,8 @@ func TestParallelSortConcurrency(t *testing.T) {
 		maxActive atomic.Int64
 		entered   chan struct{}
 	}
-	var calls []*sortCall
+	budgets := []int{-1, 0, 1, 2, 3, 8, math.MaxInt}
+	calls := make([]*sortCall, 0, len(budgets))
 	var workers sync.WaitGroup
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -110,7 +111,7 @@ func TestParallelSortConcurrency(t *testing.T) {
 		unblock()
 		workers.Wait()
 	}()
-	for _, budget := range []int{-1, 0, 1, 2, 3, 8, math.MaxInt} {
+	for _, budget := range budgets {
 		call := &sortCall{budget: budget, data: make([]int, size), entered: make(chan struct{}, 2)}
 		for i := range call.data {
 			call.data[i] = i

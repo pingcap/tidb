@@ -313,9 +313,25 @@ func TestTruncateTableArgs(t *testing.T) {
 				require.Equal(t, true, args.FKCheck)
 			} else {
 				require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+				require.False(t, args.AffinityGroupsPrepared)
 			}
 			require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
 		}
+	}
+
+	preparedArgs := &TruncateTableArgs{
+		OldPartitionIDs:        []int64{11, 2},
+		NewPartitionIDs:        []int64{2, 3},
+		AffinityGroupsPrepared: true,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, preparedArgs, v, ActionTruncateTablePartition)))
+		args, err := GetTruncateTableArgs(j2)
+		require.NoError(t, err)
+		require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+		require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
+		require.True(t, args.AffinityGroupsPrepared)
 	}
 
 	inArgs = &TruncateTableArgs{
@@ -701,6 +717,7 @@ func TestGetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(t *testing.T) {
 			ExpectedLastSuccessReadTSONull:     false,
 			NextRefreshUnixSeconds:             &nextRefreshUnixSeconds,
 			ShouldUpdateNextRefreshUnixSeconds: true,
+			OldMViewHasAffinity:                true,
 		},
 		{
 			OldMViewID:                         101,
@@ -1461,4 +1478,19 @@ func TestModifyColumnsArgs(t *testing.T) {
 	var rawArgs []json.RawMessage
 	require.NoError(t, json.Unmarshal(j2.RawArgs, &rawArgs))
 	require.Len(t, rawArgs, 5)
+}
+
+func TestAlterTableAffinityArgs(t *testing.T) {
+	for _, version := range []JobVersion{JobVersion1, JobVersion2} {
+		for _, newAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelPartition}} {
+			for _, oldAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelTable}, {Level: ast.TableAffinityLevelPartition}} {
+				args := &AlterTableAffinityArgs{Affinity: newAffinity, OldAffinity: oldAffinity}
+				job := &Job{}
+				require.NoError(t, job.Decode(getJobBytes(t, args, version, ActionAlterTableAffinity)))
+				decoded, err := GetAlterTableAffinityArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, args, decoded)
+			}
+		}
+	}
 }
