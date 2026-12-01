@@ -116,6 +116,11 @@ impl Shared {
         let Some(opener) = state.opener.take() else {
             return Err("the pending transaction was already consumed".to_owned());
         };
+        // Go `ActivateTxn`: "Inject delay before TSO wait for testing
+        // maxExecutionTime".
+        if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
+            std::thread::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+        }
         match opener(state.options.clone()) {
             Ok(transaction) => {
                 if let Some(buffer) = &state.buffer {

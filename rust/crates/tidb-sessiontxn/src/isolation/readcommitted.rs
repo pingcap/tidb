@@ -41,13 +41,23 @@ pub struct PessimisticRCTxnContextProvider {
     /// timestamp the last oracle one (`ConstantFuture(latestOracleTS)`),
     /// which the deferred snapshot's `getStmtTS` keeps.
     check_ts_in_write_stmt: Arc<AtomicBool>,
+    /// The session's `pkg/sessiontxn/failpoint.go` counters, as the
+    /// statement's `OnStmtStart` found them (the plan advisor counts into
+    /// them).
+    tso_counters: Arc<crate::failpoint::TsoCounters>,
 }
 
 impl PessimisticRCTxnContextProvider {
     /// The provider of a pessimistic READ-COMMITTED transaction.
     #[must_use]
     pub fn new(txn: Box<dyn OpenClusterTransaction>) -> Self {
-        Self { txn, retry_ts: None, latest_for_update_ts: None, check_ts_in_write_stmt: Arc::default() }
+        Self {
+            txn,
+            retry_ts: None,
+            latest_for_update_ts: None,
+            check_ts_in_write_stmt: Arc::default(),
+            tso_counters: Arc::default(),
+        }
     }
 
     /// Go `GetSnapshotWithStmtReadTS` and `GetSnapshotWithStmtForUpdateTS`
@@ -59,10 +69,17 @@ impl PessimisticRCTxnContextProvider {
         } else if cx.rc_check_ts() {
             self.txn.snapshot_at_for(self.txn.for_update_ts(), locking)
         } else {
-            let source = super::for_update_ts_source(
-                Arc::clone(&self.check_ts_in_write_stmt),
-                cx.new_oracle_future(),
-            );
+            // Go `getOracleFuture`: the wait counts (`waitTsoOfOracleFuture`).
+            let oracle = cx.new_oracle_future();
+            let counters = cx.tso_counters();
+            let oracle: crate::OracleFuture = Arc::new(move || {
+                let ts = oracle()?;
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/waitTsoOfOracleFuture").is_some() {
+                    counters.tso_wait_count_inc();
+                }
+                Ok(ts)
+            });
+            let source = super::for_update_ts_source(Arc::clone(&self.check_ts_in_write_stmt), oracle);
             self.txn.deferred_statement_snapshot(locking, source)
         }
         .map_err(SqlQueryError::unknown)
@@ -129,6 +146,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
                 rc_write_check_ts,
                 future: crate::txn_future(&*self.txn),
                 check_ts_in_write_stmt: Arc::clone(&self.check_ts_in_write_stmt),
+                tso_counters: Arc::clone(&self.tso_counters),
             }) as _
         })
     }
@@ -141,6 +159,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         if node.is_some_and(|node| cx.need_set_rc_check_ts_flag(node)) {
             cx.set_rc_check_ts();
         }
+        self.tso_counters = cx.tso_counters();
         self.retry_ts = None;
         self.latest_for_update_ts = None;
         self.check_ts_in_write_stmt.store(false, Ordering::Release);
@@ -152,6 +171,9 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     // fair locking retries.
     fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
         super::on_stmt_retry(&*self.txn);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/CallOnStmtRetry").is_some() {
+            cx.tso_counters().on_stmt_retry_count_inc();
+        }
         if self.latest_for_update_ts.is_none() {
             super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
         }
@@ -198,6 +220,7 @@ pub struct RCPlanAdvisor {
     pub rc_write_check_ts: bool,
     future: Option<crate::WeakTxnFuture>,
     check_ts_in_write_stmt: Arc<AtomicBool>,
+    tso_counters: Arc<crate::failpoint::TsoCounters>,
 }
 
 impl tidb_sessionctx::TxnPlanAdvisor for RCPlanAdvisor {
@@ -210,6 +233,9 @@ impl tidb_sessionctx::TxnPlanAdvisor for RCPlanAdvisor {
             plan_skip_get_tso_from_pd(plan, self.rc_write_check_ts, insert_replace_or_on_duplicate, false)
         });
         if use_last_oracle_ts {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/tsoUseConstantFuture").is_some() {
+                self.tso_counters.tso_use_constant_count_inc();
+            }
             self.check_ts_in_write_stmt.store(true, Ordering::Release);
         }
         use_last_oracle_ts

@@ -508,6 +508,13 @@ impl Session {
         });
     }
 
+    /// Go `pkg/sessiontxn/failpoint.go`'s counters (`TsoRequestCount` and
+    /// the others), which Go keeps as session values.
+    #[must_use]
+    pub fn tso_counters(&self) -> &std::sync::Arc<tidb_sessiontxn::failpoint::TsoCounters> {
+        &self.tso_counters
+    }
+
     /// Go `Session.SetValue(sessiontxn.AssertLockErr, nil)`.
     pub fn clear_assert_lock_errors(&mut self) { self.assert_lock_errors = None; }
 

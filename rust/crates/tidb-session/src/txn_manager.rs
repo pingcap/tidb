@@ -242,7 +242,22 @@ impl TxnContext for SessionTxnContext<'_> {
     }
     fn new_oracle_future(&self) -> tidb_sessiontxn::OracleFuture {
         let transactions = Arc::clone(self.transactions);
-        Arc::new(move || transactions.fresh_timestamp())
+        let counters = Arc::clone(self.session.tso_counters());
+        Arc::new(move || {
+            // Go `newOracleFuture`: the request is the future.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
+                counters.tso_request_count_inc();
+            }
+            transactions.fresh_timestamp()
+        })
+    }
+
+    fn current_version(&self) -> Result<u64, SqlQueryError> {
+        self.transactions.fresh_timestamp().map_err(SqlQueryError::unknown)
+    }
+
+    fn tso_counters(&self) -> Arc<tidb_sessiontxn::failpoint::TsoCounters> {
+        Arc::clone(self.session.tso_counters())
     }
 }
 
@@ -332,6 +347,14 @@ impl TxnManager {
                 tp,
                 false,
             );
+        // Go `onTxnActive`'s `injectOptimisticTxnRetryable`.
+        if !pessimistic {
+            if let Some(value) =
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectOptimisticTxnRetryable")
+            {
+                self.could_retry = value.bool();
+            }
+        }
     }
 
     /// The statement's transaction: the explicit one, else an autocommit
@@ -410,7 +433,15 @@ impl TxnManager {
                 self.decide_could_retry(session, pessimistic, EnterNewTxnType::BeforeStmt, false);
                 let isolation = session.isolation_for_provider();
                 let low_resolution = session.vars().use_low_resolution_tso();
-                self.enter_implicit(pessimistic, &isolation, low_resolution, inputs.resource_group, options, read_ts.clone());
+                self.enter_implicit(
+                    pessimistic,
+                    &isolation,
+                    low_resolution,
+                    inputs.resource_group,
+                    options,
+                    read_ts.clone(),
+                    Arc::clone(session.tso_counters()),
+                );
                 Ok(())
             }
             EnterNewTxnType::WithReplaceProvider => {
@@ -469,6 +500,7 @@ impl TxnManager {
         resource_group: &str,
         options: SessionTransactionOptions,
         read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
+        tso_counters: Arc<tidb_sessiontxn::failpoint::TsoCounters>,
     ) {
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
@@ -476,6 +508,10 @@ impl TxnManager {
             let options = options.clone();
             let read_ts = read_ts.clone();
             Box::new(move |pipelined| {
+                // Go `prepareTxn`'s `newOracleFuture`.
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
+                    tso_counters.tso_request_count_inc();
+                }
                 let pending = transactions.prepare_autocommit_txn(
                     &resource_group,
                     pessimistic,
@@ -672,7 +708,12 @@ impl TxnManager {
         let current_tso = session.current_tso();
         let observer = session.transaction_observer();
         let resource_group = resource_group.to_owned();
+        let counters = Arc::clone(session.tso_counters());
         let opener: TransactionOpener = Box::new(move |options| {
+            // Go `prepareTxn`'s `newOracleFuture`.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
+                counters.tso_request_count_inc();
+            }
             let transaction =
                 transactions.begin(pessimistic, fair_locking, &resource_group, options)?;
             current_tso.publish(transaction.start_ts());
@@ -724,6 +765,10 @@ impl TxnManager {
         // Fair locking starts per statement, from the provider's
         // `OnPessimisticStmtStart`.
         let fair_locking = false;
+        // Go `prepareTxn`'s `newOracleFuture`.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
+            session.tso_counters().tso_request_count_inc();
+        }
         let transaction = self
             .transactions
             .begin(

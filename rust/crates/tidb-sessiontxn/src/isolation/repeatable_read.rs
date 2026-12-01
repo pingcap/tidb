@@ -188,7 +188,10 @@ pub(crate) fn update_for_update_ts(
     latest: &mut Option<u64>,
 ) -> Result<(), SqlQueryError> {
     txn_start_ts(txn)?;
-    let version = (cx.new_oracle_future())().map_err(SqlQueryError::unknown)?;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/RequestTsoFromPD").is_some() {
+        cx.tso_counters().tso_request_count_inc();
+    }
+    let version = cx.current_version()?;
     txn.set_for_update_ts(version).map_err(SqlQueryError::unknown)?;
     *latest = Some(version);
     Ok(())
@@ -340,6 +343,12 @@ mod tests {
         }
         fn new_oracle_future(&self) -> crate::OracleFuture {
             Arc::new(|| Ok(42))
+        }
+        fn current_version(&self) -> Result<u64, SqlQueryError> {
+            Ok(42)
+        }
+        fn tso_counters(&self) -> Arc<crate::failpoint::TsoCounters> {
+            Arc::default()
         }
     }
 

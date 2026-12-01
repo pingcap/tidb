@@ -438,6 +438,19 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `CallOnStmtRetry`, `injectTSOWaitDelay`,
   `injectOptimisticTxnRetryable`; (d) port the four `TestRcTSOCmdCount*`
   tests and fix what they show.
+  Done (a)+(c) (2026-12-01): `tidb_sessiontxn::failpoint::TsoCounters` on
+  the session, through `TxnContext::tso_counters`; all seven Go sites
+  (`requestTsoFromPD` in `new_oracle_future` and the start-ts openers,
+  `RequestTsoFromPD` in `updateForUpdateTS` through
+  `TxnContext::current_version`, `waitTsoOfOracleFuture`,
+  `tsoUseConstantFuture`, `CallOnStmtRetry`, `injectTSOWaitDelay`,
+  `injectOptimisticTxnRetryable`). Ported
+  `TestRcTSOCmdCountForTextSQLExecuteNormal`, ignored until (b): Rust
+  requests 198 timestamps where Go requests 495 (2 per iteration, Go 5):
+  Go also warms up in the planner (`optimize.go:361`, every plan that is
+  not a fast plan) and read committed's `AdviseWarmup` makes the statement's
+  oracle future at once (`prepareStmtTS`), before the advice can replace it
+  by the constant one.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

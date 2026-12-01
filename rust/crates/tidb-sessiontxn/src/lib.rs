@@ -25,6 +25,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod failpoint;
 pub mod isolation;
 pub mod staleread;
 
@@ -155,10 +156,20 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     /// Whether the statement is a locking read (`SELECT ... FOR UPDATE`):
     /// the snapshot handle takes it to route reads that lock in execution.
     fn locking_read(&self) -> bool;
-    /// Go `newOracleFuture(ctx, sctx, txnScope)`: fresh TSOs
-    /// (`sctx.GetStore().CurrentVersion`), which `updateForUpdateTS` and
-    /// `getForUpdateTs` make the statement's for-update timestamp.
+    /// Go `newOracleFuture(ctx, sctx, txnScope)`: fresh TSOs, which
+    /// `getForUpdateTs` and read committed's `getStmtTS` make the
+    /// statement's timestamp. Each one counts as a request
+    /// (`requestTsoFromPD`).
     fn new_oracle_future(&self) -> OracleFuture;
+    /// Go `sctx.GetStore().CurrentVersion(txnScope)`: a fresh TSO, which
+    /// `updateForUpdateTS` makes the statement's for-update timestamp.
+    ///
+    /// # Errors
+    ///
+    /// The timestamp could not be fetched.
+    fn current_version(&self) -> Result<u64, SqlQueryError>;
+    /// Go `pkg/sessiontxn/failpoint.go`'s session counters.
+    fn tso_counters(&self) -> std::sync::Arc<failpoint::TsoCounters>;
 }
 
 /// Go `newOracleFuture`: each call waits for a fresh TSO. It outlives the

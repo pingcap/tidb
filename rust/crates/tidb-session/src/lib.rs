@@ -493,6 +493,8 @@ pub struct Session {
     statement_is_staleness: bool,
     /// Go `sessiontxn.AssertLockErr` failpoint assertion data.
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
+    /// Go `pkg/sessiontxn/failpoint.go`'s counters (`sctx.Value`).
+    tso_counters: std::sync::Arc<tidb_sessiontxn::failpoint::TsoCounters>,
     pending_observation_parse: Option<(String, Duration)>,
     pending_statement_exec_details: Option<observation::PendingStatementExecDetails>,
     /// The `util.ExecDetailsKey` value of the ctx a Go testkit
@@ -1077,6 +1079,7 @@ impl Session {
             statement_detached: false,
             statement_is_staleness: false,
             assert_lock_errors: None,
+            tso_counters: std::sync::Arc::default(),
             pending_observation_parse: None,
             pending_statement_exec_details: None,
             ctx_exec_details: None,

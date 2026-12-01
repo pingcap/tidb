@@ -10733,6 +10733,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-ast",
  "tidb-domain-core",
+ "tidb-failpoint",
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-planner",
