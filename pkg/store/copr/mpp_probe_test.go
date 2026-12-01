@@ -155,6 +155,8 @@ func testFlow(ctx context.Context, probetestest ProbeTest, test *testing.T, flow
 }
 
 func TestMPPFailedStoreProbe(t *testing.T) {
+	t.Run("filter_alive_stores_cancellation", testFilterAliveStoresCancellation)
+
 	ctx := context.Background()
 
 	notExistAddress := "not exist address"
@@ -178,7 +180,7 @@ func TestMPPFailedStoreProbe(t *testing.T) {
 	testFlow(ctx, probetestest, t, testFlowFinallyDesert)
 }
 
-func TestFilterAliveStoresCancellation(t *testing.T) {
+func testFilterAliveStoresCancellation(t *testing.T) {
 	for _, mode := range []string{"cancel_during_probe", "expired_deadline", "rpc_error"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
