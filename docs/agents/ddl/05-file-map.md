@@ -19,7 +19,7 @@ This is a pragmatic map from common DDL areas to `pkg/ddl/` files. It’s intent
 | Create/Drop/Alter database | `pkg/ddl/schema.go` |
 | Create/Drop/Truncate/Rename table | `pkg/ddl/table.go` |
 | Add/Drop index | `pkg/ddl/index.go`, reorg helpers in `pkg/ddl/reorg*.go` |
-| Foreign keys | `pkg/ddl/foreign_key.go`, `pkg/ddl/foreign_key_validation.go`, `pkg/ddl/foreign_key_dependency.go`, `pkg/ddl/foreign_key_metadata.go` |
+| Foreign keys | `pkg/ddl/foreign_key.go`, `pkg/ddl/foreign_key_definition.go`, `pkg/ddl/foreign_key_validation.go`, `pkg/ddl/foreign_key_dependency.go`, `pkg/ddl/foreign_key_metadata.go` |
 | Modify column | `pkg/ddl/modify_column.go` |
 | Partition DDL | `pkg/ddl/partition.go` |
 | Multi-schema change (`ALTER TABLE ...` multi spec) | `pkg/ddl/multi_schema_change.go` |

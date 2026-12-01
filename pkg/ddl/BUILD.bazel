@@ -41,6 +41,7 @@ go_library(
         "engine_attribute.go",
         "executor.go",
         "foreign_key.go",
+        "foreign_key_definition.go",
         "foreign_key_dependency.go",
         "foreign_key_metadata.go",
         "foreign_key_validation.go",

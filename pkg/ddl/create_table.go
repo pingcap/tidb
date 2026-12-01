@@ -84,11 +84,7 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 		return tbInfo, errors.Trace(err)
 	}
 
-	retryable, err := checkTableForeignKeyValidInOwner(jobCtx, job, tbInfo, fkCheck)
-	if err != nil {
-		if !retryable {
-			job.State = model.JobStateCancelled
-		}
+	if err = checkTableForeignKeyValidInOwner(jobCtx, job, tbInfo, fkCheck); err != nil {
 		return tbInfo, errors.Trace(err)
 	}
 	// Allocate foreign key ID.
