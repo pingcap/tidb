@@ -20,6 +20,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
 
@@ -185,6 +187,9 @@ func checkGeneratedColumnExprs(ctx expression.BuildContext, schemaName ast.CIStr
 		expression.WithInputSchemaAndNames(expression.NewSchema(exprCols...), names, tblInfo),
 		expression.WithAllowCastArray(true),
 	}
+	// Constant and implicit-cast folding can produce speculative warnings.
+	// Record them separately without changing the statement's error policies.
+	ctx = exprctx.CtxWithWarnHandler(ctx, contextutil.NewStaticWarnHandler(0))
 	for _, expr := range exprs {
 		if _, err := expression.BuildSimpleExpr(ctx, expr, options...); err != nil {
 			return errors.Trace(err)
@@ -339,6 +344,7 @@ func checkModifyGeneratedColumn(sctx sessionctx.Context, schemaName ast.CIStr, t
 
 type illegalFunctionChecker struct {
 	hasIllegalFunc        bool
+	hasMatchAgainst       bool
 	hasAggFunc            bool
 	hasRowVal             bool // hasRowVal checks whether the functional index refers to a row value
 	hasWindowFunc         bool
@@ -375,6 +381,9 @@ func (c *illegalFunctionChecker) Enter(inNode ast.Node) (skipChildren bool) {
 	case *ast.SubqueryExpr, *ast.ValuesExpr, *ast.VariableExpr:
 		// Subquery & `values(x)` & variable is not allowed
 		c.hasIllegalFunc = true
+		return true
+	case *ast.MatchAgainst:
+		c.hasMatchAgainst = true
 		return true
 	case *ast.AggregateFuncExpr:
 		// Aggregate function is not allowed
@@ -417,9 +426,12 @@ func checkIllegalFn4Generated(name string, genType int, expr ast.ExprNode) error
 	// indexes keep EMBED_TEXT blocked by the general illegal-function list.
 	c := illegalFunctionChecker{allowEmbedText: genType == typeColumn}
 	ast.Walk(expr, &c)
-	if c.hasIllegalFunc {
+	if c.hasIllegalFunc || c.hasMatchAgainst {
 		switch genType {
 		case typeColumn:
+			if c.hasMatchAgainst && !c.hasIllegalFunc {
+				return dbterror.ErrGeneratedColumnNamedFunctionIsNotAllowed.GenWithStackByArgs(name, "match")
+			}
 			return dbterror.ErrGeneratedColumnFunctionIsNotAllowed.GenWithStackByArgs(name)
 		case typeIndex:
 			return dbterror.ErrFunctionalIndexFunctionIsNotAllowed.GenWithStackByArgs(name)
