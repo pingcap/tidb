@@ -330,6 +330,32 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 	restoredArgs, err := model.GetModifyTableEngineAttributeArgs(restoredJob)
 	require.NoError(t, err)
 	require.Equal(t, `{"storage_class":"IA"}`, restoredArgs.EngineAttribute)
+
+	// Preserves runOneJobStep's entry Queueing -> Running transition on retry
+	// (including single-step Done rollbacks), while leaving Queueing -> Queueing untouched.
+	for _, tc := range []struct {
+		name      string
+		postState model.JobState
+		wantState model.JobState
+	}{
+		{"queueing to running", model.JobStateRunning, model.JobStateRunning},
+		{"queueing to done", model.JobStateDone, model.JobStateRunning},
+		{"queueing stays queueing", model.JobStateQueueing, model.JobStateQueueing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queued := &model.Job{ID: 202, Version: model.JobVersion2, Type: model.ActionMultiSchemaChange, State: model.JobStateQueueing}
+			queuedBytes, encErr := queued.Encode(true)
+			require.NoError(t, encErr)
+			qsp, capErr := captureStepSavepoint(se, txn, model.NewJobW(queued, queuedBytes))
+			require.NoError(t, capErr)
+
+			post := queued.Clone()
+			post.State = tc.postState
+			got, resErr := qsp.restoreJob(&jobContext{}, post, nil)
+			require.NoError(t, resErr)
+			require.Equal(t, tc.wantState, got.State)
+		})
+	}
 }
 
 func TestResolveStepOutcomeContracts(t *testing.T) {

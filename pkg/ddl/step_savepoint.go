@@ -204,6 +204,11 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job) {
 	if postStep.IsCancelling() || postStep.IsCancelled() {
 		restored.State = postStep.State
 		restored.AdminOperator = postStep.AdminOperator
+	} else if (restored.IsQueueing() || restored.State == model.JobStateNone) &&
+		!postStep.IsQueueing() && postStep.State != model.JobStateNone && !postStep.IsPaused() && !postStep.IsPausing() {
+		// Preserve runOneJobStep's entry Queueing/None -> Running transition
+		// (for example, right after ADMIN RESUME DDL JOBS) when a step retries.
+		restored.State = model.JobStateRunning
 	}
 	if restored.IsCancelled() && restored.Error == nil {
 		restored.Error = toTError(dbterror.ErrCancelledDDLJob)

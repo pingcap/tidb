@@ -396,7 +396,7 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 			}
 		})
 		testfailpoint.EnableCall(
-			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
 			func(job *model.Job) {
 				if job.Query == sql && injected.Load() {
 					rolledBack.Store(true)
@@ -406,7 +406,7 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 
 		tk.MustExec(sql)
 		require.True(t, injected.Load(), "must fail on DROP COLUMN revertible step")
-		require.False(t, rolledBack.Load(), "non-mustRollbackTxnOnError step must use sess.Reset() path")
+		require.True(t, rolledBack.Load(), "step failure must roll back via stepSavepoint")
 		require.True(t, capturedDirty.Load())
 		require.True(t, capturedPersisted.Load(), "must inspect persisted mysql.tidb_ddl_job before retry")
 

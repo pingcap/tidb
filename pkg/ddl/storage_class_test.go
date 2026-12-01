@@ -955,12 +955,11 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 		t.Skip("storage class transition history is NextGen-only")
 	}
 	for _, tc := range []struct {
-		name           string
-		sql            string
-		wantRetryState model.JobState
+		name string
+		sql  string
 	}{
-		{name: "single DDL", sql: "ALTER TABLE t STORAGE_CLASS STANDARD", wantRetryState: model.JobStateQueueing},
-		{name: "multi-schema DDL", sql: "ALTER TABLE t ADD COLUMN c INT, STORAGE_CLASS STANDARD", wantRetryState: model.JobStateRunning},
+		{name: "single DDL", sql: "ALTER TABLE t STORAGE_CLASS STANDARD"},
+		{name: "multi-schema DDL", sql: "ALTER TABLE t ADD COLUMN c INT, STORAGE_CLASS STANDARD"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := testkit.CreateMockStore(t)
@@ -1034,7 +1033,7 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 			mu.Unlock()
 			require.NoError(t, gotErr)
 			require.NotNil(t, gotTable)
-			require.Equal(t, tc.wantRetryState, gotJobState)
+			require.Equal(t, model.JobStateRunning, gotJobState)
 			require.Equal(t, model.StorageClassTierIA, gotTable.StorageClassTier)
 			require.Zero(t, gotSchemaVersion)
 			require.Equal(t, testkit.Rows("TO_IA RUNNING <nil> <nil>"), gotHistory)
