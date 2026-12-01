@@ -684,15 +684,32 @@ func TestStorageClassIntervalRecalcSkipsTablesNotInNormalMode(t *testing.T) {
 	}
 	var setRestoreModeErr error
 	var schemaVerBefore int64
+	restoreModeSet := make(chan struct{})
 	setRestoreMode := func() {
 		schemaVerBefore = dom.InfoSchema().SchemaMetaVersion()
 		setRestoreModeErr = setTableModeInMeta(model.TableModeRestore)
+		close(restoreModeSet)
 	}
 	h.beforeSubmit.Store(&setRestoreMode)
 	require.NoError(t, ddl.AlterTableMode(dom.DDLExecutor(), tk.Session(), model.TableModeNormal, dbInfo.ID, tblInfo.ID))
-	require.Eventually(t, func() bool { return h.submitted.Load() >= 1 }, 10*time.Second, time.Millisecond)
+	select {
+	case <-restoreModeSet:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "no recalculation job was submitted")
+	}
 	require.NoError(t, setRestoreModeErr)
-	waitStorageClassJobsDone(t, tk)
+	// Wait for the job submitted after the mode change to finish.
+	require.Eventually(t, func() bool {
+		var finished bool
+		require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+			jobs, err := ddl.GetLastNHistoryDDLJobs(meta.NewReader(txn), 10)
+			for _, job := range jobs {
+				finished = finished || job.Type == model.ActionRecalculateStorageClassInterval
+			}
+			return err
+		}))
+		return finished
+	}, 10*time.Second, 10*time.Millisecond)
 	require.Equal(t, schemaVerBefore, dom.InfoSchema().SchemaMetaVersion())
 	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
 		info, err := meta.NewMutator(txn).GetTable(dbInfo.ID, tblInfo.ID)
@@ -740,4 +757,41 @@ func TestStorageClassIntervalRecalcMovesPartitionsInReadOnlySchema(t *testing.T)
 		}
 		return false
 	}, 10*time.Second, 10*time.Millisecond)
+}
+
+// BDR denies recalculation jobs. A denied job must not fail user DDL that the
+// submitter takes in the same batch.
+func TestStorageClassIntervalRecalcDeniedByBDRDoesNotFailOtherDDL(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableStorageClass = true
+	})
+	h := enableStorageClassIntervalRecalcHooks(t)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+	tk.MustExec(storageClassIntervalTable)
+	tk.MustExec("ADMIN SET BDR ROLE PRIMARY")
+	defer tk.MustExec("ADMIN UNSET BDR ROLE")
+
+	// The submitter takes a recalculation job and a CREATE TABLE in one batch.
+	var batching atomic.Bool
+	batching.Store(true)
+	var batched atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(ch chan *ddl.JobWrapper) {
+		if !batching.CompareAndSwap(true, false) {
+			return
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for len(ch) == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		batched.Store(len(ch) > 0)
+	})
+	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
+	require.Eventually(t, func() bool { return h.submitted.Load() >= 1 }, 10*time.Second, time.Millisecond)
+	tk2 := testkit.NewTestKit(t, store)
+	tk2.MustExec("CREATE TABLE test.t2 (id INT)")
+	require.True(t, batched.Load())
+	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
 }
