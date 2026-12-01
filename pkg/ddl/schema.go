@@ -567,7 +567,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, dbInfo)
 		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
-			HasAffinityTables:  hasAffinityTables,
+			HasAffinityTables:  &hasAffinityTables,
 		})
 	default:
 		// We can't enter here.

@@ -16,6 +16,7 @@ package gcworker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -40,6 +41,8 @@ type gcAffinityMockPDClient struct {
 	pdhttp.Client
 	mu             sync.Mutex
 	groups         map[string]*pdhttp.AffinityGroupState
+	getAllErr      error
+	getAllCalls    int
 	deleteErr      error
 	deleteCalls    int
 	deletedBatches [][]string
@@ -97,6 +100,10 @@ func (c *gcAffinityMockPDClient) GetAffinityGroups(_ context.Context, ids []stri
 func (c *gcAffinityMockPDClient) GetAllAffinityGroups(_ context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.getAllCalls++
+	if c.getAllErr != nil {
+		return nil, c.getAllErr
+	}
 	res := make(map[string]*pdhttp.AffinityGroupState, len(c.groups))
 	for id, st := range c.groups {
 		copied := *st
@@ -118,6 +125,56 @@ func (c *gcAffinityMockPDClient) has(id string) bool {
 	defer c.mu.Unlock()
 	_, ok := c.groups[id]
 	return ok
+}
+
+func (c *gcAffinityMockPDClient) deleteCallCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deleteCalls
+}
+
+func (c *gcAffinityMockPDClient) getAllCallCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.getAllCalls
+}
+
+func (c *gcAffinityMockPDClient) deletedBatchSnapshot() [][]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([][]string, len(c.deletedBatches))
+	for i, b := range c.deletedBatches {
+		out[i] = slices.Clone(b)
+	}
+	return out
+}
+
+func (c *gcAffinityMockPDClient) setDeleteErr(t *testing.T, err error) {
+	t.Helper()
+	c.mu.Lock()
+	c.deleteErr = err
+	c.mu.Unlock()
+	if err != nil {
+		t.Cleanup(func() {
+			c.mu.Lock()
+			c.deleteErr = nil
+			c.mu.Unlock()
+		})
+	}
+}
+
+func (c *gcAffinityMockPDClient) setGetAllErr(t *testing.T, err error) {
+	t.Helper()
+	c.mu.Lock()
+	c.getAllErr = err
+	c.mu.Unlock()
+	if err != nil {
+		t.Cleanup(func() {
+			c.mu.Lock()
+			c.getAllErr = nil
+			c.mu.Unlock()
+		})
+	}
 }
 
 func encodeDecodeJob(t *testing.T, j *model.Job) *model.Job {
@@ -180,7 +237,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 
 		var cache sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 101, ElementID: 1}, &cache))
-		require.Zero(t, cli.deleteCalls)
+		require.Zero(t, cli.deleteCallCount())
 		_, cached := cache.Load(int64(101))
 		require.True(t, cached)
 	})
@@ -195,7 +252,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		currentJob = encodeDecodeJob(t, j)
 
 		var cache sync.Map
-		beforeCalls := cli.deleteCalls
+		beforeCalls := cli.deleteCallCount()
 		const workers = 8
 		startCh := make(chan struct{})
 		var wg sync.WaitGroup
@@ -213,7 +270,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		for _, err := range errs {
 			require.NoError(t, err)
 		}
-		require.Equal(t, beforeCalls+1, cli.deleteCalls)
+		require.Equal(t, beforeCalls+1, cli.deleteCallCount())
 		require.False(t, cli.has(g1))
 		require.False(t, cli.has(g2))
 	})
@@ -228,20 +285,22 @@ func TestDoGCAffinityGroups(t *testing.T) {
 			droppedTableIDs = append(droppedTableIDs, tid)
 			cli.seed(id)
 		}
+		hasAff := true
 		j := &model.Job{Version: model.JobVersion2, ID: 103, Type: model.ActionDropSchema, State: model.JobStateDone}
 		j.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: droppedTableIDs,
-			HasAffinityTables:  true,
+			HasAffinityTables:  &hasAff,
 		})
 		currentJob = encodeDecodeJob(t, j)
 
-		beforeCalls := cli.deleteCalls
-		beforeBatches := len(cli.deletedBatches)
+		beforeCalls := cli.deleteCallCount()
+		beforeBatches := len(cli.deletedBatchSnapshot())
 		var cache sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 103, ElementID: 1}, &cache))
-		require.Equal(t, beforeCalls+2, cli.deleteCalls)
-		require.Len(t, cli.deletedBatches[beforeBatches], 100)
-		require.Len(t, cli.deletedBatches[beforeBatches+1], 25)
+		require.Equal(t, beforeCalls+2, cli.deleteCallCount())
+		batches := cli.deletedBatchSnapshot()
+		require.Len(t, batches[beforeBatches], 100)
+		require.Len(t, batches[beforeBatches+1], 25)
 		for _, id := range ids {
 			require.False(t, cli.has(id))
 		}
@@ -308,10 +367,8 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		j.FillFinishedArgs(&model.DropTableArgs{})
 		currentJob = encodeDecodeJob(t, j)
 
-		cli.mu.Lock()
-		cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'busy'")
-		beforeCalls := cli.deleteCalls
-		cli.mu.Unlock()
+		cli.setDeleteErr(t, fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'busy'"))
+		beforeCalls := cli.deleteCallCount()
 		var sameRoundCache sync.Map
 		err := s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 107, ElementID: 1}, &sameRoundCache)
 		require.Error(t, err)
@@ -325,14 +382,10 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		// the cached failure without issuing another PD call.
 		err2 := s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 107, ElementID: 2}, &sameRoundCache)
 		require.Error(t, err2)
-		cli.mu.Lock()
-		require.Equal(t, beforeCalls+1, cli.deleteCalls)
-		cli.mu.Unlock()
+		require.Equal(t, beforeCalls+1, cli.deleteCallCount())
 
 		// Next GC round uses a fresh per-round cache and succeeds after PD recovers.
-		cli.mu.Lock()
-		cli.deleteErr = nil
-		cli.mu.Unlock()
+		cli.setDeleteErr(t, nil)
 		var nextRoundCache sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 107, ElementID: 1}, &nextRoundCache))
 		v, loaded = nextRoundCache.Load(int64(107))
@@ -350,14 +403,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		j.FillFinishedArgs(&model.DropTableArgs{})
 		currentJob = encodeDecodeJob(t, j)
 
-		cli.mu.Lock()
-		cli.deleteErr = fmt.Errorf("request pd http api failed with status: '%d %s', body: '404 page not found'", http.StatusNotFound, http.StatusText(http.StatusNotFound))
-		cli.mu.Unlock()
-		t.Cleanup(func() {
-			cli.mu.Lock()
-			cli.deleteErr = nil
-			cli.mu.Unlock()
-		})
+		cli.setDeleteErr(t, fmt.Errorf("request pd http api failed with status: '%d %s', body: '404 page not found'", http.StatusNotFound, http.StatusText(http.StatusNotFound)))
 		var cache sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 108, ElementID: 1}, &cache))
 		v, cached := cache.Load(int64(108))
@@ -390,16 +436,12 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		legacyTrue.RawArgs = []byte(fmt.Sprintf(`[%d,%d,1,0,false,null,false,null,null,%d,0,true]`, oldMVID, shadowID, oldMLogID))
 		currentJob = decodeStoredJob(t, legacyTrue)
 
-		cli.mu.Lock()
-		cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'busy'")
-		cli.mu.Unlock()
+		cli.setDeleteErr(t, fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'busy'"))
 		var cache1 sync.Map
 		require.Error(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 109, ElementID: 1}, &cache1))
 		require.True(t, cli.has(oldMVGroup))
 
-		cli.mu.Lock()
-		cli.deleteErr = nil
-		cli.mu.Unlock()
+		cli.setDeleteErr(t, nil)
 		var cache2 sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 109, ElementID: 1}, &cache2))
 		require.False(t, cli.has(oldMVGroup), "legacy #73720 true job must delete retired MV group")
@@ -421,14 +463,10 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		}
 		legacyFalse.RawArgs = []byte(fmt.Sprintf(`[%d,%d,1,0,false,null,false,null,null,0,0,false]`, oldMVID, shadowID))
 		currentJob = decodeStoredJob(t, legacyFalse)
-		cli.mu.Lock()
-		callsBeforeFalse := cli.deleteCalls
-		cli.mu.Unlock()
+		callsBeforeFalse := cli.deleteCallCount()
 		var cache4 sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 110, ElementID: 1}, &cache4))
-		cli.mu.Lock()
-		require.Equal(t, callsBeforeFalse, cli.deleteCalls)
-		cli.mu.Unlock()
+		require.Equal(t, callsBeforeFalse, cli.deleteCallCount())
 		require.True(t, cli.has(oldMVGroup))
 
 		// Case 4: Cancelled job with OldMViewHasAffinity=true must NOT issue any PD delete RPC.
@@ -446,15 +484,126 @@ func TestDoGCAffinityGroups(t *testing.T) {
 			OldMViewHasAffinity: true,
 		})
 		currentJob = encodeDecodeJob(t, legacyCancelled)
-		cli.mu.Lock()
-		callsBeforeCancel := cli.deleteCalls
-		cli.mu.Unlock()
+		callsBeforeCancel := cli.deleteCallCount()
 		var cache5 sync.Map
 		require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: 111, ElementID: 1}, &cache5))
-		cli.mu.Lock()
-		require.Equal(t, callsBeforeCancel, cli.deleteCalls)
-		cli.mu.Unlock()
+		require.Equal(t, callsBeforeCancel, cli.deleteCallCount())
 		require.True(t, cli.has(oldMVGroup))
+	})
+
+	t.Run("drop schema tri-state HasAffinityTables and old-owner history rewrite", func(t *testing.T) {
+		const (
+			tableID = int64(101)
+			partTbl = int64(202)
+			partID  = int64(203)
+		)
+		tableGroup := ddl.GetTableAffinityGroupID(codec, tableID)
+		partGroup := ddl.GetPartitionAffinityGroupID(codec, partTbl, partID)
+		unrelated := ddl.GetTableAffinityGroupID(codec, 999001)
+		droppedIDs := []int64{tableID, partTbl, partID}
+		want := []string{partGroup, tableGroup}
+		slices.Sort(want)
+		pd503 := fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'busy'")
+
+		for _, tc := range []struct {
+			name    string
+			baseJob int64
+			ver     model.JobVersion
+			raw     string
+		}{
+			{name: "v1", baseJob: 120, ver: model.JobVersion1, raw: `[[101,202,203]]`},
+			{name: "v2", baseJob: 130, ver: model.JobVersion2, raw: `{"all_dropped_table_ids":[101,202,203]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// 1. Explicit false (ordinary schema): zero PD GetAllGroups or Delete calls even on 503.
+				hasFalse := false
+				plainJob := &model.Job{Version: tc.ver, ID: tc.baseJob + 1, Type: model.ActionDropSchema, State: model.JobStateSynced}
+				plainJob.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: droppedIDs, HasAffinityTables: &hasFalse})
+				currentJob = encodeDecodeJob(t, plainJob)
+				cli.setGetAllErr(t, pd503)
+				getAllBefore := cli.getAllCallCount()
+				deleteBefore := cli.deleteCallCount()
+				var plainCache sync.Map
+				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 1, ElementID: 1}, &plainCache))
+				require.Equal(t, getAllBefore, cli.getAllCallCount(), "explicit false must not call GetAllAffinityGroups")
+				require.Equal(t, deleteBefore, cli.deleteCallCount(), "explicit false must not call BatchDeleteAffinityGroups")
+				cli.setGetAllErr(t, nil)
+
+				// 2. Explicit true (affinity schema): GetAllAffinityGroups 503 fails closed so range retries.
+				hasTrue := true
+				affJob := &model.Job{Version: tc.ver, ID: tc.baseJob + 2, Type: model.ActionDropSchema, State: model.JobStateSynced}
+				affJob.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: droppedIDs, HasAffinityTables: &hasTrue})
+				currentJob = encodeDecodeJob(t, affJob)
+				cli.seed(tableGroup, partGroup, unrelated)
+				cli.setGetAllErr(t, pd503)
+				var errCache sync.Map
+				require.Error(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 2, ElementID: 1}, &errCache))
+				require.True(t, cli.has(tableGroup))
+				require.True(t, cli.has(partGroup))
+				cli.setGetAllErr(t, nil)
+				var recoverCache sync.Map
+				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 2, ElementID: 1}, &recoverCache))
+				require.False(t, cli.has(tableGroup))
+				require.False(t, cli.has(partGroup))
+				require.True(t, cli.has(unrelated))
+
+				// 3. Unknown nil (old owner re-encodes new-owner JobStateDone history without HasAffinityTables):
+				// 503 on GetAllAffinityGroups fails closed (deduplicated per job within the round) so deleteRanges
+				// keeps the pending row and retries discovery after PD recovers.
+				newOwner := &model.Job{Version: tc.ver, ID: tc.baseJob + 3, Type: model.ActionDropSchema, State: model.JobStateDone}
+				newOwner.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: droppedIDs, HasAffinityTables: &hasTrue})
+				doneBytes, err := newOwner.Encode(true)
+				require.NoError(t, err)
+				var decoded model.Job
+				require.NoError(t, decoded.Decode(doneBytes))
+				decodedArgs, err := model.GetFinishedDropSchemaArgs(&decoded)
+				require.NoError(t, err)
+				require.Equal(t, droppedIDs, decodedArgs.AllDroppedTableIDs)
+				require.NotNil(t, decodedArgs.HasAffinityTables)
+				require.True(t, *decodedArgs.HasAffinityTables)
+
+				// Simulate an older DDL owner re-encoding DropSchemaArgs with only AllDroppedTableIDs.
+				history := &model.Job{Version: tc.ver, ID: tc.baseJob + 3, Type: model.ActionDropSchema, State: model.JobStateSynced}
+				history.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: slices.Clone(decodedArgs.AllDroppedTableIDs)})
+				archived, err := history.Encode(true)
+				require.NoError(t, err)
+				require.Equal(t, tc.raw, string(history.RawArgs))
+				if tc.ver == model.JobVersion1 {
+					var slots []json.RawMessage
+					require.NoError(t, json.Unmarshal(history.RawArgs, &slots))
+					require.Len(t, slots, 1)
+				}
+				var stored model.Job
+				require.NoError(t, stored.Decode(archived))
+				storedArgs, err := model.GetFinishedDropSchemaArgs(&stored)
+				require.NoError(t, err)
+				require.Equal(t, droppedIDs, storedArgs.AllDroppedTableIDs)
+				require.Nil(t, storedArgs.HasAffinityTables)
+
+				currentJob = &stored
+				cli.seed(tableGroup, partGroup, unrelated)
+				cli.setGetAllErr(t, pd503)
+				getAllBeforeUnknown := cli.getAllCallCount()
+				var unknownErrCache sync.Map
+				require.Error(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 3, ElementID: 1}, &unknownErrCache))
+				require.Error(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 3, ElementID: 2}, &unknownErrCache))
+				require.Equal(t, getAllBeforeUnknown+1, cli.getAllCallCount(), "unknown-affinity fallback probe must deduplicate per job within a GC round")
+				require.True(t, cli.has(tableGroup))
+				require.True(t, cli.has(partGroup))
+				cli.setGetAllErr(t, nil)
+
+				resolved, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), codec, &stored)
+				require.NoError(t, err)
+				require.Equal(t, want, resolved)
+				require.NotContains(t, resolved, unrelated)
+
+				var unknownOKCache sync.Map
+				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 3, ElementID: 1}, &unknownOKCache))
+				require.False(t, cli.has(tableGroup))
+				require.False(t, cli.has(partGroup))
+				require.True(t, cli.has(unrelated))
+			})
+		}
 	})
 }
 
@@ -476,6 +625,10 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	mustExecSQL(t, se, "create table tp_trunc(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
 	mustExecSQL(t, se, "create database db_drop_aff")
 	mustExecSQL(t, se, "create table db_drop_aff.td1(a int) affinity='table'")
+	mustExecSQL(t, se, "create database db_drop_rewritten")
+	mustExecSQL(t, se, "create table db_drop_rewritten.tr1(a int) affinity='table'")
+	mustExecSQL(t, se, "create database db_drop_plain")
+	mustExecSQL(t, se, "create table db_drop_plain.tp1(a int)")
 
 	is := s.dom.InfoSchema()
 	tDrop, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_drop"))
@@ -488,6 +641,12 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	td1, err := is.TableByName(context.Background(), ast.NewCIStr("db_drop_aff"), ast.NewCIStr("td1"))
 	require.NoError(t, err)
+	tr1, err := is.TableByName(context.Background(), ast.NewCIStr("db_drop_rewritten"), ast.NewCIStr("tr1"))
+	require.NoError(t, err)
+	rewrittenDB, ok := is.SchemaByName(ast.NewCIStr("db_drop_rewritten"))
+	require.True(t, ok)
+	plainDB, ok := is.SchemaByName(ast.NewCIStr("db_drop_plain"))
+	require.True(t, ok)
 
 	codec := s.store.GetCodec()
 	dropGroup := ddl.GetTableAffinityGroupID(codec, tDrop.Meta().ID)
@@ -498,12 +657,15 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	truncOldGroup := ddl.GetTableAffinityGroupID(codec, tTrunc.Meta().ID)
 	partOldGroup := ddl.GetPartitionAffinityGroupID(codec, tpTrunc.Meta().ID, tpTrunc.Meta().Partition.Definitions[0].ID)
 	dropDBGroup := ddl.GetTableAffinityGroupID(codec, td1.Meta().ID)
+	rewrittenDBGroup := ddl.GetTableAffinityGroupID(codec, tr1.Meta().ID)
 
 	mustExecSQL(t, se, "drop table t_drop")
 	mustExecSQL(t, se, "drop table tp_drop")
 	mustExecSQL(t, se, "truncate table t_trunc")
 	mustExecSQL(t, se, "alter table tp_trunc truncate partition p0")
 	mustExecSQL(t, se, "drop database db_drop_aff")
+	mustExecSQL(t, se, "drop database db_drop_rewritten")
+	mustExecSQL(t, se, "drop database db_drop_plain")
 
 	// Before GC safe point passes, all old affinity groups remain in PD.
 	require.True(t, cli.has(dropGroup))
@@ -513,6 +675,7 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.True(t, cli.has(truncOldGroup))
 	require.True(t, cli.has(partOldGroup))
 	require.True(t, cli.has(dropDBGroup))
+	require.True(t, cli.has(rewrittenDBGroup))
 
 	s.client.unsafeDestroyRangeHandler = func(_ string, _ *tikvrpc.Request) (*tikvrpc.Response, error) {
 		return &tikvrpc.Response{Resp: &kvrpcpb.UnsafeDestroyRangeResponse{}}, nil
@@ -521,9 +684,52 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 
 	ctx := gcContext()
 	futureSP := s.mustAllocTs(t) + 1000
-	cli.mu.Lock()
-	cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary'")
-	cli.mu.Unlock()
+	pendingBefore, err := util.LoadDeleteRanges(ctx, se, futureSP)
+	require.NoError(t, err)
+	var plainJobID, rewrittenJobID int64
+	var rewrittenHistoryJob *model.Job
+	for _, r := range pendingBefore {
+		hJob, hErr := ddl.GetHistoryJobByID(se, r.JobID)
+		require.NoError(t, hErr)
+		if hJob == nil || hJob.Type != model.ActionDropSchema {
+			continue
+		}
+		switch hJob.SchemaID {
+		case plainDB.ID:
+			plainJobID = r.JobID
+		case rewrittenDB.ID:
+			rewrittenJobID = r.JobID
+			origArgs, aErr := model.GetFinishedDropSchemaArgs(hJob)
+			require.NoError(t, aErr)
+			rewritten := &model.Job{
+				Version:    hJob.Version,
+				ID:         hJob.ID,
+				Type:       model.ActionDropSchema,
+				SchemaID:   hJob.SchemaID,
+				SchemaName: hJob.SchemaName,
+				State:      model.JobStateSynced,
+			}
+			rewritten.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: slices.Clone(origArgs.AllDroppedTableIDs)})
+			rewrittenHistoryJob = encodeDecodeJob(t, rewritten)
+			rewrittenArgs, aErr := model.GetFinishedDropSchemaArgs(rewrittenHistoryJob)
+			require.NoError(t, aErr)
+			require.Nil(t, rewrittenArgs.HasAffinityTables)
+		}
+	}
+	require.NotZero(t, plainJobID, "ordinary DROP DATABASE delete-range row must exist before GC")
+	require.NotZero(t, rewrittenJobID, "rewritten DROP DATABASE delete-range row must exist before GC")
+	require.NoError(t, failpoint.EnableCall("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", func(jobID int64, dst **model.Job) {
+		if jobID == rewrittenJobID {
+			*dst = rewrittenHistoryJob
+		}
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob"))
+	})
+
+	pd503 := fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary'")
+	cli.setGetAllErr(t, pd503)
+	cli.setDeleteErr(t, pd503)
 	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 1}))
 	require.True(t, cli.has(dropGroup))
 	for _, g := range tpDropGroups {
@@ -532,14 +738,22 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.True(t, cli.has(truncOldGroup))
 	require.True(t, cli.has(partOldGroup))
 	require.True(t, cli.has(dropDBGroup))
+	require.True(t, cli.has(rewrittenDBGroup))
 	pendingRanges, err := util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
 	require.NotEmpty(t, pendingRanges, "failed affinity GC must keep rows in mysql.gc_delete_range for retry")
+	hasRewrittenPending := false
+	for _, r := range pendingRanges {
+		require.NotEqual(t, plainJobID, r.JobID, "non-affinity DROP DATABASE range must complete even when PD affinity endpoints fail")
+		if r.JobID == rewrittenJobID {
+			hasRewrittenPending = true
+		}
+	}
+	require.True(t, hasRewrittenPending, "old-owner rewritten DROP DATABASE range must stay pending on transient PD 503")
 
-	// Clear error and rerun deleteRanges: old affinity groups are deleted and ranges completed.
-	cli.mu.Lock()
-	cli.deleteErr = nil
-	cli.mu.Unlock()
+	// Clear errors and rerun deleteRanges: old affinity groups (including the rewritten job's) are deleted and ranges completed.
+	cli.setGetAllErr(t, nil)
+	cli.setDeleteErr(t, nil)
 	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 1}))
 	require.False(t, cli.has(dropGroup))
 	for _, g := range tpDropGroups {
@@ -548,6 +762,7 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.False(t, cli.has(truncOldGroup))
 	require.False(t, cli.has(partOldGroup))
 	require.False(t, cli.has(dropDBGroup))
+	require.False(t, cli.has(rewrittenDBGroup))
 	pendingRanges, err = util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
 	require.Empty(t, pendingRanges)
@@ -601,14 +816,10 @@ func TestDeleteRangesDedupsSameJobAffinityFailurePerRound(t *testing.T) {
 
 	// Persistent PD 503 during round 1: all 12 ranges share one JobID, so only 1 PD
 	// batch delete call may be issued in this round, and all 12 rows stay pending.
-	cli.mu.Lock()
-	cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary'")
-	callsBefore := cli.deleteCalls
-	cli.mu.Unlock()
+	cli.setDeleteErr(t, fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary'"))
+	callsBefore := cli.deleteCallCount()
 	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 4}))
-	cli.mu.Lock()
-	require.Equal(t, callsBefore+1, cli.deleteCalls, "12 ranges of same JobID must issue only 1 PD batch delete call per round on 503")
-	cli.mu.Unlock()
+	require.Equal(t, callsBefore+1, cli.deleteCallCount(), "12 ranges of same JobID must issue only 1 PD batch delete call per round on 503")
 	pendingAfterErr, err := util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
 	require.Len(t, pendingAfterErr, tableCount)
@@ -617,14 +828,10 @@ func TestDeleteRangesDedupsSameJobAffinityFailurePerRound(t *testing.T) {
 	}
 
 	// Recover PD in round 2: 1 PD batch delete call completes all 12 ranges.
-	cli.mu.Lock()
-	cli.deleteErr = nil
-	callsBeforeRecover := cli.deleteCalls
-	cli.mu.Unlock()
+	cli.setDeleteErr(t, nil)
+	callsBeforeRecover := cli.deleteCallCount()
 	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 4}))
-	cli.mu.Lock()
-	require.Equal(t, callsBeforeRecover+1, cli.deleteCalls, "recovery round must issue only 1 PD batch delete call for all 12 ranges")
-	cli.mu.Unlock()
+	require.Equal(t, callsBeforeRecover+1, cli.deleteCallCount(), "recovery round must issue only 1 PD batch delete call for all 12 ranges")
 	pendingAfterRecover, err := util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
 	require.Empty(t, pendingAfterRecover)

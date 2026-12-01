@@ -145,7 +145,9 @@ type DropSchemaArgs struct {
 	FKCheck bool `json:"fk_check,omitempty"`
 	// this is the args for finished job. this list include all partition IDs too.
 	AllDroppedTableIDs []int64 `json:"all_dropped_table_ids,omitempty"`
-	HasAffinityTables  bool    `json:"has_affinity_tables,omitempty"`
+	// HasAffinityTables records whether the dropped schema had any affinity tables.
+	// Nil means unknown, such as a job finalized or re-encoded by an older TiDB node.
+	HasAffinityTables *bool `json:"has_affinity_tables,omitempty"`
 }
 
 func (a *DropSchemaArgs) getArgsV1(*Job) []any {
@@ -153,8 +155,8 @@ func (a *DropSchemaArgs) getArgsV1(*Job) []any {
 }
 
 func (a *DropSchemaArgs) getFinishedArgsV1(*Job) []any {
-	if a.HasAffinityTables {
-		return []any{a.AllDroppedTableIDs, a.HasAffinityTables}
+	if a.HasAffinityTables != nil {
+		return []any{a.AllDroppedTableIDs, *a.HasAffinityTables}
 	}
 	return []any{a.AllDroppedTableIDs}
 }
@@ -173,7 +175,7 @@ func GetFinishedDropSchemaArgs(job *Job) (*DropSchemaArgs, error) {
 	if job.Version == JobVersion1 {
 		var (
 			physicalTableIDs  []int64
-			hasAffinityTables bool
+			hasAffinityTables *bool
 		)
 		if err := job.decodeArgs(&physicalTableIDs, &hasAffinityTables); err != nil {
 			return nil, err
