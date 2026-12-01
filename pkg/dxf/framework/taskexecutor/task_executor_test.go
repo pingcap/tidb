@@ -643,6 +643,11 @@ func TestTaskExecutorRun(t *testing.T) {
 	})
 
 	t.Run("drain after retryable error demotes running subtask back to pending", func(t *testing.T) {
+		origRetry := scheduler.RetrySQLInterval
+		scheduler.RetrySQLInterval = time.Millisecond
+		t.Cleanup(func() {
+			scheduler.RetrySQLInterval = origRetry
+		})
 		e := newTaskExecutorRunEnv(t)
 		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
 		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
@@ -656,14 +661,62 @@ func TestTaskExecutorRun(t *testing.T) {
 			return retryErr
 		})
 		e.taskExecExt.EXPECT().IsRetryableError(retryErr).Return(true)
-		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
-			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
-			Return([]*proto.Subtask{e.runningSubtask2}, nil)
-		e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true)
-		e.taskTable.EXPECT().RunningSubtasksBack2Pending(
-			gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(nil)
+		// Transient failure on the first reset attempt is retried before releasing slots.
+		gomock.InOrder(
+			e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+				gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
+				Return([]*proto.Subtask{e.runningSubtask2}, nil),
+			e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true),
+			e.taskTable.EXPECT().RunningSubtasksBack2Pending(
+				gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(errors.New("transient sql err")),
+			e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+				gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
+				Return([]*proto.Subtask{e.runningSubtask2}, nil),
+			e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true),
+			e.taskTable.EXPECT().RunningSubtasksBack2Pending(
+				gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(nil),
+		)
 		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
 		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
+	t.Run("drain aborts startSubtask retry without running pending subtask", func(t *testing.T) {
+		origRetry, origMax := scheduler.RetrySQLInterval, scheduler.RetrySQLMaxInterval
+		scheduler.RetrySQLInterval, scheduler.RetrySQLMaxInterval = 10*time.Second, 10*time.Second
+		t.Cleanup(func() {
+			scheduler.RetrySQLInterval, scheduler.RetrySQLMaxInterval = origRetry, origMax
+		})
+		e := newTaskExecutorRunEnv(t)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).Return(nil)
+		attemptFailed := make(chan struct{})
+		e.taskTable.EXPECT().StartSubtask(gomock.Any(), e.pendingSubtask1.ID, "id").DoAndReturn(
+			func(context.Context, int64, string) error {
+				close(attemptFailed)
+				return errors.New("transient start err")
+			},
+		)
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+
+		done := make(chan struct{})
+		go func() {
+			e.taskExecutor.Run()
+			close(done)
+		}()
+		<-attemptFailed
+		time.Sleep(10 * time.Millisecond)
+		e.taskExecutor.Drain()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Drain did not abort startSubtask retry backoff")
+		}
 		require.True(t, e.ctrl.Satisfied())
 	})
 

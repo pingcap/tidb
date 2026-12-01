@@ -28,6 +28,7 @@ import (
 	mockDispatch "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mock"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/testutil"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -347,6 +348,15 @@ func TestResourceControl(t *testing.T) {
 			1: {proto.StepOne: 1, proto.StepTwo: 2},
 			2: {proto.StepOne: 2},
 		})
+		drained := make(chan struct{})
+		var drainOnce sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterDrainTaskExecutor", func(taskID int64) {
+			if taskID == 2 {
+				drainOnce.Do(func() {
+					close(drained)
+				})
+			}
+		})
 		c.runTaskAsyncWithParams("np", []int{16, 16}, []proto.ExtraParams{
 			{},
 			{NonPreemptible: true},
@@ -365,14 +375,17 @@ func TestResourceControl(t *testing.T) {
 		// waits for Task 2's running subtask to finish on the other node.
 		c.continueSubtasksByTask(1)
 		c.waitNewSubtasksNotIn(1, step1Subtasks[1], 1)
-		// Wait until the balancer places Task 1's 2nd StepTwo subtask onto Task 2's node,
-		// then wait several TaskCheckInterval (10ms) ticks so Task 2's executor receives
-		// Drain without canceling its currently running subtask.
+		// Wait until the balancer places Task 1's 2nd StepTwo subtask onto Task 2's node
+		// and Task 2's executor receives Drain without canceling its running subtask.
 		require.Eventually(t, func() bool {
 			sts, err := c.TaskMgr.GetActiveSubtasks(c.Ctx, 1)
 			return err == nil && len(sts) == 2 && sts[0].ExecID != sts[1].ExecID
 		}, 10*time.Second, 100*time.Millisecond)
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-drained:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Task 2 executor to drain")
+		}
 		curTask2Subtasks := c.getSubtasksByTask(2)
 		require.Len(t, curTask2Subtasks, 1)
 		for subtaskID := range step1Subtasks[2] {

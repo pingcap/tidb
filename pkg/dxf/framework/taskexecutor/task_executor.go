@@ -500,7 +500,7 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 		if err != nil {
 			// should ignore ErrSubtaskNotFound
 			// since it only means that the subtask not owned by current task executor.
-			if !goerrors.Is(err, storage.ErrSubtaskNotFound) {
+			if !goerrors.Is(err, storage.ErrSubtaskNotFound) && !goerrors.Is(err, context.Canceled) {
 				e.logger.Warn("start subtask meets error", zap.Error(err))
 			}
 			return errors.Trace(err)
@@ -706,6 +706,7 @@ func (e *BaseTaskExecutor) Drain() {
 		if e.drainCh != nil {
 			close(e.drainCh)
 		}
+		failpoint.InjectCall("afterDrainTaskExecutor", e.GetTaskBase().ID)
 	}
 }
 
@@ -715,22 +716,28 @@ func (e *BaseTaskExecutor) Drain() {
 // running on a live node after slots have been released.
 func (e *BaseTaskExecutor) resetRunningSubtasks() {
 	task := e.task.Load()
-	subtasks, err := e.taskTable.GetSubtasksByExecIDAndStepAndStates(
-		e.ctx, e.execID, task.ID, task.Step, proto.SubtaskStateRunning)
+	backoffer := backoff.NewExponential(scheduler.RetrySQLInterval, 2, scheduler.RetrySQLMaxInterval)
+	err := handle.RunWithRetry(e.ctx, scheduler.RetrySQLTimes, backoffer, e.logger,
+		func(ctx context.Context) (bool, error) {
+			subtasks, err := e.taskTable.GetSubtasksByExecIDAndStepAndStates(
+				ctx, e.execID, task.ID, task.Step, proto.SubtaskStateRunning)
+			if err != nil {
+				return true, err
+			}
+			toPending := make([]*proto.SubtaskBase, 0, len(subtasks))
+			for _, st := range subtasks {
+				if e.IsIdempotent(st) {
+					toPending = append(toPending, &st.SubtaskBase)
+				}
+			}
+			if len(toPending) == 0 {
+				return false, nil
+			}
+			return true, e.taskTable.RunningSubtasksBack2Pending(ctx, toPending)
+		},
+	)
 	if err != nil {
-		e.logger.Warn("get running subtasks on drain failed", zap.Error(err))
-		return
-	}
-	toPending := make([]*proto.SubtaskBase, 0, len(subtasks))
-	for _, st := range subtasks {
-		if e.IsIdempotent(st) {
-			toPending = append(toPending, &st.SubtaskBase)
-		}
-	}
-	if len(toPending) > 0 {
-		if err := e.taskTable.RunningSubtasksBack2Pending(e.ctx, toPending); err != nil {
-			e.logger.Warn("update running subtasks back to pending on drain failed", zap.Error(err))
-		}
+		e.logger.Warn("reset running subtasks to pending on drain failed", zap.Error(err))
 	}
 }
 
@@ -774,19 +781,36 @@ func (e *BaseTaskExecutor) updateSubtaskStateAndErrorImpl(ctx context.Context, e
 // the update will fail and task executor should not run the subtask.
 func (e *BaseTaskExecutor) startSubtask(ctx context.Context, subtaskID int64) error {
 	start := time.Now()
+	retryCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if e.drainCh != nil {
+		go func() {
+			select {
+			case <-e.drainCh:
+				cancel()
+			case <-retryCtx.Done():
+			}
+		}()
+	}
 	// retry for 3+6+12+24+(30-4)*30 ~= 825s ~= 14 minutes
 	backoffer := backoff.NewExponential(scheduler.RetrySQLInterval, 2, scheduler.RetrySQLMaxInterval)
-	err := handle.RunWithRetry(ctx, scheduler.RetrySQLTimes, backoffer, e.logger,
-		func(ctx context.Context) (bool, error) {
+	err := handle.RunWithRetry(retryCtx, scheduler.RetrySQLTimes, backoffer, e.logger,
+		func(_ context.Context) (bool, error) {
+			if e.draining.Load() {
+				return false, context.Canceled
+			}
 			err := e.taskTable.StartSubtask(ctx, subtaskID, e.execID)
 			if goerrors.Is(err, storage.ErrSubtaskNotFound) {
 				// No need to retry.
 				return false, err
 			}
+			if err != nil && e.draining.Load() {
+				return false, context.Canceled
+			}
 			return true, err
 		},
 	)
-	if err != nil && !goerrors.Is(err, storage.ErrSubtaskNotFound) {
+	if err != nil && !goerrors.Is(err, storage.ErrSubtaskNotFound) && !goerrors.Is(err, context.Canceled) {
 		e.logger.Error("failed to start subtask", zap.Int64("subtaskID", subtaskID),
 			zap.Duration("takes", time.Since(start)), zap.Error(err))
 	}
