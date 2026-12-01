@@ -48,32 +48,45 @@ func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
 		}
 		slices.SortFunc(samples[:], compare)
 		pivot := samples[len(samples)/2]
-		var boundary int
-		select {
-		case tokens <- struct{}{}:
-			// Partition disjoint halves while a worker slot is available.
-			middle := len(data) / 2
-			done := make(chan int, 1)
-			go func() {
-				done <- partitionForSort(data[:middle], pivot, compare)
-			}()
-			right := partitionForSort(data[middle:], pivot, compare)
-			left := <-done
-			// Return the partition slot before scheduling either child.
-			<-tokens
-			// Each half has low keys followed by high keys. Exchange the
-			// misplaced high tail of the left half and low head of the right
-			// half; their combined low range then has left+right elements.
-			for i, j := left, middle+right-1; i < middle && j >= middle; i, j = i+1, j-1 {
-				data[i], data[j] = data[j], data[i]
+		var lower, upper int
+		if compare(samples[len(samples)/2-1], pivot) == 0 || compare(pivot, samples[len(samples)/2+1]) == 0 {
+			// Duplicate pivot samples suggest a large equal range. Exclude it
+			// from recursion instead of repeatedly scanning and swapping it.
+			lower, upper = partitionEqualForSort(data, pivot, compare)
+		} else {
+			// Keep the two-way partition for mostly distinct keys to avoid
+			// moving every non-equal element through the three-way partition.
+			var boundary int
+			select {
+			case tokens <- struct{}{}:
+				// Partition disjoint halves while a worker slot is available.
+				middle := len(data) / 2
+				done := make(chan int, 1)
+				go func() {
+					done <- partitionForSort(data[:middle], pivot, compare)
+				}()
+				right := partitionForSort(data[middle:], pivot, compare)
+				left := <-done
+				// Return the partition slot before scheduling either child.
+				<-tokens
+				// Each half has low keys followed by high keys. Exchange the
+				// misplaced high tail of the left half and low head of the right
+				// half; their combined low range then has left+right elements.
+				for i, j := left, middle+right-1; i < middle && j >= middle; i, j = i+1, j-1 {
+					data[i], data[j] = data[j], data[i]
+				}
+				boundary = left + right
+			default:
+				boundary = partitionForSort(data, pivot, compare)
 			}
-			boundary = left + right
-		default:
-			boundary = partitionForSort(data, pivot, compare)
+			lower, upper = boundary, boundary
 		}
-		smaller, larger := data[:boundary], data[boundary:]
+		smaller, larger := data[:lower], data[upper:]
 		if len(smaller) > len(larger) {
 			smaller, larger = larger, smaller
+		}
+		if len(larger) == 0 {
+			return
 		}
 		select {
 		case tokens <- struct{}{}:
@@ -116,4 +129,24 @@ func partitionForSort[T any](data []T, pivot T, compare func(T, T) int) int {
 		right--
 	}
 	return left
+}
+
+// partitionEqualForSort groups data into keys less than, equal to, and greater
+// than pivot. The returned bounds enclose the equal range, which may be empty.
+func partitionEqualForSort[T any](data []T, pivot T, compare func(T, T) int) (lower, upper int) {
+	upper = len(data)
+	for next := 0; next < upper; {
+		switch order := compare(data[next], pivot); {
+		case order < 0:
+			data[lower], data[next] = data[next], data[lower]
+			lower++
+			next++
+		case order > 0:
+			upper--
+			data[next], data[upper] = data[upper], data[next]
+		default:
+			next++
+		}
+	}
+	return lower, upper
 }

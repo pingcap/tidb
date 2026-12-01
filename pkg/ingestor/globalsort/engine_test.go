@@ -324,17 +324,20 @@ func TestEngineSortConcurrency(t *testing.T) {
 	})
 	resume := []chan struct{}{make(chan struct{}), make(chan struct{})}
 	entered := make(chan uint64, 2)
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ingestor/globalsort/beforeSortKVs", func(e *Engine) {
+	var checkpoints [2]sync.Once
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ingestor/globalsort/duringSortKVs", func(e *Engine) {
 		idx := int(e.workerConcurrency.Load()) - 1
-		entered <- sorty.MaxGor
-		select {
-		case <-resume[idx]:
-		case <-ctx.Done():
-		}
+		checkpoints[idx].Do(func() {
+			entered <- sorty.MaxGor
+			select {
+			case <-resume[idx]:
+			case <-ctx.Done():
+			}
+		})
 	})
 	outputs := make([]chan engineapi.DataAndRanges, 2)
 	results := make([]chan error, 2)
-	observedMaxGor := make([]uint64, 0, 4)
+	observedMaxGor := make([]uint64, 0, 5)
 	for i := range 2 {
 		e := NewExternalEngine(ctx, &EngineConfig{
 			ExtStore: store, DataFiles: dataFiles, StatFiles: statFiles,
@@ -359,6 +362,8 @@ func TestEngineSortConcurrency(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
+	// Both engines have entered their comparators, after any sort budget setup.
+	observedMaxGor = append(observedMaxGor, sorty.MaxGor)
 	// Finish the first engine before the second: save/set/restore of a global
 	// budget would leave the first engine's budget behind after this ordering.
 	for i := range 2 {
@@ -375,7 +380,7 @@ func TestEngineSortConcurrency(t *testing.T) {
 		}, getAllDataFromDataAndRanges(t, &dr))
 		dr.Data.DecRef()
 	}
-	require.Equal(t, []uint64{originalMaxGor, originalMaxGor, originalMaxGor, originalMaxGor}, observedMaxGor,
+	require.Equal(t, []uint64{originalMaxGor, originalMaxGor, originalMaxGor, originalMaxGor, originalMaxGor}, observedMaxGor,
 		"engines must not change the process-wide sort budget, including after non-LIFO completion")
 }
 

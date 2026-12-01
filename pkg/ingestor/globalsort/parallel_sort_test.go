@@ -50,6 +50,23 @@ func TestParallelSort(t *testing.T) {
 				}
 				slices.Sort(data)
 				require.Equal(t, want, data)
+
+				data = slices.Clone(input)
+				lower, upper := partitionEqualForSort(data, pivot, cmp.Compare[int])
+				require.GreaterOrEqual(t, lower, 0)
+				require.LessOrEqual(t, lower, upper)
+				require.LessOrEqual(t, upper, len(data))
+				for _, value := range data[:lower] {
+					require.Less(t, value, pivot)
+				}
+				for _, value := range data[lower:upper] {
+					require.Equal(t, pivot, value)
+				}
+				for _, value := range data[upper:] {
+					require.Greater(t, value, pivot)
+				}
+				slices.Sort(data)
+				require.Equal(t, want, data)
 			}
 		}
 	})
@@ -65,6 +82,37 @@ func TestParallelSort(t *testing.T) {
 		}
 		return cmp.Compare(a.value, b.value)
 	}
+	t.Run("duplicate-work", func(t *testing.T) {
+		const size = 1 << 18
+		for _, cardinality := range []int{1, 8} {
+			for _, concurrency := range []int{1, 2, 8} {
+				t.Run(fmt.Sprintf("keys=%d/concurrency=%d", cardinality, concurrency), func(t *testing.T) {
+					data := make([]pair, size)
+					random := rand.New(rand.NewPCG(1, 2))
+					for i := range data {
+						data[i] = pair{key: random.IntN(cardinality), value: i}
+					}
+					want := slices.Clone(data)
+					slices.SortFunc(want, comparePair)
+					var comparisons atomic.Int64
+					parallelSort(data, func(a, b pair) int {
+						comparisons.Add(1)
+						return compare(a, b)
+					}, concurrency)
+					require.True(t, slices.IsSortedFunc(data, compare))
+					// Equal keys should leave the recursion together. Allow pivot
+					// sampling overhead without permitting repeated full partitions.
+					limit := int64(6 * size)
+					if cardinality == 1 {
+						limit = 2 * size
+					}
+					require.LessOrEqual(t, comparisons.Load(), limit)
+					slices.SortFunc(data, comparePair)
+					require.Equal(t, want, data)
+				})
+			}
+		}
+	})
 	patterns := []string{"random", "sorted", "reverse", "equal", "repeated", "sorted-runs", "organ-pipe"}
 	for _, size := range []int{
 		0, 1, 2, minParallelSortSize - 1, minParallelSortSize, minParallelSortSize + 1,
@@ -220,11 +268,24 @@ func benchmarkParallelSort(b *testing.B, size int) {
 			binary.BigEndian.PutUint64(value, uint64(i))
 			original[i] = kv{key: key, value: value}
 		}
-		for _, pattern := range []string{"random", "sorted-runs"} {
+		for _, pattern := range []string{"random", "sorted-runs", "equal", "low-cardinality"} {
 			input := slices.Clone(original)
-			if pattern == "sorted-runs" {
+			switch pattern {
+			case "sorted-runs":
 				for start := 0; start < size; start += size / 32 {
 					slices.SortFunc(input[start:start+size/32], compare)
+				}
+			case "equal", "low-cardinality":
+				// Use distinct buffers so equal-key comparisons still read the bytes.
+				duplicateKeys := make([]byte, size*keySize)
+				for i := range input {
+					key := duplicateKeys[i*keySize : (i+1)*keySize]
+					keyIndex := 0
+					if pattern == "low-cardinality" {
+						keyIndex = random.IntN(8)
+					}
+					copy(key, original[keyIndex].key)
+					input[i].key = key
 				}
 			}
 			for _, concurrency := range []int{1, 2, 8} {
