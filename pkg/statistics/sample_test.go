@@ -360,8 +360,6 @@ func SubTestCollectColumnStats(s *testSampleSuite) func(*testing.T) {
 			MaxSampleSize:   10000,
 			MaxBucketSize:   256,
 			MaxFMSketchSize: 1000,
-			CMSketchWidth:   2048,
-			CMSketchDepth:   8,
 			Collators:       make([]collate.Collator, 1),
 			ColsFieldType:   []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)},
 		}
@@ -371,7 +369,6 @@ func SubTestCollectColumnStats(s *testSampleSuite) func(*testing.T) {
 
 		require.Equal(t, int64(s.count), collectors[0].NullCount+collectors[0].Count)
 		require.Equal(t, int64(6232), collectors[0].FMSketch.NDV())
-		require.Equal(t, uint64(collectors[0].Count), collectors[0].CMSketch.TotalCount())
 		require.Equal(t, int64(s.count), pkBuilder.Count)
 		require.Equal(t, int64(s.count), pkBuilder.Hist().NDV)
 	}
@@ -386,8 +383,6 @@ func SubTestMergeSampleCollector(s *testSampleSuite) func(*testing.T) {
 			MaxSampleSize:   1000,
 			MaxBucketSize:   256,
 			MaxFMSketchSize: 1000,
-			CMSketchWidth:   2048,
-			CMSketchDepth:   8,
 			Collators:       make([]collate.Collator, 2),
 			ColsFieldType:   []*types.FieldType{types.NewFieldType(mysql.TypeLonglong), types.NewFieldType(mysql.TypeLonglong)},
 		}
@@ -403,7 +398,6 @@ func SubTestMergeSampleCollector(s *testSampleSuite) func(*testing.T) {
 		require.Len(t, collectors[0].Samples, 1000)
 		require.Equal(t, int64(1000), collectors[0].NullCount)
 		require.Equal(t, int64(19000), collectors[0].Count)
-		require.Equal(t, uint64(collectors[0].Count), collectors[0].CMSketch.TotalCount())
 	}
 }
 
@@ -416,8 +410,6 @@ func SubTestCollectorProtoConversion(s *testSampleSuite) func(*testing.T) {
 			MaxSampleSize:   10000,
 			MaxBucketSize:   256,
 			MaxFMSketchSize: 1000,
-			CMSketchWidth:   2048,
-			CMSketchDepth:   8,
 			Collators:       make([]collate.Collator, 2),
 			ColsFieldType:   []*types.FieldType{types.NewFieldType(mysql.TypeLonglong), types.NewFieldType(mysql.TypeLonglong)},
 		}
@@ -430,7 +422,6 @@ func SubTestCollectorProtoConversion(s *testSampleSuite) func(*testing.T) {
 			s := SampleCollectorFromProto(p)
 			require.Equal(t, s.Count, collector.Count)
 			require.Equal(t, s.NullCount, collector.NullCount)
-			require.Equal(t, s.CMSketch.TotalCount(), collector.CMSketch.TotalCount())
 			require.Equal(t, s.FMSketch.NDV(), collector.FMSketch.NDV())
 			require.Equal(t, s.TotalSize, collector.TotalSize)
 			require.Equal(t, len(s.Samples), len(collector.Samples))
