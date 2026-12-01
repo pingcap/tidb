@@ -26,6 +26,9 @@ import (
 	"github.com/pingcap/tidb/br/pkg/pdutil"
 	"github.com/pingcap/tidb/br/pkg/rtree"
 	"github.com/pingcap/tidb/br/pkg/utils"
+	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
@@ -232,7 +235,8 @@ func TestGetHistoryDDLJobs(t *testing.T) {
 	ts, err := s.cluster.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
 	require.NoErrorf(t, err, "Error get last ts: %s", err)
 
-	checkFn := func(lastTS uint64, ts uint64, jobsCount int) {
+	checkFn := func(t *testing.T, lastTS uint64, ts uint64, jobsCount int) []*model.Job {
+		t.Helper()
 		cipher := backuppb.CipherInfo{CipherType: encryptionpb.EncryptionMethod_PLAINTEXT}
 		metaWriter := metautil.NewMetaWriter(s.storage, metautil.MetaFileSize, false, "", &cipher)
 		ctx := context.Background()
@@ -259,12 +263,127 @@ func TestGetHistoryDDLJobs(t *testing.T) {
 		err = json.Unmarshal(allDDLJobsBytes, &allDDLJobs)
 		require.NoError(t, err)
 		require.Len(t, allDDLJobs, jobsCount)
+		return allDDLJobs
 	}
 
-	checkFn(lastTS1, ts, 11)
-	checkFn(lastTS2, ts, 9)
-	checkFn(lastTS1, lastTS2, 2)
-	checkFn(lastTS3, ts, 1)
+	checkFn(t, lastTS1, ts, 11)
+	checkFn(t, lastTS2, ts, 9)
+	checkFn(t, lastTS1, lastTS2, 2)
+	checkFn(t, lastTS3, ts, 1)
+
+	// Use the local transaction table for read-only transitions on mock storage.
+	for _, name := range []string{
+		"github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+		"github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL",
+	} {
+		require.NoError(t, failpoint.Enable(name, "return"))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(name)) })
+	}
+	tk.MustExec("create database noop_db character set utf8mb4 collate utf8mb4_bin")
+	for _, tc := range []struct {
+		name            string
+		statements      []string
+		zeroVersionJobs int
+		jobTypes        []model.ActionType
+	}{
+		{
+			name:       "ReadWriteNoop",
+			statements: []string{"alter database test_db read only = 0"},
+			jobTypes:   []model.ActionType{model.ActionAddColumn},
+		},
+		{
+			name: "ReadOnlyNoop",
+			statements: []string{
+				"alter database test_db read only = 1",
+				"alter database test_db read only = 1",
+			},
+			jobTypes: []model.ActionType{model.ActionAddColumn, model.ActionModifySchemaReadOnly},
+		},
+		{
+			name:       "OtherDatabaseNoop",
+			statements: []string{"alter database noop_db read only = 0"},
+			jobTypes:   []model.ActionType{model.ActionAddColumn},
+		},
+		{
+			name:            "CharsetNoopHistory",
+			zeroVersionJobs: 1,
+			jobTypes:        []model.ActionType{model.ActionAddColumn},
+		},
+		{
+			name:            "ZeroVersionHistoryBatch",
+			zeroVersionJobs: ddl.DefNumHistoryJobs,
+			jobTypes:        []model.ActionType{model.ActionAddColumn},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk.MustExec("alter database test_db read only = 0")
+			tk.MustExec("create table test_db." + tc.name + " (a int)")
+			lastTS, err := s.cluster.GetOracle().GetTimestamp(s.ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+			require.NoError(t, err)
+			tk.MustExec("alter table test_db." + tc.name + " add column b int default 7")
+			controlTS, err := s.cluster.GetOracle().GetTimestamp(s.ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+			require.NoError(t, err)
+			controlJobs := checkFn(t, lastTS, controlTS, 1)
+			require.Equal(t, model.ActionAddColumn, controlJobs[0].Type)
+
+			for _, statement := range tc.statements {
+				tk.MustExec(statement)
+			}
+			if tc.zeroVersionJobs > 0 {
+				// Identical charset SQL returns before submitting a job. Seed the
+				// worker's no-op history directly to cover other DDL types too.
+				err = kv.RunInNewTxn(s.ctx, s.cluster.Storage, true, func(_ context.Context, txn kv.Transaction) error {
+					m := meta.NewMutator(txn)
+					ids, err := m.GenGlobalIDs(tc.zeroVersionJobs)
+					if err != nil {
+						return err
+					}
+					for _, id := range ids {
+						job := &model.Job{
+							ID:          id,
+							Version:     model.GetJobVerInUse(),
+							Type:        model.ActionModifySchemaCharsetAndCollate,
+							State:       model.JobStateSynced,
+							SchemaState: model.StatePublic,
+							BinlogInfo:  &model.HistoryInfo{},
+						}
+						if err := m.AddHistoryDDLJob(job, true); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				require.NoError(t, err)
+			}
+			backupTS, err := s.cluster.GetOracle().GetTimestamp(s.ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+			require.NoError(t, err)
+			if tc.zeroVersionJobs > 0 {
+				m := meta.NewReader(s.cluster.Storage.GetSnapshot(kv.NewVersion(backupTS)))
+				history, err := ddl.GetLastNHistoryDDLJobs(m, tc.zeroVersionJobs+1)
+				require.NoError(t, err)
+				require.Len(t, history, tc.zeroVersionJobs+1)
+				for _, job := range history[:tc.zeroVersionJobs] {
+					require.Equal(t, model.ActionModifySchemaCharsetAndCollate, job.Type)
+					require.Equal(t, model.JobStateSynced, job.State)
+					require.NotNil(t, job.BinlogInfo)
+					require.Zero(t, job.BinlogInfo.SchemaVersion)
+				}
+				// A full zero-version batch must not hide the valid job on the next page.
+				require.Equal(t, controlJobs[0].ID, history[tc.zeroVersionJobs].ID)
+			}
+			jobs := checkFn(t, lastTS, backupTS, len(tc.jobTypes))
+			require.Equal(t, controlJobs[0].ID, jobs[0].ID)
+			for i, jobType := range tc.jobTypes {
+				require.Equal(t, jobType, jobs[i].Type)
+				require.Positive(t, jobs[i].BinlogInfo.SchemaVersion)
+			}
+			if tc.zeroVersionJobs > 0 {
+				tk.MustExec("alter table test_db." + tc.name + " add column c int")
+				jobs = checkFn(t, lastTS, backupTS, 1)
+				require.Equal(t, controlJobs[0].ID, jobs[0].ID)
+			}
+		})
+	}
 }
 
 func TestSkipUnsupportedDDLJob(t *testing.T) {

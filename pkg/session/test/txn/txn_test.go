@@ -507,6 +507,54 @@ func TestMemBufferCleanupMemoryLeak(t *testing.T) {
 }
 
 func TestPanicOnRollbackKilledTxn(t *testing.T) {
+	t.Run("commit cleanup", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(id int)")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t values(1)")
+		for range 6 {
+			tk.MustExec("insert into t select * from t")
+		}
+		tracker := memory.NewTracker(-1, -1)
+		tracker.IsRootTrackerOfSess = true
+		tracker.Killer = &sqlkiller.SQLKiller{}
+		tk.Session().GetSessionVars().MemTracker.AttachTo(tracker)
+		tracker.Killer.SendKillSignal(sqlkiller.QueryInterrupted)
+		var err error
+		require.NotPanics(t, func() { err = tk.Session().CommitTxn(context.Background()) })
+		require.NoError(t, err)
+		tracker.Killer.Reset()
+		tk.MustQuery("select count(*) from t").Check(testkit.Rows("64"))
+	})
+	t.Run("commit and rollback under TxnCtxMu", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_mu(id int)")
+
+		sv := tk.Session().GetSessionVars()
+		sv.InRestrictedSQL = true
+		internalCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnTTL)
+		tk.MustExecWithContext(internalCtx, "begin optimistic")
+		tk.MustQueryWithContext(internalCtx, "select * from t_mu").Check(testkit.Rows())
+		require.True(t, sv.HasReadOnlySkippedMDL())
+		tk.MustExecWithContext(internalCtx, "insert into t_mu values (1)")
+		sv.TxnCtxMu.Lock()
+		err := tk.Session().CommitTxn(internalCtx)
+		sv.TxnCtxMu.Unlock()
+		require.NoError(t, err)
+		require.False(t, sv.HasReadOnlySkippedMDL())
+		sv.InRestrictedSQL = false
+
+		tk.MustExec("begin optimistic")
+		tk.MustExec("insert into t_mu values (2)")
+		sv.TxnCtxMu.Lock()
+		tk.Session().RollbackTxn(context.Background())
+		sv.TxnCtxMu.Unlock()
+		tk.MustQuery("select count(*) from t_mu").Check(testkit.Rows("1"))
+	})
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

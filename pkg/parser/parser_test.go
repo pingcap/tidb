@@ -116,7 +116,7 @@ func TestSimple(t *testing.T) {
 		"delayed", "high_priority", "low_priority",
 		"cumeDist", "denseRank", "firstValue", "lag", "lastValue", "lead", "nthValue", "ntile",
 		"over", "percentRank", "rank", "row", "rows", "rowNumber", "window", "linear",
-		"match", "until", "placement", "tablesample", "failedLoginAttempts", "passwordLockTime",
+		"masking", "match", "until", "placement", "tablesample", "failedLoginAttempts", "passwordLockTime",
 		// TODO: support the following keywords
 		// "with",
 	}
@@ -435,6 +435,28 @@ func RunTest(t *testing.T, table []testCase, enableWindowFunc bool, MariaDB bool
 
 func TestMaterializedViewDDLStatements(t *testing.T) {
 	table := []testCase{
+		{
+			"CREATE MATERIALIZED VIEW IF NOT EXISTS test.mv (a) AS SELECT 1",
+			true,
+			"CREATE MATERIALIZED VIEW IF NOT EXISTS `test`.`mv` (`a`) AS SELECT 1",
+		},
+		{
+			"CREATE MATERIALIZED VIEW IF NOT EXISTS mv (a) COMMENT = 'c1' SHARD_ROW_ID_BITS = 4 REFRESH FAST ATTRIBUTES = 'x' AS SELECT 1",
+			true,
+			"CREATE MATERIALIZED VIEW IF NOT EXISTS `mv` (`a`) COMMENT = 'c1' SHARD_ROW_ID_BITS = 4 REFRESH FAST ATTRIBUTES = 'x' AS SELECT 1",
+		},
+		{
+			"CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON test.t (a,b)",
+			true,
+			"CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON `test`.`t` (`a`, `b`)",
+		},
+		{
+			"CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON t (a) SHARD_ROW_ID_BITS = 4 PURGE START WITH now() NEXT 300 ALERT ROWS 100",
+			true,
+			"CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON `t` (`a`) SHARD_ROW_ID_BITS = 4 PURGE START WITH NOW() NEXT 300 ALERT ROWS 100",
+		},
+		{"CREATE MATERIALIZED VIEW log (a) AS SELECT 1", true, "CREATE MATERIALIZED VIEW `log` (`a`) AS SELECT 1"},
+		{"CREATE MATERIALIZED VIEW IF NOT EXISTS log (a) AS SELECT 1", true, "CREATE MATERIALIZED VIEW IF NOT EXISTS `log` (`a`) AS SELECT 1"},
 		{"CREATE MATERIALIZED VIEW mv (a) AS SELECT 1", true, "CREATE MATERIALIZED VIEW \x60mv\x60 (\x60a\x60) AS SELECT 1"},
 		{"CREATE MATERIALIZED VIEW mv (a) COMMENT = 'c1' SHARD_ROW_ID_BITS = 2 PRE_SPLIT_REGIONS = 3 REFRESH FAST NEXT 300 ATTRIBUTES = 'x' AS SELECT 1", true, "CREATE MATERIALIZED VIEW \x60mv\x60 (\x60a\x60) COMMENT = 'c1' SHARD_ROW_ID_BITS = 2 PRE_SPLIT_REGIONS = 3 REFRESH FAST NEXT 300 ATTRIBUTES = 'x' AS SELECT 1"},
 		{"CREATE MATERIALIZED VIEW mv (a) COMMENT 'c1' AS SELECT 1", true, "CREATE MATERIALIZED VIEW \x60mv\x60 (\x60a\x60) COMMENT = 'c1' AS SELECT 1"},
@@ -452,6 +474,9 @@ func TestMaterializedViewDDLStatements(t *testing.T) {
 	}
 	RunTest(t, table, false, false)
 	wantTypes := []ast.StmtNode{
+		&ast.CreateMaterializedViewStmt{}, &ast.CreateMaterializedViewStmt{},
+		&ast.CreateMaterializedViewLogStmt{}, &ast.CreateMaterializedViewLogStmt{},
+		&ast.CreateMaterializedViewStmt{}, &ast.CreateMaterializedViewStmt{},
 		&ast.CreateMaterializedViewStmt{}, &ast.CreateMaterializedViewStmt{}, &ast.CreateMaterializedViewStmt{},
 		&ast.CreateMaterializedViewLogStmt{}, &ast.CreateMaterializedViewLogStmt{},
 		&ast.AlterMaterializedViewStmt{}, &ast.AlterMaterializedViewStmt{}, &ast.AlterMaterializedViewStmt{},
@@ -459,12 +484,22 @@ func TestMaterializedViewDDLStatements(t *testing.T) {
 		&ast.PurgeMaterializedViewLogStmt{}, &ast.PurgeMaterializedViewLogStmt{},
 		&ast.DropMaterializedViewStmt{}, &ast.DropMaterializedViewLogStmt{},
 	}
-	p := parser.New()
-	for i, tc := range table {
-		stmt, err := p.ParseOneStmt(tc.src, "", "")
-		require.NoError(t, err, tc.src)
-		require.IsType(t, wantTypes[i], stmt, tc.src)
+	for _, mode := range []mysql.SQLMode{0, mysql.ModeHighNotPrecedence} {
+		p := parser.New()
+		p.SetSQLMode(mode)
+		for i, tc := range table {
+			stmt, err := p.ParseOneStmt(tc.src, "", "")
+			require.NoError(t, err, "sql_mode=%v, sql=%s", mode, tc.src)
+			require.IsType(t, wantTypes[i], stmt, tc.src)
+			var restored strings.Builder
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags, &restored)), tc.src)
+			require.Equal(t, tc.restore, restored.String(), tc.src)
+		}
 	}
+	RunTest(t, []testCase{
+		{"CREATE MATERIALIZED VIEW mv IF NOT EXISTS (a) AS SELECT 1", false, ""},
+		{"CREATE MATERIALIZED VIEW LOG ON IF NOT EXISTS t (a)", false, ""},
+	}, false, false)
 }
 
 func TestRefreshMaterializedViewStatements(t *testing.T) {
@@ -497,6 +532,67 @@ func TestRefreshMaterializedViewStatements(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, ast.CancelMaterializedViewJobTypeRefresh, cancelStmt.Tp)
 	require.Equal(t, int64(42), cancelStmt.JobID)
+
+	viewName := &ast.TableName{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("mv")}
+	restoreCases := []struct {
+		name        string
+		stmt        ast.StmtNode
+		expectedSQL string
+		expectErr   string
+	}{
+		{
+			name: "implement timestamp bounds",
+			stmt: &ast.RefreshMaterializedViewImplementStmt{
+				RefreshStmt: &ast.RefreshMaterializedViewStmt{
+					ViewName: viewName,
+					Type:     ast.RefreshMaterializedViewTypeFast,
+				},
+				LastSuccessfulRefreshReadTSO: 4242,
+				TargetRefreshReadTSO:         5252,
+				MLogRetainedLowerTSO:         3131,
+				RegisteredMLogIDs:            []int64{1234},
+			},
+			expectedSQL: "IMPLEMENT FOR REFRESH MATERIALIZED VIEW `test`.`mv` FAST USING TIMESTAMP 4242 UP TO TIMESTAMP 5252 MLOG RETAINED LOWER TIMESTAMP 3131",
+		},
+		{
+			name: "fast ignores out of place complete type",
+			stmt: &ast.RefreshMaterializedViewStmt{
+				ViewName:     viewName,
+				Type:         ast.RefreshMaterializedViewTypeFast,
+				CompleteType: ast.RefreshMaterializedViewCompleteTypeOutOfPlace,
+			},
+			expectedSQL: "REFRESH MATERIALIZED VIEW `test`.`mv` FAST",
+		},
+		{
+			name: "fast ignores delta apply complete type",
+			stmt: &ast.RefreshMaterializedViewStmt{
+				ViewName:     viewName,
+				Type:         ast.RefreshMaterializedViewTypeFast,
+				CompleteType: ast.RefreshMaterializedViewCompleteTypeDeltaApply,
+			},
+			expectedSQL: "REFRESH MATERIALIZED VIEW `test`.`mv` FAST",
+		},
+		{
+			name: "complete type unspecified",
+			stmt: &ast.RefreshMaterializedViewStmt{
+				ViewName: viewName,
+				Type:     ast.RefreshMaterializedViewTypeComplete,
+			},
+			expectErr: "COMPLETE refresh mode must be specified explicitly",
+		},
+	}
+	for _, tc := range restoreCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sb strings.Builder
+			err := tc.stmt.Restore(NewRestoreCtx(DefaultRestoreFlags, &sb))
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedSQL, sb.String())
+		})
+	}
 }
 
 func TestMaterializedViewDuplicateOptionsErrMsg(t *testing.T) {
@@ -536,6 +632,7 @@ func TestMaterializedViewDuplicateOptionsErrMsg(t *testing.T) {
 func TestMaterializedViewCreateOptionOrder(t *testing.T) {
 	p := parser.New()
 	invalidCases := []string{
+		"CREATE MATERIALIZED VIEW mv (a) REFRESH FAST START WITH now() AS SELECT 1",
 		"CREATE MATERIALIZED VIEW mv (a) REFRESH FAST SHARD_ROW_ID_BITS = 4 AS SELECT 1",
 		"CREATE MATERIALIZED VIEW mv (a) ATTRIBUTES = 'x' REFRESH FAST AS SELECT 1",
 		"CREATE MATERIALIZED VIEW mv (a) REFRESH FAST REFRESH FAST AS SELECT 1",
@@ -3055,6 +3152,30 @@ func TestDDL(t *testing.T) {
 		{`alter database t PLACEMENT POLICY SET DEFAULT`, true, "ALTER DATABASE `t` PLACEMENT POLICY = `DEFAULT`"},
 		{"alter database t PLACEMENT POLICY=`DEFAULT`;", true, "ALTER DATABASE `t` PLACEMENT POLICY = `DEFAULT`"},
 		{`alter database t /*T![placement] PLACEMENT POLICY='DEFAULT' */;`, true, "ALTER DATABASE `t` PLACEMENT POLICY = `DEFAULT`"},
+		{"ALTER DATABASE test READ ONLY = 1", true, "ALTER DATABASE `test` READ ONLY = 1"},
+		{"ALTER DATABASE test READ ONLY = 0", true, "ALTER DATABASE `test` READ ONLY = 0"},
+		{"ALTER DATABASE test READ ONLY = default", true, "ALTER DATABASE `test` READ ONLY = DEFAULT"},
+		{"ALTER SCHEMA test READ ONLY = 1", true, "ALTER DATABASE `test` READ ONLY = 1"},
+		{"ALTER DATABASE test READ ONLY 1", true, "ALTER DATABASE `test` READ ONLY = 1"},
+		{"ALTER DATABASE READ ONLY 1", true, "ALTER DATABASE READ ONLY = 1"},
+		{"ALTER DATABASE test READ ONLY = 2", false, ""},
+		{"ALTER DATABASE test READ ONLY = '1'", false, ""},
+		{"ALTER DATABASE test READ ONLY = `1`", false, ""},
+		{"ALTER DATABASE test READ ONLY = true", false, ""},
+		{"CREATE DATABASE test READ ONLY = 1", false, ""},
+		{"ALTER DATABASE test CHARSET = gbk READ ONLY = 1", false, ""},
+		{"ALTER SCHEMA S READ ONLY only=on", false, ""},
+		{"ALTER SCHEMA S READ ONLY=off", false, ""},
+		{"ALTER SCHEMA S READ ONLY=-1", false, ""},
+		{"ALTER SCHEMA S READ-ONLY=0", false, ""},
+		{"ALTER SCHEMA S READ ONLY=0 READ ONLY=0", false, ""},
+		{"ALTER SCHEMA S READ ONLY=1 READ ONLY=0", false, ""},
+		{"ALTER SCHEMA S READ ONLY=default READ ONLY=1", false, ""},
+		{"ALTER SCHEMA S READ ONLY=default CHARSET=gbk", false, ""},
+		{"ALTER SCHEMA S READ ONLY=default COLLATION = utf8_general_ci", false, ""},
+		{"CREATE SCHEMA S(a INT, READ ONLY=0)", false, ""},
+		{"CREATE TABLE t(a INT READ ONLY=0)", false, ""},
+
 		// 5. create partition
 		{`create table m (c int) partition by range (c) (partition p1 values less than (200) primary_region="us");`, false, ""},
 		{`create table m (c int) partition by range (c) (partition p1 values less than (200) regions="us,3");`, false, ""},
@@ -5581,6 +5702,91 @@ func TestType(t *testing.T) {
 	RunTest(t, table, false, false)
 }
 
+func TestGeometryType(t *testing.T) {
+	table := []testCase{
+		// The nine spellings, case-insensitive. Both collection spellings are one type.
+		{"create table t (a Geometry, b point, c LineString, d POLYGON, e MultiPoint, f multilinestring, g MULTIPOLYGON, h GeometryCollection, i GeomCollection)", true, "CREATE TABLE `t` (`a` GEOMETRY,`b` POINT,`c` LINESTRING,`d` POLYGON,`e` MULTIPOINT,`f` MULTILINESTRING,`g` MULTIPOLYGON,`h` GEOMCOLLECTION,`i` GEOMCOLLECTION)"},
+		{"alter table t add column p point, modify column l linestring, change column a b geomcollection", true, "ALTER TABLE `t` ADD COLUMN `p` POINT, MODIFY COLUMN `l` LINESTRING, CHANGE COLUMN `a` `b` GEOMCOLLECTION"},
+		// No length, charset, sign or BINARY attribute.
+		{"create table t (p point(10))", false, ""},
+		{"create table t (p point unsigned)", false, ""},
+		{"create table t (p point binary)", false, ""},
+		{"create table t (p point character set utf8mb4)", false, ""},
+		{"create table t (p point charset binary)", false, ""},
+
+		// SRID in any position among the column attributes.
+		{"create table t (p point srid 4326)", true, "CREATE TABLE `t` (`p` POINT SRID 4326)"},
+		{"create table t (p point SRID 4326 not null, q point not null srid 0)", true, "CREATE TABLE `t` (`p` POINT SRID 4326 NOT NULL,`q` POINT NOT NULL SRID 0)"},
+		{"create table t (p point default null srid 0 comment 'c' srid 4326)", true, "CREATE TABLE `t` (`p` POINT DEFAULT NULL SRID 0 COMMENT 'c' SRID 4326)"},
+		{"create table t (p point as (point(1, 2)) stored srid 0)", true, "CREATE TABLE `t` (`p` POINT GENERATED ALWAYS AS(POINT(1, 2)) STORED SRID 0)"},
+		{"alter table t add column p point srid 4326, modify column q geometry srid 0, change column r s polygon srid 4326", true, "ALTER TABLE `t` ADD COLUMN `p` POINT SRID 4326, MODIFY COLUMN `q` GEOMETRY SRID 0, CHANGE COLUMN `r` `s` POLYGON SRID 4326"},
+		// Accepted on any column type here; DDL rejects it on a non-geometry column.
+		{"create table t (a int srid 4326)", true, "CREATE TABLE `t` (`a` INT SRID 4326)"},
+		// mysqldump writes the attribute in a version comment.
+		{"create table t (p point not null /*!80003 SRID 4326 */)", true, "CREATE TABLE `t` (`p` POINT NOT NULL SRID 4326)"},
+
+		// SRID takes an unsigned decimal or a hex literal, up to 4294967295.
+		{"create table t (p point srid 04326)", true, "CREATE TABLE `t` (`p` POINT SRID 4326)"},
+		{"create table t (p point srid 4294967295)", true, "CREATE TABLE `t` (`p` POINT SRID 4294967295)"},
+		{"create table t (p point srid 0x10E6, q point srid 0x10e6)", true, "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)"},
+		{"create table t (p point srid X'10E6', q point srid x'10e6')", true, "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)"},
+		{"create table t (p point srid 0x0000000000000000000010E6, q point srid 0xFFFFFFFF)", true, "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4294967295)"},
+		{"create table t (p point srid X'', q point srid 0x00)", true, "CREATE TABLE `t` (`p` POINT SRID 0,`q` POINT SRID 0)"},
+		{"create table t (p point srid)", false, ""},
+		{"create table t (p point srid 4326.0)", false, ""},
+		{"create table t (p point srid 4.326e3)", false, ""},
+		{"create table t (p point srid 18446744073709551616)", false, ""},
+		{"create table t (p point srid 0X10E6)", false, ""},
+		{"create table t (p point srid b'1000011100110')", false, ""},
+		{"create table t (p point srid 0b1000011100110)", false, ""},
+		{"create table t (p point srid -1)", false, ""},
+		{"create table t (p point srid +4326)", false, ""},
+		{"create table t (p point srid '4326')", false, ""},
+		{"create table t (p point srid (4326))", false, ""},
+		{"create table t (p point srid 0 + 4326)", false, ""},
+		{"create table t (p point srid (0 + 4326))", false, ""},
+		{"create table t (p point srid cast(4326 as unsigned))", false, ""},
+		{"create table t (p point srid @v)", false, ""},
+
+		// Every new keyword is non-reserved.
+		{"create table geometry (geometry geometry, point point, linestring linestring, polygon polygon, multipoint multipoint, multilinestring multilinestring, multipolygon multipolygon, geometrycollection geometrycollection, geomcollection geomcollection, srid int srid 0)", true, "CREATE TABLE `geometry` (`geometry` GEOMETRY,`point` POINT,`linestring` LINESTRING,`polygon` POLYGON,`multipoint` MULTIPOINT,`multilinestring` MULTILINESTRING,`multipolygon` MULTIPOLYGON,`geometrycollection` GEOMCOLLECTION,`geomcollection` GEOMCOLLECTION,`srid` INT SRID 0)"},
+		{"select geometry, srid, geomcollection as geometrycollection from srid as linestring", true, "SELECT `geometry`,`srid`,`geomcollection` AS `geometrycollection` FROM `srid` AS `linestring`"},
+
+		// The constructor names stay callable; GEOMETRY and SRID are not functions.
+		{"select Point(1, 2), LineString(Point(0, 0), Point(1, 1)), Polygon(LineString(Point(0, 0), Point(1, 0), Point(0, 1), Point(0, 0)))", true, "SELECT POINT(1, 2),LINESTRING(POINT(0, 0), POINT(1, 1)),POLYGON(LINESTRING(POINT(0, 0), POINT(1, 0), POINT(0, 1), POINT(0, 0)))"},
+		{"select MultiPoint(p), MultiLineString(l), MultiPolygon(y), GeometryCollection(p, l), GeomCollection(p, l)", true, "SELECT MULTIPOINT(`p`),MULTILINESTRING(`l`),MULTIPOLYGON(`y`),GEOMETRYCOLLECTION(`p`, `l`),GEOMCOLLECTION(`p`, `l`)"},
+		{"select Geometry(p)", false, ""},
+		{"select SRID(p)", false, ""},
+
+		// Spatial indexes as table constraints, as mysqldump writes them.
+		{"create table t (g point not null srid 4326, spatial key sk (g))", true, "CREATE TABLE `t` (`g` POINT NOT NULL SRID 4326,SPATIAL `sk`(`g`))"},
+		{"create table t (g geometry not null, spatial index (g), spatial (g) comment 'c' invisible)", true, "CREATE TABLE `t` (`g` GEOMETRY NOT NULL,SPATIAL(`g`),SPATIAL(`g`) COMMENT 'c' INVISIBLE)"},
+		{"alter table t add spatial index ai (g), add spatial key (g)", true, "ALTER TABLE `t` ADD SPATIAL `ai`(`g`), ADD SPATIAL(`g`)"},
+		{"create spatial index si on t (g)", true, "CREATE SPATIAL INDEX `si` ON `t` (`g`)"},
+		{"create table t (g point not null spatial)", false, ""},
+
+		// Spatial casts take the eight subtype spellings, not GEOMETRY, and no SRID.
+		{"select cast(g as point), cast(g as LineString), convert(g, polygon), cast(g as multipoint), cast(g as multilinestring), cast(g as multipolygon), cast(g as geometrycollection), cast(g as geomcollection) from t", true, "SELECT CAST(`g` AS POINT),CAST(`g` AS LINESTRING),CONVERT(`g`, POLYGON),CAST(`g` AS MULTIPOINT),CAST(`g` AS MULTILINESTRING),CAST(`g` AS MULTIPOLYGON),CAST(`g` AS GEOMCOLLECTION),CAST(`g` AS GEOMCOLLECTION) FROM `t`"},
+		{"select cast(0x00000000010100000000000000000000000000000000000000 as point)", true, "SELECT CAST(x'00000000010100000000000000000000000000000000000000' AS POINT)"},
+		{"select cast(g as point array) from t", true, "SELECT CAST(`g` AS POINT ARRAY) FROM `t`"},
+		{"select cast(g as geometry) from t", false, ""},
+		{"select cast(g as point srid 4326) from t", false, ""},
+	}
+	RunTest(t, table, false, false)
+
+	p := parser.New()
+	for _, src := range []string{
+		"create table t (p point srid 4294967296)",
+		"create table t (p point srid 18446744073709551615)",
+		"create table t (p point srid 0x100000000)",
+		"create table t (p point srid X'010000000000000000')",
+		"alter table t add column p point srid 4294967296",
+	} {
+		_, _, err := p.Parse(src, "", "")
+		require.EqualError(t, err, "[parser:1690]SRID value is out of range in 'SRID'", src)
+	}
+}
+
 func TestPrivilege(t *testing.T) {
 	table := []testCase{
 		// for create user
@@ -5735,6 +5941,9 @@ func TestPrivilege(t *testing.T) {
 		{"GRANT EXECUTE ON PROCEDURE mydb.myproc TO 'someuser'@'somehost'", true, "GRANT EXECUTE ON PROCEDURE `mydb`.`myproc` TO `someuser`@`somehost`"},
 		{"GRANT APPLICATION_PASSWORD_ADMIN,AUDIT_ADMIN ON *.* TO 'root'@'localhost'", true, "GRANT APPLICATION_PASSWORD_ADMIN, AUDIT_ADMIN ON *.* TO `root`@`localhost`"},
 		{"GRANT LOAD FROM S3, SELECT INTO S3, INVOKE LAMBDA, INVOKE SAGEMAKER, INVOKE COMPREHEND ON *.* TO 'root'@'localhost'", true, "GRANT LOAD FROM S3, SELECT INTO S3, INVOKE LAMBDA, INVOKE SAGEMAKER, INVOKE COMPREHEND ON *.* TO `root`@`localhost`"},
+		{"GRANT CREATE MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT CREATE MASKING POLICY ON *.* TO `security_admin`@`%`"},
+		{"GRANT ALTER MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT ALTER MASKING POLICY ON *.* TO `security_admin`@`%`"},
+		{"GRANT DROP MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT DROP MASKING POLICY ON *.* TO `security_admin`@`%`"},
 		{"GRANT PROXY ON 'localuser'@'localhost' TO 'externaluser'@'somehost'", true, "GRANT PROXY ON `localuser`@`localhost` TO `externaluser`@`somehost`"},
 		{"GRANT PROXY ON ''@'' TO 'root'@'localhost' WITH GRANT OPTION", true, "GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION"},
 		{"GRANT PROXY ON 'proxied_user' TO 'proxy_user1', 'proxy_user2'", true, "GRANT PROXY ON `proxied_user`@`%` TO `proxy_user1`@`%`, `proxy_user2`@`%`"},
@@ -5758,6 +5967,9 @@ func TestPrivilege(t *testing.T) {
 		{"REVOKE EXECUTE ON FUNCTION db.func FROM 'user'@'localhost'", true, "REVOKE EXECUTE ON FUNCTION `db`.`func` FROM `user`@`localhost`"},
 		{"REVOKE EXECUTE ON PROCEDURE db.func FROM 'user'@'localhost'", true, "REVOKE EXECUTE ON PROCEDURE `db`.`func` FROM `user`@`localhost`"},
 		{"REVOKE APPLICATION_PASSWORD_ADMIN,AUDIT_ADMIN ON *.* FROM 'root'@'localhost'", true, "REVOKE APPLICATION_PASSWORD_ADMIN, AUDIT_ADMIN ON *.* FROM `root`@`localhost`"},
+		{"REVOKE CREATE MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE CREATE MASKING POLICY ON *.* FROM `security_admin`@`%`"},
+		{"REVOKE ALTER MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE ALTER MASKING POLICY ON *.* FROM `security_admin`@`%`"},
+		{"REVOKE DROP MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE DROP MASKING POLICY ON *.* FROM `security_admin`@`%`"},
 		{"revoke all privileges, grant option from u1", true, "REVOKE ALL, GRANT OPTION ON *.* FROM `u1`@`%`"},                             // special case syntax
 		{"revoke all privileges, grant option from u1, u2, u3", true, "REVOKE ALL, GRANT OPTION ON *.* FROM `u1`@`%`, `u2`@`%`, `u3`@`%`"}, // special case syntax
 	}

@@ -16,6 +16,7 @@ package issyncer
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/ngaut/pools"
@@ -30,7 +31,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
-	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/domainutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -76,9 +76,11 @@ const (
 
 // Loader is the main structure for syncing the info schema.
 type Loader struct {
-	mode      LoadMode
-	store     kv.Storage
-	infoCache *infoschema.InfoCache
+	schemaLease       time.Duration
+	schemaLoadContext context.Context
+	mode              LoadMode
+	store             kv.Storage
+	infoCache         *infoschema.InfoCache
 	// deferFn is used to release infoschema object lazily during v1 and v2 switch
 	deferFn *deferFn
 	// if true, it means the loader is used for cross keyspace, we only allow
@@ -97,6 +99,10 @@ type Loader struct {
 	// CachedTable need internal session to access some system tables, such as
 	// mysql.table_cache_meta
 	sysExecutorFactory func() (pools.Resource, error)
+	// legacyNextGen records whether the target is a NextGen keyspace retaining
+	// Classic system-table IDs.
+	// A nil pointer means the layout has not been initialized yet.
+	legacyNextGen atomic.Pointer[bool]
 }
 
 func newLoader(store kv.Storage, infoCache *infoschema.InfoCache, deferFn *deferFn, filter Filter) *Loader {
@@ -122,6 +128,11 @@ func NewLoaderForCrossKS(store kv.Storage, infoCache *infoschema.InfoCache) *Loa
 		crossKS:   true,
 		logger:    logutil.BgLogger().With(zap.String("targetKS", store.GetKeyspace()), zap.Stringer("mode", mode)),
 	}
+}
+
+func (l *Loader) isLegacyNextGen() bool {
+	val := l.legacyNextGen.Load()
+	return val != nil && *val
 }
 
 // initFields initializes some fields of the Loader.
@@ -152,6 +163,13 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 	// the meta region leader is slow.
 	snapshot.SetOption(kv.TiKVClientReadTimeout, uint64(3000)) // 3000ms.
 	m := meta.NewReader(snapshot)
+	if l.legacyNextGen.Load() == nil {
+		val, err := m.IsLegacyNextGen()
+		if err != nil {
+			return nil, false, 0, nil, errors.Trace(err)
+		}
+		l.legacyNextGen.CompareAndSwap(nil, &val)
+	}
 	neededSchemaVersion, err := m.GetSchemaVersionWithNonEmptyDiff()
 	if err != nil {
 		return nil, false, 0, nil, err
@@ -192,6 +210,7 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 
 		// try to insert here as well to correct the schemaTs if previous is wrong
 		// the insert method check if schemaTs is zero
+		infoschema.UpdateMaskingPolicySnapshotTS(is, startTS)
 		l.infoCache.Insert(is, schemaTs)
 
 		if !isV1V2Switch {
@@ -212,6 +231,9 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 		if err == nil {
 			infoschema_metrics.LoadSchemaDurationLoadDiff.Observe(time.Since(startTime).Seconds())
 			isV2, _ := infoschema.IsV2(is)
+			if !isSnapshot {
+				l.preloadMaskingPolicies(is, beginTime)
+			}
 			l.infoCache.Insert(is, schemaTs)
 			l.logger.Info("diff load InfoSchema success",
 				zap.Bool("isV2", isV2),
@@ -239,6 +261,7 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 	})
 
 	// full load.
+	failpoint.InjectCall("beforeFullLoadFetchSchemas")
 	schemas, err := l.fetchAllSchemasWithTables(m, schemaCacheSize)
 	if err != nil {
 		return nil, false, currentSchemaVersion, nil, err
@@ -277,6 +300,9 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 		return nil, false, currentSchemaVersion, nil, err
 	}
 	is := builder.Build(startTS)
+	if !isSnapshot {
+		l.preloadMaskingPolicies(is, beginTime)
+	}
 	isV2, _ := infoschema.IsV2(is)
 	l.logger.Info("full load InfoSchema success",
 		zap.Bool("isV2", isV2),
@@ -295,27 +321,62 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 	return is, false, currentSchemaVersion, nil, nil
 }
 
-func (l *Loader) skipLoadingDiff(diff *model.SchemaDiff) bool {
+func (l *Loader) skipLoadingDiff(m meta.Reader, diff *model.SchemaDiff) (bool, error) {
 	if l.filter != nil {
 		var latestIS infoschema.InfoSchema
 		if l.infoCache != nil {
 			latestIS = l.infoCache.GetLatest()
 		}
 		if l.filter.SkipLoadDiff(diff, latestIS) {
-			return true
+			return true, nil
 		}
 	}
 
 	if !l.crossKS {
-		return false
+		return false, nil
 	}
 
 	// for cross keyspace loader, we only load diff related to system tables.
 	// we don't check AffectedOpts, as we forbid doing DDL which involve multiple
 	// table IDs on system tables in nextgen, such as RenameTables, TruncateTable,
 	// ExchangePartition, etc.
-	isRelatedToSystemTables := metadef.IsReservedID(diff.TableID) || metadef.IsReservedID(diff.OldTableID)
-	return !isRelatedToSystemTables
+	is := l.infoCache.GetLatest()
+	isLegacyNextGen := l.isLegacyNextGen()
+	isRelatedToSystemTables := infoschema.IsSystemTableInNextGen(is, isLegacyNextGen, diff.TableID) ||
+		infoschema.IsSystemTableInNextGen(is, isLegacyNextGen, diff.OldTableID)
+	if isRelatedToSystemTables || !isLegacyNextGen {
+		return !isRelatedToSystemTables, nil
+	}
+
+	// A newly created legacy built-in is absent from the cached schema. Resolve
+	// unknown IDs from the same snapshot used to apply the diffs, including later
+	// changes in this batch, so assumed servers can acknowledge the table's MDL.
+	oldSchemaID := diff.OldSchemaID
+	if oldSchemaID == 0 {
+		oldSchemaID = diff.SchemaID
+	}
+	for _, ref := range [...]struct{ schemaID, tableID int64 }{
+		{diff.SchemaID, diff.TableID}, {oldSchemaID, diff.OldTableID},
+	} {
+		if ref.tableID == 0 {
+			continue
+		}
+		if _, ok := is.TableItemByID(ref.tableID); ok {
+			continue
+		}
+		db, ok := is.SchemaByID(ref.schemaID)
+		if !ok || !metadef.IsSystemDB(db.Name.L) {
+			continue
+		}
+		tbl, err := m.GetTable(ref.schemaID, ref.tableID)
+		if err != nil {
+			return false, errors.Trace(err)
+		}
+		if tbl != nil && metadef.IsBuiltinSystemTable(db.Name.L, tbl.Name.L) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // tryLoadSchemaDiffs tries to only load latest schema changes.
@@ -369,7 +430,11 @@ func (l *Loader) tryLoadSchemaDiffs(useV2 bool, m meta.Reader, usedVersion, newV
 	actions := make([]uint64, 0, len(diffs))
 	diffTypes := make([]string, 0, len(diffs))
 	for _, diff := range diffs {
-		if l.skipLoadingDiff(diff) {
+		skip, err := l.skipLoadingDiff(m, diff)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if skip {
 			// we still need to set the schema version even if we skip loading
 			// the diff to reflect where the I_S has been synced to.
 			builder.SetSchemaVersion(diff.Version)
@@ -401,19 +466,7 @@ func (l *Loader) tryLoadSchemaDiffs(useV2 bool, m meta.Reader, usedVersion, newV
 
 // Returns the timestamp of a schema version, which is the commit timestamp of the schema diff
 func (l *Loader) getTimestampForSchemaVersionWithNonEmptyDiff(m meta.Reader, version int64, startTS uint64) (uint64, error) {
-	tikvStore, ok := l.store.(helper.Storage)
-	if ok {
-		newHelper := helper.NewHelper(tikvStore)
-		mvccResp, err := newHelper.GetMvccByEncodedKeyWithTS(m.EncodeSchemaDiffKey(version), startTS)
-		if err != nil {
-			return 0, err
-		}
-		if mvccResp == nil || mvccResp.Info == nil || len(mvccResp.Info.Writes) == 0 {
-			return 0, errors.Errorf("There is no Write MVCC info for the schema version")
-		}
-		return mvccResp.Info.Writes[0].CommitTs, nil
-	}
-	return 0, errors.Errorf("cannot get store from domain")
+	return meta.GetSchemaDiffCommitTS(m, l.store, version, startTS)
 }
 
 // fetchAllSchemasWithTables fetches all schemas with their tables.
@@ -421,7 +474,14 @@ func (l *Loader) fetchAllSchemasWithTables(m meta.Reader, schemaCacheSize uint64
 	allSchemas []*model.DBInfo, err error) {
 	if l.crossKS {
 		var dbInfo *model.DBInfo
-		dbInfo, err = m.GetDatabase(metadef.SystemDatabaseID)
+		systemDBID, err := m.GetSystemDBID()
+		if err != nil {
+			return nil, err
+		}
+		if systemDBID == 0 {
+			return nil, errors.New("system database not found")
+		}
+		dbInfo, err = m.GetDatabase(systemDBID)
 		if err != nil {
 			return nil, err
 		}

@@ -297,7 +297,79 @@ func TestMisc(t *testing.T) {
 	require.NoError(t, txn.Rollback())
 }
 
+func testRefreshSchemaReadOnly(t *testing.T) {
+	for _, useV2 := range []bool{false, true} {
+		for _, action := range []model.ActionType{model.ActionRefreshMeta, model.ActionModifySchemaReadOnly} {
+			r := internal.CreateAutoIDRequirement(t)
+			t.Cleanup(func() { require.NoError(t, r.Store().Close()) })
+			db := internal.MockDBInfo(t, r.Store(), "refresh_read_only")
+			db.Charset, db.Collate = "latin1", "latin1_bin"
+			internal.AddDB(t, r.Store(), db)
+			tbl := internal.MockTableInfo(t, r.Store(), "kept_table")
+			internal.AddTable(t, r.Store(), db.ID, tbl)
+			db.Deprecated.Tables = []*model.TableInfo{tbl}
+			data := NewData()
+			builder := NewBuilder(r, vardef.SchemaCacheSize.Load(), nil, data, useV2)
+			require.NoError(t, builder.InitWithDBInfos([]*model.DBInfo{db}, nil, nil, nil, 1))
+			is := builder.Build(math.MaxUint64)
+			for i, readOnly := range []bool{true, false, true} {
+				oldIS := is
+				previous, ok := oldIS.SchemaByID(db.ID)
+				require.True(t, ok)
+				previousCharset, previousCollate := previous.Charset, previous.Collate
+				db = previous.Clone()
+				db.ReadOnly = readOnly
+				if i == 2 && action == model.ActionRefreshMeta {
+					db.Charset, db.Collate = "utf8mb4", "utf8mb4_bin"
+				}
+				txn, err := r.Store().Begin()
+				require.NoError(t, err)
+				m := meta.NewMutator(txn)
+				require.NoError(t, m.UpdateDatabase(db))
+				builder = NewBuilder(r, vardef.SchemaCacheSize.Load(), nil, data, useV2)
+				require.NoError(t, builder.InitWithOldInfoSchema(is))
+				_, err = builder.ApplyDiff(m, &model.SchemaDiff{Type: action, SchemaID: db.ID, Version: int64(i + 2), IsRefreshMeta: action == model.ActionRefreshMeta})
+				require.NoError(t, err)
+				is = builder.Build(math.MaxUint64)
+				updated, ok := is.SchemaByID(db.ID)
+				require.True(t, ok)
+				require.Equal(t, readOnly, updated.ReadOnly)
+				oldDB, ok := oldIS.SchemaByID(db.ID)
+				require.True(t, ok)
+				require.Equal(t, previous.ReadOnly, oldDB.ReadOnly)
+				require.NotEqual(t, updated.ReadOnly, oldDB.ReadOnly, "older schema snapshots must stay immutable")
+				require.Equal(t, db.Charset, updated.Charset)
+				require.Equal(t, db.Collate, updated.Collate)
+				require.Equal(t, previousCharset, oldDB.Charset)
+				require.Equal(t, previousCollate, oldDB.Collate)
+				for _, snapshot := range []InfoSchema{oldIS, is} {
+					got, err := snapshot.TableByName(context.Background(), db.Name, tbl.Name)
+					require.NoError(t, err)
+					require.Equal(t, tbl.ID, got.Meta().ID)
+				}
+				require.NoError(t, txn.Rollback())
+			}
+		}
+		t.Run("missing cached schema", func(t *testing.T) {
+			r := internal.CreateAutoIDRequirement(t)
+			t.Cleanup(func() { require.NoError(t, r.Store().Close()) })
+			db := internal.MockDBInfo(t, r.Store(), "missing_cached")
+			internal.AddDB(t, r.Store(), db)
+			builder := NewBuilder(r, vardef.SchemaCacheSize.Load(), nil, NewData(), useV2)
+			require.NoError(t, builder.InitWithDBInfos(nil, nil, nil, nil, 1))
+			txn, err := r.Store().Begin()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, txn.Rollback()) }()
+			require.NotPanics(t, func() {
+				_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{Type: model.ActionModifySchemaReadOnly, SchemaID: db.ID, Version: 2})
+			})
+			require.ErrorIs(t, err, ErrDatabaseNotExists)
+		})
+	}
+}
+
 func TestBundles(t *testing.T) {
+	t.Run("refresh schema read-only flag", testRefreshSchemaReadOnly)
 	t.Run("drop schema streams table IDs", testDropSchemaStreamsTableIDs)
 	t.Run("collect physical table IDs propagates iteration errors", testCollectPhysicalTableIDsPropagatesIterationErrors)
 	t.Run("retry flashback in progress", testRetryOnFlashbackInProgress)
@@ -668,6 +740,23 @@ func updateTableSpecialAttribute(t *testing.T, dbInfo *model.DBInfo, tblInfo *mo
 	return nil
 }
 
+func TestSpecialAttributeGroupsByDatabase(t *testing.T) {
+	is := NewInfoSchemaV2(nil, nil, NewData())
+	is.base().schemaMetaVersion = 1
+	for dbIndex, dbName := range []string{"a", "z"} {
+		for i := range int64(3) {
+			info := &model.TableInfo{ID: int64(dbIndex)*10 + i + 1, Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}}
+			btreeSet(&is.Data.tableInfoResident, tableInfoItem{dbName: ast.NewCIStr(dbName), tableID: info.ID, schemaVersion: 1, tableInfo: info})
+		}
+	}
+	results := is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute)
+	require.Len(t, results, 2)
+	for i, dbName := range []string{"z", "a"} {
+		require.Equal(t, dbName, results[i].DBName.L)
+		require.Len(t, results[i].TableInfos, 3)
+	}
+}
+
 func TestSpecialAttributeCorrectnessInSchemaChange(t *testing.T) {
 	r := internal.CreateAutoIDRequirement(t)
 	defer func() {
@@ -995,4 +1084,25 @@ func TestGCOldFKVersion(t *testing.T) {
 		ChildTable:  ast.NewCIStr("t"),
 		ChildFKName: ast.NewCIStr("fk"),
 	}, got[0])
+}
+
+func TestSpecialAttributeCrossDatabaseRename(t *testing.T) {
+	for _, dbs := range [][2]string{{"z_db", "a_db"}, {"a_db", "z_db"}} {
+		t.Run(dbs[0]+"_to_"+dbs[1], func(t *testing.T) {
+			is := NewInfoSchemaV2(nil, nil, NewData())
+			info := &model.TableInfo{ID: 100, Name: ast.NewCIStr("t1"), Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}}
+			btreeSet(&is.Data.tableInfoResident, tableInfoItem{dbName: ast.NewCIStr(dbs[0]), tableID: info.ID, schemaVersion: 1, tableInfo: info})
+			btreeSet(&is.Data.tableInfoResident, tableInfoItem{dbName: ast.NewCIStr(dbs[0]), tableID: info.ID, schemaVersion: 2, tomb: true})
+			btreeSet(&is.Data.tableInfoResident, tableInfoItem{dbName: ast.NewCIStr(dbs[1]), tableID: info.ID, schemaVersion: 2, tableInfo: info})
+			is.base().schemaMetaVersion = 1
+			before := is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute)
+			require.Len(t, before, 1)
+			require.Equal(t, dbs[0], before[0].DBName.L)
+			is.base().schemaMetaVersion = 2
+			after := is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute)
+			require.Len(t, after, 1)
+			require.Equal(t, dbs[1], after[0].DBName.L)
+			require.Equal(t, []*model.TableInfo{info}, after[0].TableInfos)
+		})
+	}
 }

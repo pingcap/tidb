@@ -3158,22 +3158,25 @@ func TestProxyProtocolWithIpFallbackable(t *testing.T) {
 			config.User = "root"
 		},
 		func(dbt *testkit.DBTestKit) {
-			rows := dbt.MustQuery("SHOW PROCESSLIST;")
+			rows := dbt.MustQuery("SELECT HOST FROM information_schema.processlist WHERE ID = CONNECTION_ID()")
 			records := cli.Rows(t, rows)
+			require.Len(t, records, 1)
 			require.Contains(t, records[0], "192.168.1.2:60055")
-		},
-	)
 
-	cli2 := testserverclient.NewTestServerClient()
-	cli2.Port = serverPort
-	cli2.RunTests(t,
-		func(config *mysql.Config) {
-			config.User = "root"
-		},
-		func(dbt *testkit.DBTestKit) {
-			rows := dbt.MustQuery("SHOW PROCESSLIST;")
-			records := cli.Rows(t, rows)
-			require.Contains(t, records[0], "127.0.0.1:")
+			// Keep the proxied session visible while checking the direct connection.
+			cli2 := testserverclient.NewTestServerClient()
+			cli2.Port = serverPort
+			cli2.RunTests(t,
+				func(config *mysql.Config) {
+					config.User = "root"
+				},
+				func(dbt *testkit.DBTestKit) {
+					rows := dbt.MustQuery("SELECT HOST FROM information_schema.processlist WHERE ID = CONNECTION_ID()")
+					records := cli.Rows(t, rows)
+					require.Len(t, records, 1)
+					require.Contains(t, records[0], "127.0.0.1:")
+				},
+			)
 		},
 	)
 }
@@ -4303,4 +4306,45 @@ func TestLoadDataLocalPessimisticRetryDesync(t *testing.T) {
 		require.NoError(t, err, "connection should be usable after the deadlock")
 		require.Equal(t, 0, count)
 	})
+}
+
+func TestMaskingPolicyRoleCacheInvalidation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create user masking_user")
+	admin.MustExec("create role masking_role")
+	admin.MustExec("grant masking_role to masking_user")
+	admin.MustExec("set default role masking_role to masking_user")
+	admin.MustExec("create table test.masking_role_cache(c varchar(20))")
+	admin.MustExec("insert into test.masking_role_cache values ('secret')")
+	admin.MustExec("grant select on test.masking_role_cache to masking_user")
+	admin.MustExec("create masking policy p_role on test.masking_role_cache(c) as case when current_role() != 'NONE' then c else mask_full(c) end")
+
+	user := testkit.NewTestKit(t, store)
+	require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "masking_user", Hostname: "%"}, nil, nil, nil))
+	for _, tc := range []struct {
+		sql    string
+		result string
+	}{
+		{"set role masking_role", "secret"},
+		{"set role none", "XXXXXX"},
+		{"set role default", "secret"},
+		{"set role all except masking_role", "XXXXXX"},
+		{"set role all", "secret"},
+	} {
+		user.MustQuery("select c from test.masking_role_cache")
+		cached, _ := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+		require.NotNil(t, cached)
+		user.MustExec(tc.sql)
+		cached, _ = user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+		require.Nil(t, cached, tc.sql)
+		user.MustQuery("select c from test.masking_role_cache").Check(testkit.Rows(tc.result))
+	}
+
+	cached, version := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+	user.MustExecToErr("set role ungranted_masking_role")
+	after, afterVersion := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+	require.Same(t, cached, after)
+	require.Equal(t, version, afterVersion)
+	user.MustQuery("select c from test.masking_role_cache").Check(testkit.Rows("secret"))
 }

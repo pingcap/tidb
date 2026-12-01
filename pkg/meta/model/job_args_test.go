@@ -132,6 +132,18 @@ func TestModifySchemaArgs(t *testing.T) {
 			require.EqualValues(t, inArgs.PolicyRef, args.PolicyRef)
 		}
 	}
+	inArgs = &ModifySchemaArgs{
+		ReadOnly:   true,
+		DDLStartTS: 123,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionModifySchemaReadOnly)))
+		args, err := GetModifySchemaArgs(j2)
+		require.NoError(t, err)
+		require.True(t, args.ReadOnly)
+		require.Equal(t, uint64(123), args.DDLStartTS)
+	}
 }
 
 func TestCreateTableArgs(t *testing.T) {
@@ -301,9 +313,25 @@ func TestTruncateTableArgs(t *testing.T) {
 				require.Equal(t, true, args.FKCheck)
 			} else {
 				require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+				require.False(t, args.AffinityGroupsPrepared)
 			}
 			require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
 		}
+	}
+
+	preparedArgs := &TruncateTableArgs{
+		OldPartitionIDs:        []int64{11, 2},
+		NewPartitionIDs:        []int64{2, 3},
+		AffinityGroupsPrepared: true,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, preparedArgs, v, ActionTruncateTablePartition)))
+		args, err := GetTruncateTableArgs(j2)
+		require.NoError(t, err)
+		require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+		require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
+		require.True(t, args.AffinityGroupsPrepared)
 	}
 
 	inArgs = &TruncateTableArgs{
@@ -678,19 +706,23 @@ func TestGetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(t *testing.T) {
 	revision := uint64(789)
 	testCases := []*RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
 		{
+			OldMLogID:                          501,
+			NewMLogID:                          502,
 			OldMViewID:                         101,
 			ShadowTableID:                      202,
-			BuildReadTSO:                       303,
+			BuildReadTSO:                       (uint64(1) << 63) + 303,
+			BuildSources:                       []MViewRefreshSource{{TableID: 20, MLogID: 30}, {TableID: 21}},
 			ExpectedOldMViewRevision:           &revision,
 			ExpectedLastSuccessReadTSO:         404,
 			ExpectedLastSuccessReadTSONull:     false,
 			NextRefreshUnixSeconds:             &nextRefreshUnixSeconds,
 			ShouldUpdateNextRefreshUnixSeconds: true,
+			OldMViewHasAffinity:                true,
 		},
 		{
 			OldMViewID:                         101,
 			ShadowTableID:                      202,
-			BuildReadTSO:                       303,
+			BuildReadTSO:                       (uint64(1) << 63) + 303,
 			ExpectedLastSuccessReadTSONull:     true,
 			NextRefreshUnixSeconds:             nil,
 			ShouldUpdateNextRefreshUnixSeconds: true,
@@ -698,7 +730,7 @@ func TestGetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(t *testing.T) {
 		{
 			OldMViewID:                         101,
 			ShadowTableID:                      202,
-			BuildReadTSO:                       303,
+			BuildReadTSO:                       (uint64(1) << 63) + 303,
 			ExpectedLastSuccessReadTSONull:     true,
 			NextRefreshUnixSeconds:             nil,
 			ShouldUpdateNextRefreshUnixSeconds: false,
@@ -1050,6 +1082,7 @@ func TestMaskingPolicyArgs(t *testing.T) {
 		PolicyName:     ast.NewCIStr("policy_name"),
 		PolicyID:       123,
 		ReplaceOnExist: false,
+		AlterAction:    MaskingPolicyAlterRestrictOn,
 	}
 	for _, tp := range []ActionType{ActionCreateMaskingPolicy, ActionAlterMaskingPolicy, ActionDropMaskingPolicy} {
 		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
@@ -1064,10 +1097,54 @@ func TestMaskingPolicyArgs(t *testing.T) {
 			} else if tp == ActionAlterMaskingPolicy {
 				require.EqualValues(t, inArgs.Policy, args.Policy)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
+				require.EqualValues(t, inArgs.AlterAction, args.AlterAction)
 			} else {
 				require.EqualValues(t, inArgs.PolicyName, args.PolicyName)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
 			}
+		}
+	}
+
+	// Golden payloads use release-8.5's persisted values. Parser AST enums
+	// differ between branches and must not change the meaning of these jobs.
+	for _, tc := range []struct {
+		name, v1, v2 string
+		action       MaskingPolicyAlterAction
+	}{
+		{"enable", `[{"id":1},61]`, `{"policy":{"id":1},"policy_id":1,"alter_action":61}`, MaskingPolicyAlterEnable},
+		{"disable", `[{"id":1},62]`, `{"policy":{"id":1},"policy_id":1,"alter_action":62}`, MaskingPolicyAlterDisable},
+		{"expression", `[{"id":1},64]`, `{"policy":{"id":1},"policy_id":1,"alter_action":64}`, MaskingPolicyAlterExpression},
+		{"restrict_on", `[{"id":1},65]`, `{"policy":{"id":1},"policy_id":1,"alter_action":65}`, MaskingPolicyAlterRestrictOn},
+		// Jobs from before AlterAction carry a full replacement policy.
+		{"legacy", `[{"id":1}]`, `{"policy":{"id":1},"policy_id":1}`, 0},
+	} {
+		for _, ver := range []JobVersion{JobVersion1, JobVersion2} {
+			t.Run(tc.name+"/"+ver.String(), func(t *testing.T) {
+				raw := tc.v1
+				if ver == JobVersion2 {
+					raw = tc.v2
+				}
+				job := &Job{Version: ver, Type: ActionAlterMaskingPolicy, SchemaID: 1, RawArgs: json.RawMessage(raw)}
+				args, err := GetMaskingPolicyArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, tc.action, args.AlterAction)
+				if tc.action != 0 {
+					encoded := &Job{}
+					require.NoError(t, encoded.Decode(getJobBytes(t, args, ver, ActionAlterMaskingPolicy)))
+					if ver == JobVersion1 {
+						var payload, want []json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.Len(t, payload, 2)
+						require.JSONEq(t, string(want[1]), string(payload[1]))
+					} else {
+						var payload, want map[string]json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.JSONEq(t, string(want["alter_action"]), string(payload["alter_action"]))
+					}
+				}
+			})
 		}
 	}
 }
@@ -1446,4 +1523,19 @@ func TestModifyColumnsArgs(t *testing.T) {
 	var rawArgs []json.RawMessage
 	require.NoError(t, json.Unmarshal(j2.RawArgs, &rawArgs))
 	require.Len(t, rawArgs, 5)
+}
+
+func TestAlterTableAffinityArgs(t *testing.T) {
+	for _, version := range []JobVersion{JobVersion1, JobVersion2} {
+		for _, newAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelPartition}} {
+			for _, oldAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelTable}, {Level: ast.TableAffinityLevelPartition}} {
+				args := &AlterTableAffinityArgs{Affinity: newAffinity, OldAffinity: oldAffinity}
+				job := &Job{}
+				require.NoError(t, job.Decode(getJobBytes(t, args, version, ActionAlterTableAffinity)))
+				decoded, err := GetAlterTableAffinityArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, args, decoded)
+			}
+		}
+	}
 }

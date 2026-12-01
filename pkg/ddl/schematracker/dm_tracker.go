@@ -319,6 +319,9 @@ func (d *SchemaTracker) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast
 
 	mlogName := model.MaterializedViewLogTableName(baseTable.Name)
 	if _, err := d.TableByName(context.Background(), schemaName, mlogName); err == nil {
+		if s.IfNotExists {
+			return nil
+		}
 		return infoschema.ErrTableExists.GenWithStackByArgs(ast.Ident{Schema: schemaName, Name: mlogName})
 	} else if !infoschema.ErrTableNotExists.Equal(err) {
 		return err
@@ -400,6 +403,7 @@ func (*SchemaTracker) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 	int64,
 	int64,
 	uint64,
+	[]model.MViewRefreshSource,
 	*uint64,
 	uint64,
 	bool,
@@ -1175,6 +1179,17 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 					_ = d.PutTable(ident.Schema, tblInfo)
 
 					handledCharsetOrCollate = true
+				case ast.TableOptionAffinity:
+					affinity, affinityErr := model.NewTableAffinityInfoWithLevel(opt.StrValue)
+					if affinityErr != nil {
+						return dbterror.ErrInvalidTableAffinity.GenWithStackByArgs("'" + opt.StrValue + "'")
+					}
+					tblInfo, err = d.TableClonedByName(ident.Schema, ident.Name)
+					if err != nil {
+						return errors.Trace(err)
+					}
+					tblInfo.Affinity = affinity
+					err = d.PutTable(ident.Schema, tblInfo)
 				case ast.TableOptionPlacementPolicy:
 				case ast.TableOptionEngine:
 				case ast.TableOptionEngineAttribute, ast.TableOptionStorageClass:

@@ -16,6 +16,7 @@ package ingestctrl
 
 import (
 	"context"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -32,22 +33,13 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/log"
-	"github.com/pingcap/tidb/pkg/lightning/manual"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/tikv/client-go/v2/oracle"
 	tikvclient "github.com/tikv/client-go/v2/tikv"
-	"go.uber.org/atomic"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
-)
-
-var (
-	// RunInTest indicates whether the current process is running in test.
-	RunInTest bool
-	// LastAlloc is the last ID allocator.
-	LastAlloc atomic.Pointer[manual.Allocator]
 )
 
 // StoreHelper have some api to help encode or store KV data
@@ -57,20 +49,19 @@ type StoreHelper interface {
 }
 
 // engineManager manages local engines. External engines are owned by their
-// callers, see Backend.IngestExternalEngine.
+// callers, see Ingestor.IngestExternalEngine.
 type engineManager struct {
 	BackendConfig
 	StoreHelper
-	engines     sync.Map // sync version of map[uuid.UUID]*Engine
+	engines sync.Map // sync version of map[uuid.UUID]*Engine
+	// bufferPool is borrowed from Ingestor and outlives local engines.
 	bufferPool  *membuf.Pool
 	duplicateDB *pebble.DB
 	keyAdapter  common.KeyAdapter
 	logger      log.Logger
 }
 
-var inMemTest = false
-
-func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.Logger) (_ *engineManager, err error) {
+func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.Logger, bufferPool *membuf.Pool) (_ *engineManager, err error) {
 	var duplicateDB *pebble.DB
 	defer func() {
 		if err != nil && duplicateDB != nil {
@@ -90,21 +81,11 @@ func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.
 		}
 		keyAdapter = common.DupDetectKeyAdapter{}
 	}
-	alloc := manual.Allocator{}
-	if RunInTest {
-		alloc.RefCnt = new(atomic.Int64)
-		LastAlloc.Store(&alloc)
-	}
-	var opts = make([]membuf.Option, 0, 1)
-	if !inMemTest {
-		// otherwise, we use the default allocator that can be tracked by golang runtime.
-		opts = append(opts, membuf.WithAllocator(alloc))
-	}
 	return &engineManager{
 		BackendConfig: config,
 		StoreHelper:   storeHelper,
 		engines:       sync.Map{},
-		bufferPool:    membuf.NewPool(opts...),
+		bufferPool:    bufferPool,
 		duplicateDB:   duplicateDB,
 		keyAdapter:    keyAdapter,
 		logger:        logger,
@@ -224,16 +205,38 @@ func (em *engineManager) openEngineDB(engineUUID uuid.UUID, readOnly bool) (*peb
 	}
 
 	dbPath := filepath.Join(em.LocalStoreDir, engineUUID.String())
-	db, err := pebble.Open(dbPath, opt)
+	db, err := openPebbleDB(dbPath, opt)
 	return db, errors.Trace(err)
 }
 
+func openPebbleDB(dbPath string, opts *pebble.Options) (*pebble.DB, error) {
+	if opts.FS != nil {
+		return pebble.Open(dbPath, opts)
+	}
+
+	// Keep ownership of Pebble's default disk-health-checking FS until Open succeeds.
+	// A failed Open returns no DB, so there is otherwise no handle that can close it.
+	// See https://github.com/pingcap/tidb/issues/71107.
+	opts = opts.Clone().EnsureDefaults()
+	fsCloser, ok := opts.FS.(io.Closer)
+	db, err := pebble.Open(dbPath, opts)
+	if err != nil && ok {
+		_ = fsCloser.Close()
+	}
+	return db, err
+}
+
 // openEngine must be called with holding mutex of Engine.
-func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) error {
+func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) (retErr error) {
 	db, err := em.openEngineDB(engineUUID, false)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if retErr != nil {
+			_ = db.Close()
+		}
+	}()
 
 	sstDir := engineSSTDir(em.LocalStoreDir, engineUUID)
 	if !cfg.KeepSortDir {
@@ -246,25 +249,43 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 			return errors.Trace(err)
 		}
 	}
-	engineCtx, cancel := context.WithCancel(ctx)
 
-	e, _ := em.engines.LoadOrStore(engineUUID, &Engine{
-		UUID:               engineUUID,
-		sstDir:             sstDir,
-		sstMetasChan:       make(chan metaOrFlush, 64),
-		ctx:                engineCtx,
-		cancel:             cancel,
-		config:             cfg.Local,
-		tableInfo:          cfg.TableInfo,
-		duplicateDetection: em.DupeDetectEnabled,
-		dupDetectOpt:       em.DuplicateDetectOpt,
-		duplicateDB:        em.duplicateDB,
-		keyAdapter:         em.keyAdapter,
-		logger:             log.Wrap(logutil.Logger(ctx)),
-	})
-	engine := e.(*Engine)
-	engine.lock(importMutexStateOpen)
-	defer engine.unlock()
+	var engine *Engine
+	e, loaded := em.engines.Load(engineUUID)
+	if loaded {
+		engine = e.(*Engine)
+		engine.lock(importMutexStateOpen)
+		defer func() {
+			if retErr != nil {
+				engine.db.Store(nil)
+			}
+			engine.unlock()
+		}()
+	} else {
+		engineCtx, cancel := context.WithCancel(ctx)
+		defer func() {
+			if retErr != nil {
+				cancel()
+			}
+		}()
+		engine = &Engine{
+			UUID:               engineUUID,
+			sstDir:             sstDir,
+			sstMetasChan:       make(chan metaOrFlush, 64),
+			ctx:                engineCtx,
+			cancel:             cancel,
+			config:             cfg.Local,
+			tableInfo:          cfg.TableInfo,
+			duplicateDetection: em.DupeDetectEnabled,
+			dupDetectOpt:       em.DuplicateDetectOpt,
+			duplicateDB:        em.duplicateDB,
+			keyAdapter:         em.keyAdapter,
+			logger:             log.Wrap(logutil.Logger(ctx)),
+		}
+		engine.lock(importMutexStateOpen)
+		defer engine.unlock()
+	}
+
 	engine.db.Store(db)
 	engine.sstIngester = dbSSTIngester{e: engine}
 	if err = engine.loadEngineMeta(); err != nil {
@@ -280,6 +301,9 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 	}
 	engine.wg.Add(1)
 	go engine.ingestSSTLoop()
+	if !loaded {
+		em.engines.Store(engineUUID, engine)
+	}
 	return nil
 }
 
@@ -337,7 +361,7 @@ func (em *engineManager) getImportedKVCount(engineUUID uuid.UUID) int64 {
 func (em *engineManager) resetEngine(
 	ctx context.Context,
 	engineUUID uuid.UUID,
-	skipAllocTS bool,
+	ts uint64,
 ) error {
 	// the only way to reset the engine + reclaim the space is to delete and reopen it 🤷
 	localEngine := em.lockEngine(engineUUID, importMutexStateClose)
@@ -355,14 +379,14 @@ func (em *engineManager) resetEngine(
 	db, err := em.openEngineDB(engineUUID, false)
 	if err == nil {
 		localEngine.db.Store(db)
-		localEngine.engineMeta = engineMeta{}
+		localEngine.engineMeta = engineMeta{TS: ts}
 		if !common.IsDirExists(localEngine.sstDir) {
 			if err := os.Mkdir(localEngine.sstDir, 0o750); err != nil {
 				return errors.Trace(err)
 			}
 		}
-		if !skipAllocTS {
-			if err = em.allocateTSIfNotExists(ctx, localEngine); err != nil {
+		if ts > 0 {
+			if err = localEngine.saveEngineMeta(); err != nil {
 				return errors.Trace(err)
 			}
 		}
@@ -472,7 +496,6 @@ func (em *engineManager) close() {
 		e.unlock()
 	}
 	em.engines = sync.Map{}
-	em.bufferPool.Destroy()
 
 	if em.duplicateDB != nil {
 		// Check if there are duplicates that are not collected.
@@ -523,7 +546,7 @@ func (em *engineManager) totalMemoryConsume() int64 {
 		}
 		return true
 	})
-	return memConsume + em.bufferPool.TotalSize()
+	return memConsume
 }
 
 func (em *engineManager) getDuplicateDB() *pebble.DB {
@@ -532,10 +555,6 @@ func (em *engineManager) getDuplicateDB() *pebble.DB {
 
 func (em *engineManager) getKeyAdapter() common.KeyAdapter {
 	return em.keyAdapter
-}
-
-func (em *engineManager) getBufferPool() *membuf.Pool {
-	return em.bufferPool
 }
 
 // only used in tests
@@ -568,7 +587,7 @@ func openDuplicateDB(storeDir string) (*pebble.DB, error) {
 	failpoint.Inject("slowCreateFS", func() {
 		opts.FS = slowCreateFS{vfs.Default}
 	})
-	return pebble.Open(dbPath, opts)
+	return openPebbleDB(dbPath, opts)
 }
 
 func prepareSortDir(config BackendConfig) error {
