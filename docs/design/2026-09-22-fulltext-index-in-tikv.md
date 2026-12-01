@@ -67,7 +67,11 @@ SELECT id FROM articles WHERE MATCH(body) AGAINST('分布式数据库' IN BOOLEA
   `MATCH` on a column that has no index.
 - Words are equal when the column's collation says so, as in InnoDB: a
   `_bin` column searches case-sensitively, a `0900_ai_ci` column ignores
-  case and accents.
+  case and accents. TiDB's default collation is `utf8mb4_bin`, so a column
+  declared without one searches case-sensitively, where MySQL's default
+  `utf8mb4_0900_ai_ci` does not; a ported schema that relied on the default
+  names a `_ci` collation. A `MATCH` evaluated without an index follows the
+  same rule, and refuses columns of different collations.
 - The analyzer settings in force at `CREATE` time, including the column's
   collation and `collation_server` (stopwords), are frozen in the index
   metadata. Later `SET GLOBAL innodb_ft_*` changes what a new index is built
@@ -232,7 +236,10 @@ So the term in each entry is the collation sort key of the token
   the residual `MATCH` then checks the phrase against the row's text,
   including the stopwords and too-short words the index does not hold. This
   is InnoDB's order of work: a candidate lookup in the index, then a check
-  against the document.
+  against the document. Such a phrase's postings are a superset of its rows,
+  which is sound where rows are added (`+`, optional) but not where they are
+  removed: an excluded one (`-"..."`) is not subtracted by the engine and is
+  left to the residual `MATCH`.
 - **Cost.** A sort key is usually longer than the text: 2 bytes per
   character under `utf8mb4_general_ci` and 2 or more per character under
   the UCA collations, against 1 byte for ASCII in UTF-8. Terms are short
@@ -630,10 +637,14 @@ structure and is what MySQL's InnoDB FTS does too.
 | Entries under DML, backfill, partitions, admin check both directions, recover | `TestFullTextIndexBuiltInTiKVEntries` (`pkg/ddl`) |
 | Admin check of rows written before an instant `ADD COLUMN` | `TestFullTextIndexAdminCheckAddedColumn` (`pkg/ddl`) |
 | Value layout inert to existing decoders | `TestTiKVFullTextIndexValueIsInertToOtherDecoders` (`pkg/tablecodec`) |
-| Terms are sort keys: `_bin` case-sensitive, `_ci`/`_ai_ci` equal tokens share an entry, prefix ranges hold every pattern match, collation refusals | `TestFullTextIndexKVGeneration`, `TestFullTextIndexBuiltInTiKVRefusals`, `TestFullTextIndexMatchAgainst*` under several collations |
-| Prefix sort-key range contains every token the collation's pattern matches; `Compare` agrees with sort-key equality (randomized, every collation with a sort key) | new test in `pkg/expression/fulltext` |
+| Terms are sort keys: `_bin` case-sensitive, `_ci`/`_ai_ci` equal tokens share an entry | `TestFullTextIndexTermsAreSortKeys` (`pkg/table/tables`) |
+| Both collations frozen; `MODIFY COLUMN` and `CONVERT TO` cannot change the tokenized column's collation; collations without a sort key refused | `TestFullTextIndexCollation` (`pkg/ddl`), `TestValidateTiKVFullTextIndex` (`pkg/expression/fulltext`) |
+| Prefix sort-key range contains every token the collation's pattern matches; `Compare` agrees with sort-key equality (randomized, nine collations) | `TestTermEncoderPrefixRange` (`pkg/expression/fulltext`) |
+| Index results equal scan results under `_bin`, `_general_ci` and `_0900_ai_ci`, including expansions under a prefix | `TestFullTextIndexMatchAgainstCollation` (`pkg/executor/test/indexmergereadtest`) |
+| Planning probe counts sort keys | `TestFullTextIndexPostingsProbedWithoutStatistics` (`pkg/planner/core`) |
+| A required stopword matches nothing; a phrase holding one yields its candidates, and an excluded one is not subtracted | `TestOpenPostingsPhraseWithStopword` (`pkg/expression/fulltext`) |
 | Generator and mutation-checker membership | `TestFullTextIndexKVGeneration`, `TestFullTextIndexMutationCheck` (`pkg/table/tables`) |
-| Engine equals per-document matcher over random corpora and queries, with and without seekable cursors | `TestOpenPostingsAgreesWithScan` and siblings (`pkg/expression/fulltext`) |
+| Engine equals per-document matcher over random corpora and queries, with and without seekable cursors, or names a superset only where a phrase holds a stopword | `TestOpenPostingsAgreesWithScan` and siblings (`pkg/expression/fulltext`) |
 | Seeks bound the entries read; prefix memory charged and released | `TestOpenPostingsSeeksPastCommonTerms`, `TestOpenPostingsChargesPrefixMemory` (`pkg/expression/fulltext`) |
 | Posting cost and row estimates | `TestEstimatePostingCost`, `TestEstimatePostingCostBoundedByFullReads`, `TestEstimatePostingRows` (`pkg/expression/fulltext`) |
 | TiKV cursor: seek within a batch or reopen, handle ranges, kill/runaway/close interrupts, prefix memory quota, RU and runaway accounting, one scan request per batch | `TestTiKVPostingSeek`, `TestTiKVPostingInterrupted`, `TestTiKVPostingPrefixMemory`, `TestFullTextReadAccount` (`pkg/executor`) |
