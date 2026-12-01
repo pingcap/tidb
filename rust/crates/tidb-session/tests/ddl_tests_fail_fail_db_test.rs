@@ -148,3 +148,57 @@ fn test_fail_before_decode_args() {
     assert_ne!(errors.rows()[0][0], "0", "the step failed once before it was retried");
     tidb_failpoint::disable(FP);
 }
+
+/// Go `TestCancelAddIndexJobError` (`pkg/ddl/rollingback_test.go`): an ADD
+/// INDEX cancelled at delete only whose conversion to a rollback keeps
+/// failing (`mockConvertAddIdxJob2RollbackJobError`) is cancelled once its
+/// errors pass `tidb_ddl_error_count_limit`.
+#[test]
+fn test_cancel_add_index_job_error() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut tk = TestKit::new();
+    let tk1 = Arc::new(Mutex::new(tk.new_tk()));
+    tk.must_exec("use test");
+    tk1.lock().unwrap().must_exec("use test");
+
+    tk.must_exec("create table t_cancel_add_index (a int)");
+    tk.must_exec("insert into t_cancel_add_index values(1),(2),(3)");
+    tk.must_exec("set @@global.tidb_ddl_error_count_limit=3");
+
+    let _convert =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError", "return(true)");
+    let table_id = match tk.get_table_by_name("test", "t_cancel_add_index") {
+        tidb_infoschema::TableEntry::Kv(table) => table.meta().read().id,
+        _ => panic!("a stored table"),
+    };
+    let job_id = Arc::new(AtomicI64::new(0));
+    let check_err = Arc::new(Mutex::new(None));
+    let (seen_job, seen_err, admin) = (Arc::clone(&job_id), Arc::clone(&check_err), Arc::clone(&tk1));
+    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().expect("a DDL job");
+        if job.table_id != table_id || job.type_ != tidb_model::ActionType::ACTION_ADD_INDEX {
+            return;
+        }
+        if job.schema_state == tidb_model::SchemaState::DELETE_ONLY && seen_job.load(Ordering::SeqCst) == 0 {
+            seen_job.store(job.id, Ordering::SeqCst);
+            if let Some(error) = admin.lock().unwrap().exec_to_err(&format!("admin cancel ddl jobs {}", job.id)) {
+                *seen_err.lock().unwrap() = Some(error.to_string());
+            }
+        }
+    });
+
+    // This will hang on stateDeleteOnly, and the job will be canceled.
+    let err = tk.must_exec_to_err("alter table t_cancel_add_index add index idx(a)");
+    assert_eq!(*check_err.lock().unwrap(), None);
+    // Go compares `err.Error()`, its "[ddl:-1]" prefix included.
+    assert_eq!(err.to_string(), "rollback DDL job error count exceed the limit 3, cancelled it now");
+
+    // Verification of the history job state.
+    let job_id = job_id.load(Ordering::SeqCst);
+    tk.must_query(&format!(
+        "select json_extract(convert(job_meta using utf8mb4), '$.err_count'), json_unquote(json_extract(convert(job_meta using utf8mb4), '$.err.message')) from mysql.tidb_ddl_history where job_id = {job_id}"
+    ))
+    .check(["4 rollback DDL job error count exceed the limit 3, cancelled it now"]);
+    tk.must_exec("set @@global.tidb_ddl_error_count_limit = default");
+}

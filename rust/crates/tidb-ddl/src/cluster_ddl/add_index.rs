@@ -2053,6 +2053,9 @@ fn convert_add_index_to_rollback(
     error: DdlPlanError,
     start_ts: u64,
 ) -> Result<(DdlWrite, DdlPlanError), DdlPlanError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError").is_some_and(|val| val.bool()) {
+        return Err(DdlPlanError::plain_refusal("mock convert add index job to rollback job error"));
+    }
     let original_state = indexes[0].read().state;
     let mut drop_args = tidb_model::ModifyIndexArgs {
         partition_ids: partition_ids(info).into(),

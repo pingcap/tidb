@@ -828,6 +828,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   once). Both mutation-checked. Left: `errorBeforeDecodeArgs` in
   `onAddCheckConstraint`, `CheckPartitionByRangeErr` (a panic on the
   statement path).
+- [x] R5-37 (2026-12-01) `pkg/ddl`: `mockConvertAddIdxJob2RollbackJobError`
+  (`convertAddIdxJob2RollbackJob`); Go `TestCancelAddIndexJobError`
+  ported (an ADD INDEX cancelled at delete only whose rollback conversion
+  keeps failing ends "rollback DDL job error count exceed the limit 3,
+  cancelled it now", history error count 4). Mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
