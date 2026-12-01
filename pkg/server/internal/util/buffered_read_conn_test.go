@@ -88,6 +88,132 @@ func TestBufferedReadConnIsAlive(t *testing.T) {
 		"a closed peer must be reported as not alive")
 }
 
+func TestBufferedReadConnIsAliveBufferedProbe(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		name, want := "idle", 1
+		if closed {
+			name, want = "closed", 0
+		}
+		t.Run(name, func(t *testing.T) {
+			client, server := newTCPConnPair(t)
+			c := NewBufferedReadConn(&embeddedConnWrapper{Conn: server})
+			if closed {
+				require.NoError(t, client.Close())
+			}
+			require.Eventually(t, func() bool { return c.IsAlive() == want },
+				2*time.Second, 10*time.Millisecond,
+				"the buffered probe must work even when the socket cannot be unwrapped")
+		})
+	}
+}
+
+func TestBufferedReadConnIsAliveFallback(t *testing.T) {
+	requireRawSocketProbeSupport(t)
+	t.Run("buffered data", func(t *testing.T) {
+		client, server := newTCPConnPair(t)
+		c := NewBufferedReadConn(server)
+		payload := []byte("ping")
+		_, err := client.Write(payload)
+		require.NoError(t, err)
+		// Fill the reader while leaving protocol bytes buffered for the next Read.
+		_, err = c.rb.Peek(len(payload))
+		require.NoError(t, err)
+		require.Equal(t, 1, c.IsAlive())
+		require.NoError(t, client.Close())
+		require.Eventually(t, func() bool { return c.IsAlive() == 0 },
+			2*time.Second, 10*time.Millisecond,
+			"buffered data is inconclusive, so the socket probe must detect the closed peer")
+		buf := make([]byte, len(payload))
+		_, err = io.ReadFull(c, buf)
+		require.NoError(t, err)
+		require.Equal(t, payload, buf)
+	})
+
+	t.Run("read in progress", func(t *testing.T) {
+		client, server := newTCPConnPair(t)
+		conn := &readStartedConn{Conn: server, started: make(chan struct{})}
+		c := NewBufferedReadConn(conn)
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := c.Read(make([]byte, 1))
+			readDone <- err
+		}()
+		<-conn.started
+
+		probeDone := make(chan int, 1)
+		go func() { probeDone <- c.IsAlive() }()
+		select {
+		case alive := <-probeDone:
+			require.Equal(t, 1, alive, "a busy reader must fall back to the socket probe")
+		case <-time.After(2 * time.Second):
+			t.Fatal("the liveness probe blocked behind Read")
+		}
+
+		// Changing the deadline must still interrupt a Read that holds the reader lock.
+		deadlineDone := make(chan error, 1)
+		go func() { deadlineDone <- c.SetReadDeadline(time.Now().Add(-time.Second)) }()
+		select {
+		case err := <-deadlineDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("SetReadDeadline blocked behind Read")
+		}
+		select {
+		case err := <-readDone:
+			var netErr net.Error
+			require.ErrorAs(t, err, &netErr)
+			require.True(t, netErr.Timeout())
+		case <-time.After(2 * time.Second):
+			t.Fatal("SetReadDeadline did not interrupt Read")
+		}
+		require.NoError(t, client.Close())
+	})
+
+	t.Run("deadline error", func(t *testing.T) {
+		client, server := newTCPConnPair(t)
+		c := NewBufferedReadConn(&deadlineErrorConn{Conn: server})
+		require.Equal(t, 1, c.IsAlive())
+		require.NoError(t, client.Close())
+		require.Eventually(t, func() bool { return c.IsAlive() == 0 },
+			2*time.Second, 10*time.Millisecond)
+	})
+}
+
+func TestBufferedReadConnIsAlivePreservesReadDeadline(t *testing.T) {
+	_, server := newTCPConnPair(t)
+	c := NewBufferedReadConn(server)
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(-time.Second)))
+	require.Equal(t, 1, c.IsAlive())
+	// Bound Read even if the probe accidentally clears the original deadline.
+	timer := time.AfterFunc(2*time.Second, func() { _ = server.Close() })
+	defer timer.Stop()
+	_, err := c.Read(make([]byte, 1))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout(), "the probe must restore the caller's read deadline")
+}
+
+type readStartedConn struct {
+	net.Conn
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *readStartedConn) Read(b []byte) (int, error) {
+	c.once.Do(func() { close(c.started) })
+	return c.Conn.Read(b)
+}
+
+func (c *readStartedConn) NetConn() net.Conn { return c.Conn }
+
+type deadlineErrorConn struct {
+	net.Conn
+}
+
+func (*deadlineErrorConn) SetReadDeadline(time.Time) error { return io.ErrClosedPipe }
+
+func (c *deadlineErrorConn) NetConn() net.Conn { return c.Conn }
+
 // TestBufferedReadConnConcurrentReadAndIsAlive is the regression test for
 // pingcap/tidb#71852: the liveness probe used to Peek through the same
 // bufio.Reader as Read, which corrupted the reader and panicked with
@@ -129,6 +255,23 @@ func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 			case <-stop:
 				return
 			default:
+			}
+		}
+	}()
+
+	// Packet reads and connection cancellation may update deadlines while a
+	// liveness probe temporarily overrides the read deadline.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := c.SetReadDeadline(time.Time{}); err != nil {
+				return
 			}
 		}
 	}()

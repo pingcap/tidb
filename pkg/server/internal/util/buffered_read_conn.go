@@ -16,8 +16,11 @@ package util
 
 import (
 	"bufio"
+	"io"
 	"net"
+	"sync"
 	"syscall"
+	"time"
 )
 
 // DefaultReaderSize is the default size of bufio.Reader.
@@ -26,7 +29,13 @@ const DefaultReaderSize = 16 * 1024
 // BufferedReadConn is a net.Conn compatible structure that reads from bufio.Reader.
 type BufferedReadConn struct {
 	net.Conn
-	rb *bufio.Reader
+	readMu sync.Mutex
+	rb     *bufio.Reader
+
+	// Deadline changes must not race with the probe's temporary deadline. This
+	// lock is separate from readMu so a deadline can interrupt a blocked Read.
+	deadlineMu   sync.Mutex
+	readDeadline time.Time
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
@@ -38,8 +47,21 @@ func NewBufferedReadConn(conn net.Conn) *BufferedReadConn {
 }
 
 // Read reads data from the connection.
-func (conn BufferedReadConn) Read(b []byte) (n int, err error) {
+func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
+	conn.readMu.Lock()
+	defer conn.readMu.Unlock()
 	return conn.rb.Read(b)
+}
+
+// SetReadDeadline sets the read deadline and preserves it across liveness probes.
+func (conn *BufferedReadConn) SetReadDeadline(t time.Time) error {
+	conn.deadlineMu.Lock()
+	defer conn.deadlineMu.Unlock()
+	if err := conn.Conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	conn.readDeadline = t
+	return nil
 }
 
 // IsAlive detects the connection is alive or not.
@@ -47,18 +69,40 @@ func (conn BufferedReadConn) Read(b []byte) (n int, err error) {
 // return value = 0, means not alive
 // return value = 1, means still alive
 //
-// It probes the underlying socket with a non-consuming peek instead of reading
-// through the shared bufio.Reader. This matters because the probe is invoked
-// from SQLKiller checkpoints on arbitrary goroutines and therefore runs
-// concurrently with the connection read loop: touching rb from both goroutines
-// corrupts the reader (see pingcap/tidb#71852), and even a synchronized peek
-// would consume protocol bytes the read loop still needs.
-func (conn BufferedReadConn) IsAlive() int {
+// It first peeks through the buffered reader under the read lock. If the reader
+// is busy or the result is unknown, it falls back to a non-consuming socket probe.
+func (conn *BufferedReadConn) IsAlive() int {
+	if alive := conn.isAliveWithBufferedRead(); alive >= 0 {
+		return alive
+	}
 	sc := unwrapSyscallConn(conn.Conn)
 	if sc == nil {
 		return -1
 	}
 	return probeConnAlive(sc)
+}
+
+func (conn *BufferedReadConn) isAliveWithBufferedRead() int {
+	// SQLKiller checkpoints can run concurrently with the connection read loop.
+	// Never wait behind a blocked Read or access its bufio.Reader concurrently.
+	if !conn.readMu.TryLock() {
+		return -1
+	}
+	defer conn.readMu.Unlock()
+	conn.deadlineMu.Lock()
+	defer conn.deadlineMu.Unlock()
+	if err := conn.Conn.SetReadDeadline(time.Now().Add(30 * time.Microsecond)); err != nil {
+		return -1
+	}
+	defer func() { _ = conn.Conn.SetReadDeadline(conn.readDeadline) }()
+	_, err := conn.rb.Peek(1)
+	if err == io.EOF {
+		return 0
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		return 1
+	}
+	// Buffered data may outlive the peer, so a successful peek is inconclusive.
+	return -1
 }
 
 // underlayConn is implemented by net.Conn wrappers that can hand back the
