@@ -14,7 +14,8 @@
 
 //! Go `pkg/ddl/tests/fail/fail_db_test.go` (`TestRunDDLJobPanic`,
 //! `TestRunDDLJobPanicEnableFastCreateTable`), on the mock store through the
-//! session, as Go's testkit runs them.
+//! session, as Go's testkit runs them; and `runOneJobStep`'s
+//! `onRunOneJobStep` (Go `TestMultiSchemaChangePollJobCount`'s counter).
 
 use crate::support::testkit::*;
 
@@ -47,4 +48,28 @@ fn test_run_ddl_job_panic_enable_fast_create_table() {
 #[test]
 fn test_run_ddl_job_panic() {
     run_ddl_job_panic(false);
+}
+
+/// Go `runOneJobStep`'s `onRunOneJobStep`: twice per step of a job that is
+/// not a multi-schema change, once per multi-schema step plus twice per
+/// sub-job step it runs.
+#[test]
+fn on_run_one_job_step_counts_job_steps() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (a int)");
+    let steps = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&steps);
+    let _steps = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    // ADD COLUMN: none -> delete only -> write only -> write reorg -> public.
+    tk.must_exec("alter table t add column b int");
+    assert_eq!(steps.swap(0, Ordering::SeqCst), 8);
+    // Go master testkit probe: 25 (the parent's steps once each, its
+    // sub-jobs' steps twice each).
+    tk.must_exec("alter table t add column c int, add column d int");
+    assert_eq!(steps.load(Ordering::SeqCst), 25);
 }

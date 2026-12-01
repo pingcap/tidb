@@ -787,9 +787,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - [x] R5-30 (2026-12-01) `pkg/ddl`: `mockPanicInRunDDLJob` under
   `runOneJobStep`'s recover; Go `TestRunDDLJobPanic` and
   `TestRunDDLJobPanicEnableFastCreateTable` ported (8214 "Cancelled DDL
-  job"). Mutation-checked. Left: `onRunOneJobStep` (Go counts nested
-  multi-schema sub-job steps, which Rust does not run through this
-  wrapper; needs checking against `TestMultiSchemaChangePollJobCount`).
+  job"). Mutation-checked.
+- [x] R5-31 (2026-12-01) `pkg/ddl`: `onRunOneJobStep` at the job's step and
+  each sub-job's proxy step (`run_sub_job_step`, Go's recursive
+  `runOneJobStep`); counts pinned to a Go master testkit probe (ADD
+  COLUMN 8, two-column multi-schema change 25). Left: `beforePollDDLJob`
+  (Go's step-context poller goroutine; Rust has none).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

@@ -3249,6 +3249,10 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     let outcome = recover_ddl_action(|| {
         // Go `runOneJobStep`: mock for run ddl job panic, under its recover.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob");
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
+        if active.job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
+        }
         if cancelling {
             run_in_job_txn(snapshot, start_ts, &schema_state.worker, |txn| {
                 plan_cancel_persisted_ddl_job(txn, &catalog, &mut active, start_ts)

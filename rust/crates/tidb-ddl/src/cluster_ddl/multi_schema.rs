@@ -597,6 +597,11 @@ fn run_sub_job_step(
         }
     }
     let mut proxy = active.with_job(proxy_job);
+    // Go `runOneJobStep` on the proxy job.
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
+    if proxy.job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
+    }
     if proxy.job.real_start_ts == 0 {
         proxy.job.real_start_ts = start_ts;
     }
