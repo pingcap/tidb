@@ -275,6 +275,20 @@ impl PointGetExecutor {
             .table
             .lookup_unique_with_partition(&mut *self.store, index_id, index_values, &zone)
             .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
+        if found.is_some() {
+            // Go: "The injection is used to simulate following scenario: 1.
+            // Session A create a point get query but pause before second time
+            // `GET` kv from backend 2. Session B create an UPDATE query to
+            // update the record that will be obtained in step 1 3. Then point
+            // get retrieve data from backend after step 2 finished". Go closes
+            // the channel the statement's ctx carries; here the test registers
+            // that signal as step1's call.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1", |_| {
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1", &mut ());
+                // Go: "Wait `UPDATE` finished".
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step2", |_| {});
+            });
+        }
         // Go `checkGlobalIndexPartition`: the entry's partition must be one
         // the statement names and one the running DDL does not hide.
         Ok(found

@@ -868,12 +868,13 @@ impl Parser<'_> {
                 mem_consume(log_size);
                 let started = std::time::Instant::now();
                 let mut warnings = Vec::new();
-                let (mut rows, mut keys) = self.parse_log(&log, &mem_consume, &mut warnings);
+                let parsed = self.parse_log(&log, &mem_consume, &mut warnings);
                 stats.parse_log += started.elapsed();
                 self.warnings.extend(warnings);
+                mem_consume(-log_size);
+                let (mut rows, mut keys) = parsed?;
                 rows.truncate(remaining);
                 keys.truncate(remaining);
-                mem_consume(-log_size);
                 mem_consume(-last_fetch_size);
                 last_fetch_size = self.fill_in_memory_original_query(&mut rows, keys, &mem_consume);
                 data.extend(rows);
@@ -903,7 +904,7 @@ impl Parser<'_> {
             let parser = &*self;
             let mem_consume = &mem_consume;
             #[allow(clippy::type_complexity)]
-            let parsed: Vec<(Vec<Vec<Datum>>, Vec<SlowQueryKey>, Vec<String>, Duration)> = std::thread::scope(|scope| {
+            let parsed: Vec<(Result<(Vec<Vec<Datum>>, Vec<SlowQueryKey>), String>, Vec<String>, Duration)> = std::thread::scope(|scope| {
                 let workers: Vec<_> = batches
                     .iter()
                     .map(|log| {
@@ -914,9 +915,9 @@ impl Parser<'_> {
                             let log_size = calculate_log_size(log);
                             mem_consume(log_size);
                             let mut warnings = Vec::new();
-                            let (rows, keys) = parser.parse_log(log, mem_consume, &mut warnings);
+                            let parsed = parser.parse_log(log, mem_consume, &mut warnings);
                             mem_consume(-log_size);
-                            (rows, keys, warnings, started.elapsed())
+                            (parsed, warnings, started.elapsed())
                         }))
                     })
                     .collect();
@@ -925,10 +926,11 @@ impl Parser<'_> {
                     .map(|worker| worker.join().expect("a slow-log parse worker panicked"))
                     .collect()
             });
-            for (mut rows, keys, warnings, elapsed) in parsed {
+            for (parsed, warnings, elapsed) in parsed {
                 // Go adds each worker's `parseLog` time.
                 stats.parse_log += elapsed;
                 self.warnings.extend(warnings);
+                let (mut rows, keys) = parsed?;
                 mem_consume(-last_fetch_size);
                 last_fetch_size = self.fill_in_memory_original_query(&mut rows, keys, mem_consume);
                 data.extend(rows);
@@ -966,8 +968,37 @@ impl Parser<'_> {
     }
 
     /// Go `parseLog`: one batch of lines, each with its line number in its
-    /// file, into rows, and each row's plaintext-cache key.
+    /// file, into rows, and each row's plaintext-cache key. A panic while
+    /// parsing is the batch's error (Go's deferred `recover`).
     fn parse_log(
+        &self,
+        log: &[(String, usize)],
+        mem_consume: &(dyn Fn(i64) + Sync),
+        warnings: &mut Vec<String>,
+    ) -> Result<(Vec<Vec<Datum>>, Vec<SlowQueryKey>), String> {
+        tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/errorMockParseSlowLogPanic", |val| {
+                if val.bool() {
+                    panic!("panic test");
+                }
+            });
+            Ok(self.parse_log_lines(log, mem_consume, warnings))
+        })
+        .map_err(|error| {
+            let error = match error {
+                crate::ExecError::Internal(message) => message.into_owned(),
+                other => format!("{other:?}"),
+            };
+            tidb_logutil::bg_logger().warn(
+                "slow query parse slow log panic",
+                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+            );
+            error
+        })
+    }
+
+    /// Go `parseLog`'s loop over the batch's lines.
+    fn parse_log_lines(
         &self,
         log: &[(String, usize)],
         mem_consume: &(dyn Fn(i64) + Sync),
@@ -1482,6 +1513,44 @@ mod tests {
             )),
             "{stats}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Go `TestParseSlowLogPanic`: a panic while parsing is the read's error,
+    /// and the batch's log size is released (Go's deferred `memConsume`).
+    #[test]
+    fn test_parse_slow_log_panic() {
+        let dir = std::env::temp_dir().join(format!("slow-query-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tidb-slow.log");
+        let log = "# Time: 2019-04-28T15:24:04.309074+08:00\n# Query_time: 0.216905\nselect * from t;\n";
+        std::fs::write(&path, log).unwrap();
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
+        let checker = SlowLogChecker {
+            has_process_priv: true,
+            ..Default::default()
+        };
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/errorMockParseSlowLogPanic",
+            "return(true)",
+        );
+        for limit in [0, 10] {
+            let tracker = tidb_memory::Tracker::new(1, -1);
+            let error = retrieve_slow_query_rows(
+                &columns,
+                &checker,
+                &SessionTimeZone::utc(),
+                path.to_str().unwrap(),
+                Some(&tracker),
+                limit,
+                false,
+                1,
+            )
+            .err()
+            .expect("the parse panic is the read's error");
+            assert_eq!(error.to_string(), "panic test");
+            assert_eq!(tracker.bytes_consumed(), 0);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

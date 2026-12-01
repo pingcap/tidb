@@ -333,6 +333,11 @@ fn insert_job_into_delete_range_table(
             if partition_ids.is_empty() {
                 batch_delete_indices_range(wrapper, job_id, job.table_id, &[index_id], alloc)?;
             } else {
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex", |val| {
+                    if val.bool() {
+                        panic!("drop global index must not delete partition index range");
+                    }
+                });
                 for physical_id in partition_ids {
                     batch_delete_indices_range(wrapper, job_id, physical_id, &[index_id], alloc)?;
                 }

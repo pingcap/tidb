@@ -851,6 +851,23 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   workers had no recovery and the job hung. Go `TestCancelAddIndexPanic`
   ported too (its cancel lands before any backfill, so the probe-pinned
   test is what kills the mutants).
+- [x] R5-41 (2026-12-02) executor / session / copr / ingest sites, with the
+  mismatches they found: a panicking slow-log parse is the read's error
+  (Go `parseLog`'s recover; Rust's worker panic took the statement down),
+  `@@tidb_last_query_info` carries Go master's `ru_v2_consumption`
+  (57214209653; 0 in the classic kernel, gorun-master), a detaching read's
+  `finishStmt` failure is the execute's error on the read path too, and
+  ingest's no-leader write error carries Go's annotation. Sites:
+  `pointGetRepeatableReadTest-step1/2`, `batchPointGet...` (Go's ctx channel
+  is step1's call), `mockFastCheckTableError`,
+  `fastCheckTableAfterInitSessCtx`, `forceAdminCheckBucketed`,
+  `mockFastCheckTableBucketedCalled`, `errorMockParseSlowLogPanic`,
+  `mockOutputOfAttributes`, `finishStmtError`, `mockGetTSFail`,
+  `DisablePaging` / `checkKeyRangeSortedForPaging` (one Go
+  `BuildCopIterator` normalization for both copr entry points),
+  `NoLeader`, `changeEpochVersion`, `BeforeCommitWork` / `CommitWorkError`
+  / `commitOneTaskErr` (Go `TestIssue62673`), `checkDropGlobalIndex`; Go
+  tests ported for each, every site mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

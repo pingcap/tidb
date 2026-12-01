@@ -231,6 +231,23 @@ impl BatchPointGetExec {
             self.handles = handles;
             index_keys = keys;
             missing_index_keys = missing;
+            if !common_handle_read {
+                // Go: "The injection is used to simulate following scenario:
+                // 1. Session A create a point get query but pause before second
+                // time `GET` kv from backend 2. Session B create an UPDATE query
+                // to update the record that will be obtained in step 1 3. Then
+                // point get retrieve data from backend after step 2 finished".
+                // Go closes the channel the statement's ctx carries; here the
+                // test registers that signal as step1's call.
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step1", |_| {
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step1",
+                        &mut (),
+                    );
+                    // Go: "Wait `UPDATE` finished".
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step2", |_| {});
+                });
+            }
             if self.handles.is_empty() {
                 // Go: with no row found, repeatable read still locks every
                 // named index key.

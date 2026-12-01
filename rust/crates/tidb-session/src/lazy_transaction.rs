@@ -171,6 +171,12 @@ impl Shared {
             return;
         }
         if let Some(oracle) = state.oracle_future.take() {
+            // Go `PrepareTSFuture`: the failpoint swaps the future for
+            // `txnFailFuture`, whose `Wait` fails.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
+                state.opener = Some(Box::new(|_| Err("mock get timestamp fail".to_owned())));
+                return;
+            }
             state.opener = Some(oracle(pipelined()));
         }
     }

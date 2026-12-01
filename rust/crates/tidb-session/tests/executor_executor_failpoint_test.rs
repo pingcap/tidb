@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Go `pkg/executor/executor_failpoint_test.go` (`TestIssue21441`, `TestShuffleExit`,
-//! `TestHandleForeignKeyCascadePanic`, `TestBuildProjectionForIndexJoinPanic`), on the
+//! `TestHandleForeignKeyCascadePanic`, `TestBuildProjectionForIndexJoinPanic`,
+//! `TestPointGetRepeatableRead`, `TestBatchPointGetRepeatableRead`, `TestTSOFail`), on the
 //! mock store through the session, as Go's testkit runs it.
 
 use crate::support::testkit::*;
@@ -93,4 +94,74 @@ fn test_build_projection_for_index_join_panic() {
         tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic", "return(true)");
     let err = tk.must_exec_to_err("select /*+ tidb_inlj(t2) */ t2.b, t1.b from t1 join t2 ON t2.a=t1.a;").to_string();
     assert!(err.contains("buildProjectionForIndexJoinPanic"), "{err}");
+}
+
+/// Go `TestPointGetRepeatableRead` / `TestBatchPointGetRepeatableRead`: a
+/// point read paused between its index and row reads still returns the row
+/// of its snapshot after another session updates it. Go's ctx channel is
+/// step1's call.
+fn point_get_repeatable_read(table: &str, create: &str, insert: &str, query: &str, update: &str) {
+    let mut tk1 = TestKit::new();
+    tk1.must_exec("use test");
+    tk1.must_exec(create);
+    tk1.must_exec(insert);
+    let mut tk2 = tk1.new_tk();
+    tk2.must_exec("use test");
+    let step1 = format!("github.com/pingcap/tidb/pkg/executor/{table}RepeatableReadTest-step1");
+    let step2 = format!("github.com/pingcap/tidb/pkg/executor/{table}RepeatableReadTest-step2");
+    let (update_wait_tx, update_wait_ch) = std::sync::mpsc::sync_channel(1);
+    let update_wait_tx = std::sync::Mutex::new(update_wait_tx);
+    let step1_guard = tidb_failpoint::enable_call_for_test(&step1, move |_| {
+        let _ = update_wait_tx.lock().unwrap().try_send(());
+    });
+    let step2_guard = tidb_failpoint::enable_for_test(&step2, "pause");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            tk1.must_query(query).check(["1"]);
+        });
+        // Wait `POINT GET` first time `get`.
+        update_wait_ch
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the point read reaches step1");
+        drop(step1_guard);
+        tk2.must_exec(update);
+        drop(step2_guard);
+    });
+}
+
+/// Go `TestPointGetRepeatableRead`.
+#[test]
+fn test_point_get_repeatable_read() {
+    point_get_repeatable_read(
+        "pointGet",
+        "create table point_get (a int, b int, c int,\n\t\t\tprimary key k_a(a),\n\t\t\tunique key k_b(b))",
+        "insert into point_get values (1, 1, 1)",
+        "select c from point_get where b = 1",
+        "update point_get set b = 2, c = 2 where a = 1",
+    );
+}
+
+/// Go `TestBatchPointGetRepeatableRead`.
+#[test]
+fn test_batch_point_get_repeatable_read() {
+    point_get_repeatable_read(
+        "batchPointGet",
+        "create table batch_point_get (a int, b int, c int, unique key k_b(a, b, c))",
+        "insert into batch_point_get values (1, 1, 1), (2, 3, 4), (3, 4, 5)",
+        "select c from batch_point_get where (a, b, c) in ((1, 1, 1))",
+        "update batch_point_get set b = 2, c = 2 where a = 1",
+    );
+}
+
+/// Go `TestTSOFail`: a statement whose start timestamp cannot be fetched
+/// fails.
+#[test]
+fn test_tso_fail() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("create table t(a int)");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockGetTSFail", "return");
+    let err = tk.must_exec_to_err("select * from t").to_string();
+    assert!(err.contains("mock get timestamp fail"), "{err}");
 }

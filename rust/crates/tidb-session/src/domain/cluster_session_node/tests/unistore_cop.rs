@@ -4621,6 +4621,35 @@ fn test_load_data_local_pessimistic_retry_desync() {
     assert_eq!(displayed(rows(&mut session, "SELECT COUNT(*) FROM t_pessimistic_retry")), [["0"]]);
 }
 
+/// Go `TestIssue62673`: a LOAD DATA LOCAL whose commit work fails
+/// (`CommitWorkError`, and `commitOneTaskErr` after a batch was inserted)
+/// answers the error, and the connection stays usable for the next query.
+#[test]
+fn test_issue62673() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1936)).unwrap();
+    for sql in ["CREATE DATABASE IF NOT EXISTS test", "USE test", "CREATE TABLE t (a INT)"] {
+        rows(&mut session, sql);
+    }
+    let data: Vec<u8> = (0..1000).flat_map(|i| format!("{i}\n").into_bytes()).collect();
+    for (failpoint, message) in [
+        ("github.com/pingcap/tidb/pkg/executor/CommitWorkError", "mock commit work error"),
+        ("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr", "mock commit one task error"),
+    ] {
+        let _fp = tidb_failpoint::enable_for_test(failpoint, "return(1)");
+        let sql = "LOAD DATA LOCAL INFILE '/tmp/big_file.txt' INTO TABLE t";
+        let stmt = session.parse_at_statement_boundary(sql).unwrap();
+        let outcome = (|| {
+            assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
+            assert!(session.local_infile_request().is_some(), "the load asks for the client's file");
+            session.node_conn().finish_local_infile(&data)
+        })();
+        let error = outcome.expect_err("the commit work fails");
+        assert_eq!((error.code, error.message.as_str()), (1105, message));
+        assert_eq!(displayed(rows(&mut session, "SELECT COUNT(*) FROM t")), [["0"]], "{failpoint}");
+    }
+}
+
 /// Replays `(kind, sql, data, expected, expected warnings)` steps: `ex` runs
 /// a statement, `q` compares a query's rows, `ld` drives a load through the
 /// connection's client-file doors.

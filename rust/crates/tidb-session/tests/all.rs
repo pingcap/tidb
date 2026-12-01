@@ -225,6 +225,7 @@ mod index_ddl_prefix_and_visibility_source;
 mod index_enforcement_lifecycle_source;
 mod index_modify_add_index_source;
 mod indexed_generated_source;
+mod infoschema_test_clustertablestest_tables_test;
 mod insert_auto_random_rebase_source;
 mod insert_fn_splice_source;
 mod insert_ignore_check_constraint_source;

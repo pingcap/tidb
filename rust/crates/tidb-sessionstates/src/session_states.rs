@@ -79,6 +79,9 @@ pub struct QueryInfo {
     /// The statement's read and write RU.
     #[serde(default, deserialize_with = "null_default", serialize_with = "serialize_go_float")]
     pub ru_consumption: f64,
+    /// Go `RUV2Consumption`: the statement's RU v2 total.
+    #[serde(default, deserialize_with = "null_default", serialize_with = "serialize_go_float")]
+    pub ru_v2_consumption: f64,
     /// The statement's error, `err.Error()`.
     #[serde(
         rename = "error",
@@ -393,6 +396,7 @@ mod tests {
                 start_ts: 7,
                 for_update_ts: 7,
                 ru_consumption: 0.0,
+                ru_v2_consumption: 0.0,
                 err_msg: String::new(),
             }),
             hypo_tiflash_replicas: BTreeMap::from([(
@@ -403,7 +407,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&states).unwrap(),
-            r#"{"query-info":{"txn_scope":"global","start_ts":7,"for_update_ts":7,"ru_consumption":0},"hypo-tiflash-replicas":{"test":{"t":{}}}}"#
+            r#"{"query-info":{"txn_scope":"global","start_ts":7,"for_update_ts":7,"ru_consumption":0,"ru_v2_consumption":0},"hypo-tiflash-replicas":{"test":{"t":{}}}}"#
         );
     }
 }

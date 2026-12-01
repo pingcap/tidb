@@ -498,12 +498,8 @@ impl CopReadTaskRuntime {
         generation: ReadEngineGeneration,
         seed_read_bytes: u64,
     ) -> Result<Self, CopReadTaskError> {
-        // Go `CopClient.Send`: `if !checkStoreBatchCopr(req) {
-        // req.StoreBatchSize = 0 }`, before the tasks are built.
         let mut metadata = metadata.clone();
-        if !check_store_batch_copr(&metadata) {
-            metadata.store_batch_size = 0;
-        }
+        build_cop_iterator_request(&mut metadata);
         Self::prepare_inner(
             &metadata,
             topology,
@@ -1392,6 +1388,25 @@ fn allocate_paging_task_index(counter: &AtomicU32, paging_active: bool) -> u32 {
         return 0;
     }
     counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+/// Go `CopClient.BuildCopIterator`'s request normalization, before the tasks
+/// are built: its test hooks over paging, then `if
+/// !checkStoreBatchCopr(req) { req.StoreBatchSize = 0 }`.
+pub(super) fn build_cop_iterator_request(metadata: &mut KvRequestMetadata) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/DisablePaging").is_some() {
+        metadata.paging.enabled = false;
+        metadata.paging.size_bytes = 0;
+    }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/checkKeyRangeSortedForPaging").is_some()
+        && (metadata.paging.enabled || metadata.paging.size_bytes > 0)
+        && !metadata.key_ranges.as_ref().is_none_or(|ranges| ranges.is_fully_sorted())
+    {
+        tidb_logutil::bg_logger().fatal("distsql request key range not sorted!", &[]);
+    }
+    if !check_store_batch_copr(metadata) {
+        metadata.store_batch_size = 0;
+    }
 }
 
 /// Go `checkStoreBatchCopr`: whether a request may batch tasks by store.

@@ -706,6 +706,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             start_ts,
             for_update_ts,
             ru_consumption: observation.ru_details.read_ru() + observation.ru_details.write_ru(),
+            // Go `statementRUTotal` (57214209653): `finishStatementRU`'s
+            // total, which the classic kernel leaves 0 (Go's statement RU
+            // collection is NextGen's).
+            ru_v2_consumption: 0.0,
             err_msg: error.unwrap_or_default(),
         };
     }

@@ -3304,6 +3304,60 @@ fn lazy_cursor_fetch_detaches_and_tracks_the_cursor_like_go() {
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
 
+/// Go `TestFinishStmtError` (`pkg/executor/staticrecordset/integration_test.go`):
+/// a `finishStmt` failure while detaching a lazily fetched record set is the
+/// execute's error (`TryDetach`'s `(true, err)`), and the cursor created for
+/// it is closed. The failpoint's value names this connection only.
+#[test]
+fn test_finish_stmt_error() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let tracker = Arc::new(ConnectionTracker::default());
+    let worker_tracker = Arc::clone(&tracker);
+    let store = users();
+    let node = node_over(&store);
+    let processes = node.factory().processes();
+    let worker_node = Arc::clone(&node);
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            worker_node.factory().as_ref(),
+            &store,
+            &worker_tracker,
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap()
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    authenticate(&mut client, &mut reader);
+    run_write(&mut client, &mut reader, "CREATE TABLE t (id INT)");
+    run_write(&mut client, &mut reader, "INSERT INTO t VALUES (1), (2), (3)");
+    run_write(&mut client, &mut reader, "SET tidb_enable_lazy_cursor_fetch = ON");
+    let conn_id = run_query(&mut client, &mut reader, "SELECT connection_id()")[0][0].clone();
+    let (statement, _, _) = prepare_statement(&mut client, &mut reader, "SELECT * FROM t");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/session/finishStmtError",
+        &format!("return({conn_id})"),
+    );
+    let mut command = vec![COM_STMT_EXECUTE];
+    command.extend_from_slice(&statement.to_le_bytes());
+    command.push(0x01); // CURSOR_TYPE_READ_ONLY
+    command.extend_from_slice(&1u32.to_le_bytes());
+    write_packet(&mut client, 0, &command);
+    reader.set_sequence(1);
+    let first = reader.read_packet().unwrap();
+    assert_error_packet_exact(&first, 1105, b"HY000", "occur an error after finishStmt");
+    // The cursor created for the detached record set should also be cleaned up on the error path.
+    assert_eq!(tracked_cursor_start_ts(&processes), Vec::<u64>::new());
+    write_packet(&mut client, 0, &[0x01]);
+    drop(client);
+    assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
+}
+
 /// Go `execStmtResult.TryDetach` finishes a lazily fetched statement with
 /// `finishStmt` alone and abandons its record set, whose `Close`
 /// (`FinishExecuteStmt`) never runs: the statement leaves no statement

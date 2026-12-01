@@ -1185,11 +1185,34 @@ pub fn set_data_for_attributes(
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
     use tidb_ddl_label as ddl_label;
     // Go `infosync.GetAllLabelRules`: the node's label-rule manager.
-    let rules = tidb_domain_infosync::label_manager::label_rule_manager()
-        .get_all_label_rules(&ddl_label::CodecV1)
-        .map_err(|error| {
-            crate::DriverError::unsupported(format!("get the label rules failed: {error}"))
-        })?;
+    let mut rules = tidb_domain_infosync::label_manager::label_rule_manager().get_all_label_rules(&ddl_label::CodecV1);
+    let mut skip_validate_table = false;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockOutputOfAttributes").is_some() {
+        let rule = |id: &str, start_key: &str, end_key: &str| ddl_label::Rule {
+            id: id.to_owned(),
+            labels: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(
+                [("merge_option", "allow"), ("db", "test"), ("table", "test_label")]
+                    .map(|(key, value)| ddl_label::RegionLabel {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+            ),
+            rule_type: "key-range".to_owned(),
+            data: Some(tidb_model::GoShared::new(serde_json::json!([{ "start_key": start_key, "end_key": end_key }]))),
+            ..Default::default()
+        };
+        rules = Ok(vec![
+            rule("schema/test/test_label", "7480000000000000ff395f720000000000fa", "7480000000000000ff3a5f720000000000fa"),
+            rule("invalidIDtest", "7480000000000000ff395f720000000000fa", "7480000000000000ff3a5f720000000000fa"),
+            rule("schema/test/test_label", "aaaaa", "bbbbb"),
+        ]);
+        skip_validate_table = true;
+    }
+    let rules = rules.map_err(|error| {
+        crate::DriverError::unsupported(format!("get the label rules failed: {error}"))
+    })?;
     let mut rows = Vec::with_capacity(rules.len());
     for rule in rules {
         let Ok((db_name, table_name, partition_name)) = check_label_rule(&rule) else {
@@ -1198,7 +1221,9 @@ pub fn set_data_for_attributes(
         let Some(table_id) = decode_table_id_from_rule(&rule) else {
             continue;
         };
-        if table_or_partition_not_exist(catalog, &db_name, &table_name, &partition_name, table_id) {
+        if !skip_validate_table
+            && table_or_partition_not_exist(catalog, &db_name, &table_name, &partition_name, table_id)
+        {
             continue;
         }
         if table_name.is_empty()

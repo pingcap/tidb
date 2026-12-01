@@ -280,12 +280,9 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         // Each task source answers its own tasks in order; the worker pool
         // above it keeps or relaxes the order across tasks.
         let mut coordinator_metadata = metadata.clone();
-        // Go `CopClient.Send`: `if !checkStoreBatchCopr(req) {
-        // req.StoreBatchSize = 0 }`, over the request's own order, before
-        // the tasks are built.
-        if !super::cop_read_task_runtime::check_store_batch_copr(metadata) {
-            coordinator_metadata.store_batch_size = 0;
-        }
+        // Go `BuildCopIterator`, over the request's own order, before the
+        // tasks are built.
+        super::cop_read_task_runtime::build_cop_iterator_request(&mut coordinator_metadata);
         coordinator_metadata.keep_order = true;
         CopPagingState::validate_read_request(&coordinator_metadata)
             .map_err(|e| format!("{e:?}"))?;

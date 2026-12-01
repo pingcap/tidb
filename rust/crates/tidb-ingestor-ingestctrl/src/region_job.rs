@@ -864,6 +864,16 @@ fn do_write(
         api_version: client.api_version(),
         ..Default::default()
     };
+    let mut meta = meta;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion", |val| {
+        let epoch = meta.region_epoch.get_or_insert_with(Default::default);
+        let i = val.int();
+        if i >= 0 {
+            epoch.version += i as u64;
+        } else {
+            epoch.conf_ver = epoch.conf_ver.wrapping_sub(i.unsigned_abs());
+        }
+    });
     let mut requests = vec![new_write_request(
         meta,
         &cfg.resource_group_name,
@@ -925,11 +935,26 @@ fn do_write(
             }
         }
     }
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader", |_| {
+        tidb_log::warn("enter failpoint NoLeader", &[]);
+        metas.clear();
+    });
+    // If there is no leader currently, we don't forward the stage to wrote
+    // and let caller handle the retry.
     if metas.is_empty() {
-        return Err(Error::Ingest(
-            tidb_ingestor_errdef::ERR_NO_LEADER
-                .gen_with_stack_by_args(&[(region.region.id as i64).into()]),
-        ));
+        tidb_log::warn(
+            "write to tikv no leader",
+            &[
+                tidb_log::Field::new("region_id", tidb_log::Value::U64(region.region.id)),
+                tidb_log::Field::new("leader_id", tidb_log::Value::U64(leader.id)),
+            ],
+        );
+        return Err(Error::Source(std::sync::Arc::new(tidb_terror::annotate(
+            std::sync::Arc::new(
+                tidb_ingestor_errdef::ERR_NO_LEADER.gen_with_stack_by_args(&[(region.region.id as i64).into()]),
+            ),
+            format!("write to tikv with no leader returned, expected leader id {}", leader.id),
+        ))));
     }
     Ok(TiKVWriteResult {
         count: pairs.len() as u64,
@@ -1662,6 +1687,56 @@ mod tests {
         assert!(tidb_ingestor_errdef::ERR_KV_DISK_FULL.equal(Some(&error)));
         assert_eq!(client.scans.load(Ordering::SeqCst), 0);
     }
+    /// Go `doWrite`'s `changeEpochVersion` (the SST meta's epoch, version up
+    /// or conf version down) and `NoLeader` (no leader metas: `ErrNoLeader`
+    /// annotated with the expected leader, a retryable error).
+    #[test]
+    fn do_write_change_epoch_version_and_no_leader() {
+        let client = MockImportClient::default();
+        let cfg = import_test_config(std::path::Path::new("unused"));
+        let ctx = Context::background();
+        let write_limiter = crate::localhelper::StoreWriteLimiter::new(0);
+        let peers: Vec<_> = (1..=3)
+            .map(|i| metapb::Peer {
+                id: i,
+                store_id: i,
+                ..Default::default()
+            })
+            .collect();
+        let region = RegionInfo {
+            region: metapb::Region {
+                id: 7,
+                peers: peers.clone(),
+                region_epoch: Some(metapb::RegionEpoch { conf_ver: 5, version: 9 }),
+                ..Default::default()
+            },
+            leader: Some(peers[1]),
+        };
+        let pairs = [sst::Pair {
+            key: b"a".to_vec(),
+            value: b"a".to_vec(),
+            ..Default::default()
+        }];
+        let write = || do_write(&ctx, &client, &cfg, &region, &pairs, 42, &write_limiter, None);
+        for (terms, epoch) in [("return(3)", (5, 12)), ("return(-2)", (3, 9))] {
+            let _fp = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion",
+                terms,
+            );
+            let result = write().unwrap();
+            let got = result.sst_meta[0].region_epoch.unwrap();
+            assert_eq!((got.conf_ver, got.version), epoch, "{terms}");
+        }
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader", "return");
+        let Err(error) = write() else { panic!("NoLeader writes no SST") };
+        assert!(
+            error.to_string().starts_with("write to tikv with no leader returned, expected leader id 2: "),
+            "{error}"
+        );
+        assert!(tidb_ingestor_errdef::ERR_NO_LEADER.equal(Some(&error as &dyn std::error::Error)));
+        assert!(crate::job_worker::is_retryable_import_tikv_error(&error));
+    }
+
     /// Go `TestCheckPeersBusy`: follower 12 stalls only its own region; region
     /// 21/22/23 still ingests, and the unfinished range retains its retry count.
     #[test]

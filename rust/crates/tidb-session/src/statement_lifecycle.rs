@@ -800,6 +800,8 @@ impl StatementLifecycle<'_> {
         statement: ReadStatement,
         success: bool,
     ) -> Result<(), SqlQueryError> {
+        // Go `finishStmt`'s failpoint returns before `autoCommitAfterStmt`.
+        let injected = finish_stmt_error(self.session);
         let finished = self.finish_snapshot();
         // Go `CommitTxn` / `RollbackTxn` -> `setLastTxnInfoBeforeTxnEnd`: the
         // autocommit read's transaction, when the statement activated one.
@@ -811,7 +813,9 @@ impl StatementLifecycle<'_> {
         if success && self.txn.explicit().is_some() {
             self.lock_optimistic_statement_keys();
         }
-        let result = if success {
+        let result = if let Some(error) = injected {
+            Err(error)
+        } else if success {
             finished
                 .and_then(|()| self.commit_if_session_left_transaction())
                 .and_then(|()| {
@@ -1167,6 +1171,9 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn finish_stmt(&mut self, read_ts: &Self::ReadTs) -> Result<(), SqlQueryError> {
+        if let Some(error) = finish_stmt_error(self.session) {
+            return Err(error);
+        }
         self.commit_if_session_left_transaction().and_then(|()| {
             // Go `finishStmt` -> `autoCommitAfterStmt`: outside a
             // transaction, `session.CommitTxn` -> `session.doCommitWithRetry`.
@@ -1200,6 +1207,20 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
             self.txn.buffer().reset();
         }
     }
+}
+
+/// Go `finishStmt`'s `finishStmtError` failpoint: an integer value names the
+/// one connection that fails.
+fn finish_stmt_error(session: &Session) -> Option<SqlQueryError> {
+    let mut injected = None;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/finishStmtError", |val| {
+        let fail_current_session =
+            val.as_int().is_none_or(|connection_id| connection_id as u64 == session.connection_id());
+        if fail_current_session {
+            injected = Some(SqlQueryError::unknown("occur an error after finishStmt"));
+        }
+    });
+    injected
 }
 
 /// Go `shouldRollbackTxnOnError` (`pkg/session/tidb.go`): `ErrSharedLockLost`,

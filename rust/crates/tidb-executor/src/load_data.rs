@@ -617,7 +617,11 @@ pub fn run_load_data(
     let mut totals = crate::driver::LoadDataCounts::default();
     let mut first_allocated = None;
     // Go `processOneStream` / `commitWork`: batches of `maxRowsInBatch`.
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/BeforeCommitWork", |_| {});
     while !at_eof {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/CommitWorkError").is_some() {
+            return Err(plain_error("mock commit work error"));
+        }
         let first_row = row_count;
         let mut in_batch = 0;
         let mut next_row = || -> Result<Option<Vec<Datum>>, DriverError> {
@@ -646,6 +650,10 @@ pub fn run_load_data(
             &prepared.database,
             ctx,
         )?;
+        // Go `commitOneTask`, after `checkAndInsertOneBatch`.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr").is_some() {
+            return Err(plain_error("mock commit one task error"));
+        }
         totals.records += counts.records;
         totals.deleted += counts.deleted;
         totals.copied += counts.copied;

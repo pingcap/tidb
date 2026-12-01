@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/partition_table_test.go` (`TestBatchGetandPointGetwithHashPartition`, `TestBatchGetforRangeandListPartitionTable`, `TestDML`, `TestDirectReadingWithAgg`, `TestIdexMerge`, `TestOrderByAndLimit`, `TestParallelApply`, `TestParallelApplyWithLimitOnRangeColumnsPartition`, `TestPartitionTableWithDifferentJoin`, `TestPointGetwithRangeAndListPartitionTable`, `TestSplitRegion`, `TestSubqueries`, `TestUnion`, `TestUnsignedPartitionColumn`, `TestView`), on the mock store through the session, as Go's testkit
+//! Go `pkg/executor/partition_table_test.go` (`TestBatchGetandPointGetwithHashPartition`, `TestBatchGetforRangeandListPartitionTable`, `TestDML`, `TestDirectReadingWithAgg`, `TestDropGlobalIndex`, `TestIdexMerge`, `TestOrderByAndLimit`, `TestParallelApply`, `TestParallelApplyWithLimitOnRangeColumnsPartition`, `TestPartitionTableWithDifferentJoin`, `TestPointGetwithRangeAndListPartitionTable`, `TestSplitRegion`, `TestSubqueries`, `TestUnion`, `TestUnsignedPartitionColumn`, `TestView`), on the mock store through the session, as Go's testkit
 //! runs them.
 
 #![allow(unused_mut, unused_variables, unused_imports)]
@@ -2670,4 +2670,23 @@ fn test_view() {
             .check_result(&expected);
         }
     }
+}
+
+/// Go `TestDropGlobalIndex`: dropping a global index deletes the table's
+/// index range, never a partition's (`checkDropGlobalIndex` panics on the
+/// partition path).
+#[test]
+fn test_drop_global_index() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists p");
+    tk.must_exec(
+        "create table p (id int, c int) partition by range (c) (
+partition p0 values less than (4),
+partition p1 values less than (7),
+partition p2 values less than (10))",
+    );
+    tk.must_exec("alter table p add unique idx(id) global");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex", "return(true)");
+    tk.must_exec("alter table p drop index idx");
 }
