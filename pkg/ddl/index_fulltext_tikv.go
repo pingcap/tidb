@@ -200,9 +200,16 @@ func buildTiKVFullTextInfoWithCheck(
 		}
 	}
 	info.ParserType = parserType
+	info.Collation = textCol.GetCollate()
 	info.Version = model.CurrentTiKVFullTextVersion
 	if jobAnalyzer != nil {
 		info = *jobAnalyzer
+	}
+	// Each term is stored as its sort key under the column's collation, so
+	// the index is only readable while the column keeps it.
+	if info.Collation != textCol.GetCollate() {
+		return nil, dbterror.ErrUnsupportedIndexType.GenWithStack(
+			"FULLTEXT index analyzed under collation %s, but %s is %s", info.Collation, textCol.Name, textCol.GetCollate())
 	}
 	if err := fulltext.ValidateTiKVFullTextIndex(&info); err != nil {
 		return nil, dbterror.ErrUnsupportedIndexType.GenWithStack(fmt.Sprintf("FULLTEXT index with %s", err))
@@ -237,6 +244,10 @@ func checkTiKVFullTextColumn(colInfo *model.ColumnInfo) error {
 		return dbterror.ErrUnsupportedIndexType.GenWithStack(
 			"FULLTEXT index requires a non-binary string column, but %s is %s",
 			colInfo.Name, colInfo.FieldType.String())
+	}
+	if !fulltext.CollationHasSortKey(colInfo.GetCollate()) {
+		return dbterror.ErrUnsupportedIndexType.GenWithStack(
+			"FULLTEXT index does not support collation %s of %s", colInfo.GetCollate(), colInfo.Name)
 	}
 	// The analyzer reads UTF-8. TiDB stores the other charsets it supports
 	// in their own encoding, which would tokenize as garbage.

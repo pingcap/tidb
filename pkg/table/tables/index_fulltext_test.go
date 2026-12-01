@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,9 +38,19 @@ func fullTextTestTable(t *testing.T, parser model.FullTextParserType) (*TableCom
 // fullTextTestTableWithKeyColumns builds a table with a FULLTEXT index over
 // body, preceded by the tenant key column when withTenant is set.
 func fullTextTestTableWithKeyColumns(t *testing.T, parser model.FullTextParserType, withTenant bool) (*TableCommon, *index) {
+	return fullTextTestTableWithCollation(t, parser, withTenant, "")
+}
+
+// fullTextTestTableWithCollation builds the table with body in collation, and
+// the index analyzed under it; without one, body is utf8mb4_bin and the index
+// metadata names no collation.
+func fullTextTestTableWithCollation(t *testing.T, parser model.FullTextParserType, withTenant bool, collation string) (*TableCommon, *index) {
 	bodyType := types.NewFieldType(mysql.TypeBlob)
 	bodyType.SetCharset(charset.CharsetUTF8MB4)
 	bodyType.SetCollate(charset.CollationUTF8MB4)
+	if collation != "" {
+		bodyType.SetCollate(collation)
+	}
 	indexColumns := []*model.IndexColumn{{Name: ast.NewCIStr("body"), Offset: 1, Length: types.UnspecifiedLength}}
 	if withTenant {
 		indexColumns = []*model.IndexColumn{
@@ -68,6 +79,7 @@ func fullTextTestTableWithKeyColumns(t *testing.T, parser model.FullTextParserTy
 				MaxTokenSize:   84,
 				EnableStopword: true,
 				NgramTokenSize: 2,
+				Collation:      collation,
 			},
 		}},
 		PKIsHandle: true,
@@ -159,10 +171,12 @@ func TestFullTextIndexKVGeneration(t *testing.T) {
 
 	// The NGRAM analyzer positions grams by character.
 	_, ngram := fullTextTestTable(t, model.FullTextParserTypeNgramV1)
-	vals, err = ngram.fullTextIndexedValues([]types.Datum{types.NewStringDatum("abab")})
+	// The default stopwords drop every gram holding one, such as "a", so the
+	// document avoids them.
+	vals, err = ngram.fullTextIndexedValues([]types.Datum{types.NewStringDatum("xyxy")})
 	require.NoError(t, err)
 	require.Len(t, vals, 2)
-	require.Equal(t, "ab", string(vals[0][0].GetBytes()))
+	require.Equal(t, "xy", string(vals[0][0].GetBytes()))
 	value := tablecodec.EncodeTiKVFullTextIndexValue(nil, vals[0][1].GetBytes(), false)
 	positions, err := tablecodec.DecodeTiKVFullTextIndexValue(value)
 	require.NoError(t, err)
@@ -170,6 +184,49 @@ func TestFullTextIndexKVGeneration(t *testing.T) {
 	docLength, err := tablecodec.DecodeTiKVFullTextDocLength(value)
 	require.NoError(t, err)
 	require.Equal(t, 3, docLength)
+}
+
+// TestFullTextIndexTermsAreSortKeys covers the terms under a collation: each is
+// the token's sort key, so the tokens the collation calls equal share one
+// entry with their positions merged, and a binary collation keeps case apart.
+func TestFullTextIndexTermsAreSortKeys(t *testing.T) {
+	defer collate.SetNewCollationEnabledForTest(collate.NewCollationEnabled())
+	collate.SetNewCollationEnabledForTest(true)
+	doc := []types.Datum{types.NewStringDatum("MySQL mysql Café cafe")}
+	for _, c := range []struct {
+		collation string
+		want      map[string][]int
+	}{
+		{"utf8mb4_bin", map[string][]int{"MySQL": {0}, "mysql": {1}, "Café": {2}, "cafe": {3}}},
+		{"utf8mb4_general_ci", map[string][]int{"mysql": {0, 1}, "cafe": {2, 3}}},
+		{"utf8mb4_0900_ai_ci", map[string][]int{"mysql": {0, 1}, "cafe": {2, 3}}},
+	} {
+		t.Run(c.collation, func(t *testing.T) {
+			_, idx := fullTextTestTableWithCollation(t, model.FullTextParserTypeStandardV1, false, c.collation)
+			collator := collate.GetCollator(c.collation)
+			want := make(map[string][]int, len(c.want))
+			for token, positions := range c.want {
+				want[string(collator.Key(token))] = positions
+			}
+			vals, err := idx.fullTextIndexedValues(doc)
+			require.NoError(t, err)
+			got := make(map[string][]int, len(vals))
+			for _, val := range vals {
+				value := tablecodec.EncodeTiKVFullTextIndexValue(nil, val[1].GetBytes(), false)
+				positions, err := tablecodec.DecodeTiKVFullTextIndexValue(value)
+				require.NoError(t, err)
+				got[string(val[0].GetBytes())] = positions
+			}
+			require.Equal(t, want, got)
+			// The membership check reads the same terms.
+			terms, err := idx.fullTextTerms(doc[0])
+			require.NoError(t, err)
+			require.Len(t, terms, len(want))
+			for term := range want {
+				require.Contains(t, terms, term)
+			}
+		})
+	}
 }
 
 // TestFullTextIndexMutationCheck covers the membership check the mutation

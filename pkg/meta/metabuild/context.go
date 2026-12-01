@@ -78,6 +78,8 @@ func DefaultTiKVFullTextAnalyzer() model.TiKVFullTextIndexInfo {
 		MaxTokenSize:   vardef.DefInnodbFtMaxTokenSize,
 		EnableStopword: vardef.DefInnodbFtEnableStopword,
 		NgramTokenSize: vardef.DefNgramTokenSize,
+		// The default of collation_server.
+		StopwordCollation: mysql.DefaultCollationName,
 	}
 }
 

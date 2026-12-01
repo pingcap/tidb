@@ -125,18 +125,19 @@ func AnalyzerConfigFromSessionContext(sctx sessionctx.Context, parserType model.
 }
 
 // TiKVFullTextAnalyzerFromSessionVars snapshots the analyzer settings a FULLTEXT
-// index built in TiKV is created with. The parser type is left unset; it comes
-// from the index definition.
+// index built in TiKV is created with. The parser type and the column's
+// collation are left unset; they come from the index definition.
 func TiKVFullTextAnalyzerFromSessionVars(sessVars *variable.SessionVars) (model.TiKVFullTextIndexInfo, error) {
 	config, err := AnalyzerConfigFromSessionVars(sessVars, model.FullTextParserTypeInvalid)
 	if err != nil {
 		return model.TiKVFullTextIndexInfo{}, err
 	}
 	return model.TiKVFullTextIndexInfo{
-		MinTokenSize:   config.InnodbFtMinTokenSize,
-		MaxTokenSize:   config.InnodbFtMaxTokenSize,
-		EnableStopword: config.InnodbFtEnableStopword,
-		NgramTokenSize: config.NgramTokenSize,
+		MinTokenSize:      config.InnodbFtMinTokenSize,
+		MaxTokenSize:      config.InnodbFtMaxTokenSize,
+		EnableStopword:    config.InnodbFtEnableStopword,
+		NgramTokenSize:    config.NgramTokenSize,
+		StopwordCollation: config.StopwordCollation,
 	}, nil
 }
 
@@ -146,11 +147,62 @@ func TiKVFullTextAnalyzerFromSessionVars(sessVars *variable.SessionVars) (model.
 func AnalyzerConfigFromTiKVFullTextIndex(info *model.TiKVFullTextIndexInfo) AnalyzerConfig {
 	return AnalyzerConfig{
 		ParserType:             info.ParserType,
+		Collation:              info.Collation,
+		StopwordCollation:      info.StopwordCollation,
 		InnodbFtMinTokenSize:   info.MinTokenSize,
 		InnodbFtMaxTokenSize:   info.MaxTokenSize,
 		InnodbFtEnableStopword: info.EnableStopword,
 		NgramTokenSize:         info.NgramTokenSize,
 	}
+}
+
+// TermEncoder turns tokens into the terms a FULLTEXT index built in TiKV
+// stores. A term is the token's sort key under the tokenized column's
+// collation, so the tokens the collation calls equal share one term, as they
+// compare equal in a MATCH. Without a collation the analyzer has lowercased
+// the token and the term is its bytes.
+type TermEncoder struct {
+	collator collate.Collator
+}
+
+// NewTermEncoder returns the encoder for the terms of an index analyzed with
+// config.
+func NewTermEncoder(config AnalyzerConfig) TermEncoder {
+	if config.Collation == "" {
+		return TermEncoder{}
+	}
+	return TermEncoder{collator: collate.GetCollator(config.Collation)}
+}
+
+// Term returns the term token is stored under.
+func (e TermEncoder) Term(token string) []byte {
+	if e.collator == nil {
+		return []byte(token)
+	}
+	return e.collator.Key(token)
+}
+
+// PrefixRange returns the terms a prefix search reads, [start, end). Every
+// collation builds a sort key one character at a time with no contractions,
+// so every token the collation's LIKE 'prefix%' matches has a sort key that
+// starts with the prefix's. The range can also hold tokens the pattern does
+// not match, where an expansion or an ignorable character lines up with the
+// prefix's weights; the MATCH above the index read removes them. end is nil
+// when the range runs to the end of the terms.
+func (e TermEncoder) PrefixRange(prefix string) (start, end []byte) {
+	start = e.Term(prefix)
+	return start, prefixNext(start)
+}
+
+func prefixNext(b []byte) []byte {
+	next := slices.Clone(b)
+	for i := len(next) - 1; i >= 0; i-- {
+		next[i]++
+		if next[i] != 0 {
+			return next[:i+1]
+		}
+	}
+	return nil
 }
 
 // ValidateTiKVFullTextIndex rejects an analyzer snapshot that would build an
@@ -170,8 +222,21 @@ func ValidateTiKVFullTextIndex(info *model.TiKVFullTextIndexInfo) error {
 	default:
 		return fmt.Errorf("parser %s has no analyzer in TiDB", info.ParserType.SQLName())
 	}
+	for _, name := range []string{info.Collation, info.StopwordCollation} {
+		if !CollationHasSortKey(name) {
+			return fmt.Errorf("collation %s, which has no sort key", name)
+		}
+	}
 	_, err := GetAnalyzer(AnalyzerConfigFromTiKVFullTextIndex(info))
 	return err
+}
+
+// CollationHasSortKey reports whether a FULLTEXT index built in TiKV can
+// store terms under the collation. An empty name stands for none.
+func CollationHasSortKey(name string) bool {
+	// utf8mb4_zh_pinyin_tidb_as_cs is under development and implements no
+	// sort key or comparison.
+	return name != "utf8mb4_zh_pinyin_tidb_as_cs"
 }
 
 // AnalyzerConfigFromSessionVars builds an AnalyzerConfig from session/global

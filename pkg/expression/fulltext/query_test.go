@@ -15,6 +15,8 @@
 package fulltext
 
 import (
+	"bytes"
+	"math/rand"
 	"strings"
 	"sync"
 	"testing"
@@ -614,4 +616,59 @@ func TestValidateTiKVFullTextIndex(t *testing.T) {
 	require.ErrorContains(t, ValidateTiKVFullTextIndex(&model.TiKVFullTextIndexInfo{
 		ParserType: model.FullTextParserTypeNgramV1,
 	}), "ngram token size 0 admits no token")
+	require.ErrorContains(t, ValidateTiKVFullTextIndex(&model.TiKVFullTextIndexInfo{
+		ParserType: model.FullTextParserTypeStandardV1, MinTokenSize: 3, MaxTokenSize: 84,
+		Collation: "utf8mb4_zh_pinyin_tidb_as_cs",
+	}), "collation utf8mb4_zh_pinyin_tidb_as_cs, which has no sort key")
+}
+
+// TestTermEncoderPrefixRange checks what a FULLTEXT index built in TiKV relies
+// on in each collation it can be built under: tokens compare equal exactly
+// when their terms are equal, and every token the collation's LIKE 'prefix%'
+// matches has its term inside the prefix's range, so a prefix search through
+// the index never misses a row.
+func TestTermEncoderPrefixRange(t *testing.T) {
+	defer collate.SetNewCollationEnabledForTest(collate.NewCollationEnabled())
+	collate.SetNewCollationEnabledForTest(true)
+	// Case pairs, accents, expansions (ß, ﬀ), an ignorable soft hyphen,
+	// full-width forms, CJK, and characters outside GBK.
+	alphabet := []rune("aAbBsSßẞéÉeEıIİiøØæÆ_0１二三中文한국ДдⅠⅰﬀfＡａ\u00ad")
+	rng := rand.New(rand.NewSource(20261130))
+	word := func(n int) string {
+		runes := make([]rune, n)
+		for i := range runes {
+			runes[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		return string(runes)
+	}
+	for _, name := range []string{
+		"utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_0900_bin",
+		"gbk_bin", "gbk_chinese_ci", "gb18030_bin", "gb18030_chinese_ci",
+	} {
+		encoder := NewTermEncoder(AnalyzerConfig{Collation: name})
+		collator := collate.GetCollator(name)
+		matched := 0
+		for range 20000 {
+			a, b := word(1+rng.Intn(3)), word(1+rng.Intn(3))
+			require.Equal(t, collator.Compare(a, b) == 0, bytes.Equal(encoder.Term(a), encoder.Term(b)), "%s: %q %q", name, a, b)
+
+			prefix, token := word(1+rng.Intn(3)), word(1+rng.Intn(5))
+			node := newPrefixNode(prefix, collator)
+			if !node.pattern.DoMatch(token) {
+				continue
+			}
+			matched++
+			start, end := encoder.PrefixRange(prefix)
+			term := encoder.Term(token)
+			require.True(t, bytes.Compare(term, start) >= 0 && (end == nil || bytes.Compare(term, end) < 0),
+				"%s: %q matches %q* but its term is outside the prefix's range", name, token, prefix)
+		}
+		require.Greater(t, matched, 100, name)
+	}
+	// Without a collation the analyzer has lowercased the token already.
+	start, end := NewTermEncoder(AnalyzerConfig{}).PrefixRange("ab")
+	require.Equal(t, []byte("ab"), start)
+	require.Equal(t, []byte("ac"), end)
+	_, end = NewTermEncoder(AnalyzerConfig{}).PrefixRange("\xff")
+	require.Nil(t, end)
 }
