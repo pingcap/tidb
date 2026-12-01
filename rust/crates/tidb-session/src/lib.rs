@@ -493,6 +493,13 @@ pub struct Session {
     statement_is_staleness: bool,
     /// Go `sessiontxn.AssertLockErr` failpoint assertion data.
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
+    /// Go `sctx.Value(sessiontxn.AssertRecordsKey)`.
+    assert_records: Option<std::collections::BTreeSet<String>>,
+    /// Go `sctx.Value(sessiontxn.AssertTxnInfoSchemaKey)`: the expected
+    /// schema version.
+    assert_txn_info_schema: Option<i64>,
+    /// Go `sctx.Value(sessiontxn.AssertTxnInfoSchemaAfterRetryKey)`.
+    assert_txn_info_schema_after_retry: Option<i64>,
     /// Go `pkg/sessiontxn/failpoint.go`'s counters (`sctx.Value`).
     tso_counters: std::sync::Arc<tidb_sessiontxn::failpoint::TsoCounters>,
     pending_observation_parse: Option<(String, Duration)>,
@@ -1085,6 +1092,9 @@ impl Session {
             statement_detached: false,
             statement_is_staleness: false,
             assert_lock_errors: None,
+            assert_records: None,
+            assert_txn_info_schema: None,
+            assert_txn_info_schema_after_retry: None,
             tso_counters: std::sync::Arc::default(),
             pending_observation_parse: None,
             pending_statement_exec_details: None,

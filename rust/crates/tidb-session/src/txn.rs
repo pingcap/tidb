@@ -523,6 +523,62 @@ impl Session {
         self.assert_lock_errors.as_ref()
     }
 
+    /// Go `SetValue(sessiontxn.AssertRecordsKey, nil)`.
+    pub fn clear_assert_records(&mut self) {
+        self.assert_records = None;
+    }
+
+    /// Go `Value(sessiontxn.AssertRecordsKey)`.
+    pub fn assert_records(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.assert_records.as_ref()
+    }
+
+    /// Go `SetValue(sessiontxn.AssertTxnInfoSchemaKey, is)`: the schema
+    /// version the transaction manager must answer.
+    pub fn set_assert_txn_info_schema(&mut self, version: Option<i64>) {
+        self.assert_txn_info_schema = version;
+    }
+
+    /// Go `SetValue(sessiontxn.AssertTxnInfoSchemaAfterRetryKey, is)`.
+    pub fn set_assert_txn_info_schema_after_retry(&mut self, version: Option<i64>) {
+        self.assert_txn_info_schema_after_retry = version;
+    }
+
+    /// Go `sessiontxn.RecordAssert(sctx, name, true)`.
+    pub(crate) fn record_assert(&mut self, name: &str) {
+        self.assert_records.get_or_insert_with(Default::default).insert(name.to_owned());
+    }
+
+    /// Go `sessiontxn.AssertTxnManagerInfoSchema(sctx, is)`: the
+    /// transaction's information schema has `expected`'s version and the one
+    /// the session expects (`AssertTxnInfoSchemaKey`); Go panics otherwise.
+    pub(crate) fn assert_txn_manager_info_schema(&self, expected: Option<i64>) {
+        let Ok(got) = self.txn_info_schema_version() else {
+            return;
+        };
+        for expect in [expected, self.assert_txn_info_schema].into_iter().flatten() {
+            assert_eq!(got, expect, "Txn schema version not match, expect:{expect}, got:{got}");
+        }
+    }
+
+    /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor`'s
+    /// checks for a statement that runs as a `SimpleExec` (transaction
+    /// control).
+    pub(crate) fn assert_simple_statement_path(&mut self) {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
+            self.record_assert("assertTxnManagerInCompile");
+            self.assert_txn_manager_info_schema(None);
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
+            self.record_assert("assertTxnManagerInRunStmt");
+            self.assert_txn_manager_info_schema(None);
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+            self.record_assert("assertTxnManagerAfterBuildExecutor");
+            self.assert_txn_manager_info_schema(None);
+        });
+    }
+
     /// Go `ExecStmt.handlePessimisticLockError` / `AddAssertEntranceForLockError`.
     pub(crate) fn record_pessimistic_lock_error(&mut self, code: u16) {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPessimisticLockErr").is_none() { return; }

@@ -1919,6 +1919,14 @@ impl<'s> ClusterServerSession<'s> {
         {
             self.lifecycle().on_provider_stmt_start(stmt)?;
         }
+        if classify_transaction_control_stmt(stmt).is_some() {
+            // Go `ExecuteStmt`'s `PrepareTxnCtx` for every statement: outside
+            // a transaction the statement takes the latest schema.
+            self.rebuild_catalog_if_stale();
+            // Go runs a transaction statement as a `SimpleExec` through
+            // `Compile`, `runStmt` and `buildExecutor` before it executes.
+            self.session.assert_simple_statement_path();
+        }
         let controlled = self.control_transaction_parsed(sql, stmt);
         let ran_control = match &controlled {
             Ok(handled) => handled.is_some(),

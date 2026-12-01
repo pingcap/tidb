@@ -912,7 +912,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   Go `TestGlobalIndexVersion0` ported: a legacy-format global index after
   EXCHANGE PARTITION collides on duplicate `_tidb_rowid`s (13 vs 14 rows,
   8223, assertion failures) exactly as Go's does.
-- [ ] R5-47 (next) Go `sessiontxn/failpoint.go`'s assert machinery
+- [ ] R5-47 (in progress; part 1 landed: `RecordAssert`, `AssertTxnManagerInfoSchema`,
+  the Compile / RunStmt / AfterBuildExecutor / AfterPessimisticLockErrorRetry sites,
+  six `txn_context_test.go` tests, and Go `PrepareTxnCtx`'s schema refresh before a
+  transaction statement -- BEGIN right after a failed COMMIT pinned the stale schema)
+  Go `sessiontxn/failpoint.go`'s assert machinery
   (`RecordAssert`, `AssertTxnManagerInfoSchema`, `AssertTxnManagerReadTS`,
   `AddAssertEntranceForLockError`, `ExecTestHook`) on the session's value
   map, its sites (`assertTxnManagerInRunStmt`, `...InCompile`,

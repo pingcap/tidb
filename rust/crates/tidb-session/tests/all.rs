@@ -345,6 +345,7 @@ mod self_referencing_fk_source;
 mod sem_source;
 mod sequence_create_defaults_source;
 mod statistics_handle_globalstats_global_stats_test;
+mod sessiontxn_txn_context_test;
 mod session_test_nontransactionaltest_nontransactional_test;
 mod sequence_function_values_source;
 mod sequence_functions_source;

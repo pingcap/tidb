@@ -1556,6 +1556,11 @@ impl Session {
         select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
     ) -> Result<PendingExecution, DriverError> {
+        // Go `runStmt`.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
+            self.record_assert("assertTxnManagerInRunStmt");
+            self.assert_txn_manager_info_schema(None);
+        });
         // Go charges `SessionExecuteCompileDuration` for every statement whose
         // compile succeeds (`session.go:2624`); a failed compile returns
         // before the observation. This door is where preprocess, privilege,
@@ -1986,6 +1991,16 @@ impl Session {
             self.warnings.truncate(compiled.warnings_start);
             self.statement_kind = statement_kind_of(&compiled.stmt);
             self.stmt_hints = compiled.stmt_hints.clone();
+            // Go `handlePessimisticLockError` builds the executor again
+            // (`buildExecutor`'s check), then `ResetForRetry`.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+                self.record_assert("assertTxnManagerAfterBuildExecutor");
+                self.assert_txn_manager_info_schema(None);
+            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
+                |_| self.record_assert("assertTxnManagerAfterPessimisticLockErrorRetry"),
+            );
             self.open_compiled_locking_query(*compiled, None)
                 .map(PendingExecution::Query)
         });
@@ -2018,6 +2033,16 @@ impl Session {
             session.warnings.truncate(compiled.warnings_start);
             session.statement_kind = statement_kind_of(&compiled.stmt);
             session.stmt_hints = compiled.stmt_hints.clone();
+            // Go `handlePessimisticLockError` builds the executor again
+            // (`buildExecutor`'s check), then `ResetForRetry`.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+                session.record_assert("assertTxnManagerAfterBuildExecutor");
+                session.assert_txn_manager_info_schema(None);
+            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
+                |_| session.record_assert("assertTxnManagerAfterPessimisticLockErrorRetry"),
+            );
             let output = session.exec_compiled_dml(compiled, None)?;
             // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
             let _ = session.statement_pool_chunk(&[]);
@@ -2094,7 +2119,32 @@ impl Session {
     }
 
 
+    /// Go `Compiler.Compile` then `ExecStmt.buildExecutor` for the statement:
+    /// their `assertTxnManagerInCompile` / `assertTxnManagerAfterBuildExecutor`
+    /// checks around the planning and execution below.
     fn execute_parsed_statement_inner(
+        &mut self,
+        sql: &str,
+        stmt: Stmt,
+        prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
+        select_plan: Option<RetainedSelectPlan<'_>>,
+        dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    ) -> Result<PendingExecution, DriverError> {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
+            self.record_assert("assertTxnManagerInCompile");
+            self.assert_txn_manager_info_schema(None);
+        });
+        let execution = self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
+        if execution.is_ok() {
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+                self.record_assert("assertTxnManagerAfterBuildExecutor");
+                self.assert_txn_manager_info_schema(None);
+            });
+        }
+        execution
+    }
+
+    fn plan_and_execute_parsed_statement(
         &mut self,
         sql: &str,
         mut stmt: Stmt,
