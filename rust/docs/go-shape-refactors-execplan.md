@@ -912,6 +912,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   Go `TestGlobalIndexVersion0` ported: a legacy-format global index after
   EXCHANGE PARTITION collides on duplicate `_tidb_rowid`s (13 vs 14 rows,
   8223, assertion failures) exactly as Go's does.
+- [ ] R5-47 (next) Go `sessiontxn/failpoint.go`'s assert machinery
+  (`RecordAssert`, `AssertTxnManagerInfoSchema`, `AssertTxnManagerReadTS`,
+  `AddAssertEntranceForLockError`, `ExecTestHook`) on the session's value
+  map, its sites (`assertTxnManagerInRunStmt`, `...InCompile`,
+  `...InRebuildPlan`, `...InShortPointGetPlan`, `...AfterBuildExecutor`,
+  `...AfterPessimisticLockErrorRetry`, `assertStmtCtxIsStaleness`,
+  `assertTxnManagerForUpdateTSEqual`, `assertTSONotRequest`,
+  `assert{Batch,}PointReplicaOption`,
+  `assertExecutePrepareStatementStalenessOption`), and Go
+  `sessiontxn/txn_context_test.go` as its test.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
