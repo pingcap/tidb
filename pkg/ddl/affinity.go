@@ -280,18 +280,6 @@ func jobMayHaveRetiredAffinityGroups(job *model.Job) (bool, error) {
 	}
 }
 
-// IsDropSchemaWithUnknownAffinity reports whether job is a finished DROP DATABASE
-// whose DropSchemaArgs has no explicit HasAffinityTables flag, such as a job
-// finalized or re-encoded by an older TiDB owner.
-func IsDropSchemaWithUnknownAffinity(job *model.Job) bool {
-	if job == nil || job.Type != model.ActionDropSchema ||
-		(job.State != model.JobStateDone && job.State != model.JobStateSynced) {
-		return false
-	}
-	args, err := model.GetFinishedDropSchemaArgs(job)
-	return err == nil && args.HasAffinityTables == nil
-}
-
 // ResolveRetiredAffinityGroupIDs returns the PD affinity group IDs retired by a
 // finished DDL job. Single-table DDLs reconstruct group IDs directly from the
 // job's table and partition IDs; DROP DATABASE skips PD when HasAffinityTables

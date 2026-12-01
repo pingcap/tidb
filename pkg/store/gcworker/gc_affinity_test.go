@@ -548,8 +548,8 @@ func TestDoGCAffinityGroups(t *testing.T) {
 				require.True(t, cli.has(unrelated))
 
 				// 3. Unknown nil (old owner re-encodes new-owner JobStateDone history without HasAffinityTables):
-				// healthy PD still deletes every retired group; 503 on GetAllAffinityGroups logs and returns nil
-				// (deduplicated per job within the round) so ordinary/rewritten delete-range rows still complete.
+				// 503 on GetAllAffinityGroups fails closed (deduplicated per job within the round) so deleteRanges
+				// keeps the pending row and retries discovery after PD recovers.
 				newOwner := &model.Job{Version: tc.ver, ID: tc.baseJob + 3, Type: model.ActionDropSchema, State: model.JobStateDone}
 				newOwner.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: droppedIDs, HasAffinityTables: &hasTrue})
 				doneBytes, err := newOwner.Encode(true)
@@ -585,9 +585,11 @@ func TestDoGCAffinityGroups(t *testing.T) {
 				cli.setGetAllErr(t, pd503)
 				getAllBeforeUnknown := cli.getAllCallCount()
 				var unknownErrCache sync.Map
-				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 3, ElementID: 1}, &unknownErrCache))
-				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 3, ElementID: 2}, &unknownErrCache))
+				require.Error(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 3, ElementID: 1}, &unknownErrCache))
+				require.Error(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 3, ElementID: 2}, &unknownErrCache))
 				require.Equal(t, getAllBeforeUnknown+1, cli.getAllCallCount(), "unknown-affinity fallback probe must deduplicate per job within a GC round")
+				require.True(t, cli.has(tableGroup))
+				require.True(t, cli.has(partGroup))
 				cli.setGetAllErr(t, nil)
 
 				resolved, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), codec, &stored)
@@ -623,6 +625,8 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	mustExecSQL(t, se, "create table tp_trunc(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
 	mustExecSQL(t, se, "create database db_drop_aff")
 	mustExecSQL(t, se, "create table db_drop_aff.td1(a int) affinity='table'")
+	mustExecSQL(t, se, "create database db_drop_rewritten")
+	mustExecSQL(t, se, "create table db_drop_rewritten.tr1(a int) affinity='table'")
 	mustExecSQL(t, se, "create database db_drop_plain")
 	mustExecSQL(t, se, "create table db_drop_plain.tp1(a int)")
 
@@ -637,6 +641,10 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	td1, err := is.TableByName(context.Background(), ast.NewCIStr("db_drop_aff"), ast.NewCIStr("td1"))
 	require.NoError(t, err)
+	tr1, err := is.TableByName(context.Background(), ast.NewCIStr("db_drop_rewritten"), ast.NewCIStr("tr1"))
+	require.NoError(t, err)
+	rewrittenDB, ok := is.SchemaByName(ast.NewCIStr("db_drop_rewritten"))
+	require.True(t, ok)
 	plainDB, ok := is.SchemaByName(ast.NewCIStr("db_drop_plain"))
 	require.True(t, ok)
 
@@ -649,12 +657,14 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	truncOldGroup := ddl.GetTableAffinityGroupID(codec, tTrunc.Meta().ID)
 	partOldGroup := ddl.GetPartitionAffinityGroupID(codec, tpTrunc.Meta().ID, tpTrunc.Meta().Partition.Definitions[0].ID)
 	dropDBGroup := ddl.GetTableAffinityGroupID(codec, td1.Meta().ID)
+	rewrittenDBGroup := ddl.GetTableAffinityGroupID(codec, tr1.Meta().ID)
 
 	mustExecSQL(t, se, "drop table t_drop")
 	mustExecSQL(t, se, "drop table tp_drop")
 	mustExecSQL(t, se, "truncate table t_trunc")
 	mustExecSQL(t, se, "alter table tp_trunc truncate partition p0")
 	mustExecSQL(t, se, "drop database db_drop_aff")
+	mustExecSQL(t, se, "drop database db_drop_rewritten")
 	mustExecSQL(t, se, "drop database db_drop_plain")
 
 	// Before GC safe point passes, all old affinity groups remain in PD.
@@ -665,6 +675,7 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.True(t, cli.has(truncOldGroup))
 	require.True(t, cli.has(partOldGroup))
 	require.True(t, cli.has(dropDBGroup))
+	require.True(t, cli.has(rewrittenDBGroup))
 
 	s.client.unsafeDestroyRangeHandler = func(_ string, _ *tikvrpc.Request) (*tikvrpc.Response, error) {
 		return &tikvrpc.Response{Resp: &kvrpcpb.UnsafeDestroyRangeResponse{}}, nil
@@ -675,16 +686,46 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	futureSP := s.mustAllocTs(t) + 1000
 	pendingBefore, err := util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
-	var plainJobID int64
+	var plainJobID, rewrittenJobID int64
+	var rewrittenHistoryJob *model.Job
 	for _, r := range pendingBefore {
 		hJob, hErr := ddl.GetHistoryJobByID(se, r.JobID)
 		require.NoError(t, hErr)
-		if hJob != nil && hJob.Type == model.ActionDropSchema && hJob.SchemaID == plainDB.ID {
+		if hJob == nil || hJob.Type != model.ActionDropSchema {
+			continue
+		}
+		switch hJob.SchemaID {
+		case plainDB.ID:
 			plainJobID = r.JobID
-			break
+		case rewrittenDB.ID:
+			rewrittenJobID = r.JobID
+			origArgs, aErr := model.GetFinishedDropSchemaArgs(hJob)
+			require.NoError(t, aErr)
+			rewritten := &model.Job{
+				Version:    hJob.Version,
+				ID:         hJob.ID,
+				Type:       model.ActionDropSchema,
+				SchemaID:   hJob.SchemaID,
+				SchemaName: hJob.SchemaName,
+				State:      model.JobStateSynced,
+			}
+			rewritten.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: slices.Clone(origArgs.AllDroppedTableIDs)})
+			rewrittenHistoryJob = encodeDecodeJob(t, rewritten)
+			rewrittenArgs, aErr := model.GetFinishedDropSchemaArgs(rewrittenHistoryJob)
+			require.NoError(t, aErr)
+			require.Nil(t, rewrittenArgs.HasAffinityTables)
 		}
 	}
 	require.NotZero(t, plainJobID, "ordinary DROP DATABASE delete-range row must exist before GC")
+	require.NotZero(t, rewrittenJobID, "rewritten DROP DATABASE delete-range row must exist before GC")
+	require.NoError(t, failpoint.EnableCall("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", func(jobID int64, dst **model.Job) {
+		if jobID == rewrittenJobID {
+			*dst = rewrittenHistoryJob
+		}
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob"))
+	})
 
 	pd503 := fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary'")
 	cli.setGetAllErr(t, pd503)
@@ -697,14 +738,20 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.True(t, cli.has(truncOldGroup))
 	require.True(t, cli.has(partOldGroup))
 	require.True(t, cli.has(dropDBGroup))
+	require.True(t, cli.has(rewrittenDBGroup))
 	pendingRanges, err := util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
 	require.NotEmpty(t, pendingRanges, "failed affinity GC must keep rows in mysql.gc_delete_range for retry")
+	hasRewrittenPending := false
 	for _, r := range pendingRanges {
 		require.NotEqual(t, plainJobID, r.JobID, "non-affinity DROP DATABASE range must complete even when PD affinity endpoints fail")
+		if r.JobID == rewrittenJobID {
+			hasRewrittenPending = true
+		}
 	}
+	require.True(t, hasRewrittenPending, "old-owner rewritten DROP DATABASE range must stay pending on transient PD 503")
 
-	// Clear errors and rerun deleteRanges: old affinity groups are deleted and ranges completed.
+	// Clear errors and rerun deleteRanges: old affinity groups (including the rewritten job's) are deleted and ranges completed.
 	cli.setGetAllErr(t, nil)
 	cli.setDeleteErr(t, nil)
 	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 1}))
@@ -715,6 +762,7 @@ func TestDeleteRangesGCAffinityEndToEnd(t *testing.T) {
 	require.False(t, cli.has(truncOldGroup))
 	require.False(t, cli.has(partOldGroup))
 	require.False(t, cli.has(dropDBGroup))
+	require.False(t, cli.has(rewrittenDBGroup))
 	pendingRanges, err = util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
 	require.Empty(t, pendingRanges)
