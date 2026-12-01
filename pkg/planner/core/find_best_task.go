@@ -194,10 +194,8 @@ func enumeratePhysicalPlans4TaskHelper(
 			curTask = curTask.ConvertToRootTask(baseLP.SCtx())
 		}
 
-		// we need to check the hint is applicable before enforcing the property. otherwise
-		// what we get is Sort ot Exchanger kind of operators.
-		// todo: extend applyLogicalJoinHint to be a normal logicalOperator's interface to handle the hint related stuff.
-		hintApplicable := applyLogicalHintVarEigen(baseLP.Self(), pp, childTasks)
+		// Check hint applicability before property enforcement can wrap the task in a Sort or Exchange.
+		hintApplicable := applyLogicalHintVarEigen(baseLP.Self(), pp, childTasks, curTask)
 
 		// Enforce curTask property
 		if addEnforcer {
@@ -801,6 +799,7 @@ type candidatePath struct {
 	// A positive prefix count marks a Skip Scan candidate. The NDV estimates the number of representatives to scan.
 	skipScanPrefixColumnCount int
 	skipScanNDV               float64
+	skipScanHinted            bool
 }
 
 func compareBool(l, r bool) int {
@@ -1307,6 +1306,9 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 		}
 	}
 	if len(groupByColIdxs) > 0 {
+		if prop.SkipScanInfo != nil {
+			return property.PropNotMatched, nil
+		}
 		groups, err := GroupRangesByCols(path.Ranges, groupByColIdxs)
 		if err != nil {
 			return property.PropNotMatched, nil
@@ -1846,6 +1848,7 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 		Forced:                originalPath.Forced,
 		ForceKeepOrder:        originalPath.ForceKeepOrder,
 		ForceNoKeepOrder:      originalPath.ForceNoKeepOrder,
+		ForceSkipScan:         originalPath.ForceSkipScan,
 		ForcePartialOrder:     originalPath.ForcePartialOrder,
 		IsUkShardIndexPath:    originalPath.IsUkShardIndexPath,
 		IndexLookUpPushDownBy: originalPath.IndexLookUpPushDownBy,
@@ -2071,15 +2074,12 @@ func getIndexMergeCandidate(ds *logicalop.DataSource, path *util.AccessPath, pro
 
 // skylinePruning prunes access paths according to different factors. An access path can be pruned only if
 // there exists a path that is not worse than it at all factors and there is at least one better factor.
+// A matching path marked by a Skip Scan hint takes precedence over the other paths.
 func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) []*candidatePath {
 	skip := prop.SkipScanInfo
 	var skipNDV float64
 	if skip != nil {
-		if prop.IsFlashProp() || ds.IsForUpdateRead || ds.SampleInfo != nil || ds.PreferStoreType&h.PreferTiFlash != 0 ||
-			len(ds.AllConds)+len(ds.PushedDownConds) != 0 {
-			return nil
-		}
-		if _, ok := ds.SCtx().GetSessionVars().GetIsolationReadEngines()[kv.TiKV]; !ok {
+		if !skipScanSkylineChecking(ds, prop) {
 			return nil
 		}
 		skipNDV = estimateSkipScanNDV(ds, prop.SortItems)
@@ -2098,28 +2098,33 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 		}
 		if skip != nil {
 			if !matchesSkipScanPath(ds, path, prop) {
+				if path.ForceSkipScan {
+					ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning("skip_scan is inapplicable because the index cannot match the skip scan query pattern")
+				}
 				continue
 			}
-			// Keep matchProperty's range grouping changes local to this Skip Scan request.
+			// Keep property matching changes local to this Skip Scan request.
 			pathCopy := *path
 			path = &pathCopy
-		}
-		if len(path.PartialAlternativeIndexPaths) > 0 {
-			// OR normal index merge path, try to determine every index partial path for this property.
-			candidate := convergeIndexMergeCandidate(ds, path, prop)
-			if candidate != nil {
-				candidates = append(candidates, candidate)
+		} else {
+			if len(path.PartialAlternativeIndexPaths) > 0 {
+				// OR normal index merge path, try to determine every index partial path for this property.
+				candidate := convergeIndexMergeCandidate(ds, path, prop)
+				if candidate != nil {
+					candidates = append(candidates, candidate)
+				}
+				continue
 			}
-			continue
+			if path.PartialIndexPaths != nil {
+				candidates = append(candidates, getIndexMergeCandidate(ds, path, prop))
+				continue
+			}
+			// if we already know the range of the scan is empty, just return a TableDual
+			if len(path.Ranges) == 0 {
+				return []*candidatePath{{path: path}}
+			}
 		}
-		if path.PartialIndexPaths != nil {
-			candidates = append(candidates, getIndexMergeCandidate(ds, path, prop))
-			continue
-		}
-		// if we already know the range of the scan is empty, just return a TableDual
-		if len(path.Ranges) == 0 {
-			return []*candidatePath{{path: path}}
-		}
+
 		var currentCandidate *candidatePath
 		if path.IsTablePath() {
 			if prop.PartialOrderInfo != nil {
@@ -2168,6 +2173,14 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			}
 			currentCandidate.skipScanPrefixColumnCount = len(prop.SortItems)
 			currentCandidate.skipScanNDV = skipNDV
+			if path.ForceSkipScan {
+				if skipNDV >= path.CountAfterAccess {
+					ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning("skip_scan is inapplicable because Skip Scan would scan as many rows as a full scan")
+					continue
+				}
+				currentCandidate.skipScanHinted = true
+				return []*candidatePath{currentCandidate}
+			}
 		}
 		pruned := false
 		for i := len(candidates) - 1; i >= 0; i-- {
@@ -2495,8 +2508,8 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 
 	t = base.InvalidTask
 	candidates := skylinePruning(ds, prop)
-	pruningInfo := getPruningInfo(ds, candidates, prop)
 	accessesCommitTS := accessesExtraCommitTSColumn(ds)
+	pruningInfo := getPruningInfo(ds, candidates, prop)
 	candidates = appendPrunedRangeCandidates(ds, prop, candidates)
 	defer func() {
 		if err == nil && t != nil && !t.Invalid() && pruningInfo != "" {
@@ -2687,7 +2700,18 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 	return
 }
 
-// estimateSkipScanNDV estimates the number of distinct grouping prefixes across the table.
+func skipScanSkylineChecking(ds *logicalop.DataSource, prop *property.PhysicalProperty) bool {
+	if ds.NoSkipScan || prop.IsFlashProp() || prop.PartialOrderInfo != nil || ds.IsForUpdateRead || ds.SampleInfo != nil ||
+		ds.PreferStoreType&h.PreferTiFlash != 0 || len(ds.AllConds)+len(ds.PushedDownConds) != 0 {
+		return false
+	}
+	if _, ok := ds.SCtx().GetSessionVars().GetIsolationReadEngines()[kv.TiKV]; !ok {
+		return false
+	}
+	return true
+}
+
+// estimateSkipScanNDV estimates the number of distinct prefixes of the access path's key.
 // A prefix can span multiple Regions and produce a representative row in each one.
 // The global estimate can therefore undercount rows at both the DataSource scan
 // and partial aggregation stages.
@@ -2726,48 +2750,17 @@ func estimateSkipScanNDV(ds *logicalop.DataSource, sortItems []property.SortItem
 }
 
 func matchesSkipScanPath(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) bool {
-	skip := prop.SkipScanInfo
-	if skip == nil || path.StoreType != kv.TiKV || path.ForceNoKeepOrder ||
-		path.PartialIndexPaths != nil || path.PartialAlternativeIndexPaths != nil ||
+	if path.StoreType != kv.TiKV || path.ForceNoKeepOrder ||
+		path.PartialIndexPaths != nil || len(path.PartialAlternativeIndexPaths) > 0 ||
 		len(path.AccessConds)+len(path.IndexFilters)+len(path.TableFilters) != 0 ||
 		!path.IsFullScanRange(ds.TableInfo) {
 		return false
 	}
+	if !ds.MatchesSkipScanPrefix(path, prop) || (!path.IsTablePath() && !path.IsSingleScan) {
+		return false
+	}
 	idx := path.Index
-	if idx == nil || idx.Global || idx.MVIndex || idx.ConditionExprString != "" ||
-		idx.Tp != ast.IndexTypeBtree || idx.HasPrefixIndex() {
-		return false
-	}
-	keyCols, keyLengths := path.IdxCols, path.IdxColLens
-	if path.IsTablePath() {
-		if !path.IsCommonHandlePath {
-			// An integer handle is a complete unique key.
-			return false
-		}
-		keyCols, keyLengths = ds.CommonHandleCols, ds.CommonHandleLens
-	} else if !path.IsSingleScan {
-		return false
-	}
 	n := len(prop.SortItems)
-	requiredCols := n
-	if skip.TargetCol != nil {
-		requiredCols++
-	}
-	if n == 0 || requiredCols > len(idx.Columns) || requiredCols > len(keyCols) || requiredCols > len(keyLengths) {
-		return false
-	}
-	for i, item := range prop.SortItems {
-		col := item.Col
-		if keyCols[i] == nil || keyLengths[i] != types.UnspecifiedLength ||
-			col.VirtualExpr != nil || !col.EqualColumn(keyCols[i]) {
-			return false
-		}
-	}
-	if target := skip.TargetCol; target != nil &&
-		(keyCols[n] == nil || keyLengths[n] != types.UnspecifiedLength ||
-			target.VirtualExpr != nil || !target.EqualColumn(keyCols[n])) {
-		return false
-	}
 	if n == len(idx.Columns) && idx.Unique {
 		// A secondary unique key can still have repeated NULL prefixes.
 		return slices.ContainsFunc(idx.Columns, func(col *model.IndexColumn) bool {
@@ -2792,8 +2785,10 @@ func applySkipScanToCopTask(candidate *candidatePath, cop *physicalop.CopTask) b
 	switch scan := scan.(type) {
 	case *physicalop.PhysicalIndexScan:
 		scan.SkipScan, scan.SkipScanPrefixColumnCount = true, prefixCount
+		scan.SkipScanHinted = candidate.skipScanHinted
 	case *physicalop.PhysicalTableScan:
 		scan.SkipScan, scan.SkipScanPrefixColumnCount = true, prefixCount
+		scan.SkipScanHinted = candidate.skipScanHinted
 	default:
 		return false
 	}

@@ -71,6 +71,10 @@ type DataSource struct {
 	TableAsName *ast.CIStr `hash64-equals:"true"`
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
+	// Skip Scan hints constrain only ordered Skip Scan requests.
+	SkipScanHint      string      // Lowercase index name, or empty if no SKIP_SCAN hint is bound.
+	NoSkipScan        bool        // NO_SKIP_SCAN(t) disables Skip Scan for all access paths of this data source.
+	NoSkipScanIndexes []ast.CIStr // NO_SKIP_SCAN(t, idx, ...) disables Skip Scan on the named indexes.
 	// PushedDownConds are filters handled by the access path. Physical planning
 	// keeps filters unsupported by the selected store in the root task.
 	PushedDownConds []expression.Expression `hash64-equals:"true"`
@@ -407,6 +411,54 @@ func (ds *DataSource) PreparePossibleProperties(_ *expression.Schema, _ ...*base
 		Orders:     result,
 		HasTiFlash: ds.hasTiFlash,
 	}
+}
+
+// MarkSkipScanHintPath marks the named TiKV path and reports whether it was found.
+func (ds *DataSource) MarkSkipScanHintPath(paths []*util.AccessPath) bool {
+	if ds.SkipScanHint != "" && !ds.NoSkipScan {
+		for _, path := range paths {
+			if path.StoreType == kv.TiKV && path.Index != nil && path.Index.Name.L == ds.SkipScanHint {
+				path.ForceSkipScan = true
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// MatchesSkipScanPrefix checks the declared index prefix against the strict scan order.
+func (ds *DataSource) MatchesSkipScanPrefix(path *util.AccessPath, prop *property.PhysicalProperty) bool {
+	skip := prop.SkipScanInfo
+	if skip == nil {
+		return false
+	}
+	idx := path.Index
+	if idx == nil || idx.Global || idx.MVIndex || idx.ConditionExprString != "" ||
+		idx.Tp != ast.IndexTypeBtree || idx.HasPrefixIndex() ||
+		(path.IsTablePath() && !path.IsCommonHandlePath) ||
+		slices.ContainsFunc(ds.NoSkipScanIndexes, func(name ast.CIStr) bool { return name.L == idx.Name.L }) {
+		return false
+	}
+	cols, lengths := path.IdxCols, path.IdxColLens
+	if path.IsTablePath() {
+		cols, lengths = ds.CommonHandleCols, ds.CommonHandleLens
+	}
+	n := len(prop.SortItems)
+	required := n
+	if skip.TargetCol != nil {
+		required++
+	}
+	if n == 0 || required > len(idx.Columns) || required > len(cols) || required > len(lengths) {
+		return false
+	}
+	for i, item := range prop.SortItems {
+		col := item.Col
+		if cols[i] == nil || lengths[i] != types.UnspecifiedLength || col.VirtualExpr != nil || !col.EqualColumn(cols[i]) {
+			return false
+		}
+	}
+	return skip.TargetCol == nil || (cols[n] != nil && lengths[n] == types.UnspecifiedLength &&
+		skip.TargetCol.VirtualExpr == nil && skip.TargetCol.EqualColumn(cols[n]))
 }
 
 // ExhaustPhysicalPlans inherits BaseLogicalPlan.LogicalPlan.<14th> implementation.
