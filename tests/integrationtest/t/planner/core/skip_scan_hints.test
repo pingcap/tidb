@@ -1,0 +1,56 @@
+drop table if exists skip_scan_hints;
+create table skip_scan_hints (
+    g int,
+    n int,
+    primary key (g, n) clustered,
+    key idx_gn (g, n),
+    key idx_ng (n, g)
+);
+insert into skip_scan_hints
+with recursive seq(n) as (select 0 union all select n + 1 from seq where n < 119)
+select n % 3, n from seq;
+analyze table skip_scan_hints;
+
+set @@session.sql_mode = 'ONLY_FULL_GROUP_BY';
+set @@session.tidb_opt_enable_skip_scan = ON;
+set @@session.tidb_opt_index_scan_cost_factor = 1000;
+
+# Automatic Skip Scan and an explicit hint for an eligible or ineligible index.
+explain format='brief' select /*+ stream_agg() */ g, min(n) from skip_scan_hints group by g;
+explain format='brief' select /*+ skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+
+# Statement, table, and index scopes.
+explain format='brief' select /*+ stream_agg() no_skip_scan() */ g, min(n) from skip_scan_hints group by g;
+explain format='brief' select /*+ stream_agg() no_skip_scan(s) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() no_skip_scan(s, primary, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+set @@session.tidb_opt_index_scan_cost_factor = 0.001;
+explain format='brief' select /*+ stream_agg() no_skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
+set @@session.tidb_opt_index_scan_cost_factor = 1000;
+
+# Overlapping scopes, disjoint indexes, and competing positive hints.
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan() */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan(s) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ skip_scan(s, idx_gn) no_skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
+
+# Compatible and conflicting index-selection hints.
+explain format='brief' select /*+ skip_scan(s, idx_gn) use_index(s, idx_gn, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) use_index(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) force_index(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) ignore_index(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+
+# Statement-wide disable also applies to subqueries.
+explain format='brief' select /*+ no_skip_scan() */ * from
+    (select /*+ stream_agg() skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g) q;
+
+# The session variable gates both automatic and explicit Skip Scan.
+set @@session.tidb_opt_enable_skip_scan = OFF;
+explain format='brief' select /*+ stream_agg() */ g, min(n) from skip_scan_hints group by g;
+explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
+
+set @@session.tidb_opt_index_scan_cost_factor = DEFAULT;
+set @@session.tidb_opt_enable_skip_scan = DEFAULT;
+set @@session.sql_mode = DEFAULT;
+drop table skip_scan_hints;
