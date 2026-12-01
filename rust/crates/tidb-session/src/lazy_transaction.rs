@@ -536,6 +536,8 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
+        // Go `LazyTxn.LockKeysFunc`.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
         self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 

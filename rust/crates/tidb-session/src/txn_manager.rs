@@ -719,6 +719,8 @@ impl TxnManager {
             }
             let transaction =
                 transactions.begin(pessimistic, fair_locking, &resource_group, options)?;
+            // Go `txnFuture.wait`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
             check_start_ts(transaction.start_ts(), &last_commit_ts)?;
             current_tso.publish(transaction.start_ts());
             if let Some(observer) = observer {
@@ -782,6 +784,8 @@ impl TxnManager {
                 Self::statement_transaction_options(session),
             )
             .map_err(SqlQueryError::unknown)?;
+        // Go `txnFuture.wait`.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
         check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(SqlQueryError::unknown)?;
         transaction.bind_mutation_buffer(&self.buffer);
         session.current_tso().publish(transaction.start_ts());
@@ -825,6 +829,7 @@ impl TxnManager {
     fn commit_lazy_txn(
         transaction: Box<dyn OpenClusterTransaction>,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
+        has_temporary_data: bool,
     ) -> Result<u64, SqlQueryError> {
         let retryable = || -> SqlQueryError { tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE).into() };
         let mut fail = false;
@@ -858,6 +863,13 @@ impl TxnManager {
         if fail {
             let _ = transaction.rollback();
             return Err(retryable());
+        }
+        // Go `commitTxnWithTemporaryData`, for a transaction without
+        // temporary-table data.
+        if !has_temporary_data {
+            if let Some(ms) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSleepBeforeTxnCommit") {
+                std::thread::sleep(std::time::Duration::from_millis(u64::try_from(ms.int()).unwrap_or(0)));
+            }
         }
         let commit_ts = transaction.commit(buffer)?;
         // Go `LazyTxn.Commit`: `lastCommitTS` from `mockFutureCommitTS`.
@@ -968,7 +980,7 @@ impl TxnManager {
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
             .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
-        let committed = Self::commit_lazy_txn(transaction, &self.buffer);
+        let committed = Self::commit_lazy_txn(transaction, &self.buffer, temporary.is_some());
         drop(renew);
         Session::finish_temporary_data_commit(temporary, committed.is_ok());
         let outcome = match committed {
@@ -1090,7 +1102,7 @@ impl TxnManager {
             .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
         // Go `LazyTxn.Commit`, after publishing TxnCommitting.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
-        let commit_result = Self::commit_lazy_txn(transaction, &self.buffer);
+        let commit_result = Self::commit_lazy_txn(transaction, &self.buffer, temporary.is_some());
         drop(renew);
         Session::finish_temporary_data_commit(temporary, commit_result.is_ok());
         if let Some(observer) = session.transaction_observer() {
@@ -1285,6 +1297,8 @@ fn oracle_opener(
     Box::new(move |_options| {
         let begin = std::time::Instant::now();
         let transaction = pending.and_then(|pending| pending.wait());
+        // Go `txnFuture.wait`.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
         read_ts.record_wait_ts(begin.elapsed());
         let transaction = transaction?;
         check_start_ts(transaction.start_ts(), &last_commit_ts)?;

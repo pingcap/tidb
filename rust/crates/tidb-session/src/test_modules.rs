@@ -67,6 +67,7 @@ mod tests_eval_bool;
 mod tests_executor_insert_large_row;
 mod tests_executor_lock_hint;
 mod tests_session_test_txn;
+mod tests_table_tables;
 mod tests_sessiontxn_txn_rc_tso_optimize;
 mod tests_expensivequery;
 mod tests_explain;

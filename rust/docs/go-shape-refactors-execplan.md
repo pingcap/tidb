@@ -499,6 +499,17 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   fallible `stmt_read_ts` (Go `GetStmtReadTS`). Test: Go
   `TestCommitTSOrderCheck`. Not test-reachable: the commit-ts check (every
   later activation fails first).
+- [x] R5-3 (2026-12-01) `pkg/session` `txnFutureWait` (every oracle
+  opener), `beforeLockKeys` (the lazy transaction's `LockKeys`),
+  `mockSleepBeforeTxnCommit` (a commit without temporary-table data);
+  `pkg/table/tables` `addRecordForceAssertExist`,
+  `updateRecordForceAssertNotExist`, `removeRecordForceAssertNotExist`
+  (the assertion a client connection's write carries). Test: Go
+  `TestTxnAssertion` (both levels, lock / lockIdx / common handle, the
+  redacted error), mutation-checked. Left in `pkg/session` (need Go
+  mechanisms Rust lacks: ctx-scoped injection, `TxnCtx.Cleanup` timing,
+  the internal-session flag): `mockGetTSFail`, `keepHistory`,
+  `assertTSONotRequest`, `finishStmtError`.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

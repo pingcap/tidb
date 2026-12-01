@@ -4350,7 +4350,13 @@ impl TableCommon {
                     set_presume,
                     pessimistic && check_in_prewrite,
                 ),
-                if set_presume && !pessimistic {
+                // Go `addRecordForceAssertExist`: "Assert the key exists
+                // while it actually doesn't", on a client connection.
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/addRecordForceAssertExist").is_some()
+                    && ctx.connection_id().is_some_and(|id| id != 0)
+                {
+                    tidb_kv::AssertionOp::AssertExist
+                } else if set_presume && !pessimistic {
                     tidb_kv::AssertionOp::AssertUnknown
                 } else {
                     tidb_kv::AssertionOp::AssertNotExist
@@ -4784,7 +4790,12 @@ impl TableCommon {
             new_physical_id,
             &new_handle.record_handle(),
         ));
-        let record_assertion = if old_key.as_ref().is_some_and(|old_key| *old_key != key) {
+        let record_assertion = if old_key.as_ref().is_some_and(|old_key| *old_key != key)
+            // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
+            // exist while it actually exists", on a client connection.
+            || (tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/updateRecordForceAssertNotExist").is_some()
+                && ctx.connection_id().is_some_and(|id| id != 0))
+        {
             tidb_kv::AssertionOp::AssertNotExist
         } else {
             tidb_kv::AssertionOp::AssertExist
@@ -4866,7 +4877,7 @@ impl TableCommon {
         }
         ctx.staged_writes().note(self.table_id, key.as_bytes());
         store
-            .delete_with_assertion(key, tidb_kv::AssertionOp::AssertExist)
+            .delete_with_assertion(key, remove_record_assertion(ctx))
             .map_err(KvTableError::from)?;
         if let Some(row) = removed_row {
             self.double_write_remove(store, physical_id, &row, handle, ctx)?;
@@ -4910,7 +4921,7 @@ impl TableCommon {
         }
         ctx.staged_writes().note(self.table_id, key.as_bytes());
         store
-            .delete_with_assertion(key, tidb_kv::AssertionOp::AssertExist)
+            .delete_with_assertion(key, remove_record_assertion(ctx))
             .map_err(KvTableError::from)?;
         self.double_write_remove(store, physical_id, old_row, handle, ctx)?;
         ctx.update_delta_for_table(physical_id, -1, 1);
@@ -5223,5 +5234,18 @@ fn sync_fixture_generation(
     info.generated_stored = generated.stored;
     for dependency in &generated.dependencies {
         info.dependences.insert(dependency.go_to_lower());
+    }
+}
+
+/// Go `removeRowData`'s record assertion, which `removeRecordForceAssertNotExist`
+/// forces wrong on a client connection ("Assert the key doesn't exist while
+/// it actually exists").
+fn remove_record_assertion(ctx: &dyn tidb_exprctx::Columns) -> tidb_kv::AssertionOp {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/removeRecordForceAssertNotExist").is_some()
+        && ctx.connection_id().is_some_and(|id| id != 0)
+    {
+        tidb_kv::AssertionOp::AssertNotExist
+    } else {
+        tidb_kv::AssertionOp::AssertExist
     }
 }
