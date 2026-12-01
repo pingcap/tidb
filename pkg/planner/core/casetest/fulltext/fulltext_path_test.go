@@ -445,6 +445,15 @@ func TestFullTextIndexPostingsProbedWithoutStatistics(t *testing.T) {
 	tk.MustQuery("select id from lt where match(body) against('+zebra' in boolean mode)").Check(testkit.Rows("7"))
 	plan = explain("select id from lt where match(body) against('+alpha +zebra' in boolean mode)")
 	require.Contains(t, plan, "FullTextIndexScan(Build)", plan)
+
+	// The probe counts the term the index stores, the sort key under the
+	// column's collation: 'alpha' counts the rows holding 'ALPHA'.
+	tk.MustExec("create table ci (id int primary key, body longtext collate utf8mb4_general_ci, fulltext index idx (body))")
+	tk.MustExec("insert into ci select id, upper(body) from lt")
+	tk.MustExec("analyze table ci")
+	plan = explain("select id from ci where match(body) against('+alpha' in boolean mode)")
+	require.NotContains(t, plan, "FullTextIndexScan", plan)
+	require.Regexp(t, `Selection 690\.00 root\s+match_against`, plan)
 }
 
 // TestFullTextIndexPostingsProbeScope covers what the planning-time count of
