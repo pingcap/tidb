@@ -18,12 +18,16 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -35,6 +39,42 @@ import (
 )
 
 const affinityCleanupTimeout = 10 * time.Second
+
+// affinityPDGate serializes PD affinity group mutations on the DDL owner
+// between affinity-changing DDL execution and the background affinityReconciler.
+type affinityPDGate struct {
+	sem chan struct{}
+}
+
+func newAffinityPDGate() *affinityPDGate {
+	return &affinityPDGate{sem: make(chan struct{}, 1)}
+}
+
+func (g *affinityPDGate) lock(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if ctx == nil {
+		g.sem <- struct{}{}
+		return nil
+	}
+	select {
+	case g.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *affinityPDGate) unlock() {
+	if g == nil {
+		return
+	}
+	<-g.sem
+}
 
 // GetTableAffinityGroupID returns the affinity group ID for a table, including
 // the keyspace ID when the table uses a NextGen keyspace codec.
@@ -56,6 +96,44 @@ func GetPartitionAffinityGroupID(codec tikv.Codec, tableID, partitionID int64) s
 		return fmt.Sprintf("_tidb_ks%d_pt_%d_p%d", codec.GetKeyspaceID(), tableID, partitionID)
 	}
 	return fmt.Sprintf("_tidb_pt_%d_p%d", tableID, partitionID)
+}
+
+// ParseAffinityGroupID strictly parses an affinity group ID belonging to the
+// namespace of codec (Classic or the current NextGen keyspace).
+// It rejects IDs from other keyspaces, Classic IDs under NextGen, NextGen IDs
+// under Classic, non-_tidb_ IDs, non-positive IDs, leading zeros, and trailing data.
+func ParseAffinityGroupID(codec tikv.Codec, groupID string) (tableID, partitionID int64, isPartition, ok bool) {
+	prefix := "_tidb_"
+	if label.UseKeyspaceAwareRules(codec) {
+		prefix = fmt.Sprintf("_tidb_ks%d_", codec.GetKeyspaceID())
+	}
+	rest, hasPrefix := strings.CutPrefix(groupID, prefix)
+	if !hasPrefix {
+		return 0, 0, false, false
+	}
+
+	if rawTableID, isTable := strings.CutPrefix(rest, "t_"); isTable {
+		tid, err := strconv.ParseInt(rawTableID, 10, 64)
+		if err != nil || tid <= 0 || GetTableAffinityGroupID(codec, tid) != groupID {
+			return 0, 0, false, false
+		}
+		return tid, 0, false, true
+	}
+
+	if rawPart, isPart := strings.CutPrefix(rest, "pt_"); isPart {
+		rawTableID, rawPartID, found := strings.Cut(rawPart, "_p")
+		if !found {
+			return 0, 0, false, false
+		}
+		tid, err1 := strconv.ParseInt(rawTableID, 10, 64)
+		pid, err2 := strconv.ParseInt(rawPartID, 10, 64)
+		if err1 != nil || err2 != nil || tid <= 0 || pid <= 0 || GetPartitionAffinityGroupID(codec, tid, pid) != groupID {
+			return 0, 0, false, false
+		}
+		return tid, pid, true, true
+	}
+
+	return 0, 0, false, false
 }
 
 func buildAffinityGroupKeyRange(codec tikv.Codec, physicalID int64) pdhttp.AffinityGroupKeyRange {
@@ -154,6 +232,12 @@ func createReplacementAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.Tabl
 		return nil
 	}
 
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.lock(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	defer jobCtx.affinityPDGate.unlock()
+
 	logutil.DDLLogger().Info("creating affinity groups in PD",
 		zap.Int64("tableID", tblInfo.ID),
 		zap.Strings("groupIDs", collectAffinityGroupIDs(groups)),
@@ -245,6 +329,12 @@ func setAffinityPolicyInPD(jobCtx *jobContext, tblInfo *model.TableInfo, groupID
 	if ctx == nil {
 		ctx = jobCtx.ctx
 	}
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.lock(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	defer jobCtx.affinityPDGate.unlock()
+
 	logutil.DDLLogger().Info("setting the balance policy of affinity groups in PD",
 		zap.Int64("tableID", tblInfo.ID),
 		zap.String("policy", policy),
@@ -263,21 +353,15 @@ func setAffinityPolicyInPD(jobCtx *jobContext, tblInfo *model.TableInfo, groupID
 	}
 }
 
-// deleteTableAffinityGroupsInPD deletes affinity groups for a table in PD.
-// This is a best-effort cleanup operation. Failures are logged but the operation continues.
-// TODO: add gc for unused affinity groups, which is similar to the placement rules.
-func deleteTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
-	ctx := jobCtx.stepCtx
-	if ctx == nil {
-		ctx = jobCtx.ctx
-	}
-	return deleteTableAffinityGroups(ctx, jobCtx.store.GetCodec(), tblInfo, partitionDefs)
-}
-
 func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
 	// Rollback and post-commit cleanup can run after the step context is canceled.
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.lock(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	defer jobCtx.affinityPDGate.unlock()
 	return deleteTableAffinityGroups(ctx, jobCtx.store.GetCodec(), tblInfo, partitionDefs)
 }
 
@@ -299,41 +383,210 @@ func partitionDefinitionsFromIDs(ids []int64) []model.PartitionDefinition {
 	return definitions
 }
 
-// collectTableAffinityGroupIDs adds the affinity group IDs of a table to groupIDs.
-func collectTableAffinityGroupIDs(
-	codec tikv.Codec,
-	tblInfo *model.TableInfo,
-	groupIDs map[string]struct{},
-) error {
-	groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	for id := range groups {
-		groupIDs[id] = struct{}{}
-	}
-	return nil
-}
-
-// batchDeleteTableAffinityGroups deletes affinity groups for multiple tables in PD.
-// This is used for DROP DATABASE to clean up all table affinity groups at once.
-// Returns error to let the caller decide whether to continue or fail.
-func batchDeleteTableAffinityGroups(jobCtx *jobContext, groupIDs map[string]struct{}) error {
-	if len(groupIDs) == 0 {
+func buildRetiredTableAffinityGroupIDs(codec tikv.Codec, affinityInfo *model.TableAffinityInfo, tableID int64, partitionIDs []int64) []string {
+	if affinityInfo == nil || tableID == 0 {
 		return nil
 	}
-
-	ctx := jobCtx.stepCtx
-	if ctx == nil {
-		ctx = jobCtx.ctx
+	switch affinityInfo.Level {
+	case ast.TableAffinityLevelTable:
+		return []string{GetTableAffinityGroupID(codec, tableID)}
+	case ast.TableAffinityLevelPartition:
+		if len(partitionIDs) == 0 {
+			return nil
+		}
+		ids := make([]string, 0, len(partitionIDs))
+		for _, pid := range partitionIDs {
+			ids = append(ids, GetPartitionAffinityGroupID(codec, tableID, pid))
+		}
+		slices.Sort(ids)
+		return ids
+	default:
+		return nil
 	}
-	ids := make([]string, 0, len(groupIDs))
-	for id := range groupIDs {
-		ids = append(ids, id)
-	}
+}
 
-	logutil.DDLLogger().Info("deleting affinity groups for batch tables", zap.Strings("groupIDs", ids))
-	return affinity.DeleteGroupsWithRetry(ctx, ids)
+func jobHistoryTableAffinity(job *model.Job) *model.TableAffinityInfo {
+	if job == nil || job.BinlogInfo == nil || job.BinlogInfo.TableInfo == nil {
+		return nil
+	}
+	return job.BinlogInfo.TableInfo.Affinity
+}
+
+func jobMayHaveRetiredAffinityGroups(job *model.Job) (bool, error) {
+	if job == nil || job.IsCancelled() || job.IsRollbackDone() || job.IsRollingback() {
+		return false, nil
+	}
+	switch job.Type {
+	case model.ActionDropTable, model.ActionDropMaterializedView,
+		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow,
+		model.ActionTruncateTable:
+		return jobHistoryTableAffinity(job) != nil, nil
+	case model.ActionTruncateTablePartition:
+		aff := jobHistoryTableAffinity(job)
+		return aff != nil && aff.Level == ast.TableAffinityLevelPartition, nil
+	case model.ActionMViewRefreshOutOfPlaceCutover:
+		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+		if err != nil {
+			return false, errors.Trace(err)
+		}
+		return args.OldMViewHasAffinity && args.OldMViewID != 0, nil
+	case model.ActionDropSchema:
+		args, err := model.GetFinishedDropSchemaArgs(job)
+		if err != nil {
+			return false, errors.Trace(err)
+		}
+		return args.HasAffinityTables && len(args.AllDroppedTableIDs) > 0, nil
+	default:
+		return false, nil
+	}
+}
+
+// ResolveRetiredAffinityGroupIDs returns the PD affinity group IDs retired by a
+// finished DDL job. Single-table DDLs reconstruct group IDs directly from the
+// job's table and partition IDs; DROP DATABASE queries PD once and filters
+// groups in the current keyspace belonging to AllDroppedTableIDs.
+func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *model.Job) ([]string, error) {
+	if job == nil || job.IsCancelled() || job.IsRollbackDone() || job.IsRollingback() {
+		return nil, nil
+	}
+	switch job.Type {
+	case model.ActionDropTable, model.ActionDropMaterializedView,
+		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
+		aff := jobHistoryTableAffinity(job)
+		if aff == nil {
+			return nil, nil
+		}
+		args, err := model.GetFinishedDropTableArgs(job)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil
+	case model.ActionTruncateTable:
+		aff := jobHistoryTableAffinity(job)
+		if aff == nil {
+			return nil, nil
+		}
+		args, err := model.GetFinishedTruncateTableArgs(job)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil
+	case model.ActionTruncateTablePartition:
+		aff := jobHistoryTableAffinity(job)
+		if aff == nil || aff.Level != ast.TableAffinityLevelPartition {
+			return nil, nil
+		}
+		args, err := model.GetFinishedTruncateTableArgs(job)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil
+	case model.ActionMViewRefreshOutOfPlaceCutover:
+		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		if !args.OldMViewHasAffinity || args.OldMViewID == 0 {
+			return nil, nil
+		}
+		return []string{GetTableAffinityGroupID(codec, args.OldMViewID)}, nil
+	case model.ActionDropSchema:
+		args, err := model.GetFinishedDropSchemaArgs(job)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		if !args.HasAffinityTables || len(args.AllDroppedTableIDs) == 0 {
+			return nil, nil
+		}
+		pdGroups, err := affinity.GetAllGroups(ctx)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		if len(pdGroups) == 0 {
+			return nil, nil
+		}
+		droppedIDs := make(map[int64]struct{}, len(args.AllDroppedTableIDs))
+		for _, id := range args.AllDroppedTableIDs {
+			droppedIDs[id] = struct{}{}
+		}
+		var ids []string
+		for groupID := range pdGroups {
+			tblID, partID, isPart, ok := ParseAffinityGroupID(codec, groupID)
+			if !ok {
+				continue
+			}
+			_, tblDropped := droppedIDs[tblID]
+			_, partDropped := droppedIDs[partID]
+			if tblDropped || (isPart && partDropped) {
+				ids = append(ids, groupID)
+			}
+		}
+		slices.Sort(ids)
+		return ids, nil
+	default:
+		return nil, nil
+	}
+}
+
+func allServersSupportGCAffinityGroups(ctx context.Context) bool {
+	servers, err := infosync.GetAllServerInfo(ctx)
+	if err != nil || len(servers) == 0 {
+		return false
+	}
+	hasEligibleServer := false
+	for _, server := range servers {
+		if server == nil {
+			return false
+		}
+		if server.IsAssumed() || server.IsDisableRPC() {
+			continue
+		}
+		hasEligibleServer = true
+		if !server.GCAffinityGroups {
+			return false
+		}
+	}
+	return hasEligibleServer
+}
+
+// cleanupRetiredAffinityGroupsForMixedCluster deletes retired affinity groups
+// post-commit when any TiDB server in the cluster has not yet upgraded to
+// support GC-based affinity cleanup, preventing an older GC leader from
+// completing delete-range rows without removing their PD affinity groups.
+func cleanupRetiredAffinityGroupsForMixedCluster(jobCtx *jobContext, job *model.Job) {
+	mayHave, err := jobMayHaveRetiredAffinityGroups(job)
+	if err != nil {
+		logutil.DDLLogger().Warn("failed to inspect job args for post-commit affinity cleanup",
+			zap.Int64("jobID", job.ID), zap.Error(err))
+		return
+	}
+	if !mayHave {
+		return
+	}
+	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
+	defer cancel()
+	if allServersSupportGCAffinityGroups(ctx) {
+		return
+	}
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.lock(ctx); err != nil {
+		logutil.DDLLogger().Warn("failed to acquire affinity PD gate during rolling upgrade",
+			zap.Int64("jobID", job.ID), zap.Error(err))
+		return
+	}
+	defer jobCtx.affinityPDGate.unlock()
+	groupIDs, err := ResolveRetiredAffinityGroupIDs(ctx, jobCtx.store.GetCodec(), job)
+	if err != nil {
+		if !affinity.IsUnsupportedError(err) {
+			logutil.DDLLogger().Warn("failed to resolve retired affinity groups during rolling upgrade",
+				zap.Int64("jobID", job.ID), zap.Error(err))
+		}
+		return
+	}
+	if err := affinity.DeleteGroupsWithRetry(ctx, groupIDs); err != nil {
+		logutil.DDLLogger().Warn("failed to delete retired affinity groups during rolling upgrade",
+			zap.Int64("jobID", job.ID), zap.Error(err))
+	}
 }
 
 // BuildAffinityGroupDefinitionsForTest is exported for testing.

@@ -104,6 +104,25 @@ func TestDropSchemaArgs(t *testing.T) {
 		args, err := GetFinishedDropSchemaArgs(j2)
 		require.NoError(t, err)
 		require.Equal(t, []int64{1, 2}, args.AllDroppedTableIDs)
+		require.False(t, args.HasAffinityTables)
+		if v == JobVersion1 {
+			var rawSlots []json.RawMessage
+			require.NoError(t, json.Unmarshal(j2.RawArgs, &rawSlots))
+			require.Len(t, rawSlots, 1, "non-affinity V1 DropSchemaArgs must stay 1 slot")
+		}
+	}
+
+	inArgsWithAff := &DropSchemaArgs{
+		AllDroppedTableIDs: []int64{10, 11, 12},
+		HasAffinityTables:  true,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getFinishedJobBytes(t, inArgsWithAff, v, ActionDropSchema)))
+		args, err := GetFinishedDropSchemaArgs(j2)
+		require.NoError(t, err)
+		require.Equal(t, []int64{10, 11, 12}, args.AllDroppedTableIDs)
+		require.True(t, args.HasAffinityTables)
 	}
 }
 
