@@ -360,20 +360,21 @@ func TestLocalMatchAgainstAnalyzerFollowsBaseColumn(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("create database other")
 	tk.MustExec("use test")
-	// NGRAM matches 'cat' inside 'concat'; STANDARD, the session default,
-	// matches only the word.
+	// NGRAM matches 'dog' inside 'hotdog'; STANDARD, the session default,
+	// matches only the word. The default stopwords drop every gram
+	// holding 'a' or 'i', so the words avoid them.
 	tk.MustExec("create table t (id int primary key, body text, fulltext index idx (body) with parser ngram)")
-	tk.MustExec("insert into t values (1, 'a cat'), (2, 'concat')")
+	tk.MustExec("insert into t values (1, 'a dog'), (2, 'hotdog')")
 	tk.MustExec("create table other.t (id int primary key, body text)")
-	tk.MustExec("insert into other.t values (1, 'a cat'), (2, 'concat')")
+	tk.MustExec("insert into other.t values (1, 'a dog'), (2, 'hotdog')")
 	tk.MustExec("create table d (id int primary key, c text, fulltext index ft (c) with parser ngram)")
 
 	// The index authorises the MATCH over its own column, under any name.
 	for _, sql := range []string{
-		"select id from t where match(body) against('+cat' in boolean mode) order by id",
-		"select id from t as x where match(x.body) against('+cat' in boolean mode) order by id",
-		"select id from (select id, body from t) d where match(body) against('+cat' in boolean mode) order by id",
-		"select id from (select id, body as c from t) other where match(c) against('+cat' in boolean mode) order by id",
+		"select id from t where match(body) against('+dog' in boolean mode) order by id",
+		"select id from t as x where match(x.body) against('+dog' in boolean mode) order by id",
+		"select id from (select id, body from t) d where match(body) against('+dog' in boolean mode) order by id",
+		"select id from (select id, body as c from t) other where match(c) against('+dog' in boolean mode) order by id",
 	} {
 		tk.MustQuery(sql).Check(testkit.Rows("1", "2"))
 	}
@@ -381,21 +382,21 @@ func TestLocalMatchAgainstAnalyzerFollowsBaseColumn(t *testing.T) {
 	// A column of no indexed table is analyzed with the session's settings,
 	// and needs the session switch to be evaluated locally at all.
 	for _, sql := range []string{
-		"select id from other.t where match(body) against('+cat' in boolean mode) order by id",
-		"select id from (select id, body from other.t) t where match(body) against('+cat' in boolean mode) order by id",
-		"with t as (select id, body from other.t) select id from t where match(body) against('+cat' in boolean mode) order by id",
-		"select 1 as id from (select 'concat' as c) d where match(c) against('+cat' in boolean mode)",
+		"select id from other.t where match(body) against('+dog' in boolean mode) order by id",
+		"select id from (select id, body from other.t) t where match(body) against('+dog' in boolean mode) order by id",
+		"with t as (select id, body from other.t) select id from t where match(body) against('+dog' in boolean mode) order by id",
+		"select 1 as id from (select 'hotdog' as c) d where match(c) against('+dog' in boolean mode)",
 	} {
 		tk.MustContainErrMsg(sql, "MATCH...AGAINST")
 	}
 	tk.MustExec("set tidb_enable_local_match_against = on")
 	for _, sql := range []string{
-		"select id from other.t where match(body) against('+cat' in boolean mode) order by id",
-		"select id from (select id, body from other.t) t where match(body) against('+cat' in boolean mode) order by id",
-		"with t as (select id, body from other.t) select id from t where match(body) against('+cat' in boolean mode) order by id",
-		"select 1 as id from (select 'a cat' as c) d where match(c) against('+cat' in boolean mode)",
+		"select id from other.t where match(body) against('+dog' in boolean mode) order by id",
+		"select id from (select id, body from other.t) t where match(body) against('+dog' in boolean mode) order by id",
+		"with t as (select id, body from other.t) select id from t where match(body) against('+dog' in boolean mode) order by id",
+		"select 1 as id from (select 'a dog' as c) d where match(c) against('+dog' in boolean mode)",
 	} {
 		tk.MustQuery(sql).Check(testkit.Rows("1"))
 	}
-	tk.MustQuery("select 1 from (select 'concat' as c) d where match(c) against('+cat' in boolean mode)").Check(testkit.Rows())
+	tk.MustQuery("select 1 from (select 'hotdog' as c) d where match(c) against('+dog' in boolean mode)").Check(testkit.Rows())
 }
