@@ -615,7 +615,14 @@ impl StatementLifecycle<'_> {
         if retry {
             return provider.on_stmt_retry(&mut cx);
         }
+        // Go's `ExecuteStmt` starts the statement's provider once, before
+        // `Compile`; the statement's later event (an explicit transaction's
+        // DML in `handlePessimisticDML`) finds it started.
+        if node.is_none() && cx.session.stmt_provider_started() {
+            return Ok(());
+        }
         provider.on_stmt_start(&mut cx, node)?;
+        cx.session.set_stmt_provider_started();
         self.session.set_txn_plan_advisor(provider);
         // Go `Compile` -> `planner.Optimize`'s warm-up (`optimize.go:361`)
         // for a statement that has no fast plan and that this session

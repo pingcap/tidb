@@ -2812,6 +2812,7 @@ impl Session {
         // Go's fresh `StmtCtx`; the RC provider's `OnStmtStart` sets it.
         self.stmt_rc_check_ts = false;
         self.stmt_txn_plan_advisor = None;
+        self.stmt_provider_started = false;
         self.stmt_weak_consistency = self.is_weak_consistency_read(stmt);
         self.stmt_is_read_only = stmt.is_read_only(true);
     }
@@ -2849,6 +2850,16 @@ impl Session {
     /// `AdviseOptimizeWithPlan`), as its `OnStmtStart` published it.
     pub(crate) fn txn_plan_advisor(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>> {
         self.stmt_txn_plan_advisor.clone()
+    }
+
+    /// Whether the statement's provider has had its `OnStmtStart`.
+    pub(crate) const fn stmt_provider_started(&self) -> bool {
+        self.stmt_provider_started
+    }
+
+    /// Records that the statement's provider has had its `OnStmtStart`.
+    pub(crate) fn set_stmt_provider_started(&mut self) {
+        self.stmt_provider_started = true;
     }
 
     /// Publishes the provider's advisor for a statement that reads neither a

@@ -2206,6 +2206,11 @@ impl<'s> ClusterServerSession<'s> {
                 // has completed.
                 self.session
                     .begin_prepared_routed_statement_observation(&sql, template);
+                // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
+                // `Compile`'s plan-cache lookup (whose miss warms the
+                // statement's provider up).
+                self.session.on_stmt_start(template);
+                self.lifecycle().on_provider_stmt_start(template)?;
             }
             self.session.set_binary_prepared_execution(true);
             self.session.reset_context_of_prepared_stmt(&sql, template);

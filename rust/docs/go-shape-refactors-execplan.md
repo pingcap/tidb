@@ -462,7 +462,17 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   ROLLBACK, which now start on the provider (`onTxnManagerStmtStartOrRetry`)
   before they end the transaction. Go `TestRcTSOCmdCountForTextSQLExecute{Normal,Extra}`
   pass with Go's exact counts (495; all eleven Extra sections).
-  Open (e): EXECUTE looks up the plan cache before the provider's
+  Done (e) (2026-12-01): a prepared write starts its provider before the
+  plan-cache lookup (Go `ExecuteStmt`'s one `OnStmtStart`), and the
+  adapter's later event finds it started (it no longer starts a statement
+  twice); `TestRcTSOCmdCountForPrepareExecuteNormal` passes (398).
+  Open (f): a prepared UPDATE whose WHERE holds a scalar subquery fails
+  with "no statement snapshot is bound": its plan-cache miss evaluates the
+  subquery (Go `EvalSubqueryFirstRow` during `Optimize`, reading through
+  the provider) before the DML lifecycle binds the statement snapshot;
+  queries look up inside the lifecycle. `...PrepareExecuteExtra` ported,
+  ignored on it.
+  Was open (e): EXECUTE looks up the plan cache before the provider's
   `OnStmtStart` publishes the advisor, so a miss's warm-up is lost
   (`cluster_session_node::execute_prepared`: a query starts its provider
   before the lookup, a write only after; a deferred "pending warm-up" flag

@@ -834,6 +834,9 @@ pub struct Session {
     /// The session transaction provider's `AdviseOptimizeWithPlan` advisor,
     /// published at statement start (`OnStmtStart`).
     stmt_txn_plan_advisor: Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>>,
+    /// The statement's provider has had its `OnStmtStart` (Go calls it once,
+    /// in `ExecuteStmt`, before `Compile`).
+    stmt_provider_started: bool,
     /// Go `StmtCtx.WeakConsistency`, decided at statement start
     /// (`ResetContextOfStmt`'s `isWeakConsistencyRead`).
     stmt_weak_consistency: bool,
@@ -1201,6 +1204,7 @@ impl Session {
             retrying_statement: false,
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
+            stmt_provider_started: false,
             stmt_weak_consistency: false,
             stmt_is_read_only: false,
             row_id_shards: Arc::default(),
