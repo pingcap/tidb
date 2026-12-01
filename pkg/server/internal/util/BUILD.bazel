@@ -38,10 +38,14 @@ go_test(
     timeout = "short",
     srcs = [
         "buffered_read_conn_test.go",
+        "buffered_read_conn_tls_test.go",
         "util_test.go",
     ],
     embed = [":util"],
     flaky = True,
-    shard_count = 10,
-    deps = ["@com_github_stretchr_testify//require"],
+    shard_count = 12,
+    deps = [
+        "@com_github_stretchr_testify//require",
+        "@org_golang_x_crypto//chacha20poly1305",
+    ],
 )

@@ -53,6 +53,17 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 	return conn.rb.Read(b)
 }
 
+// SetDeadline sets both deadlines and preserves the read deadline across liveness probes.
+func (conn *BufferedReadConn) SetDeadline(t time.Time) error {
+	conn.deadlineMu.Lock()
+	defer conn.deadlineMu.Unlock()
+	if err := conn.Conn.SetDeadline(t); err != nil {
+		return err
+	}
+	conn.readDeadline = t
+	return nil
+}
+
 // SetReadDeadline sets the read deadline and preserves it across liveness probes.
 func (conn *BufferedReadConn) SetReadDeadline(t time.Time) error {
 	conn.deadlineMu.Lock()
@@ -69,11 +80,18 @@ func (conn *BufferedReadConn) SetReadDeadline(t time.Time) error {
 // return value = 0, means not alive
 // return value = 1, means still alive
 //
-// It first peeks through the buffered reader under the read lock. If the reader
-// is busy or the result is unknown, it falls back to a non-consuming socket probe.
+// Direct TCP and Unix connections first use the buffered reader under the read
+// lock. Wrapped connections, a busy reader, or an unknown buffered result use a
+// non-consuming socket probe instead.
 func (conn *BufferedReadConn) IsAlive() int {
-	if alive := conn.isAliveWithBufferedRead(); alive >= 0 {
-		return alive
+	// A read deadline cannot bound a TLS control-message response write or a
+	// nested reader's lock. Opaque wrappers can hide either, so only enter Read
+	// on concrete transports whose reads are bounded by the deadline.
+	switch conn.Conn.(type) {
+	case *net.TCPConn, *net.UnixConn:
+		if alive := conn.isAliveWithBufferedRead(); alive >= 0 {
+			return alive
+		}
 	}
 	sc := unwrapSyscallConn(conn.Conn)
 	if sc == nil {

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
@@ -88,11 +89,11 @@ func TestBufferedReadConnIsAlive(t *testing.T) {
 		"a closed peer must be reported as not alive")
 }
 
-func TestBufferedReadConnIsAliveBufferedProbe(t *testing.T) {
+func TestBufferedReadConnIsAliveOpaqueWrapper(t *testing.T) {
 	for _, closed := range []bool{false, true} {
-		name, want := "idle", 1
+		name := "idle"
 		if closed {
-			name, want = "closed", 0
+			name = "closed"
 		}
 		t.Run(name, func(t *testing.T) {
 			client, server := newTCPConnPair(t)
@@ -100,9 +101,8 @@ func TestBufferedReadConnIsAliveBufferedProbe(t *testing.T) {
 			if closed {
 				require.NoError(t, client.Close())
 			}
-			require.Eventually(t, func() bool { return c.IsAlive() == want },
-				2*time.Second, 10*time.Millisecond,
-				"the buffered probe must work even when the socket cannot be unwrapped")
+			require.Equal(t, -1, c.IsAlive(),
+				"an opaque wrapper may hide TLS, so its Read cannot be used as a bounded probe")
 		})
 	}
 }
@@ -180,17 +180,134 @@ func TestBufferedReadConnIsAliveFallback(t *testing.T) {
 }
 
 func TestBufferedReadConnIsAlivePreservesReadDeadline(t *testing.T) {
-	_, server := newTCPConnPair(t)
-	c := NewBufferedReadConn(server)
-	require.NoError(t, c.SetReadDeadline(time.Now().Add(-time.Second)))
-	require.Equal(t, 1, c.IsAlive())
-	// Bound Read even if the probe accidentally clears the original deadline.
-	timer := time.AfterFunc(2*time.Second, func() { _ = server.Close() })
-	defer timer.Stop()
-	_, err := c.Read(make([]byte, 1))
-	var netErr net.Error
-	require.ErrorAs(t, err, &netErr)
-	require.True(t, netErr.Timeout(), "the probe must restore the caller's read deadline")
+	for _, method := range []string{"SetReadDeadline", "SetDeadline"} {
+		t.Run(method, func(t *testing.T) {
+			_, server := newTCPConnPair(t)
+			c := NewBufferedReadConn(server)
+			setDeadline := c.SetReadDeadline
+			if method == "SetDeadline" {
+				setDeadline = c.SetDeadline
+			}
+			require.NoError(t, setDeadline(time.Now().Add(-time.Second)))
+			require.Equal(t, 1, c.IsAlive())
+			// Bound Read even if the probe accidentally clears the original deadline.
+			timer := time.AfterFunc(2*time.Second, func() { _ = server.Close() })
+			defer timer.Stop()
+			_, err := c.Read(make([]byte, 1))
+			var netErr net.Error
+			require.ErrorAs(t, err, &netErr)
+			require.True(t, netErr.Timeout(), "the probe must restore the caller's read deadline")
+			if method == "SetDeadline" {
+				_, err = c.Write([]byte("ping"))
+				require.ErrorAs(t, err, &netErr)
+				require.True(t, netErr.Timeout(), "the probe must preserve the write deadline")
+			}
+		})
+	}
+	t.Run("deadline error", func(t *testing.T) {
+		_, server := newTCPConnPair(t)
+		c := NewBufferedReadConn(&deadlineErrorConn{Conn: server})
+		original := c.readDeadline
+		require.ErrorIs(t, c.SetDeadline(time.Now()), io.ErrClosedPipe)
+		require.Equal(t, original, c.readDeadline, "a failed update must not replace the saved deadline")
+	})
+}
+
+func TestBufferedReadConnConcurrentDeadline(t *testing.T) {
+	for _, method := range []string{"SetReadDeadline", "SetDeadline"} {
+		t.Run(method, func(t *testing.T) {
+			raw := &pausedProbeConn{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			release := sync.OnceFunc(func() { close(raw.release) })
+			t.Cleanup(release)
+			c := NewBufferedReadConn(raw)
+			original := time.Now().Add(time.Hour)
+			require.NoError(t, c.SetReadDeadline(original))
+			probeDone := make(chan int, 1)
+			// Exercise the buffered path directly: production only enters it for
+			// concrete TCP/Unix connections, not arbitrary connection doubles.
+			go func() { probeDone <- c.isAliveWithBufferedRead() }()
+			select {
+			case <-raw.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("probe did not start")
+			}
+			// The probe has installed its temporary deadline and is paused in Read.
+			raw.mu.Lock()
+			temporary := raw.readDeadline
+			raw.mu.Unlock()
+			require.NotEqual(t, original, temporary)
+			if c.deadlineMu.TryLock() {
+				c.deadlineMu.Unlock()
+				t.Error("the probe must hold the deadline lock until restoration")
+			}
+			updated := original.Add(time.Hour)
+			setterStarted := make(chan struct{})
+			setterDone := make(chan error, 1)
+			go func() {
+				close(setterStarted)
+				if method == "SetDeadline" {
+					setterDone <- c.SetDeadline(updated)
+				} else {
+					setterDone <- c.SetReadDeadline(updated)
+				}
+			}()
+			<-setterStarted
+			release()
+			select {
+			case alive := <-probeDone:
+				require.Equal(t, 1, alive)
+			case <-time.After(2 * time.Second):
+				t.Fatal("probe did not finish")
+			}
+			select {
+			case err := <-setterDone:
+				require.NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("deadline setter did not finish")
+			}
+			raw.mu.Lock()
+			readDeadline, writeDeadline := raw.readDeadline, raw.writeDeadline
+			raw.mu.Unlock()
+			require.Equal(t, updated, readDeadline, "probe restoration must not overwrite a concurrent update")
+			if method == "SetDeadline" {
+				require.Equal(t, updated, writeDeadline)
+			}
+			require.Equal(t, updated, c.readDeadline, "later probes must restore the updated deadline")
+		})
+	}
+}
+
+type pausedProbeConn struct {
+	net.Conn
+	started       chan struct{}
+	release       chan struct{}
+	mu            sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func (c *pausedProbeConn) Read([]byte) (int, error) {
+	close(c.started)
+	<-c.release
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (c *pausedProbeConn) SetReadDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadline = deadline
+	return nil
+}
+
+func (c *pausedProbeConn) SetDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadline = deadline
+	c.writeDeadline = deadline
+	return nil
 }
 
 type readStartedConn struct {
@@ -211,6 +328,8 @@ type deadlineErrorConn struct {
 }
 
 func (*deadlineErrorConn) SetReadDeadline(time.Time) error { return io.ErrClosedPipe }
+
+func (*deadlineErrorConn) SetDeadline(time.Time) error { return io.ErrClosedPipe }
 
 func (c *deadlineErrorConn) NetConn() net.Conn { return c.Conn }
 
