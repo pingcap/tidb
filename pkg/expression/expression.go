@@ -1099,9 +1099,9 @@ func TableInfo2SchemaAndNames(ctx BuildContext, dbName ast.CIStr, tbl *model.Tab
 	return schema, names, nil
 }
 
-// ColumnInfos2ColumnsAndNamesWithoutVirtualExpr converts column metadata without
+// ColumnInfos2ColumnsNoExpr converts column metadata to columns and names without
 // resolving virtual generated expressions.
-func ColumnInfos2ColumnsAndNamesWithoutVirtualExpr(
+func ColumnInfos2ColumnsNoExpr(
 	ctx BuildContext,
 	dbName, tblName ast.CIStr,
 	colInfos []*model.ColumnInfo,
@@ -1136,7 +1136,7 @@ func ColumnInfos2ColumnsAndNames(
 	colInfos []*model.ColumnInfo,
 	tblInfo *model.TableInfo,
 ) ([]*Column, types.NameSlice, error) {
-	columns, names := ColumnInfos2ColumnsAndNamesWithoutVirtualExpr(ctx, dbName, tblName, colInfos)
+	columns, names := ColumnInfos2ColumnsNoExpr(ctx, dbName, tblName, colInfos)
 	// Resolve virtual generated column.
 	mockSchema := NewSchema(columns...)
 

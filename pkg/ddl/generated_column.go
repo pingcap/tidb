@@ -161,7 +161,7 @@ func checkGeneratedColumnExprs(ctx expression.BuildContext, schemaName ast.CIStr
 	}
 	// Use a flat schema so an older invalid virtual expression does not block
 	// ALTER TABLE from replacing it with a valid definition.
-	exprCols, names := expression.ColumnInfos2ColumnsAndNamesWithoutVirtualExpr(ctx, schemaName, tblInfo.Name, tblInfo.Cols())
+	exprCols, names := expression.ColumnInfos2ColumnsNoExpr(ctx, schemaName, tblInfo.Name, tblInfo.Cols())
 	options := []expression.BuildOption{
 		expression.WithInputSchemaAndNames(expression.NewSchema(exprCols...), names, tblInfo),
 		expression.WithAllowCastArray(true),

@@ -203,7 +203,7 @@ func (ctx *innerOverrideBuildContext) GetEvalCtx() EvalContext {
 	return ctx.evalCtx
 }
 
-type innerOverrideWarnHandlerEvalContext struct {
+type warnHandlerEvalContext struct {
 	innerOverrideEvalContext
 	contextutil.WarnHandler
 }
@@ -215,7 +215,7 @@ func CtxWithWarnHandler(ctx BuildContext, handler contextutil.WarnHandler) Build
 	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
 	return &innerOverrideBuildContext{
 		BuildContext: ctx,
-		evalCtx: &innerOverrideWarnHandlerEvalContext{
+		evalCtx: &warnHandlerEvalContext{
 			innerOverrideEvalContext: innerOverrideEvalContext{
 				EvalContext: evalCtx,
 				typeCtx:     types.NewContext(tc.Flags(), tc.Location(), handler),
