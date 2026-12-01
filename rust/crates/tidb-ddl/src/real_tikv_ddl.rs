@@ -1309,6 +1309,7 @@ where
         // Go `ddlSe`: the job insert is the submitting session's statement
         // in this transaction (reading at its for-update timestamp, as Go's
         // snapshot does).
+        let mut retryable = false;
         let planned = (|| -> Result<_, ClusterDdlError> {
             let mut snapshot = SnapshotMetaSnapshot::new(
                 transaction
@@ -1324,9 +1325,19 @@ where
                 tidb_ddl_build::session_pool::execute(&ddl_se, sql, "insert_job", &[]).map(drop)
             };
             // Go `GenGIDAndInsertJobsWithRetry`: metadata allocates IDs;
-            // the session resolves its own table for the SQL insert.
+            // the session resolves its own table for the SQL insert. Go's
+            // `mockGenGlobalIDFail` fails after `GenGlobalIDs`, before the
+            // jobs take the IDs.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGlobalIDFail").is_some_and(|val| val.bool()) {
+                return Err(tidb_ddl_jobsubmit::JobSubmitError::Other("gofail genGlobalIDs error".to_owned()).into());
+            }
             let mutations = tidb_ddl_jobsubmit::plan_assign_global_ids(&mut snapshot, specs)?;
             let cleanup = before_insert_with_assigned_ids(specs);
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGIDRetryableError").is_some() {
+                if let Some(cleanup) = cleanup { cleanup(); }
+                retryable = true;
+                return Err(ClusterDdlError::Transaction(std::sync::Arc::new(tidb_kv::kv_errors::ERR_TXN_RETRYABLE.clone())));
+            }
             if let Err(error) = tidb_ddl_jobsubmit::insert_ddl_jobs_2_table(&mut execute, specs) {
                 if let Some(cleanup) = cleanup { cleanup(); }
                 return Err(error.into());
@@ -1335,6 +1346,19 @@ where
         })();
         let (mutations, cleanup) = match planned {
             Ok(planned) => planned,
+            // Go `kv.IsTxnRetryableError(resErr)`: back off and run the
+            // attempt again.
+            Err(error) if retryable && attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
+                let _ = transaction.rollback();
+                tidb_ddl_logutil::ddl_logger().warn(
+                    "insert job meet retryable error",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                );
+                std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
+                attempt += 1;
+                continue;
+            }
             Err(error) => {
                 let _ = transaction.rollback();
                 return Err(error);
@@ -1348,6 +1372,7 @@ where
                     && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
                 {
                     std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
+                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
                     attempt += 1;
                     continue;
                 }

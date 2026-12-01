@@ -5823,6 +5823,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-ddl-bdr",
  "tidb-ddl-systable",
+ "tidb-failpoint",
  "tidb-filter",
  "tidb-goruntime",
  "tidb-infoschema",

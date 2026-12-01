@@ -733,6 +733,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   statement text); table `corruptMutations` (needs Go's
   `MemBuffer.RemoveFromBuffer`; no Go test uses it),
   `duringTableCommonRemoveRecord`, `mockRenewLeaseABA*`.
+- [x] R5-21 (2026-12-01) `pkg/ddl/jobsubmit`: `mockAddBatchDDLJobsErr`,
+  `mockGenGlobalIDFail`, `mockGenGIDRetryableError` with Go's retry of a
+  retryable error from the attempt (Rust retried only a commit conflict),
+  `onGenGIDRetry` on both retries. Go tests ported: `TestGenGlobalIDFail`,
+  `TestAddBatchJobError`, `TestGenGIDAndInsertJobsWithRetry` (its retry
+  count; the done-channel and global-ID arithmetic are not checked).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

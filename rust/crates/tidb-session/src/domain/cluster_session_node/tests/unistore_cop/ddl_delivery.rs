@@ -255,3 +255,99 @@ fn test_upgrading_related_job_state() {
             .unwrap();
     }
 }
+
+/// Go `TestGenGlobalIDFail` (`ddl/tests/fail`): a job whose global IDs
+/// cannot be generated fails, and the next one succeeds.
+#[test]
+fn test_gen_global_id_fail() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2906)).unwrap();
+    rows(&mut tk, "create database if not exists gen_global_id_fail");
+    rows(&mut tk, "use gen_global_id_fail");
+    let sql1 = "create table t1(a bigint PRIMARY KEY, b int)";
+    let sql2 = "create table t2(a bigint PRIMARY KEY, b int) partition by range (a) (
+			      partition p0 values less than (3440),
+			      partition p1 values less than (61440),
+			      partition p2 values less than (122880),
+			      partition p3 values less than maxvalue)";
+    let sql3 = "truncate table t1";
+    let sql4 = "truncate table t2";
+    let testcases = [
+        (sql1, "t1", true),
+        (sql2, "t2", true),
+        (sql1, "t1", false),
+        (sql2, "t2", false),
+        (sql3, "t1", true),
+        (sql4, "t2", true),
+        (sql3, "t1", false),
+        (sql4, "t2", false),
+    ];
+    for (idx, (sql, table, mock_err)) in testcases.into_iter().enumerate() {
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGlobalIDFail",
+            if mock_err { "return(true)" } else { "return(false)" },
+        );
+        if mock_err {
+            assert!(tk.node_conn().execute_write(sql).is_err(), "the {idx}th test case '{sql}' fail");
+        } else {
+            rows(&mut tk, sql);
+            rows(&mut tk, &format!("insert into {table} values ({}, 42)", (idx * 7919) % 65536));
+            rows(&mut tk, &format!("admin check table {table}"));
+        }
+    }
+    rows(&mut tk, "admin check table t1");
+    rows(&mut tk, "admin check table t2");
+}
+
+/// Go `TestAddBatchJobError`: a job whose insert fails reports that error
+/// and the submitter does not hang.
+#[test]
+fn test_add_batch_job_error() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2907)).unwrap();
+    rows(&mut tk, "use test");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr", "return(true)");
+    let error = tk.node_conn().execute_write("create table add_batch_job_error (a int)").unwrap_err();
+    assert_eq!(error.to_string(), "mockAddBatchDDLJobsErr");
+}
+
+/// Go `TestGenGIDAndInsertJobsWithRetry`: a retryable error retries the
+/// whole attempt (`onGenGIDRetry` runs once per retry) until it succeeds.
+#[test]
+fn test_gen_gid_and_insert_jobs_with_retry() {
+    use tidb_model::{CreateTableArgs, GoShared, JobArgsValue, TableInfo};
+    let (stack, _users) = cop_backed_stack();
+    let mut job = Job::default();
+    job.version = tidb_model::JobVersion::V2;
+    job.type_ = tidb_model::ActionType::ACTION_CREATE_TABLE;
+    job.schema_name = "test".into();
+    job.table_name = "t1".into();
+    job.query = "skip".into();
+    let mut spec = tidb_ddl_jobsubmit::JobSpec {
+        job,
+        args: JobArgsValue::CreateTable(Some(GoShared::new(CreateTableArgs {
+            table_info: tidb_model::GoField::new(Some(GoShared::new(TableInfo::default()))),
+            ..Default::default()
+        }))),
+        id_allocated: false,
+    };
+    let counter = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&counter);
+    let _retryable =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGIDRetryableError", "3*return(true)");
+    let _retry = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
+    pool.bind(&stack.factory);
+    tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
+        Arc::new(stack.opener.clone()),
+        &pool,
+        std::slice::from_mut(&mut spec),
+        Duration::from_secs(20),
+        |_| Option::<fn()>::None,
+    )
+    .unwrap();
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    assert!(spec.job.id > 0, "the job took its ID");
+}

@@ -11,6 +11,7 @@ description = "TiDB pkg/ddl/jobsubmit (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-ddl-systable = { path = "../tidb-ddl-systable" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-ddl-bdr = { path = "../tidb-ddl-bdr" }
