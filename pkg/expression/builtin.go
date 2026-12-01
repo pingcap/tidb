@@ -403,6 +403,10 @@ func (b *baseBuiltinFunc) isChildrenVectorized() bool {
 	return b.childrenVectorized
 }
 
+func (b *baseBuiltinFunc) setRetTp(tp *types.FieldType) {
+	b.tp = tp
+}
+
 func (b *baseBuiltinFunc) getRetTp() *types.FieldType {
 	if b.tp.EvalType() == types.ETString {
 		if b.tp.GetFlen() >= mysql.MaxBlobWidth {
@@ -583,6 +587,7 @@ type builtinFunc interface {
 	equal(EvalContext, builtinFunc) bool
 	// getRetTp returns the return type of the built-in function.
 	getRetTp() *types.FieldType
+	setRetTp(*types.FieldType)
 	// setPbCode sets pbCode for signature.
 	setPbCode(tipb.ScalarFuncSig)
 	// PbCode returns PbCode of this signature.
