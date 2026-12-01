@@ -271,16 +271,32 @@ func jobMayHaveRetiredAffinityGroups(job *model.Job) (bool, error) {
 		if err != nil {
 			return false, errors.Trace(err)
 		}
+		if args.HasAffinityTables != nil && !*args.HasAffinityTables {
+			return false, nil
+		}
 		return len(args.AllDroppedTableIDs) > 0, nil
 	default:
 		return false, nil
 	}
 }
 
+// IsDropSchemaWithUnknownAffinity reports whether job is a finished DROP DATABASE
+// whose DropSchemaArgs has no explicit HasAffinityTables flag, such as a job
+// finalized or re-encoded by an older TiDB owner.
+func IsDropSchemaWithUnknownAffinity(job *model.Job) bool {
+	if job == nil || job.Type != model.ActionDropSchema ||
+		(job.State != model.JobStateDone && job.State != model.JobStateSynced) {
+		return false
+	}
+	args, err := model.GetFinishedDropSchemaArgs(job)
+	return err == nil && args.HasAffinityTables == nil
+}
+
 // ResolveRetiredAffinityGroupIDs returns the PD affinity group IDs retired by a
 // finished DDL job. Single-table DDLs reconstruct group IDs directly from the
-// job's table and partition IDs; DROP DATABASE queries PD once and filters
-// groups in the current keyspace belonging to AllDroppedTableIDs.
+// job's table and partition IDs; DROP DATABASE skips PD when HasAffinityTables
+// is explicitly false and otherwise queries PD once to filter groups in the
+// current keyspace belonging to AllDroppedTableIDs.
 func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *model.Job) ([]string, error) {
 	if job == nil || job.IsCancelled() || job.IsRollbackDone() || job.IsRollingback() {
 		return nil, nil
@@ -331,7 +347,7 @@ func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		if len(args.AllDroppedTableIDs) == 0 {
+		if (args.HasAffinityTables != nil && !*args.HasAffinityTables) || len(args.AllDroppedTableIDs) == 0 {
 			return nil, nil
 		}
 		pdGroups, err := affinity.GetAllGroups(ctx)
@@ -390,6 +406,10 @@ func allServersSupportGCAffinityGroups(ctx context.Context) bool {
 // support GC-based affinity cleanup, preventing an older GC leader from
 // completing delete-range rows without removing their PD affinity groups.
 func cleanupRetiredAffinityGroupsForMixedCluster(jobCtx *jobContext, job *model.Job) {
+	cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, allServersSupportGCAffinityGroups)
+}
+
+func cleanupRetiredAffinityGroupsWithCheck(jobCtx *jobContext, job *model.Job, allSupportedFn func(context.Context) bool) {
 	mayHave, err := jobMayHaveRetiredAffinityGroups(job)
 	if err != nil {
 		logutil.DDLLogger().Warn("failed to inspect job args for post-commit affinity cleanup",
@@ -399,11 +419,14 @@ func cleanupRetiredAffinityGroupsForMixedCluster(jobCtx *jobContext, job *model.
 	if !mayHave {
 		return
 	}
-	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
-	defer cancel()
-	if allServersSupportGCAffinityGroups(ctx) {
+	topoCtx, cancelTopo := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
+	allSupported := allSupportedFn(topoCtx)
+	cancelTopo()
+	if allSupported {
 		return
 	}
+	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
+	defer cancel()
 	groupIDs, err := ResolveRetiredAffinityGroupIDs(ctx, jobCtx.store.GetCodec(), job)
 	if err != nil {
 		if !affinity.IsUnsupportedError(err) {

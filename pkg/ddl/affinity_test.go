@@ -1982,6 +1982,8 @@ func TestAffinityDropDatabase(t *testing.T) {
 	dropDBArgs, err := model.GetFinishedDropSchemaArgs(dropDBJob)
 	require.NoError(t, err)
 	require.NotEmpty(t, dropDBArgs.AllDroppedTableIDs)
+	require.NotNil(t, dropDBArgs.HasAffinityTables)
+	require.True(t, *dropDBArgs.HasAffinityTables)
 	resolvedDropDB, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, codec, dropDBJob)
 	require.NoError(t, err)
 	require.Equal(t, groupIDs, resolvedDropDB)
@@ -2202,6 +2204,8 @@ func TestAffinityDropDatabaseBoundedJobPayload(t *testing.T) {
 	dropDBArgs, err := model.GetFinishedDropSchemaArgs(dropDBJob)
 	require.NoError(t, err)
 	require.Len(t, dropDBArgs.AllDroppedTableIDs, tableCount)
+	require.NotNil(t, dropDBArgs.HasAffinityTables)
+	require.True(t, *dropDBArgs.HasAffinityTables)
 
 	// Every single retired group (all 700 of 700) is reconstructed and deleted by GC.
 	kv.TxnEntrySizeLimit.Store(origLimit)
@@ -2348,6 +2352,15 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	groups, err = affinity.GetGroups(ctx, []string{dbGroup})
 	require.NoError(t, err)
 	require.Empty(t, groups, "mixed cluster must delete dropped schema groups post-commit")
+
+	// Ordinary DROP DATABASE without affinity tables must skip PD affinity listing.
+	s.tk.MustExec("create database db_mix_plain")
+	s.tk.MustExec("create table db_mix_plain.t_plain(a int)")
+	plainTimeoutsBefore := s.cli.getAllTimeouts.Load()
+	s.cli.failAffinityAPI.Store(true)
+	s.tk.MustExec("drop database db_mix_plain")
+	s.cli.failAffinityAPI.Store(false)
+	require.Equal(t, plainTimeoutsBefore, s.cli.getAllTimeouts.Load(), "non-affinity DROP DATABASE must not call GetAllAffinityGroups")
 
 	// PD keeps timing out. Cleanup logs the error and the job still reaches
 	// synced with its delete-range rows. After PD recovers, GC deletes the groups.

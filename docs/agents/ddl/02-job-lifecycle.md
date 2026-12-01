@@ -82,18 +82,21 @@ Affinity groups follow two rules:
   `DROP DATABASE`, `TRUNCATE TABLE`, `TRUNCATE PARTITION`, and materialized view
   out-of-place cutover defer deletion until `GCWorker.doGCAffinityGroups` runs
   after the GC safe point. Single-table jobs rebuild group IDs from the finished
-  job's table and partition metadata. `DROP DATABASE` keeps every dropped
-  physical ID in `AllDroppedTableIDs` and resolves groups by querying PD for the
-  current keyspace; it does not store a separate affinity flag. An older owner
-  that re-encodes the finished history job keeps those IDs (V1 as a one-element
-  array, V2 as `all_dropped_table_ids` only), so a newer GC worker can still
-  delete the table-level and partition-level groups. During a rolling upgrade,
-  `transitOneJobStep` falls back to post-commit deletion until every TiDB server
-  advertises `gc_affinity_groups`. While the delete-range rows are still pending,
-  a newer GC worker deletes the groups itself. Leftover groups depend on the
-  still-open reconcile in [pingcap/tidb#73928](https://github.com/pingcap/tidb/pull/73928)
-  only when an older GC leader consumes those rows first. That window is handover
-  to an older DDL owner, or the new owner's fallback cleanup timing out.
+  job's table and partition metadata. `DROP DATABASE` records tri-state
+  `HasAffinityTables` (`*bool`) alongside `AllDroppedTableIDs`: explicitly
+  `false` skips PD affinity listing altogether, `true` queries PD for the
+  current keyspace and retries across GC rounds on error, and `nil` (for
+  example after an older DDL owner re-encodes `DropSchemaArgs`) probes PD best
+  effort so healthy handoffs still delete retired groups during GC without
+  blocking delete-range completion if PD's affinity listing fails. During a
+  rolling upgrade, `transitOneJobStep` falls back to post-commit deletion until
+  every TiDB server advertises `gc_affinity_groups`. Leftover groups depend on
+  the still-open reconcile in
+  [pingcap/tidb#73928](https://github.com/pingcap/tidb/pull/73928) when an older
+  GC leader consumes `mysql.gc_delete_range` rows first (after handover to an
+  older DDL owner or a timed-out fallback cleanup), or when an older DDL owner
+  leaves `HasAffinityTables` `nil` and PD's affinity listing also fails during
+  GC.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

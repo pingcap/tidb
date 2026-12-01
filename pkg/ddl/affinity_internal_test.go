@@ -18,6 +18,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -41,6 +42,7 @@ type contextAffinityPDClient struct {
 	pdhttp.Client
 	calls       int
 	hasDeadline bool
+	deadline    time.Time
 }
 
 func (c *contextAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context, _ []string, _ bool) error {
@@ -48,7 +50,7 @@ func (c *contextAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context,
 	if _, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://pd/affinity-groups", nil); err != nil {
 		return err
 	}
-	_, c.hasDeadline = ctx.Deadline()
+	c.deadline, c.hasDeadline = ctx.Deadline()
 	return ctx.Err()
 }
 
@@ -81,6 +83,49 @@ func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("mixed_cluster_fresh_cleanup_budget_after_topology_lookup", func(t *testing.T) {
+		cli := &contextAffinityPDClient{}
+		affinity.InitManager(cli)
+		t.Cleanup(func() { affinity.InitManager(nil) })
+
+		job := &model.Job{
+			Version:    model.JobVersion2,
+			ID:         77,
+			Type:       model.ActionDropTable,
+			TableID:    10,
+			BinlogInfo: &model.HistoryInfo{},
+		}
+		job.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{
+			ID:       10,
+			Name:     ast.NewCIStr("t"),
+			Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable},
+		})
+		job.FillFinishedArgs(&model.DropTableArgs{})
+
+		jobCtx := &jobContext{ctx: context.Background(), store: &mockStoreWithCodec{}}
+		cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) bool {
+			_, hasDeadline := ctx.Deadline()
+			require.True(t, hasDeadline)
+			return true
+		})
+		require.Zero(t, cli.calls, "all-supported cluster must skip post-commit PD delete")
+
+		var capturedTopoCtx context.Context
+		start := time.Now()
+		cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) bool {
+			capturedTopoCtx = ctx
+			_, hasDeadline := ctx.Deadline()
+			require.True(t, hasDeadline)
+			time.Sleep(100 * time.Millisecond)
+			return false
+		})
+		require.ErrorIs(t, capturedTopoCtx.Err(), context.Canceled)
+		require.Equal(t, 1, cli.calls)
+		require.True(t, cli.hasDeadline)
+		require.GreaterOrEqual(t, cli.deadline.Sub(start), affinityCleanupTimeout+80*time.Millisecond,
+			"DeleteGroupsWithRetry must receive a fresh cleanup deadline after topology lookup returns")
+	})
 }
 
 func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
@@ -128,8 +173,10 @@ func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 			SchemaName: "db_large_aff",
 			State:      model.JobStateDone,
 		}
+		hasAff := true
 		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
+			HasAffinityTables:  &hasAff,
 		})
 
 		encoded, err := job.Encode(true)
@@ -141,6 +188,8 @@ func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 		decodedArgs, err := model.GetFinishedDropSchemaArgs(&decoded)
 		require.NoError(t, err)
 		require.Len(t, decodedArgs.AllDroppedTableIDs, totalIDs)
+		require.NotNil(t, decodedArgs.HasAffinityTables)
+		require.True(t, *decodedArgs.HasAffinityTables)
 
 		resolved, err := ResolveRetiredAffinityGroupIDs(context.Background(), codec, &decoded)
 		require.NoError(t, err)

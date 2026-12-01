@@ -493,6 +493,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			mviewIDs           []int64
 			mlogIDs            []int64
 			allDroppedTableIDs []int64
+			hasAffinityTables  bool
 		)
 		allDroppedTableIDs = make([]int64, 0)
 		err = metaMut.IterTables(job.SchemaID, func(tblInfo *model.TableInfo) error {
@@ -500,6 +501,9 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 				return err
 			}
 			miniTables = append(miniTables, notifier.NewMiniTableInfoForSchemaEvent(tblInfo))
+			if tblInfo.Affinity != nil {
+				hasAffinityTables = true
+			}
 			if tblInfo.MaterializedView != nil {
 				mviewIDs = append(mviewIDs, tblInfo.ID)
 			}
@@ -567,6 +571,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, dbInfo)
 		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
+			HasAffinityTables:  &hasAffinityTables,
 		})
 	default:
 		// We can't enter here.
