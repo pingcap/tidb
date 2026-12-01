@@ -135,6 +135,7 @@ const (
 	ActionMViewRefreshOutOfPlaceCutover         ActionType = 92
 	ActionCreateMaterializedViewShadow          ActionType = 93
 	ActionDropMaterializedViewShadow            ActionType = 94
+	ActionRecalculateStorageClassInterval       ActionType = 95 // reserve for storage class interval recalculation
 
 	// range [200, 256) is reserved for a downstream fork
 )
@@ -230,6 +231,7 @@ var ActionMap = map[ActionType]string{
 	ActionMViewRefreshOutOfPlaceCutover:         "refresh materialized view complete out-of-place cutover",
 	ActionCreateMaterializedViewShadow:          "create materialized view shadow table",
 	ActionDropMaterializedViewShadow:            "drop materialized view shadow table",
+	ActionRecalculateStorageClassInterval:       "recalculate storage class interval",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.
