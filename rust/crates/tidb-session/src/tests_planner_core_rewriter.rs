@@ -17,6 +17,9 @@
 use tidb_executor::compiler::PreparedAstCompile;
 use crate::Session;
 
+/// Go `GeneratePlanCacheStmtWithAST` builds the plan at PREPARE, so a
+/// variable's scope is refused there (`./gorun-master`: each `PREPARE ...
+/// FROM` below answers an error, `SELECT @@autocommit` prepares).
 #[test]
 fn prepared_metadata_validates_variable_scope_without_execution() {
     let mut session = Session::new();
@@ -25,9 +28,7 @@ fn prepared_metadata_validates_variable_scope_without_execution() {
         ("SELECT COALESCE(@@global.warning_count, 0)", 1238),
         ("SELECT @@session.tidb_redact_log", 1193),
     ] {
-        let prepared = session.prepare_ast(sql).unwrap();
-        let bound = prepared.bind(&[]).unwrap();
-        let error = session.plan_bound_prepared_columns(bound).unwrap_err();
+        let error = session.prepare_ast(sql).unwrap_err();
         assert_eq!(error.to_mysql_error().code, code, "{sql}");
     }
     let prepared = session.prepare_ast("SELECT @@autocommit").unwrap();

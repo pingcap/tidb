@@ -676,7 +676,8 @@ impl TxnManager {
         resource_group: &str,
         schema_version: i64,
     ) {
-        if self.explicit().is_some() || session.is_autocommit() {
+        // Go `PrepareTxnCtx`: `if s.txn.validOrPending() { return nil }`.
+        if self.txn.is_some() || session.is_autocommit() {
             return;
         }
         let request = EnterNewTxnRequest {

@@ -806,9 +806,8 @@ impl Session {
         self.vars.restricted_sql = restricted;
     }
 
-    /// Effective historical timestamp of the active statement or stale transaction.
     /// Go `TxnCtx.IsStaleness`.
-    pub(crate) fn is_staleness_txn(&self) -> bool {
+    pub fn is_staleness_txn(&self) -> bool {
         self.txn_ctx.as_ref().is_some_and(|txn| txn.is_staleness)
     }
 

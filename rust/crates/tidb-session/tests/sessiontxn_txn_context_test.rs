@@ -826,3 +826,217 @@ fn test_prepare_resolves_names_at_the_stale_read() {
 
     tk.must_exec("prepare p1 from 'select * from t1 as of timestamp @a'");
 }
+
+/// Go `expression.Args2Expressions4Test` over integers.
+fn int_args(args: &[i64]) -> Vec<tidb_param::PreparedValue> {
+    args.iter().map(|&value| tidb_param::PreparedValue::SignedLongLong(value)).collect()
+}
+
+/// Go `TestTSOCmdCountForPrepareExecute`: the typical requests of a
+/// prepared pessimistic workload, recorded so a regression that adds TSO
+/// requests is caught.
+#[test]
+fn test_tso_cmd_count_for_prepare_execute() {
+    let _request = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD", "return");
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("drop table if exists t2");
+    tk.must_exec("drop table if exists t3");
+
+    tk.must_exec("create table t1(id int, v int, v2 int, primary key (id), unique key uk (v))");
+    tk.must_exec("create table t2(id int, v int, unique key i1(v))");
+    tk.must_exec("create table t3(id int, v int, key i1(v))");
+
+    let sql_select_id = tk.prepare_stmt("select * from t1 where id = ? for update").0;
+    let sql_update_id = tk.prepare_stmt("update t1 set v = v + 10 where id = ?").0;
+    let sql_insert_id1 = tk.prepare_stmt("insert into t2 values(?, ?)").0;
+    let sql_insert_id2 = tk.prepare_stmt("insert into t3 values(?, ?)").0;
+
+    tk.must_exec("insert into t1 values (1, 1, 1)");
+    tk.session().tso_counters().reset();
+
+    for i in 1..100 {
+        tk.must_exec("begin pessimistic");
+        for (stmt_id, args) in [
+            (sql_select_id, vec![1]),
+            (sql_update_id, vec![1]),
+            (sql_insert_id1, vec![i * 10, i * 10]),
+            (sql_insert_id2, vec![i * 10, i * 10]),
+        ] {
+            let (_, error) = tk.execute_prepared_stmt(stmt_id, &int_args(&args));
+            assert!(error.is_none(), "{error:?}");
+        }
+        tk.must_exec("commit");
+    }
+    assert_eq!(tk.session().tso_counters().tso_request_count(), 99);
+}
+
+/// Go `TestTSOCmdCountForTextSql`.
+#[test]
+fn test_tso_cmd_count_for_text_sql() {
+    let _request = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD", "return");
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("drop table if exists t2");
+    tk.must_exec("drop table if exists t3");
+
+    tk.must_exec("create table t1(id int, v int, v2 int, primary key (id), unique key uk (v))");
+    tk.must_exec("create table t2(id int, v int, unique key i1(v))");
+    tk.must_exec("create table t3(id int, v int, key i1(v))");
+
+    tk.must_exec("insert into t1 values (1, 1, 1)");
+    tk.session().tso_counters().reset();
+    for i in 1..100 {
+        tk.must_exec("begin pessimistic");
+        tk.must_query("select * from t1 where id = 1 for update");
+        tk.must_exec("update t1 set v = v + 10 where id = 1");
+        let val = i * 10;
+        tk.must_exec(&format!("insert into t2 values({val}, {val})"));
+        tk.must_exec(&format!("insert into t3 values({val}, {val})"));
+        tk.must_exec("commit");
+    }
+    assert_eq!(tk.session().tso_counters().tso_request_count(), 99);
+}
+
+/// Go `TxnCtx.StartTS`, as `@@tidb_current_ts` reports it.
+fn txn_start_ts(tk: &mut TestKit) -> u64 {
+    let result = tk.must_query("select @@tidb_current_ts");
+    result.rows()[0][0].parse().expect("a timestamp")
+}
+
+/// Go `TestStaleReadTxnWithAutocommitOff`.
+#[test]
+fn test_stale_read_txn_with_autocommit_off() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("create table t (id int primary key, v int)");
+    tk.must_exec("insert into t values (1, 10)");
+
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    // Test 1: autocommit=0 should activate a stale-read txn with snapshot isolation
+    tk.must_exec("set @@tidb_read_staleness = -1");
+    tk.must_exec("set @@autocommit = 0");
+
+    // First SELECT should activate a stale-read transaction
+    assert!(!tk.session().server_status_in_trans(), "should not be in txn before first SELECT");
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    assert!(tk.session().server_status_in_trans(), "should be in txn after first SELECT with autocommit=0");
+    assert!(tk.session().is_staleness_txn(), "txn should be staleness");
+    let start_ts1 = txn_start_ts(&mut tk);
+    assert!(start_ts1 > 0, "StartTS should be set");
+
+    // Second SELECT should reuse the same snapshot
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    assert_eq!(start_ts1, txn_start_ts(&mut tk), "second SELECT should reuse the same StartTS");
+
+    // Update data in another session while stale-read txn is active
+    let mut tk2 = tk.new_tk();
+    tk2.must_exec("use test");
+    tk2.must_exec("update t set v = 99 where id = 1");
+
+    // Current stale-read txn should still see the same value as before
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    assert_eq!(start_ts1, txn_start_ts(&mut tk), "StartTS should remain unchanged after external update");
+
+    // COMMIT should end the transaction
+    tk.must_exec("commit");
+    assert!(!tk.session().server_status_in_trans(), "should not be in txn after COMMIT");
+
+    // Test 2: Write statements are rejected in stale-read txn
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    assert!(tk.session().server_status_in_trans(), "should be in txn");
+
+    for sql in ["insert into t values (2, 20)", "update t set v = 11 where id = 1", "delete from t where id = 1"] {
+        tk.must_get_err_msg(sql, "only support read-only statement during read-only staleness transactions");
+    }
+
+    // Txn should still be valid after failed write
+    assert!(tk.session().server_status_in_trans(), "should still be in txn after failed write");
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    tk.must_exec("rollback");
+
+    // Test 3: tidb_read_staleness should be ignored when txn is started by a write
+    tk.must_exec("update t set v = 200 where id = 1");
+    assert!(tk.session().server_status_in_trans(), "should be in txn after UPDATE");
+    assert!(!tk.session().is_staleness_txn(), "txn started by write should not be staleness");
+    tk.must_query("select * from t where id = 1").check(["1 200"]);
+    tk.must_exec("rollback");
+    // Verify rollback worked
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+
+    // Test 4: SELECT ... FOR UPDATE is also rejected
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    tk.must_get_err_msg("select * from t where id = 1 for update", "select lock hasn't been supported in stale read yet");
+    tk.must_exec("rollback");
+
+    // Test 5: Prepared statement in stale-read txn should NOT use plan cache
+    tk.must_exec("set tidb_enable_prepared_plan_cache=ON");
+    tk.must_exec("set @@tidb_read_staleness = ''");
+    tk.must_exec("set @@autocommit = 1");
+    let (stmt_id, _, _, error) = tk.prepare_stmt("select * from t where id = ?");
+    assert!(error.is_none(), "{error:?}");
+
+    // Verify plan cache works in normal mode (need two executions: first generates plan, second uses cache)
+    for _ in 0..2 {
+        let (_, error) = tk.execute_prepared_stmt(stmt_id, &int_args(&[1]));
+        assert!(error.is_none(), "{error:?}");
+    }
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+
+    // Enter stale-read mode with autocommit=0
+    tk.must_exec("set @@tidb_read_staleness = -1");
+    tk.must_exec("set @@autocommit = 0");
+
+    // Activate stale-read transaction
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    assert!(tk.session().server_status_in_trans());
+    assert!(tk.session().is_staleness_txn());
+
+    // Execute prepared statement in stale-read txn
+    let (result, error) = tk.execute_prepared_stmt(stmt_id, &int_args(&[1]));
+    assert!(error.is_none(), "{error:?}");
+    result.check(["1 10"]);
+    tk.must_query("select @@last_plan_from_cache").check(["0"]);
+
+    tk.must_exec("commit");
+
+    // Test 5b: PreparedStmt can activate stale-read transaction directly
+    tk.must_exec("set @@tidb_read_staleness = -1");
+    tk.must_exec("set @@autocommit = 0");
+    assert!(!tk.session().server_status_in_trans(), "should not be in txn before PreparedStmt");
+
+    // ExecutePreparedStmt should activate the stale-read transaction
+    let (result, error) = tk.execute_prepared_stmt(stmt_id, &int_args(&[1]));
+    assert!(error.is_none(), "{error:?}");
+    result.check(["1 10"]);
+
+    // Verify stale-read transaction is now active
+    assert!(tk.session().server_status_in_trans(), "PreparedStmt should activate stale-read txn");
+    assert!(tk.session().is_staleness_txn(), "txn should be staleness");
+
+    tk.must_exec("commit");
+
+    // Test 6: After exiting stale-read txn, plan cache should work normally
+    tk.must_exec("set @@tidb_read_staleness = ''");
+    tk.must_exec("set @@autocommit = 1");
+    for _ in 0..2 {
+        let (_, error) = tk.execute_prepared_stmt(stmt_id, &int_args(&[1]));
+        assert!(error.is_none(), "{error:?}");
+    }
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+
+    tk.must_exec("set @@tidb_read_staleness = -1");
+    tk.must_exec("set @@autocommit = 0");
+
+    // Test 7: DDL implicitly ends the current stale read transaction
+    tk.must_query("select * from t where id = 1").check(["1 10"]);
+    assert!(tk.session().server_status_in_trans(), "should be in stale-read txn");
+    assert!(tk.session().is_staleness_txn(), "txn should be staleness");
+    tk.must_exec("create table t2 (id int)");
+    assert!(!tk.session().server_status_in_trans(), "DDL should implicitly end the stale-read txn");
+    tk.must_exec("drop table t2");
+}
