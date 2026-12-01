@@ -437,7 +437,22 @@ pub(super) fn write_physical_table_record(
                     });
                     // A stopped step drains the tasks it will not run:
                     // `handle_backfill_task` returns them unstarted.
-                    let result = handle_backfill_task(exec, task, batch_cnt.load(Ordering::SeqCst), stop);
+                    // Go `backfillWorker.run`'s `util.Recover`: a panicking
+                    // task reports `ErrReorgPanic`.
+                    let task_id = task.id;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_backfill_task(exec, task, batch_cnt.load(Ordering::SeqCst), stop)
+                    }))
+                    .unwrap_or_else(|_| BackfillResult {
+                        task_id,
+                        added_count: 0,
+                        next_key: Vec::new(),
+                        warnings: Vec::new(),
+                        done: false,
+                        err: Some(TableRecordOutcome::Failed(LockSqlError::from(
+                            tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[])),
+                        ))),
+                    });
                     let failed = result.err.is_some();
                     if result_tx.send(result).is_err() || failed {
                         stop.store(true, Ordering::SeqCst);

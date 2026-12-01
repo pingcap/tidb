@@ -844,6 +844,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `errorUpdateReorgHandle` now fails the ADD INDEX past
   `tidb_ddl_error_count_limit` 3 with Go master's message and error
   count 5 (testkit probe); a single failure counts 1.
+- [x] R5-40 (2026-12-02) `pkg/ddl`: `errorMockPanic` (txn backfill
+  `BackfillData`) with Go `backfillWorker.run`'s recover: a panicking
+  backfill task reports `ErrReorgPanic` (8211 "Reorg worker panic") and
+  the ADD INDEX rolls back, error count 1 (Go master probe); Rust's
+  workers had no recovery and the job hung. Go `TestCancelAddIndexPanic`
+  ported too (its cancel lands before any backfill, so the probe-pinned
+  test is what kills the mutants).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

@@ -250,3 +250,70 @@ fn update_handle_failed_past_the_error_limit_fails_the_job() {
     tk.must_exec("admin check table t");
     tk.must_exec("alter table t add index idx_b(b)");
 }
+
+/// Go `TestCancelAddIndexPanic` (`ddl/tests/serial`): a txn backfill worker
+/// that panics (`errorMockPanic`) reports `ErrReorgPanic` instead of taking
+/// the owner down, and the ADD INDEX cancelled in write reorganization ends
+/// "Cancelled DDL job".
+#[test]
+fn test_cancel_add_index_panic() {
+    use std::sync::{Arc, Mutex};
+    let mut tk = TestKit::new();
+    let tk_cancel = Arc::new(Mutex::new(tk.new_tk()));
+    let _panic = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/errorMockPanic", "return(true)");
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("create table t(c1 int, c2 int)");
+    // The txn backfill path, where Go's `addIndexTxnWorker` runs (not in
+    // Go's test, whose defaults take the ingest path).
+    tk.must_exec("set @@global.tidb_enable_dist_task = 0");
+    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 0");
+    for i in 0..5 {
+        tk.must_exec(&format!("insert into t values ({i}, {i})"));
+    }
+    let cancel = Arc::clone(&tk_cancel);
+    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().expect("a DDL job");
+        if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
+            && job.state == tidb_model::JobState::RUNNING
+            && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
+            && job.snapshot_version != 0
+        {
+            cancel.lock().unwrap().must_query(&format!("admin cancel ddl jobs {}", job.id));
+        }
+    });
+    let err = tk.must_exec_to_err("alter table t add index idx_c2(c2)");
+    // Go: "[ddl:8214]Cancelled DDL job" prefixes `err.Error()`.
+    assert_eq!(err.code, 8214, "{err}");
+    assert!(err.to_string().starts_with("Cancelled DDL job"), "{err}");
+    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = default");
+    tk.must_exec("set @@global.tidb_enable_dist_task = default");
+    tk.must_exec("drop table t");
+}
+
+/// A txn backfill worker's panic (`errorMockPanic`) is recovered as Go's
+/// `backfillWorker.run` does, `ErrReorgPanic`, which rolls the ADD INDEX
+/// back: error, count and state from a Go master testkit probe.
+#[test]
+fn backfill_worker_panic_rolls_the_add_index_back() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t(c1 int, c2 int)");
+    tk.must_exec("set @@global.tidb_enable_dist_task = 0");
+    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 0");
+    for i in 0..5 {
+        tk.must_exec(&format!("insert into t values ({i}, {i})"));
+    }
+    {
+        let _panic = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/errorMockPanic", "return(true)");
+        let err = tk.must_exec_to_err("alter table t add index idx_c2(c2)");
+        assert_eq!((err.code, err.to_string()), (8211, "Reorg worker panic".to_owned()));
+    }
+    tk.must_query(
+        "select json_extract(convert(job_meta using utf8mb4), '$.err_count'), json_extract(convert(job_meta using utf8mb4), '$.state') from mysql.tidb_ddl_history order by job_id desc limit 1",
+    )
+    .check(["1 3"]);
+    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = default");
+    tk.must_exec("set @@global.tidb_enable_dist_task = default");
+    tk.must_exec("admin check table t");
+}

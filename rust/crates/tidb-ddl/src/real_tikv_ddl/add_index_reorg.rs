@@ -1070,6 +1070,14 @@ where
     // Go's merge workers run each batch in `RunInNewTxn(..., false, ...)`
     // and retry a conflict themselves (`merge_temp_index_batch`); the other
     // backfill workers' transactions are retryable.
+    // Go `addIndexTxnWorker.BackfillData` / `cleanUpIndexWorker.BackfillData`.
+    if merge_index.is_none()
+        && reorg.partition_phase.is_none()
+        && reorg.column.is_none()
+        && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorMockPanic").is_some_and(|val| val.bool())
+    {
+        panic!("panic test");
+    }
     let source = crate::job_ctx::backfill_request_source(reorg.job_id);
     let step = run_in_new_txn(opener, timeout, &source, None, merge_index.is_none(), |_, snapshot, buffer, _| {
         if !reorg_runnable(step_cancelled, check_owner)? {
