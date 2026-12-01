@@ -377,13 +377,6 @@ impl NodeConn {
     /// removes the observer).
     #[cfg(test)]
     pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
-        // Go tests store the hook and enable `unistoreRPCClientSendHook`.
-        const SEND_HOOK: &str = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook";
-        if hook.is_some() {
-            tidb_failpoint::enable(SEND_HOOK, "return(true)").expect("the send hook failpoint enables");
-        } else {
-            tidb_failpoint::disable(SEND_HOOK);
-        }
         self.mock_store().stack.rpc.set_send_hook(hook);
     }
 

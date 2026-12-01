@@ -169,10 +169,17 @@ impl RpcClient {
         }
     }
 
-    /// Go `UnistoreRPCClientSendHook.Store`: while the
-    /// `unistoreRPCClientSendHook` failpoint is on, every client sharing this
-    /// store calls `hook` on each request first; `None` removes it.
+    /// Go's tests' pair `failpoint.Enable(".../unistoreRPCClientSendHook")`
+    /// and `UnistoreRPCClientSendHook.Store(&hook)`: every client sharing
+    /// this store calls `hook` on each request first; `None` removes it and
+    /// disables the failpoint.
     pub fn set_send_hook(&self, hook: Option<UnistoreRPCClientSendHook>) {
+        const SEND_HOOK: &str = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook";
+        if hook.is_some() {
+            tidb_failpoint::enable(SEND_HOOK, "return(true)").expect("the send hook failpoint enables");
+        } else {
+            tidb_failpoint::disable(SEND_HOOK);
+        }
         *self
             .send_hook
             .lock()

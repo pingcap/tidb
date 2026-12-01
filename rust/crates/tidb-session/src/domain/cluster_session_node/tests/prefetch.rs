@@ -32,7 +32,6 @@ fn point_reads(stack: &crate::domain::unistore_node::UnistoreClusterStack, run: 
     use tikv_client::proto::kvrpcpb;
     let keys = Arc::new(Mutex::new(0));
     let counted = Arc::clone(&keys);
-    let _hook = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook", "return(true)");
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
         let n = if let Some(get) = any.downcast_ref::<kvrpcpb::GetRequest>() {

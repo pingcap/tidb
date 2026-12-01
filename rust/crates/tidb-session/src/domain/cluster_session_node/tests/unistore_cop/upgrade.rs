@@ -339,7 +339,6 @@ fn the_upgrade_runs_under_the_bootstrap_request_source() {
     revert_version_and_variables(&mut se_v250, 250);
     let sources: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sources);
-    let _hook = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook", "return(true)");
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         use tikv_client::proto::kvrpcpb;
         if let Some(request) = request.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
