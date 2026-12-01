@@ -389,11 +389,10 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
         .unwrap();
     assert_eq!(
         storage_stats_reads.load(std::sync::atomic::Ordering::Acquire),
-        3,
-        "Go's LogicalMemTable.PruneColumns does not list PARTITIONS, so \
-         the scan keeps its size columns and updateStatsCacheIfNeed \
-         (infoschema_reader.go:646-661) refreshes even for a \
-         TABLE_NAME-only projection"
+        2,
+        "Go master's LogicalMemTable.PruneColumns lists PARTITIONS, so a \
+         TABLE_NAME-only projection drops the size columns and \
+         buildTableSizeStats skips the read"
     );
     fail_storage_stats.store(true, std::sync::atomic::Ordering::Release);
     let rows = result_rows(session.run(
