@@ -113,6 +113,7 @@ mod ddl_ddl_error_test;
 mod ddl_index_change_test;
 mod ddl_index_modify_test;
 mod ddl_modify_column_test;
+mod ddl_multi_schema_change_test;
 mod ddl_job_scheduler_testkit_test;
 mod ddl_fail_injection_source;
 mod ddl_tests_fail_fail_db_test;

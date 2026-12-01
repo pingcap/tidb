@@ -210,7 +210,7 @@ pub(super) fn on_drop_column(
         Err((true, error)) => {
             // Go: IF EXISTS turns the error into the job's warning.
             active.job.warning = Some(GoShared::new(
-                tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.generate(error.to_string()),
+                tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.generate(error.to_sql_error().message),
             ));
             active.job.state = JobState::DONE;
             return Ok(PersistedDdlActionStep {

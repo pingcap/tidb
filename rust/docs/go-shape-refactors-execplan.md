@@ -897,6 +897,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `DDLExec.Next`'s defer), not when its job wait returns: the R5-43 gate
   caught 95 DDLs whose job failure read as never queued. Register T35
   (an unlabelled request under full-suite load) opened.
+- [x] R5-44 (2026-12-02) `mockParallelSameDDLJobTwice` (the same job queued
+  twice; Go `TestMultiSchemaChange{AddColumns,DropColumns,DropIndexes}Parallel`)
+  found the owner's IF [NOT] EXISTS job warning built from the error's
+  Display, so `SHOW WARNINGS` read "Note 1060 [schema:1060]Duplicate column
+  name 'b'"; Go stores the error itself and shows its message.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

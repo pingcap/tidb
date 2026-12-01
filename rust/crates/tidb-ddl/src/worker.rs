@@ -1890,10 +1890,18 @@ where
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         spec: tidb_ddl_jobsubmit::JobSpec,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        let submitted = self
+        let twice = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockParallelSameDDLJobTwice")
+            .is_some_and(|val| val.bool())
+            .then(|| spec.clone());
+        let mut submitted = self
             .submitter
             .delivery_job(spec)
             .map_err(cluster_ddl_error)?;
+        // Go: "The same job will be put to the DDL queue twice"; the second
+        // job's result is the statement's.
+        if let Some(spec) = twice {
+            submitted = self.submitter.delivery_job(spec).map_err(cluster_ddl_error)?;
+        }
         self.notify_new_job_submitted();
         let mut report =
             self.wait_persisted_job(job_context, submitted.job_id, submitted.action)?;

@@ -319,11 +319,12 @@ pub(super) fn on_add_column(
     } = match check_add_column(txn, active)? {
         Ok(target) => target,
         Err((true, error)) => {
-            // Go: IF NOT EXISTS turns the error into the job's warning.
+            // Go: IF NOT EXISTS turns the error into the job's warning
+            // (`toTError(err)`: its message, not its class prefix).
             active.job.warning = Some(GoShared::new(
                 tidb_dbterror::CLASS_SCHEMA
                     .new_std(tidb_errno::errcode::ErrDupFieldName)
-                    .generate(error.to_string()),
+                    .generate(error.to_sql_error().message),
             ));
             active.job.state = JobState::DONE;
             return Ok(PersistedDdlActionStep {
