@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -199,6 +200,27 @@ func TestLockUnchangedUniqueKeys(t *testing.T) {
 			)
 		}
 	}
+}
+
+func TestLockSecondUnchangedMultiValueIndexKey(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk1 := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk1.MustExec("use test")
+	tk2.MustExec("use test")
+	tk1.MustExec("create table t (k int, v json, unique key uk((cast(v as signed array))))")
+	tk1.MustExec("insert into t values (1, '[7,8,7]')")
+	tk1.MustExec("set tidb_lock_unchanged_keys = on")
+	tk2.MustExec("set innodb_lock_wait_timeout = 1")
+	tk1.MustExec("begin pessimistic")
+	tk1.MustExec("update t set v = v where k = 1")
+
+	const insert = "insert into t values (2, '[8,9]')"
+	tk2.MustExec("begin pessimistic")
+	tk2.MustGetErrCode(insert, errno.ErrLockWaitTimeout)
+	tk1.MustExec("rollback")
+	tk2.MustGetErrCode(insert, errno.ErrDupEntry)
+	tk2.MustExec("rollback")
 }
 
 func TestUnchangedRowsOutsidePartialUniqueIndex(t *testing.T) {
