@@ -173,7 +173,7 @@ func TestKVEncoderCastEnumErrorMessage(t *testing.T) {
 	require.Contains(t, err.Error(), "Data truncated")
 }
 
-func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.SQLMode, configure ...func(*importer.LoadDataController)) *importer.TableKVEncoder {
+func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.SQLMode, configure ...func(*importer.LoadDataController)) importer.KVEncoder {
 	t.Helper()
 	// TableImporter builds the worker table from the controller's TableInfo.
 	worker, err := tables.TableFromMetaWithCollate(tbl.UseNewCollate(), lightningkv.NewPanickingAllocators(false), tbl.Meta())
@@ -197,7 +197,7 @@ func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.
 			},
 		},
 	}
-	en, err := importer.NewTableKVEncoder(cfg, ctrl)
+	en, err := importer.NewKVEncoder(cfg, ctrl)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, en.Close()) })
 	return en
@@ -221,9 +221,10 @@ func TestCSVEncoder(t *testing.T) {
 				require.NoError(t, err)
 				fast := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mode)
 				ref := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mode)
-				require.True(t, fast.UsesCSVEncoder())
-				require.False(t, ref.UsesCSVEncoder())
-				require.Equal(t, checksum, fast.SessionCtx.GetTableCtx().GetRowEncodingConfig().IsRowLevelChecksumEnabled)
+				csv, ok := fast.(*importer.CSVEncoderForTest)
+				require.True(t, ok)
+				require.IsType(t, (*importer.TableKVEncoder)(nil), ref)
+				require.Equal(t, checksum, csv.SessionCtx.GetTableCtx().GetRowEncodingConfig().IsRowLevelChecksumEnabled)
 				var first *lightningkv.Pairs
 				var firstExpected *lightningkv.Pairs
 				for i, row := range [][]types.Datum{
@@ -288,7 +289,10 @@ func TestCSVEncoderRowPreparation(t *testing.T) {
 			tbl := newKVEncoderTestTable(t, "create table t("+tc.schema+") charset=utf8mb4 collate=utf8mb4_general_ci")
 			fast := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables)
 			ref := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mysql.ModeStrictAllTables)
-			require.True(t, fast.UsesCSVEncoder())
+			csv, ok := fast.(*importer.CSVEncoderForTest)
+			require.True(t, ok)
+			generic, ok := ref.(*importer.TableKVEncoder)
+			require.True(t, ok)
 			for i, row := range tc.rows {
 				rowID := int64(100 + i)
 				want, err := ref.Encode(row, rowID)
@@ -298,14 +302,14 @@ func TestCSVEncoderRowPreparation(t *testing.T) {
 				require.Len(t, got.Pairs, tc.counts[i])
 				require.Equal(t, want.Pairs, got.Pairs)
 				for _, ty := range []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoIncrementType, autoid.AutoRandomType} {
-					require.Equal(t, ref.TableAllocators().Get(ty).Base(), fast.TableAllocators().Get(ty).Base())
+					require.Equal(t, generic.TableAllocators().Get(ty).Base(), csv.TableAllocators().Get(ty).Base())
 				}
 			}
 			if tc.name == "auto increment" {
-				require.EqualValues(t, 9000000, fast.TableAllocators().Get(autoid.AutoIncrementType).Base())
+				require.EqualValues(t, 9000000, csv.TableAllocators().Get(autoid.AutoIncrementType).Base())
 			}
 			if tc.name == "auto random" {
-				require.EqualValues(t, 9000000, fast.TableAllocators().Get(autoid.AutoRandomType).Base())
+				require.EqualValues(t, 9000000, csv.TableAllocators().Get(autoid.AutoRandomType).Base())
 			}
 		})
 	}
@@ -327,7 +331,8 @@ func TestCSVEncoderAutoIncrementAfterRebase(t *testing.T) {
 	mode := mysql.ModeStrictAllTables | mysql.ModeNoAutoValueOnZero
 	en := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mode)
 	ref := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mode)
-	require.True(t, en.UsesCSVEncoder())
+	csv, ok := en.(*importer.CSVEncoderForTest)
+	require.True(t, ok)
 	for i, id := range []any{nil, "0", "9000000"} {
 		row := types.MakeDatums(id, "1.5")
 		want, err := ref.Encode(row, int64(i+1))
@@ -336,7 +341,7 @@ func TestCSVEncoderAutoIncrementAfterRebase(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want.Pairs, got.Pairs)
 	}
-	alloc := en.TableAllocators()
+	alloc := csv.TableAllocators()
 	bases := map[autoid.AllocatorType]int64{
 		autoid.AutoIncrementType: alloc.Get(autoid.AutoIncrementType).Base(),
 		autoid.RowIDAllocType:    alloc.Get(autoid.RowIDAllocType).Base(),
@@ -359,7 +364,7 @@ func TestCSVEncoderMappedFields(t *testing.T) {
 	}
 	fast := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables, configure)
 	ref := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mysql.ModeStrictAllTables, configure)
-	require.True(t, fast.UsesCSVEncoder())
+	require.IsType(t, (*importer.CSVEncoderForTest)(nil), fast)
 	for _, row := range [][]types.Datum{types.MakeDatums("xyz", "41"), types.MakeDatums(nil, "12")} {
 		want, err := ref.Encode(row, 1)
 		require.NoError(t, err)
@@ -378,7 +383,22 @@ func TestCSVEncoderFallback(t *testing.T) {
 	} {
 		tbl := newKVEncoderTestTable(t, "create table t("+schema+")")
 		en := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables)
-		require.False(t, en.UsesCSVEncoder(), schema)
+		require.IsType(t, (*importer.TableKVEncoder)(nil), en, schema)
+	}
+
+	tbl := newKVEncoderTestTable(t, "create table t(id bigint primary key clustered, a int, key(a))")
+	for _, tc := range []struct {
+		name      string
+		configure func(*importer.LoadDataController)
+	}{
+		{"query", func(c *importer.LoadDataController) { c.DataSourceType = importer.DataSourceTypeQuery }},
+		{"load data", func(c *importer.LoadDataController) { c.InImportInto = false }},
+		{"no plan", func(c *importer.LoadDataController) { c.Plan = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			en := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables, tc.configure)
+			require.IsType(t, (*importer.TableKVEncoder)(nil), en)
+		})
 	}
 }
 

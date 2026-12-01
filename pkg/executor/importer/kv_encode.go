@@ -32,10 +32,20 @@ import (
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 )
 
-// TableKVEncoder encodes a row of data into a KV pair.
+// KVEncoder encodes one worker's input rows into record and index KVs.
+type KVEncoder interface {
+	Encode(row []types.Datum, rowID int64) (*kv.Pairs, error)
+	Close() error
+}
+
+// TableKVEncoder uses the table implementation to generate record and index KVs.
 type TableKVEncoder struct {
+	*rowPreparer
+}
+
+// rowPreparer owns a worker's session, column mappings and reusable row buffers.
+type rowPreparer struct {
 	*kv.BaseKVEncoder
-	csv *csvEncoder
 	// see import.go
 	columnAssignments []expression.Expression
 	fieldMappings     []*FieldMapping
@@ -51,20 +61,23 @@ type simpleColAssignExprCreator interface {
 	CreateColAssignSimpleExprs(expression.BuildContext) ([]expression.Expression, []contextutil.SQLWarn, error)
 }
 
-// NewTableKVEncoder creates a new TableKVEncoder.
-// exported for test.
-func NewTableKVEncoder(
-	config *encode.EncodingConfig,
-	ctrl *LoadDataController,
-) (*TableKVEncoder, error) {
-	en, err := newTableKVEncoderInner(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
+// NewKVEncoder selects the encoder for an import worker.
+func NewKVEncoder(config *encode.EncodingConfig, ctrl *LoadDataController) (KVEncoder, error) {
+	rows, err := newRowPreparer(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
 	if err != nil {
 		return nil, err
 	}
 	if ctrl.Plan != nil && ctrl.InImportInto && ctrl.Format == DataFormatCSV && ctrl.DataSourceType != DataSourceTypeQuery {
-		en.csv = newCSVEncoder(en, config.Table)
+		if csv := newCSVEncoder(rows, config.Table); csv != nil {
+			return csv, nil
+		}
 	}
-	return en, nil
+	return &TableKVEncoder{rows}, nil
+}
+
+// NewTableKVEncoder creates a general table encoder using the controller's input mappings.
+func NewTableKVEncoder(config *encode.EncodingConfig, ctrl *LoadDataController) (*TableKVEncoder, error) {
+	return newTableKVEncoder(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
 }
 
 // NewTableKVEncoderForDupResolve creates a new TableKVEncoder for duplicate resolution.
@@ -73,15 +86,28 @@ func NewTableKVEncoderForDupResolve(
 	ctrl *LoadDataController,
 ) (*TableKVEncoder, error) {
 	mappings, _ := tableVisCols2FieldMappings(ctrl.Table)
-	return newTableKVEncoderInner(config, ctrl, mappings, ctrl.Table.VisibleCols())
+	return newTableKVEncoder(config, ctrl, mappings, ctrl.Table.VisibleCols())
 }
 
-func newTableKVEncoderInner(
+func newTableKVEncoder(
 	config *encode.EncodingConfig,
 	exprCreator simpleColAssignExprCreator,
 	fieldMappings []*FieldMapping,
 	insertColumns []*table.Column,
 ) (*TableKVEncoder, error) {
+	rows, err := newRowPreparer(config, exprCreator, fieldMappings, insertColumns)
+	if err != nil {
+		return nil, err
+	}
+	return &TableKVEncoder{rows}, nil
+}
+
+func newRowPreparer(
+	config *encode.EncodingConfig,
+	exprCreator simpleColAssignExprCreator,
+	fieldMappings []*FieldMapping,
+	insertColumns []*table.Column,
+) (*rowPreparer, error) {
 	baseKVEncoder, err := kv.NewBaseKVEncoder(config)
 	if err != nil {
 		return nil, err
@@ -91,7 +117,7 @@ func newTableKVEncoderInner(
 		return nil, err
 	}
 
-	return &TableKVEncoder{
+	return &rowPreparer{
 		BaseKVEncoder:     baseKVEncoder,
 		recordBuf:         baseKVEncoder.GetOrCreateRecord(),
 		columnAssignments: colAssignExprs,
@@ -107,13 +133,6 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 	// when generating error such as mysql.ErrDataOutOfRange, the data will be part of the error, causing the buf
 	// unable to release. So we truncate the warnings here.
 	defer en.TruncateWarns()
-	if en.csv != nil {
-		record, err := en.csv.prepareRow(en, row, rowID)
-		if err != nil {
-			return nil, err
-		}
-		return en.csv.encode(en, record, row, rowID)
-	}
 	record, err := en.parserData2TableData(row, rowID)
 	if err != nil {
 		return nil, err
@@ -122,7 +141,7 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 }
 
 // todo merge with code in load_data.go
-func (en *TableKVEncoder) parserData2TableData(parserData []types.Datum, rowID int64) ([]types.Datum, error) {
+func (en *rowPreparer) parserData2TableData(parserData []types.Datum, rowID int64) ([]types.Datum, error) {
 	if cap(en.insertColumnRowCache) < len(en.insertColumns) {
 		en.insertColumnRowCache = make([]types.Datum, 0, len(en.insertColumns))
 	}
@@ -198,7 +217,7 @@ func (en *TableKVEncoder) parserData2TableData(parserData []types.Datum, rowID i
 }
 
 // castInputRow stores each input at its table column offset.
-func (en *TableKVEncoder) castInputRow(row, vals []types.Datum) error {
+func (en *rowPreparer) castInputRow(row, vals []types.Datum) error {
 	for i := range en.insertColumns {
 		casted, err := table.CastColumnValue(en.SessionCtx.GetExprCtx(), vals[i], en.insertColumns[i].ToInfo(), false, false)
 		if err != nil {
@@ -212,7 +231,7 @@ func (en *TableKVEncoder) castInputRow(row, vals []types.Datum) error {
 	return nil
 }
 
-func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int64) ([]types.Datum, error) {
+func (en *rowPreparer) fillRow(row []types.Datum, hasValue []bool, rowID int64) ([]types.Datum, error) {
 	var value types.Datum
 	var err error
 
@@ -252,8 +271,8 @@ func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int6
 	return record, nil
 }
 
-// Close the TableKVEncoder.
-func (en *TableKVEncoder) Close() error {
+// Close releases the worker session.
+func (en *rowPreparer) Close() error {
 	en.SessionCtx.Close()
 	return nil
 }

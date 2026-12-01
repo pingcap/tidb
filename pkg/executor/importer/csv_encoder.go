@@ -33,6 +33,7 @@ import (
 // csvEncoder owns one worker's scratch space. Full-length ordinary indexes
 // share one comparable key fragment per column.
 type csvEncoder struct {
+	*rowPreparer
 	directRow      []types.Datum
 	notNullOffsets []int
 	columns        []csvColumn
@@ -61,21 +62,27 @@ type csvIndex struct {
 	entries      []kv.Entry
 }
 
-func newCSVEncoder(en *TableKVEncoder, tbl table.Table) *csvEncoder {
+func newCSVEncoder(rows *rowPreparer, tbl table.Table) *csvEncoder {
 	t := tbl.Meta()
 	if t.IsCommonHandle || t.State != model.StatePublic || t.Partition != nil ||
 		t.TempTableType != model.TempTableNone || t.TableCacheStatusType != model.TableCacheStatusDisable ||
 		t.ExchangePartitionInfo != nil || len(t.Constraints) > 0 || len(t.ForeignKeys) > 0 {
 		return nil
 	}
-	ctx := en.SessionCtx.GetTableCtx()
-	if !ctx.GetRowEncodingConfig().RowEncoder.Enable || ctx.EnableMutationChecker() || len(t.Columns) != len(en.Columns) {
+	ctx := rows.SessionCtx.GetTableCtx()
+	if !ctx.GetRowEncodingConfig().RowEncoder.Enable || ctx.EnableMutationChecker() || len(t.Columns) != len(rows.Columns) {
 		return nil
 	}
 	// fillRow appends the implicit row handle after all table columns. An
 	// integer clustered primary key supplies the handle from its own offset.
-	p := &csvEncoder{columns: make([]csvColumn, len(t.Columns)), handleOffset: len(t.Columns), recordPrefix: tbl.RecordPrefix(), keyCodec: codec.NewEncoder(tbl.UseNewCollate())}
-	for i, c := range en.Columns {
+	p := &csvEncoder{
+		rowPreparer:  rows,
+		columns:      make([]csvColumn, len(t.Columns)),
+		handleOffset: len(t.Columns),
+		recordPrefix: tbl.RecordPrefix(),
+		keyCodec:     codec.NewEncoder(tbl.UseNewCollate()),
+	}
+	for i, c := range rows.Columns {
 		if c.State != model.StatePublic || c.ChangeStateInfo != nil || c.ChangingFieldType != nil || c.Offset != i {
 			return nil
 		}
@@ -118,9 +125,9 @@ func newCSVEncoder(en *TableKVEncoder, tbl table.Table) *csvEncoder {
 	if len(p.indexes) == 0 {
 		return nil
 	}
-	if p.canCastDirectly(en) {
-		p.directRow = make([]types.Datum, len(en.Columns))
-		for i, col := range en.Columns {
+	if p.canCastDirectly() {
+		p.directRow = make([]types.Datum, len(rows.Columns))
+		for i, col := range rows.Columns {
 			if mysql.HasNotNullFlag(col.GetFlag()) || mysql.HasPreventNullInsertFlag(col.GetFlag()) {
 				p.notNullOffsets = append(p.notNullOffsets, i)
 			}
@@ -131,41 +138,46 @@ func newCSVEncoder(en *TableKVEncoder, tbl table.Table) *csvEncoder {
 
 // Fully supplied columns in table order need only a cast when the table
 // generates neither IDs nor column values.
-func (p *csvEncoder) canCastDirectly(en *TableKVEncoder) bool {
-	t := en.TableMeta()
+func (p *csvEncoder) canCastDirectly() bool {
+	t := p.TableMeta()
 	if !t.PKIsHandle || t.ContainsAutoRandomBits() || t.GetAutoIncrementColInfo() != nil ||
-		len(en.GenCols) != 0 || len(en.columnAssignments) != 0 || len(en.fieldMappings) != len(p.columns) || len(en.insertColumns) != len(p.columns) {
+		len(p.GenCols) != 0 || len(p.columnAssignments) != 0 || len(p.fieldMappings) != len(p.columns) || len(p.insertColumns) != len(p.columns) {
 		return false
 	}
-	for i, c := range en.Columns {
-		f := en.fieldMappings[i].Column
-		if f == nil || f.ToInfo() != c.ToInfo() || en.insertColumns[i].ToInfo() != c.ToInfo() {
+	for i, c := range p.Columns {
+		f := p.fieldMappings[i].Column
+		if f == nil || f.ToInfo() != c.ToInfo() || p.insertColumns[i].ToInfo() != c.ToInfo() {
 			return false
 		}
 	}
 	return true
 }
 
-func (p *csvEncoder) prepareRow(en *TableKVEncoder, source []types.Datum, rowID int64) ([]types.Datum, error) {
+func (p *csvEncoder) prepareRow(source []types.Datum, rowID int64) ([]types.Datum, error) {
 	if p.directRow == nil || len(source) != len(p.directRow) {
-		return en.parserData2TableData(source, rowID)
+		return p.parserData2TableData(source, rowID)
 	}
-	if err := en.castInputRow(p.directRow, source); err != nil {
+	if err := p.castInputRow(p.directRow, source); err != nil {
 		return nil, err
 	}
 	for _, off := range p.notNullOffsets {
 		if p.directRow[off].IsNull() {
 			// All fields were supplied. Let fillRow apply the session's bad-NULL policy.
-			return en.fillRow(p.directRow, nil, rowID)
+			return p.fillRow(p.directRow, nil, rowID)
 		}
 	}
 	return p.directRow, nil
 }
 
-func (p *csvEncoder) encode(en *TableKVEncoder, row, source []types.Datum, rowID int64) (*lightningkv.Pairs, error) {
-	ctx := en.SessionCtx.GetExprCtx().GetEvalCtx()
+func (p *csvEncoder) Encode(source []types.Datum, rowID int64) (*lightningkv.Pairs, error) {
+	defer p.TruncateWarns()
+	row, err := p.prepareRow(source, rowID)
+	if err != nil {
+		return nil, err
+	}
+	ctx := p.SessionCtx.GetExprCtx().GetEvalCtx()
 	loc := ctx.Location()
-	tableCtx := en.SessionCtx.GetTableCtx()
+	tableCtx := p.SessionCtx.GetTableCtx()
 	record := tableCtx.GetMutateBuffers().GetEncodeRowBufferWithCap(len(p.columns))
 	for i := range p.columns {
 		c := &p.columns[i]
@@ -173,10 +185,9 @@ func (p *csvEncoder) encode(en *TableKVEncoder, row, source []types.Datum, rowID
 			record.AddColVal(c.id, row[i])
 		}
 		if c.indexed {
-			var err error
 			c.key, err = p.keyCodec.EncodeKey(loc, c.key[:0], row[i])
 			if err != nil {
-				return en.Record2KV(row, source, rowID)
+				return p.Record2KV(row, source, rowID)
 			}
 		}
 	}
@@ -185,10 +196,10 @@ func (p *csvEncoder) encode(en *TableKVEncoder, row, source []types.Datum, rowID
 	// SET expressions, defaults or generated IDs here could change their values.
 	for i := range p.indexes {
 		if err := p.indexes[i].encode(ctx.ErrCtx(), loc, row, p.columns, handle); err != nil {
-			return en.Record2KV(row, source, rowID)
+			return p.Record2KV(row, source, rowID)
 		}
 	}
-	buf := en.SessionCtx.Txn().GetMemBuffer()
+	buf := p.SessionCtx.Txn().GetMemBuffer()
 	key := tablecodec.EncodeRecordKey(p.recordPrefix, handle)
 	if err := record.WriteMemBufferEncoded(tableCtx.GetRowEncodingConfig(), loc, ctx.ErrCtx(), buf, key, handle); err != nil {
 		return nil, err
@@ -200,7 +211,7 @@ func (p *csvEncoder) encode(en *TableKVEncoder, row, source []types.Datum, rowID
 			}
 		}
 	}
-	pairs := en.SessionCtx.TakeKvPairs()
+	pairs := p.SessionCtx.TakeKvPairs()
 	var encoded [9]byte
 	sourceID := codec.EncodeComparableVarint(encoded[:0], rowID)
 	for i := range pairs.Pairs {
