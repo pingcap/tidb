@@ -283,7 +283,8 @@ func (hg *Histogram) ConvertTo(tctx types.Context, tp *types.FieldType) (*Histog
 //
 // An ENUM column can hold the invalid value (index 0) when a value that is not in the list is written
 // in a non-strict SQL mode. Its name is the empty string, so a bound with this value is stored as an
-// empty blob, and an empty string cannot be converted back to ENUM unless it is one of the elements.
+// empty blob. Converting an empty string to ENUM does not give this value back: it fails, or it gives
+// an element that is equal to the empty string in the collation of the column.
 //
 // If `d` is such a bound, it returns the zero value of ENUM and true. Otherwise, it returns false and
 // the caller should convert `d` in the normal way.
@@ -297,8 +298,11 @@ func EnumZeroValueFromBlobBound(d types.Datum, tp *types.FieldType) (types.Datum
 	if len(d.GetBytes()) != 0 {
 		return types.Datum{}, false
 	}
-	// The empty string can also be a valid element of the ENUM. Keep the normal conversion in this case.
-	if _, err := types.ParseEnumName(tp.GetElems(), "", tp.GetCollate()); err == nil {
+	// The empty string can also be an element of the ENUM. Keep the normal conversion in this case.
+	// The elements are compared by bytes here, because only an element that is exactly the empty string is
+	// stored as an empty blob. An element that is merely equal to it in the collation of the column, such as
+	// U+200B in utf8mb4_unicode_ci, is stored as its own bytes.
+	if slices.Contains(tp.GetElems(), "") {
 		return types.Datum{}, false
 	}
 	var zero types.Datum
