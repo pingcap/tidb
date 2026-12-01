@@ -35,6 +35,19 @@ impl Default for LockWaitTime {
     }
 }
 
+impl LockWaitTime {
+    /// The `lockWaitTime` milliseconds a `LockCtx` carries (client-go
+    /// `LockNoWait` is -1; always waiting is unbounded here).
+    #[must_use]
+    pub fn lock_wait_time(self) -> i64 {
+        match self {
+            Self::NoWait => -1,
+            Self::AlwaysWait => i64::MAX,
+            Self::Timeout(timeout) => i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX),
+        }
+    }
+}
+
 /// Locks one statement acquired, and the timestamp they were acquired under.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcquiredLocks {
@@ -45,8 +58,7 @@ pub struct AcquiredLocks {
     /// (`pkg/executor/point_get.go:614 InitReturnValues(1)`; the response
     /// lands in `TxnCtx.SetPessimisticLockCache`, and the executor's own
     /// `get` then reads from that cache instead of storage). Empty unless
-    /// [`crate::transaction::TikvTxn::acquire_locks_returning_values`] was
-    /// used. A key maps to `None` when TiKV reports it absent.
+    /// the `LockCtx` asked for them (`InitReturnValues`). A key maps to `None` when TiKV reports it absent.
     pub values: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// client-go `LockCtx.Stats` of the call, which Go hands the statement
     /// through `util.LockKeysDetailCtxKey`.

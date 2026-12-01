@@ -71,24 +71,13 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
         (0, 0)
     }
 
-    /// See [`TableStorage::lock_keys_for_read`]. Only a locking statement
-    /// handle of a pessimistic transaction locks; every other snapshot
-    /// answers `Ok(())`.
-    fn lock_keys_for_read(
+    /// See [`TableStorage::lock_keys`]. Only a locking statement handle of
+    /// a pessimistic transaction locks; every other snapshot answers
+    /// `Ok(())`.
+    fn lock_keys(
         &self,
+        _lock_ctx: &mut crate::LockCtx,
         _keys: &[Key],
-        _wait: crate::transaction::LockWaitTime,
-        _only_if_exists: bool,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    /// See [`TableStorage::do_lock_keys`]. Only a locking statement handle of
-    /// a pessimistic transaction locks; every other snapshot answers `Ok(())`.
-    fn do_lock_keys(
-        &self,
-        _keys: &[Key],
-        _wait: crate::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         Ok(())
     }

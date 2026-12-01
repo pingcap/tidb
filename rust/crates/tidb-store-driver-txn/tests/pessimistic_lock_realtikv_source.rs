@@ -36,6 +36,21 @@ fn call() -> tidb_gocontext::Context {
     tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0
 }
 
+/// Go `txn.LockKeys(ctx, kv.NewLockCtx(forUpdateTS, wait, now), keys)`.
+fn lock_keys<S: tikv_client::PdClient>(
+    transaction: &mut tidb_store_driver_txn::transaction::TikvTxn<S>,
+    keys: &[Vec<u8>],
+    wait: LockWaitTime,
+    call: &tidb_gocontext::Context,
+) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
+    let mut lock_ctx = tidb_kv::LockCtx::new(
+        transaction.for_update_ts(),
+        wait.lock_wait_time(),
+        std::time::SystemTime::now(),
+    );
+    transaction.lock_keys_in_statement(&mut lock_ctx, keys, call)
+}
+
 /// Go `onTxnActiveFunc`: a pessimistic session's transaction is set to
 /// pessimistic mode as it activates.
 fn pessimistic<S: tikv_client::PdClient>(
@@ -63,9 +78,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
         .begin()
         .map(pessimistic)
         .expect("open the holding pessimistic transaction");
-    let held = holder
-        .acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
+    let held = lock_keys(&mut holder, &[CONTENDED_KEY.to_vec()],
             LockWaitTime::AlwaysWait,
             &call(),
         )
@@ -85,9 +98,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
         .map(pessimistic)
         .expect("open the blocked pessimistic transaction");
     assert_ne!(waiter.start_ts(), holder.start_ts());
-    let blocked = waiter
-        .acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
+    let blocked = lock_keys(&mut waiter, &[CONTENDED_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
@@ -115,9 +126,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
 
     // A key the holder never touched stays available: the lock is on the key,
     // not on the region or the store.
-    waiter
-        .acquire_locks(
-            &[UNCONTENDED_KEY.to_vec()],
+    lock_keys(&mut waiter, &[UNCONTENDED_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
@@ -126,8 +135,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     // The client's own TTL manager must keep the primary alive past its
     // initial twenty-second lease; no TiDB-side heartbeat task participates.
     std::thread::sleep(Duration::from_secs(21));
-    let still_blocked = waiter
-        .acquire_locks(&[CONTENDED_KEY.to_vec()], LockWaitTime::NoWait, &call())
+    let still_blocked = lock_keys(&mut waiter, &[CONTENDED_KEY.to_vec()], LockWaitTime::NoWait, &call())
         .expect_err("the holder's lock outlives its first lease");
     assert!(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*still_blocked)));
 
@@ -161,9 +169,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     let statement_ts = tikv_client::TimestampExt::version(&statement_ts);
     waiter.set_for_update_ts(statement_ts).expect("the timestamp advances");
     assert!(statement_ts > commit_ts);
-    let acquired = waiter
-        .acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
+    let acquired = lock_keys(&mut waiter, &[CONTENDED_KEY.to_vec()],
             LockWaitTime::AlwaysWait,
             &call(),
         )
@@ -240,9 +246,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
     // Go `tikvTxn.LockKeys`: the lock stands, and
     // `generateWriteConflictForLockedWithConflict` reports it as a write
     // conflict at the conflicting version's commit timestamp.
-    let error = reader
-        .acquire_locks(
-            &[FAIR_LOCK_KEY.to_vec()],
+    let error = lock_keys(&mut reader, &[FAIR_LOCK_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
@@ -275,9 +279,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         .begin()
         .map(pessimistic)
         .expect("open the probing pessimistic transaction");
-    prober
-        .acquire_locks(
-            &[FAIR_LOCK_KEY.to_vec()],
+    lock_keys(&mut prober, &[FAIR_LOCK_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )

@@ -597,7 +597,11 @@ impl FKCheckExec {
             ctx.txn_temporary_tables(),
             self.to_be_locked_keys.clone(),
         );
-        let locked = store.do_lock_keys(&keys, wait);
+        let locked = store.stmt_for_update_ts().and_then(|for_update_ts| {
+            let kv_context = ctx.statement_kv_context();
+            let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
+            store.lock_keys(&mut lock_ctx, &keys)
+        });
         if let Some(stats) = &mut self.stats {
             stats.lock = start.elapsed().saturating_sub(stats.check);
         }

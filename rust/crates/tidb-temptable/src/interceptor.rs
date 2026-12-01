@@ -367,21 +367,12 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
         self.snap.point_rpc_counts()
     }
 
-    fn lock_keys_for_read(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.snap.lock_keys_for_read(keys, wait, only_if_exists)
-    }
-
-    fn do_lock_keys(
-        &self,
-        keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.snap.do_lock_keys(keys, wait)
+        self.snap.lock_keys(lock_ctx, keys)
     }
 
     fn prepare(&self) -> Result<(), StorageError> {

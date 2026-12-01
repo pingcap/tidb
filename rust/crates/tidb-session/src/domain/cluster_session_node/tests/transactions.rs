@@ -113,8 +113,7 @@ fn changing_session_lock_wait_reaches_an_open_transaction() {
             .unwrap();
         let waits = cluster.lock_waits.lock().unwrap();
         assert!(!waits.is_empty());
-        assert!(waits.iter().all(|wait| *wait
-            == tidb_kv::transaction::LockWaitTime::Timeout(Duration::from_secs(seconds))));
+        assert!(waits.iter().all(|wait| *wait == i64::try_from(seconds * 1000).unwrap()));
     }
     session.node_conn().control_transaction("ROLLBACK").unwrap();
 }

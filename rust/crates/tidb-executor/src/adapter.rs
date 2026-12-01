@@ -355,14 +355,17 @@ pub trait PessimisticDmlSession {
     fn publish_lock_waiting(&self, waiting: bool);
     /// Go `handlePessimisticLockError` / `AddAssertEntranceForLockError`.
     fn record_lock_error(&mut self, code: u16);
-    /// Go `txn.LockKeys` of the statement's transaction (`shared`:
-    /// `LockKeysInShareMode`); `None` without one.
+    /// Go `sessiontxn.GetTxnManager(sctx).GetStmtForUpdateTS()` for the
+    /// statement's lock step, and the session's statement ctx values
+    /// `newLockCtx` reads; `None` without a transaction.
+    fn lock_ctx_inputs(&self) -> Option<(u64, tidb_kv::StatementKvContextCell)>;
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` of the statement's
+    /// transaction; `None` without one.
     fn lock_txn_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: tidb_kv::transaction::LockWaitTime,
-        shared: bool,
     ) -> Option<Result<tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome, String>>;
 
     /// Go `handlePessimisticDML`'s lock step for the statement that just
@@ -476,8 +479,12 @@ pub trait PessimisticDmlSession {
         let duplicate_hints = self.statement_buffer().table_info_cache();
         // Every error exit rolls the STATEMENT back -- Go's `StmtRollback`
         // runs on any statement error, transport failures included.
+        let Some((for_update_ts, kv_context)) = self.lock_ctx_inputs() else {
+            return Ok(PessimisticStep::Done);
+        };
+        let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
-        let lock_result = self.lock_txn_keys(keys, duplicate_hints, wait, shared);
+        let lock_result = self.lock_txn_keys(&mut lock_ctx, keys, duplicate_hints);
         self.publish_lock_waiting(false);
         let outcome = match lock_result {
             None => return Ok(PessimisticStep::Done),

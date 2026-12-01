@@ -4623,6 +4623,7 @@ fn point_lock(
         read_committed: selected.read_committed(),
         lock_state: selected.lock_state(),
         temporary_tables: std::sync::Arc::clone(ctx.txn_temporary_tables()),
+        kv_context: ctx.statement_kv_context(),
     })
 }
 

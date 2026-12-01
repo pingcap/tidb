@@ -2797,20 +2797,12 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             self.check(Some(start))?;
             self.inner.snapshot_first(start, upper_bound)
         }
-        fn lock_keys_for_read(
+        fn lock_keys(
             &mut self,
+            lock_ctx: &mut tidb_kv::LockCtx,
             keys: &[Key],
-            wait: tidb_kv::transaction::LockWaitTime,
-            only_if_exists: bool,
         ) -> Result<(), StorageError> {
-            self.inner.lock_keys_for_read(keys, wait, only_if_exists)
-        }
-        fn do_lock_keys(
-            &mut self,
-            keys: &[Key],
-            wait: tidb_kv::transaction::LockWaitTime,
-        ) -> Result<(), StorageError> {
-            self.inner.do_lock_keys(keys, wait)
+            self.inner.lock_keys(lock_ctx, keys)
         }
         fn snapshot_reader(&self) -> Option<Box<dyn TableStorage>> {
             self.inner.snapshot_reader().map(|inner| {

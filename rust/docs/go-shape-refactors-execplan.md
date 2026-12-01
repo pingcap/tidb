@@ -151,6 +151,27 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `TikvTxn::fetch_for_update_ts` and the snapshot's `advance_on_first_read`
   are gone; the snapshot's advice hook is `set_check_ts_in_write_stmt`
   (RC's `RCCheckTS` read only).
+- [x] R2b-5 step 1b(i) (2026-12-01): Go `newLockCtx`
+  (`executor/select.go:339`) is `tidb_executor::select_lock::new_lock_ctx`,
+  built by each lock site from the statement's for-update timestamp
+  (`GetStmtForUpdateTS`) and the session's statement kv context (kill
+  signal, lock expiry, lock wait start kept for retries, `max_execution_time`
+  deadline, resource group tagger, `OnDeadlock` -> deadlock history). Every
+  lock is Go's `txn.LockKeys(ctx, lockCtx, keys)`: `TableStorage` /
+  `ClusterSnapshot::lock_keys(lock_ctx, keys)` (point reads set
+  `InitReturnValues` / `LockOnlyIfExists`, `SelectLockExec`, foreign-key
+  checks, multi-statement prefetch) and `OpenClusterTransaction::lock_keys`
+  (the statement's lock step, shared keys under `InShareMode`), down to
+  `TikvTxn::lock_keys_in_statement`; internal callers build their own
+  `kv.NewLockCtx`. Gone: `lock_keys_for_read`, `do_lock_keys`,
+  `lock_staged_keys_*`, `TikvTxn::acquire*`, the driver-side deadlock record.
+  `tidb_kv::LockCtx` is Go's `kv.LockCtx`. Held: `InitCheckExistence` stays in
+  `TikvTxn` (it holds the statement's assertion level). Tests added: kill
+  during a lock wait (1317), deadlock history recorded, lock requests
+  tagged with the SQL digest. Not unistore-testable (mutants survive):
+  `InShareMode` (unistore has no shared locks; realtikv), `LockExpired`,
+  the wait start kept across retries; `Killed` is also reached through
+  `KVVars.Killed`, as in Go.
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710

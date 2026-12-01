@@ -102,7 +102,14 @@ impl ClusterServerSession<'_> {
             let mut all_keys = row_keys;
             all_keys.extend(idx_keys);
             let wait = tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout());
-            if let Err(error) = snapshot.do_lock_keys(&to_keys(&all_keys), wait) {
+            // Go `executor.LockKeys`: `newLockCtx`, then `doLockKeys`.
+            let kv_context = self.session.statement_kv_context_cell();
+            let locked = snapshot.stmt_for_update_ts().and_then(|for_update_ts| {
+                let mut lock_ctx =
+                    tidb_executor::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, false);
+                snapshot.lock_keys(&mut lock_ctx, &to_keys(&all_keys))
+            });
+            if let Err(error) = locked {
                 if matches!(&error, tidb_kv::storage::StorageError::Sql(error) if error.code == tidb_errno::errcode::ErrQueryInterrupted)
                 {
                     return Err(SqlQueryError::unknown(error.to_string()));

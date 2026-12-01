@@ -414,19 +414,17 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         self.first(Some(start), Some(upper_bound))
     }
 
-    /// Go `PointGetExecutor.lockKeyIfNeeded` / `BatchPointGetExec`'s
-    /// `LockKeys` with `InitReturnValues`: a pessimistic transaction's
-    /// locking point read locks its record keys DURING execution, before it
-    /// reads them, and the read is answered from the lock responses
-    /// (`TxnCtx.SetPessimisticLockCache`). A backend whose statement takes no
-    /// pessimistic locks (the in-process store, an optimistic transaction)
-    /// answers `Ok(())` and the read proceeds unlocked. `only_if_exists` is
-    /// read committed's `lockKeyIfExists` (`LockCtx.LockOnlyIfExists`).
-    fn lock_keys_for_read(
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` from the statement's executors
+    /// (`doLockKeys`, `lockCtx` from `newLockCtx`): `SelectLockExec`'s rows,
+    /// a foreign-key check's keys, and a locking point read's record keys
+    /// (`PointGetExecutor.lockKeyIfNeeded` / `BatchPointGetExec` with
+    /// `InitReturnValues`; read committed's `LockOnlyIfExists`), whose reads
+    /// then answer from the returned values. A backend whose statement takes
+    /// no pessimistic locks (the in-process store) answers `Ok(())`.
+    fn lock_keys(
         &mut self,
+        _lock_ctx: &mut crate::LockCtx,
         _keys: &[Key],
-        _wait: crate::transaction::LockWaitTime,
-        _only_if_exists: bool,
     ) -> Result<(), StorageError> {
         Ok(())
     }
@@ -436,18 +434,6 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// as `Op_Lock` mutations that conflict with a concurrent write. A
     /// backend with no transaction buffer answers `Ok(())`.
     fn lock_keys_optimistically(&mut self, _keys: &[Key]) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    /// Go `doLockKeys` from `SelectLockExec.Next`: locks the record keys of
-    /// the rows the statement's plan returned, at the transaction's
-    /// for-update timestamp, without asking for their values. A backend whose
-    /// statement takes no pessimistic locks answers `Ok(())`.
-    fn do_lock_keys(
-        &mut self,
-        _keys: &[Key],
-        _wait: crate::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
         Ok(())
     }
 

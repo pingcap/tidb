@@ -974,19 +974,20 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         self.session.record_pessimistic_lock_error(code);
     }
 
+    fn lock_ctx_inputs(&self) -> Option<(u64, tidb_kv::StatementKvContextCell)> {
+        // The provider's `GetStmtForUpdateTS` is its transaction's: the
+        // statement has run, so its for-update timestamp is resolved.
+        let transaction = self.txn.current()?;
+        Some((transaction.for_update_ts(), self.session.statement_kv_context_cell()))
+    }
+
     fn lock_txn_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: tidb_kv::transaction::LockWaitTime,
-        shared: bool,
     ) -> Option<Result<LockKeysOutcome, String>> {
-        let transaction = self.txn.current()?;
-        Some(if shared {
-            transaction.lock_staged_keys_in_share_mode(keys, wait)
-        } else {
-            transaction.lock_staged_keys_with_assertions(keys, duplicate_hints, wait)
-        })
+        Some(self.txn.current()?.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 }
 

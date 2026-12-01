@@ -1151,22 +1151,12 @@ impl ClusterSnapshot for SwappableSnapshot {
             .map_or((0, 0), |snapshot| snapshot.point_rpc_counts())
     }
 
-    fn lock_keys_for_read(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.snapshot()?
-            .lock_keys_for_read(keys, wait, only_if_exists)
-    }
-
-    fn do_lock_keys(
-        &self,
-        keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.snapshot()?.do_lock_keys(keys, wait)
+        self.snapshot()?.lock_keys(lock_ctx, keys)
     }
 
     fn prepare(&self) -> Result<(), StorageError> {
@@ -1246,21 +1236,12 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
         self.inner().point_rpc_counts()
     }
 
-    fn lock_keys_for_read(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.inner().lock_keys_for_read(keys, wait, only_if_exists)
-    }
-
-    fn do_lock_keys(
-        &self,
-        keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.inner().do_lock_keys(keys, wait)
+        self.inner().lock_keys(lock_ctx, keys)
     }
 
     fn prepare(&self) -> Result<(), StorageError> {
@@ -1348,21 +1329,12 @@ impl ClusterSnapshot for CacheTableSnapshot {
         self.snapshot.point_rpc_counts()
     }
 
-    fn lock_keys_for_read(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.snapshot.lock_keys_for_read(keys, wait, only_if_exists)
-    }
-
-    fn do_lock_keys(
-        &self,
-        keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.snapshot.do_lock_keys(keys, wait)
+        self.snapshot.lock_keys(lock_ctx, keys)
     }
 
     fn prepare(&self) -> Result<(), StorageError> {
@@ -1616,25 +1588,13 @@ impl TableStorage for ClusterTableStorage {
         true
     }
 
-    fn lock_keys_for_read(
+    fn lock_keys(
         &mut self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.snapshot
-            .lock_keys_for_read(keys, wait, only_if_exists)
-    }
-
-    fn do_lock_keys(
-        &mut self,
-        keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.check_usable()?;
-        self.snapshot
-            .do_lock_keys(keys, wait)
+        self.snapshot.lock_keys(lock_ctx, keys)
     }
 
     fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {

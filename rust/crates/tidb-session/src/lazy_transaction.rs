@@ -520,27 +520,13 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.lazy_snapshot(move |transaction| transaction.snapshot_at_for(read_ts, locking))
     }
 
-    fn lock_staged_keys_with_assertions(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
-        self.shared.with_open(|transaction| {
-            transaction.lock_staged_keys_with_assertions(
-                keys,
-                duplicate_hints,
-                wait,
-            )
-        })
-    }
-
-    fn lock_staged_keys_in_share_mode(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.shared.with_open(|transaction| transaction.lock_staged_keys_in_share_mode(keys, wait))
+        self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
@@ -640,15 +626,12 @@ impl ClusterSnapshot for LazySnapshot {
             .map_or((0, 0), |opened| opened.point_rpc_counts())
     }
 
-    fn lock_keys_for_read(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.state()
-            .open()?
-            .lock_keys_for_read(keys, wait, only_if_exists)
+        self.state().open()?.lock_keys(lock_ctx, keys)
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {

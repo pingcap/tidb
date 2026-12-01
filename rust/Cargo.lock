@@ -11464,7 +11464,6 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
- "tidb-deadlockhistory",
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",

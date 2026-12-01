@@ -31,7 +31,6 @@ tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-copr = { path = "../tidb-copr" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-codec = { path = "../tidb-codec" }
-tidb-deadlockhistory = { path = "../tidb-deadlockhistory" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-goruntime = { path = "../tidb-goruntime" }

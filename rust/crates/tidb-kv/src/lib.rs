@@ -78,6 +78,8 @@ mod version;
 /// driver's `ToTiDBErr`, or the error itself.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// Go `kv.LockCtx` (`type LockCtx = tikvstore.LockCtx`).
+pub use tikv_client::kv::LockContext as LockCtx;
 pub use assertion::AssertionOp;
 pub use batch_getter::{
     batch_get_to_get_options, with_return_commit_ts, BatchGetError, BatchGetOption,

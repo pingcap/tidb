@@ -23,7 +23,7 @@
 //! `BEGIN` under Go's default `tidb_txn_mode = 'pessimistic'` (and `BEGIN
 //! PESSIMISTIC` outright) opens [`SessionTransaction::begin_pessimistic`]:
 //! after each DML statement the session locks the statement's staged keys
-//! (`OpenClusterTransaction::lock_staged_keys`, Go `handlePessimisticDML`'s
+//! (`OpenClusterTransaction::lock_keys`, Go `handlePessimisticDML`'s
 //! lock step over `KeysNeedToLock`), a conflict rolls the STATEMENT back and
 //! re-executes it reading at the advanced `for_update_ts`
 //! ([`OpenClusterTransaction::snapshot_at`]), and `COMMIT` prewrites with
@@ -43,8 +43,8 @@
 //! a single-table UPDATE or DELETE comes after the last chunk's writes
 //! (`buildUpdate` / `buildDelete` plan the lock over the source). Here
 //! `SelectLockExec` takes the same step through
-//! [`ClusterSnapshot::do_lock_keys`]. A locking point plan (`PointGet.Lock`)
-//! locks in its own `Next` through `lock_keys_for_read`, before the read under
+//! [`ClusterSnapshot::lock_keys`]. A locking point plan (`PointGet.Lock`)
+//! locks in its own `Next` through the same call, before the read under
 //! repeatable read, with the rows' values. Either lock's failure is kept by the
 //! statement's snapshot ([`StatementLockFailure`]) and the statement owner acts
 //! on it as `handlePessimisticLockError` does: a conflict re-runs the statement
@@ -493,25 +493,16 @@ pub trait OpenClusterTransaction: Send {
         self.snapshot_at(read_ts)
     }
 
-    /// Go `tryLockKeys(e, keys, shared=true)`: shared pessimistic locks on
-    /// a foreign-key check's keys.
-    fn lock_staged_keys_in_share_mode(
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` of the statement's lock step
+    /// (`handlePessimisticDML`, with the lazy INSERT assertions Go carries
+    /// from `MemBuffer` into `KVTxn.LockKeys`; a foreign-key check's shared
+    /// keys under `lockCtx.InShareMode`), reporting the session layer's next
+    /// move.
+    fn lock_keys(
         &self,
-        _keys: Vec<Vec<u8>>,
-        _wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        Err("a shared pessimistic lock requires a TiKV transaction".to_owned())
-    }
-
-    /// Acquires pessimistic locks on one statement's written keys -- Go
-    /// `handlePessimisticDML`'s lock step, with the lazy INSERT assertions Go
-    /// carries from `MemBuffer` into `KVTxn.LockKeys` -- and reports the
-    /// session layer's next move.
-    fn lock_staged_keys_with_assertions(
-        &self,
+        _lock_ctx: &mut tidb_kv::LockCtx,
         _keys: Vec<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        _wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
         Err("only a pessimistic transaction locks statement keys".to_owned())
     }
@@ -1278,28 +1269,13 @@ where
         SessionTransaction::snapshot_at_for(self, read_ts, locking).map_err(|e| e.to_string())
     }
 
-    fn lock_staged_keys_with_assertions(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys_with_assertions(
-            self,
-            keys,
-            duplicate_hints,
-            false,
-            wait,
-        )
-        .map_err(|error| error.to_string())
-    }
-
-    fn lock_staged_keys_in_share_mode(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_kv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys_in_share_mode(self, keys, wait).map_err(|error| error.to_string())
+        SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints).map_err(|error| error.to_string())
     }
 
     fn finish_pessimistic_statement(&self, successful: bool) -> Result<(), String> {

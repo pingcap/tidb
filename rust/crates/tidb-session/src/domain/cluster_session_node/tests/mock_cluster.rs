@@ -87,7 +87,8 @@ pub(super) struct MockCluster {
     /// Explicit transactions opened specifically in pessimistic mode.
     pub(super) pessimistic_begun: AtomicUsize,
     /// Session wait settings observed at the lock boundary.
-    pub(super) lock_waits: Mutex<Vec<tidb_kv::transaction::LockWaitTime>>,
+    /// The `lockWaitTime` of every `LockCtx` a lock was asked with.
+    pub(super) lock_waits: Mutex<Vec<i64>>,
     /// One-shot failure for the next explicit transaction open. DDL subscriber
     /// tests use it after catalog publication to model a restricted-session
     /// statistics failure.
@@ -331,13 +332,13 @@ impl ClusterSnapshot for MockSnapshot {
     /// `SelectLockExec`'s lock inside execution: the same outcomes as the
     /// transaction's lock entry point, kept for the statement owner as the
     /// real snapshot keeps them.
-    fn do_lock_keys(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         _keys: &[Key],
-        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<(), StorageError> {
         use tidb_store_driver_txn::cluster_table_storage::StatementLockFailure;
-        self.cluster.lock_waits.lock().unwrap().push(wait);
+        self.cluster.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
         let failure = if let Some(failure) = self.cluster.fail_next_lock.lock().unwrap().take() {
             StatementLockFailure::Statement(
                 tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
@@ -740,13 +741,13 @@ impl OpenClusterTransaction for MockSessionTransaction {
         }))
     }
 
-    fn lock_staged_keys_with_assertions(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         _keys: Vec<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-        wait: tidb_kv::transaction::LockWaitTime,
     ) -> Result<LockKeysOutcome, String> {
-        self.cluster.lock_waits.lock().unwrap().push(wait);
+        self.cluster.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
         if !self.pessimistic {
             return Err("only a pessimistic transaction locks statement keys".to_owned());
         }

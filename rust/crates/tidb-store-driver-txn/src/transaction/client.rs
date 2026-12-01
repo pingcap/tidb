@@ -67,7 +67,6 @@ pub struct TikvTxn<S: PdClient> {
     for_update_ts: u64,
     fair_locking: bool,
     max_conflict_ts: u64,
-    lock_expired: Arc<std::sync::atomic::AtomicU32>,
     statement_stage: Option<tidb_kv::StagingHandle>,
     /// The statement values last installed on the client transaction.
     applied_kv_context: tidb_kv::StatementKvContext,
@@ -169,7 +168,6 @@ impl<S: PdClient> TikvTxn<S> {
             for_update_ts: start_ts,
             fair_locking: false,
             max_conflict_ts: 0,
-            lock_expired: Default::default(),
             statement_stage: None,
             applied_kv_context: Default::default(),
         };
@@ -926,10 +924,6 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn is_in_fair_locking_mode(&self) -> bool {
         self.fair_locking
     }
-    /// Whether the native heartbeat marked the transaction lock expired.
-    pub fn lock_expired(&self) -> bool {
-        self.lock_expired.load(std::sync::atomic::Ordering::Acquire) != 0
-    }
     /// Greatest conflict timestamp returned by fair locking.
     pub fn max_locked_with_conflict_ts(&self) -> u64 {
         self.max_conflict_ts
@@ -997,119 +991,31 @@ impl<S: PdClient> TikvTxn<S> {
         }
         Ok(())
     }
-    /// Forwards statement locking and absence checks to the native client.
-    pub fn acquire_locks(
+    /// Go `doLockKeys` -> `txn.LockKeys(ctx, lockCtx, keys)` for a statement
+    /// whose executor built `lock_ctx` (Go `newLockCtx`): the statement's
+    /// kv context applied, the lock under the statement stage, and the
+    /// values the locks returned (`lockCtx.Values`) for keys this statement
+    /// newly locked. `newLockCtx`'s `InitCheckExistence` is decided here,
+    /// where the statement's assertion level is held.
+    pub fn lock_keys_in_statement(
         &mut self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Vec<u8>],
-        wait: tidb_kv::transaction::LockWaitTime,
         call: &tidb_gocontext::Context,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
-        self.acquire(keys, wait, call, false, false, false)
-    }
-    /// Locks keys and returns values from the statement lock context.
-    pub fn acquire_locks_returning_values(
-        &mut self,
-        keys: &[Vec<u8>],
-        wait: tidb_kv::transaction::LockWaitTime,
-        call: &tidb_gocontext::Context,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
-        self.acquire(keys, wait, call, true, false, false)
-    }
-    /// Go `LockCtx.LockOnlyIfExists` with `InitReturnValues`: locks only the
-    /// keys that exist, returning every key's value (read committed's
-    /// `lockKeyIfExists`).
-    pub fn acquire_locks_returning_values_if_exist(
-        &mut self,
-        keys: &[Vec<u8>],
-        wait: tidb_kv::transaction::LockWaitTime,
-        call: &tidb_gocontext::Context,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
-        self.acquire(
-            keys,
-            wait,
-            call,
-            true,
-            true,
-            false,
-        )
-    }
-    /// Go `newLockCtx(..., inSharedMode=true)`: shared pessimistic locks,
-    /// which `handlePessimisticDML` takes on a foreign-key check's keys.
-    pub fn acquire_shared_locks(
-        &mut self,
-        keys: &[Vec<u8>],
-        wait: tidb_kv::transaction::LockWaitTime,
-        call: &tidb_gocontext::Context,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
-        self.acquire(keys, wait, call, false, false, true)
-    }
-    fn acquire(
-        &mut self,
-        keys: &[Vec<u8>],
-        wait: tidb_kv::transaction::LockWaitTime,
-        call: &tidb_gocontext::Context,
-        return_values: bool,
-        lock_only_if_exists: bool,
-        in_share_mode: bool,
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.calls.set(call);
         self.apply_statement_kv_context();
         self.start_statement();
-        let wait_ms = match wait {
-            tidb_kv::transaction::LockWaitTime::NoWait => -1,
-            tidb_kv::transaction::LockWaitTime::AlwaysWait => i64::MAX,
-            tidb_kv::transaction::LockWaitTime::Timeout(timeout) => {
-                i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)
-            }
-        };
-        // Go `StmtCtx.GetLockWaitStartTime`: one origin for every retry of this statement.
-        let wait_start = self.applied_kv_context.lock_wait_start.unwrap_or_else(std::time::SystemTime::now);
-        if let Some(cell) = self.snapshot.read_state().kv_context.clone() {
-            let mut current = cell.get();
-            current.lock_wait_start = Some(wait_start);
-            cell.publish(current);
+        if lock_ctx.for_update_ts > 0 && self.check_existence {
+            lock_ctx.init_check_existence(keys.len());
         }
-        let mut context = tikv_client::kv::LockContext::new(self.for_update_ts, wait_ms, wait_start);
-        context.max_execution_deadline = self.applied_kv_context.max_execution_deadline;
-        if let Some(lock_expired) = &self.applied_kv_context.lock_expired {
-            self.lock_expired = lock_expired.clone();
-        }
-        context.lock_expired = Some(self.lock_expired.clone());
-        // Go `executor.newLockCtx`: keep the session signal alive for keepAlive.
-        context.killed = self.applied_kv_context.killed.clone();
-        // Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`: the first
-        // mutation's key; no mutation answers no tag.
-        if let Some(tagger) = &self
-            .applied_kv_context
-            .pessimistic_lock_resource_group_tagger
-        {
-            let tagger = Arc::clone(tagger);
-            context.resource_group_tagger = Some(Arc::new(
-                move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
-                    request
-                        .mutations
-                        .first()
-                        .map_or_else(Vec::new, |mutation| tagger(&mutation.key))
-                },
-            ));
-        }
-        if return_values {
-            context.init_return_values(keys.len());
-        }
-        context.lock_only_if_exists = lock_only_if_exists;
-        context.in_share_mode = in_share_mode;
-        if self.for_update_ts > 0 && self.check_existence {
-            context.init_check_existence(keys.len());
-        }
-        let result = self.lock_keys(&mut context, keys);
-        self.max_conflict_ts = self
-            .max_conflict_ts
-            .max(context.max_locked_with_conflict_ts);
+        let result = self.lock_keys(lock_ctx, keys);
+        self.max_conflict_ts = self.max_conflict_ts.max(lock_ctx.max_locked_with_conflict_ts);
         result?;
         let mut values = std::collections::BTreeMap::new();
-        if return_values {
+        if lock_ctx.return_values {
             for key in keys {
-                if let Some(value) = context.returned_value(key) {
+                if let Some(value) = lock_ctx.returned_value(key) {
                     if !value.already_locked && value.locked_with_conflict_ts == 0 {
                         values.insert(key.clone(), value.exists.then(|| value.value.clone()));
                     }
@@ -1117,9 +1023,9 @@ impl<S: PdClient> TikvTxn<S> {
             }
         }
         Ok(tidb_kv::transaction::AcquiredLocks {
-            for_update_ts: self.for_update_ts,
+            for_update_ts: lock_ctx.for_update_ts,
             values,
-            lock_keys_detail: context.stats.take(),
+            lock_keys_detail: lock_ctx.stats.take(),
         })
     }
     /// Go `tikvTxn.LockKeys`: client-go's `LockKeys` under `lock_ctx`, its
@@ -1127,7 +1033,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// `generateWriteConflictForLockedWithConflict`.
     pub fn lock_keys(
         &mut self,
-        lock_ctx: &mut tikv_client::kv::LockContext,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Vec<u8>],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.run(|transaction| {
@@ -1154,7 +1060,7 @@ impl<S: PdClient> TikvTxn<S> {
 /// key whose conflict is the latest.
 fn generate_write_conflict_for_locked_with_conflict(
     start_ts: u64,
-    lock_ctx: &tikv_client::kv::LockContext,
+    lock_ctx: &tidb_kv::LockCtx,
     keys: &[Vec<u8>],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let max = lock_ctx.max_locked_with_conflict_ts;

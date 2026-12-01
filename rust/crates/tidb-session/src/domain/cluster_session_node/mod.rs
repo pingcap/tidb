@@ -870,7 +870,7 @@ impl<'s> ClusterServerSession<'s> {
     /// implicit transaction. A pessimistic statement's locking point reads
     /// lock inside execution with returned row values (Go
     /// `PointGetExecutor.getAndLock`, `InitReturnValues` /
-    /// `SetPessimisticLockCache`), through `TableStorage::lock_keys_for_read`.
+    /// `SetPessimisticLockCache`), through `TableStorage::lock_keys`.
     pub fn with_prelocked_statement<T>(
         &mut self,
         shape: StatementReadShape,
@@ -945,7 +945,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go's pessimistic point write folds its row read INTO its lock inside
         // execution (`PointGetExecutor.getAndLock`,
         // `pkg/executor/point_get.go:612-624`): the executor locks the keys its
-        // plan names through `TableStorage::lock_keys_for_read`, so nothing is
+        // plan names through `TableStorage::lock_keys`, so nothing is
         // classified or locked here before the statement compiles.
         let shape = self.autocommit_dml_shape(stmt).unwrap_or(StatementReadShape::Unknown);
         // Go `executorBuilder.getSnapshotTS`: an INSERT / UPDATE / DELETE,

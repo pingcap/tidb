@@ -2620,6 +2620,56 @@ fn a_pessimistic_batch_point_write_folds_its_read_into_one_lock() {
     }
 }
 
+/// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`: every pessimistic lock
+/// request is tagged with the statement's SQL digest -- the statement's lock
+/// step (`handlePessimisticDML`) and a locking point read inside `Next`
+/// (`lockKeyIfNeeded`) alike.
+#[test]
+fn pessimistic_lock_requests_carry_the_statement_sql_digest() {
+    use prost::Message as _;
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1321)).expect("session opens");
+    rows(&mut session, "CREATE TABLE test.locktag (id int primary key, v int)");
+    rows(&mut session, "INSERT INTO test.locktag VALUES (1, 10), (2, 20)");
+    let table_id: i64 = displayed(rows(
+        &mut session,
+        "SELECT TIDB_TABLE_ID FROM information_schema.tables \
+         WHERE table_schema = 'test' AND table_name = 'locktag'",
+    ))[0][0]
+        .parse()
+        .expect("table id");
+    fn is_row_of(table_id: i64, key: &[u8]) -> bool {
+        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key)).is_ok_and(|(table, _)| table == table_id)
+    }
+    let tags: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let recorded = Arc::clone(&tags);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        use tikv_client::proto::kvrpcpb;
+        if let Some(lock) = request.as_any().downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+            if lock.mutations.iter().any(|m| is_row_of(table_id, &m.key)) {
+                let tag = lock.context.as_ref().map(|context| context.resource_group_tag.clone()).unwrap_or_default();
+                recorded.lock().unwrap().push(tag);
+            }
+        }
+    })));
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    for sql in [
+        "UPDATE test.locktag SET v = v + 1 WHERE v = 20",
+        "SELECT * FROM test.locktag WHERE id = 1 FOR UPDATE",
+    ] {
+        rows(&mut session, sql);
+        let sent = std::mem::take(&mut *tags.lock().unwrap());
+        assert!(!sent.is_empty(), "{sql}: no lock request");
+        let digest = tidb_parser::normalize_digest(sql).1;
+        for tag in sent {
+            let decoded = tidb_proto::ResourceGroupTag::decode(tag.as_slice()).expect("a resource group tag");
+            assert_eq!(decoded.sql_digest.as_deref(), Some(digest.as_bytes()), "{sql}");
+        }
+    }
+    stack.rpc.set_send_hook(None);
+    session.node_conn().control_transaction("ROLLBACK").expect("rollback");
+}
+
 /// Go SelectLockExec locks the rows the range produces, including a LIMIT
 /// winner. A contender must replay the range after that winner is deleted.
 #[test]
@@ -5622,7 +5672,9 @@ fn test_unchanged_replace_locks_the_physical_row() {
 
 /// Go `autoCommitAfterStmt`'s `shouldRollbackTxnOnError`: a deadlock in a
 /// pessimistic transaction rolls the whole transaction back, so the victim's
-/// earlier write and lock go and the other transaction proceeds.
+/// earlier write and lock go and the other transaction proceeds. The lock's
+/// `newLockCtx.OnDeadlock` records it in the deadlock history
+/// (`INFORMATION_SCHEMA.DEADLOCKS`).
 #[test]
 fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
     let (stack, _users) = cop_backed_stack();
@@ -5630,6 +5682,9 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
     let mut victim = factory.open_session(session_context(1301)).expect("session opens");
     rows(&mut victim, "CREATE TABLE test.deadlock_rb (id INT PRIMARY KEY, v INT)");
     rows(&mut victim, "INSERT INTO test.deadlock_rb VALUES (1, 0), (2, 0)");
+    // Go server start: `GlobalDeadlockHistory.Resize(DeadlockHistoryCapacity)`.
+    tidb_deadlockhistory::recording::configure_deadlock_history(10, false);
+    tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.clear();
     let survivor_result = std::thread::scope(|scope| {
         let mut survivor = factory.open_session(session_context(1302)).expect("session opens");
         survivor.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
@@ -5650,6 +5705,9 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
             .expect_err("the cycle is a deadlock");
         assert_eq!(error.code, 1213, "{error:?}");
         assert!(!victim.in_transaction(), "the deadlock rolled the transaction back");
+        let history = tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.get_all();
+        assert_eq!(history.len(), 1, "the deadlock is recorded once");
+        assert!(!history[0].is_retryable && !history[0].wait_chain.is_empty(), "{:?}", history[0].wait_chain.len());
         survivor.join().unwrap()
     });
     survivor_result.0.expect("the survivor's update proceeds once the victim rolled back");

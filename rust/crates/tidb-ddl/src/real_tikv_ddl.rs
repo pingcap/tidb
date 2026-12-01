@@ -1269,8 +1269,14 @@ where
             ddl_transaction_options(),
         )?;
         let buffer = MutationBuffer::new();
+        // Go `genGIDAndCallWithRetry`'s `kv.NewLockCtx`.
+        let mut lock_ctx = tidb_kv::LockCtx::new(
+            transaction.for_update_ts(),
+            tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
+            std::time::SystemTime::now(),
+        );
         let lock_outcome =
-            match transaction.lock_keys(vec![tidb_meta::key::next_global_id_kv_key()]) {
+            match transaction.lock_keys(&mut lock_ctx, vec![tidb_meta::key::next_global_id_kv_key()], Default::default()) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     let _ = transaction.rollback();

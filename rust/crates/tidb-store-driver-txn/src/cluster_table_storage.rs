@@ -63,12 +63,12 @@ use std::time::{Duration, Instant};
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
-use tidb_kv::transaction::{BufferMutation, LockWaitTime, SchemaLease, SchemaLeaseChecker};
+use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker};
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
 use tidb_store_driver_error::pessimistic_lock_error::{
-    go_error_to_sql_error, lock_error_action, lock_error_deadlock, lock_error_to_sql_error,
+    go_error_to_sql_error, lock_error_action, lock_error_to_sql_error,
     write_conflict_sql_error, LockErrorAction, LockSqlError,
 };
 
@@ -189,12 +189,9 @@ pub fn stage_mutations(
 fn acquire_statement_locks<S: StoreClient>(
     transaction: &mut TikvTxn<S>,
     lock_values: &mut PessimisticLockCache,
+    lock_ctx: &mut tidb_kv::LockCtx,
     keys: &[Vec<u8>],
     duplicate_hints: &TableInfoCache,
-    return_values: bool,
-    lock_only_if_exists: bool,
-    in_share_mode: bool,
-    wait: LockWaitTime,
     call: &tidb_gocontext::Context,
 ) -> LockKeysOutcome {
     // KVTxn owns held-key filtering, existence checks, rollback of partial
@@ -203,15 +200,7 @@ fn acquire_statement_locks<S: StoreClient>(
     // Go `tikvTxn.extractKeyExistsErr` names a duplicate from the tables the
     // executors cached (`CacheTableInfo`).
     transaction.set_idx_name_cache(duplicate_hints.clone());
-    let result = if in_share_mode {
-        transaction.acquire_shared_locks(keys, wait, call)
-    } else if lock_only_if_exists {
-        transaction.acquire_locks_returning_values_if_exist(keys, wait, call)
-    } else if return_values {
-        transaction.acquire_locks_returning_values(keys, wait, call)
-    } else {
-        transaction.acquire_locks(keys, wait, call)
-    };
+    let result = transaction.lock_keys_in_statement(lock_ctx, keys, call);
     match result {
         Ok(acquired) => {
             if let Some(detail) = &acquired.lock_keys_detail {
@@ -224,9 +213,6 @@ fn acquire_statement_locks<S: StoreClient>(
         }
         Err(error) => {
             let error: &(dyn std::error::Error + 'static) = error.as_ref();
-            if let Some(deadlock) = lock_error_deadlock(error) {
-                tidb_deadlockhistory::recording::record_deadlock(deadlock);
-            }
             // Go `handlePessimisticLockError`: a write conflict or a
             // retryable deadlock retries the statement; `ErrKeyExists` and the
             // lock-wait errors fail it only (StmtRollback).
@@ -710,7 +696,7 @@ impl<S: StoreClient> SessionTransactionState<S> {
 
 /// Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`: the
 /// session's fair-locking switch reaches the transaction as a locking
-/// statement starts; `acquire_locks` applies Go's single-key `ForceLock` rule
+/// statement starts; the lock applies Go's single-key `ForceLock` rule
 /// per statement.
 fn arm_fair_locking<S: StoreClient>(state: &mut SessionTransactionState<S>, fair_locking: bool) {
     if let SessionTransactionState::Pessimistic { transaction, .. } = state {
@@ -728,12 +714,9 @@ fn lock_pessimistic<S: StoreClient>(
     state: &mut SessionTransactionState<S>,
     fair_locking: bool,
     timeout: Duration,
+    lock_ctx: &mut tidb_kv::LockCtx,
     keys: &[Vec<u8>],
     duplicate_hints: &TableInfoCache,
-    return_values: bool,
-    only_if_exists: bool,
-    in_share_mode: bool,
-    wait: LockWaitTime,
 ) -> Option<LockKeysOutcome> {
     arm_fair_locking(state, fair_locking);
     let SessionTransactionState::Pessimistic {
@@ -746,17 +729,7 @@ fn lock_pessimistic<S: StoreClient>(
     };
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
     let lock_started = Instant::now();
-    let outcome = acquire_statement_locks(
-        transaction,
-        lock_values,
-        keys,
-        duplicate_hints,
-        return_values,
-        only_if_exists,
-        in_share_mode,
-        wait,
-        &call,
-    );
+    let outcome = acquire_statement_locks(transaction, lock_values, lock_ctx, keys, duplicate_hints, &call);
     if matches!(outcome, LockKeysOutcome::TransactionError(_)) {
         let _ = finish_session_transaction(state);
     } else {
@@ -1140,47 +1113,16 @@ impl<S: StoreClient> SessionTransaction<S> {
         }
     }
 
-    /// Acquires pessimistic locks on one statement's written keys at the
-    /// transaction's current `for_update_ts` -- Go `handlePessimisticDML`'s
-    /// lock step. The outcome tells the session layer whether the statement
-    /// stands, must be re-executed at an advanced timestamp, or failed.
-    pub fn lock_keys(&self, keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_with_assertions(
-            keys,
-            TableInfoCache::default(),
-            false,
-            LockWaitTime::default(),
-        )
-    }
-
-    /// Acquires statement locks with the lazy INSERT assertions selected by
-    /// Go's `getPessimisticLazyCheckMode`.
-    pub fn lock_keys_with_assertions(
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` of a pessimistic transaction:
+    /// the statement's lock step (`handlePessimisticDML`, `lockCtx` from
+    /// `newLockCtx`, with the lazy INSERT assertions the MemDB carries) and
+    /// the internal callers that build their own `kv.NewLockCtx`. The
+    /// outcome is the session layer's next move.
+    pub fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
         duplicate_hints: TableInfoCache,
-        return_values: bool,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_in_mode(keys, duplicate_hints, return_values, false, wait)
-    }
-
-    /// Go `tryLockKeys(e, keys, shared=true)`: shared pessimistic locks.
-    pub fn lock_keys_in_share_mode(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_in_mode(keys, TableInfoCache::default(), false, true, wait)
-    }
-
-    fn lock_keys_in_mode(
-        &self,
-        keys: Vec<Vec<u8>>,
-        duplicate_hints: TableInfoCache,
-        return_values: bool,
-        in_share_mode: bool,
-        wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
         let mut state = self
             .state
@@ -1190,12 +1132,9 @@ impl<S: StoreClient> SessionTransaction<S> {
             &mut state,
             self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
+            lock_ctx,
             &keys,
             &duplicate_hints,
-            return_values,
-            false,
-            in_share_mode,
-            wait,
         );
         match (outcome, &*state) {
             (Some(outcome), _) => Ok(outcome),
@@ -1937,48 +1876,19 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         self.statement_read_ts().unwrap_or(0)
     }
 
-    /// Go `PointGetExecutor.lockKeyIfNeeded` / `BatchPointGetExec`'s
-    /// `LockKeys` with `InitReturnValues`: lock the record keys at the
-    /// transaction's for-update timestamp and cache the rows the locks
-    /// return, which this statement's reads of those keys then answer from.
-    /// The outcome Go's `handlePessimisticLockError` acts on is kept for the
-    /// statement owner (see [`StatementLockFailure`]).
-    fn lock_keys_for_read(
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` from the statement's executors:
+    /// a locking point read's (`InitReturnValues`) answers its reads from
+    /// the values the locks return. The outcome Go's
+    /// `handlePessimisticLockError` acts on is kept for the statement owner
+    /// (see [`StatementLockFailure`]).
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
         if keys.is_empty() {
             return Ok(());
         }
-        // Go `newLockCtx` -> `GetStmtForUpdateTS`: the lock resolves the
-        // statement's for-update timestamp as a read does.
-        self.statement_read_ts()?;
-        self.lock_in_statement(keys, wait, true, only_if_exists)
-    }
-
-    /// Go `doLockKeys` from `SelectLockExec.Next`: the keys of the rows the
-    /// plan returned lock at the transaction's for-update timestamp, without
-    /// returned values. The statement has read already, so its for-update
-    /// timestamp stands.
-    fn do_lock_keys(&self, keys: &[Key], wait: LockWaitTime) -> Result<(), StorageError> {
-        self.statement_read_ts()?;
-        self.lock_in_statement(keys, wait, false, false)
-    }
-}
-
-impl<S: StoreClient> SessionSnapshot<S> {
-    /// The lock both of the above take: the outcome Go's
-    /// `handlePessimisticLockError` acts on is kept for the statement owner
-    /// (see [`StatementLockFailure`]).
-    fn lock_in_statement(
-        &self,
-        keys: &[Key],
-        wait: LockWaitTime,
-        return_values: bool,
-        only_if_exists: bool,
-    ) -> Result<(), StorageError> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let mut state = self
             .state
@@ -1992,14 +1902,14 @@ impl<S: StoreClient> SessionSnapshot<S> {
             // values, so this statement keeps reading its snapshot.
             let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
             return transaction
-                .acquire_locks(&keys, wait, &call)
+                .lock_keys_in_statement(lock_ctx, &keys, &call)
                 .map(|_| ())
                 .map_err(|failure| StorageError::Backend(format!("{failure:?}")));
         }
         if !matches!(&*state, SessionTransactionState::Pessimistic { .. }) {
             return Ok(());
         }
-        if return_values {
+        if lock_ctx.return_values {
             // Go `PointGetExecutor.get`: a locking read answers from the lock
             // cache (`e.lock`), whichever statement shape opened this handle.
             self.locking.store(true, std::sync::atomic::Ordering::Release);
@@ -2015,12 +1925,9 @@ impl<S: StoreClient> SessionSnapshot<S> {
             &mut state,
             self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
+            lock_ctx,
             &keys,
             &hints,
-            return_values,
-            only_if_exists,
-            false,
-            wait,
         )
         .expect("checked pessimistic above");
         drop(state);

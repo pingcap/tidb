@@ -349,6 +349,36 @@ fn dml_max_execution_time_bounds_a_lock_wait() {
     holder.run("rollback").unwrap();
 }
 
+/// Go `newLockCtx`'s `lockCtx.Killed = &SQLKiller.Signal`: `KILL QUERY`
+/// (the connection's `cancel_with`) interrupts a statement waiting on a
+/// pessimistic lock (1317) instead of leaving it to wait out
+/// `innodb_lock_wait_timeout`.
+#[test]
+fn kill_query_interrupts_a_pessimistic_lock_wait() {
+    let mut holder = Session::new();
+    holder.run("create table locked (id int primary key, v int)").unwrap();
+    holder.run("insert into locked values (1, 1)").unwrap();
+    let domain = crate::domain::mock_store::domain_of(&holder).expect("a mock store session");
+    let mut waiter = domain.new_session().expect("a second session");
+    waiter.run("use test").unwrap();
+    holder.run("begin pessimistic").unwrap();
+    holder.run("select * from locked where id = 1 for update").unwrap();
+    waiter.run("set innodb_lock_wait_timeout = 10").unwrap();
+    waiter.run("begin pessimistic").unwrap();
+    let cancellation = waiter.begin_query_cancellation();
+    let started = Instant::now();
+    let error = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| waiter.run("update locked set v = 2 where id = 1").unwrap_err().to_mysql_error());
+        std::thread::sleep(Duration::from_millis(500));
+        cancellation.cancel_with(KillSignal::QueryInterrupted);
+        waiting.join().unwrap()
+    });
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(error.code, 1317, "{}", error.message);
+    waiter.run("rollback").unwrap();
+    holder.run("rollback").unwrap();
+}
+
 /// Go `TestNonTransactionalDmlIgnoreMaxExecutionTime` (with b82bed1eca2's
 /// rows): a non-transactional DML and its split statements run without
 /// either timeout; the next ordinary DML has its DML budget again.

@@ -74,6 +74,8 @@ pub(crate) struct PointLock {
     pub(crate) lock_state: Option<tidb_sessionctx::select_lock::LockStateObserver>,
     /// Go `TxnCtx.TemporaryTables`, whose keys `doLockKeys` skips.
     pub(crate) temporary_tables: tidb_tblctx::temporary_table::TemporaryTables,
+    /// The session's statement ctx values `newLockCtx` reads.
+    pub(crate) kv_context: Option<tidb_kv::StatementKvContextCell>,
 }
 
 impl PointLock {
@@ -93,8 +95,17 @@ impl PointLock {
         if let Some(state) = &self.lock_state {
             state.set(true);
         }
+        // Go `lockKeyBase`: `newLockCtx`, `InitReturnValues`, read
+        // committed's `LockOnlyIfExists`, then `doLockKeys`.
         let locked = store
-            .lock_keys_for_read(keys, self.wait, only_if_exists)
+            .stmt_for_update_ts()
+            .and_then(|for_update_ts| {
+                let mut lock_ctx =
+                    crate::select_lock::new_lock_ctx(for_update_ts, self.kv_context.as_ref(), self.wait, false);
+                lock_ctx.init_return_values(keys.len());
+                lock_ctx.lock_only_if_exists = only_if_exists;
+                store.lock_keys(&mut lock_ctx, keys)
+            })
             .map_err(tidb_table::tables::KvTableError::from);
         if let Some(state) = &self.lock_state {
             state.set(false);
