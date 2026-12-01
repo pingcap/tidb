@@ -466,7 +466,10 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   plan-cache lookup (Go `ExecuteStmt`'s one `OnStmtStart`), and the
   adapter's later event finds it started (it no longer starts a statement
   twice); `TestRcTSOCmdCountForPrepareExecuteNormal` passes (398).
-  Open (f): a prepared UPDATE whose WHERE holds a scalar subquery fails
+  Done (f) (2026-12-01): a cacheable prepared DML is looked up inside the
+  statement lifecycle, as a SELECT is, so a miss's subquery reads the bound
+  snapshot; all four `TestRcTSOCmdCount*` pass with Go's counts.
+  Was open (f): a prepared UPDATE whose WHERE holds a scalar subquery failed
   with "no statement snapshot is bound": its plan-cache miss evaluates the
   subquery (Go `EvalSubqueryFirstRow` during `Optimize`, reading through
   the provider) before the DML lifecycle binds the statement snapshot;

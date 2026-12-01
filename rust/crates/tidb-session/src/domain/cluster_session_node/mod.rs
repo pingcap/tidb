@@ -2242,23 +2242,12 @@ impl<'s> ClusterServerSession<'s> {
             statement.select_plan()
         };
         let fast_select = select_candidate.is_some();
-        let cached_dml = cache_allowed
-            .then(|| statement.dml_plan())
-            .flatten()
-            .and_then(|plan| {
-                self.session
-                    .get_plan_from_plan_cache(
-                        &plan,
-                        &params,
-                        effective.expect("cacheable prepared DML retains a statement"),
-                        binding_sql.as_deref(),
-                    )
-                    .unwrap_or_else(|failure| {
-                        generate_new_plan_error = Some(failure);
-                        None
-                    })
-            });
-        let direct_dml = cached_dml.is_some();
+        // A cacheable prepared DML is looked up inside the statement
+        // lifecycle below, as a SELECT is: a miss's `Optimize` evaluates an
+        // uncorrelated subquery against the statement's snapshot (Go reads
+        // it through the provider `ExecuteStmt` started before `Compile`).
+        let dml_candidate = cache_allowed.then(|| statement.dml_plan()).flatten();
+        let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
         let bound_template = if direct && !fast_select {
             None
@@ -2409,19 +2398,28 @@ impl<'s> ClusterServerSession<'s> {
                     )
                     .map_err(map_error);
             }
-            if direct_dml {
-                let cached = cached_dml
+            if let Some(plan) = &dml_candidate {
+                let template = effective.expect("cacheable prepared DML retains a statement");
+                let prepared = prepared_ast
                     .as_ref()
-                    .expect("direct prepared DML carries its bound statement");
-                let output = session
-                    .execute_cached_prepared_dml_for(
-                        cached,
-                        prepared_ast
-                            .as_ref()
-                            .expect("direct prepared DML has its retained definition"),
-                    )
-                    .map_err(map_error)?;
-                return Ok(output);
+                    .expect("direct prepared DML has its retained definition");
+                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
+                    Ok(Some(cached)) => {
+                        return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
+                    }
+                    // Go `generateNewPlan`'s error is the statement's.
+                    Err(failure) => {
+                        return session
+                            .run_failed_generate_new_plan_for(template, &params, failure, prepared)
+                            .map_err(map_error);
+                    }
+                    // Not cacheable here: the statement compiles as a bound one.
+                    Ok(None) => {
+                        let bound = tidb_executor::bind_statement(template.clone(), &params)
+                            .map_err(|error| map_error(error.into()))?;
+                        return session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error);
+                    }
+                }
             }
             if let Some(bound) = bound_template.as_ref().cloned() {
                 session

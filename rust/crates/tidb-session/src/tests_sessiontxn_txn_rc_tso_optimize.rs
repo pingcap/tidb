@@ -282,10 +282,6 @@ fn test_rc_tso_cmd_count_for_prepare_execute_normal() {
 
 /// Go `TestRcTSOCmdCountForPrepareExecuteExtra`.
 #[test]
-#[ignore = "ExecPlan R5-1 (f): a prepared UPDATE whose WHERE holds a scalar \
-            subquery fails ('no statement snapshot is bound') -- its plan-cache \
-            miss evaluates the subquery before the DML lifecycle binds the \
-            statement's snapshot"]
 fn test_rc_tso_cmd_count_for_prepare_execute_extra() {
     let _request = tidb_failpoint::enable_for_test(REQUEST_TSO_FROM_PD, "return");
     let _constant = tidb_failpoint::enable_for_test(TSO_USE_CONSTANT_FUTURE, "return");
