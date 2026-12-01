@@ -609,9 +609,15 @@ func (b *builtinInetAtonSig) evalInt(ctx EvalContext, row chunk.Row) (int64, boo
 	if err != nil || isNull {
 		return 0, true, err
 	}
+	// MySQL returns NULL with a warning for invalid input.
+	invalid := func() (int64, bool, error) {
+		tc := typeCtx(ctx)
+		tc.AppendWarning(errWrongValueForType.FastGenByArgs("string", val, "inet_aton"))
+		return 0, true, nil
+	}
 	// ip address should not end with '.'.
 	if len(val) == 0 || val[len(val)-1] == '.' {
-		return 0, false, errWrongValueForType.GenWithStackByArgs("string", val, "inet_aton")
+		return invalid()
 	}
 
 	var (
@@ -623,17 +629,17 @@ func (b *builtinInetAtonSig) evalInt(ctx EvalContext, row chunk.Row) (int64, boo
 			digit := uint64(c - '0')
 			byteResult = byteResult*10 + digit
 			if byteResult > 255 {
-				return 0, false, errWrongValueForType.GenWithStackByArgs("string", val, "inet_aton")
+				return invalid()
 			}
 		} else if c == '.' {
 			dotCount++
 			if dotCount > 3 {
-				return 0, false, errWrongValueForType.GenWithStackByArgs("string", val, "inet_aton")
+				return invalid()
 			}
 			result = (result << 8) + byteResult
 			byteResult = 0
 		} else {
-			return 0, false, errWrongValueForType.GenWithStackByArgs("string", val, "inet_aton")
+			return invalid()
 		}
 	}
 	// 127 		-> 0.0.0.127

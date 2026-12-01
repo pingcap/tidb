@@ -182,3 +182,20 @@ func TestIssue58875(t *testing.T) {
 		}
 	}
 }
+
+func TestInetAtonInvalidInTemporaryTableFilter(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	// Temporary table filters are evaluated row by row, regular table filters
+	// are vectorized. Both must give NULL with a warning for invalid input.
+	for _, tbl := range []string{"create temporary table tmp (c varchar(20))", "create table tmp (c varchar(20))"} {
+		tk.MustExec("drop table if exists tmp")
+		tk.MustExec(tbl)
+		tk.MustExec("insert into tmp values ('11746988')")
+		tk.MustQuery("select c from tmp where inet_aton(c) is null").Check(testkit.Rows("11746988"))
+		tk.MustQuery("show warnings").CheckContain("1411")
+		tk.MustQuery("select c from tmp where inet_aton(c) >> 1").Check(testkit.Rows())
+		tk.MustQuery("select inet_aton(c) from tmp").Check(testkit.Rows("<nil>"))
+	}
+}
