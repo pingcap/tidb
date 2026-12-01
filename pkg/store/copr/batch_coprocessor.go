@@ -653,6 +653,9 @@ func buildBatchCopTasksConsistentHash(
 		}
 		storesBefFilter := len(storesStr)
 		storesStr = filterAliveStoresStr(ctx, storesStr, ttl, kvStore)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		logutil.BgLogger().Info("topo filter alive", zap.Strings("topo", storesStr))
 		if len(storesStr) == 0 {
 			errMsg := "Cannot find proper topo to dispatch MPPTask: "
@@ -666,7 +669,11 @@ func buildBatchCopTasksConsistentHash(
 			if intest.InTest && retryNum > 3 {
 				return nil, retErr
 			}
+			failpoint.InjectCall("beforeFetchTopoBackoff")
 			err := fetchTopoBo.Backoff(tikv.BoTiFlashRPC(), retErr)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if err != nil {
 				return nil, retErr
 			}

@@ -17,11 +17,19 @@ package copr
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/mpp"
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/store/driver/backoff"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/tiflashcompute"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -156,6 +164,7 @@ func testFlow(ctx context.Context, probetestest ProbeTest, test *testing.T, flow
 
 func TestMPPFailedStoreProbe(t *testing.T) {
 	t.Run("filter_alive_stores_cancellation", testFilterAliveStoresCancellation)
+	t.Run("build_tasks_cancellation", testBuildMPPTasksCancellation)
 
 	ctx := context.Background()
 
@@ -178,6 +187,53 @@ func TestMPPFailedStoreProbe(t *testing.T) {
 	testFlow(ctx, probetestest, t, testFlowFinallyRecover)
 	testFlowFinallyDesert := []string{Error, Normal, Normal, Error, Error}
 	testFlow(ctx, probetestest, t, testFlowFinallyDesert)
+}
+
+func testBuildMPPTasksCancellation(t *testing.T) {
+	for _, mode := range []string{"cancel_during_probe", "cancel_with_alive_store", "expired_deadline", "cancel_during_backoff"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			if mode == "expired_deadline" {
+				cancel()
+				ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			}
+			defer cancel()
+
+			require.NoError(t, tiflashcompute.InitGlobalTopoFetcher(config.TestASStr, "unused", "test", false))
+			t.Cleanup(func() {
+				require.Error(t, tiflashcompute.InitGlobalTopoFetcher(config.InvalidASStr, "unused", "test", false))
+			})
+			client := &mockDetectClient{}
+			if mode == "cancel_during_probe" || mode == "cancel_with_alive_store" {
+				addr := t.Name()
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprint(w, addr)
+				}))
+				defer server.Close()
+				require.NoError(t, tiflashcompute.InitGlobalTopoFetcher(config.MockASStr,
+					strings.TrimPrefix(server.URL, "http://"), "test", false))
+				t.Cleanup(func() { GlobalMPPFailedStoreProber.failedMPPStores.Delete(addr) })
+				client.probeErr = func(probeCtx context.Context) error {
+					cancel()
+					if mode == "cancel_with_alive_store" {
+						return nil
+					}
+					return probeCtx.Err()
+				}
+			}
+			if mode == "cancel_during_backoff" {
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/store/copr/beforeFetchTopoBackoff", cancel)
+			}
+
+			store := &tikv.KVStore{}
+			store.SetTiKVClient(client)
+			bo := backoff.NewBackoffer(ctx, 1000)
+			_, err := buildBatchCopTasksConsistentHash(ctx, bo, &kvStore{store: store}, nil,
+				kv.TiFlash, 0, tiflashcompute.DispatchPolicyConsistentHash)
+			require.Error(t, ctx.Err(), "cancellation must happen in the selected phase")
+			require.ErrorIs(t, err, ctx.Err())
+		})
+	}
 }
 
 func testFilterAliveStoresCancellation(t *testing.T) {

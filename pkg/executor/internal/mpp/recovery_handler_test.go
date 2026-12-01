@@ -16,11 +16,22 @@ package mpp
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/util/memory"
+	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/ranger"
+	"github.com/pingcap/tidb/pkg/util/tiflash"
+	"github.com/pingcap/tidb/pkg/util/tiflashcompute"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,6 +52,24 @@ func (*testRecoveryHandler) chooseHandlerImpl(error) bool { return true }
 
 func (h *testRecoveryHandler) doRecovery(ctx context.Context, info *RecoveryInfo) error {
 	return h.recover(ctx, info)
+}
+
+type recoveryTopologyContext struct {
+	*mock.Context
+	client kv.MPPClient
+}
+
+func (c *recoveryTopologyContext) GetMPPClient() kv.MPPClient { return c.client }
+
+type recoveryTopologyClient struct {
+	kv.MPPClient
+	fetcher tiflashcompute.TopoFetcher
+}
+
+func (c *recoveryTopologyClient) ConstructMPPTasks(ctx context.Context, _ *kv.MPPBuildTasksRequest, _ time.Duration,
+	_ tiflashcompute.DispatchPolicy, _ tiflash.ReplicaRead, _ func(error)) ([]kv.MPPTaskMeta, error) {
+	_, err := c.fetcher.FetchAndGetTopo(ctx)
+	return nil, err
 }
 
 func TestMPPRecoveryCancellation(t *testing.T) {
@@ -83,4 +112,90 @@ func TestMPPRecoveryCancellation(t *testing.T) {
 			require.Equal(t, uint32(1), retryer.mppErrRecovery.RecoveryCnt())
 		})
 	}
+
+	t.Run("cancel_topology_fetch_after_recovery", func(t *testing.T) {
+		originalCtx, cancelOriginal := context.WithCancel(context.Background())
+		nextCtx, cancelNext := context.WithCancel(originalCtx)
+		client := &recoveryTopologyClient{}
+		sctx := &recoveryTopologyContext{Context: mock.NewContext(), client: client}
+		scan := physicalop.PhysicalTableScan{
+			Table:  &model.TableInfo{ID: 1},
+			Ranges: ranger.FullIntRange(false),
+		}.Init(sctx.GetPlanCtx(), 0)
+		scan.SetSchema(expression.NewSchema())
+		sender := physicalop.PhysicalExchangeSender{}.Init(sctx.GetPlanCtx(), nil)
+		sender.SetChildren(scan)
+
+		mppErr := errors.New("Memory limit exceeded")
+		originalCoord := &localMppCoordinator{
+			respChan: make(chan *mppResponse, 1),
+			finishCh: make(chan struct{}),
+		}
+		originalCoord.respChan <- &mppResponse{err: mppErr}
+		tracker := memory.NewTracker(-1, -1)
+		retryer := &ExecutorWithRetry{
+			ctx:        originalCtx,
+			sctx:       sctx,
+			coord:      originalCoord,
+			plan:       sender,
+			memTracker: tracker,
+			queryID:    kv.MPPQueryID{LocalQueryID: physicalop.AllocMPPQueryID()},
+			nodeCnt:    1,
+			mppErrRecovery: &RecoveryHandler{
+				enable:         true,
+				maxRecoveryCnt: 3,
+				holder:         newMPPResultHolder(1, tracker),
+				handlers: []handlerImpl{&testRecoveryHandler{
+					recover: func(context.Context, *RecoveryInfo) error { return nil },
+				}},
+			},
+		}
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			close(started)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		client.fetcher = tiflashcompute.NewMockAutoScalerFetcher(strings.TrimPrefix(server.URL, "http://"))
+		result := make(chan error, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			cancelNext()
+			cancelOriginal()
+			close(release)
+			server.Close()
+			<-finished
+			require.NoError(t, retryer.Close())
+		})
+		go func() {
+			defer close(finished)
+			_, err := retryer.Next(nextCtx)
+			result <- err
+		}()
+
+		// The request can start only after recovery succeeds and a new coordinator executes.
+		select {
+		case <-started:
+		case err := <-result:
+			t.Fatalf("Next finished before requesting the retry topology: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("coordinator recreation did not request the topology")
+		}
+		require.NoError(t, originalCtx.Err())
+		cancelNext()
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("coordinator recreation remained blocked after Next cancellation")
+		}
+		require.NoError(t, originalCtx.Err())
+		require.Equal(t, uint32(1), retryer.mppErrRecovery.RecoveryCnt())
+		require.True(t, originalCoord.IsClosed())
+		require.NotSame(t, originalCoord, retryer.coord)
+	})
 }
