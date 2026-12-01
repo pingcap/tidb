@@ -4882,6 +4882,7 @@ impl TableCommon {
         if let Some(row) = removed_row {
             self.double_write_remove(store, physical_id, &row, handle, ctx)?;
         }
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
         ctx.update_delta_for_table(physical_id, -1, 1);
         Ok(())
     }
@@ -4924,6 +4925,7 @@ impl TableCommon {
             .delete_with_assertion(key, remove_record_assertion(ctx))
             .map_err(KvTableError::from)?;
         self.double_write_remove(store, physical_id, old_row, handle, ctx)?;
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
         ctx.update_delta_for_table(physical_id, -1, 1);
         Ok(())
     }

@@ -179,3 +179,86 @@ fn test_modify_column_index_reorg_allows_null() {
     tk.must_query("select * from t order by id").check(["1 a", "2 <nil>"]);
     tk.must_exec("admin check table t");
 }
+
+/// Go `TestModifyColumnWithIndexesWriteConflict`: a DELETE that a
+/// concurrent UPDATE conflicts with (`duringTableCommonRemoveRecord`) and an
+/// INSERT after a schema reload, both during a MODIFY COLUMN's reorg, leave
+/// the table consistent.
+#[test]
+fn test_modify_column_with_indexes_write_conflict() {
+    use std::sync::{Arc, Mutex, Once};
+    let _lossy = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization", "return(true)");
+
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@global.tidb_general_log=1;");
+    tk.must_exec(
+        "CREATE TABLE t (
+            id int NOT NULL AUTO_INCREMENT,
+            val0 varchar(16) NOT NULL,
+            val1 int NOT NULL,
+            padding varchar(256) NOT NULL DEFAULT '',
+            PRIMARY KEY (id)
+        );",
+    );
+    tk.must_exec("CREATE INDEX val0_idx ON t (val0)");
+    tk.must_exec("insert into t (val0, val1, padding) values ('1', 1, 'a'), ('2', 2, 'b'), ('3', 3, 'c')");
+
+    let conflict_once = Arc::new(Once::new());
+    let (conflict_tx, conflict_rx) = std::sync::mpsc::channel::<()>();
+    let conflict_tx = Mutex::new(Some(conflict_tx));
+    let tk1 = Mutex::new(tk.new_tk());
+    let _remove = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord",
+        move |tbl_info| {
+            let tbl_info = tbl_info
+                .downcast_mut::<tidb_model::GoShared<tidb_model::TableInfo>>()
+                .expect("the table info");
+            if tbl_info.read().name.lowercase() == "t" {
+                conflict_once.call_once(|| {
+                    let mut tk1 = tk1.lock().unwrap();
+                    tk1.must_exec("use test");
+                    // inject a write conflict for the delete DML.
+                    tk1.must_exec("update t set val0 = '100' where id = 1;");
+                    drop(conflict_tx.lock().unwrap().take());
+                });
+            }
+        },
+    );
+    let delete_once = Once::new();
+    let insert_once = Arc::new(Once::new());
+    let tk2 = Arc::new(Mutex::new(Some(tk.new_tk())));
+    let tk3 = Arc::new(Mutex::new(tk.new_tk()));
+    let conflict_rx = Mutex::new(conflict_rx);
+    let deleter = Arc::new(Mutex::new(None));
+    let load_diffs = Arc::new(Mutex::new(None));
+    let (spawned, enabled) = (Arc::clone(&deleter), Arc::clone(&load_diffs));
+    let _reorg = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", move |_| {
+        delete_once.call_once(|| {
+            let mut tk2 = tk2.lock().unwrap().take().expect("one delete");
+            *spawned.lock().unwrap() = Some(std::thread::spawn(move || {
+                tk2.must_exec("use test");
+                tk2.must_exec("delete from t where id = 1;");
+            }));
+            let (tk3, insert_once) = (Arc::clone(&tk3), Arc::clone(&insert_once));
+            *enabled.lock().unwrap() = Some(tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs",
+                move |_| {
+                    insert_once.call_once(|| {
+                        let mut tk3 = tk3.lock().unwrap();
+                        tk3.must_exec("use test");
+                        tk3.must_exec("insert into t (val0, val1, padding) values ('4', 4, 'd');");
+                    });
+                },
+            ));
+            let _ = conflict_rx.lock().unwrap().recv();
+        });
+    });
+    tk.must_exec("alter table t modify column val0 varchar(8) not null;");
+    tk.must_exec("admin check table t;");
+    tk.must_query("select * from t order by id;").check(["2 2 2 b", "3 3 3 c", "4 4 4 d"]);
+    if let Some(deleter) = deleter.lock().unwrap().take() {
+        deleter.join().expect("the delete");
+    }
+    drop(load_diffs.lock().unwrap().take());
+}
