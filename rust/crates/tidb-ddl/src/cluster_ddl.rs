@@ -3526,6 +3526,7 @@ fn finish_persisted_ddl_job(
             &[],
         )
         .map_err(DdlPlanError::from_mysql_error)?;
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", &mut active.job);
     add_history_ddl_job(session, start_ts, &active.job, encoded, &mut mutations)?;
     Ok(PersistedDdlJobStep {
         job: Box::new(active.job.clone()),

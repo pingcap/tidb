@@ -351,3 +351,63 @@ fn test_gen_gid_and_insert_jobs_with_retry() {
     assert_eq!(counter.load(Ordering::SeqCst), 3);
     assert!(spec.job.id > 0, "the job took its ID");
 }
+
+/// Go `DoDDLJobWrapper`'s `waitJobSubmitted`: once per statement's job,
+/// after its submission succeeded and before the wait.
+#[test]
+fn wait_job_submitted_runs_once_a_submitted_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2908)).unwrap();
+    rows(&mut tk, "use test");
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    let _submitted = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    rows(&mut tk, "create table wait_job_submitted (a int)");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    rows(&mut tk, "alter table wait_job_submitted add index ia(a)");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    {
+        let _failed =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr", "return(true)");
+        assert!(tk.node_conn().execute_write("create table wait_job_never (a int)").is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "a job whose submission failed is never waited on");
+}
+
+/// Go `finishDDLJob`'s `afterFinishDDLJob`: the finished job, just before
+/// it moves to history.
+#[test]
+fn after_finish_ddl_job_sees_the_finished_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2909)).unwrap();
+    rows(&mut tk, "use test");
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&finished);
+    let _finished = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", move |job| {
+        let job = job.downcast_mut::<Job>().expect("a DDL job");
+        seen.lock().unwrap().push((job.type_, job.table_name.to_string(), job.is_synced()));
+    });
+    rows(&mut tk, "create table after_finish_ddl_job (a int)");
+    let finished = finished.lock().unwrap().clone();
+    assert!(
+        finished.contains(&(tidb_model::ActionType::ACTION_CREATE_TABLE, "after_finish_ddl_job".to_owned(), true)),
+        "{finished:?}"
+    );
+}
+
+/// Go `processJobs`' `mockFailedCommandOnConcurencyDDL`
+/// (`TestPauseOnWriteConflict`): the admin command fails before it reads a
+/// job.
+#[test]
+fn mock_failed_command_on_concurrency_ddl_fails_the_admin_command() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2910)).unwrap();
+    let _failed =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockFailedCommandOnConcurencyDDL", "return(true)");
+    for stmt in ["admin pause ddl jobs 1", "admin cancel ddl jobs 1", "admin resume ddl jobs 1"] {
+        let error = tk.node_conn().execute(stmt).map(drop).unwrap_err();
+        assert_eq!(error.to_string(), "mock failed admin command on ddl jobs", "{stmt}");
+    }
+}

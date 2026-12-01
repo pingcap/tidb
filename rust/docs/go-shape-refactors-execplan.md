@@ -759,6 +759,10 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `Revision++` moved the table's revision by 2 where Go's
   `DropTableOrView` + `CreateTableOrView` moves it by 1. The rename's meta
   writes now replay Go's in order (`TableWrite::{Drop, Create, Update}`).
+- [x] R5-25 (2026-12-01) `pkg/ddl`: `waitJobSubmitted` (once a job is
+  submitted, before the wait), `afterFinishDDLJob` (before
+  `AddHistoryDDLJob`), `mockFailedCommandOnConcurencyDDL` (`processJobs`).
+  Each has a session test on the cop-backed stack; mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

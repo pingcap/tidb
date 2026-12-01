@@ -152,6 +152,9 @@ pub fn process_jobs(
     ids: &[i64],
     by_who: AdminCommandOperator,
 ) -> Result<Vec<Option<JobCommandError>>, MysqlError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockFailedCommandOnConcurencyDDL").is_some_and(|val| val.bool()) {
+        return Err(MysqlError::unknown("mock failed admin command on ddl jobs"));
+    }
     if ids.is_empty() {
         return Ok(Vec::new());
     }
