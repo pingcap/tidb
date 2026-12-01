@@ -311,17 +311,6 @@ func (em *engineManager) closeEngine(
 		if err = engine.loadEngineMeta(); err != nil {
 			return errors.Trace(err)
 		}
-		// ImportEngine must persist a new TS if a failed reset left data without one.
-		if engine.TS == 0 && engine.TotalSize.Load() > 0 {
-			if err = engine.Close(); err != nil {
-				return err
-			}
-			db, err = em.openEngineDB(engineUUID, false)
-			if err != nil {
-				return err
-			}
-			engine.db.Store(db)
-		}
 		em.engines.Store(engineUUID, engine)
 		return nil
 	}
@@ -346,7 +335,7 @@ func (em *engineManager) getImportedKVCount(engineUUID uuid.UUID) int64 {
 func (em *engineManager) resetEngine(
 	ctx context.Context,
 	engineUUID uuid.UUID,
-	skipAllocTS bool,
+	ts uint64,
 ) error {
 	// the only way to reset the engine + reclaim the space is to delete and reopen it 🤷
 	localEngine := em.lockEngine(engineUUID, importMutexStateClose)
@@ -364,14 +353,14 @@ func (em *engineManager) resetEngine(
 	db, err := em.openEngineDB(engineUUID, false)
 	if err == nil {
 		localEngine.db.Store(db)
-		localEngine.engineMeta = engineMeta{}
+		localEngine.engineMeta = engineMeta{TS: ts}
 		if !common.IsDirExists(localEngine.sstDir) {
 			if err := os.Mkdir(localEngine.sstDir, 0o750); err != nil {
 				return errors.Trace(err)
 			}
 		}
-		if !skipAllocTS {
-			if err = em.allocateTSIfNotExists(ctx, localEngine); err != nil {
+		if ts > 0 {
+			if err = localEngine.saveEngineMeta(); err != nil {
 				return errors.Trace(err)
 			}
 		}

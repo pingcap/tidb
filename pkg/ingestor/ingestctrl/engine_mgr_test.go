@@ -94,89 +94,47 @@ func TestEngineManager(t *testing.T) {
 	require.True(t, ctrl.Satisfied())
 	require.Len(t, em.engineFileSizes(), 1)
 
-	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, engine1ID))
 	dbBeforeReset := engine.getDB()
 	require.Equal(t, 0, int(em.getImportedKVCount(engine1ID)))
 	// close non-existent engine
 	require.ErrorContains(t, em.closeEngine(ctx, &backend.EngineConfig{}, uuid.New()), "does not exist")
 
-	// reset non-existent engine should work
-	require.NoError(t, em.resetEngine(ctx, uuid.New(), false))
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("PD unavailable"))
-	require.ErrorContains(t, em.resetEngine(ctx, engine1ID, false), "PD unavailable")
-	require.Zero(t, engine.TS)
+	// Reset uses the supplied TS without another allocation, including for a missing engine.
+	nextTS := oldTS + 1
+	require.NoError(t, em.resetEngine(ctx, uuid.New(), nextTS))
+	require.NoError(t, em.resetEngine(ctx, engine1ID, nextTS))
+	require.Equal(t, nextTS, engine.TS)
 	require.Zero(t, engine.TotalSize.Load())
 	require.NotSame(t, dbBeforeReset, engine.getDB())
-
-	importBackend := &Backend{Ingestor: &Ingestor{pdCli: &mockPdClient{}}, engineMgr: em}
-	require.NoError(t, importBackend.ImportEngine(ctx, engine1ID, 0, 0))
-	require.Zero(t, engine.TS)
-	// Simulate data written after reset; TS allocation must precede its import.
-	engine.TotalSize.Store(1)
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("PD still unavailable"))
-	require.ErrorContains(t, importBackend.ImportEngine(ctx, engine1ID, 0, 0), "PD still unavailable")
-	require.Zero(t, engine.TS)
-
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(2), int64(0), nil)
-	require.ErrorContains(t, importBackend.ImportEngine(ctx, engine1ID, 0, 0), "could not find first pair")
-	require.NotZero(t, engine.TS)
-	require.NotEqual(t, oldTS, engine.TS)
 	value, closer, err := engine.getDB().Get(engineMetaKey)
 	require.NoError(t, err)
 	require.NotEmpty(t, value)
 	require.NoError(t, closer.Close())
-	recoveredTS := engine.TS
+
+	// The normal flush persists the reset TS despite the engine having no WAL.
+	require.NoError(t, em.flushEngine(ctx, engine1ID))
+	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, engine1ID))
 	require.NoError(t, engine.Close())
-	reopenedDB, err := em.openEngineDB(engine1ID, false)
+	reopenedDB, err := em.openEngineDB(engine1ID, true)
 	require.NoError(t, err)
 	engine.db.Store(reopenedDB)
 	engine.engineMeta = engineMeta{}
 	require.NoError(t, engine.loadEngineMeta())
-	require.Equal(t, recoveredTS, engine.TS)
-
-	engine.TotalSize.Store(0)
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(3), int64(0), nil)
-	require.NoError(t, em.resetEngine(ctx, engine1ID, false))
-	require.NotEqual(t, oldTS, engine.TS)
-	require.NotZero(t, engine.TS)
-	require.Equal(t, int64(0), engine.TotalSize.Load())
+	require.Equal(t, nextTS, engine.TS)
+	require.Zero(t, engine.TotalSize.Load())
 	require.Equal(t, 1, syncMapLen(&em.engines))
-	_, ok = em.engines.Load(engine1ID)
-	require.True(t, ok)
-	require.True(t, ctrl.Satisfied())
-	require.NoError(t, em.resetEngine(ctx, engine1ID, true))
+
+	// DDL explicitly leaves TS allocation to SetTSBeforeImportEngine.
+	local := &Backend{engineMgr: em}
+	require.NoError(t, local.ResetEngineSkipAllocTS(ctx, engine1ID))
 	require.Zero(t, engine.TS)
+	require.True(t, ctrl.Satisfied())
+	require.NoError(t, local.SetTSBeforeImportEngine(ctx, engine1ID, nextTS+1))
+	require.Equal(t, nextTS+1, engine.TS)
 
 	require.NoError(t, em.cleanupEngine(ctx, uuid.New()))
 	require.NoError(t, em.cleanupEngine(ctx, engine1ID))
 	require.Equal(t, 0, syncMapLen(&em.engines))
-
-	// Simulate a restart after writes to an engine whose reset failed to get a TS.
-	recoveryID := uuid.New()
-	recoveryDB, err := em.openEngineDB(recoveryID, false)
-	require.NoError(t, err)
-	recoveryMeta := &engineMeta{}
-	recoveryMeta.TotalSize.Store(1)
-	require.NoError(t, saveEngineMetaToDB(recoveryMeta, recoveryDB))
-	require.NoError(t, recoveryDB.Flush())
-	require.NoError(t, recoveryDB.Close())
-	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, recoveryID))
-	recoveryVal, ok := em.engines.Load(recoveryID)
-	require.True(t, ok)
-	recoveryEngine := recoveryVal.(*Engine)
-	require.Zero(t, recoveryEngine.TS)
-	require.Equal(t, int64(1), recoveryEngine.TotalSize.Load())
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(4), int64(0), nil)
-	require.ErrorContains(t, importBackend.ImportEngine(ctx, recoveryID, 0, 0), "could not find first pair")
-	require.NotZero(t, recoveryEngine.TS)
-	recoveredTS = recoveryEngine.TS
-	require.NoError(t, recoveryEngine.Close())
-	em.engines.Delete(recoveryID)
-	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, recoveryID))
-	recoveryVal, ok = em.engines.Load(recoveryID)
-	require.True(t, ok)
-	require.Equal(t, recoveredTS, recoveryVal.(*Engine).TS)
-	require.NoError(t, em.cleanupEngine(ctx, recoveryID))
 
 	require.True(t, isEmptyDir(backendConfig.LocalStoreDir))
 	em.close()

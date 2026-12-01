@@ -1460,19 +1460,6 @@ func (local *Backend) ImportEngine(
 		return nil
 	}
 	defer localEngine.unlock()
-	// A failed reset can leave the reopened engine without a TS. Allocate one
-	// before importing data written to it after the reset.
-	if size, _ := localEngine.KVStatistics(); size > 0 && localEngine.TS == 0 {
-		if err := local.engineMgr.allocateTSIfNotExists(ctx, localEngine); err != nil {
-			localEngine.TS = 0
-			return errors.Trace(err)
-		}
-		// The engine has no WAL, so persist the new TS before ingesting data with it.
-		if err := localEngine.getDB().Flush(); err != nil {
-			localEngine.TS = 0
-			return errors.Trace(err)
-		}
-	}
 	localEngine.regionSplitSize = regionSplitSize
 	localEngine.regionSplitKeyCnt = regionSplitKeys
 	return local.ingestEngine(ctx, localEngine, regionSplitSize, regionSplitKeys)
@@ -1863,7 +1850,7 @@ func (local *Backend) GetImportedKVCount(engineUUID uuid.UUID) int64 {
 // invalid. Caller must use SetTSBeforeImportEngine to set a valid TS before import
 // the engine.
 func (local *Backend) ResetEngineSkipAllocTS(ctx context.Context, engineUUID uuid.UUID) error {
-	return local.engineMgr.resetEngine(ctx, engineUUID, true)
+	return local.engineMgr.resetEngine(ctx, engineUUID, 0)
 }
 
 // SetTSBeforeImportEngine allocates a new TS for the engine before it is imported.
@@ -1923,6 +1910,12 @@ func (local *Backend) UnsafeImportAndReset(ctx context.Context, engineUUID uuid.
 	failpoint.Inject("mockUnsafeImportAndResetError", func() {
 		failpoint.Return(errors.New("mock unsafe import and reset error"))
 	})
+	// Allocate before import so a failed allocation leaves data and import counters unchanged.
+	physical, logical, err := local.engineMgr.GetTS(ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	nextTS := oracle.ComposeTS(physical, logical)
 	// DO NOT call be.abstract.CloseEngine()! The engine should still be writable after
 	// calling UnsafeImportAndReset().
 	logger := log.Wrap(tidblogutil.Logger(ctx)).With(
@@ -1933,7 +1926,7 @@ func (local *Backend) UnsafeImportAndReset(ctx context.Context, engineUUID uuid.
 	if err := closedEngine.Import(ctx, regionSplitSize, regionSplitKeys); err != nil {
 		return err
 	}
-	return local.engineMgr.resetEngine(ctx, engineUUID, false)
+	return local.engineMgr.resetEngine(ctx, engineUUID, nextTS)
 }
 
 func engineSSTDir(storeDir string, engineUUID uuid.UUID) string {
