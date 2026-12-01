@@ -784,6 +784,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   path; the CREATE TABLE statement path (`pre_split_created_tables`)
   still pre-splits under BR (the session has no start mode; BR does not
   restore through statements).
+- [x] R5-30 (2026-12-01) `pkg/ddl`: `mockPanicInRunDDLJob` under
+  `runOneJobStep`'s recover; Go `TestRunDDLJobPanic` and
+  `TestRunDDLJobPanicEnableFastCreateTable` ported (8214 "Cancelled DDL
+  job"). Mutation-checked. Left: `onRunOneJobStep` (Go counts nested
+  multi-schema sub-job steps, which Rust does not run through this
+  wrapper; needs checking against `TestMultiSchemaChangePollJobCount`).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
