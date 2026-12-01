@@ -2069,6 +2069,9 @@ func TestAffinityPolicyTransientError(t *testing.T) {
 }
 
 func TestAffinityPolicy(t *testing.T) {
+	ddlutil.EmulatorGCDisable()
+	t.Cleanup(ddlutil.EmulatorGCEnable)
+
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	affinity.InitManager(nil)
 	t.Cleanup(func() { affinity.InitManager(nil) })
@@ -2129,7 +2132,7 @@ func TestAffinityPolicy(t *testing.T) {
 	require.NotEqual(t, oldIDs[:2], newIDs[:2])
 	require.Equal(t, oldIDs[2], newIDs[2])
 	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, newIDs))
-	require.Equal(t, []string{"missing", "missing"}, affinityPolicies(t, oldIDs[:2]))
+	require.Equal(t, []string{"fixed", "auto"}, affinityPolicies(t, oldIDs[:2]), "retired groups retain their policies until delete-range GC")
 	tk.MustExec("truncate table tp")
 	require.Equal(t, []string{"fixed", "auto", "fixed"}, affinityPolicies(t, affinityGroupIDsOf(t, dom, "tp")))
 	tk.MustExec("truncate table t")
@@ -2398,7 +2401,7 @@ func TestShowAffinityAndDDLOnOldPDWithoutAffinityAPI(t *testing.T) {
 
 	// SHOW AFFINITY preserves empty/NULL PD state instead of returning a SQL error.
 	tk.MustQuery("show affinity like 't_existing_aff'").Check(
-		testkit.Rows("test t_existing_aff <nil> <nil> <nil> <nil> <nil> <nil>"),
+		testkit.Rows("test t_existing_aff <nil> <nil> <nil> <nil> <nil> <nil> <nil>"),
 	)
 
 	// Affinity-creating DDL fails with the PD 404 instead of succeeding without groups.
