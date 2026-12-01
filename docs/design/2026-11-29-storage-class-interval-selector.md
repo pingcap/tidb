@@ -94,6 +94,8 @@ Intervals are supported on these single-column RANGE partition keys:
 | `RANGE(YEAR(col))` | year |
 | `RANGE(UNIX_TIMESTAMP(col))` | Unix seconds |
 
+Parentheses around the key function, as in `RANGE((TO_DAYS(col)))`, are allowed.
+
 These key functions only increase as time increases, so "upper boundary at or before the converted value" means "all rows are older than the less_than time". Other expressions, such as `MONTH(col)`, repeat every year and are rejected, including when a table that already has an interval rule is repartitioned with one. TIMESTAMP columns can only use `UNIX_TIMESTAMP`, because TiDB does not allow TIMESTAMP in RANGE COLUMNS or in other partition functions. A nonpartitioned table ignores partition selectors, intervals included, as it does for literal ones, so `SHOW CREATE TABLE` after `REMOVE PARTITIONING` can be replayed.
 
 New CREATE TABLE and ALTER TABLE ... ENGINE_ATTRIBUTE statements also reject a date literal in `less_than` on a `RANGE(expr)` partition key, such as `"less_than":"2023-02-01"` on `RANGE(TO_DAYS(dt))`. The partition comparison evaluates such a literal as arithmetic (2023 - 2 - 1 = 2020), not as the date, so the rule matches partitions whose upper bound is at or below 2020. On `TO_DAYS` or `UNIX_TIMESTAMP` keys that bound is a date in year 5 or 1970, so in practice no partition matches; on a `YEAR(dt)` key it matches partitions up to 2020. This is a behavior change for new statements that wrote such a rule; write the key value instead, for example `2020` on a `YEAR(dt)` key. Dates written with `-`, `/`, or `.` separators, in single quotes or not, with or without a time part, are rejected. CREATE TABLE ... LIKE copies the rule without checking it again.
@@ -128,10 +130,10 @@ The goroutine wakes up every minute. It runs a round when `enable-storage-class`
 Each round works as follows:
 
 1. Take the latest schema snapshot and list its partitioned tables from memory.
-2. For each table with an interval rule, evaluate the rules in memory with one current time for the round, and collect partitions that would move from Standard to IA.
+2. For each table with an interval rule that is in normal mode, evaluate the rules in memory with one current time for the round, and collect partitions that would move from Standard to IA.
 3. If there are any, submit an `ActionRecalculateStorageClassInterval` job that carries the table's current `EngineAttribute`. The job has its own type and no query; the owner runs it with the `ALTER TABLE ... ENGINE_ATTRIBUTE` handler.
 
-The round only waits until the job is written to the DDL job table, not until it runs. **A table whose job has not finished is skipped, so while one owner runs, a blocked DDL queue holds at most one recalculation job per table.** The owner keeps these pending jobs in memory and drops one when the job scheduler signals that it finished, or, because a job can finish without that signal, when a later round finds it in the DDL history. A new owner starts with no pending jobs, so each owner change can add one more job per table. Errors and panics in one table are logged and counted in `tidb_ddl_worker_operation_total{type="storage_class_interval_recalc_failed"}`, and the round goes on to the next table.
+The round only waits until the job is written to the DDL job table, not until it runs. **A table whose job has not finished is skipped, so while one owner runs, a blocked DDL queue holds at most one recalculation job per table.** The owner keeps these pending jobs in memory and drops one when the job scheduler signals that it finished, or, because a job can finish without that signal, when a later round finds it in the DDL history. These history lookups stop when the node stops being the owner, so a slow store does not hold up the owner change. A new owner starts with no pending jobs, so each owner change can add one more job per table. Errors and panics in one table are logged and counted in `tidb_ddl_worker_operation_total{type="storage_class_interval_recalc_failed"}`, and the round goes on to the next table.
 
 The rule or the clock can change while the job waits in the queue, so when the owner runs a recalculation job, it evaluates the rule again on the current metadata with its own current time:
 
@@ -148,11 +150,12 @@ applyStorageClassIntervalChanges(tblInfo, changes) // only these partitions chan
 ```
 
 - If a user changed the rule after the round read it, the job finishes without a change, and the next round uses the new rule.
+- **If the table is in import or restore mode, the job finishes without a change.** SQL cannot change such a table, and the recalculation does not go through SQL, so it checks the mode itself. A log restore replays schema changes onto the table at a fixed timestamp; a newer metadata write from the recalculation would hide them. Rounds skip such tables, and the next round after the table returns to normal mode moves its partitions.
 - **The job moves only the partitions that go from Standard to IA, and leaves every other partition as it is.** A partition the rules would move out of IA, for example after the system clock moved back, or one that a concurrent partition DDL left in IA, neither moves nor stops the other partitions from moving. A user ALTER still evaluates the whole table.
 
 **A job that does not apply finishes without a schema version increase.** A job that applies uses the existing schema update and transition history path, so in the next-generation kernel it starts the TiKV conversion the same way a user ALTER does.
 
-The recalculation runs in both kernels. In the classic kernel the jobs only update partition metadata, which keeps the metadata consistent with the rules; only the next-generation kernel moves data. READ ONLY databases do not block recalculation jobs: like `ActionUpdateTiFlashReplicaStatus`, they update system-managed placement metadata, not user data.
+The recalculation runs in both kernels. In the classic kernel the jobs only update partition metadata, which keeps the metadata consistent with the rules; only the next-generation kernel moves data. **READ ONLY databases do not block recalculation jobs**, so partitions in a read-only database still move to IA on time, while users cannot change the rule there. Like `ActionUpdateTiFlashReplicaStatus`, the jobs update system-managed placement metadata, not user data or table definitions.
 
 ### Recalculation Period
 
@@ -183,7 +186,7 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 ### Functional Tests
 
 - Parsing: valid and invalid counts and units, letter case, extra tokens, signs, fractions, expressions.
-- Rule checks: IA only, no `transitions`, supported and rejected partition keys, nonpartitioned tables, date literals on integer RANGE keys.
+- Rule checks: IA only, no `transitions`, supported and rejected partition keys including parenthesized key functions, nonpartitioned tables, date literals on integer RANGE keys.
 - Less-than time: UTC, leap years, month ends, every unit, truncation to the second, values out of range.
 - Matching: every supported key form, exact boundary equality, `MAXVALUE`, `names_in` before and after an interval rule.
 - The period variable: default, GLOBAL scope, zero, values out of range, negative and malformed values, and the atomic after `SET GLOBAL`.
@@ -198,6 +201,9 @@ Unit tests drive the DDL owner's own loop with an injected current time:
 - A clock that moved back submits nothing, and a partition the rules would move out of IA does not stop the others from moving.
 - A job that finishes without closing its done channel is found in the DDL history, and the table is recalculated again.
 - No round runs before the system variable cache is loaded.
+- A table in restore mode is skipped by rounds, and a queued job that finds the table in restore mode leaves it unchanged; the partition moves once the table returns to normal mode.
+- A partition in a READ ONLY database moves to IA, while a user ALTER of the rule there is rejected.
+- History lookups for pending jobs stop once the owner context ends.
 - While DDL execution is blocked, later rounds do not submit another job for the same table.
 - The rule changes between the round and the job; the job does not overwrite it.
 - Owner change with `ResignOwner`; the new owner runs a round at once.
