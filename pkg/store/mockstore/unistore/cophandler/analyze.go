@@ -364,10 +364,6 @@ func buildBaseAnalyzeColumnsExec(dbReader *dbreader.DBReader, rans []kv.KeyRange
 	if pkID != -1 {
 		builder.PkBuilder = statistics.NewSortedBuilder(builder.Sc, builder.MaxBucketSize, pkID, types.NewFieldType(mysql.TypeBlob), statsVer)
 	}
-	if colReq.CmsketchWidth != nil && colReq.CmsketchDepth != nil {
-		builder.CMSketchWidth = *colReq.CmsketchWidth
-		builder.CMSketchDepth = *colReq.CmsketchDepth
-	}
 	return e, &builder, pkID, nil
 }
 

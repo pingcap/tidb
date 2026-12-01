@@ -1082,6 +1082,7 @@ func TestMaskingPolicyArgs(t *testing.T) {
 		PolicyName:     ast.NewCIStr("policy_name"),
 		PolicyID:       123,
 		ReplaceOnExist: false,
+		AlterAction:    MaskingPolicyAlterRestrictOn,
 	}
 	for _, tp := range []ActionType{ActionCreateMaskingPolicy, ActionAlterMaskingPolicy, ActionDropMaskingPolicy} {
 		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
@@ -1096,10 +1097,54 @@ func TestMaskingPolicyArgs(t *testing.T) {
 			} else if tp == ActionAlterMaskingPolicy {
 				require.EqualValues(t, inArgs.Policy, args.Policy)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
+				require.EqualValues(t, inArgs.AlterAction, args.AlterAction)
 			} else {
 				require.EqualValues(t, inArgs.PolicyName, args.PolicyName)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
 			}
+		}
+	}
+
+	// Golden payloads use release-8.5's persisted values. Parser AST enums
+	// differ between branches and must not change the meaning of these jobs.
+	for _, tc := range []struct {
+		name, v1, v2 string
+		action       MaskingPolicyAlterAction
+	}{
+		{"enable", `[{"id":1},61]`, `{"policy":{"id":1},"policy_id":1,"alter_action":61}`, MaskingPolicyAlterEnable},
+		{"disable", `[{"id":1},62]`, `{"policy":{"id":1},"policy_id":1,"alter_action":62}`, MaskingPolicyAlterDisable},
+		{"expression", `[{"id":1},64]`, `{"policy":{"id":1},"policy_id":1,"alter_action":64}`, MaskingPolicyAlterExpression},
+		{"restrict_on", `[{"id":1},65]`, `{"policy":{"id":1},"policy_id":1,"alter_action":65}`, MaskingPolicyAlterRestrictOn},
+		// Jobs from before AlterAction carry a full replacement policy.
+		{"legacy", `[{"id":1}]`, `{"policy":{"id":1},"policy_id":1}`, 0},
+	} {
+		for _, ver := range []JobVersion{JobVersion1, JobVersion2} {
+			t.Run(tc.name+"/"+ver.String(), func(t *testing.T) {
+				raw := tc.v1
+				if ver == JobVersion2 {
+					raw = tc.v2
+				}
+				job := &Job{Version: ver, Type: ActionAlterMaskingPolicy, SchemaID: 1, RawArgs: json.RawMessage(raw)}
+				args, err := GetMaskingPolicyArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, tc.action, args.AlterAction)
+				if tc.action != 0 {
+					encoded := &Job{}
+					require.NoError(t, encoded.Decode(getJobBytes(t, args, ver, ActionAlterMaskingPolicy)))
+					if ver == JobVersion1 {
+						var payload, want []json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.Len(t, payload, 2)
+						require.JSONEq(t, string(want[1]), string(payload[1]))
+					} else {
+						var payload, want map[string]json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.JSONEq(t, string(want["alter_action"]), string(payload["alter_action"]))
+					}
+				}
+			})
 		}
 	}
 }
