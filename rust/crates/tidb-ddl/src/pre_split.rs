@@ -71,6 +71,7 @@ fn zap_error(error: &str) -> Field {
 /// Go `preSplitAndScatter` for a table just created. `scatter_scope` is
 /// the session's `tidb_scatter_region`.
 pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter_scope: &str) {
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", &mut scatter_scope.to_owned());
     if table.temp_table_type != tidb_model::TempTableType::NONE {
         return;
     }

@@ -776,6 +776,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   Go `TestDDLExitWhenCancelMeetPanic` ported (error count 4, `ddl:-1`,
   Go's message; Go compares `err.Error()` with the "[ddl:-1]" prefix the
   wire message lacks), plus a create-table test. Both mutation-checked.
+- [x] R5-29 (2026-12-01) `pkg/ddl`: `preSplitAndScatter`, which
+  completes Go `TestCreateTableWithBR` (`preSplitCount` 0) and found a
+  mismatch: under `StartMode::Br` Rust's `CreateTableWithInfo` both
+  pre-split and rebased, where Go's `createTableWithInfoPost` only
+  rebases ("BR applies its own split strategy"). Fixed in the executor
+  path; the CREATE TABLE statement path (`pre_split_created_tables`)
+  still pre-splits under BR (the session has no start mode; BR does not
+  restore through statements).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

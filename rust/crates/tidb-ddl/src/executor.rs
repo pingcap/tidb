@@ -630,10 +630,12 @@ pub(super) fn batch_create_table_with_info<S: StoreClient>(
     Ok(report)
 }
 
-/// Go `CreateTableWithInfo` / `BatchCreateTableWithInfo` after a successful
-/// job: `preSplitAndScatterTable` (when `split-table` is on and the store
-/// splits), and under `StartMode::Br` `handleAutoIncID` in its own
-/// transaction.
+/// Go `createTableWithInfoPost`, after `CreateTableWithInfo` /
+/// `BatchCreateTableWithInfo`'s successful job: under `StartMode::Br`
+/// `handleAutoIncID` in its own transaction ("BR applies its own split
+/// strategy while restoring table data"), otherwise
+/// `preSplitAndScatterTable` (when `split-table` is on and the store
+/// splits).
 fn after_create_tables<S: StoreClient>(
     executor: &RealClusterDdl<S>,
     db_name: &str,
@@ -654,10 +656,11 @@ fn after_create_tables<S: StoreClient>(
             continue;
         };
         let table = table.read().clone();
-        if let (true, Some(regions)) = (split, regions.as_ref()) {
-            crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope);
-        }
-        if executor.scheduler.start_mode == crate::StartMode::Br {
+        if executor.scheduler.start_mode != crate::StartMode::Br {
+            if let (true, Some(regions)) = (split, regions.as_ref()) {
+                crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope);
+            }
+        } else {
             let store = tidb_store_driver_txn::meta_txn::MetaStore::new(
                 Arc::clone(&executor.opener),
                 executor.timeout,
