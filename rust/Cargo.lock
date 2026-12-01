@@ -4970,6 +4970,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-errno",
  "tidb-execdetails",
+ "tidb-failpoint",
  "tidb-gocontext",
  "tidb-jemalloc",
  "tidb-kv",

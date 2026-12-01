@@ -74,6 +74,13 @@ const DEFAULT_CONSUME_TIME: Duration = Duration::from_secs(10);
 /// current one was consumed, bounded by `minStep` and `maxStep`.
 #[must_use]
 pub fn next_step(current_step: u64, consume_duration: Duration) -> u64 {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDCustomize").is_some_and(|val| val.bool()) {
+        return 3;
+    }
+    // Go `GetStep()`: the default step, which no test of this port moves.
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange").is_some_and(|val| val.bool()) {
+        return DEFAULT_AUTO_ID_STEP;
+    }
     let consume_rate = DEFAULT_CONSUME_TIME.as_secs_f64() / consume_duration.as_secs_f64();
     ((current_step as f64 * consume_rate) as u64).clamp(DEFAULT_AUTO_ID_STEP, MAX_AUTO_ID_STEP)
 }
@@ -1540,6 +1547,23 @@ mod tests {
         assert_eq!(next_step(2_000_000, Duration::from_nanos(1)), 2_000_000);
         assert_eq!(next_step(678_910, Duration::from_secs(10)), 678_910);
         assert_eq!(next_step(50_000, Duration::from_secs(600)), 30_000);
+    }
+
+    /// Go `NextStep`'s `mockAutoIDCustomize` (`TestAllocComputationIssue`'s
+    /// step of 3) and `mockAutoIDChange` (`GetStep()`, the fixed step
+    /// `TestSignedAutoid` and `TestUnsignedAutoid` count with).
+    #[test]
+    fn next_step_failpoints() {
+        {
+            let _customize = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDCustomize",
+                "return(true)",
+            );
+            assert_eq!(next_step(2_000_000, Duration::from_nanos(1)), 3);
+        }
+        let _change =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange", "return(true)");
+        assert_eq!(next_step(2_000_000, Duration::from_nanos(1)), DEFAULT_AUTO_ID_STEP);
     }
 
     #[test]
