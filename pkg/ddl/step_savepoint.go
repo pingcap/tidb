@@ -33,7 +33,6 @@ type stepFinishAction uint8
 const (
 	stepFinishUpdateJob stepFinishAction = iota
 	stepFinishFinalizeJob
-	stepFinishAbandonRound
 )
 
 // stepOutcome describes how transitOneJobStep concludes a step:
@@ -100,6 +99,10 @@ func captureStepSavepoint(se *sess.Session, txn kv.Transaction, jobW *model.JobW
 	}
 
 	origTxnCtx := se.GetSessionVars().TxnCtx
+	var txnCtxSavepoint variable.TxnCtxNeedToRestore
+	if origTxnCtx != nil {
+		txnCtxSavepoint = origTxnCtx.GetCurrentSavepoint()
+	}
 	var memCP *tikv.MemDBCheckpoint
 	var startTS uint64
 	if txn != nil && txn.Valid() {
@@ -115,7 +118,7 @@ func captureStepSavepoint(se *sess.Session, txn kv.Transaction, jobW *model.JobW
 		origTxnCtx:      origTxnCtx,
 		origTxnStartTS:  startTS,
 		memDBCheckpoint: memCP,
-		txnCtxSavepoint: origTxnCtx.GetCurrentSavepoint(),
+		txnCtxSavepoint: txnCtxSavepoint,
 		entryJobBytes:   entryBytes,
 		hasDurableBytes: hasDurableBytes,
 	}, nil
@@ -207,27 +210,12 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job) {
 	}
 }
 
-func multiSchemaHasAction(job *model.Job, target model.ActionType) bool {
-	if job == nil || job.MultiSchemaInfo == nil {
-		return false
-	}
-	for _, sub := range job.MultiSchemaInfo.SubJobs {
-		if sub.Type == target {
-			return true
-		}
-	}
-	return false
-}
-
 func usesStepOutcomeContract(job *model.Job) bool {
 	if job == nil {
 		return false
 	}
-	if job.Type == model.ActionModifyEngineAttribute {
-		return true
-	}
-	return job.Type == model.ActionMultiSchemaChange &&
-		multiSchemaHasAction(job, model.ActionModifyEngineAttribute)
+	return job.Type == model.ActionModifyEngineAttribute ||
+		job.Type == model.ActionMultiSchemaChange
 }
 
 func resolveStepOutcome(job *model.Job, jobCtx *jobContext, res runStepResult) (stepOutcome, bool) {
@@ -277,7 +265,6 @@ func (w *worker) applyStepOutcome(
 		if err := sp.discardWrites(w, jobCtx, jobW); err != nil {
 			return 0, err
 		}
-		failpoint.InjectCall("afterRollbackStepForStepSavepoint", job)
 	}
 
 	updateRawArgs := outcome.updateRawArgs
@@ -293,11 +280,11 @@ func (w *worker) applyStepOutcome(
 		// updating or recovering must not serialize nil args over RawArgs.
 		updateRawArgs = false
 	}
+	if outcome.discardWrites {
+		failpoint.InjectCall("afterRollbackStepForStepSavepoint", job)
+	}
 
 	switch outcome.finish {
-	case stepFinishAbandonRound:
-		w.sess.Rollback()
-		return 0, outcome.err
 	case stepFinishFinalizeJob:
 		if job.IsCancelled() {
 			deleteAffinityGroupsOfCancelledJob(jobCtx, job)

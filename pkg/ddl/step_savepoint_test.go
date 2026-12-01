@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/owner"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -89,22 +90,35 @@ func newTestDDLCtx(ctx context.Context, store kv.Storage, ownerMgr owner.Manager
 	return d
 }
 
+func newSavepointTestWorker(
+	t *testing.T,
+	ctx context.Context,
+	store kv.Storage,
+	ownerMgr owner.Manager,
+	sctx sessionctx.Context,
+) (*worker, *mock.Context) {
+	t.Helper()
+	var baseCtx *mock.Context
+	if sctx == nil {
+		baseCtx = mock.NewContext()
+		baseCtx.Store = store
+		sctx = baseCtx
+	}
+	w := newWorker(ctx, generalWorker, nil, nil, newTestDDLCtx(ctx, store, ownerMgr))
+	w.sess = sess.NewSession(sctx)
+	t.Cleanup(w.sess.Rollback)
+	return w, baseCtx
+}
+
 func TestStepSavepointSameTxnAndFallback(t *testing.T) {
 	ctx := context.Background()
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
 
 	t.Run("same txn rollback on empty memdb savepoint handles same-length overwrite", func(t *testing.T) {
-		store, err := mockstore.NewMockStore()
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, store.Close()) })
-
-		sessCtx := mock.NewContext()
-		sessCtx.Store = store
-		if sessCtx.GetSessionVars().TxnCtx == nil {
-			sessCtx.GetSessionVars().TxnCtx = &variable.TransactionContext{}
-		}
-		w := newWorker(ctx, generalWorker, nil, nil, newTestDDLCtx(ctx, store, nil))
-		w.sess = sess.NewSession(sessCtx)
-		t.Cleanup(w.sess.Rollback)
+		w, sessCtx := newSavepointTestWorker(t, ctx, store, nil, nil)
+		sessCtx.GetSessionVars().TxnCtx = &variable.TransactionContext{}
 
 		job := &model.Job{ID: 101, Version: model.GetJobVerInUse(), Type: model.ActionModifyEngineAttribute}
 		entryBytes, err := job.Encode(true)
@@ -150,21 +164,9 @@ func TestStepSavepointSameTxnAndFallback(t *testing.T) {
 	})
 
 	t.Run("dirty pre-step memdb falls back to reopen instead of in-place rollback", func(t *testing.T) {
-		store, err := mockstore.NewMockStore()
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, store.Close()) })
-
 		ctrl := gomock.NewController(t)
 		sysTblMgr := ddlmock.NewMockManager(ctrl)
-
-		sessCtx := mock.NewContext()
-		sessCtx.Store = store
-		if sessCtx.GetSessionVars().TxnCtx == nil {
-			sessCtx.GetSessionVars().TxnCtx = &variable.TransactionContext{}
-		}
-		w := newWorker(ctx, generalWorker, nil, nil, newTestDDLCtx(ctx, store, nil))
-		w.sess = sess.NewSession(sessCtx)
-		t.Cleanup(w.sess.Rollback)
+		w, _ := newSavepointTestWorker(t, ctx, store, nil, nil)
 
 		job := &model.Job{ID: 1011, Version: model.GetJobVerInUse(), Type: model.ActionModifyEngineAttribute}
 		entryBytes, err := job.Encode(true)
@@ -206,21 +208,9 @@ func TestStepSavepointSameTxnAndFallback(t *testing.T) {
 	})
 
 	t.Run("fallback reopens txn and guards durable job bytes", func(t *testing.T) {
-		store, err := mockstore.NewMockStore()
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, store.Close()) })
-
 		ctrl := gomock.NewController(t)
 		sysTblMgr := ddlmock.NewMockManager(ctrl)
-
-		sessCtx := mock.NewContext()
-		sessCtx.Store = store
-		if sessCtx.GetSessionVars().TxnCtx == nil {
-			sessCtx.GetSessionVars().TxnCtx = &variable.TransactionContext{}
-		}
-		w := newWorker(ctx, generalWorker, nil, nil, newTestDDLCtx(ctx, store, nil))
-		w.sess = sess.NewSession(sessCtx)
-		t.Cleanup(w.sess.Rollback)
+		w, _ := newSavepointTestWorker(t, ctx, store, nil, nil)
 
 		job := &model.Job{ID: 102, Version: model.GetJobVerInUse(), Type: model.ActionModifyEngineAttribute}
 		rawBytes, err := job.Encode(true)
@@ -267,9 +257,6 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 
 	sessCtx := mock.NewContext()
 	sessCtx.Store = store
-	if sessCtx.GetSessionVars().TxnCtx == nil {
-		sessCtx.GetSessionVars().TxnCtx = &variable.TransactionContext{}
-	}
 	se := sess.NewSession(sessCtx)
 	require.NoError(t, se.Begin(context.Background()))
 	t.Cleanup(se.Rollback)
@@ -381,12 +368,7 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 	t.Run("migrated actions default by result", func(t *testing.T) {
 		migrated := []*model.Job{
 			{Type: model.ActionModifyEngineAttribute},
-			{
-				Type: model.ActionMultiSchemaChange,
-				MultiSchemaInfo: &model.MultiSchemaInfo{
-					SubJobs: []*model.SubJob{{Type: model.ActionModifyEngineAttribute}},
-				},
-			},
+			{Type: model.ActionMultiSchemaChange},
 		}
 		for _, job := range migrated {
 			job.State = model.JobStateRunning
@@ -428,10 +410,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 	t.Run("lost owner aborts before apply", func(t *testing.T) {
 		ctx := context.Background()
 		ownerMgr := owner.NewMockManager(ctx, "not-owner", store, ddlutil.DDLOwnerKey)
-		sessCtx := mock.NewContext()
-		sessCtx.Store = store
-		w := newWorker(ctx, generalWorker, nil, nil, newTestDDLCtx(ctx, store, ownerMgr))
-		w.sess = sess.NewSession(sessCtx)
+		w, sessCtx := newSavepointTestWorker(t, ctx, store, ownerMgr, nil)
 		require.NoError(t, w.sess.Begin(ctx))
 		txn, err := w.sess.Txn()
 		require.NoError(t, err)
@@ -457,10 +436,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 
 		workCtx, cancel := context.WithCancel(baseCtx)
 		cancel()
-		sessCtx := mock.NewContext()
-		sessCtx.Store = store
-		w := newWorker(workCtx, generalWorker, nil, nil, newTestDDLCtx(baseCtx, store, ownerMgr))
-		w.sess = sess.NewSession(sessCtx)
+		w, _ := newSavepointTestWorker(t, workCtx, store, ownerMgr, nil)
 		require.NoError(t, w.sess.Begin(baseCtx))
 
 		_, err = w.applyStepOutcome(&jobContext{ctx: baseCtx}, model.NewJobW(&model.Job{ID: 2}, nil), nil, stepOutcome{
@@ -469,34 +445,34 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 	})
 
-	t.Run("abandon round rolls back and returns outcome err", func(t *testing.T) {
+	t.Run("revertible cancelled sub-job with error discards writes", func(t *testing.T) {
 		ctx := context.Background()
-		ownerID := "abandon-owner"
-		ownerMgr := owner.NewMockManager(ctx, ownerID, store, ddlutil.DDLOwnerKey)
-		owner.MockGlobalStateEntry.OwnerKey(store.UUID(), ddlutil.DDLOwnerKey).SetOwner(ownerID)
-		t.Cleanup(func() {
-			owner.MockGlobalStateEntry.OwnerKey(store.UUID(), ddlutil.DDLOwnerKey).UnsetOwner(ownerID)
-		})
-
-		sessCtx := mock.NewContext()
-		sessCtx.Store = store
-		w := newWorker(ctx, generalWorker, nil, nil, newTestDDLCtx(ctx, store, ownerMgr))
-		w.sess = sess.NewSession(sessCtx)
+		w, _ := newSavepointTestWorker(t, ctx, store, nil, nil)
 		require.NoError(t, w.sess.Begin(ctx))
 		txn, err := w.sess.Txn()
 		require.NoError(t, err)
-		require.NoError(t, txn.Set(kv.Key("k2"), []byte("v2")))
 
-		abandonErr := errors.New("abandon step")
-		ver, err := w.applyStepOutcome(&jobContext{ctx: ctx}, model.NewJobW(&model.Job{ID: 3}, nil), nil, stepOutcome{
-			finish: stepFinishAbandonRound,
-			err:    abandonErr,
-		})
+		job := &model.Job{
+			ID:      3,
+			Version: model.JobVersion2,
+			Type:    model.ActionMultiSchemaChange,
+			State:   model.JobStateRunning,
+			MultiSchemaInfo: &model.MultiSchemaInfo{
+				Revertible: true,
+				SubJobs: []*model.SubJob{
+					{Type: model.ActionNone, State: model.JobStateNone, Revertible: true},
+				},
+			},
+		}
+		jobCtx := &jobContext{ctx: ctx, logger: zap.NewNop(), metaMut: meta.NewMutator(txn)}
+
+		ver, err := onMultiSchemaChange(w, jobCtx, job)
 		require.Zero(t, ver)
-		require.ErrorIs(t, err, abandonErr)
-		curTxn, err := sessCtx.Txn(false)
-		require.NoError(t, err)
-		require.False(t, curTxn != nil && curTxn.Valid())
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "%v", err)
+		require.NotNil(t, jobCtx.stepOutcome)
+		require.True(t, jobCtx.stepOutcome.discardWrites)
+		require.True(t, jobCtx.stepOutcome.restoreEntryJob)
+		require.Equal(t, model.JobStateRollingback, job.State)
 	})
 
 	t.Run("restored baseline preserves RawArgs in persisted row even if outcome updateRawArgs is true", func(t *testing.T) {
@@ -521,16 +497,11 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 
 		baseCtx := mock.NewContext()
 		baseCtx.Store = store
-		if baseCtx.GetSessionVars().TxnCtx == nil {
-			baseCtx.GetSessionVars().TxnCtx = &variable.TransactionContext{}
-		}
 		rowCtx := &jobMetaRowContext{
 			Context: baseCtx,
 			rows:    map[int64][]byte{entryJob.ID: append([]byte(nil), entryBytes...)},
 		}
-		w := newWorker(ctx, generalWorker, nil, nil, newTestDDLCtx(ctx, store, ownerMgr))
-		w.sess = sess.NewSession(rowCtx)
-		t.Cleanup(w.sess.Rollback)
+		w, _ := newSavepointTestWorker(t, ctx, store, ownerMgr, rowCtx)
 
 		txn, err := w.prepareTxn(entryJob)
 		require.NoError(t, err)

@@ -53,7 +53,7 @@ Steps that use `jobContext.mustRollbackTxnOnError` discard the entire transactio
 on error before persisting either a retry or a cancelled job. Actions migrated to
 the unified step-boundary contract (`stepSavepoint` and `stepOutcome` in
 `pkg/ddl/step_savepoint.go`, such as `ActionModifyEngineAttribute`,
-multi-schema jobs containing it, and recovered step panics) capture an entry
+`ActionMultiSchemaChange`, and recovered step panics) capture an entry
 `MemDBCheckpoint` (when `txn.Len() == 0`), `TransactionContext` savepoint, and
 entry job bytes before `runOneJobStep`; on discard, they either roll back
 in-place on the same optimistic TSO or fall back to transaction rollback, reopen,

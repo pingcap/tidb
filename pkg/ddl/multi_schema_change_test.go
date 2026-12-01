@@ -178,7 +178,7 @@ func TestMultiSchemaChangeSetSchemaDiffRetry(t *testing.T) {
 			}
 		}
 	})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
 		if job.Query == sql && injected.Load() {
 			mu.Lock()
 			after = []*model.SubJob{job.MultiSchemaInfo.SubJobs[0].Clone(), job.MultiSchemaInfo.SubJobs[1].Clone()}
@@ -300,7 +300,7 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 			}
 		})
 		testfailpoint.EnableCall(
-			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
 			func(job *model.Job) {
 				if job.Query == sql && injected.Load() {
 					rolledBack.Store(true)

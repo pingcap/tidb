@@ -221,6 +221,9 @@ type worker struct {
 	sess            *sess.Session // sess is used and only used in running DDL job.
 	delRangeManager delRangeManager
 	seqAllocator    *atomic.Uint64
+	// Policy SQL can flush earlier metadata writes into the transaction.
+	// A failed step must roll back the transaction rather than only its last statement.
+	maskingPolicyTxn bool
 
 	*ddlCtx
 }
@@ -762,6 +765,7 @@ func (w *worker) transitOneJobStep(
 	jobW *model.JobW,
 ) (int64, error) {
 	jobCtx.mustRollbackTxnOnError = false
+	w.maskingPolicyTxn = false
 	jobCtx.stepOutcome = nil
 	defer func() {
 		jobCtx.stepOutcome = nil
@@ -837,6 +841,7 @@ func (w *worker) transitOneJobStep(
 		jobCtx.pendingReorgRU = 0
 	}()
 	restoreAll, restoreKV := snapshotJobStepState(job)
+	wasRollingback := job.IsRollingback()
 	res := w.runOneJobStep(jobCtx, job)
 	schemaVer, updateRawArgs, runJobErr := res.ver, res.updateRawArgs, res.err
 
@@ -850,9 +855,13 @@ func (w *worker) transitOneJobStep(
 		return 0, err
 	}
 
+	policyStepFailed := w.maskingPolicyTxn && (runJobErr != nil || job.IsCancelled() || job.IsCancelling() || job.IsRollingback() && !wasRollingback)
+	if policyStepFailed {
+		jobCtx.mustRollbackTxnOnError = true
+	}
 	// countForError consumes errors for cancelled jobs, so cancellation must
 	// also trigger a full rollback when internal SQL has flushed step writes.
-	if runJobErr != nil || job.IsCancelled() {
+	if runJobErr != nil || job.IsCancelled() || policyStepFailed {
 		if jobCtx.mustRollbackTxnOnError {
 			// Discard all mutations from this job step, including related-table
 			// updates and ones made while the job is already rolling back.
@@ -931,9 +940,6 @@ func (w *worker) commitActiveJobStep(
 		w.sess.Rollback()
 		return 0, err
 	}
-	if handledErr {
-		schemaVer = 0
-	}
 	// reset the SQL digest to make topsql work right.
 	w.sess.GetSessionVars().StmtCtx.ResetSQLDigest(job.Query)
 	err = w.sess.Commit(w.workCtx)
@@ -942,11 +948,18 @@ func (w *worker) commitActiveJobStep(
 	}
 	// Do not hold the global schema version lock during the retry sleep.
 	jobCtx.unlockSchemaVersion(jobCtx, job.ID)
+	if handledErr {
+		return 0, nil
+	}
 	jobCtx.addUnSynced(job.ID)
 
-	// If error is non-retryable, we can ignore the sleep.
-	if runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount) {
+	// If error is non-retryable, we can ignore the sleep unless the job is in a
+	// non-rollbackable state and must keep retrying to roll forward.
+	retryableErr := runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount)
+	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
+	}
+	if retryableErr || (runJobErr != nil && job.State == model.JobStateRunning && !job.IsRollbackable()) {
 		jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
 			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr))
 		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
@@ -1105,7 +1118,11 @@ func (w *worker) runOneJobStep(
 	defer tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s runOneJobStep", w),
 		func() {
 			res.panicked = true
-			w.countForPanic(jobCtx, job)
+			if !jobCtx.inInnerRunOneJobStep {
+				w.countForPanic(jobCtx, job)
+			} else if err1 := w.loadGlobalVars(vardef.TiDBDDLErrorCountLimit); err1 != nil {
+				jobCtx.logger.Error("load DDL global variable failed", zap.Error(err1))
+			}
 		}, false)
 
 	r := tracing.StartRegion(jobCtx.ctx, "ddlWorker.runOneJobStep")
@@ -1441,9 +1458,6 @@ func (w *worker) loadGlobalVars(varName ...string) error {
 
 func toTError(err error) *terror.Error {
 	if err == nil {
-		return nil
-	}
-	if tErr, ok := err.(*terror.Error); ok && tErr == nil {
 		return nil
 	}
 	originErr := errors.Cause(err)
