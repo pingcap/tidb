@@ -17,6 +17,7 @@ package builder
 import (
 	"github.com/pingcap/tidb/pkg/distsql"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -75,6 +76,9 @@ func ConstructDAGReq(ctx sessionctx.Context, plans []plannercore.PhysicalPlan, s
 		dagReq.DivPrecisionIncrement = &divPrecIncr
 	}
 	if storeType == kv.TiFlash {
+		if !ctx.GetSessionVars().EnableTiFlashNGramBloom {
+			dagReq.Flags |= model.FlagDisableTiFlashNGramBloom
+		}
 		var executors []*tipb.Executor
 		executors, err = ConstructTreeBasedDistExec(ctx.GetBuildPBCtx(), plans[0])
 		dagReq.RootExecutor = executors[0]

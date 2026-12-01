@@ -47,4 +47,7 @@ const (
 	FlagInLoadDataStmt = 1 << 10
 	// FlagInRestrictedSQL indicates if this request is in a restricted SQL. Auto Analyze is one example
 	FlagInRestrictedSQL = 1 << 11
+	// FlagDisableTiFlashNGramBloom disables LIKE pruning with NGram Bloom summaries for this TiFlash DAG.
+	// The clear bit preserves the behavior of requests from older senders.
+	FlagDisableTiFlashNGramBloom = 1 << 12
 )

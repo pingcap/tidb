@@ -518,8 +518,8 @@ func GetDropIndexInfos(
 	cols := tblInfo.Columns
 loop:
 	for _, idxInfo := range tblInfo.Indices {
-		// Import rebuilds KV indexes. Keep indexes maintained by TiFlash in the schema.
-		if idxInfo.State != model.StatePublic || idxInfo.IsNonKVIndex() {
+		// TiFlash builds NGRAM_BLOOM as it writes the imported data.
+		if idxInfo.State != model.StatePublic || idxInfo.IsNgramBloomIndex() {
 			remainIndexes = append(remainIndexes, idxInfo)
 			continue
 		}

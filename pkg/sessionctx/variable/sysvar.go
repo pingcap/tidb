@@ -1985,6 +1985,10 @@ var defaultSysVars = []*SysVar{
 		s.TiFlashFastScan = TiDBOptOn(val)
 		return nil
 	}},
+	{Scope: ScopeGlobal | ScopeSession, Name: TiDBEnableTiFlashNGramBloom, Type: TypeBool, Value: BoolToOnOff(DefTiDBEnableTiFlashNGramBloom), IsHintUpdatableVerified: true, SetSession: func(s *SessionVars, val string) error {
+		s.EnableTiFlashNGramBloom = TiDBOptOn(val)
+		return nil
+	}},
 	{Scope: ScopeGlobal | ScopeSession, Name: TiDBMPPStoreFailTTL, Type: TypeStr, Value: DefTiDBMPPStoreFailTTL, SetSession: func(s *SessionVars, val string) error {
 		s.MPPStoreFailTTL = val
 		return nil

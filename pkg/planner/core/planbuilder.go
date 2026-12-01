@@ -1301,7 +1301,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 	for _, index := range tblInfo.Indices {
 		if index.State == model.StatePublic {
 			if index.FullTextInfo != nil || index.IsNgramBloomIndex() {
-				// The TiFlash scan consults available Bloom filters internally.
+				// FULLTEXT and NGRAM_BLOOM have no TiKV access path.
 				continue
 			}
 			// Filter out invisible index, because they are not visible for optimizer
@@ -1928,8 +1928,8 @@ func (b *PlanBuilder) buildPhysicalIndexLookUpReaders(ctx context.Context, dbNam
 
 	for _, idx := range indices {
 		idxInfo := idx.Meta()
-		if idxInfo.IsNonKVIndex() || (tblInfo.IsCommonHandle && idxInfo.Primary) {
-			// Only secondary TiKV indexes have entries to check.
+		if idxInfo.IsNgramBloomIndex() || (tblInfo.IsCommonHandle && idxInfo.Primary) {
+			// Neither has a separate TiKV index to scan.
 			continue
 		}
 		if idxInfo.State != model.StatePublic {
@@ -2502,12 +2502,16 @@ func getColOffsetForAnalyze(colsInfo []*model.ColumnInfo, colID int64) int {
 }
 
 func skipNonKVIndexForAnalyze(ctx base.PlanContext, idx *model.IndexInfo) bool {
-	if !idx.IsNonKVIndex() {
-		return false
-	}
-	kind := strings.ToLower(idx.Tp.String())
-	if idx.VectorInfo != nil {
+	var kind string
+	switch {
+	case idx.VectorInfo != nil:
 		kind = "vector"
+	case idx.FullTextInfo != nil:
+		kind = "fulltext"
+	case idx.IsNgramBloomIndex():
+		kind = "ngram_bloom"
+	default:
+		return false
 	}
 	ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing %s index is not supported, skip %s", kind, idx.Name.L))
 	return true

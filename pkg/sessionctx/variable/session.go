@@ -1534,6 +1534,8 @@ type SessionVars struct {
 	// TiFlashFastScan indicates whether use fast scan in TiFlash
 	TiFlashFastScan bool
 
+	EnableTiFlashNGramBloom bool
+
 	// PrimaryKeyRequired indicates if sql_require_primary_key sysvar is set
 	PrimaryKeyRequired bool
 
@@ -2318,6 +2320,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		Enable3StageDistinctAgg:       DefTiDB3StageDistinctAgg,
 		MaxAllowedPacket:              DefMaxAllowedPacket,
 		TiFlashFastScan:               DefTiFlashFastScan,
+		EnableTiFlashNGramBloom:       DefTiDBEnableTiFlashNGramBloom,
 		EnableTiFlashReadForWriteStmt: true,
 		ForeignKeyChecks:              DefTiDBForeignKeyChecks,
 		HookContext:                   hctx,

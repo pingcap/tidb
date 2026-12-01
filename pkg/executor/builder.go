@@ -692,8 +692,12 @@ func (b *executorBuilder) buildCleanupIndex(v *plannercore.CleanupIndex) exec.Ex
 		b.err = errors.Errorf("vector index `%v` is not supported for cleanup index", v.IndexName)
 		return nil
 	}
-	if index.Meta().FullTextInfo != nil || index.Meta().IsNgramBloomIndex() {
-		b.err = errors.Errorf("%s index `%v` is not supported for cleanup index", strings.ToLower(index.Meta().Tp.String()), v.IndexName)
+	if index.Meta().FullTextInfo != nil {
+		b.err = errors.Errorf("fulltext index `%v` is not supported for cleanup index", v.IndexName)
+		return nil
+	}
+	if index.Meta().IsNgramBloomIndex() {
+		b.err = errors.Errorf("ngram_bloom index `%v` is not supported for cleanup index", v.IndexName)
 		return nil
 	}
 	e := &CleanupIndexExec{
