@@ -331,6 +331,7 @@ mod self_insert_select_source;
 mod self_referencing_fk_source;
 mod sem_source;
 mod sequence_create_defaults_source;
+mod session_test_nontransactionaltest_nontransactional_test;
 mod sequence_function_values_source;
 mod sequence_functions_source;
 mod sequence_lastval_setval_source;

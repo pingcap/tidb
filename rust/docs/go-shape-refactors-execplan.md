@@ -569,7 +569,23 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `mockPlanRowCount` (it rewrites the plan's stats while encoding; the
   Rust encoder reads an immutable plan). Tests: Go `TestIssue52902`,
   `TestIndexMergeLimitNotPushedOnPartialSideButKeepOrder`,
-  `TestShowColumnsWithSubQueryView`.
+  `TestShowColumnsWithSubQueryView`. Found by the last: a view's column
+  types were built with subquery preprocessing on (Go builds them with
+  `PlanBuilderOptNoExecution`), so `SHOW COLUMNS` ran the view's scalar
+  subqueries; fixed.
+- [x] R5-8 (2026-12-01) `pkg/session` non-transactional DML: `batchDMLError`
+  and `CheckMaxExecutionTime`. Found by the second: Go keeps
+  `MaxExecutionTime` at 0 until `buildShardJobs` returns (a deferred
+  restore after the failpoint); Rust restored it before building the jobs.
+  Tests: Go `TestNonTransactionalDMLErrorMessage` (a first-job failure is
+  the cause the server sends, not Go testkit's annotation) and
+  `TestNonTransactionalDmlIgnoreMaxExecutionTime`. Structural, not site
+  ports (left): the `assertTxnManager*` family (Go's `Compiler.Compile` /
+  `ExecStmt` / `runStmt` choke points are spread over the Rust session's
+  per-statement dispatch paths; Go `txn_context_test.go`'s 18 tests need
+  them), `txnRetryPreExecError` / `preCommitHook` (Go's transaction-history
+  `session.retry`; Rust replays one statement), and the index merge
+  reader's 19 (Go's worker goroutines; the Rust reader is serial).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

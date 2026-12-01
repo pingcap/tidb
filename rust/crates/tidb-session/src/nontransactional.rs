@@ -289,14 +289,41 @@ impl Session {
                 },
                 NonTransactionalInput::ShardRows(rows),
             ) => {
-                self.restore_shard_select_overrides(dml);
-                let jobs =
-                    build_shard_jobs(&dml.stmt, rows?, shard_column_info.as_ref(), max_chunk_size)?;
+                // Go `buildShardJobs` restores `SelectLimit` right after the
+                // shard SELECT, and `MaxExecutionTime` only when it returns.
+                let max_execution_time = match dml.shard_select_overrides.take() {
+                    Some((select_limit, max_execution_time)) => {
+                        self.restore_system_var("sql_select_limit", select_limit);
+                        Some(max_execution_time)
+                    }
+                    None => None,
+                };
+                let mut jobs = rows.and_then(|rows| {
+                    build_shard_jobs(&dml.stmt, rows, shard_column_info.as_ref(), max_chunk_size)
+                });
+                if jobs.is_ok() {
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/CheckMaxExecutionTime", |value| {
+                        if value.bool() && self.vars.max_execution_time() > 0 {
+                            jobs = Err(plain_error("injected max execution time exceeded error"));
+                        }
+                    });
+                }
+                if let Some(max_execution_time) = max_execution_time {
+                    self.restore_system_var("max_execution_time", max_execution_time);
+                }
+                let jobs = jobs?;
                 let run = self.prepare_non_transactional_jobs(jobs, &dml.stmt, &table_name)?;
                 self.advance_non_transactional_jobs(dml, run)
             }
             (NonTransactionalPhase::Jobs(mut run), NonTransactionalInput::JobDone(outcome)) => {
                 let index = run.next;
+                // collect errors
+                let mut outcome = outcome;
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/batchDMLError", |value| {
+                    if value.bool() {
+                        outcome = Err(plain_error("injected batch(non-transactional) DML error"));
+                    }
+                });
                 if let Err(error) = outcome {
                     run.jobs[index].err = Some(error);
                 }
