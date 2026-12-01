@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	field_types "github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -65,6 +66,9 @@ const (
 	mviewCutoverPurgeLockTimeout                          = time.Minute
 	mviewShadowTableRetention                             = 7 * 24 * time.Hour
 )
+
+// This job-only authorization stays in a map preserved by pre-fix owner codecs.
+const mviewBuildReadOnlySchemaKey = "__tidb_mview_build_read_only_schema"
 
 func (w *worker) acquireMLogPurgeAdvisoryLockForCutover(jobCtx *jobContext, job *model.Job, mlogID int64) (err error) {
 	timeout := mviewCutoverPurgeLockTimeout
@@ -847,6 +851,9 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	}
 	if err := initMaterializedViewReorgMetaFromVariables(job, ctx); err != nil {
 		return err
+	}
+	if privilege.CanWriteReadOnlySchema(ctx, schema.Name.L) {
+		job.SessionVars[mviewBuildReadOnlySchemaKey] = schema.Name.L
 	}
 	job.AddSystemVars(vardef.TiDBScatterRegion, getScatterScopeFromSessionctx(ctx))
 	AddMViewExecutionSessionVarsToJob(job, sessionVars)

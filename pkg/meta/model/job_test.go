@@ -77,6 +77,7 @@ func TestJobCodec(t *testing.T) {
 	job.BinlogInfo.AddDBInfo(123, &DBInfo{ID: 1, Name: ast.NewCIStr("test_history_db")})
 	job.BinlogInfo.AddTableInfo(123, &TableInfo{ID: 1, Name: ast.NewCIStr("test_history_tbl")})
 	job.SetResumeReason(JobResumeReasonKVDiskFull)
+	job.SessionVars = map[string]string{"__tidb_mview_build_read_only_schema": "test"}
 
 	require.Equal(t, false, job.IsCancelled())
 	b, err := job.Encode(false)
@@ -85,6 +86,7 @@ func TestJobCodec(t *testing.T) {
 	err = newJob.Decode(b)
 	require.NoError(t, err)
 	require.Equal(t, job.RU, newJob.RU)
+	require.Equal(t, job.SessionVars, newJob.SessionVars)
 	require.Equal(t, job.BinlogInfo, newJob.BinlogInfo)
 	require.NoError(t, err)
 	require.Greater(t, len(newJob.String()), 0)
@@ -113,9 +115,11 @@ func TestJobCodec(t *testing.T) {
 	legacyJob := &Job{}
 	require.NoError(t, legacyJob.Decode([]byte(`{"id":1}`)))
 	require.Zero(t, legacyJob.RU)
+	require.Empty(t, legacyJob.SessionVars)
 	zeroRUJobBytes, err := legacyJob.Encode(true)
 	require.NoError(t, err)
 	require.NotContains(t, string(zeroRUJobBytes), `"ru"`)
+	require.NotContains(t, string(zeroRUJobBytes), `"session_vars"`)
 
 	job.State = JobStateDone
 	require.True(t, job.IsDone())
@@ -189,6 +193,7 @@ func TestJobClone(t *testing.T) {
 		MultiSchemaInfo:     nil,
 		ResumeReason:        &JobResumeReason{Type: JobResumeReasonKVDiskFull},
 	}
+	job.SessionVars = map[string]string{"__tidb_mview_build_read_only_schema": "test"}
 	clone := job.Clone()
 	require.Equal(t, job.ID, clone.ID)
 	require.Equal(t, job.Type, clone.Type)
@@ -200,6 +205,7 @@ func TestJobClone(t *testing.T) {
 	require.Equal(t, job.RU, clone.RU)
 	require.Equal(t, job.MultiSchemaInfo, clone.MultiSchemaInfo)
 	require.Equal(t, job.ResumeReason, clone.ResumeReason)
+	require.Equal(t, job.SessionVars, clone.SessionVars)
 	require.True(t, clone.CheckSchemaReadOnly)
 }
 
