@@ -405,6 +405,15 @@ fn go_projection_benefits_from_pushed_down() {
     assert!(projection_benefits_from_pushed_down(&arrow, 3));
 }
 
+/// Go `forcePushDownTiKV`: in debug usage every projection is pushed down.
+#[test]
+fn force_push_down_tikv_pushes_every_projection() {
+    let bare_unquote = vec![func("json_unquote", vec![json_col(1)])];
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/forcePushDownTiKV", "return");
+    assert!(projection_benefits_from_pushed_down(&bare_unquote, 3));
+    assert!(projection_benefits_from_pushed_down(&[col(0), col(1)], 2));
+}
+
 /// NEW COVERAGE: `IsColOpCol` needs both sides to be columns.
 #[test]
 fn is_col_op_col_needs_two_columns() {

@@ -85,6 +85,7 @@ prost = { workspace = true }
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-exprstatic = { path = "../tidb-exprstatic" }
 prost = { workspace = true }

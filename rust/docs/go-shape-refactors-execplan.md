@@ -724,6 +724,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `pkg/distsql`: `mockNextRawError` (Go `TestAnalyzeNextRawErrorNoLeak`),
   `TryCopLiteWorker` (Go `TestIssue48756`; no test observes which worker
   runs, so its mutant survives).
+- [x] R5-20 (2026-12-01) `pkg/expression`: `PushDownTestSwitcher` (Go
+  `TestPushDownSwitcher`, with its ATAN2 signed-zero cases) and
+  `forcePushDownTiKV` (its "narrowing" note removed). Left:
+  `PanicIfPbCodeUnspecified` (Go's message is the builtin's Go type name),
+  `jsonSchemaValidDisableCacheRefresh`; planner `checkOptimizeCountOne` /
+  `failIfAlternativeLogicalPlanRoundTriggered` (the planner context has no
+  statement text); table `corruptMutations` (needs Go's
+  `MemBuffer.RemoveFromBuffer`; no Go test uses it),
+  `duringTableCommonRemoveRecord`, `mockRenewLeaseABA*`.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

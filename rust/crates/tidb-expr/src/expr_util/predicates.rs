@@ -356,11 +356,13 @@ fn json_unquote_benefits_from_pushed_down(
 /// strict: only the JSON functions TiKV evaluates well, plus pure column
 /// pruning. Virtual columns are not considered -- this asks about speed, not
 /// about whether the push-down would be correct.
-///
-/// `// narrowing:` Go's `forcePushDownTiKV` failpoint, which short-circuits to
-/// `true` for debugging, has no failpoint mechanism here.
 #[must_use]
 pub fn projection_benefits_from_pushed_down(exprs: &[Expression], input_schema_len: usize) -> bool {
+    // In debug usage, we need to force push down projections to tikv to check
+    // tikv expression behavior.
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/forcePushDownTiKV").is_some() {
+        return true;
+    }
     let mut all_col_ref = true;
     let mut col_ref_count = 0usize;
     for expr in exprs {
