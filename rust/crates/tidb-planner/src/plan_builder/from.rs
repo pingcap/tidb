@@ -1710,6 +1710,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let plan = built.map_err(|error| {
             use tidb_planner_core_base::PlanErrorKind;
             use tidb_plannererrors as pe;
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/BuildDataSourceFailed");
             // Go BuildDataSourceFromView preserves these planner errors;
             // ordinary missing dependencies instead invalidate the view.
             // A message-only refusal of this tier is `ErrInternal`'s kind.

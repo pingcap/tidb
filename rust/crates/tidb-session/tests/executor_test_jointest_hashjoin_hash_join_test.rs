@@ -339,3 +339,31 @@ fn test_issue20270() {
         .expect("the probe is interrupted");
     assert_eq!(err.code, 1317, "{}", err.message);
 }
+
+/// Go `TestIssue52902`.
+#[test]
+fn test_issue52902() {
+    let mut tk = TestKit::new();
+    // index hash join with semi join
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/MockOnlyEnableIndexHashJoinV2",
+        "return(true)",
+    );
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t0");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("create table t1 (x int, y int)");
+    tk.must_exec("create table t0 (a int, b int, key (`b`))");
+    tk.must_exec("insert into t1 values(103, 600)");
+    tk.must_exec("insert into t1 values(100, 200)");
+    tk.must_exec("insert into t0 values( 105, 400)");
+    tk.must_exec("insert into t0 values( 104, 300)");
+    tk.must_exec("insert into t0 values( 103, 300)");
+    tk.must_exec("insert into t0 values( 102, 200)");
+    tk.must_exec("insert into t0 values( 101, 200)");
+    tk.must_exec("insert into t0 values( 100, 200)");
+    tk.must_query(
+        "select * from t1 where 1 = 1 and case when t1.x < 1000 then 1 = 1 when t1.x < 2000 then not exists (select 1 from t0 where t0.b = t1.y) else 1 = 1 end",
+    )
+    .check(["100 200", "103 600"]);
+}

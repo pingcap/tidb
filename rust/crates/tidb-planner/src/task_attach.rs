@@ -1571,6 +1571,12 @@ pub(crate) fn attach2_task_in(
                 );
                 plan.base_mut().base.set_schema(merged);
             }
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/CheckMPPWindowSchemaLength", |_| {
+                let len = |schema: Option<&tidb_expr::schema::Schema>| schema.map_or(0, |schema| schema.columns.len());
+                if len(plan.schema()) != len(child_schema.as_ref()) + window_func_count {
+                    panic!("mpp physical window has incorrect schema length");
+                }
+            });
             Ok(attach_plan_2_task(plan, mpp))
         }
         // Otherwise: convert the child to a root task and attach.

@@ -285,6 +285,14 @@ impl Walk<'_> {
 
     /// Go `calculateTiFlashStreamCountUsingMinLogicalCores`.
     fn stream_count_using_min_logical_cores(&self, servers: &[tidb_sessionctx::TiFlashServer]) -> Option<u64> {
+        // Go `getTiFlashServerMinLogicalCores`.
+        let mut injected = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockTiFlashStreamCountUsingMinLogicalCores", |value| {
+            injected = Some(value.string().parse::<u64>().ok());
+        });
+        if let Some(cores) = injected {
+            return cores;
+        }
         self.cluster.and_then(|cluster| cluster.min_logical_cores(servers))
     }
 

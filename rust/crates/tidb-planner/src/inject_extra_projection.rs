@@ -70,10 +70,6 @@ pub struct InjectContext<'a> {
 
 /// Go `InjectExtraProjection` (`rule_inject_extra_projection.go:39`).
 ///
-/// Go's failpoint `DisableProjectionPostOptimization` short-circuits the
-/// whole pass; the failpoint harness is a test-only seam and is not
-/// reproduced.
-///
 /// The bridge entry point: it owns the allocators and carries the same
 /// `skew_ratio = 1.0` the wired search context uses.
 #[must_use]
@@ -83,6 +79,11 @@ pub fn inject_extra_projection(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
 ) -> PhysicalPlan {
+    let mut disabled = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/DisableProjectionPostOptimization", |value| disabled = value.bool());
+    if disabled {
+        return plan;
+    }
     let ctx = InjectContext {
         expr_ctx,
         plan_ids,

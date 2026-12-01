@@ -519,6 +519,8 @@ pub fn physical_optimize<C: OptimizeContext>(
     col_ref_from_update_plan: &BTreeSet<i64>,
     used_stats_recorder: &dyn UsedStatsRecorder,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
+    // Go `doOptimize`, right before `physicalOptimize`.
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/ConsumeVolcanoOptimizePanic");
     let begin_physical_opt = ctx.take_begin_physical_opt().unwrap_or_else(Instant::now);
     let optimizer_cost_env = ctx.optimizer_cost_env();
     let coster = Ver2Coster::from_env(optimizer_cost_env)
@@ -605,6 +607,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_limit_push_down_threshold(ctx.limit_push_down_threshold())
     .with_paging(optimizer_cost_env.session.enable_paging)
     .with_hash_join_concurrency(optimizer_cost_env.session.hash_join_concurrency.max(1.0) as usize)
+    .with_in_restricted_sql(ctx.in_restricted_sql())
     .with_use_hash_join_v2(optimizer_cost_env.session.use_hash_join_v2)
     .with_disable_hash_join(!ctx.enable_hash_join())
     .with_apply_cache_capacity(ctx.apply_cache_capacity())

@@ -154,6 +154,8 @@ pub struct DispatchContext<'a> {
     /// Go `SessionVars.HashJoinConcurrency()`, stamped onto every hash-join
     /// candidate by `NewPhysicalHashJoin`.
     pub hash_join_concurrency: usize,
+    /// Go `SessionVars.InRestrictedSQL`, which the test failpoints skip.
+    pub in_restricted_sql: bool,
     /// Resolved session settings for the shuffle rewrite.
     pub shuffle_options: crate::shuffle_optimize::ShuffleOptions,
     /// Go `SessionVars.RiskGroupNDVSkewRatio` for cardinality estimates.
@@ -290,6 +292,7 @@ impl<'a> DispatchContext<'a> {
             limit_push_down_threshold: 5_000,
             enable_paging: true,
             hash_join_concurrency: 5,
+            in_restricted_sql: false,
             shuffle_options: Default::default(),
             group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
             use_hash_join_v2: true,
@@ -561,6 +564,13 @@ impl<'a> DispatchContext<'a> {
 
     pub const fn with_hash_join_concurrency(mut self, concurrency: usize) -> Self {
         self.hash_join_concurrency = concurrency;
+        self
+    }
+
+    /// The same context for a restricted (internal) statement.
+    #[must_use]
+    pub const fn with_in_restricted_sql(mut self, in_restricted_sql: bool) -> Self {
+        self.in_restricted_sql = in_restricted_sql;
         self
     }
 
@@ -1484,6 +1494,19 @@ fn exhaust_physical_plans(
             let (hashes, others): (Vec<_>, Vec<_>) = joins
                 .into_iter()
                 .partition(|candidate| matches!(candidate, PhysicalPlan::HashJoin(_)));
+            if !reduced.has_na_keys && prop.index_join_prop.is_none() {
+                let mut only_index_hash_join = false;
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/MockOnlyEnableIndexHashJoinV2", |value| {
+                    only_index_hash_join = value.bool() && !ctx.in_restricted_sql;
+                });
+                if only_index_hash_join {
+                    let index_hash_joins = others
+                        .into_iter()
+                        .filter(|candidate| matches!(candidate, PhysicalPlan::IndexHashJoin(_)))
+                        .collect();
+                    return Ok(one(index_hash_joins));
+                }
+            }
             // Go: the MPP joins first, then merge and index joins, then hash.
             let mut joins = mpp_joins;
             joins.extend(others);
@@ -5718,6 +5741,19 @@ fn find_best_task_4_logical_data_source_paths(
         .iter()
         .filter(|_| !prop.is_flash_prop() && !prefer_tiflash && !accesses_commit_ts)
     {
+        let mut forced_keep_order = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/forceIndexMergeKeepOrder", |_| {
+            let union = match candidate {
+                super::candidate_preparation::PreparedMerge::Union(_) => true,
+                super::candidate_preparation::PreparedMerge::IndexMerge(path) => {
+                    !path.partial_index_paths.is_empty() && !path.index_merge_is_intersection
+                }
+            };
+            forced_keep_order = union && prop.is_sort_item_empty();
+        });
+        if forced_keep_order {
+            continue;
+        }
         let mut merge_task = match candidate {
             super::candidate_preparation::PreparedMerge::Union(path) =>
                 super::index_merge_union::build_converged_union_index_merge_task(ds, path, ctx)?,

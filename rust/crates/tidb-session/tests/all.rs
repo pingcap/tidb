@@ -151,6 +151,8 @@ mod executor_suite_ddl_statements_source;
 mod executor_test_aggregate_aggregate_test;
 mod executor_test_ddl_ddl_test;
 mod executor_test_executor_executor_test;
+mod executor_test_indexmergereadtest_index_merge_reader_test;
+mod executor_test_infoschema_infoschema_test;
 mod executor_test_issuetest_executor_issue_test;
 mod executor_test_jointest_hashjoin_hash_join_test;
 mod executor_test_jointest_join_test;

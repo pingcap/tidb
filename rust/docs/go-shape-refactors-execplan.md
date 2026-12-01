@@ -559,6 +559,17 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   (needs the job manager's test exports: `LockJob`, `CheckFinishedJob`,
   `RescheduleJobs`, `UpdateHeartBeat`) and `TestTTLDeleteError` (read-only
   DDL).
+- [x] R5-7 (2026-12-01) `pkg/planner/core`: 8 of 9 failpoints
+  (`DisableProjectionPostOptimization` at both passes -- the inject pass
+  documented it as "not reproduced" -- `ConsumeVolcanoOptimizePanic`,
+  `mockTiFlashStreamCountUsingMinLogicalCores`, `mockPreferredBuildIndex`,
+  `MockOnlyEnableIndexHashJoinV2`, `forceIndexMergeKeepOrder`,
+  `CheckMPPWindowSchemaLength`, `BuildDataSourceFailed`); the dispatch
+  context now carries `InRestrictedSQL`, which two of them read. Left:
+  `mockPlanRowCount` (it rewrites the plan's stats while encoding; the
+  Rust encoder reads an immutable plan). Tests: Go `TestIssue52902`,
+  `TestIndexMergeLimitNotPushedOnPartialSideButKeepOrder`,
+  `TestShowColumnsWithSubQueryView`.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
