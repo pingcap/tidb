@@ -671,6 +671,7 @@ type mockPdClient struct {
 	tsErrors []error
 	tsCalls  atomic.Int64
 	closed   bool
+	getTS    func(context.Context) (int64, int64, error)
 }
 
 func (c *mockPdClient) GetAllStores(ctx context.Context, opts ...opt.GetStoreOption) ([]*metapb.Store, error) {
@@ -683,6 +684,9 @@ func (c *mockPdClient) ScanRegions(ctx context.Context, key, endKey []byte, limi
 
 func (c *mockPdClient) GetTS(ctx context.Context) (int64, int64, error) {
 	call := int(c.tsCalls.Add(1)) - 1
+	if c.getTS != nil {
+		return c.getTS(ctx)
+	}
 	if call < len(c.tsErrors) {
 		return 0, 0, c.tsErrors[call]
 	}
@@ -721,6 +725,7 @@ type mockImportClient struct {
 	cnt                int
 	multiIngestCheckFn func(s *metapb.Store) bool
 	apiInvokeRecorder  map[string][]uint64
+	marshalFn          func(any) ([]byte, error)
 }
 
 func newMockImportClient() *mockImportClient {
@@ -765,6 +770,7 @@ func (c *mockImportClient) MultiIngest(_ context.Context, req *sst.MultiIngestRe
 type mockWriteClient struct {
 	sst.ImportSST_WriteClient
 	writeResp *sst.WriteResponse
+	marshalFn func(any) ([]byte, error)
 }
 
 func (m mockWriteClient) Send(request *sst.WriteRequest) error {
@@ -783,9 +789,14 @@ type baseCodec interface {
 //go:linkname newContextWithRPCInfo google.golang.org/grpc.newContextWithRPCInfo
 func newContextWithRPCInfo(ctx context.Context, failfast bool, codec baseCodec, cp grpc.Compressor, comp encoding.Compressor) context.Context
 
-type mockCodec struct{}
+type mockCodec struct {
+	marshalFn func(any) ([]byte, error)
+}
 
 func (m mockCodec) Marshal(v any) ([]byte, error) {
+	if m.marshalFn != nil {
+		return m.marshalFn(v)
+	}
 	return nil, nil
 }
 
@@ -795,7 +806,7 @@ func (m mockCodec) Unmarshal(data []byte, v any) error {
 
 func (m mockWriteClient) Context() context.Context {
 	ctx := context.Background()
-	return newContextWithRPCInfo(ctx, false, mockCodec{}, nil, nil)
+	return newContextWithRPCInfo(ctx, false, mockCodec{marshalFn: m.marshalFn}, nil, nil)
 }
 
 func (m mockWriteClient) SendMsg(_ any) error {
@@ -806,7 +817,7 @@ func (c *mockImportClient) Write(ctx context.Context, opts ...grpc.CallOption) (
 	if c.apiInvokeRecorder != nil {
 		c.apiInvokeRecorder["Write"] = append(c.apiInvokeRecorder["Write"], c.store.GetId())
 	}
-	return mockWriteClient{writeResp: &sst.WriteResponse{Metas: []*sst.SSTMeta{
+	return mockWriteClient{marshalFn: c.marshalFn, writeResp: &sst.WriteResponse{Metas: []*sst.SSTMeta{
 		{RegionId: c.store.GetId()},
 	}}}, nil
 }
@@ -827,6 +838,118 @@ func (f *mockImportClientFactory) create(_ context.Context, storeID uint64) (sst
 }
 
 func (f *mockImportClientFactory) close() {}
+
+func TestUnsafeImportAndResetTS(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("skip this test on next-gen kernel")
+	}
+	ctx := context.Background()
+	regionSplitSize := int64(config.SplitRegionSize) * int64(config.MaxSplitRegionSizeRatio)
+	regionSplitKeys := int64(config.SplitRegionKeys) * int64(config.MaxSplitRegionSizeRatio)
+	physical, logical := time.Now().UnixMilli(), int64(1)
+	var tsErr, writeErr error
+	pdClient := &mockPdClient{getTS: func(context.Context) (int64, int64, error) {
+		if tsErr != nil {
+			return 0, 0, tsErr
+		}
+		allocated := logical
+		logical++
+		return physical, allocated, nil
+	}}
+	cfg := getBackendConfig(t)
+	cfg.WorkerConcurrency.Store(1)
+	local, err := NewBackendForTest(ctx, cfg, &Ingestor{pdCli: pdClient, tikvCodec: keyspace.CodecV1})
+	require.NoError(t, err)
+	local.pdCli = pdClient
+	local.splitCli = initTestSplitClient([][]byte{nil, nil}, nil)
+	local.supportMultiIngest = true
+	importClient := newMockImportClient()
+	importClient.store = &metapb.Store{Id: 1}
+	writtenTS := make([]uint64, 0, 2)
+	var writtenKVs []common.KvPair
+	importClient.marshalFn = func(v any) ([]byte, error) {
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		batch := v.(*sst.WriteRequest).GetBatch()
+		writtenTS = append(writtenTS, batch.CommitTs)
+		for _, pair := range batch.Pairs {
+			writtenKVs = append(writtenKVs, common.KvPair{Key: bytes.Clone(pair.Key), Val: bytes.Clone(pair.Value)})
+		}
+		return nil, nil
+	}
+	local.importClientFactory = &mockImportClientFactory{
+		stores: []*metapb.Store{importClient.store},
+		createClientFn: func(*metapb.Store) sst.ImportSSTClient {
+			return importClient
+		},
+	}
+	engineID := uuid.New()
+	require.NoError(t, local.OpenEngine(ctx, &backend.EngineConfig{}, engineID))
+	t.Cleanup(func() {
+		require.NoError(t, local.CloseEngine(ctx, &backend.EngineConfig{}, engineID))
+		local.Close()
+	})
+	engineVal, ok := local.engineMgr.engines.Load(engineID)
+	require.True(t, ok)
+	engine := engineVal.(*Engine)
+	expectedTS := make([]uint64, 0, 2)
+	expectedKVs := make([]common.KvPair, 0, 2)
+	for generation := range 2 {
+		pair := common.KvPair{Key: []byte{byte('a' + generation)}, Val: []byte("value")}
+		writer, err := local.LocalWriter(ctx, &backend.LocalWriterConfig{}, engineID)
+		require.NoError(t, err)
+		require.NoError(t, writer.AppendRows(ctx, nil, kv.MakeRowsFromKvPairs([]common.KvPair{pair})))
+		_, err = writer.Close(ctx)
+		require.NoError(t, err)
+		require.NoError(t, local.FlushEngine(ctx, engineID))
+		oldDB, oldTS := engine.getDB(), engine.TS
+		kvSize := int64(len(pair.Key) + len(pair.Val))
+		checkUnchanged := func() {
+			require.Same(t, oldDB, engine.getDB())
+			require.Equal(t, oldTS, engine.TS)
+			require.Equal(t, kvSize, engine.TotalSize.Load())
+			require.EqualValues(t, 1, engine.Length.Load())
+			require.EqualValues(t, generation, engine.importedKVCount.Load())
+			require.Equal(t, int64(generation)*kvSize, engine.importedKVSize.Load())
+			value, closer, err := engine.getDB().Get(pair.Key)
+			require.NoError(t, err)
+			require.Equal(t, pair.Val, value)
+			require.NoError(t, closer.Close())
+		}
+
+		tsErr = errors.New("PD unavailable")
+		require.ErrorContains(t, local.UnsafeImportAndReset(ctx, engineID, regionSplitSize, regionSplitKeys), "PD unavailable")
+		require.Equal(t, expectedTS, writtenTS, "TS allocation must fail before importing any data")
+		require.Equal(t, generation, importClient.cnt)
+		checkUnchanged()
+		tsErr = nil
+
+		if generation == 0 {
+			writeErr = errors.New("write failed")
+			require.ErrorContains(t, local.UnsafeImportAndReset(ctx, engineID, regionSplitSize, regionSplitKeys), "write failed")
+			checkUnchanged()
+			writeErr = nil
+		}
+
+		nextTS := oracle.ComposeTS(physical, logical)
+		require.NoError(t, local.UnsafeImportAndReset(ctx, engineID, regionSplitSize, regionSplitKeys))
+		expectedTS = append(expectedTS, oldTS)
+		expectedKVs = append(expectedKVs, pair)
+		require.Equal(t, expectedTS, writtenTS)
+		require.Equal(t, expectedKVs, writtenKVs)
+		require.Equal(t, generation+1, importClient.cnt)
+		require.Equal(t, nextTS, engine.TS)
+		require.NotEqual(t, oldTS, engine.TS)
+		require.NotSame(t, oldDB, engine.getDB())
+		require.Zero(t, engine.TotalSize.Load())
+		require.Zero(t, engine.Length.Load())
+		require.EqualValues(t, generation+1, engine.importedKVCount.Load())
+		require.Equal(t, int64(generation+1)*kvSize, engine.importedKVSize.Load())
+		_, _, err = engine.getDB().Get(pair.Key)
+		require.ErrorIs(t, err, pebble.ErrNotFound)
+	}
+}
 
 func TestMultiIngest(t *testing.T) {
 	allStores := []*metapb.Store{
