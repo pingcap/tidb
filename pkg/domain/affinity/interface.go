@@ -158,11 +158,29 @@ func DeleteGroupsWithRetry(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	err := retryTransientError(ctx, func(reqCtx context.Context) error {
-		return DeleteGroups(reqCtx, ids)
-	}, func(error) bool { return true })
-	if err != nil && errors.Cause(err) != context.Canceled && errors.Cause(err) != context.DeadlineExceeded {
-		logutil.BgLogger().Error("Failed to delete affinity groups after retries", zap.Error(err), zap.Strings("groupIDs", ids))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var err error
+	for i := 0; i <= maxRetryTimes; i++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		err = DeleteGroups(ctx, ids)
+		if err == nil {
+			return nil
+		}
+		if i != maxRetryTimes {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retryInterval):
+			}
+		} else {
+			// Only log error on final retry failure
+			logutil.BgLogger().Error("Failed to delete affinity groups after retries", zap.Error(err), zap.Strings("groupIDs", ids))
+		}
 	}
 	return err
 }
