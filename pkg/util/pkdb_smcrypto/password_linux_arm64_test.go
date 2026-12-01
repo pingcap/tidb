@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,7 +72,7 @@ func TestAuthPasswordHardware(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, keyIndex, version)
 	msg := append(append([]byte(DomainAuthPassword), salt...), pwd...)
-	want, err := softwareHMACSM3(key, msg)
+	want, err := smsoft.HMACSM3(key, msg)
 	require.NoError(t, err)
 	require.Equal(t, want, digest)
 

@@ -14,9 +14,7 @@ go_library(
         "//pkg/config",
         "//pkg/util/hack",
         "//pkg/util/logutil",
-        "@com_github_emmansun_gmsm//sm2",
-        "@com_github_emmansun_gmsm//sm3",
-        "@com_github_emmansun_gmsm//sm4",
+        "//pkg/util/pkdb_smsoft",
         "@com_github_trisia_randomness//:randomness",
         "@org_uber_go_zap//:zap",
     ],
@@ -28,7 +26,6 @@ go_test(
     embed = [":encryption-self-check"],
     deps = [
         "//cryptographic-card/lib",
-        "@com_github_emmansun_gmsm//sm2",
         "@com_github_stretchr_testify//require",
     ],
 )

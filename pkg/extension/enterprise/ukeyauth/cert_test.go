@@ -19,7 +19,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
-	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"math/big"
@@ -29,34 +29,33 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emmansun/gmsm/sm2"
-	"github.com/emmansun/gmsm/smx509"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smsoft/gmx509"
 	"github.com/stretchr/testify/require"
 )
 
 // newTestCA writes an SM2 root CA with arbitrary file names, the way
-// tidb-ukey enroll consumes it via -ca-cert/-ca-key.
+// tidb-ukey enroll consumes it via -ca-cert/-ca-key. The CA is created
+// through the gmx509 layer, so the active backend (pure-Go or GmSSL) is the
+// one under test.
 func newTestCA(t *testing.T) (keyPath, certPath string) {
 	t.Helper()
 	dir := t.TempDir()
-	key, err := sm2.GenerateKey(rand.Reader)
+	key, err := gmx509.GenerateSM2KeyPair()
 	require.NoError(t, err)
 	serial, err := randomSerial()
 	require.NoError(t, err)
 	now := time.Now()
-	template := &smx509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "TiDB UKey Test Root CA"},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
-		SignatureAlgorithm:    smx509.SM2WithSM3,
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              smx509.KeyUsageCertSign | smx509.KeyUsageCRLSign | smx509.KeyUsageDigitalSignature,
+	template := gmx509.CertTemplate{
+		SerialNumber: serial,
+		Subject:      gmx509.Subject{CommonName: "TiDB UKey Test Root CA"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(10 * 365 * 24 * time.Hour),
+		IsCA:         true,
+		KeyUsage:     gmx509.KeyUsageCertSign | gmx509.KeyUsageDigitalSignature,
 	}
-	der, err := smx509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	der, err := gmx509.SignCertificate(template, key.PubXY(), key, template.Subject)
 	require.NoError(t, err)
-	keyDER, err := smx509.MarshalPKCS8PrivateKey(key)
+	keyDER, err := key.PKCS8DER()
 	require.NoError(t, err)
 	keyPath = filepath.Join(dir, "tls-ca.key")
 	certPath = filepath.Join(dir, "tls-ca.pem")
@@ -82,17 +81,19 @@ func TestInitRootCA(t *testing.T) {
 	key, cert, err := loadRootCA(keyPath, certPath)
 	require.NoError(t, err)
 	require.Equal(t, "TiDB UKey SM2 CA", cert.Subject.CommonName)
-	require.True(t, cert.IsCA)
-	csrDER, err := CreateCSR(key, DeviceCertSubject("K1426230902B1477", 1))
+	csrDER, err := CreateCSR(key.SignMessage, key.PubXY(), DeviceCertSubject("K1426230902B1477", 1))
 	require.NoError(t, err)
 	deviceDER, err := SignCSR(csrDER, keyPath, certPath)
 	require.NoError(t, err)
-	deviceCert, err := smx509.ParseCertificate(deviceDER)
+	// The issued certificate must parse and verify against the CA that
+	// issued it through the active backend.
+	deviceCert, err := gmx509.ParseCertificate(deviceDER)
 	require.NoError(t, err)
-	pool := smx509.NewCertPool()
-	pool.AddCert(cert)
-	_, err = deviceCert.Verify(smx509.VerifyOptions{Roots: pool, CurrentTime: time.Now()})
+	certPEM, err := os.ReadFile(certPath)
 	require.NoError(t, err)
+	certBlock, _ := pem.Decode(certPEM)
+	require.NotNil(t, certBlock)
+	require.NoError(t, gmx509.VerifyChain(deviceCert, [][]byte{certBlock.Bytes}, time.Now()))
 }
 
 // If the certificate cannot be written, the half-created key must be rolled
@@ -108,8 +109,7 @@ func TestInitRootCARollsBackOnCertFailure(t *testing.T) {
 	require.NoFileExists(t, keyPath)
 }
 
-// A plain P-256 ECDSA root key must be rejected at load time: gmsm's
-// FromECPrivateKey refuses to convert keys on a non-SM2 curve, so the failure
+// A plain P-256 ECDSA root key must be rejected at load time, so the failure
 // surfaces at enroll instead of at every login.
 func TestLoadRootCARejectsNonSM2Key(t *testing.T) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -123,7 +123,7 @@ func TestLoadRootCARejectsNonSM2Key(t *testing.T) {
 	_, certPath := newTestCA(t)
 
 	_, _, err = loadRootCA(keyPath, certPath)
-	require.ErrorContains(t, err, "root key is not an SM2 private key")
+	require.ErrorContains(t, err, "not an SM2")
 }
 
 // testBinding returns a valid binding for an arbitrary certificate fingerprint;
@@ -140,24 +140,29 @@ func testBinding(t *testing.T, serial string, keyIndex uint32) string {
 
 // signChallenge produces the r||s signature layout returned by the vendor SDK,
 // which signs the challenge directly as the SM2 e-value.
-func signChallenge(t *testing.T, priv *sm2.PrivateKey, challenge []byte) []byte {
+func signChallenge(t *testing.T, priv *gmx509.PrivateKey, challenge []byte) []byte {
 	t.Helper()
-	r, sig, err := sm2.Sign(rand.Reader, &priv.PrivateKey, challenge)
+	sigDER, err := priv.SignDigest(challenge)
+	require.NoError(t, err)
+	var rs struct {
+		R, S *big.Int
+	}
+	_, err = asn1.Unmarshal(sigDER, &rs)
 	require.NoError(t, err)
 	out := make([]byte, 64)
-	r.FillBytes(out[:32])
-	sig.FillBytes(out[32:])
+	rs.R.FillBytes(out[:32])
+	rs.S.FillBytes(out[32:])
 	return out
 }
 
 // testDeviceCert issues a device certificate for a fresh key and returns the
 // certificate, matching binding string and private key. The key signs the
 // PKCS#10 request itself, the way the UKey does at enrollment.
-func testDeviceCert(t *testing.T, keyPath, certPath, serial string, keyIndex uint32) ([]byte, string, *sm2.PrivateKey) {
+func testDeviceCert(t *testing.T, keyPath, certPath, serial string, keyIndex uint32) ([]byte, string, *gmx509.PrivateKey) {
 	t.Helper()
-	priv, err := sm2.GenerateKey(rand.Reader)
+	priv, err := gmx509.GenerateSM2KeyPair()
 	require.NoError(t, err)
-	csrDER, err := CreateCSR(priv, DeviceCertSubject(serial, keyIndex))
+	csrDER, err := CreateCSR(priv.SignMessage, priv.PubXY(), DeviceCertSubject(serial, keyIndex))
 	require.NoError(t, err)
 	certDER, err := SignCSR(csrDER, keyPath, certPath)
 	require.NoError(t, err)
@@ -177,10 +182,9 @@ func TestIssueDeviceCertAndVerify(t *testing.T) {
 	require.Equal(t, uint32(1), b.keyIndex)
 	require.True(t, validateAuthString(binding))
 
-	pub, err := verifyDeviceCert(caCertPath, b, certDER)
+	pubXY, err := verifyDeviceCert(caCertPath, b, certDER)
 	require.NoError(t, err)
-	require.Equal(t, priv.X, pub.X)
-	require.Equal(t, priv.Y, pub.Y)
+	require.Equal(t, priv.PubXY(), pubXY)
 
 	challenge := make([]byte, challengeLength)
 	_, err = rand.Read(challenge)
@@ -219,19 +223,19 @@ func TestVerifyDeviceCertRejectsWrongCertificate(t *testing.T) {
 
 func TestVerifyDeviceCertRejectsExpiredCertificate(t *testing.T) {
 	caKeyPath, caCertPath := newTestCA(t)
-	priv, err := sm2.GenerateKey(rand.Reader)
-	require.NoError(t, err)
 	caKey, caCert, err := loadRootCA(caKeyPath, caCertPath)
 	require.NoError(t, err)
+	priv, err := gmx509.GenerateSM2KeyPair()
+	require.NoError(t, err)
 	now := time.Now()
-	template := &smx509.Certificate{
-		SerialNumber:       big.NewInt(42),
-		Subject:            pkix.Name{CommonName: "expired"},
-		NotBefore:          now.Add(-48 * time.Hour),
-		NotAfter:           now.Add(-24 * time.Hour),
-		SignatureAlgorithm: smx509.SM2WithSM3,
+	template := gmx509.CertTemplate{
+		SerialNumber: []byte{42},
+		Subject:      gmx509.Subject{CommonName: "expired"},
+		NotBefore:    now.Add(-48 * time.Hour),
+		NotAfter:     now.Add(-24 * time.Hour),
+		KeyUsage:     gmx509.KeyUsageDigitalSignature,
 	}
-	certDER, err := smx509.CreateCertificate(rand.Reader, template, caCert, &priv.PublicKey, caKey)
+	certDER, err := gmx509.SignCertificate(template, priv.PubXY(), caKey, caCert.Subject)
 	require.NoError(t, err)
 	binding, err := FormatBinding("K1426230902B1477", 1, CertFingerprint(certDER))
 	require.NoError(t, err)
@@ -333,16 +337,42 @@ func TestSignCSRWithSEC1CAKey(t *testing.T) {
 	keyPEM, err := os.ReadFile(caKeyPath)
 	require.NoError(t, err)
 	block, _ := pem.Decode(keyPEM)
-	keyAny, err := smx509.ParsePKCS8PrivateKey(block.Bytes)
+	require.NotNil(t, block)
+	// Re-wrap the PKCS #8 key as a legacy SEC 1 ECPrivateKey: the wrapper
+	// carries the curve in its algorithm field, while SEC 1 needs it inside
+	// the structure, so some tools write this format.
+	sm2Curve := asn1.ObjectIdentifier{1, 2, 156, 10197, 1, 301}
+	var pkcs8 struct {
+		Version   int
+		Algorithm struct {
+			Algorithm  asn1.ObjectIdentifier
+			Parameters asn1.ObjectIdentifier `asn1:"optional"`
+		}
+		PrivateKey []byte
+	}
+	_, err = asn1.Unmarshal(block.Bytes, &pkcs8)
 	require.NoError(t, err)
-	sec1, err := smx509.MarshalECPrivateKey(&keyAny.(*sm2.PrivateKey).PrivateKey)
+	require.Equal(t, sm2Curve, pkcs8.Algorithm.Parameters)
+	var inner struct {
+		Version    int
+		PrivateKey []byte
+		PublicKey  asn1.BitString `asn1:"optional,explicit,tag:1"`
+	}
+	_, err = asn1.Unmarshal(pkcs8.PrivateKey, &inner)
+	require.NoError(t, err)
+	sec1, err := asn1.Marshal(struct {
+		Version    int
+		PrivateKey []byte
+		NamedCurve asn1.ObjectIdentifier `asn1:"optional,explicit,tag:0"`
+		PublicKey  asn1.BitString        `asn1:"optional,explicit,tag:1"`
+	}{inner.Version, inner.PrivateKey, pkcs8.Algorithm.Parameters, inner.PublicKey})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(caKeyPath,
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: sec1}), 0o600))
 
-	priv, err := sm2.GenerateKey(rand.Reader)
+	priv, err := gmx509.GenerateSM2KeyPair()
 	require.NoError(t, err)
-	csrDER, err := CreateCSR(priv, DeviceCertSubject("K1426230902B1477", 1))
+	csrDER, err := CreateCSR(priv.SignMessage, priv.PubXY(), DeviceCertSubject("K1426230902B1477", 1))
 	require.NoError(t, err)
 	_, err = SignCSR(csrDER, caKeyPath, caCertPath)
 	require.NoError(t, err)

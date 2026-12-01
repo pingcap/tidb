@@ -45,3 +45,8 @@ coverage-loadablefunc.dat
 tidb-enterprise-utilities
 tidb-security-advanced
 *.test.bin
+
+# GmSSL build output produced by `go generate ./pkg/util/pkdb_smsoft/...`;
+# only the README (linker-error guidance) is tracked.
+pkg/util/pkdb_smsoft/gmssl-libs/*
+!pkg/util/pkdb_smsoft/gmssl-libs/README.md

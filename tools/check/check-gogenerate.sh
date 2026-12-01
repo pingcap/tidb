@@ -15,6 +15,12 @@
 
 set -euo pipefail
 
+# Build the static GmSSL library first: `go generate ./...` runs package
+# generators in import-path order, and earlier packages (e.g. planner) spawn
+# `go run` programs that compile pkg/util/pkdb_smsoft, whose cgo code needs
+# the gmssl-libs headers on a fresh checkout. The step is idempotent and
+# skips instantly once libgmssl.a exists.
+go generate ./pkg/util/pkdb_smsoft/...
 go generate ./...
 pushd pkg/parser && make generate && popd
 go fmt ./...

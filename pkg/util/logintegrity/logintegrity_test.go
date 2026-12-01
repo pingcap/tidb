@@ -16,7 +16,6 @@ package logintegrity
 
 import (
 	"bytes"
-	"crypto/hmac"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emmansun/gmsm/sm3"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
@@ -53,14 +52,17 @@ func (m *memoryOutput) Close() error {
 	return nil
 }
 
-// testSignerKey is the fixed key used by every test.
-const testSignerKey = "test-key"
+// testSignerKey is the fixed key used by every test. It is 16 bytes, the
+// minimum length accepted by every software HMAC-SM3 backend.
+const testSignerKey = "test-key-test-key"
 
 func testSigner() Signer {
 	return func(data []byte) ([]byte, uint32, error) {
-		mac := hmac.New(sm3.New, []byte(testSignerKey))
-		_, _ = mac.Write(data)
-		return mac.Sum(nil), 1, nil
+		mac, err := smsoft.HMACSM3([]byte(testSignerKey), data)
+		if err != nil {
+			return nil, 0, err
+		}
+		return mac, 1, nil
 	}
 }
 
@@ -214,7 +216,7 @@ func TestManifestRecordFormat(t *testing.T) {
 		require.Contains(t, rec, key)
 	}
 	require.Len(t, rec, len(keys))
-	sum := sm3.Sum([]byte("hello"))
+	sum := smsoft.Sum([]byte("hello"))
 	require.Equal(t, float64(FormatVersion), rec["v"])
 	require.Equal(t, "close", rec["reason"])
 	require.Len(t, rec["file_id"], 32)
@@ -435,8 +437,8 @@ func verifyRecord(rec Record, data []byte, signer Signer) error {
 	if rec.Size < 0 || int64(len(data)) < rec.Size {
 		return fmt.Errorf("logintegrity: log has %d bytes, seal covers %d", len(data), rec.Size)
 	}
-	sum := sm3.Sum(data[:rec.Size])
-	if hex.EncodeToString(sum[:]) != rec.Digest {
+	sum := smsoft.Sum(data[:rec.Size])
+	if hex.EncodeToString(sum) != rec.Digest {
 		return errors.New("logintegrity: digest mismatch")
 	}
 	return rec.verifyMAC(signer)

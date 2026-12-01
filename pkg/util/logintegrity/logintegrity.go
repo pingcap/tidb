@@ -52,8 +52,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/emmansun/gmsm/sm3"
 	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 	"go.uber.org/zap/zapcore"
 )
 
@@ -220,7 +220,7 @@ func (w *Writer) newFile() error {
 		return err
 	}
 	w.fileID = id
-	w.digest = sm3.New()
+	w.digest = smsoft.NewSM3()
 	w.size = 0
 	// The rotated file is now the one that log rotation may remove next, so
 	// drop seals for files that are already gone.
@@ -450,7 +450,7 @@ func (w *Writer) rotateLocked() error {
 	}
 	rotated := w.findRotatedFile(before)
 	w.fileID = id
-	w.digest = sm3.New()
+	w.digest = smsoft.NewSM3()
 	w.size = 0
 	if pl != nil {
 		pl.File = rotated
@@ -1014,7 +1014,7 @@ func fileDigest(path string, limit int64) (int64, []byte, error) {
 	if limit >= 0 {
 		reader = io.LimitReader(reader, limit)
 	}
-	h := sm3.New()
+	h := smsoft.NewSM3()
 	n, err := io.Copy(h, reader)
 	if err != nil {
 		return n, nil, fmt.Errorf("logintegrity: hash %s: %w", path, err)

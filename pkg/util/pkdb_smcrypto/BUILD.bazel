@@ -20,10 +20,7 @@ go_library(
         "//pkg/parser/auth",
         "//pkg/util/encryption-self-check",
         "//pkg/util/logutil",
-        "@com_github_emmansun_gmsm//kdf",
-        "@com_github_emmansun_gmsm//padding",
-        "@com_github_emmansun_gmsm//sm3",
-        "@com_github_emmansun_gmsm//sm4",
+        "//pkg/util/pkdb_smsoft",
         "@org_uber_go_zap//:zap",
     ],
 )

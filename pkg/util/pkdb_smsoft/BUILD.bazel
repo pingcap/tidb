@@ -1,0 +1,27 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "pkdb_smsoft",
+    srcs = [
+        "gmssl.go",
+        "gmssl_link_linux_amd64.go",
+        "gmssl_link_linux_arm64.go",
+        "purego.go",
+        "smsoft.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/util/pkdb_smsoft",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_github_emmansun_gmsm//sm2",
+        "@com_github_emmansun_gmsm//sm2/sm2ec",
+        "@com_github_emmansun_gmsm//sm3",
+        "@com_github_emmansun_gmsm//sm4",
+    ],
+)
+
+go_test(
+    name = "pkdb_smsoft_test",
+    srcs = ["smsoft_test.go"],
+    embed = [":pkdb_smsoft"],
+    deps = ["@com_github_stretchr_testify//require"],
+)

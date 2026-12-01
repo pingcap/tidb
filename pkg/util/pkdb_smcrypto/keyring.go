@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 	"go.uber.org/zap"
 )
 
@@ -160,7 +161,7 @@ func HMACSM3Managed(ctx context.Context, data []byte) ([]byte, uint32, error) {
 		}
 		defer clearBytes(dataKey)
 
-		digest, err := softwareHMACSM3(dataKey, data)
+		digest, err := smsoft.HMACSM3(dataKey, data)
 		if err != nil {
 			return nil, 0, err
 		}

@@ -18,11 +18,11 @@ import (
 	"crypto/x509"
 	"time"
 
-	"github.com/emmansun/gmsm/smx509"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/server/handler/tikvhandler"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smsoft/gmx509"
 	"go.uber.org/zap"
 )
 
@@ -75,7 +75,7 @@ func (s *Server) Stats(_ *variable.SessionVars) (map[string]any, error) {
 	tlcpConfig := s.getTLCPConfig()
 	if tlcpConfig != nil {
 		if len(tlcpConfig.Certificates) == 2 {
-			sig, err := smx509.ParseCertificate(tlcpConfig.Certificates[0].Certificate[0])
+			sig, err := gmx509.ParseCertificate(tlcpConfig.Certificates[0].Certificate[0])
 			if err != nil {
 				logutil.BgLogger().Error("Failed to parse TLCP signature certficate to get server status", zap.Error(err))
 			} else {
@@ -83,7 +83,7 @@ func (s *Server) Stats(_ *variable.SessionVars) (map[string]any, error) {
 				m[tlcpSigNotBefore] = sig.NotBefore.Format("Jan _2 15:04:05 2006 MST")
 			}
 
-			enc, err := smx509.ParseCertificate(tlcpConfig.Certificates[1].Certificate[0])
+			enc, err := gmx509.ParseCertificate(tlcpConfig.Certificates[1].Certificate[0])
 			if err != nil {
 				logutil.BgLogger().Error("Failed to parse TLCP encryption certficate to get server status", zap.Error(err))
 			} else {

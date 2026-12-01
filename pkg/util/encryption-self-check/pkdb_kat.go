@@ -17,7 +17,6 @@ package encryptionselfcheck
 import (
 	"bytes"
 	"crypto/cipher"
-	"crypto/ecdsa"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -25,10 +24,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/emmansun/gmsm/sm2"
-	"github.com/emmansun/gmsm/sm3"
-	"github.com/emmansun/gmsm/sm4"
 	sdfapi "github.com/pingcap/tidb/cryptographic-card/lib"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 )
 
 // Only a successful complete v1 KAT is cached. Failed attempts remain retryable.
@@ -191,24 +188,22 @@ func ensureSoftwareKAT() error {
 // the hardware KAT so both backends provide equivalent startup assurance.
 func runSoftwareKAT() error {
 	for i, v := range sm2KAT {
-		pub := &ecdsa.PublicKey{
-			Curve: sm2.P256(),
-			X:     new(big.Int).SetBytes(mustHexDecodeString(v[0])),
-			Y:     new(big.Int).SetBytes(mustHexDecodeString(v[1])),
-		}
+		pubXY := make([]byte, 64)
+		copy(pubXY[:32], mustHexDecodeString(v[0]))
+		copy(pubXY[32:], mustHexDecodeString(v[1]))
 		sig := mustHexDecodeString(v[3])
 		if len(sig) != 64 {
 			return fmt.Errorf("SM2 vector %d: signature is %d bytes, want 64", i+1, len(sig))
 		}
 		r := new(big.Int).SetBytes(sig[:32])
 		s := new(big.Int).SetBytes(sig[32:])
-		if !sm2.Verify(pub, mustHexDecodeString(v[2]), r, s) {
+		if !smsoft.SM2VerifyRS(pubXY, mustHexDecodeString(v[2]), r, s) {
 			return fmt.Errorf("SM2 vector %d: verification failed", i+1)
 		}
 	}
 	for i, v := range sm3KAT {
-		digest := sm3.Sum([]byte(v[0]))
-		if hex.EncodeToString(digest[:]) != v[1] {
+		digest := smsoft.Sum([]byte(v[0]))
+		if hex.EncodeToString(digest) != v[1] {
 			return fmt.Errorf("SM3 vector %d: digest mismatch", i+1)
 		}
 	}
@@ -216,7 +211,7 @@ func runSoftwareKAT() error {
 		key := mustHexDecodeString(v[0])
 		plain := mustHexDecodeString(v[2])
 		want := mustHexDecodeString(v[3])
-		block, err := sm4.NewCipher(key)
+		block, err := smsoft.NewSM4Block(key)
 		if err != nil {
 			return fmt.Errorf("SM4 vector %d: %w", i+1, err)
 		}

@@ -177,6 +177,11 @@ func (s *builtinTiDBDecodeSQLDigestsSig) SafeToShareAcrossSession() bool {
 }
 
 // SafeToShareAcrossSession implements BuiltinFunc.SafeToShareAcrossSession.
+func (s *builtinColumnDecryptionSig) SafeToShareAcrossSession() bool {
+	return false
+}
+
+// SafeToShareAcrossSession implements BuiltinFunc.SafeToShareAcrossSession.
 func (s *builtinNextValSig) SafeToShareAcrossSession() bool {
 	return false
 }

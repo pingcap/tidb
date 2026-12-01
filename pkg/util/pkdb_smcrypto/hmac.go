@@ -17,16 +17,15 @@
 package smcrypto
 
 import (
-	"crypto/hmac"
 	"fmt"
 	"sync"
 	"unsafe"
 
-	"github.com/emmansun/gmsm/sm3"
 	sdfapi "github.com/pingcap/tidb/cryptographic-card/lib"
 	"github.com/pingcap/tidb/pkg/config"
 	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 	"go.uber.org/zap"
 )
 
@@ -75,8 +74,8 @@ func hardwareHMACSM3(keyIndex uint32, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(digest) != sm3.Size {
-		return nil, fmt.Errorf("crypto card returned HMAC-SM3 digest of %d bytes, want %d", len(digest), sm3.Size)
+	if len(digest) != smsoft.SM3Size {
+		return nil, fmt.Errorf("crypto card returned HMAC-SM3 digest of %d bytes, want %d", len(digest), smsoft.SM3Size)
 	}
 	return digest, nil
 }
@@ -165,12 +164,4 @@ func InitializeHardwareKey() (uint32, error) {
 		return 0, err
 	}
 	return keyIndex, nil
-}
-
-func softwareHMACSM3(key, data []byte) ([]byte, error) {
-	mac := hmac.New(sm3.New, key)
-	if _, err := mac.Write(data); err != nil {
-		return nil, err
-	}
-	return mac.Sum(nil), nil
 }

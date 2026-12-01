@@ -15,21 +15,18 @@
 package ukeyauth
 
 import (
-	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/subtle"
-	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
-	"math/big"
 	"os"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/emmansun/gmsm/sm2"
-	"github.com/emmansun/gmsm/sm3"
-	"github.com/emmansun/gmsm/smx509"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smsoft/gmx509"
+
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 )
 
 const (
@@ -52,8 +49,7 @@ func CertContainerName(keyIndex uint32) string {
 // 10 of doc.go). The binding pins this digest so that a device reporting a
 // stolen serial number cannot present a certificate of its own.
 func CertFingerprint(certDER []byte) []byte {
-	sum := sm3.Sum(certDER)
-	return sum[:]
+	return smsoft.Sum(certDER)
 }
 
 // verifyDeviceCert implements steps 11 and 12 of doc.go: it checks that
@@ -61,29 +57,25 @@ func CertFingerprint(certDER []byte) []byte {
 // step 11) and that it chains to the configured root certificate within its
 // validity period (step 12). It returns the public key stored in the
 // certificate, which is used to verify the login signature.
-func verifyDeviceCert(rootCertPath string, b *binding, certDER []byte) (*ecdsa.PublicKey, error) {
+func verifyDeviceCert(rootCertPath string, b *binding, certDER []byte) ([]byte, error) {
 	if len(b.certFP) == 0 {
 		return nil, fmt.Errorf("UKey binding carries no certificate fingerprint")
 	}
 	if subtle.ConstantTimeCompare(CertFingerprint(certDER), b.certFP) != 1 {
 		return nil, fmt.Errorf("UKey certificate does not match the fingerprint bound to the account")
 	}
-	pool, err := rootCertPool(rootCertPath)
+	roots, err := rootCerts(rootCertPath)
 	if err != nil {
 		return nil, err
 	}
-	cert, err := smx509.ParseCertificate(certDER)
+	cert, err := gmx509.ParseCertificate(certDER)
 	if err != nil {
 		return nil, fmt.Errorf("parse UKey certificate: %w", err)
 	}
-	if _, err := cert.Verify(smx509.VerifyOptions{Roots: pool, CurrentTime: time.Now()}); err != nil {
+	if err := gmx509.VerifyChain(cert, roots, time.Now()); err != nil {
 		return nil, fmt.Errorf("UKey certificate is not trusted: %w", err)
 	}
-	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("UKey certificate does not carry an SM2 public key")
-	}
-	return pub, nil
+	return cert.PubXY, nil
 }
 
 // VerifyCertSignature implements the enrollment self-check of step 4 in
@@ -100,29 +92,25 @@ func VerifyCertSignature(bindingString string, certDER, challenge, signature []b
 	if subtle.ConstantTimeCompare(CertFingerprint(certDER), b.certFP) != 1 {
 		return fmt.Errorf("UKey certificate does not match the bound fingerprint")
 	}
-	cert, err := smx509.ParseCertificate(certDER)
+	cert, err := gmx509.ParseCertificate(certDER)
 	if err != nil {
 		return fmt.Errorf("parse UKey certificate: %w", err)
 	}
-	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("UKey certificate does not carry an SM2 public key")
-	}
-	return verifyBindingSignature(pub, challenge, signature)
+	return verifyBindingSignature(cert.PubXY, challenge, signature)
 }
 
-// rootCertPool caches the parsed root certificate pool keyed by the file's
+// rootCertCache holds the parsed root certificates keyed by the file's
 // modification time and size, so rotated roots are picked up without a
 // restart while logins avoid re-parsing the file.
-var rootCertPoolCache struct {
+var rootCertCache struct {
 	sync.Mutex
 	path    string
 	modTime time.Time
 	size    int64
-	pool    *smx509.CertPool
+	roots   [][]byte
 }
 
-func rootCertPool(path string) (*smx509.CertPool, error) {
+func rootCerts(path string) ([][]byte, error) {
 	if path == "" {
 		return nil, fmt.Errorf("security.sm-crypto.ukey-auth.sm2-ca-cert is not configured; it must point at the SM2 CA that signs UKey device certificates")
 	}
@@ -130,25 +118,44 @@ func rootCertPool(path string) (*smx509.CertPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read UKey root certificate: %w", err)
 	}
-	rootCertPoolCache.Lock()
-	defer rootCertPoolCache.Unlock()
-	if rootCertPoolCache.pool != nil && rootCertPoolCache.path == path &&
-		rootCertPoolCache.modTime.Equal(info.ModTime()) && rootCertPoolCache.size == info.Size() {
-		return rootCertPoolCache.pool, nil
+	rootCertCache.Lock()
+	defer rootCertCache.Unlock()
+	if rootCertCache.roots != nil && rootCertCache.path == path &&
+		rootCertCache.modTime.Equal(info.ModTime()) && rootCertCache.size == info.Size() {
+		return rootCertCache.roots, nil
 	}
 	pemBytes, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read UKey root certificate: %w", err)
 	}
-	pool := smx509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
-		return nil, fmt.Errorf("file %s does not contain a PEM certificate", path)
+	roots, err := certsFromPEM(pemBytes)
+	if err != nil {
+		return nil, fmt.Errorf("file %s does not contain a valid PEM certificate: %w", path, err)
 	}
-	rootCertPoolCache.path = path
-	rootCertPoolCache.modTime = info.ModTime()
-	rootCertPoolCache.size = info.Size()
-	rootCertPoolCache.pool = pool
-	return pool, nil
+	rootCertCache.path = path
+	rootCertCache.modTime = info.ModTime()
+	rootCertCache.size = info.Size()
+	rootCertCache.roots = roots
+	return roots, nil
+}
+
+// certsFromPEM decodes every CERTIFICATE block of a PEM bundle into DER.
+func certsFromPEM(pemBytes []byte) ([][]byte, error) {
+	var roots [][]byte
+	for {
+		block, rest := pem.Decode(pemBytes)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			roots = append(roots, block.Bytes)
+		}
+		pemBytes = rest
+	}
+	if len(roots) == 0 {
+		return nil, fmt.Errorf("no CERTIFICATE block found")
+	}
+	return roots, nil
 }
 
 // InitRootCA generates the SM2 root CA of the protocol (step 1 of doc.go):
@@ -163,11 +170,11 @@ func InitRootCA(caKeyPath, caCertPath string) error {
 			return fmt.Errorf("%s already exists; refusing to overwrite an existing CA", path)
 		}
 	}
-	key, err := sm2.GenerateKey(rand.Reader)
+	key, err := gmx509.GenerateSM2KeyPair()
 	if err != nil {
 		return fmt.Errorf("generate SM2 root key: %w", err)
 	}
-	keyDER, err := smx509.MarshalPKCS8PrivateKey(key)
+	keyDER, err := key.PKCS8DER()
 	if err != nil {
 		return fmt.Errorf("marshal SM2 root key: %w", err)
 	}
@@ -180,21 +187,19 @@ func InitRootCA(caKeyPath, caCertPath string) error {
 		return err
 	}
 	now := time.Now()
-	template := &smx509.Certificate{
+	template := gmx509.CertTemplate{
 		SerialNumber: serialNumber,
-		Subject:      pkix.Name{CommonName: "TiDB UKey SM2 CA"},
+		Subject:      gmx509.Subject{CommonName: "TiDB UKey SM2 CA"},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(rootCAValidity),
+		IsCA:         true,
 		// SM2WithSM3 is the SM2 signature algorithm (GB/T 32918): it is the
 		// object that replaces the PKCS#1 RSA signature algorithms. SM2 is
 		// not RSA, so the "P1" the docs mention is a shorthand and this is
 		// what actually signs the certificates.
-		SignatureAlgorithm:    smx509.SM2WithSM3,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		KeyUsage:              smx509.KeyUsageCertSign | smx509.KeyUsageDigitalSignature,
+		KeyUsage: gmx509.KeyUsageCertSign | gmx509.KeyUsageDigitalSignature,
 	}
-	der, err := smx509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	der, err := gmx509.SignCertificate(template, key.PubXY(), key, template.Subject)
 	if err != nil {
 		return fmt.Errorf("create root certificate: %w", err)
 	}
@@ -208,7 +213,7 @@ func InitRootCA(caKeyPath, caCertPath string) error {
 	return nil
 }
 
-func loadRootCA(keyPath, certPath string) (*sm2.PrivateKey, *smx509.Certificate, error) {
+func loadRootCA(keyPath, certPath string) (*gmx509.PrivateKey, *gmx509.Certificate, error) {
 	keyPEM, err := os.ReadFile(keyPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read root key: %w", err)
@@ -217,17 +222,9 @@ func loadRootCA(keyPath, certPath string) (*sm2.PrivateKey, *smx509.Certificate,
 	if block == nil {
 		return nil, nil, fmt.Errorf("root key file is not PEM encoded")
 	}
-	keyAny, err := smx509.ParsePKCS8PrivateKey(block.Bytes)
+	key, err := gmx509.ParsePrivateKey(block.Bytes)
 	if err != nil {
-		sec1Key, sec1Err := smx509.ParseECPrivateKey(block.Bytes)
-		if sec1Err != nil {
-			return nil, nil, fmt.Errorf("parse root key: %w", err)
-		}
-		keyAny = sec1Key
-	}
-	key, err := toSM2PrivateKey(keyAny)
-	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("parse root key: %w", err)
 	}
 	certPEM, err := os.ReadFile(certPath)
 	if err != nil {
@@ -237,33 +234,21 @@ func loadRootCA(keyPath, certPath string) (*sm2.PrivateKey, *smx509.Certificate,
 	if certBlock == nil {
 		return nil, nil, fmt.Errorf("root certificate file is not PEM encoded")
 	}
-	cert, err := smx509.ParseCertificate(certBlock.Bytes)
+	cert, err := gmx509.ParseCertificate(certBlock.Bytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse root certificate: %w", err)
 	}
 	return key, cert, nil
 }
 
-func toSM2PrivateKey(key any) (*sm2.PrivateKey, error) {
-	switch k := key.(type) {
-	case *sm2.PrivateKey:
-		return k, nil
-	case *ecdsa.PrivateKey:
-		sm2Key, err := new(sm2.PrivateKey).FromECPrivateKey(k)
-		if err != nil {
-			return nil, fmt.Errorf("root key is not an SM2 private key: %w", err)
-		}
-		return sm2Key, nil
-	default:
-		return nil, fmt.Errorf("root key is not an SM2 private key")
-	}
-}
-
-func randomSerial() (*big.Int, error) {
-	limit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serial, err := rand.Int(rand.Reader, limit)
-	if err != nil {
+// randomSerial returns a 126-bit random serial number. The top bit is kept
+// clear so the big-endian bytes are a positive INTEGER that both certificate
+// backends encode the same way.
+func randomSerial() ([]byte, error) {
+	serial := make([]byte, 16)
+	if _, err := rand.Read(serial); err != nil {
 		return nil, fmt.Errorf("generate certificate serial number: %w", err)
 	}
+	serial[0] &= 0x7f
 	return serial, nil
 }

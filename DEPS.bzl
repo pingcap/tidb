@@ -1864,6 +1864,19 @@ def go_deps():
         ],
     )
     go_repository(
+        name = "com_github_gmssl_gmssl_go",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/GmSSL/GmSSL-Go",
+        sha256 = "8c9b569b8dd03f7f7d78529735322cd9fd17081c2cf8608f6e4b2c496b084d96",
+        strip_prefix = "github.com/GmSSL/GmSSL-Go@v1.3.2-0.20260621034328-d70ecb7932d9",
+        urls = [
+            "http://bazel-cache.pingcap.net:8080/gomod/github.com/gmssl/gmssl-go/com_github_gmssl_gmssl_go-v1.3.2-0.20260621034328-d70ecb7932d9.zip",
+            "http://ats.apps.svc/gomod/github.com/gmssl/gmssl-go/com_github_gmssl_gmssl_go-v1.3.2-0.20260621034328-d70ecb7932d9.zip",
+            "https://cache.hawkingrei.com/gomod/github.com/gmssl/gmssl-go/com_github_gmssl_gmssl_go-v1.3.2-0.20260621034328-d70ecb7932d9.zip",
+            "https://storage.googleapis.com/pingcapmirror/gomod/github.com/gmssl/gmssl-go/com_github_gmssl_gmssl_go-v1.3.2-0.20260621034328-d70ecb7932d9.zip",
+        ],
+    )
+    go_repository(
         name = "com_github_envoyproxy_go_control_plane",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/envoyproxy/go-control-plane",

@@ -17,8 +17,7 @@ package smcrypto
 import (
 	"slices"
 
-	"github.com/emmansun/gmsm/kdf"
-	"github.com/emmansun/gmsm/sm3"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 )
 
 // deriveKEK derives the 16-byte SM4 key encryption key from the keyring
@@ -26,7 +25,7 @@ import (
 // key from being readable without access to both stores.
 func deriveKEK(identifier, salt []byte) []byte {
 	z := slices.Concat(kekKDFLabel, identifier, salt)
-	kek := kdf.Kdf(sm3.New, z, kekSize)
+	kek := smsoft.Kdf(z, kekSize)
 	clearBytes(z)
 	return kek
 }
@@ -35,7 +34,7 @@ func deriveKEK(identifier, salt []byte) []byte {
 // It is stored alongside a wrapped key so that a wrong identifier or salt is
 // reported as missing KEK material instead of an opaque authentication error.
 func deriveKEKFingerprint(identifier, salt []byte) []byte {
-	h := sm3.New()
+	h := smsoft.NewSM3()
 	h.Write(kekFingerprintTag)
 	h.Write(identifier)
 	h.Write(salt)

@@ -15,7 +15,6 @@
 package ukeyauth
 
 import (
-	"crypto/ecdsa"
 	"encoding/asn1"
 	"encoding/base64"
 	"fmt"
@@ -23,10 +22,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/emmansun/gmsm/sm2"
-	"github.com/emmansun/gmsm/sm2/sm2ec"
-
-	"github.com/emmansun/gmsm/sm3"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 )
 
 const (
@@ -92,8 +88,8 @@ func parseBinding(authString string) (*binding, error) {
 	if err != nil {
 		return nil, fmt.Errorf("UKey certificate fingerprint is not valid base64")
 	}
-	if len(fingerprint) != sm3.Size {
-		return nil, fmt.Errorf("UKey certificate fingerprint must be %d bytes", sm3.Size)
+	if len(fingerprint) != smsoft.SM3Size {
+		return nil, fmt.Errorf("UKey certificate fingerprint must be %d bytes", smsoft.SM3Size)
 	}
 	return &binding{serial: parts[1], keyIndex: uint32(keyIndex), certFP: fingerprint}, nil
 }
@@ -107,8 +103,8 @@ func FormatBinding(serial string, keyIndex uint32, fingerprint []byte) (string, 
 	if keyIndex > maxKeyIndex {
 		return "", fmt.Errorf("UKey key index must be between 0 and %d", maxKeyIndex)
 	}
-	if len(fingerprint) != sm3.Size {
-		return "", fmt.Errorf("UKey certificate fingerprint must be %d bytes", sm3.Size)
+	if len(fingerprint) != smsoft.SM3Size {
+		return "", fmt.Errorf("UKey certificate fingerprint must be %d bytes", smsoft.SM3Size)
 	}
 	s := bindingPrefix + ":" + serial + ":" + strconv.FormatUint(uint64(keyIndex), 10) + ":" +
 		base64.RawURLEncoding.EncodeToString(fingerprint)
@@ -118,30 +114,36 @@ func FormatBinding(serial string, keyIndex uint32, fingerprint []byte) (string, 
 	return s, nil
 }
 
-func parseSM2PublicKey(pubXY []byte) (*ecdsa.PublicKey, error) {
-	if len(pubXY) != 64 {
-		return nil, fmt.Errorf("UKey public key must be 64 bytes")
+// parseSM2PublicKey validates that pubXY is a point on the SM2 curve.
+func parseSM2PublicKey(pubXY []byte) ([]byte, error) {
+	if err := smsoft.SM2ValidatePublicKey(pubXY); err != nil {
+		return nil, fmt.Errorf("UKey public %w", err)
 	}
-	x := new(big.Int).SetBytes(pubXY[:32])
-	y := new(big.Int).SetBytes(pubXY[32:])
-	pub := &ecdsa.PublicKey{Curve: sm2ec.P256(), X: x, Y: y}
-	if !pub.Curve.IsOnCurve(x, y) {
-		return nil, fmt.Errorf("UKey public key is not a valid SM2 point")
+	return pubXY, nil
+}
+
+// sm2RawSignatureToRS splits the vendor r||s signature (followed by padding)
+// into its two components, which are fixed-width big-endian integers in the
+// vendor output.
+func sm2RawSignatureToRS(raw []byte) (r, s *big.Int, err error) {
+	if len(raw) < 2*challengeLength {
+		return nil, nil, fmt.Errorf("UKey signature must be at least %d bytes", 2*challengeLength)
 	}
-	return pub, nil
+	r = new(big.Int).SetBytes(raw[:challengeLength])
+	s = new(big.Int).SetBytes(raw[challengeLength : 2*challengeLength])
+	if r.Sign() <= 0 || s.Sign() <= 0 {
+		return nil, nil, fmt.Errorf("UKey returned an invalid signature")
+	}
+	return r, s, nil
 }
 
 // sm2RawSignatureToASN1 converts the vendor r||s signature (followed by
 // padding) to the ASN.1 DER form used by X.509 and PKCS#10. Both components
 // are fixed-width big-endian integers in the vendor output.
 func sm2RawSignatureToASN1(raw []byte) ([]byte, error) {
-	if len(raw) < 2*challengeLength {
-		return nil, fmt.Errorf("UKey signature must be at least %d bytes", 2*challengeLength)
-	}
-	r := new(big.Int).SetBytes(raw[:challengeLength])
-	s := new(big.Int).SetBytes(raw[challengeLength : 2*challengeLength])
-	if r.Sign() <= 0 || s.Sign() <= 0 {
-		return nil, fmt.Errorf("UKey returned an invalid signature")
+	r, s, err := sm2RawSignatureToRS(raw)
+	if err != nil {
+		return nil, err
 	}
 	return asn1.Marshal(struct{ R, S *big.Int }{R: r, S: s})
 }
@@ -151,15 +153,15 @@ func sm2RawSignatureToASN1(raw []byte) ([]byte, error) {
 // given public key. The vendor library signs the challenge directly as the
 // SM2 e-value, without hashing it or prepending the default SM2 user ID, so
 // the same e-value is verified here.
-func verifyBindingSignature(pub *ecdsa.PublicKey, challenge, signature []byte) error {
+func verifyBindingSignature(pubXY, challenge, signature []byte) error {
 	if len(challenge) != challengeLength {
 		return fmt.Errorf("UKey challenge must be %d bytes", challengeLength)
 	}
-	der, err := sm2RawSignatureToASN1(signature)
+	r, s, err := sm2RawSignatureToRS(signature)
 	if err != nil {
 		return err
 	}
-	if !sm2.VerifyASN1(pub, challenge, der) {
+	if !smsoft.SM2VerifyRS(pubXY, challenge, r, s) {
 		return fmt.Errorf("UKey signature does not match the UKey certificate")
 	}
 	return nil

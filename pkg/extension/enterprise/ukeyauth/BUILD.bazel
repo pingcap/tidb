@@ -18,9 +18,9 @@ go_library(
         "//pkg/extension",
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
+        "//pkg/util/pkdb_smsoft",
         "@com_github_emmansun_gmsm//sm2",
         "@com_github_emmansun_gmsm//sm2/sm2ec",
-        "@com_github_emmansun_gmsm//sm3",
         "@com_github_emmansun_gmsm//smx509",
     ],
 )

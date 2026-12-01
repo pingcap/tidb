@@ -16,20 +16,16 @@ package ukeyauth
 
 import (
 	"bytes"
-	"crypto"
-	"crypto/ecdsa"
 	"crypto/rand"
+	"errors"
 	"fmt"
-	"io"
 	"time"
 	"unsafe"
 
-	"github.com/emmansun/gmsm/sm2"
-	"github.com/emmansun/gmsm/sm2/sm2ec"
-	"github.com/emmansun/gmsm/sm3"
-	"github.com/emmansun/gmsm/smx509"
-
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/util/pkdb_smsoft/gmx509"
+
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 
 	sdfapi "github.com/pingcap/tidb/cryptographic-card/lib"
 )
@@ -107,59 +103,24 @@ type loginProof struct {
 // and 12); stage 2 verifies the P1 signature with the certificate public key
 // (verifyBindingSignature, step 13).
 func (p *loginProof) verify(rootCert string, b *binding) error {
-	pub, err := verifyDeviceCert(rootCert, b, p.certDER)
+	pubXY, err := verifyDeviceCert(rootCert, b, p.certDER)
 	if err != nil {
 		return err
 	}
-	if err := verifyBindingSignature(pub, p.challenge, p.signature); err != nil {
+	if err := verifyBindingSignature(pubXY, p.challenge, p.signature); err != nil {
 		return fmt.Errorf("%w (signature checked against the UKey certificate)", err)
 	}
 	return nil
-}
-
-// ukeySigner exposes one UKey key slot as a crypto.Signer so a PKCS#10
-// request can be signed without leaving the device. It is not a software
-// signature: the private-key operation itself runs on the UKey through
-// sdfapi.UKeyECCSign, and only the SM2 e-value is precomputed in software
-// here, because the standard CSR and X.509 code hashes the request and the
-// vendor expects the already-computed e-value.
-//
-// Call path: CreateUKeyCSR -> CreateCSR -> smx509.CreateCertificateRequest ->
-// ukeySigner.Sign -> sdfapi.UKeyECCSign (hardware). Sign computes the
-// standard e = SM3(ZA || message) with the default SM2 user ID before handing
-// it to the UKey; this keeps the CSR verifiable by external CAs. Only
-// raw-message signing is supported: X.509 and PKCS#10 pass the full
-// CertificationRequestInfo here without pre-hashing.
-type ukeySigner struct {
-	handle   unsafe.Pointer
-	keyIndex uint32
-	pub      *ecdsa.PublicKey
-}
-
-func (s *ukeySigner) Public() crypto.PublicKey { return s.pub }
-
-func (s *ukeySigner) Sign(_ io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
-	if opts == nil || opts.HashFunc() != 0 {
-		return nil, fmt.Errorf("UKey signer only signs raw messages")
-	}
-	za, err := sm2.CalculateZA(s.pub, nil)
-	if err != nil {
-		return nil, fmt.Errorf("compute SM2 ZA for the UKey CSR: %w", err)
-	}
-	digest := sm3.Sum(append(za, message...))
-	// P1 bare signature: the UKey signs the SM2 e-value digest directly.
-	raw, err := sdfapi.UKeyECCSign(s.handle, s.keyIndex, digest[:])
-	if err != nil {
-		return nil, err
-	}
-	return sm2RawSignatureToASN1(raw)
 }
 
 // CreateUKeyCSR implements step 2 of doc.go with PKCS#10: it exports the
 // public key of a key slot, builds a certification request for it and has the
 // device sign the request, so the request itself proves possession of the
 // private key. The request can be submitted to the local CA or to any
-// external CA; the private key never leaves the device.
+// external CA; the private key never leaves the device. The signer computes
+// the standard e = SM3(ZA || message) with the default SM2 user ID in
+// software and hands the e-value to the UKey, whose P1 signature returns the
+// fixed-width r||s layout that sm2RawSignatureToASN1 converts to DER.
 func CreateUKeyCSR(handle unsafe.Pointer, serial string, keyIndex uint32, pubXY []byte) ([]byte, error) {
 	if err := validateSerial(serial); err != nil {
 		return nil, err
@@ -168,7 +129,19 @@ func CreateUKeyCSR(handle unsafe.Pointer, serial string, keyIndex uint32, pubXY 
 	if err != nil {
 		return nil, err
 	}
-	return CreateCSR(&ukeySigner{handle: handle, keyIndex: keyIndex, pub: pub}, DeviceCertSubject(serial, keyIndex))
+	sign := func(message []byte) ([]byte, error) {
+		digest, err := smsoft.SM2Digest(pub, message)
+		if err != nil {
+			return nil, fmt.Errorf("compute SM2 digest for the UKey CSR: %w", err)
+		}
+		// P1 bare signature: the UKey signs the SM2 e-value digest directly.
+		raw, err := sdfapi.UKeyECCSign(handle, keyIndex, digest)
+		if err != nil {
+			return nil, err
+		}
+		return sm2RawSignatureToASN1(raw)
+	}
+	return CreateCSR(sign, pub, DeviceCertSubject(serial, keyIndex))
 }
 
 // InstallDeviceCert implements steps 4 and 5 of doc.go: it checks that
@@ -189,26 +162,25 @@ func InstallDeviceCert(
 	if rootCertPath == "" {
 		return "", fmt.Errorf("a CA certificate is required to verify the device certificate")
 	}
-	cert, err := smx509.ParseCertificate(certDER)
+	cert, err := gmx509.ParseCertificate(certDER)
 	if err != nil {
+		if errors.Is(err, gmx509.ErrNotSM2Key) {
+			return "", fmt.Errorf("device certificate does not carry an SM2 public key: %w", err)
+		}
 		return "", fmt.Errorf("parse device certificate: %w", err)
-	}
-	certPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || certPub.Curve != sm2ec.P256() {
-		return "", fmt.Errorf("device certificate does not carry an SM2 public key")
 	}
 	pub, err := parseSM2PublicKey(pubXY)
 	if err != nil {
 		return "", err
 	}
-	if !certPub.Equal(pub) {
+	if !bytes.Equal(cert.PubXY, pub) {
 		return "", fmt.Errorf("device certificate public key does not match the UKey key slot")
 	}
-	pool, err := rootCertPool(rootCertPath)
+	roots, err := rootCerts(rootCertPath)
 	if err != nil {
 		return "", err
 	}
-	if _, err := cert.Verify(smx509.VerifyOptions{Roots: pool, CurrentTime: time.Now()}); err != nil {
+	if err := gmx509.VerifyChain(cert, roots, time.Now()); err != nil {
 		return "", fmt.Errorf("device certificate is not trusted: %w", err)
 	}
 	container := CertContainerName(keyIndex)

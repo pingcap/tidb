@@ -1,0 +1,3 @@
+[submodule "third_party/gmssl"]
+	path = third_party/gmssl
+	url = https://git.pingcap.cn/pingkai/GmSSL.git

@@ -29,6 +29,7 @@ import (
 	sdfapi "github.com/pingcap/tidb/cryptographic-card/lib"
 	"github.com/pingcap/tidb/pkg/config"
 	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,7 +70,7 @@ func hardwareTestSeed(t *testing.T) int64 {
 func hardwareTestKey(seed int64, label string, size int) []byte {
 	key := make([]byte, 0, size)
 	for counter := 0; len(key) < size; counter++ {
-		block, err := softwareHMACSM3(
+		block, err := smsoft.HMACSM3(
 			[]byte(fmt.Sprintf("pkdb-smcrypto-hardware-test-%s-%d-%d", label, seed, counter)),
 			[]byte{byte(counter)},
 		)
@@ -114,7 +115,7 @@ func TestHMACSM3HardwareConcurrent(t *testing.T) {
 		key := hardwareTestKey(seed, fmt.Sprintf("compare-%d", size), size)
 		require.NoError(t, sdfapi.FMCPCImportKey(device, uint(keyIndex), key))
 		data := []byte(fmt.Sprintf("hmac-sm3-key-%d", size))
-		want, err := softwareHMACSM3(key, data)
+		want, err := smsoft.HMACSM3(key, data)
 		require.NoError(t, err)
 		got, err := hardwareHMACSM3(keyIndex, data)
 		require.NoError(t, err)
@@ -134,7 +135,7 @@ func TestHMACSM3HardwareConcurrent(t *testing.T) {
 			defer wg.Done()
 			for round := 0; round < rounds; round++ {
 				data := []byte(fmt.Sprintf("hmac-sm3-concurrent-%d-%d", worker, round))
-				want, err := softwareHMACSM3(key, data)
+				want, err := smsoft.HMACSM3(key, data)
 				if err != nil {
 					errs <- fmt.Errorf("worker %d round %d: software HMAC-SM3: %w", worker, round, err)
 					return

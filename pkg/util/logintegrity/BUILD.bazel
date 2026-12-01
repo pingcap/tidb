@@ -7,7 +7,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/util/pkdb_smcrypto",
-        "@com_github_emmansun_gmsm//sm3",
+        "//pkg/util/pkdb_smsoft",
         "@org_uber_go_zap//zapcore",
     ],
 )
@@ -17,7 +17,7 @@ go_test(
     srcs = ["logintegrity_test.go"],
     embed = [":logintegrity"],
     deps = [
-        "@com_github_emmansun_gmsm//sm3",
+        "//pkg/util/pkdb_smsoft",
         "@com_github_stretchr_testify//require",
         "@in_gopkg_natefinch_lumberjack_v2//:lumberjack_v2",
     ],

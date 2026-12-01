@@ -22,10 +22,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/emmansun/gmsm/kdf"
-	"github.com/emmansun/gmsm/padding"
-	"github.com/emmansun/gmsm/sm3"
-	"github.com/emmansun/gmsm/sm4"
+	smsoft "github.com/pingcap/tidb/pkg/util/pkdb_smsoft"
 )
 
 // recordAAD encodes the Additional Authenticated Data (AAD): metadata that is
@@ -48,7 +45,7 @@ func recordAAD(rec *Record) []byte {
 // subkeys, so the encryption and authentication keys never repeat.
 func deriveSubkey(kek []byte, label []byte, size int) []byte {
 	z := slices.Concat(kek, label)
-	key := kdf.Kdf(sm3.New, z, size)
+	key := smsoft.Kdf(z, size)
 	clearBytes(z)
 	return key
 }
@@ -56,12 +53,8 @@ func deriveSubkey(kek []byte, label []byte, size int) []byte {
 // wrappingDigest computes the HMAC-SM3 digest that authenticates the
 // initialization vector, ciphertext and additional authenticated data. The
 // authenticationKey is derived from the KEK and is not the data key.
-func wrappingDigest(authenticationKey, aad, iv, ciphertext []byte) []byte {
-	mac := hmac.New(sm3.New, authenticationKey)
-	mac.Write(aad)
-	mac.Write(iv)
-	mac.Write(ciphertext)
-	return mac.Sum(nil)
+func wrappingDigest(authenticationKey, aad, iv, ciphertext []byte) ([]byte, error) {
+	return smsoft.HMACSM3(authenticationKey, slices.Concat(aad, iv, ciphertext))
 }
 
 // wrapKey encrypts the data key with SM4-CBC and authenticates the result with
@@ -73,7 +66,7 @@ func wrapKey(kek, dataKey []byte, aad []byte) (iv, ciphertext, digest []byte, er
 	authenticationKey := deriveSubkey(kek, []byte(authenticationKeyLabel), digestSize)
 	defer clearBytes(authenticationKey)
 
-	block, err := sm4.NewCipher(encryptionKey)
+	block, err := smsoft.NewSM4Block(encryptionKey)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -81,13 +74,12 @@ func wrapKey(kek, dataKey []byte, aad []byte) (iv, ciphertext, digest []byte, er
 	if _, err = rand.Read(iv); err != nil {
 		return nil, nil, nil, err
 	}
-	pad := padding.NewPKCS7Padding(uint(block.BlockSize()))
-	padded := pad.Pad(dataKey)
+	padded := smsoft.PKCS7Pad(dataKey, block.BlockSize())
 	ciphertext = make([]byte, len(padded))
 	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ciphertext, padded)
 	clearBytes(padded)
-	digest = wrappingDigest(authenticationKey, aad, iv, ciphertext)
-	return iv, ciphertext, digest, nil
+	digest, err = wrappingDigest(authenticationKey, aad, iv, ciphertext)
+	return iv, ciphertext, digest, err
 }
 
 // unwrapKey authenticates then decrypts a stored data key.
@@ -101,10 +93,14 @@ func unwrapKey(kek []byte, rec *Record) ([]byte, error) {
 	defer clearBytes(authenticationKey)
 
 	aad := recordAAD(rec)
-	if !hmac.Equal(wrappingDigest(authenticationKey, aad, rec.IV, rec.Ciphertext), rec.Digest) {
+	digest, err := wrappingDigest(authenticationKey, aad, rec.IV, rec.Ciphertext)
+	if err != nil {
+		return nil, err
+	}
+	if !hmac.Equal(digest, rec.Digest) {
 		return nil, ErrDecrypt
 	}
-	block, err := sm4.NewCipher(encryptionKey)
+	block, err := smsoft.NewSM4Block(encryptionKey)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +109,7 @@ func unwrapKey(kek []byte, rec *Record) ([]byte, error) {
 	}
 	dataKey := make([]byte, len(rec.Ciphertext))
 	cipher.NewCBCDecrypter(block, rec.IV).CryptBlocks(dataKey, rec.Ciphertext)
-	unpadded, err := padding.NewPKCS7Padding(uint(block.BlockSize())).ConstantTimeUnpad(dataKey)
+	unpadded, err := smsoft.PKCS7Unpad(dataKey, block.BlockSize())
 	if err != nil {
 		clearBytes(dataKey)
 		return nil, ErrDecrypt

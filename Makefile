@@ -48,7 +48,7 @@ check-setup:tools/bin/revive
 precheck: fmt bazel_prepare
 
 # disable license check
-check: parser_yacc check-parallel lint tidy testSuite errdoc
+check: parser_yacc check-parallel lint tidy testSuite errdoc gmssl-build
 
 .PHONY: fmt
 fmt:
@@ -174,20 +174,20 @@ ddltest:
 	@cd cmd/ddltest && $(GO) test --tags=deadllock,intest -o ../../bin/ddltest -c
 
 .PHONY: ut
-ut: tools/bin/ut tools/bin/xprog failpoint-enable ## Run unit tests
+ut: gmssl-build tools/bin/ut tools/bin/xprog failpoint-enable ## Run unit tests
 	@echo "Debug: Running ut with X=$(X)"
 	tools/bin/ut $(X) --except flaky_ut.list --retry-cnt 3 || { $(FAILPOINT_DISABLE); $(CLEAN_UT_BINARY); exit 1; }
 	@$(FAILPOINT_DISABLE)
 	@$(CLEAN_UT_BINARY)
 
 .PHONY: ut-long
-ut-long: tools/bin/ut tools/bin/xprog failpoint-enable
+ut-long: gmssl-build tools/bin/ut tools/bin/xprog failpoint-enable
 	tools/bin/ut --long --race || { $(FAILPOINT_DISABLE); $(CLEAN_UT_BINARY); exit 1; }
 	@$(FAILPOINT_DISABLE)
 	@$(CLEAN_UT_BINARY)
 
 .PHONY: gotest_in_verify_ci
-gotest_in_verify_ci: tools/bin/xprog tools/bin/ut failpoint-enable
+gotest_in_verify_ci: gmssl-build tools/bin/xprog tools/bin/ut failpoint-enable
 	@echo "Running gotest_in_verify_ci"
 	@mkdir -p $(TEST_COVERAGE_DIR)
 	tools/bin/ut --junitfile "$(TEST_COVERAGE_DIR)/tidb-junit-report.xml" --coverprofile "$(TEST_COVERAGE_DIR)/tidb_cov.unit_test.out" --except unstable.txt || { $(FAILPOINT_DISABLE); exit 1; }
@@ -195,7 +195,7 @@ gotest_in_verify_ci: tools/bin/xprog tools/bin/ut failpoint-enable
 	@$(CLEAN_UT_BINARY)
 
 .PHONY: gotest_unstable_in_verify_ci
-gotest_unstable_in_verify_ci: tools/bin/xprog tools/bin/ut failpoint-enable
+gotest_unstable_in_verify_ci: gmssl-build tools/bin/xprog tools/bin/ut failpoint-enable
 	@echo "Running gotest_unstable_in_verify_ci"
 	@mkdir -p $(TEST_COVERAGE_DIR)
 	tools/bin/ut --junitfile "$(TEST_COVERAGE_DIR)/tidb-junit-report.xml" --coverprofile "$(TEST_COVERAGE_DIR)/tidb_cov.unit_test.out" --only unstable.txt || { $(FAILPOINT_DISABLE); exit 1; }
@@ -203,14 +203,14 @@ gotest_unstable_in_verify_ci: tools/bin/xprog tools/bin/ut failpoint-enable
 	@$(CLEAN_UT_BINARY)
 
 .PHONY: race
-race: failpoint-enable
+race: gmssl-build failpoint-enable
 	@mkdir -p $(TEST_COVERAGE_DIR)
 	tools/bin/ut --race --junitfile "$(TEST_COVERAGE_DIR)/tidb-junit-report.xml" --coverprofile "$(TEST_COVERAGE_DIR)/tidb_cov.unit_test" --except unstable.txt || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 	@$(CLEAN_UT_BINARY)
 
 .PHONY: server
-server:
+server: gmssl-build
 ifeq ($(TARGET), "")
 	CGO_ENABLED=1 $(GOBUILD) $(RACE_FLAG) -ldflags '$(LDFLAGS) $(CHECK_FLAG)' -o bin/tidb-server ./cmd/tidb-server
 else
@@ -218,7 +218,7 @@ else
 endif
 
 .PHONY: server_debug
-server_debug:
+server_debug: gmssl-build
 ifeq ($(TARGET), "")
 	CGO_ENABLED=1 $(GOBUILD) -gcflags="all=-N -l" $(RACE_FLAG) -ldflags '$(LDFLAGS) $(CHECK_FLAG)' -o bin/tidb-server-debug ./cmd/tidb-server
 else
@@ -233,6 +233,20 @@ server_failpoint: failpoint-enable ## Build TiDB server binary with failpoints e
 .PHONY: init-submodule
 init-submodule:
 	git submodule init && git submodule update --force
+
+# GmSSL static library for the smsoft cgo backend, built by gmssl-build from
+# the third_party/gmssl submodule.
+GmSSL_LIBS_DIR := pkg/util/pkdb_smsoft/gmssl-libs
+GmSSL_ARCH := $(shell go env GOOS)-$(shell go env GOARCH)
+GmSSL_LIB := $(GmSSL_LIBS_DIR)/$(GmSSL_ARCH)/libgmssl.a
+
+.PHONY: gmssl-build
+gmssl-build:
+	$(GO) generate ./pkg/util/pkdb_smsoft/...
+
+.PHONY: gmssl-clean
+gmssl-clean:
+	rm -rf $(GmSSL_LIBS_DIR)
 
 .PHONY: enterprise-prepare
 enterprise-prepare:
@@ -262,7 +276,7 @@ enterprise-server:
 	$(MAKE) enterprise-server-build
 
 .PHONY: server_check
-server_check:
+server_check: gmssl-build
 ifeq ($(TARGET), "")
 	$(GOBUILD) -cover $(RACE_FLAG) -ldflags '$(CHECK_LDFLAGS)' --tags deadlock,enableassert -o bin/tidb-server ./cmd/tidb-server
 else
@@ -450,6 +464,7 @@ build_for_br_integration_test:
 	@make failpoint-disable
 
 .PHONY: br_unit_test
+br_unit_test: gmssl-build
 br_unit_test: export ARGS=$$($(BR_PACKAGES))
 br_unit_test:
 	@make failpoint-enable
