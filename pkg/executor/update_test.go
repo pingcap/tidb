@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/errno"
@@ -79,69 +78,74 @@ func TestLockUnchangedUniqueKeys(t *testing.T) {
 	tk2 := testkit.NewTestKit(t, store)
 	tk1.MustExec("use test")
 	tk2.MustExec("use test")
+	tk2.MustExec("set innodb_lock_wait_timeout = 1")
+
+	const insertRow = "insert into t values (1, 10)"
+	const insertString = "insert into t values ('a')"
 
 	for _, shouldLock := range []bool{true, false} {
 		for _, tt := range []struct {
-			name          string
-			create        string
-			insert        string
-			update        string
-			isClusteredPK bool
+			name              string
+			create            string
+			insert            string
+			conflictingInsert string
+			update            string
+			isClusteredPK     bool
 		}{
 			{
 				// ref https://github.com/pingcap/tidb/issues/36438
 				"Issue36438",
 				"create table t (i varchar(10), unique key(i))",
-				"insert into t values ('a')",
+				insertString, insertString,
 				"update t set i = 'a'",
 				false,
 			},
 			{
 				"ClusteredAndRowUnchanged",
 				"create table t (k int, v int, primary key(k) clustered, key sk(k))",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 10 where k = 1",
 				true,
 			},
 			{
 				"ClusteredAndRowUnchangedAndParted",
 				"create table t (k int, v int, primary key(k) clustered, key sk(k)) partition by hash(k) partitions 4",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 10 where k = 1",
 				true,
 			},
 			{
 				"ClusteredAndRowChanged",
 				"create table t (k int, v int, primary key(k) clustered, key sk(k))",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 11 where k = 1",
 				true,
 			},
 			{
 				"NonClusteredAndRowUnchanged",
 				"create table t (k int, v int, primary key(k) nonclustered, key sk(k))",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 10 where k = 1",
 				false,
 			},
 			{
 				"NonClusteredAndRowUnchangedAndParted",
 				"create table t (k int, v int, primary key(k) nonclustered, key sk(k)) partition by hash(k) partitions 4",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 10 where k = 1",
 				false,
 			},
 			{
 				"NonClusteredAndRowChanged",
 				"create table t (k int, v int, primary key(k) nonclustered, key sk(k))",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 11 where k = 1",
 				false,
 			},
 			{
 				"UniqueAndRowUnchanged",
 				"create table t (k int, v int, unique key uk(k), key sk(k))",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 10 where k = 1",
 				false,
 			},
@@ -149,20 +153,21 @@ func TestLockUnchangedUniqueKeys(t *testing.T) {
 				"MultiValueUniqueAndRowUnchanged",
 				"create table t (k int, v json, unique key uk((cast(v as signed array))))",
 				"insert into t values (1, '[7,8,7]')",
+				"insert into t values (2, '[8,9]')", // Overlaps only on the second index key.
 				"update t set v = v where k = 1",
 				false,
 			},
 			{
 				"UniqueAndRowUnchangedAndParted",
 				"create table t (k int, v int, unique key uk(k), key sk(k)) partition by hash(k) partitions 4",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 10 where k = 1",
 				false,
 			},
 			{
 				"UniqueAndRowChanged",
 				"create table t (k int, v int, unique key uk(k), key sk(k))",
-				"insert into t values (1, 10)",
+				insertRow, insertRow,
 				"update t force index(sk) set v = 11 where k = 1",
 				false,
 			},
@@ -177,37 +182,15 @@ func TestLockUnchangedUniqueKeys(t *testing.T) {
 
 					tk1.MustExec(tt.update)
 
-					if shouldLock && tt.name == "MultiValueUniqueAndRowUnchanged" {
-						// Overlap only on the second index key to verify it is locked too.
-						const insert = "insert into t values (2, '[8,9]')"
-						tk2.MustExec("set innodb_lock_wait_timeout = 1")
-						tk2.MustExec("begin pessimistic")
-						tk2.MustGetErrCode(insert, errno.ErrLockWaitTimeout)
-						tk1.MustExec("rollback")
-						tk2.MustGetErrCode(insert, errno.ErrDupEntry)
-						tk2.MustExec("rollback")
-						return
+					tk2.MustExec("begin pessimistic")
+					wantErr := errno.ErrDupEntry
+					if shouldLock || tt.isClusteredPK {
+						wantErr = errno.ErrLockWaitTimeout
 					}
-
-					errCh := make(chan error, 1)
-					go func() {
-						_, err := tk2.Exec(tt.insert)
-						errCh <- err
-					}()
-
-					select {
-					case <-time.After(100 * time.Millisecond):
-						if !shouldLock && !tt.isClusteredPK {
-							require.Fail(t, "insert is blocked by update")
-						}
-						tk1.MustExec("rollback")
-						require.Error(t, <-errCh)
-					case err := <-errCh:
-						require.Error(t, err)
-						if shouldLock {
-							require.Fail(t, "insert is not blocked by update")
-						}
-					}
+					tk2.MustGetErrCode(tt.conflictingInsert, wantErr)
+					tk1.MustExec("rollback")
+					tk2.MustGetErrCode(tt.conflictingInsert, errno.ErrDupEntry)
+					tk2.MustExec("rollback")
 				},
 			)
 		}
