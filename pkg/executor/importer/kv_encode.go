@@ -35,6 +35,7 @@ import (
 // TableKVEncoder encodes a row of data into a KV pair.
 type TableKVEncoder struct {
 	*kv.BaseKVEncoder
+	csv *csvEncoder
 	// see import.go
 	columnAssignments []expression.Expression
 	fieldMappings     []*FieldMapping
@@ -55,7 +56,14 @@ func NewTableKVEncoder(
 	config *encode.EncodingConfig,
 	ctrl *LoadDataController,
 ) (*TableKVEncoder, error) {
-	return newTableKVEncoderInner(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
+	en, err := newTableKVEncoderInner(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
+	if err != nil {
+		return nil, err
+	}
+	if ctrl.Plan != nil && ctrl.InImportInto && ctrl.Format == DataFormatCSV && ctrl.DataSourceType != DataSourceTypeQuery {
+		en.csv = newCSVEncoder(en, config.Table)
+	}
+	return en, nil
 }
 
 // NewTableKVEncoderForDupResolve creates a new TableKVEncoder for duplicate resolution.
@@ -97,6 +105,13 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 	// when generating error such as mysql.ErrDataOutOfRange, the data will be part of the error, causing the buf
 	// unable to release. So we truncate the warnings here.
 	defer en.TruncateWarns()
+	if en.csv != nil && len(row) == len(en.csv.columns) {
+		return en.csv.encode(en, row, rowID)
+	}
+	return en.encodeTableRow(row, rowID)
+}
+
+func (en *TableKVEncoder) encodeTableRow(row []types.Datum, rowID int64) (*kv.Pairs, error) {
 	record, err := en.parserData2TableData(row, rowID)
 	if err != nil {
 		return nil, err

@@ -56,14 +56,14 @@ type indexPartialCondition struct {
 
 // index is the data structure for index data in the KV store.
 type index struct {
-	idxInfo          *model.IndexInfo
-	tblInfo          *model.TableInfo
-	phyTblID         int64
-	indexPrefix      []byte
-	needRestoredData bool
-	hasPrefixCol     bool
-	hasChangingCol   bool
-	encoder          codec.Encoder
+	idxInfo  *model.IndexInfo
+	tblInfo  *model.TableInfo
+	phyTblID int64
+	// needRestoredData is initialized on first use. sync.Once makes the cached value
+	// safe for index instances shared by concurrent writers.
+	initNeedRestoreData sync.Once
+	needRestoredData    bool
+	encoder             codec.Encoder
 	indexPartialCondition
 }
 
@@ -89,23 +89,6 @@ func newIndex(physicalID int64, tblInfo *model.TableInfo, indexInfo *model.Index
 		tblInfo:  tblInfo,
 		phyTblID: physicalID,
 		encoder:  codec.NewEncoder(useNewCollate),
-	}
-	if !indexInfo.Global {
-		idx.indexPrefix = tablecodec.EncodeTableIndexPrefix(physicalID, indexInfo.ID)
-	}
-	for _, idxCol := range indexInfo.Columns {
-		if idxCol.Length != types.UnspecifiedLength {
-			idx.hasPrefixCol = true
-		}
-		if tblInfo != nil && idxCol.Offset < len(tblInfo.Columns) {
-			col := tblInfo.Columns[idxCol.Offset]
-			if idxCol.UseChangingType && col.ChangingFieldType != nil {
-				idx.hasChangingCol = true
-			}
-			if !idx.needRestoredData && types.NeedRestoredDataWithCollate(model.GetIdxChangingFieldType(idxCol, col), useNewCollate) {
-				idx.needRestoredData = true
-			}
-		}
 	}
 	if err := idx.initPartialCondition(); err != nil {
 		return nil, err
@@ -176,32 +159,26 @@ func (c *index) castIndexValuesToChangingTypes(indexedValues []types.Datum) erro
 // GenIndexKey generates storage key for index values. Returned distinct indicates whether the
 // indexed values should be distinct in storage (i.e. whether handle is encoded in the key).
 func (c *index) GenIndexKey(ec errctx.Context, loc *time.Location, indexedValues []types.Datum, h kv.Handle, buf []byte) (key []byte, distinct bool, err error) {
-	if c.hasChangingCol {
-		if err = c.castIndexValuesToChangingTypes(indexedValues); err != nil {
-			return
-		}
-	}
-
-	if !c.idxInfo.Global {
-		key, distinct, err = tablecodec.GenIndexKeyWithPrefix(c.encoder, loc, c.tblInfo, c.idxInfo,
-			c.indexPrefix, c.hasPrefixCol, indexedValues, h, buf)
-		err = ec.HandleError(err)
-		return
-	}
-
-	idxTblID := c.tblInfo.ID
+	idxTblID := c.phyTblID
 	fullHandle := h
-	pi := c.tblInfo.GetPartitionInfo()
-	if pi != nil && pi.NewTableID != 0 {
-		isNew, ok := pi.DDLChangedIndex[c.idxInfo.ID]
-		if ok && isNew {
-			idxTblID = pi.NewTableID
+	if c.idxInfo.Global {
+		idxTblID = c.tblInfo.ID
+		pi := c.tblInfo.GetPartitionInfo()
+		if pi != nil && pi.NewTableID != 0 {
+			isNew, ok := pi.DDLChangedIndex[c.idxInfo.ID]
+			if ok && isNew {
+				idxTblID = pi.NewTableID
+			}
+		}
+
+		if _, ok := fullHandle.(kv.PartitionHandle); !ok &&
+			c.idxInfo.GlobalIndexVersion >= model.GlobalIndexVersionV1 {
+			fullHandle = kv.NewPartitionHandle(c.phyTblID, h)
 		}
 	}
 
-	if _, ok := fullHandle.(kv.PartitionHandle); !ok &&
-		c.idxInfo.GlobalIndexVersion >= model.GlobalIndexVersionV1 {
-		fullHandle = kv.NewPartitionHandle(c.phyTblID, h)
+	if err = c.castIndexValuesToChangingTypes(indexedValues); err != nil {
+		return
 	}
 
 	key, distinct, err = tablecodec.GenIndexKey(c.encoder, loc, c.tblInfo, c.idxInfo,
@@ -213,19 +190,16 @@ func (c *index) GenIndexKey(ec errctx.Context, loc *time.Location, indexedValues
 // GenIndexValue generates the index value.
 func (c *index) GenIndexValue(ec errctx.Context, loc *time.Location, distinct, untouched bool, indexedValues []types.Datum,
 	h kv.Handle, restoredData []types.Datum, buf []byte) ([]byte, error) {
-	return c.genIndexValue(ec, loc, distinct, untouched, indexedValues, h, restoredData, buf, nil)
-}
+	c.initNeedRestoreData.Do(func() {
+		c.needRestoredData = NeedRestoredData(c.encoder.UseNewCollate(), c.idxInfo.Columns, c.tblInfo.Columns)
+	})
 
-func (c *index) genIndexValue(ec errctx.Context, loc *time.Location, distinct, untouched bool, indexedValues []types.Datum,
-	h kv.Handle, restoredData []types.Datum, buf []byte, rowEncoder *rowcodec.Encoder) ([]byte, error) {
-	if c.hasChangingCol {
-		if err := c.castIndexValuesToChangingTypes(indexedValues); err != nil {
-			return nil, errors.Trace(err)
-		}
+	if err := c.castIndexValuesToChangingTypes(indexedValues); err != nil {
+		return nil, errors.Trace(err)
 	}
 
-	idx, err := tablecodec.GenIndexValuePortalWithEncoder(c.encoder.UseNewCollate(), loc, c.tblInfo,
-		c.idxInfo, c.needRestoredData, distinct, untouched, indexedValues, h, c.phyTblID, restoredData, buf, rowEncoder)
+	idx, err := tablecodec.GenIndexValuePortal(c.encoder.UseNewCollate(), loc, c.tblInfo,
+		c.idxInfo, c.needRestoredData, distinct, untouched, indexedValues, h, c.phyTblID, restoredData, buf)
 	err = ec.HandleError(err)
 	return idx, err
 }
@@ -326,14 +300,7 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 	if c.Meta().Unique {
 		txn.CacheTableInfo(c.phyTblID, c.tblInfo)
 	}
-	var singleIndexedValue [1][]types.Datum
-	var indexedValues [][]types.Datum
-	if !c.idxInfo.MVIndex {
-		singleIndexedValue[0] = indexedValue
-		indexedValues = singleIndexedValue[:]
-	} else {
-		indexedValues = c.getIndexedValue(indexedValue)
-	}
+	indexedValues := c.getIndexedValue(indexedValue)
 	ctx := opt.Ctx()
 	if ctx != nil {
 		var r tracing.Region
@@ -408,12 +375,10 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 
 		// save the key buffer to reuse.
 		writeBufs.IndexKeyBuf = key
-		writeBufs.IndexRowEncoder.Enable = true
-		idxVal, err := c.genIndexValue(ec, loc, distinct, untouched, value, h, handleRestoreData, writeBufs.IndexValBuf, &writeBufs.IndexRowEncoder)
+		idxVal, err := c.GenIndexValue(ec, loc, distinct, untouched, value, h, handleRestoreData, nil)
 		if err != nil {
 			return nil, err
 		}
-		writeBufs.IndexValBuf = idxVal
 
 		ignoreAssertion := opt.IgnoreAssertion() || c.idxInfo.State != model.StatePublic
 
@@ -603,14 +568,7 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 
 // Delete removes the entry for handle h and indexedValues from KV index.
 func (c *index) Delete(ctx table.MutateContext, txn kv.Transaction, indexedValue []types.Datum, h kv.Handle) error {
-	var singleIndexedValue [1][]types.Datum
-	var indexedValues [][]types.Datum
-	if !c.idxInfo.MVIndex {
-		singleIndexedValue[0] = indexedValue
-		indexedValues = singleIndexedValue[:]
-	} else {
-		indexedValues = c.getIndexedValue(indexedValue)
-	}
+	indexedValues := c.getIndexedValue(indexedValue)
 	evalCtx := ctx.GetExprCtx().GetEvalCtx()
 	loc, ec := evalCtx.Location(), evalCtx.ErrCtx()
 	for _, value := range indexedValues {
@@ -758,14 +716,7 @@ func GenTempIdxKeyByState(indexInfo *model.IndexInfo, indexKey kv.Key) (key, tem
 }
 
 func (c *index) Exist(ec errctx.Context, loc *time.Location, txn kv.Transaction, indexedValue []types.Datum, h kv.Handle) (bool, kv.Handle, error) {
-	var singleIndexedValue [1][]types.Datum
-	var indexedValues [][]types.Datum
-	if !c.idxInfo.MVIndex {
-		singleIndexedValue[0] = indexedValue
-		indexedValues = singleIndexedValue[:]
-	} else {
-		indexedValues = c.getIndexedValue(indexedValue)
-	}
+	indexedValues := c.getIndexedValue(indexedValue)
 	for _, val := range indexedValues {
 		key, distinct, err := c.GenIndexKey(ec, loc, val, h, nil)
 		if err != nil {

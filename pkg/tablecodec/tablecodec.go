@@ -123,20 +123,12 @@ func CutRowKeyPrefix(key kv.Key) []byte {
 // EncodeRecordKey encodes the recordPrefix, row handle into a kv.Key.
 func EncodeRecordKey(recordPrefix kv.Key, h kv.Handle) kv.Key {
 	buf := make([]byte, 0, len(recordPrefix)+h.Len())
-	return AppendRecordKey(buf, recordPrefix, h)
-}
-
-// AppendRecordKey appends the encoded record key into buf without allocating when buf has enough capacity.
-func AppendRecordKey(buf []byte, recordPrefix kv.Key, h kv.Handle) kv.Key {
 	if ph, ok := h.(kv.PartitionHandle); ok {
-		buf = appendTableRecordPrefix(buf, ph.PartitionID)
-	} else {
-		buf = append(buf, recordPrefix...)
+		recordPrefix = GenTableRecordPrefix(ph.PartitionID)
 	}
-	if h.IsInt() {
-		return codec.EncodeInt(buf, h.IntValue())
-	}
-	return append(buf, h.Encoded()...)
+	buf = append(buf, recordPrefix...)
+	buf = append(buf, h.Encoded()...)
+	return buf
 }
 
 func hasTablePrefix(key kv.Key) bool {
@@ -1242,58 +1234,28 @@ func GetIndexKeyBuf(buf []byte, defaultCap int) []byte {
 // GenIndexKey generates index key using input physical table id
 func GenIndexKey(enc codec.Encoder, loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	phyTblID int64, indexedValues []types.Datum, h kv.Handle, buf []byte) (key []byte, distinct bool, err error) {
-	return genIndexKey(enc, loc, tblInfo, idxInfo, phyTblID, nil, true, indexedValues, h, buf)
-}
-
-// GenIndexKeyWithPrefix generates an index key reusing a precomputed indexPrefix
-// ("t<phyTblID>_i<idxID>") and skipping prefix truncation when hasPrefixCol is false.
-func GenIndexKeyWithPrefix(enc codec.Encoder, loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
-	indexPrefix []byte, hasPrefixCol bool, indexedValues []types.Datum, h kv.Handle, buf []byte) (key []byte, distinct bool, err error) {
-	return genIndexKey(enc, loc, tblInfo, idxInfo, 0, indexPrefix, hasPrefixCol, indexedValues, h, buf)
-}
-
-func genIndexKey(enc codec.Encoder, loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
-	phyTblID int64, indexPrefix []byte, hasPrefixCol bool, indexedValues []types.Datum, h kv.Handle, buf []byte) (key []byte, distinct bool, err error) {
-	// See https://dev.mysql.com/doc/refman/5.7/en/create-index.html
-	// A UNIQUE index creates a constraint such that all values in the index must be distinct.
-	// An error occurs if you try to add a new row with a key value that matches an existing row.
-	// For all engines, a UNIQUE index permits multiple NULL values for columns that can contain NULL.
-	distinct = idxInfo.Unique
-	allIntOrNull := true
-	for i := range indexedValues {
-		k := indexedValues[i].Kind()
-		if k == types.KindNull {
-			distinct = false
-		} else if k != types.KindInt64 {
-			allIntOrNull = false
-		}
-	}
-	if hasPrefixCol && !allIntOrNull {
-		// For string columns, indexes can be created using only the leading part of column values,
-		// using col_name(length) syntax to specify an index prefix length.
-		TruncateIndexValues(tblInfo, idxInfo, indexedValues)
-	}
-	key = GetIndexKeyBuf(buf, RecordRowKeyLen+len(indexedValues)*9+9)
-	if len(indexPrefix) > 0 {
-		key = append(key, indexPrefix...)
-	} else {
-		key = appendTableIndexPrefix(key, phyTblID)
-		key = codec.EncodeInt(key, idxInfo.ID)
-	}
-	if allIntOrNull {
-		for i := range indexedValues {
-			if indexedValues[i].Kind() == types.KindInt64 {
-				key = append(key, codec.IntHandleFlag)
-				key = codec.EncodeInt(key, indexedValues[i].GetInt64())
-			} else {
-				key = append(key, codec.NilFlag)
+	if idxInfo.Unique {
+		// See https://dev.mysql.com/doc/refman/5.7/en/create-index.html
+		// A UNIQUE index creates a constraint such that all values in the index must be distinct.
+		// An error occurs if you try to add a new row with a key value that matches an existing row.
+		// For all engines, a UNIQUE index permits multiple NULL values for columns that can contain NULL.
+		distinct = true
+		for _, cv := range indexedValues {
+			if cv.IsNull() {
+				distinct = false
+				break
 			}
 		}
-	} else {
-		key, err = enc.EncodeKey(loc, key, indexedValues...)
-		if err != nil {
-			return nil, false, err
-		}
+	}
+	// For string columns, indexes can be created using only the leading part of column values,
+	// using col_name(length) syntax to specify an index prefix length.
+	TruncateIndexValues(tblInfo, idxInfo, indexedValues)
+	key = GetIndexKeyBuf(buf, RecordRowKeyLen+len(indexedValues)*9+9)
+	key = appendTableIndexPrefix(key, phyTblID)
+	key = codec.EncodeInt(key, idxInfo.ID)
+	key, err = enc.EncodeKey(loc, key, indexedValues...)
+	if err != nil {
+		return nil, false, err
 	}
 	if !distinct && h != nil {
 		// For PartitionHandle on global indexes V1+, we must encode BOTH partition ID and inner handle
@@ -1679,31 +1641,16 @@ func TempIndexValueIsUntouched(b []byte) bool {
 func GenIndexValuePortal(useNewCollate bool, loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	needRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
 	partitionID int64, restoredData []types.Datum, buf []byte) ([]byte, error) {
-	return GenIndexValuePortalWithEncoder(useNewCollate, loc, tblInfo, idxInfo, needRestoredData, distinct,
-		untouched, indexedValues, h, partitionID, restoredData, buf, nil)
-}
-
-// GenIndexValuePortalWithEncoder generates an index value and reuses rowEncoder
-// for restored data encoding when it is non-nil.
-func GenIndexValuePortalWithEncoder(useNewCollate bool, loc *time.Location, tblInfo *model.TableInfo,
-	idxInfo *model.IndexInfo, needRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum,
-	h kv.Handle, partitionID int64, restoredData []types.Datum, buf []byte,
-	rowEncoder *rowcodec.Encoder) ([]byte, error) {
 	if tblInfo.IsCommonHandle && tblInfo.CommonHandleVersion == 1 {
-		return genIndexValueForClusteredIndexVersion1(useNewCollate, loc, tblInfo, idxInfo, needRestoredData, distinct,
-			untouched, indexedValues, h, partitionID, restoredData, buf, rowEncoder)
+		return GenIndexValueForClusteredIndexVersion1(useNewCollate, loc, tblInfo, idxInfo, needRestoredData, distinct, untouched, indexedValues, h, partitionID, restoredData, buf)
 	}
-	return genIndexValueVersion0WithEncoder(loc, tblInfo, idxInfo, needRestoredData, distinct, untouched,
-		indexedValues, h, partitionID, buf, rowEncoder)
+	return genIndexValueVersion0(loc, tblInfo, idxInfo, needRestoredData, distinct, untouched, indexedValues, h, partitionID, buf)
 }
 
 // TryGetCommonPkColumnRestoredIds get the IDs of primary key columns which need restored data if the table has common handle.
 // Caller need to make sure the table has common handle.
 func TryGetCommonPkColumnRestoredIds(useNewCollate bool, tbl *model.TableInfo) []int64 {
-	return appendCommonPkColumnRestoredIds(nil, useNewCollate, tbl)
-}
-
-func appendCommonPkColumnRestoredIds(dst []int64, useNewCollate bool, tbl *model.TableInfo) []int64 {
+	var pkColIDs []int64
 	var pkIdx *model.IndexInfo
 	for _, idx := range tbl.Indices {
 		if idx.Primary {
@@ -1712,28 +1659,20 @@ func appendCommonPkColumnRestoredIds(dst []int64, useNewCollate bool, tbl *model
 		}
 	}
 	if pkIdx == nil {
-		return dst
+		return pkColIDs
 	}
 	for _, idxCol := range pkIdx.Columns {
 		if types.NeedRestoredDataWithCollate(&tbl.Columns[idxCol.Offset].FieldType, useNewCollate) {
-			dst = append(dst, tbl.Columns[idxCol.Offset].ID)
+			pkColIDs = append(pkColIDs, tbl.Columns[idxCol.Offset].ID)
 		}
 	}
-	return dst
+	return pkColIDs
 }
 
 // GenIndexValueForClusteredIndexVersion1 generates the index value for the clustered index with version 1(New in v5.0.0).
 func GenIndexValueForClusteredIndexVersion1(useNewCollate bool, loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	idxValNeedRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
 	partitionID int64, handleRestoredData []types.Datum, buf []byte) ([]byte, error) {
-	return genIndexValueForClusteredIndexVersion1(useNewCollate, loc, tblInfo, idxInfo, idxValNeedRestoredData,
-		distinct, untouched, indexedValues, h, partitionID, handleRestoredData, buf, nil)
-}
-
-func genIndexValueForClusteredIndexVersion1(useNewCollate bool, loc *time.Location, tblInfo *model.TableInfo,
-	idxInfo *model.IndexInfo, idxValNeedRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum,
-	h kv.Handle, partitionID int64, handleRestoredData []types.Datum, buf []byte,
-	rowEncoder *rowcodec.Encoder) ([]byte, error) {
 	var idxVal []byte
 	if buf == nil {
 		idxVal = make([]byte, 0)
@@ -1753,44 +1692,34 @@ func genIndexValueForClusteredIndexVersion1(useNewCollate bool, loc *time.Locati
 		idxVal = encodePartitionID(idxVal, partitionID)
 	}
 	if idxValNeedRestoredData || len(handleRestoredData) > 0 {
-		var stackColIDs [8]int64
-		colIds := stackColIDs[:0]
-		if capNeeded := len(idxInfo.Columns) + len(handleRestoredData); capNeeded > len(stackColIDs) {
-			colIds = make([]int64, 0, capNeeded)
-		}
-		var allRestoredData []types.Datum
-		if idxValNeedRestoredData {
-			allRestoredData = make([]types.Datum, 0, len(handleRestoredData)+len(idxInfo.Columns))
-			for i, idxCol := range idxInfo.Columns {
-				col := tblInfo.Columns[idxCol.Offset]
-				// If the column is the primary key's column,
-				// the restored data will be written later. Skip writing it here to avoid redundancy.
-				if mysql.HasPriKeyFlag(col.GetFlag()) {
-					continue
-				}
-				if types.NeedRestoredDataWithCollate(model.GetIdxChangingFieldType(idxCol, col), useNewCollate) {
-					colIds = append(colIds, col.ID)
-					if collate.IsBinCollation(model.GetIdxChangingFieldType(idxCol, col).GetCollate()) {
-						allRestoredData = append(allRestoredData, types.NewUintDatum(uint64(stringutil.GetTailSpaceCount(indexedValues[i].GetString()))))
-					} else {
-						allRestoredData = append(allRestoredData, indexedValues[i])
-					}
+		colIds := make([]int64, 0, len(idxInfo.Columns))
+		allRestoredData := make([]types.Datum, 0, len(handleRestoredData)+len(idxInfo.Columns))
+		for i, idxCol := range idxInfo.Columns {
+			col := tblInfo.Columns[idxCol.Offset]
+			// If the column is the primary key's column,
+			// the restored data will be written later. Skip writing it here to avoid redundancy.
+			if mysql.HasPriKeyFlag(col.GetFlag()) {
+				continue
+			}
+			if types.NeedRestoredDataWithCollate(model.GetIdxChangingFieldType(idxCol, col), useNewCollate) {
+				colIds = append(colIds, col.ID)
+				if collate.IsBinCollation(model.GetIdxChangingFieldType(idxCol, col).GetCollate()) {
+					allRestoredData = append(allRestoredData, types.NewUintDatum(uint64(stringutil.GetTailSpaceCount(indexedValues[i].GetString()))))
+				} else {
+					allRestoredData = append(allRestoredData, indexedValues[i])
 				}
 			}
-			if len(handleRestoredData) > 0 {
-				colIds = appendCommonPkColumnRestoredIds(colIds, useNewCollate, tblInfo)
-				allRestoredData = append(allRestoredData, handleRestoredData...)
-			}
-		} else {
-			colIds = appendCommonPkColumnRestoredIds(colIds, useNewCollate, tblInfo)
-			allRestoredData = handleRestoredData
 		}
 
-		if rowEncoder == nil {
-			rowEncoder = &rowcodec.Encoder{Enable: true}
+		if len(handleRestoredData) > 0 {
+			pkColIDs := TryGetCommonPkColumnRestoredIds(useNewCollate, tblInfo)
+			colIds = append(colIds, pkColIDs...)
+			allRestoredData = append(allRestoredData, handleRestoredData...)
 		}
+
+		rd := rowcodec.Encoder{Enable: true}
 		var err error
-		idxVal, err = rowEncoder.Encode(loc, colIds, allRestoredData, nil, idxVal)
+		idxVal, err = rd.Encode(loc, colIds, allRestoredData, nil, idxVal)
 		if err != nil {
 			return nil, err
 		}
@@ -1809,23 +1738,34 @@ func genIndexValueForClusteredIndexVersion1(useNewCollate bool, loc *time.Locati
 func genIndexValueVersion0(loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	idxValNeedRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
 	partitionID int64, buf []byte) ([]byte, error) {
-	return genIndexValueVersion0WithEncoder(loc, tblInfo, idxInfo, idxValNeedRestoredData, distinct, untouched,
-		indexedValues, h, partitionID, buf, nil)
+	encoder := NewIndexValueEncoderV0(tblInfo, idxInfo, idxValNeedRestoredData, partitionID)
+	return encoder.Encode(loc, distinct, untouched, indexedValues, h, buf)
 }
 
-func genIndexValueVersion0WithEncoder(loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
-	idxValNeedRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
-	partitionID int64, buf []byte, rowEncoder *rowcodec.Encoder) ([]byte, error) {
-	if !idxValNeedRestoredData && !idxInfo.Global && !untouched && h.IsInt() {
-		var idxVal []byte
-		if buf != nil {
-			idxVal = buf[:0]
+// IndexValueEncoderV0 encodes values for one index in the version-zero format.
+// Its scratch space belongs to a single writer.
+type IndexValueEncoderV0 struct {
+	global            bool
+	partitionID       int64
+	restoredColumnIDs []int64
+	rowEncoder        rowcodec.Encoder
+}
+
+// NewIndexValueEncoderV0 prepares the column IDs needed to restore indexed values.
+func NewIndexValueEncoderV0(tbl *model.TableInfo, idx *model.IndexInfo, needRestoredData bool, partitionID int64) IndexValueEncoderV0 {
+	e := IndexValueEncoderV0{global: idx.Global, partitionID: partitionID}
+	if needRestoredData {
+		e.restoredColumnIDs = make([]int64, len(idx.Columns))
+		for i, c := range idx.Columns {
+			e.restoredColumnIDs[i] = tbl.Columns[c.Offset].ID
 		}
-		if distinct {
-			return binary.BigEndian.AppendUint64(idxVal, uint64(h.IntValue())), nil
-		}
-		return append(idxVal, byte('0')), nil
+		e.rowEncoder.Enable = true
 	}
+	return e
+}
+
+// Encode reuses buf for the encoded index value.
+func (e *IndexValueEncoderV0) Encode(loc *time.Location, distinct, untouched bool, indexedValues []types.Datum, h kv.Handle, buf []byte) ([]byte, error) {
 	var idxVal []byte
 	if buf == nil {
 		idxVal = make([]byte, 0)
@@ -1839,27 +1779,14 @@ func genIndexValueVersion0WithEncoder(loc *time.Location, tblInfo *model.TableIn
 		idxVal = encodeCommonHandle(idxVal, h)
 		newEncode = true
 	}
-	if idxInfo.Global {
-		idxVal = encodePartitionID(idxVal, partitionID)
+	if e.global {
+		idxVal = encodePartitionID(idxVal, e.partitionID)
 		newEncode = true
 	}
-	if idxValNeedRestoredData {
-		var stackColIDs [8]int64
-		var colIds []int64
-		if len(idxInfo.Columns) <= len(stackColIDs) {
-			colIds = stackColIDs[:len(idxInfo.Columns)]
-		} else {
-			colIds = make([]int64, len(idxInfo.Columns))
-		}
-		for i, col := range idxInfo.Columns {
-			colIds[i] = tblInfo.Columns[col.Offset].ID
-		}
-		if rowEncoder == nil {
-			rowEncoder = &rowcodec.Encoder{Enable: true}
-		}
+	if e.restoredColumnIDs != nil {
 		// Encode row restored value.
 		var err error
-		idxVal, err = rowEncoder.Encode(loc, colIds, indexedValues, nil, idxVal)
+		idxVal, err = e.rowEncoder.Encode(loc, e.restoredColumnIDs, indexedValues, nil, idxVal)
 		if err != nil {
 			return nil, err
 		}
@@ -1870,13 +1797,12 @@ func genIndexValueVersion0WithEncoder(loc *time.Location, tblInfo *model.TableIn
 		if h.IsInt() && distinct {
 			// The len of the idxVal is always >= 10 since len (restoredValue) > 0.
 			tailLen += 8
-			idxVal = appendHandleInUniqueIndexValue(idxVal, h, false)
+			idxVal = append(idxVal, EncodeHandleInUniqueIndexValue(h, false)...)
 		} else if len(idxVal) < 10 {
 			// Padding the len to 10
 			paddingLen := 10 - len(idxVal)
 			tailLen += paddingLen
-			var zeroPadding [10]byte
-			idxVal = append(idxVal, zeroPadding[:paddingLen]...)
+			idxVal = append(idxVal, bytes.Repeat([]byte{0x0}, paddingLen)...)
 		}
 		if untouched {
 			// If index is untouched and fetch here means the key is exists in TiKV, but not in txn mem-buffer,
@@ -1894,7 +1820,7 @@ func genIndexValueVersion0WithEncoder(loc *time.Location, tblInfo *model.TableIn
 			idxVal = buf[:0]
 		}
 		if distinct {
-			idxVal = appendHandleInUniqueIndexValue(idxVal, h, untouched)
+			idxVal = EncodeHandleInUniqueIndexValue(h, untouched)
 		}
 		if untouched {
 			// If index is untouched and fetch here means the key is exists in TiKV, but not in txn mem-buffer,
@@ -1950,19 +1876,16 @@ func TruncateIndexValue(v *types.Datum, idxCol *model.IndexColumn, tblCol *model
 
 // EncodeHandleInUniqueIndexValue encodes handle in data.
 func EncodeHandleInUniqueIndexValue(h kv.Handle, isUntouched bool) []byte {
-	return appendHandleInUniqueIndexValue(nil, h, isUntouched)
-}
-
-func appendHandleInUniqueIndexValue(dst []byte, h kv.Handle, isUntouched bool) []byte {
 	if h.IsInt() {
-		return binary.BigEndian.AppendUint64(dst, uint64(h.IntValue()))
+		var data [8]byte
+		binary.BigEndian.PutUint64(data[:], uint64(h.IntValue()))
+		return data[:]
 	}
 	var untouchedFlag byte
 	if isUntouched {
 		untouchedFlag = 1
 	}
-	dst = append(dst, untouchedFlag)
-	return encodeCommonHandle(dst, h)
+	return encodeCommonHandle([]byte{untouchedFlag}, h)
 }
 
 func encodeCommonHandle(idxVal []byte, h kv.Handle) []byte {

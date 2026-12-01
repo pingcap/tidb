@@ -203,13 +203,9 @@ func (e *BaseKVEncoder) Record2KV(record, originalRow []types.Datum, rowID int64
 		return nil, errors.Trace(err)
 	}
 	kvPairs := e.SessionCtx.TakeKvPairs()
-	if len(kvPairs.Pairs) > 0 {
+	for i := range kvPairs.Pairs {
 		var encoded [9]byte // The max length of encoded int64 is 9.
-		encodedRowID := codec.EncodeComparableVarint(encoded[:0], rowID)
-		encodedRowID = encodedRowID[:len(encodedRowID):len(encodedRowID)]
-		for i := range kvPairs.Pairs {
-			kvPairs.Pairs[i].RowID = encodedRowID
-		}
+		kvPairs.Pairs[i].RowID = codec.EncodeComparableVarint(encoded[:0], rowID)
 	}
 	e.recordCache = record[:0]
 	return kvPairs, nil
@@ -308,7 +304,7 @@ func (e *BaseKVEncoder) getActualDatum(col *table.Column, rowID int64, inputDatu
 
 // IsAutoRandomCol checks if the column is auto random column.
 func (e *BaseKVEncoder) IsAutoRandomCol(col *model.ColumnInfo) bool {
-	return e.AutoRandomColID != 0 && col.ID == e.AutoRandomColID
+	return e.table.Meta().ContainsAutoRandomBits() && col.ID == e.AutoRandomColID
 }
 
 // EvalGeneratedColumns evaluates the generated columns.

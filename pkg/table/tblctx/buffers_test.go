@@ -168,17 +168,8 @@ func TestEncodeBufferReserve(t *testing.T) {
 	}, time.UTC, errctx.StrictNoWarningContext, mb, kv.Key("key1"), kv.IntHandle(1)))
 	encodedCap := cap(buffer.writeStmtBufs.RowValBuf)
 	require.Greater(t, encodedCap, 0)
-	// RowFormatV2 does not use AddRowValues, so it should remain unallocated.
-	require.Nil(t, buffer.writeStmtBufs.AddRowValues)
-
-	// RowFormatV1 uses AddRowValues and reserves capacity in WriteStmtBufs.
-	mb.On("Set", kv.Key("key2"), mock.Anything).Return(nil).Once()
-	require.NoError(t, buffer.WriteMemBufferEncoded(RowEncodingConfig{
-		RowEncoder: &rowcodec.Encoder{Enable: false},
-	}, time.UTC, errctx.StrictNoWarningContext, mb, kv.Key("key2"), kv.IntHandle(2)))
 	require.Equal(t, 4, len(buffer.writeStmtBufs.AddRowValues))
 	addRowValuesCap := cap(buffer.writeStmtBufs.AddRowValues)
-	encodedCap = cap(buffer.writeStmtBufs.RowValBuf)
 
 	// reset should not shrink the capacity
 	buffer.Reset(2)

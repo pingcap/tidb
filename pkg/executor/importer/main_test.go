@@ -36,3 +36,6 @@ func TestMain(m *testing.M) {
 	}
 	goleak.VerifyTestMain(m, opts...)
 }
+
+// UsesCSVEncoder exposes constructor selection to byte-equivalence tests in importer_test.
+func (en *TableKVEncoder) UsesCSVEncoder() bool { return en.csv != nil }

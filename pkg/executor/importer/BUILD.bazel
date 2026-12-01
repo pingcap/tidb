@@ -4,6 +4,7 @@ go_library(
     name = "importer",
     srcs = [
         "chunk_process.go",
+        "csv_encoder.go",
         "engine_process.go",
         "import.go",
         "input.go",
@@ -73,6 +74,7 @@ go_library(
         "//pkg/util",
         "//pkg/util/cdcutil",
         "//pkg/util/chunk",
+        "//pkg/util/codec",
         "//pkg/util/collate",
         "//pkg/util/context",
         "//pkg/util/cpu",
