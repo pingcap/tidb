@@ -1439,5 +1439,6 @@ runtime handle without closing an idle runtime, so subsequent polls and DXF task
 can reuse it. The existing runtime manager evicts runtimes after 30 minutes without
 a holder, checking once per minute. Polling many distinct keyspaces can therefore
 retain their runtime resources during this window. The request limit bounds concurrent
-polling work; it does not bound the number of retained runtimes. An active cold
-check can still contend with DXF startup for the TiKV driver's store-open lock.
+polling work; it does not bound the number of retained runtimes. Cold checks and
+DXF startup for the same keyspace still serialize store opening and teardown;
+different keyspace names can proceed independently.
