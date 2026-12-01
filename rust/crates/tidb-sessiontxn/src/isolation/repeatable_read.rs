@@ -112,7 +112,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         self.retry_snapshot(locking).unwrap_or_else(|| {
             let source = super::for_update_ts_source(
                 Arc::clone(&self.optimize_for_not_fetching_latest_ts),
-                cx.new_oracle_future(),
+                cx.oracle(),
             );
             self.txn
                 .deferred_statement_snapshot(locking, source)
@@ -341,8 +341,8 @@ mod tests {
         fn locking_read(&self) -> bool {
             false
         }
-        fn new_oracle_future(&self) -> crate::OracleFuture {
-            Arc::new(|| Ok(42))
+        fn oracle(&self) -> crate::Oracle {
+            Arc::new(|| Box::new(|| Ok(42)))
         }
         fn current_version(&self) -> Result<u64, SqlQueryError> {
             Ok(42)

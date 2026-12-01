@@ -240,15 +240,15 @@ impl TxnContext for SessionTxnContext<'_> {
     fn locking_read(&self) -> bool {
         self.locking_read
     }
-    fn new_oracle_future(&self) -> tidb_sessiontxn::OracleFuture {
+    fn oracle(&self) -> tidb_sessiontxn::Oracle {
         let transactions = Arc::clone(self.transactions);
         let counters = Arc::clone(self.session.tso_counters());
         Arc::new(move || {
-            // Go `newOracleFuture`: the request is the future.
+            // Go `newOracleFuture`: the request is sent as the future is made.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
                 counters.tso_request_count_inc();
             }
-            transactions.fresh_timestamp()
+            transactions.timestamp_future()
         })
     }
 

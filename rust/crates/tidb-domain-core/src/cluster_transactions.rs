@@ -57,6 +57,10 @@
 //! `LOCK IN SHARE MODE` is Go's own documented no-op and stays one.
 
 pub use tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource;
+
+/// A timestamp request already sent, answered by its wait (the store's
+/// [`tidb_kv::driver::tikv_store::StoreTimestampFuture`]).
+pub type TimestampFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -169,6 +173,13 @@ pub trait ClusterTransactions: Send + Sync {
     /// ANALYZE statement runs under.
     fn fresh_timestamp(&self) -> Result<u64, String> {
         Err("a fresh timestamp is unavailable from this storage owner".into())
+    }
+    /// Go `GetOracle().GetTimestampAsync`: the request is sent now and the
+    /// returned future waits for its answer (Go `oracle.Future.Wait`). An
+    /// owner without an asynchronous oracle answers at once.
+    fn timestamp_future(&self) -> TimestampFuture {
+        let timestamp = self.fresh_timestamp();
+        Box::new(move || timestamp)
     }
     fn external_timestamp(&self, _value: Option<u64>) -> Result<u64, String> {
         Err("external timestamp is unavailable from this storage owner".into())
@@ -553,6 +564,9 @@ pub trait TxnFuturePreparer: Send + Sync {
     ///
     /// Go's "cannot force prepare const start ts because txn is active".
     fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), String>;
+    /// Go `isTxnPrepared`: the start timestamp has been requested (or the
+    /// transaction is active).
+    fn is_txn_prepared(&self) -> bool;
 
     /// Go `prepareTxn` -> `sctx.PrepareTSFuture` as `ActivateTxn` runs it:
     /// requests the start timestamp of a transaction not yet prepared, its
@@ -919,6 +933,11 @@ where
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
+    }
+
+    fn timestamp_future(&self) -> TimestampFuture {
+        let future = self.opener.store().get_timestamp_async();
+        Box::new(move || future.wait())
     }
 
     fn external_timestamp(&self, value: Option<u64>) -> Result<u64, String> {

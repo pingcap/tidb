@@ -200,6 +200,11 @@ impl TxnFuturePreparer for Shared {
         Ok(())
     }
 
+    fn is_txn_prepared(&self) -> bool {
+        let state = self.state();
+        state.open.is_some() || state.opener.is_some()
+    }
+
     fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), String> {
         let mut state = self.state();
         if state.open.is_some() {

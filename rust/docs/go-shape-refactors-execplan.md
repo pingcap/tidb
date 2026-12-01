@@ -451,6 +451,23 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   not a fast plan) and read committed's `AdviseWarmup` makes the statement's
   oracle future at once (`prepareStmtTS`), before the advice can replace it
   by the constant one.
+  Done (b) (2026-12-01): `ClusterTransactions::timestamp_future` (Go
+  `GetTimestampAsync`) and `TxnContext::oracle` send the request when the
+  future is made; the RC provider keeps Go's `stmtState`
+  (`stmtUseStartTS` when the statement started before the transaction was
+  prepared, the warm-up's oracle future, the advice's constant one) and its
+  deferred snapshot waits on it; `StmtContext::advise_txn_warmup` (Go
+  `AdviseTxnWarmup`) runs where Go's `Optimize` does for a plan past
+  `TryFastPlan` (queries, DML, INSERT, a plan-cache miss) and for COMMIT /
+  ROLLBACK, which now start on the provider (`onTxnManagerStmtStartOrRetry`)
+  before they end the transaction. Go `TestRcTSOCmdCountForTextSQLExecute{Normal,Extra}`
+  pass with Go's exact counts (495; all eleven Extra sections).
+  Open (e): EXECUTE looks up the plan cache before the provider's
+  `OnStmtStart` publishes the advisor, so a miss's warm-up is lost
+  (`TestRcTSOCmdCountForPrepareExecuteNormal` 397 vs 398, ignored;
+  `...PrepareExecuteExtra` not yet ported, same cause). Not isolated by a
+  test: `stmtUseStartTS` (mutant survives; the ported tests run explicit
+  transactions).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

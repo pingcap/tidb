@@ -427,9 +427,20 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     };
 
     let mut root_base = None;
+    // Go `Optimize`'s warm-up (`optimize.go:361`), for the statement's own
+    // plan past `TryFastPlan`; a cascade (`OptimizeForForeignKeyCascade`)
+    // and PREPARE's build do not run `Optimize`.
+    let optimize_warmup = || {
+        if cascade_plan_ids.is_none() && !matches!(visits, BuildVisits::Collect(_)) {
+            ctx.advise_txn_warmup();
+        }
+    };
 
     let select_plan = match source {
-        None => None,
+        None => {
+            optimize_warmup();
+            None
+        }
         Some(tidb_ast::QueryStmt::Select(select)) => {
             let multi_update =
                 update.filter(|update| matches!(update.kind, tidb_ast::UpdateKind::Multi { .. }));
@@ -546,6 +557,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 }
                 Some(fast)
             } else {
+                optimize_warmup();
                 // Go `optimize` past `TryFastPlan`: `PlanBuilder.Build`.
                 crate::optimize::record_plan_builder_metric(ctx);
                 // Go `buildDelete` prunes the read to what removing a record
@@ -595,7 +607,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 Some(built.plan)
             }
         }
-        Some(query) => Some(
+        Some(query) => Some({
+            optimize_warmup();
             physical_query_plan_with_allocators(
                 hooks,
                 query,
@@ -611,8 +624,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                     BuildVisits::Discard
                 },
             )
-            .map_err(crate::optimize::planner_error_to_driver)?,
-        ),
+            .map_err(crate::optimize::planner_error_to_driver)?
+        }),
     };
 
     let base = root_base.ok_or_else(|| DriverError::unsupported("DML build produced no root"))?;

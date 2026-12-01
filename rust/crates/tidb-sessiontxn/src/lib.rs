@@ -156,11 +156,10 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     /// Whether the statement is a locking read (`SELECT ... FOR UPDATE`):
     /// the snapshot handle takes it to route reads that lock in execution.
     fn locking_read(&self) -> bool;
-    /// Go `newOracleFuture(ctx, sctx, txnScope)`: fresh TSOs, which
-    /// `getForUpdateTs` and read committed's `getStmtTS` make the
-    /// statement's timestamp. Each one counts as a request
-    /// (`requestTsoFromPD`).
-    fn new_oracle_future(&self) -> OracleFuture;
+    /// Go `newOracleFuture(ctx, sctx, txnScope)`, which `getForUpdateTs`
+    /// and read committed's `prepareStmtTS` make the statement's
+    /// timestamp from.
+    fn oracle(&self) -> Oracle;
     /// Go `sctx.GetStore().CurrentVersion(txnScope)`: a fresh TSO, which
     /// `updateForUpdateTS` makes the statement's for-update timestamp.
     ///
@@ -172,10 +171,14 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     fn tso_counters(&self) -> std::sync::Arc<failpoint::TsoCounters>;
 }
 
-/// Go `newOracleFuture`: each call waits for a fresh TSO. It outlives the
-/// provider call that made it, as the deferred snapshot asks it at its first
-/// read.
-pub type OracleFuture = std::sync::Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
+/// A timestamp request already sent (see [`Oracle`]).
+pub use tidb_domain_core::cluster_transactions::TimestampFuture as OracleFuture;
+
+/// Go `newOracleFuture(ctx, sctx, txnScope)` bound to the session: each
+/// call sends a timestamp request (`requestTsoFromPD`) and returns its
+/// future. It outlives the provider call that made it, as the deferred
+/// snapshot asks it at its first read.
+pub type Oracle = std::sync::Arc<dyn Fn() -> OracleFuture + Send + Sync>;
 
 /// The provider's pending transaction future, held weakly by its advisor:
 /// the statement context that carries the advisor outlives the transaction

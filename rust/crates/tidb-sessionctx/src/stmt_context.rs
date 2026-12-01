@@ -6115,6 +6115,19 @@ impl StmtContext {
         self.txn_plan_advisor.as_ref()
     }
 
+    /// Go `PlanCtxExtended.AdviseTxnWarmup` -> `txnManager.AdviseWarmup`:
+    /// the provider warms the transaction up (requests its timestamps),
+    /// except under `tidb_dml_type = bulk`, whose transaction prepares at its
+    /// activation, where pipelined DML is decided.
+    pub fn advise_txn_warmup(&self) {
+        let Some(advisor) = self.txn_plan_advisor() else {
+            return;
+        };
+        if !self.session_txn_future().is_some_and(|session| session.bulk_dml_enabled()) {
+            advisor.advise_warmup();
+        }
+    }
+
     /// Go `SessionVars.ChooseMppVersion()`.
     #[must_use]
     pub fn mpp_version(&self) -> tidb_kv::MppVersion {

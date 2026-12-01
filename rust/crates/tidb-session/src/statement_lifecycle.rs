@@ -617,6 +617,20 @@ impl StatementLifecycle<'_> {
         }
         provider.on_stmt_start(&mut cx, node)?;
         self.session.set_txn_plan_advisor(provider);
+        // Go `Compile` -> `planner.Optimize`'s warm-up (`optimize.go:361`)
+        // for a statement that has no fast plan and that this session
+        // compiles itself: the transaction statements (a `BEGIN`'s own
+        // timestamp request is its warm-up). Queries and DML warm up in the
+        // planner.
+        if node.is_some_and(|node| {
+            matches!(node, tidb_ast::Stmt::Session(control)
+                if !matches!(&**control, tidb_ast::SessionStmt::Begin(_)))
+        }) && !self.session.vars.bulk_dml_enabled()
+        {
+            if let Some(advisor) = self.session.txn_plan_advisor() {
+                advisor.advise_warmup();
+            }
+        }
         Ok(())
     }
 

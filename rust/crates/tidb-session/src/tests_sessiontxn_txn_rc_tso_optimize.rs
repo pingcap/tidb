@@ -23,9 +23,6 @@ const REQUEST_TSO_FROM_PD: &str = "github.com/pingcap/tidb/pkg/sessiontxn/isolat
 
 /// Go `TestRcTSOCmdCountForTextSQLExecuteNormal`.
 #[test]
-#[ignore = "ExecPlan R5-1 (b): 198 requests where Go makes 495 -- Go warms up \
-            in the planner (optimize.go:361) and read committed's warm-up \
-            requests the statement timestamp at once (prepareStmtTS)"]
 fn test_rc_tso_cmd_count_for_text_sql_execute_normal() {
     let _request = tidb_failpoint::enable_for_test(REQUEST_TSO_FROM_PD, "return");
     let mut tk = TestKit::new();
@@ -59,3 +56,229 @@ fn test_rc_tso_cmd_count_for_text_sql_execute_normal() {
     }
     assert_eq!(tk.session().tso_counters().tso_request_count(), 495);
 }
+
+const TSO_USE_CONSTANT_FUTURE: &str = "github.com/pingcap/tidb/pkg/sessiontxn/isolation/tsoUseConstantFuture";
+const WAIT_TSO_OF_ORACLE_FUTURE: &str = "github.com/pingcap/tidb/pkg/sessiontxn/isolation/waitTsoOfOracleFuture";
+
+/// Go `getAllTsoCounter`.
+fn all_tso_counters(tk: &mut TestKit) -> (u64, u64, u64) {
+    let counters = tk.session().tso_counters();
+    (counters.tso_request_count(), counters.tso_use_constant_count(), counters.tso_wait_count())
+}
+
+/// Go `TestRcTSOCmdCountForTextSQLExecuteExtra`.
+#[test]
+fn test_rc_tso_cmd_count_for_text_sql_execute_extra() {
+    let _request = tidb_failpoint::enable_for_test(REQUEST_TSO_FROM_PD, "return");
+    let _constant = tidb_failpoint::enable_for_test(TSO_USE_CONSTANT_FUTURE, "return");
+    let _wait = tidb_failpoint::enable_for_test(WAIT_TSO_OF_ORACLE_FUTURE, "return");
+    let mut tk = TestKit::new();
+    tk.must_exec("set global transaction_isolation = 'READ-COMMITTED'");
+    tk.must_exec("set global tx_isolation = 'READ-COMMITTED'");
+    let mut tk = tk.new_tk();
+    tk.must_exec("set session tidb_rc_write_check_ts = on");
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("drop table if exists t2");
+    tk.must_exec("create table t1(id1 int, id2 int, id3 int, PRIMARY KEY(id1), UNIQUE KEY udx_id2 (id2))");
+    tk.must_exec("create table t2(id1 int, id2 int, id3 int, PRIMARY KEY(id1), UNIQUE KEY udx_id2 (id2))");
+    tk.must_exec("insert into t1 values (1, 1, 1)");
+    tk.must_exec("insert into t1 values (10, 10, 10)");
+    tk.must_exec("insert into t2 values (1, 1, 1)");
+    tk.must_exec("insert into t2 values (10, 10, 10)");
+    tk.must_exec("insert into t2 values (20, 20, 20)");
+    tk.must_query("show variables like 'transaction_isolation'")
+        .check(["transaction_isolation READ-COMMITTED"]);
+
+    // union statements: constant tso when all union sub-queries are point-lock reads
+    tk.session().tso_counters().reset();
+    for _ in 0..10 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("select * from t1 where id1 = 1 for update union select * from t2 where id1 = 2 for update");
+        tk.must_exec("select id1*2 from t1 where id1 = 1 for update union select id1*2 from t2 where id1 = 2 for update");
+        tk.must_exec("select * from t1 where id1 = 1 for update union select * from t2 where id1 = 2");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (50, 20, 10), "union statements: constant tso when all union sub-queries are point-lock reads");
+
+    // Join->SelectLock->PointGet
+    tk.session().tso_counters().reset();
+    for _ in 0..10 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("SELECT * FROM t1 JOIN t2 ON t1.id1 = t2.id1 WHERE t1.id1 = 1 FOR UPDATE");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (30, 10, 0), "Join->SelectLock->PointGet");
+
+    // SelectLock->UnionScan->TableReader->TableRangeScan
+    tk.session().tso_counters().reset();
+    for i in 1..6 {
+        let val = i * 11;
+        tk.must_exec("begin pessimistic");
+        tk.must_exec(&format!("insert into t2 values({val}, {val}, {val})"));
+        tk.must_exec(&format!("SELECT * FROM t1 WHERE id1 = {val} or id1 < 2 for update"));
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (20, 5, 5), "SelectLock->UnionScan->TableReader->TableRangeScan");
+
+    // BatchPointGet
+    tk.session().tso_counters().reset();
+    for _ in 0..5 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("SELECT * FROM t1 WHERE id1 = 1 OR id1 = 2 FOR UPDATE");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (15, 0, 5), "BatchPointGet");
+
+    // Subquery has SelectLock + PointGet
+    tk.session().tso_counters().reset();
+    for _ in 0..5 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("SELECT * FROM t1 WHERE id1 IN (SELECT id1 FROM t2 WHERE id1 = 1 FOR UPDATE)");
+        tk.must_exec("SELECT * FROM t1 JOIN (SELECT * FROM t2 WHERE id1 = 1 FOR UPDATE ) tt2 ON t1.id1 = tt2.id1");
+        tk.must_exec("SELECT (SELECT id1 * 2 FROM t1 WHERE id1 = 1 FOR UPDATE)+id1 FROM t2");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (25, 0, 15), "Subquery has SelectLock + PointGet");
+
+    // PointUpdate Index and Non-index
+    tk.session().tso_counters().reset();
+    for _ in 0..5 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("UPDATE t1 set id2 = id2 + 100 WHERE id1 = 1");
+        tk.must_exec("UPDATE t2 SET id1 = id1 + 100 WHERE id1 = 1");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (10, 10, 0), "PointUpdate Index and Non-index");
+
+    // SelectLock has PointGet and other plans
+    tk.session().tso_counters().reset();
+    for _ in 0..5 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("UPDATE t1 set id2 = id2 + 100 WHERE id1 IN (SELECT id1 FROM t2 WHERE id1 = 1)");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (15, 0, 5), "SelectLock has PointGet and other plans");
+
+    // PointUpdate with singlerow subquery: the subquery waits, the point update requests nothing
+    tk.session().tso_counters().reset();
+    for _ in 0..20 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("UPDATE t1 set id2 = id2 + 100 WHERE id1 =  (SELECT id1 FROM t2 WHERE id1 = 10)");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (60, 20, 20), "PointUpdate with singlerow subquery: the subquery waits, the point update requests nothing");
+
+    // insert with select
+    tk.session().tso_counters().reset();
+    for _ in 0..1 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("INSERT INTO t1 VALUES(4,4,4)");
+        tk.must_exec("INSERT INTO t1 SELECT * FROM t2 WHERE id1 = 11");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (4, 1, 1), "insert with select");
+
+    // delete
+    tk.session().tso_counters().reset();
+    for _ in 0..1 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("DELETE FROM t1 WHERE id1 = 3");
+        tk.must_exec("DELETE FROM t1 WHERE id1 > 4");
+        tk.must_exec("DELETE FROM t1 WHERE id1 IN (SELECT id1 FROM t2 WHERE id1 = 20)");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (4, 1, 2), "delete");
+
+    // insert on duplicate key
+    tk.session().tso_counters().reset();
+    for _ in 0..5 {
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("INSERT INTO t1 VALUES(10,5,5) ON DUPLICATE KEY UPDATE id3 = id3 + 100");
+        tk.must_exec("INSERT INTO t1 VALUES(10,5,5) ON DUPLICATE KEY UPDATE id2 = id2 + 100");
+        tk.must_exec("INSERT INTO t1 VALUES(8,10,5) ON DUPLICATE KEY UPDATE id3 = id3 + 100");
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (25, 0, 15), "insert on duplicate key");
+}
+
+/// Go `expression.Args2Expressions4Test` of integers.
+fn int_args(values: &[i64]) -> Vec<tidb_param::PreparedValue> {
+    values.iter().map(|value| tidb_param::PreparedValue::SignedLongLong(*value)).collect()
+}
+
+/// `ExecutePreparedStmt`, which must succeed.
+fn must_execute(tk: &mut TestKit, stmt_id: u32, args: &[i64]) {
+    let (_, error) = tk.execute_prepared_stmt(stmt_id, &int_args(args));
+    assert!(error.is_none(), "statement {stmt_id}: {error:?}");
+}
+
+/// Go `TestRcTSOCmdCountForPrepareExecuteNormal`.
+#[test]
+#[ignore = "ExecPlan R5-1 (e): 397 requests where Go makes 398 -- EXECUTE looks \
+            up the plan cache before the provider's OnStmtStart publishes its \
+            advisor, so a miss's Optimize warm-up (the first INSERT's) is lost"]
+fn test_rc_tso_cmd_count_for_prepare_execute_normal() {
+    let _request = tidb_failpoint::enable_for_test(REQUEST_TSO_FROM_PD, "return");
+    let _constant = tidb_failpoint::enable_for_test(TSO_USE_CONSTANT_FUTURE, "return");
+    let _wait = tidb_failpoint::enable_for_test(WAIT_TSO_OF_ORACLE_FUTURE, "return");
+    let mut tk = TestKit::new();
+    tk.must_exec("set global transaction_isolation = 'READ-COMMITTED'");
+    tk.must_exec("set global tx_isolation = 'READ-COMMITTED'");
+    let mut tk = tk.new_tk();
+    tk.must_exec("set session tidb_rc_write_check_ts = on");
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("drop table if exists t2");
+    tk.must_exec("create table t1(id1 int, id2 int, id3 int, PRIMARY KEY(id1), UNIQUE KEY udx_id2 (id2))");
+    tk.must_exec("create table t2(id1 int, id2 int, id3 int, PRIMARY KEY(id1), UNIQUE KEY udx_id2 (id2))");
+    tk.must_exec("insert into t1 values (1, 1, 1)");
+    tk.must_exec("insert into t2 values (1, 1, 1)");
+    // "PointPlanQueries always don't send tso request, the others send tso
+    // request at first exeuction".
+    let select_id = tk.prepare_stmt("select * from t1 where id1 = ? for update").0;
+    let update_id = tk.prepare_stmt("update t1 set id3 = id3 + 10 where id1 = ?").0;
+    let update_id2 = tk.prepare_stmt("update t2 set id3 = id3 + 10 where id1 = ?").0;
+    let select_id2 = tk.prepare_stmt("select id1+id2 as x from t1 where id1 = ? for update").0;
+    let select_id3 = tk.prepare_stmt("select * from t1 where id1 = ?").0;
+    let insert_id = tk.prepare_stmt("insert into t1 values(?, ?, ?)").0;
+    let delete_id = tk.prepare_stmt("delete from t1 where id1 = ?").0;
+    let select_id4 = tk.prepare_stmt("select * from t1 where id1 > ?").0;
+    tk.must_query("show variables like 'transaction_isolation'")
+        .check(["transaction_isolation READ-COMMITTED"]);
+    tk.session().tso_counters().reset();
+    for i in 1..100 {
+        tk.must_exec("begin pessimistic");
+        must_execute(&mut tk, select_id, &[1]);
+        must_execute(&mut tk, update_id, &[1]);
+        must_execute(&mut tk, update_id2, &[1]);
+        must_execute(&mut tk, select_id2, &[9]);
+        must_execute(&mut tk, select_id3, &[1]);
+        let val = i * 10;
+        must_execute(&mut tk, insert_id, &[val, val, val]);
+        must_execute(&mut tk, delete_id, &[val]);
+        must_execute(&mut tk, select_id4, &[9]);
+        tk.must_exec("commit");
+    }
+    assert_eq!(all_tso_counters(&mut tk), (398, 594, 198));
+
+    tk.must_exec("set session tidb_rc_write_check_ts = false");
+    tk.must_exec("delete from t1");
+    tk.must_exec("delete from t2");
+    tk.must_exec("insert into t1 values (1, 1, 1)");
+    tk.must_exec("insert into t2 values (1, 1, 1)");
+    tk.must_exec("insert into t2 values (5, 5, 5)");
+    tk.session().tso_counters().reset();
+    for i in 1..100 {
+        tk.must_exec("begin pessimistic");
+        must_execute(&mut tk, select_id, &[1]);
+        must_execute(&mut tk, update_id, &[1]);
+        must_execute(&mut tk, update_id2, &[1]);
+        let val = i * 10;
+        must_execute(&mut tk, insert_id, &[val, val, val]);
+        must_execute(&mut tk, delete_id, &[val]);
+        tk.must_exec("commit");
+    }
+    assert_eq!(tk.session().tso_counters().tso_request_count(), 594);
+}
+

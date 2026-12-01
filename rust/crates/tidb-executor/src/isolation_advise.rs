@@ -35,12 +35,8 @@ pub(crate) fn advise_optimize_with_plan(
     if advisor.optimize_with_max_ts() {
         ctx.set_priority_high_if_no_priority();
     }
-    // Go `AdviseOptimizeWithPlanAndThenWarmUp` -> `txnManager.AdviseWarmup`,
-    // which warms nothing up under `tidb_dml_type = bulk`: the transaction
-    // prepares at its activation, where pipelined DML is decided.
-    if !ctx.session_txn_future().is_some_and(|session| session.bulk_dml_enabled()) {
-        advisor.advise_warmup();
-    }
+    // Go `AdviseOptimizeWithPlanAndThenWarmUp` -> `txnManager.AdviseWarmup`.
+    ctx.advise_txn_warmup();
 }
 
 /// Go `executorBuilder.updateForUpdateTS` (`buildInsert`, `buildUpdate`,

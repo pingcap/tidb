@@ -954,6 +954,10 @@ pub fn optimize_query_stmt(
             return Ok(plan);
         }
     }
+    // Go `Optimize`: "postpone Warmup because binding may change the
+    // behaviour" -- every plan past `TryFastPlan` warms the transaction up
+    // before it is optimized (`optimize.go:361`).
+    ctx.advise_txn_warmup();
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.

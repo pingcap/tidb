@@ -1872,6 +1872,15 @@ impl<'s> ClusterServerSession<'s> {
         // Go `Compile`'s fresh `TelemetryInfo`, for every statement
         // `runStmt` executes -- transaction control included.
         self.session.reset_telemetry_info();
+        // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry` runs for every
+        // statement: a COMMIT or ROLLBACK starts on the transaction's
+        // provider (and warms it up, Go `Compile`) before it ends it. A
+        // BEGIN's request is its own.
+        if matches!(stmt, Stmt::Session(control)
+            if matches!(&**control, tidb_ast::SessionStmt::Commit(_) | tidb_ast::SessionStmt::Rollback { .. }))
+        {
+            self.lifecycle().on_provider_stmt_start(stmt)?;
+        }
         let controlled = self.control_transaction_parsed(sql, stmt);
         let ran_control = match &controlled {
             Ok(handled) => handled.is_some(),

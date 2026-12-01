@@ -685,6 +685,10 @@ impl ClusterTransactions for StepTransactions {
         self.inner.fresh_timestamp()
     }
 
+    fn timestamp_future(&self) -> tidb_domain_core::cluster_transactions::TimestampFuture {
+        self.inner.timestamp_future()
+    }
+
     fn external_timestamp(&self, value: Option<u64>) -> Result<u64, String> {
         self.inner.external_timestamp(value)
     }

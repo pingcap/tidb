@@ -178,6 +178,8 @@ pub fn compile_insert_plan(
 ) -> Result<CompiledInsert, DriverError> {
     resolve_insert_target(insert, catalog, current_db, ctx)?;
     let optimize = super::start_optimize_region();
+    // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
+    ctx.advise_txn_warmup();
     let (physical, planned) = build_insert_plan(insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     optimize.end();

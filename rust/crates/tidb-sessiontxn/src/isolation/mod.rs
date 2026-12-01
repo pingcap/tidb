@@ -44,13 +44,13 @@ pub trait ProviderSessionVars {
 /// becomes it.
 pub(crate) fn for_update_ts_source(
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    oracle: crate::OracleFuture,
+    oracle: crate::Oracle,
 ) -> tidb_domain_core::cluster_transactions::ForUpdateTsSource {
     std::sync::Arc::new(move || {
         if keep.load(std::sync::atomic::Ordering::Acquire) {
             Ok(None)
         } else {
-            oracle().map(Some)
+            (oracle())().map(Some)
         }
     })
 }
