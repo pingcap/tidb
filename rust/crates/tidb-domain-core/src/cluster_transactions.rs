@@ -960,7 +960,16 @@ where
     fn initialize_ingest_parameters(&self) -> Result<(), String> {
         use tidb_store_driver_txn::meta_txn::{MetaTxnStorage, MetaTxnError};
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        tidb_kv::run_in_new_txn(&tidb_kv::RunInNewTxnContext::default(), &mut storage, true, |transaction| {
+        // Go `kv.RunInNewTxn(ctx, ...)` under `initDistTaskLoop`'s
+        // `kv.WithInternalSourceType(context.Background(), kv.InternalDistTask)`.
+        let context = tidb_kv::RunInNewTxnContext {
+            request_source: Some(tidb_kv::RequestSource {
+                internal: true,
+                source_type: tidb_kv::INTERNAL_DIST_TASK.to_owned(),
+                explicit_source_type: String::new(),
+            }),
+        };
+        tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
             tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&tidb_meta::transaction::Mutator::new(&mut *transaction)).map_err(MetaTxnError::from)
         }).map_err(|error| error.to_string())
     }

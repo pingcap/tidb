@@ -172,7 +172,10 @@ impl Domain {
         if server_id.is_empty() {
             return Err(format!("TiDB node ID( = {ddl_id} ) not found in available TiDB nodes list"));
         }
-        let (manager_ctx, manager_cancel) = Context::with_cancel(&Context::background());
+        // Go: `ctx := kv.WithInternalSourceType(context.Background(),
+        // kv.InternalDistTask)`, the parent of the manager's context.
+        let ctx = tidb_kv::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
+        let (manager_ctx, manager_cancel) = Context::with_cancel(&ctx);
         let node_res = calculate_node_resource()?;
         tidb_dxf_storage::set_node_resource(node_res);
         let executor_manager = tidb_dxf_taskexecutor::Manager::new(
