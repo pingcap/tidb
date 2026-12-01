@@ -768,6 +768,9 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   (data rewrite: `int` -> `varchar`; index-only reorg: `char` ->
   `varchar` in one collation, the case Go's `hasIncompatibleStatsEncoding`
   leaves on that path). Each of the four sites is mutation-checked.
+- [x] R5-27 (2026-12-01) `pkg/ddl`: `beforeInitReorgMeta` (the hook may
+  change the reorg meta the job carries; a session test sets concurrency
+  1 and reads it back from the history job). Mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

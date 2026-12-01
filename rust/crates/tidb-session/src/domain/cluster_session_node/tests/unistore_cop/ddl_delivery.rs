@@ -448,3 +448,29 @@ fn modify_column_reaches_its_failpoints_once() {
     }
     rows(&mut tk, "admin check table modify_column_fp");
 }
+
+/// Go `initJobReorgMetaFromVariables`' `beforeInitReorgMeta`
+/// (`TestModifyColumnReorgCheckpoint`'s use): the hook sees, and may change,
+/// the reorg meta the job then carries.
+#[test]
+fn before_init_reorg_meta_sets_the_jobs_reorg_meta() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2912)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "set @@tidb_ddl_reorg_worker_cnt = 4");
+    rows(&mut tk, "create table init_reorg_meta (a int)");
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    let _init = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", move |meta| {
+        let meta = meta.downcast_mut::<tidb_model::DDLReorgMeta>().expect("the reorg meta");
+        meta.set_concurrency(1);
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    rows(&mut tk, "alter table init_reorg_meta add index ia(a)");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let concurrency = rows(
+        &mut tk,
+        "select json_extract(convert(job_meta using utf8mb4), '$.reorg_meta.concurrency') from mysql.tidb_ddl_history where table_name = 'init_reorg_meta' order by job_id desc limit 1",
+    );
+    assert_eq!(displayed(concurrency), [["1"]]);
+}

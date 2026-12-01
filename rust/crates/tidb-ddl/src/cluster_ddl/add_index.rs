@@ -837,6 +837,7 @@ pub(super) fn init_job_reorg_meta_from_variables(
             ));
         }
     }
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", &mut meta);
     Ok(meta)
 }
 
