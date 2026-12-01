@@ -2875,6 +2875,7 @@ fn do_modify_column_index_reorg(
                 update_object_state(None, &changing_indexes, SchemaState::WRITE_ONLY);
                 let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
                 active.job.schema_state = SchemaState::WRITE_ONLY;
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", &mut active.job.id.clone());
                 Ok(with_args(active, args, action_step(write)))
             }
         },
@@ -2956,6 +2957,7 @@ fn do_modify_column_index_reorg(
                 ));
             }
             // Analyze done or skipped: the new type takes over.
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", &mut ());
             reorder_changing_idx(&old_indexes, &mut changing_indexes);
             let (old_type, old_name, old_id, old_offset) = {
                 let old = target.old.read();
@@ -3143,6 +3145,7 @@ fn do_modify_column_type_with_data(
             update_object_state(Some(&changing), &changing_indexes, SchemaState::WRITE_ONLY);
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::WRITE_ONLY;
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", &mut active.job.id.clone());
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::WRITE_ONLY => {
@@ -3249,6 +3252,7 @@ fn do_modify_column_type_with_data(
                 ));
             }
             // Analyze done or skipped: swap the changing objects in.
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", &mut ());
             let old_indexes = related_indexes(&target.info, target.old.read().id);
             if let Some(ttl) = &target.info.ttl_info {
                 let mut ttl = ttl.write();

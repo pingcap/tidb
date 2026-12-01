@@ -411,3 +411,40 @@ fn mock_failed_command_on_concurrency_ddl_fails_the_admin_command() {
         assert_eq!(error.to_string(), "mock failed admin command on ddl jobs", "{stmt}");
     }
 }
+
+/// Go `onModifyColumn`'s `afterModifyColumnStateDeleteOnly` (with the job
+/// ID) and `afterReorgWorkForModifyColumn`, once each per column type
+/// change, whether it rewrites the data or only the indexes.
+#[test]
+fn modify_column_reaches_its_failpoints_once() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2911)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table modify_column_fp (a int, b char(10) collate utf8mb4_bin, index ia(a), index ib(b))");
+    rows(&mut tk, "insert into modify_column_fp values (1, 'x'), (2, 'y')");
+    let delete_only = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&delete_only);
+    let _delete_only = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly",
+        move |job_id| seen.lock().unwrap().push(*job_id.downcast_mut::<i64>().expect("the job ID")),
+    );
+    let reorg = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&reorg);
+    let _reorg = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn",
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    for (stmt, n) in [
+        ("alter table modify_column_fp modify column a varchar(20)", 1),
+        ("alter table modify_column_fp modify column b varchar(10) collate utf8mb4_bin", 2),
+    ] {
+        rows(&mut tk, stmt);
+        let ids = delete_only.lock().unwrap().clone();
+        assert_eq!(ids.len(), n, "{stmt}");
+        assert!(ids.iter().all(|id| *id > 0), "{ids:?}");
+        assert_eq!(reorg.load(Ordering::SeqCst), n as u64, "{stmt}");
+    }
+    rows(&mut tk, "admin check table modify_column_fp");
+}

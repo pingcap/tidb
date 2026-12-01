@@ -763,6 +763,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   submitted, before the wait), `afterFinishDDLJob` (before
   `AddHistoryDDLJob`), `mockFailedCommandOnConcurencyDDL` (`processJobs`).
   Each has a session test on the cop-backed stack; mutation-checked.
+- [x] R5-26 (2026-12-01) `pkg/ddl`: `afterModifyColumnStateDeleteOnly`
+  and `afterReorgWorkForModifyColumn` on both of Go's modify-column paths
+  (data rewrite: `int` -> `varchar`; index-only reorg: `char` ->
+  `varchar` in one collation, the case Go's `hasIncompatibleStatsEncoding`
+  leaves on that path). Each of the four sites is mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
