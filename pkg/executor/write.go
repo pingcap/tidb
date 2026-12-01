@@ -417,7 +417,7 @@ func addUnchangedKeysForLockByRow(
 			// index into one key per distinct JSON array element.
 			iter := idx.GenIndexKVIter(stmtCtx.ErrCtx(), stmtCtx.TimeZone(), ukVals, h, nil)
 			for iter.Valid() {
-				unchangedUniqueKey, _, _, err := iter.Next(nil, nil)
+				unchangedUniqueKey, _, err := iter.NextKey(nil)
 				if err != nil {
 					return count, err
 				}

@@ -473,7 +473,7 @@ func (e *RecoverIndexExec) batchMarkDup(txn kv.Transaction, rows []recoverRows) 
 			if cnt < len(e.idxKeyBufs) {
 				buf = e.idxKeyBufs[cnt]
 			}
-			key, _, distinct, err := iter.Next(buf, nil)
+			key, distinct, err := iter.NextKey(buf)
 			if err != nil {
 				return err
 			}

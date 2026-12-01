@@ -203,6 +203,17 @@ func (iter *IndexKVGenerator) Next(keyBuf, valBuf []byte) ([]byte, []byte, bool,
 	return key, idxVal, distinct, err
 }
 
+// NextKey returns the next index key and its distinct flag without encoding the value.
+// Like Next, it must be called only while Valid and advances only on success.
+func (iter *IndexKVGenerator) NextKey(keyBuf []byte) ([]byte, bool, error) {
+	key, distinct, err := iter.index.GenIndexKey(iter.ec, iter.loc, iter.PeekIndexedValues(), iter.handle, keyBuf)
+	if err != nil {
+		return nil, false, err
+	}
+	iter.i++
+	return key, distinct, nil
+}
+
 // Valid returns true if the generator is not exhausted.
 func (iter *IndexKVGenerator) Valid() bool {
 	if iter.isMultiValue {
