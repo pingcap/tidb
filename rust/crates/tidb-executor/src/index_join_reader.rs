@@ -86,6 +86,9 @@ pub(crate) fn build_kv_ranges_for_index_join(
         }
     }
     if let (Some(first), Some(tracker)) = (kv_ranges.first(), mem_tracker) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIssue49033").is_some() {
+            panic!("testIssue49033");
+        }
         // Go `2 * cap(kvRanges[0].StartKey) * len(kvRanges)`: a key is made
         // at exactly its length.
         tracker.consume((2 * first.start_key.len() * kv_ranges.len()) as i64)?;

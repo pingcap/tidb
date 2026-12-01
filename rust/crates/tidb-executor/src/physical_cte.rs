@@ -334,6 +334,7 @@ impl CteProducer {
     }
 
     fn compute_seed(&mut self) -> Result<(), ExecError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testCTESeedPanic");
         self.current_iteration = 0;
         self.iter_in.lock().unwrap().set_iter(0);
         let mut chunks = Vec::new();
@@ -422,6 +423,7 @@ impl CteProducer {
     }
 
     fn compute_recursive(&mut self) -> Result<(), ExecError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testCTERecursivePanic");
         if self.recursive.is_none() || self.iter_in.lock().unwrap().num_chunks() == 0 {
             return Ok(());
         }

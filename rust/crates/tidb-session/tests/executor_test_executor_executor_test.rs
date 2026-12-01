@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/test/executor/executor_test.go` (`TestIssue19148`, `TestPartitionHashCode`, `TestPrevStmtDesensitization`, `TestDecimalDivPrecisionIncrement`, `TestIssue38756`, `TestIssue50308`, `TestIssue52984`, `TestIssues49377`, `TestPointGetOrderby`, `TestSelectVar`, `TestUnionLimit`, `TestUnion2`, `TestColumnName`, `TestMaxOneRow`, `TestTiDBLastTxnInfo`, `TestSignalCheckpointForSort`), on the mock store through the session, as Go's testkit
+//! Go `pkg/executor/test/executor/executor_test.go` (`TestIssue48756`, `TestIssue19148`, `TestPartitionHashCode`, `TestPrevStmtDesensitization`, `TestDecimalDivPrecisionIncrement`, `TestIssue38756`, `TestIssue50308`, `TestIssue52984`, `TestIssues49377`, `TestPointGetOrderby`, `TestSelectVar`, `TestUnionLimit`, `TestUnion2`, `TestColumnName`, `TestMaxOneRow`, `TestTiDBLastTxnInfo`, `TestSignalCheckpointForSort`), on the mock store through the session, as Go's testkit
 //! runs them.
 
 use crate::support::testkit::*;
@@ -771,4 +771,35 @@ fn test_signal_checkpoint_for_sort() {
     // Go `exeerrors.ErrMemoryExceedForQuery.Equal(err)`.
     assert_eq!(error.code, 8175, "{}", error.message);
     tk.must_exec("set global tidb_mem_oom_action = DEFAULT");
+}
+
+/// Go `TestIssue48756`, with and without the cop lite worker
+/// (`TryCopLiteWorker`).
+#[test]
+fn test_issue48756() {
+    for use_cop_lite_worker in 0..2 {
+        // Inject the TryCopLiteWorker value into the current session's DistSQL context
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker",
+            &format!("return({use_cop_lite_worker})"),
+        );
+        let mut tk = TestKit::new();
+        tk.must_exec("use test");
+        tk.must_exec("CREATE TABLE t (id INT, a VARBINARY(20), b BIGINT)");
+        tk.must_exec(
+            "INSERT INTO t VALUES
+				(1, _binary '2012-05-19 09:06:07', 20120519090607),
+				(1, _binary '2012-05-19 09:06:07', 20120519090607),
+				(2, _binary '12012-05-19 09:06:07', 120120519090607),
+				(2, _binary '12012-05-19 09:06:07', 120120519090607)",
+        );
+        tk.must_query("SELECT SUBTIME(BIT_OR(b), '1 1:1:1.000002') FROM t GROUP BY id ORDER BY id")
+            .check(["2012-05-18 08:05:05.999998", "<nil>"]);
+        let warnings = tk.must_query("show warnings");
+        let warnings = warnings.rows();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0][0], "Warning", "generates a warning");
+        assert_eq!(warnings[0][1], "1292", "expected error code");
+        assert!(warnings[0][2].contains("Incorrect time value:"), "expected warning class");
+    }
 }

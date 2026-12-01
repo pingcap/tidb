@@ -703,6 +703,27 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `panicInSplitKeyRangesByBuckets` (no separate bucket-split pass),
   `ConsumeRandomPanic`, `onBeforeAcquireCoprRequestLimiter` (no limiter),
   the commented-out `ticase-*` / `testRateLimitAction*` tests.
+- [x] R5-19 (2026-12-01) `pkg/executor`: the index merge reader's sites
+  (`startPartialIndexWorkerErr`, the partial index/table workers' panic,
+  copr-leak and error sites, the union and intersection process workers',
+  the table scan worker's, `testIndexMergeMainReturnEarly`) with Go's
+  `handleWorkerPanic` (a worker's panic is the read's error; Rust let it
+  unwind); `shuffleError`, `shuffleExecFetchDataAndSplit`,
+  `shuffleWorkerRun` replace the shuffle's `cfg(test)` stand-ins;
+  `testCTESeedPanic`, `testCTERecursivePanic`,
+  `handleForeignKeyCascadeError`, `buildProjectionForIndexJoinPanic`,
+  `testIssue49033`. Go tests ported: `TestIndexMergePanic`,
+  `TestIndexMergeError`, `TestIndexMergeCoprGoroutinesLeak`,
+  `TestIndexMergeProcessWorkerHang`, `TestIntersectionWorkerPanic`,
+  `TestIndexMergeReaderClose`, `TestShuffleExit`, `TestCTEPanic`,
+  `TestHandleForeignKeyCascadePanic`, `TestBuildProjectionForIndexJoinPanic`,
+  `TestIssue49033`. Left: `testIndexMergeResultChCloseEarly`, the
+  `*Hang` sites and `testCancelContext` (Go channel and goroutine
+  orderings the sequential Rust reader does not have),
+  `testIndexMergeIntersectionConcurrency` (no intersection worker count).
+  `pkg/distsql`: `mockNextRawError` (Go `TestAnalyzeNextRawErrorNoLeak`),
+  `TryCopLiteWorker` (Go `TestIssue48756`; no test observes which worker
+  runs, so its mutant survives).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

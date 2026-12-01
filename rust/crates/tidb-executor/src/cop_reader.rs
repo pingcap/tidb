@@ -576,6 +576,14 @@ fn open_scan(
         .set_desc(plan.desc)
         .set_mem_tracker(memory_tracker.clone());
     plan.dag.attach(&mut builder);
+    // Go `distsql.Select`: force the CopLiteWorker to be used (0) or not (1)
+    // for testing purposes.
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", |val| {
+        let n = val
+            .as_int()
+            .unwrap_or_else(|| panic!("TryCopLiteWorker: expected int, got {val:?}"));
+        plan.cop_lite_worker.store(n != 0, std::sync::atomic::Ordering::SeqCst);
+    });
     let request = builder
         .build_transport_request(Arc::clone(&cancellation))
         .map_err(|error| format!("{error:?}"))?

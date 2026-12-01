@@ -340,6 +340,7 @@ impl ShuffleWorker {
     }
 
     fn run(&mut self, output: &Sender<ShuffleOutput>, first: Chunk) {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleWorkerRun");
         let (holder, available) = bounded(1);
         holder.send(first).unwrap();
         let closed = self.finish.receiver();
@@ -554,12 +555,6 @@ pub struct ShuffleExec<C: Columns> {
     worker_threads: Vec<GoHandle<ShuffleWorker>>,
     #[cfg(test)]
     fail_spawn_after: Option<usize>,
-    #[cfg(test)]
-    fail_next: bool,
-    #[cfg(test)]
-    source_panic_gate: Option<Receiver<()>>,
-    #[cfg(test)]
-    panic_workers: bool,
 }
 
 impl<C: Columns> ShuffleExec<C> {
@@ -609,12 +604,6 @@ impl<C: Columns> ShuffleExec<C> {
             worker_threads: Vec::new(),
             #[cfg(test)]
             fail_spawn_after: None,
-            #[cfg(test)]
-            fail_next: false,
-            #[cfg(test)]
-            source_panic_gate: None,
-            #[cfg(test)]
-            panic_workers: false,
         }
     }
 
@@ -704,15 +693,8 @@ impl<C: Columns + Send + Sync + 'static> ShuffleExec<C> {
             let finish = self.finish.clone();
             let ctx = self.ctx.clone();
             let output = output.clone();
-            #[cfg(test)]
-            let source_panic_gate = self.source_panic_gate.clone();
             let spawned = self.spawn_job(job, move |(source, splitter)| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    #[cfg(test)]
-                    if let Some(gate) = source_panic_gate {
-                        let _ = gate.recv();
-                        panic!("shuffleExecFetchDataAndSplitPanic");
-                    }
                     fetch_data_and_split(
                         source.as_mut(),
                         splitter.as_mut(),
@@ -750,14 +732,8 @@ impl<C: Columns + Send + Sync + 'static> ShuffleExec<C> {
             let output = output.clone();
             // Go `w.outputHolderCh <- exec.NewFirstChunk(e)`.
             let first = self.meta.new_first_chunk();
-            #[cfg(test)]
-            let panic_worker = self.panic_workers;
             let spawned = self.spawn_job(worker, move |worker| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    #[cfg(test)]
-                    if panic_worker {
-                        panic!("ShufflePanic");
-                    }
                     worker.run(&output, first);
                 }));
                 if let Err(payload) = result {
@@ -794,6 +770,10 @@ fn fetch_data_and_split<C: Columns>(
     finish: &FinishFlag,
     output: &Sender<ShuffleOutput>,
 ) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit").is_some_and(|val| val.bool()) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        panic!("shuffleExecFetchDataAndSplitPanic");
+    }
     let mut results: Vec<Option<Chunk>> = (0..inboxes.len()).map(|_| None).collect();
     let mut worker_indices = Vec::new();
     let mut chk = source.new_chunk();
@@ -877,10 +857,9 @@ impl<C: Columns + Send + Sync + 'static> Executor for ShuffleExec<C> {
                 return Err(error);
             }
         }
-        // Go shuffleError runs after launching sources/workers, before reading
-        // their output. Keep the same injection boundary in unit tests.
-        #[cfg(test)]
-        if self.fail_next {
+        // Go `shuffleError`: after launching sources/workers, before reading
+        // their output.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleError").is_some_and(|val| val.bool()) {
             return Err(ExecError::internal("ShuffleExec.Next error"));
         }
         if self.executed {
@@ -1624,36 +1603,54 @@ use tidb_charset::Collation;
     }
 
     /// Go TestShuffleExit combines an immediate Next error with a delayed
-    /// source panic and unconditional worker panics. Use a gate instead of
-    /// Go's 100 ms sleep, so cleanup sees the same ordering deterministically.
+    /// (100 ms) source panic and unconditional worker panics.
     #[test]
     fn shuffle_exit_preserves_caller_error_and_joins_panicking_threads() {
         let (mut exec, _) = hash_shuffle(5, vec![vec![1, 2, 3, 4]]);
-        let (release, gate) = bounded(0);
-        exec.source_panic_gate = Some(gate);
-        exec.panic_workers = true;
-        exec.fail_next = true;
-        exec.open().unwrap();
-        let mut chunk = exec.new_chunk();
-        let error = exec.next(&mut chunk).unwrap_err();
-        assert!(format!("{error:?}").contains("ShuffleExec.Next error"));
-        assert_eq!(exec.source_threads.len(), 1);
-        assert_eq!(exec.worker_threads.len(), 5);
-        // Drop wakes the source after the caller has already received its error.
-        drop(release);
-        exec.close().unwrap();
+        {
+            let _error = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/shuffleError", "return(true)");
+            let _split = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit",
+                "return(true)",
+            );
+            let _run = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/executor/shuffleWorkerRun",
+                r#"panic("ShufflePanic")"#,
+            );
+            exec.open().unwrap();
+            let mut chunk = exec.new_chunk();
+            let error = exec.next(&mut chunk).unwrap_err();
+            assert!(format!("{error:?}").contains("ShuffleExec.Next error"));
+            assert_eq!(exec.source_threads.len(), 1);
+            assert_eq!(exec.worker_threads.len(), 5);
+            exec.close().unwrap();
+        }
         assert!(exec.source_threads.is_empty());
         assert!(exec.worker_threads.is_empty());
         assert_eq!(exec.data_sources.len(), 1);
         assert_eq!(exec.workers.len(), 5);
-        exec.fail_next = false;
-        exec.panic_workers = false;
-        exec.source_panic_gate = None;
         exec.open().unwrap();
         let mut rows: Vec<_> = drain(&mut exec).unwrap().into_iter().flatten().collect();
         rows.sort_unstable();
         assert_eq!(rows, vec![1, 2, 3, 4]);
         exec.close().unwrap();
+    }
+
+    /// Go's `shuffleExecFetchDataAndSplit` and `shuffleWorkerRun` alone: the
+    /// recovered panic of a data source or a worker is the read's error.
+    #[test]
+    fn a_source_or_worker_panic_is_the_shuffle_error() {
+        for (name, terms, message) in [
+            ("shuffleExecFetchDataAndSplit", "return(true)", "shuffleExecFetchDataAndSplitPanic"),
+            ("shuffleWorkerRun", r#"panic("ShufflePanic")"#, "ShufflePanic"),
+        ] {
+            let (mut exec, _) = hash_shuffle(5, vec![vec![1, 2, 3, 4]]);
+            let _fp = tidb_failpoint::enable_for_test(&format!("github.com/pingcap/tidb/pkg/executor/{name}"), terms);
+            exec.open().unwrap();
+            let error = drain(&mut exec).unwrap_err();
+            assert!(format!("{error:?}").contains(message), "{name}: {error:?}");
+            exec.close().unwrap();
+        }
     }
 
     #[test]

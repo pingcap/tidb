@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/test/seqtest/seq_executor_test.go` (`TestParallelHashAggClose`, `TestUnparallelHashAggClose`), on the mock store through the session, as Go's testkit
+//! Go `pkg/executor/test/seqtest/seq_executor_test.go` (`TestParallelHashAggClose`, `TestUnparallelHashAggClose`, `TestIndexMergeReaderClose`, `TestAnalyzeNextRawErrorNoLeak`), on the mock store through the session, as Go's testkit
 //! runs them.
 
 use crate::support::testkit::*;
@@ -63,4 +63,31 @@ fn test_unparallel_hash_agg_close() {
         )
         .expect("the unparallel aggregation fails");
     assert_eq!(err.message, "HashAggExec.unparallelExec error");
+}
+
+/// Go `TestIndexMergeReaderClose`: a partial index worker that fails
+/// to start fails the read (Go also checks no worker goroutine is left).
+#[test]
+fn test_index_merge_reader_close() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("create table t (a int, b int)");
+    tk.must_exec("create index idx1 on t(a)");
+    tk.must_exec("create index idx2 on t(b)");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/startPartialIndexWorkerErr", "return");
+    let err = tk.must_exec_to_err("select /*+ USE_INDEX_MERGE(t, idx1, idx2) */ * from t where a > 10 or b < 100").to_string();
+    assert!(err.contains("inject an error before start partialIndexWorker"), "{err}");
+}
+
+/// Go `TestAnalyzeNextRawErrorNoLeak`.
+#[test]
+fn test_analyze_next_raw_error_no_leak() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("create table t1(id int, c varchar(32))");
+    tk.must_exec("set @@session.tidb_analyze_version = 2");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/distsql/mockNextRawError", "return(true)");
+    tk.must_get_err_msg("analyze table t1", "mockNextRawError");
 }

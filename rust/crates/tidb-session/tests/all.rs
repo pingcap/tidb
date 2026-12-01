@@ -149,6 +149,7 @@ mod executor_set_test;
 mod executor_simple_test;
 mod executor_suite_ddl_statements_source;
 mod executor_test_aggregate_aggregate_test;
+mod executor_test_cte_cte_test;
 mod executor_test_ddl_ddl_test;
 mod executor_test_executor_executor_test;
 mod executor_test_indexmergereadtest_index_merge_reader_test;

@@ -76,6 +76,9 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     /// attached to the subset for Select consumption and is deliberately not
     /// reinterpreted by raw callers.
     pub fn next_raw(&mut self) -> Result<Option<Vec<u8>>, QueryResponseError> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/mockNextRawError").is_some_and(|val| val.bool()) {
+            return Err(QueryResponseError::Source("mockNextRawError".to_owned()));
+        }
         if self.closed {
             return Ok(None);
         }

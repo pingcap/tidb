@@ -2579,7 +2579,15 @@ impl DataReaderBuilder {
                     child,
                     self.ctx.clone(),
                 );
-                e.open_self()?;
+                // Go's deferred `recover` turns the panic into the error.
+                tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic", |val| {
+                        if val.as_bool() == Some(true) {
+                            panic!("buildProjectionForIndexJoinPanic");
+                        }
+                    });
+                    e.open_self()
+                })?;
                 Ok(self.metered(plan, Box::new(e), 1))
             }
             _ => {

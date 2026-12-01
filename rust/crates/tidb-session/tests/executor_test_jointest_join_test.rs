@@ -334,3 +334,31 @@ fn test_issue30211() {
     assert_eq!(err.code, 8175, "{}", err.message);
     tk.must_exec("SET GLOBAL tidb_mem_oom_action='LOG'");
 }
+
+/// Go `TestIssue49033`: a panic while the index join's inner worker builds
+/// its key ranges is the read's error.
+#[test]
+fn test_issue49033() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test;");
+    tk.must_exec("drop table if exists t, s;");
+    tk.must_exec("create table t(a int, index(a));");
+    tk.must_exec("create table s(a int, index(a));");
+    let values: Vec<String> = (1..=128).map(|i| format!("({i})")).collect();
+    tk.must_exec(&format!("insert into t values{};", values.join(", ")));
+    tk.must_exec("insert into s values(1), (128);");
+    tk.must_exec("set @@tidb_max_chunk_size=32;");
+    tk.must_exec("set @@tidb_index_lookup_join_concurrency=1;");
+    tk.must_exec("set @@tidb_index_join_batch_size=32;");
+    tk.must_query("select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a;");
+    tk.must_query("select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a order by t.a;");
+
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testIssue49033", "return");
+    for sql in [
+        "select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a order by t.a;",
+        "select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a",
+    ] {
+        let err = tk.must_exec_to_err(sql);
+        assert_eq!(err.message, "testIssue49033", "{sql}");
+    }
+}

@@ -1309,7 +1309,15 @@ fn handle_foreign_key_cascade(
             let planned = crate::driver::optimize_for_foreign_key_cascade(&crate::driver::planner_bridge::driver_hooks(catalog), &stmt, catalog, ctx, plan_ids);
             ctx.set_plans_fk_cascade(false);
             let mut plan = Box::new(planned?);
-            let sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx)?;
+            let mut sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx);
+            // Go: after the cascade executor's `Next`.
+            if sub.is_ok()
+                && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleForeignKeyCascadeError")
+                    .is_some_and(|val| val.bool())
+            {
+                sub = Err(DriverError::from(crate::ExecError::internal("handleForeignKeyCascadeError")));
+            }
+            let sub = sub?;
             let PhysicalPlan::Dml(root) = &mut *plan else {
                 unreachable!("a cascade statement plans a DML root");
             };

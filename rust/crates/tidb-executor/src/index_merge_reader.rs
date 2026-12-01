@@ -953,6 +953,8 @@ impl IndexMergeReaderExecutor {
                 }
                 self.fetch_loop_intersection().map(Some)
             } else if self.by_items.is_empty() {
+                // Go `indexMergeProcessWorker.fetchLoopUnion`.
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePanicProcessWorkerUnion");
                 self.union_process = Some(UnionProcess::new(
                     self.pushed_limit,
                     &self.decode_context.expression().statement_memory(),
@@ -1182,6 +1184,10 @@ impl IndexMergeReaderExecutor {
     /// distinct (an index scan visits each entry once); reproduced literally
     /// rather than de-duplicated per path.
     fn fetch_loop_intersection(&mut self) -> Result<Vec<Vec<HandleRef>>, ExecError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePanicProcessWorkerIntersection");
+        // Go `intersectionProcessWorker.doIntersectionPerPartition`, the one
+        // worker here.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePanicPartitionTableIntersectionWorker");
         let memory = self.decode_context.expression().statement_memory();
         let path_count = self.partials.len();
         let mut accounting =
@@ -1215,6 +1221,7 @@ impl IndexMergeReaderExecutor {
                     }
                 }
                 accounting.finish_batch()?;
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergeIntersectionWorkerPanic");
             }
         }
         accounting.flush()?;
@@ -1261,6 +1268,16 @@ impl IndexMergeReaderExecutor {
     }
 
     fn execute_table_task(&self, handles: Vec<HandleRef>) -> Result<MergeTableTask, ExecError> {
+        // Go `indexMergeTableScanWorker.pickAndExecTask`: after the task is
+        // fetched, before and after `executeTask`.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePanicTableScanWorker");
+        let task = self.execute_task(handles)?;
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePickAndExecTaskPanic");
+        Ok(task)
+    }
+
+    /// Go `indexMergeTableScanWorker.executeTask`.
+    fn execute_task(&self, handles: Vec<HandleRef>) -> Result<MergeTableTask, ExecError> {
         let mut reader = self.build_final_table_reader(&handles)?;
         let memory = self.decode_context.expression().statement_memory();
         let mut task = MergeTableTask {
@@ -1353,10 +1370,14 @@ impl Executor for IndexMergeReaderExecutor {
         let result = (|| {
             let memory = self.decode_context.expression().statement_memory();
             if !self.started {
-                self.start_workers()?;
+                tidb_driver_error::panic_recovery::recover_worker_panic(|| self.start_workers())?;
             }
             req.reset();
             loop {
+                // Go `getResultTask`.
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergeMainReturnEarly").is_some() {
+                    return Err(ExecError::internal("failpoint testIndexMergeMainReturnEarly"));
+                }
                 // Go's table tasks charge memory in `Consume`, which panics
                 // on a kill; the task just executed here was charged.
                 memory.check().map_err(ExecError::from)?;
@@ -1372,14 +1393,14 @@ impl Executor for IndexMergeReaderExecutor {
                     }
                 }
                 let wait_started = std::time::Instant::now();
-                let Some(handles) = self.next_table_task()? else {
+                let Some(handles) = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.next_table_task())? else {
                     return Ok(());
                 };
                 let wait = wait_started.elapsed();
                 let task_started = std::time::Instant::now();
                 // Keep the exhausted previous task until the replacement is
                 // complete, as Go getResultTask does while waiting on doneCh.
-                let task = self.execute_table_task(handles)?;
+                let task = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.execute_table_task(handles))?;
                 if let Some(stats) = &self.merge_stats {
                     stats.record_table_task(wait, task_started, task.rows.len());
                 }
@@ -2510,6 +2531,11 @@ impl PartialIndexWorker {
                     let pid = *pid;
                     result.next(&mut chunk)?;
                     if chunk.num_rows() == 0 {
+                        if let Some(v) =
+                            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergeErrorPartialIndexWorker")
+                        {
+                            return Err(ExecError::internal(v.string()));
+                        }
                         break;
                     }
                     self.memory.as_ref().expect("partial worker is open").consume_chunk(chunk.memory_usage())?;
@@ -2603,6 +2629,11 @@ impl PartialHandleSource for PartialIndexWorker {
     /// `startPartialIndexWorker`: the requests, all sent before any handle is
     /// read.
     fn open(&mut self) -> Result<(), ExecError> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/startPartialIndexWorkerErr").is_some() {
+            return Err(ExecError::internal("inject an error before start partialIndexWorker"));
+        }
+        // Go's partial index worker goroutine.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePanicPartialIndexWorker");
         self.reported = false;
         self.cur = 0;
         self.batch_size = self.initial_batch_size;
@@ -2620,6 +2651,7 @@ impl PartialHandleSource for PartialIndexWorker {
         for (pid, key_ranges) in &self.kv_ranges {
             let result = self.select_result(&statement, dag.clone(), key_ranges.clone(), std::sync::Arc::clone(memory.tracker()))?;
             results.push((Some(*pid), crate::range_group_merge::ReaderResult::One(result)));
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePartialIndexWorkerCoprLeak");
         }
         if results.len() > 1 && !self.by_items.is_empty() {
             let meta = ExecutorMeta::new(
@@ -2746,6 +2778,11 @@ impl PartialTableWorker {
                 chunk.set_required_rows((target - handles.len()) as isize, self.max_chunk_size);
                 self.reader.next(&mut chunk)?;
                 if chunk.num_rows() == 0 {
+                    if let Some(v) =
+                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergeErrorPartialTableWorker")
+                    {
+                        return Err(ExecError::internal(v.string()));
+                    }
                     break;
                 }
                 self.memory.as_ref().expect("partial worker is open").consume_chunk(chunk.memory_usage())?;
@@ -2789,6 +2826,8 @@ impl PartialTableWorker {
 
 impl PartialHandleSource for PartialTableWorker {
     fn open(&mut self) -> Result<(), ExecError> {
+        // Go's partial table worker goroutine.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePanicPartialTableWorker");
         self.cur = 0;
         self.opened = false;
         self.reported = false;
@@ -2817,6 +2856,7 @@ impl PartialHandleSource for PartialTableWorker {
                 // batch size reset for each table.
                 self.reader.set_table(physical_table_id, partitions);
                 self.reader.open()?;
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePartialTableWorkerCoprLeak");
                 self.opened = true;
                 self.batch_size = self.max_chunk_size.min(self.max_batch_size);
             }
