@@ -115,6 +115,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         if let Some(stmt_mem_tracker) = &self.stmt_mem_tracker {
             self.mem_tracker.attach_to(stmt_mem_tracker);
         }
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
         self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
         Ok(())
     }
@@ -159,9 +160,13 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         for (agg_func, partial_result) in self.agg_funcs.iter().zip(self.partial_results.iter_mut()) {
             all_mem_delta += agg_func.update_partial_result(&self.ctx, &rows, partial_result)?;
         }
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
         if all_mem_delta != 0 {
             self.pending_mem_delta += all_mem_delta;
             if self.pending_mem_delta >= STREAM_AGG_MEM_DELTA_FLUSH_THRESHOLD {
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/aggregate/streamAggMemDeltaFlushForTest",
+                );
                 self.mem_tracker.consume(self.pending_mem_delta)?;
                 self.pending_mem_delta = 0;
             }
@@ -177,6 +182,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
 
         let m_size = self.child_result.memory_usage();
         let result = self.child.next(&mut self.child_result);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
         self.mem_tracker.consume(self.child_result.memory_usage() - m_size)?;
         result?;
 
@@ -202,6 +208,9 @@ impl<C: Columns + 'static> StreamAggExec<C> {
             agg_func.append_final_result_2_chunk(&self.ctx, partial_result, chk)?;
             agg_func.reset_partial_result(partial_result);
         }
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+        // Every partial result is reset: clear the pending delta and reset
+        // the memory to the baseline.
         self.pending_mem_delta = 0;
         self.mem_tracker.replace_bytes_used(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
         if self.agg_funcs.is_empty() {
@@ -217,6 +226,13 @@ impl<C: Columns + Send + 'static> Executor for StreamAggExec<C> {
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
+        let mut injected = Ok(());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/aggregate/mockStreamAggExecBaseExecutorOpenReturnedError", |value| {
+            if value.as_bool() == Some(true) {
+                injected = Err(ExecError::internal("mock StreamAggExec.baseExecutor.Open returned error"));
+            }
+        });
+        injected?;
         self.child.open()?;
         self.open_self()
     }

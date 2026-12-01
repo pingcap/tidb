@@ -510,6 +510,25 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   mechanisms Rust lacks: ctx-scoped injection, `TxnCtx.Cleanup` timing,
   the internal-session flag): `mockGetTSFail`, `keepHistory`,
   `assertTSONotRequest`, `finishStmtError`.
+- [x] R5-4 (2026-12-01) every failpoint of `pkg/util/chunk` (5),
+  `pkg/executor/sortexec` (4 + the two `SignalCheckpointForSort` kill
+  sites and the per-comparison `+1024`, which replaced an approximated
+  checkpoint), `pkg/executor/aggregate` (9: `enableAggSpillIntest`'s four
+  hooks and `failpointError`, `ConsumeRandomPanic` at all 14 sites) and
+  `pkg/executor`'s `mockProjectionExec`/`mockSelectionExecBaseExecutorOpenReturnedError`.
+  The chunk sort-error hook was a `#[cfg(test)]` field; it is the Go
+  failpoint now. Go's `sortNoLock`, `fetchChunks` and `executeTopN`
+  recover a panic into the error; the Rust TopN and serial sort partition
+  now do too. Tests: Go `TestSpillActionDeadLock`, `TestPanicWhenSpillToDisk`,
+  `TestPanicDuringSortedRowContainerSpill`, `TestSignalCheckpointForSort`,
+  `TestTopNSpillDiskFailpoint`, `TestIssue24210`, `TestIssue50849`,
+  `TestStreamAggPendingMemDeltaBatching`, `TestParallelHashAggClose`,
+  `TestUnparallelHashAggClose`, `TestGetCorrectResult`, `TestRandomFail`
+  (the last two over sum/count, not Go's eleven functions), plus unit
+  tests for the reader's `get-chunk-error` (Go tests it only through a
+  server cursor) and the serial sort's kill site (Go reaches it only with
+  `IsUnparallel`). Not ported yet: Go `TestRandomPanicConsume` (needs the
+  `store/copr` and `executor/join` `ConsumeRandomPanic` sites).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

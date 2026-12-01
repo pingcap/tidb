@@ -582,8 +582,8 @@ fn an_action_blocks_while_a_spill_is_in_flight() {
     rc.set_spill_start_hook(None);
 }
 
-/// Go `TestSpillActionDeadLock`: an action firing CONCURRENTLY with `Add`
-/// must not deadlock. Go needs a goroutine to avoid taking the write lock
+/// `test_spill_action_dead_lock` without the failpoint: many actions firing
+/// CONCURRENTLY with `Add` must not deadlock. Go needs a goroutine to avoid taking the write lock
 /// under the caller's read lock. Here the reentrant action only arms the
 /// coordinator; `add` releases records before it performs the spill.
 #[test]
@@ -795,4 +795,67 @@ fn disk_quota_failure_is_sticky_for_reads_and_later_adds() {
 
     rc.close();
     assert_eq!(storage.global_tracker().bytes_consumed(), 0);
+}
+
+/// Go `TestSpillActionDeadLock`: an action that fires while `Add` holds the
+/// container (the failpoint keeps it there for a second) must neither
+/// deadlock nor be lost; the add ends with the container spilled.
+#[test]
+fn test_spill_action_dead_lock() {
+    let _dead_lock = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/chunk/testRowContainerDeadLock",
+        "return(true)",
+    );
+    let sz = 4;
+    let fields = int64_fields();
+    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let tracker = Arc::clone(rc.mem_tracker());
+    tracker.set_bytes_limit(1);
+    let ac = rc.action_spill();
+    tracker.fallback_old_and_set_new_action(Arc::clone(&ac) as ArcAction);
+    assert!(!rc.already_spilled());
+    let action_tracker = Arc::clone(&tracker);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        ac.action(&action_tracker);
+    });
+    rc.add(int64_chunk(sz)).expect("add");
+    handle.join().expect("the action thread must finish");
+    assert!(rc.already_spilled());
+}
+
+/// Go `TestPanicWhenSpillToDisk`: a panic inside the spill is recovered
+/// into the container's spill error, which reads and later adds replay.
+#[test]
+fn test_panic_when_spill_to_disk() {
+    let fields = int64_fields();
+    let sz = 20;
+    let chk = int64_chunk(sz);
+    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let tracker = Arc::clone(rc.mem_tracker());
+    tracker.set_bytes_limit(chk.memory_usage() + 1);
+    let action = rc.action_spill();
+    tracker.fallback_old_and_set_new_action(action as ArcAction);
+    assert!(!rc.already_spilled());
+
+    rc.add(chk.clone()).expect("first add");
+    assert!(!rc.already_spilled());
+
+    let _out_of_quota = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/chunk/spillToDiskOutOfDiskQuota",
+        "return(true)",
+    );
+    rc.add(chk.clone())
+        .expect("the spill failure is stored, not returned");
+    assert!(rc.already_spilled());
+
+    let mut scratch = Chunk::new_chunk_with_capacity(&fields, 1);
+    let read = rc
+        .get_row_and_always_append_to_chunk(RowPtr::new(0, 0), &mut scratch)
+        .expect_err("reads replay the spill failure");
+    assert_eq!(read.to_string(), "out of disk quota when spilling");
+    let add = rc
+        .add(chk)
+        .expect_err("later adds replay the spill failure");
+    assert_eq!(add.to_string(), "out of disk quota when spilling");
 }

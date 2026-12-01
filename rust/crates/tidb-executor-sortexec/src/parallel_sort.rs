@@ -184,18 +184,7 @@ impl ParallelSortWorker {
     /// Go `sortBatchRows`.
     fn sort_batch_rows<C: Columns>(&mut self, keys: &SortKeys<'_, C>) -> Result<(), ExecError> {
         let mut rows = std::mem::replace(&mut self.batch, keys.new_run());
-        let mut checkpoint = SIGNAL_CHECKPOINT_FOR_PARALLEL_SORT;
-        // Go's `SignalCheckpointForSort` failpoint adds 1024 per comparison,
-        // so the killer is polled every ~20 comparisons.
-        tidb_failpoint::inject(
-            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
-            |value| {
-                if value.bool() {
-                    checkpoint = SIGNAL_CHECKPOINT_FOR_PARALLEL_SORT / 1025 + 1;
-                }
-            },
-        );
-        rows.sort_with_checkpoint(keys.by_items, keys.compare_funcs, keys.ctx, keys.memory, checkpoint)?;
+        rows.sort_with_checkpoint(keys.by_items, keys.compare_funcs, keys.ctx, keys.memory, SIGNAL_CHECKPOINT_FOR_PARALLEL_SORT)?;
         self.local_sorted_rows.push(rows);
         Ok(())
     }
@@ -441,6 +430,24 @@ where
                 lock(&first_error).get_or_insert(error);
             }
         }
+        // Go `fetchChunksFromChild`'s deferred tail, before `close(chunkChannel)`.
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+            |value| {
+                if value.bool()
+                    && keys
+                        .memory
+                        .session_tracker()
+                        .session_id
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == 123456
+                {
+                    keys.memory
+                        .sql_killer()
+                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryMemoryExceeded);
+                }
+            },
+        );
         drop(sender);
     });
 

@@ -7151,6 +7151,8 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-expression-aggregation",
+ "tidb-failpoint",
+ "tidb-go-rand",
  "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-memory",

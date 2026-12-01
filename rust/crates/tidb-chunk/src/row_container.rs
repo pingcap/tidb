@@ -678,6 +678,14 @@ impl RowContainerShared {
                 in_disk.disk_tracker().attach_to(&self.disk_tracker);
                 records.in_disk = Some(in_disk);
             }
+            // Go `spillToDisk`, after the disk storage exists, under its `recover`.
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/util/chunk/spillToDiskOutOfDiskQuota",
+            )
+            .is_some_and(|value| value.bool())
+            {
+                panic!("out of disk quota when spilling");
+            }
 
             if let Some(message) = pre_spill_error {
                 return Err(message);
@@ -995,6 +1003,12 @@ impl RowContainer {
         Prepare: FnOnce() -> Result<Guard, DiskError>,
     {
         let (mode, mut lease) = self.begin_add()?;
+        // Go `RowContainer.Add`, while it holds the container's read lock.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/chunk/testRowContainerDeadLock")
+            .is_some_and(|value| value.bool())
+        {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         let guard = match prepare() {
             Ok(guard) => guard,
             Err(error) => {

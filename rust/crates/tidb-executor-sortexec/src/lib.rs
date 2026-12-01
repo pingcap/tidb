@@ -429,8 +429,46 @@ where
             // a file), the action fell through to the cancellation, and this
             // is where the statement stops with 8175.
             self.memory.check()?;
+
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/sortexec/unholdSyncLock",
+                |value| {
+                    if value.bool() {
+                        // Ensure that spill can get `syncLock`.
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                },
+            );
         }
 
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/waitForSpill",
+            |value| {
+                if value.bool() {
+                    // Ensure that spill is triggered before returning data.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            },
+        );
+
+        // Go `fetchChunksUnparallel`, before `handleCurrentPartitionBeforeExit`.
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+            |value| {
+                if value.bool()
+                    && self
+                        .memory
+                        .session_tracker()
+                        .session_id
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == 123456
+                {
+                    self.memory
+                        .sql_killer()
+                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryMemoryExceeded);
+                }
+            },
+        );
         current.sort_with_memory(&self.by_items, &self.compare_funcs, &self.ctx, &self.memory)?;
         self.partitions.push(current);
         Ok(())
@@ -1292,6 +1330,94 @@ mod tests {
     /// 10,240 comparisons. Exercise the partition directly so the pending
     /// signal reaches the comparator checkpoint instead of the fetch loop's
     /// ordinary post-chunk check.
+    /// Go `keyColumnsLess`'s `SignalCheckpointForSort`: each comparison
+    /// counts 1025, so a killed statement stops a sort of a hundred rows,
+    /// far fewer comparisons than `signalCheckpointForSort`.
+    #[test]
+    fn signal_checkpoint_for_sort_polls_the_killer_within_a_small_sort() {
+        let fields = vec![long()];
+        let sort_hundred = || {
+            let memory = StatementMemory::default();
+            let parent = Tracker::new(1, -1);
+            let mut partition = SortPartition::new(fields.clone(), &parent, memory.spill_storage());
+            let mut chunk = Chunk::new_chunk_with_capacity(&fields, 100);
+            for row in 0..100 {
+                chunk.append_int64(0, (row * 37) % 100);
+            }
+            partition.add(chunk).unwrap();
+            memory
+                .sql_killer()
+                .send_kill_signal(KillSignal::QueryInterrupted);
+            let by_items = asc();
+            let compare_funcs = compile_compare_funcs(&by_items);
+            partition.sort_with_memory(&by_items, &compare_funcs, &NoColumns, &memory)
+        };
+        assert!(
+            sort_hundred().is_ok(),
+            "without the failpoint no checkpoint is reached"
+        );
+        let _signal = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+            "return(true)",
+        );
+        assert!(matches!(sort_hundred(), Err(ExecError::Killed(_))));
+    }
+
+    /// Go `fetchChunksUnparallel`'s `SignalCheckpointForSort`: connection
+    /// 123456's statement is killed for memory before its last run sorts.
+    #[test]
+    fn signal_checkpoint_for_sort_kills_connection_123456_before_the_unparallel_sort() {
+        let _signal = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+            "return(true)",
+        );
+        let rows: Vec<Vec<Option<i64>>> = (0..20).map(|i| vec![Some(19 - i)]).collect();
+        for (connection_id, killed) in [(123456, true), (1, false)] {
+            let memory = StatementMemory::new(100_000_000, OomAction::Cancel, connection_id);
+            let mut exec = multi_chunk_sorter(&rows, asc(), 4, memory);
+            exec.open().unwrap();
+            exec.init_unparallel_mode_for_test();
+            let mut chunk = exec.new_chunk();
+            let result = exec.next(&mut chunk);
+            assert_eq!(
+                matches!(
+                    result,
+                    Err(ExecError::MemoryExceedForQuery { conn_id: 123456 })
+                ),
+                killed,
+                "{connection_id}: {result:?}"
+            );
+            exec.close().unwrap();
+        }
+    }
+
+    /// Go `sortPartition.sortNoLock` recovers the injected panic into the
+    /// sort's error.
+    #[test]
+    fn serial_sort_partition_recovers_a_sort_panic() {
+        let _sort_error = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/errorDuringSortRowContainer",
+            "return(true)",
+        );
+        let fields = vec![long()];
+        let memory = StatementMemory::default();
+        let parent = Tracker::new(1, -1);
+        let mut partition = SortPartition::new(fields.clone(), &parent, memory.spill_storage());
+        let mut chunk = Chunk::new_chunk_with_capacity(&fields, 2);
+        chunk.append_int64(0, 2);
+        chunk.append_int64(0, 1);
+        partition.add(chunk).unwrap();
+        let by_items = asc();
+        let compare_funcs = compile_compare_funcs(&by_items);
+        let error = partition
+            .sort_with_memory(&by_items, &compare_funcs, &NoColumns, &memory)
+            .expect_err("the injected panic is the sort's error");
+        assert!(
+            format!("{error:?}").contains("sort meet error"),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn serial_sort_partition_honors_query_kill_during_batch_sort() {
         let fields = vec![long()];

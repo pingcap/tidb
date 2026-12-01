@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/test/executor/executor_test.go` (`TestIssue19148`, `TestPartitionHashCode`, `TestPrevStmtDesensitization`, `TestDecimalDivPrecisionIncrement`, `TestIssue38756`, `TestIssue50308`, `TestIssue52984`, `TestIssues49377`, `TestPointGetOrderby`, `TestSelectVar`, `TestUnionLimit`, `TestUnion2`, `TestColumnName`, `TestMaxOneRow`, `TestTiDBLastTxnInfo`), on the mock store through the session, as Go's testkit
+//! Go `pkg/executor/test/executor/executor_test.go` (`TestIssue19148`, `TestPartitionHashCode`, `TestPrevStmtDesensitization`, `TestDecimalDivPrecisionIncrement`, `TestIssue38756`, `TestIssue50308`, `TestIssue52984`, `TestIssues49377`, `TestPointGetOrderby`, `TestSelectVar`, `TestUnionLimit`, `TestUnion2`, `TestColumnName`, `TestMaxOneRow`, `TestTiDBLastTxnInfo`, `TestSignalCheckpointForSort`), on the mock store through the session, as Go's testkit
 //! runs them.
 
 use crate::support::testkit::*;
@@ -741,4 +741,34 @@ fn test_tidb_last_txn_info() {
 
     // Go `variable.ErrIncorrectScope` (1238).
     tk.must_get_err_code("set @@tidb_last_txn_info = '{}'", 1238);
+}
+
+/// Go `TestSignalCheckpointForSort`.
+#[test]
+fn test_signal_checkpoint_for_sort() {
+    let _sortexec = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+        "return(true)",
+    );
+    let _chunk = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/chunk/SignalCheckpointForSort",
+        "return(true)",
+    );
+    let mut tk = TestKit::new();
+
+    tk.must_exec("set global tidb_mem_oom_action='CANCEL'");
+    tk.must_exec("set tidb_mem_quota_query = 100000000");
+    tk.must_exec("use test");
+    tk.must_exec("create table t(a int)");
+    for i in 0..20 {
+        tk.must_exec(&format!("insert into t values({i})"));
+    }
+    tk.session().set_connection_id(123456);
+
+    let error = tk
+        .exec_to_err("select * from t order by a")
+        .expect("the sort is killed");
+    // Go `exeerrors.ErrMemoryExceedForQuery.Equal(err)`.
+    assert_eq!(error.code, 8175, "{}", error.message);
+    tk.must_exec("set global tidb_mem_oom_action = DEFAULT");
 }

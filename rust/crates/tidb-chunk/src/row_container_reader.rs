@@ -29,6 +29,7 @@
 //! between chunks without invalidating the current row.
 
 use crate::chunk::Chunk;
+use crate::chunk_in_disk::DiskError;
 use crate::row::Row;
 use crate::row_container::RowContainer;
 
@@ -76,7 +77,16 @@ impl RowContainerReader {
                 self.ended = true;
                 return;
             }
-            match self.rc.get_chunk_snapshot(self.chk_idx) {
+            let chunk = self.rc.get_chunk_snapshot(self.chk_idx).and_then(|chunk| {
+                // Go `rowContainerReader.startWorker`.
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/chunk/get-chunk-error")
+                    .is_some_and(|value| value.bool())
+                {
+                    return Err(DiskError::Owned("fail to get chunk for test".to_owned()));
+                }
+                Ok(chunk)
+            });
+            match chunk {
                 Ok(chunk) => {
                     if chunk.num_rows() > 0 {
                         self.chunk = Some(chunk);
@@ -190,6 +200,22 @@ mod tests {
         assert_eq!(reader.error(), None);
         reader.close();
         drop(rc);
+    }
+
+    /// Go `TestCursorWithError`'s reader half: a chunk the reader fails to
+    /// fetch ends the walk with the error, and no row is current.
+    #[test]
+    fn a_failed_chunk_fetch_ends_the_reader_with_its_error() {
+        let (mut rc, _) = insert_bytes_rows(4, 4);
+        rc.spill_to_disk();
+        let _get_chunk_error = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/chunk/get-chunk-error",
+            "return(true)",
+        );
+        let mut reader = RowContainerReader::new(&rc);
+        assert!(reader.current().is_none());
+        assert_eq!(reader.error(), Some("fail to get chunk for test"));
+        reader.close();
     }
 
     /// The same walk over a container that never spilled.

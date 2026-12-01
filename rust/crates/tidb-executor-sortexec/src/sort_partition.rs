@@ -357,7 +357,7 @@ impl SortPartition {
         compare_funcs: &[Option<ColumnCompareFunc>],
         ctx: &C,
     ) -> Result<(), ExecError> {
-        self.sort_impl(by_items, compare_funcs, ctx, None)
+        self.sort_no_lock(by_items, compare_funcs, ctx, None)
     }
 
     /// Statement-aware variant of [`Self::sort`] that mirrors Go's
@@ -370,12 +370,37 @@ impl SortPartition {
         ctx: &C,
         memory: &StatementMemory,
     ) -> Result<(), ExecError> {
-        self.sort_impl(
+        self.sort_no_lock(
             by_items,
             compare_funcs,
             ctx,
             Some((memory, SIGNAL_CHECKPOINT_FOR_SORT)),
         )
+    }
+
+    /// Go `sortPartition.sortNoLock`: a panic while sorting is recovered
+    /// into the returned error.
+    fn sort_no_lock<C: Columns>(
+        &mut self,
+        by_items: &[ByItems],
+        compare_funcs: &[Option<ColumnCompareFunc>],
+        ctx: &C,
+        memory: Option<(&StatementMemory, u64)>,
+    ) -> Result<(), ExecError> {
+        if self.sorted {
+            return Ok(());
+        }
+        tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/sortexec/errorDuringSortRowContainer",
+                |value| {
+                    if value.bool() {
+                        panic!("sort meet error");
+                    }
+                },
+            );
+            self.sort_impl(by_items, compare_funcs, ctx, memory)
+        })
     }
 
     fn sort_impl<C: Columns>(
@@ -425,6 +450,15 @@ impl SortPartition {
                         }
                         compare_count = 0;
                     }
+                    // Go `keyColumnsLess` / `parallelSortWorker.keyColumnsLess`.
+                    tidb_failpoint::inject(
+                        "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+                        |value| {
+                            if value.bool() {
+                                compare_count += 1024;
+                            }
+                        },
+                    );
                     compare_count += 1;
                 }
                 let result = (|| {

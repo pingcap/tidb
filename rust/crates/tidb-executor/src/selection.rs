@@ -284,6 +284,18 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
     fn open(&mut self) -> Result<(), ExecError> {
         self.release_child_chunk();
         self.child.open()?;
+        let mut injected = Ok(());
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/mockSelectionExecBaseExecutorOpenReturnedError",
+            |value| {
+                if value.bool() {
+                    injected = Err(ExecError::internal(
+                        "mock SelectionExec.baseExecutor.Open returned error",
+                    ));
+                }
+            },
+        );
+        injected?;
         let child_chunk = self.child.new_chunk();
         self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
         self.child_chunk = Some(child_chunk);

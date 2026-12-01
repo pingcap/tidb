@@ -76,7 +76,6 @@ struct SortedInner {
     resetting: std::sync::atomic::AtomicBool,
     action_spill: Mutex<Option<Arc<SortAndSpillDiskAction>>>,
     #[cfg(test)]
-    sort_error: Mutex<Option<String>>,
     #[cfg(test)]
     before_add_prepare: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -106,9 +105,13 @@ impl SortedInner {
             .as_mut()
             .expect("sorted pointers initialized");
         let sorted = catch_unwind(AssertUnwindSafe(|| -> Result<(), DiskError> {
-            #[cfg(test)]
-            if let Some(message) = lock_unpoisoned(&self.sort_error).clone() {
-                return Err(DiskError::Owned(message));
+            // Go `SortedRowContainer.Sort`.
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/util/chunk/errorDuringSortRowContainer",
+            )
+            .is_some_and(|value| value.bool())
+            {
+                panic!("sort meet error");
             }
 
             self.rows
@@ -116,6 +119,14 @@ impl SortedInner {
                     if comparisons >= SIGNAL_CHECKPOINT_FOR_SORT {
                         self.mem_tracker.handle_kill_signal();
                         comparisons = 0;
+                    }
+                    // Go `keyColumnsLess`.
+                    if tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/util/chunk/SignalCheckpointForSort",
+                    )
+                    .is_some_and(|value| value.bool())
+                    {
+                        comparisons += 1024;
                     }
                     comparisons += 1;
                     self.compare_rows(left, right)
@@ -208,7 +219,6 @@ impl SortedRowContainer {
             resetting: std::sync::atomic::AtomicBool::new(false),
             action_spill: Mutex::new(None),
             #[cfg(test)]
-            sort_error: Mutex::new(None),
             #[cfg(test)]
             before_add_prepare: Mutex::new(None),
         });
@@ -391,11 +401,6 @@ impl SortedRowContainer {
     pub fn close(&mut self) {
         self.inner.rows.close_shared();
         self.inner.clear_pointer_state();
-    }
-
-    #[cfg(test)]
-    fn set_sort_error(&self, message: Option<&str>) {
-        *lock_unpoisoned(&self.inner.sort_error) = message.map(str::to_owned);
     }
 
     #[cfg(test)]
@@ -737,7 +742,10 @@ mod tests {
         let mut chunk = Chunk::new(&fields(1), 1, 32);
         chunk.append_int64(0, 1);
         rows.add(chunk).unwrap();
-        rows.set_sort_error(Some("sort meet error"));
+        let _sort_error = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/chunk/errorDuringSortRowContainer",
+            "return(true)",
+        );
         rows.spill_to_disk();
         assert!(rows.already_spilled());
         let error = match rows.get_sorted_row(0) {
@@ -1057,7 +1065,10 @@ mod tests {
         rc.add(chk.clone()).expect("add");
         assert!(!rc.already_spilled());
 
-        rc.set_sort_error(Some("sort meet error"));
+        let _sort_error = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/chunk/errorDuringSortRowContainer",
+            "return(true)",
+        );
         rc.add(chk).expect("add");
         assert!(rc.already_spilled());
 

@@ -84,6 +84,22 @@ impl GroupKeys {
     }
 }
 
+/// Go `failpointError`.
+pub(crate) fn failpoint_error() -> Result<(), ExecError> {
+    let mut err = Ok(());
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/enableAggSpillIntest",
+        |value| {
+            if value.bool() && tidb_go_rand::int31n(1000) < 3 {
+                err = Err(ExecError::internal(
+                    "Random fail is triggered in ParallelAggSpillDiskAction",
+                ));
+            }
+        },
+    );
+    err
+}
+
 /// Go `getGroupKeyMemUsage`.
 pub(crate) fn get_group_key_mem_usage(group_key: &GroupKeys) -> i64 {
     let keys: usize = group_key.key_caps[..group_key.len].iter().sum();

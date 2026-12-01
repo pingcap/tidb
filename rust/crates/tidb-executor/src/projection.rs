@@ -608,6 +608,18 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
     fn open(&mut self) -> Result<(), ExecError> {
         self.close_parallel();
         self.child().open()?;
+        let mut injected = Ok(());
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/mockProjectionExecBaseExecutorOpenReturnedError",
+            |value| {
+                if value.bool() {
+                    injected = Err(ExecError::internal(
+                        "mock ProjectionExec.baseExecutor.Open returned error",
+                    ));
+                }
+            },
+        );
+        injected?;
         self.child_chunk.reset();
         // Go `open`: the serial path takes its child result from the pool
         // (`TryNewCacheChunk`) and charges it as it stands.

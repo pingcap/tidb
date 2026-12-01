@@ -101,3 +101,66 @@ fn test_issue52978() {
     tk.must_query("select min(truncate(cast(-26340 as double), ref_11.a)) as c3 from t as ref_11;").check(["-26340"]);
     tk.must_exec("drop table if exists t");
 }
+
+/// Go `TestIssue24210`.
+#[test]
+fn test_issue24210() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+
+    // for ProjectionExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockProjectionExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select a from (select 1 as a, 2 as b) t")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock ProjectionExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+
+    // for HashAggExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/mockHashAggExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select sum(a) from (select 1 as a, 2 as b) t group by b")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock HashAggExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+
+    // for StreamAggExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/mockStreamAggExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select sum(a) from (select 1 as a, 2 as b) t")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock StreamAggExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+
+    // for SelectionExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockSelectionExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select * from (select rand() as a) t where a > 0")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock SelectionExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+}
