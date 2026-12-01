@@ -998,6 +998,13 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
 ) -> Result<PersistedDdlJobOutcome, ClusterDdlError> {
     if let Some(job) = job_w.job.as_ref() {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob", &mut *job.write());
+        // Go `injectFailPointForGetJob`.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockModifyJobSchemaId", |val| {
+            job.write().schema_id = val.int();
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockModifyJobTableId", |val| {
+            job.write().table_id = val.int();
+        });
     }
     let sess_pool = backfiller.session_pool().ok_or_else(||
         ClusterDdlError::NotCommitted("the DDL worker has no session pool".to_owned()))?;

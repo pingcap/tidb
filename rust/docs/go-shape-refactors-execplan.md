@@ -793,6 +793,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `runOneJobStep`); counts pinned to a Go master testkit probe (ADD
   COLUMN 8, two-column multi-schema change 25). Left: `beforePollDDLJob`
   (Go's step-context poller goroutine; Rust has none).
+- [x] R5-32 (2026-12-01) `pkg/ddl`: `history-ddl-jobs-limit`
+  (`ScanHistoryDDLJobs`' default limit; unit test), `mockModifyJobSchemaId`
+  / `MockModifyJobTableId` (Go `injectFailPointForGetJob` in
+  `deliveryJob`). Go `ddl_error_test.go`'s `TestTableError`,
+  `TestForeignKeyError`, `TestIndexError`, `TestColumnError`,
+  `TestCreateDatabaseError` ported. All mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
