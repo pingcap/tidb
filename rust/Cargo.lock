@@ -12149,6 +12149,7 @@ dependencies = [
  "tidb-codec",
  "tidb-datatype",
  "tidb-extworkload",
+ "tidb-failpoint",
  "tidb-gocontext",
  "tidb-intest",
  "tidb-jemalloc",

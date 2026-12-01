@@ -6487,7 +6487,7 @@ fn a_ttl_session_reports_its_last_statements_affected_rows() {
 /// exactly its own row.
 #[test]
 fn a_ttl_job_deletes_string_keys_holding_percent_signs_as_written() {
-    boost_ttl_job_schedule_for_test();
+    let _boost = boost_ttl_job_schedule_for_test();
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
@@ -6531,7 +6531,7 @@ fn a_ttl_job_deletes_string_keys_holding_percent_signs_as_written() {
 /// manually triggered job deletes the expired rows and leaves the others.
 #[test]
 fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
-    boost_ttl_job_schedule_for_test();
+    let _boost = boost_ttl_job_schedule_for_test();
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");

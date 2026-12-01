@@ -13,12 +13,7 @@
 // limitations under the License.
 
 //! Go `pkg/ttl/ttlworker/config.go`.
-//!
-//! Each getter's `failpoint.Inject("<name>", ...)` override is an atomic a
-//! test sets through [`set_failpoint`] (zero clears it), as the timer
-//! runtime's tunables stand for its package variables.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::Store;
@@ -44,103 +39,69 @@ pub const TTL_TASK_HEART_BEAT_TICKER_INTERVAL: Duration = Duration::from_secs(60
 /// Go `ttlGCInterval`.
 pub const TTL_GC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-/// The failpoints `config.go` declares, each overriding one interval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Failpoint {
-    /// `check-job-interval`.
-    CheckJobInterval,
-    /// `heartbeat-interval`.
-    HeartbeatInterval,
-    /// `sync-timer`.
-    SyncTimer,
-    /// `update-info-schema-cache-interval`.
-    UpdateInfoSchemaCacheInterval,
-    /// `update-status-table-cache-interval`.
-    UpdateStatusTableCacheInterval,
-    /// `resize-workers-interval`.
-    ResizeWorkersInterval,
-    /// `check-task-interval`.
-    CheckTaskInterval,
-    /// `task-manager-loop-interval`.
-    TaskManagerLoopInterval,
-    /// `task-manager-heartbeat-interval`.
-    TaskManagerHeartbeatInterval,
-    /// `check-job-triggered-interval`.
-    CheckJobTriggeredInterval,
-    /// `gc-interval`.
-    GcInterval,
-}
-
-const FAILPOINT_COUNT: usize = 11;
-
-static FAILPOINTS: [AtomicU64; FAILPOINT_COUNT] = [const { AtomicU64::new(0) }; FAILPOINT_COUNT];
-
-/// Go `failpoint.Enable("github.com/pingcap/tidb/pkg/ttl/ttlworker/<name>",
-/// "return(<nanoseconds>)")`; a zero duration is `failpoint.Disable`.
-pub fn set_failpoint(failpoint: Failpoint, value: Duration) {
-    FAILPOINTS[failpoint as usize].store(value.as_nanos() as u64, Ordering::SeqCst);
-}
-
-fn interval(failpoint: Failpoint, default: Duration) -> Duration {
-    match FAILPOINTS[failpoint as usize].load(Ordering::SeqCst) {
-        0 => default,
-        nanoseconds => Duration::from_nanos(nanoseconds),
-    }
+/// Go `failpoint.Inject(name, func(val) time.Duration { return
+/// time.Duration(val.(int)) })`: the failpoint's nanoseconds, else `default`.
+fn interval(name: &str, default: Duration) -> Duration {
+    let mut interval = default;
+    tidb_failpoint::inject(name, |value| {
+        interval = Duration::from_nanos(u64::try_from(value.int()).unwrap_or(0));
+    });
+    interval
 }
 
 /// Go `getCheckJobInterval`.
 pub fn get_check_job_interval() -> Duration {
-    interval(Failpoint::CheckJobInterval, JOB_MANAGER_LOOP_TICKER_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/check-job-interval", JOB_MANAGER_LOOP_TICKER_INTERVAL)
 }
 
 /// Go `getHeartbeatInterval`.
 pub fn get_heartbeat_interval() -> Duration {
-    interval(Failpoint::HeartbeatInterval, JOB_MANAGER_LOOP_TICKER_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/heartbeat-interval", JOB_MANAGER_LOOP_TICKER_INTERVAL)
 }
 
 /// Go `getJobManagerLoopSyncTimerInterval`.
 pub fn get_job_manager_loop_sync_timer_interval() -> Duration {
-    interval(Failpoint::SyncTimer, Duration::from_secs(1))
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/sync-timer", Duration::from_secs(1))
 }
 
 /// Go `getUpdateInfoSchemaCacheInterval`.
 pub fn get_update_info_schema_cache_interval() -> Duration {
-    interval(Failpoint::UpdateInfoSchemaCacheInterval, UPDATE_INFO_SCHEMA_CACHE_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/update-info-schema-cache-interval", UPDATE_INFO_SCHEMA_CACHE_INTERVAL)
 }
 
 /// Go `getUpdateTTLTableStatusCacheInterval`.
 pub fn get_update_ttl_table_status_cache_interval() -> Duration {
-    interval(Failpoint::UpdateStatusTableCacheInterval, UPDATE_TTL_TABLE_STATUS_CACHE_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/update-status-table-cache-interval", UPDATE_TTL_TABLE_STATUS_CACHE_INTERVAL)
 }
 
 /// Go `getResizeWorkersInterval`.
 pub fn get_resize_workers_interval() -> Duration {
-    interval(Failpoint::ResizeWorkersInterval, RESIZE_WORKERS_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/resize-workers-interval", RESIZE_WORKERS_INTERVAL)
 }
 
 /// Go `getTaskManagerLoopCheckTaskInterval`.
 pub fn get_task_manager_loop_check_task_interval() -> Duration {
-    interval(Failpoint::CheckTaskInterval, Duration::from_secs(5))
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/check-task-interval", Duration::from_secs(5))
 }
 
 /// Go `getTaskManagerLoopTickerInterval`.
 pub fn get_task_manager_loop_ticker_interval() -> Duration {
-    interval(Failpoint::TaskManagerLoopInterval, TASK_MANAGER_LOOP_TICKER_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/task-manager-loop-interval", TASK_MANAGER_LOOP_TICKER_INTERVAL)
 }
 
 /// Go `getTaskManagerHeartBeatInterval`.
 pub fn get_task_manager_heart_beat_interval() -> Duration {
-    interval(Failpoint::TaskManagerHeartbeatInterval, TTL_TASK_HEART_BEAT_TICKER_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/task-manager-heartbeat-interval", TTL_TASK_HEART_BEAT_TICKER_INTERVAL)
 }
 
 /// Go `getCheckJobTriggeredInterval`.
 pub fn get_check_job_triggered_interval() -> Duration {
-    interval(Failpoint::CheckJobTriggeredInterval, Duration::from_secs(2))
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/check-job-triggered-interval", Duration::from_secs(2))
 }
 
 /// Go `getTTLGCInterval`.
 pub fn get_ttl_gc_interval() -> Duration {
-    interval(Failpoint::GcInterval, TTL_GC_INTERVAL)
+    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/gc-interval", TTL_GC_INTERVAL)
 }
 
 /// Go `getScanSplitCnt`: at least `splitScanCount`, or one range per TiKV
@@ -149,5 +110,22 @@ pub fn get_scan_split_cnt(store: &Store) -> usize {
     match store.as_ref().and_then(|store| store.tikv_store_count()) {
         Some(tikv_cnt) if tikv_cnt > SPLIT_SCAN_COUNT => tikv_cnt,
         _ => SPLIT_SCAN_COUNT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each getter's failpoint returns its `time.Duration(val.(int))`.
+    #[test]
+    fn interval_failpoints_override_the_defaults() {
+        assert_eq!(get_check_job_interval(), JOB_MANAGER_LOOP_TICKER_INTERVAL);
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ttl/ttlworker/check-job-interval",
+            "return(100000000)",
+        );
+        assert_eq!(get_check_job_interval(), Duration::from_millis(100));
+        assert_eq!(get_heartbeat_interval(), JOB_MANAGER_LOOP_TICKER_INTERVAL);
     }
 }

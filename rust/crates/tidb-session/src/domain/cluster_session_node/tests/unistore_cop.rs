@@ -6454,22 +6454,28 @@ fn the_sysvar_reload_reads_a_peers_row_through_the_domains_sessions_as_go() {
     );
 }
 
-/// Go `boostJobScheduleForTest`: every TTL loop interval down to 100ms.
-fn boost_ttl_job_schedule_for_test() {
-    use tidb_ttl_ttlworker::config::{set_failpoint, Failpoint};
-    for failpoint in [
-        Failpoint::CheckJobTriggeredInterval,
-        Failpoint::SyncTimer,
-        Failpoint::CheckJobInterval,
-        Failpoint::ResizeWorkersInterval,
-        Failpoint::UpdateStatusTableCacheInterval,
-        Failpoint::UpdateInfoSchemaCacheInterval,
-        Failpoint::TaskManagerLoopInterval,
-        Failpoint::CheckTaskInterval,
-        Failpoint::GcInterval,
-    ] {
-        set_failpoint(failpoint, std::time::Duration::from_millis(100));
-    }
+/// Go `boostJobScheduleForTest`: every TTL loop interval down to 100ms,
+/// until the returned guards drop (Go's returned cleanup).
+fn boost_ttl_job_schedule_for_test() -> Vec<tidb_failpoint::Guard> {
+    [
+        "check-job-triggered-interval",
+        "sync-timer",
+        "check-job-interval",
+        "resize-workers-interval",
+        "update-status-table-cache-interval",
+        "update-info-schema-cache-interval",
+        "task-manager-loop-interval",
+        "check-task-interval",
+        "gc-interval",
+    ]
+    .into_iter()
+    .map(|name| {
+        tidb_failpoint::enable_for_test(
+            &format!("github.com/pingcap/tidb/pkg/ttl/ttlworker/{name}"),
+            &format!("return({})", std::time::Duration::from_millis(100).as_nanos()),
+        )
+    })
+    .collect()
 }
 
 /// Go `waitTTLJobFinished`: the table's last job is recorded, no job is

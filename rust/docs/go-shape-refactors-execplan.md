@@ -550,6 +550,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `TestIssue20270`, `TestIssue18572_1/2/3`, `TestIssue31129`,
   `TestIssue20779`, `TestIssue30211`, `TestIssue59377`,
   `TestHashJoinRandomFail` (on the existing spill harness).
+- [x] R5-6 (2026-12-01) `pkg/ttl/ttlworker`: the eleven interval
+  getters' failpoints were a hand-written seam (an `AtomicU64` table set
+  through `set_failpoint`); they are `tidb_failpoint` sites now, and
+  `boostJobScheduleForTest` enables them as Go does (and disables them on
+  drop). Also `ttl-finish` (`InjectCall` with the finish transaction's
+  result) and `getTTLDeleteError`. Untested here: Go `TestFinishError`
+  (needs the job manager's test exports: `LockJob`, `CheckFinishedJob`,
+  `RescheduleJobs`, `UpdateHeartBeat`) and `TestTTLDeleteError` (read-only
+  DDL).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
