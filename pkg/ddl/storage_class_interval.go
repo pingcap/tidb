@@ -29,7 +29,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/ttl/cache"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
@@ -78,22 +77,34 @@ func parseStorageClassInterval(value string) (_ storageClassInterval, isInterval
 }
 
 // lessThanTime returns the time the interval stands for at now: now minus the
-// interval in UTC, truncated to the second. It is computed the same way as a TTL
-// expire time, with MySQL month-end semantics.
+// interval in UTC, truncated to the second, with the MySQL month-end semantics
+// of DATE_SUB.
 func (i storageClassInterval) lessThanTime(now time.Time) (time.Time, error) {
 	outOfRange := func() error {
 		return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'less_than' interval is out of range")
 	}
-	// The date arithmetic multiplies WEEK by 7 and QUARTER by 3 without an
-	// overflow check.
-	if (i.unit == ast.TimeUnitWeek && i.count > math.MaxInt64/7) ||
-		(i.unit == ast.TimeUnitQuarter && i.count > math.MaxInt64/3) {
-		return time.Time{}, outOfRange()
+	var years, months, days int64
+	switch i.unit {
+	case ast.TimeUnitYear:
+		years = i.count
+	case ast.TimeUnitQuarter:
+		if i.count > math.MaxInt64/3 {
+			return time.Time{}, outOfRange()
+		}
+		months = i.count * 3
+	case ast.TimeUnitMonth:
+		months = i.count
+	case ast.TimeUnitWeek:
+		if i.count > math.MaxInt64/7 {
+			return time.Time{}, outOfRange()
+		}
+		days = i.count * 7
+	default:
+		days = i.count
 	}
-	now = now.UTC()
-	lessThanTime, err := cache.EvalExpireTime(now, strconv.FormatInt(i.count, 10), i.unit)
-	// EvalExpireTime goes through a time.Duration, which saturates for
-	// intervals longer than about 292 years.
+	now = now.UTC().Truncate(time.Second)
+	lessThanTime, err := types.AddDate(-years, -months, -days, now)
+	// Keep intervals within what a time.Duration measures, about 292 years.
 	if err != nil || lessThanTime.Year() < 1 || now.Sub(lessThanTime) == math.MaxInt64 {
 		return time.Time{}, outOfRange()
 	}
@@ -168,16 +179,22 @@ func getStorageClassIntervalKeyKind(tbInfo *model.TableInfo) (storageClassInterv
 }
 
 // checkStorageClassRulesForNewPartitionKey checks the storage class rules of a
-// table as new rules when ALTER TABLE ... PARTITION BY gives it a new partition
-// key, which can give the rules a new meaning. It skips a key that does not
+// table as new rules, including the interval capability gate, when ALTER TABLE
+// ... PARTITION BY gives it a new partition key, which can give the rules a new
+// meaning. It skips a key that does not
 // change and a move between string keys, where a value starting with INTERVAL
 // stays the boundary literal an older version stored.
-func checkStorageClassRulesForNewPartitionKey(oldTbInfo, newTbInfo *model.TableInfo) error {
+func checkStorageClassRulesForNewPartitionKey(ctx context.Context, oldTbInfo, newTbInfo *model.TableInfo) error {
 	if !storageClassPartitionKeyChanged(oldTbInfo.Partition, newTbInfo.Partition) ||
 		(isStorageClassStringRangeKey(oldTbInfo) && isStorageClassStringRangeKey(newTbInfo)) {
 		return nil
 	}
-	return checkStorageClassLessThanPartitionKey(newTbInfo.EngineAttribute, newTbInfo)
+	if err := checkStorageClassLessThanPartitionKey(newTbInfo.EngineAttribute, newTbInfo); err != nil {
+		return err
+	}
+	// The new key can turn a stored value into an active interval, so it is
+	// gated like a new interval rule.
+	return checkStorageClassIntervalCompatibility(ctx, newTbInfo.EngineAttribute)
 }
 
 func storageClassPartitionKeyChanged(oldPI, newPI *model.PartitionInfo) bool {

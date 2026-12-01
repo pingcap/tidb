@@ -45,10 +45,15 @@ const (
 // re-evaluating the interval selectors of a table would make.
 type storageClassIntervalChanges struct {
 	hasInterval bool
-	// toIA are partitions converted from STANDARD to IA. Other changes are not
-	// recorded: recalculation only moves partitions to IA, and the job rejects
-	// any other change when it runs.
-	toIA []string
+	// toIA are the partitions that move from STANDARD to IA, with the rules that
+	// match them. Other changes are not recorded: recalculation only moves
+	// partitions to IA and leaves every other partition as it is.
+	toIA []storageClassIntervalMove
+}
+
+type storageClassIntervalMove struct {
+	partition int // index in tblInfo.Partition.Definitions
+	def       *model.StorageClassDef
 }
 
 func evalStorageClassIntervalChanges(tblInfo *model.TableInfo, now time.Time) (storageClassIntervalChanges, error) {
@@ -89,32 +94,22 @@ func evalStorageClassIntervalChanges(tblInfo *model.TableInfo, now time.Time) (s
 		oldTier := normalizedStorageClassTransitionTarget(part.StorageClassTier)
 		newTier = normalizedStorageClassTransitionTarget(newTier)
 		if oldTier == model.StorageClassTierStandard && newTier == model.StorageClassTierIA {
-			changes.toIA = append(changes.toIA, part.Name.O)
+			changes.toIA = append(changes.toIA, storageClassIntervalMove{partition: i, def: def})
 		}
 	}
 	return changes, nil
 }
 
-// shouldApplyStorageClassIntervalRecalculation reports whether an interval
-// recalculation job should apply, and logs why not: at least one partition
-// changes, and every change is from STANDARD to IA. Anything else means the
-// rule changed or the clock moved backwards, and the job does nothing.
-func shouldApplyStorageClassIntervalRecalculation(tblInfo *model.TableInfo, old, current map[int64]physicalStorageClass) bool {
-	logger := logutil.DDLLogger().With(zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O))
-	changed := changedStorageClassPhysicalIDs(old, current)
-	if len(changed) == 0 {
-		logger.Info("storage class interval recalculation skipped, no partition changes")
-		return false
+// applyStorageClassIntervalChanges moves the partitions in changes to IA and
+// returns their names.
+func applyStorageClassIntervalChanges(tblInfo *model.TableInfo, changes storageClassIntervalChanges) []string {
+	names := make([]string, 0, len(changes.toIA))
+	for _, move := range changes.toIA {
+		part := &tblInfo.Partition.Definitions[move.partition]
+		setStorageClassTierForPartition(tblInfo, part, move.def.Tier, move.def.Transitions)
+		names = append(names, part.Name.O)
 	}
-	for physicalID := range changed {
-		if normalizedStorageClassTransitionTarget(old[physicalID].tier) != model.StorageClassTierStandard ||
-			normalizedStorageClassTransitionTarget(current[physicalID].tier) != model.StorageClassTierIA {
-			logger.Warn("storage class interval recalculation skipped, partitions would leave IA",
-				zap.Int64("physicalID", physicalID))
-			return false
-		}
-	}
-	return true
+	return names
 }
 
 // storageClassIntervalRecalculator periodically re-evaluates interval
@@ -145,16 +140,38 @@ func (r *storageClassIntervalRecalculator) forgetPendingJobs() {
 	}
 }
 
-// forgetFinishedJobs drops the pending jobs that have finished.
+// forgetFinishedJobs drops the pending jobs that have finished. The done
+// channel is only a fast path: a job can finish without closing it, for
+// example when the commit that moves it to history returns an error, so a job
+// whose channel is open is looked up in the DDL history, as DoDDLJobWrapper
+// does when it waits for a job.
 func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
 	for tableID, job := range r.pendingJobs {
 		select {
 		case <-job.done:
-			r.executor.delJobDoneCh(job.jobID)
-			delete(r.pendingJobs, tableID)
 		default:
+			finished, err := r.isJobInHistory(job.jobID)
+			if err != nil {
+				logutil.DDLLogger().Warn("storage class interval recalculation cannot check a pending job",
+					zap.Int64("jobID", job.jobID), zap.Error(err))
+			}
+			if !finished {
+				continue
+			}
 		}
+		r.executor.delJobDoneCh(job.jobID)
+		delete(r.pendingJobs, tableID)
 	}
+}
+
+func (r *storageClassIntervalRecalculator) isJobInHistory(jobID int64) (bool, error) {
+	se, err := r.executor.sessPool.Get()
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	defer r.executor.sessPool.Put(se)
+	job, err := GetHistoryJobByID(se, jobID)
+	return job != nil, errors.Trace(err)
 }
 
 func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
@@ -170,7 +187,9 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 		}
 		period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
 		failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
-		if period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
+		// Until the system variable cache is loaded, the period is its default
+		// rather than the value saved for the cluster, which can be zero.
+		if vardef.SysVarCacheLoaded.Load() && period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
 			config.GetGlobalConfig().EnableStorageClass {
 			lastRound = time.Now()
 			r.runRound(ctx)
@@ -252,7 +271,7 @@ func (r *storageClassIntervalRecalculator) recalcTable(
 		return false, nil
 	}
 	failpoint.InjectCall("beforeStorageClassIntervalRecalcSubmit", tblInfo.ID)
-	if err := r.submit(ctx, dbInfo, tblInfo, changes.toIA); err != nil {
+	if err := r.submit(ctx, dbInfo, tblInfo, len(changes.toIA)); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -265,12 +284,11 @@ func (r *storageClassIntervalRecalculator) submit(
 	ctx context.Context,
 	dbInfo *model.DBInfo,
 	tblInfo *model.TableInfo,
-	toIA []string,
+	toIA int,
 ) error {
 	// The job carries the EngineAttribute it read, and does nothing unless the
-	// table still has it and re-evaluation only converts partitions from
-	// STANDARD to IA. It has its own type and no Query: an older owner cancels a
-	// job type it does not know instead of running it as a user ALTER, and BR
+	// table still has it. It has its own type and no Query: an older owner cancels
+	// a job type it does not know instead of running it as a user ALTER, and BR
 	// incremental restore does not replay it.
 	job := &model.Job{
 		Version:    model.GetJobVerInUse(),
@@ -286,31 +304,53 @@ func (r *storageClassIntervalRecalculator) submit(
 	// The job is not checked against READ ONLY databases: like
 	// ActionUpdateTiFlashReplicaStatus, it updates system-managed placement
 	// metadata, not user data.
-	jobW := NewJobWrapperWithArgs(job, args, false)
-	// Buffered, so the submit loop never blocks if this owner retires before
-	// reading the result.
+	jobID, done, err := r.executor.submitJobWithoutWaiting(ctx, NewJobWrapperWithArgs(job, args, false))
+	if err != nil {
+		return err
+	}
+	failpoint.InjectCall("afterStorageClassIntervalRecalcSubmit", &done)
+	if r.pendingJobs == nil {
+		r.pendingJobs = make(map[int64]storageClassIntervalPendingJob)
+	}
+	r.pendingJobs[tblInfo.ID] = storageClassIntervalPendingJob{jobID: jobID, done: done}
+	logutil.DDLLogger().Info("storage class interval recalculation submitted",
+		zap.Int64("jobID", jobID), zap.Int64("tableID", tblInfo.ID),
+		zap.String("table", fmt.Sprintf("%s.%s", dbInfo.Name.O, tblInfo.Name.O)), zap.Int("toIA", toIA))
+	return nil
+}
+
+// submitJobWithoutWaiting writes a job to the DDL job table and returns its ID
+// and done channel without waiting for it to run. The caller owns the done
+// channel and removes it with delJobDoneCh. If ctx ends after the job was
+// handed to the submitter, a goroutine waits for the late acknowledgement and
+// removes the done channel, so a retiring owner does not leave it behind.
+func (e *executor) submitJobWithoutWaiting(ctx context.Context, jobW *JobWrapper) (jobID int64, done chan struct{}, err error) {
+	// Buffered, so the submitter never blocks on a caller that left.
 	jobW.ResultCh[0] = make(chan jobSubmitResult, 1)
 	select {
-	case r.executor.limitJobCh <- jobW:
+	case e.limitJobCh <- jobW:
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, nil, ctx.Err()
 	}
 	select {
 	case result := <-jobW.ResultCh[0]:
-		done, ok := r.executor.getJobDoneCh(result.jobID)
-		if result.err != nil || !ok {
-			r.executor.delJobDoneCh(result.jobID)
-			return errors.Trace(result.err)
+		if result.err != nil {
+			e.delJobDoneCh(result.jobID)
+			return 0, nil, errors.Trace(result.err)
 		}
-		if r.pendingJobs == nil {
-			r.pendingJobs = make(map[int64]storageClassIntervalPendingJob)
+		done, ok := e.getJobDoneCh(result.jobID)
+		if !ok {
+			return 0, nil, errors.Errorf("done channel of DDL job %d is not registered", result.jobID)
 		}
-		r.pendingJobs[tblInfo.ID] = storageClassIntervalPendingJob{jobID: result.jobID, done: done}
-		logutil.DDLLogger().Info("storage class interval recalculation submitted",
-			zap.Int64("jobID", result.jobID), zap.Int64("tableID", tblInfo.ID),
-			zap.String("table", fmt.Sprintf("%s.%s", dbInfo.Name.O, tblInfo.Name.O)), zap.Strings("toIA", toIA))
-		return nil
+		return result.jobID, done, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		go func() {
+			select {
+			case result := <-jobW.ResultCh[0]:
+				e.delJobDoneCh(result.jobID)
+			case <-e.ctx.Done():
+			}
+		}()
+		return 0, nil, ctx.Err()
 	}
 }

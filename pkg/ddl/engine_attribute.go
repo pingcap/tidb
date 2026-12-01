@@ -163,23 +163,34 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 	}
 	oldState := snapshotPhysicalStorageClasses(tblInfo)
 
-	newTblInfo := tblInfo
 	if intervalRecalculation {
-		// Evaluate on a copy so the checked result is exactly what is applied.
-		newTblInfo = tblInfo.Clone()
+		// Move only the partitions that newly cross their less_than time from
+		// STANDARD to IA, evaluated on the current metadata with the owner's
+		// time. Other partitions keep their tiers, so one the rules would move
+		// out of IA, for example after the clock moved back, neither moves nor
+		// blocks the others.
+		changes, err := evalStorageClassIntervalChanges(tblInfo, storageClassIntervalNow())
+		if err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		if len(changes.toIA) == 0 {
+			logutil.BgLogger().Info("storage class interval recalculation skipped, no partition changes",
+				zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O))
+			job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+			return ver, nil
+		}
+		logutil.BgLogger().Info("storage class interval recalculation moves partitions to IA",
+			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O),
+			zap.Strings("partitions", applyStorageClassIntervalChanges(tblInfo, changes)))
+	} else {
+		// Keep the original string for SHOW CREATE TABLE.
+		tblInfo.EngineAttribute = args.EngineAttribute
+		if err := onAlterTableStorageClassSettings(attr.StorageClass, tblInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
 	}
-	// Keep the original string for SHOW CREATE TABLE.
-	newTblInfo.EngineAttribute = args.EngineAttribute
-
-	if err := onAlterTableStorageClassSettings(attr.StorageClass, newTblInfo); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-	if intervalRecalculation && !shouldApplyStorageClassIntervalRecalculation(newTblInfo, oldState, snapshotPhysicalStorageClasses(newTblInfo)) {
-		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
-		return ver, nil
-	}
-	tblInfo = newTblInfo
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
 		return ver, errors.Trace(err)

@@ -3032,7 +3032,7 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	if err = rewritePartitionQueryString(ctx, spec.Partition, newMeta); err != nil {
 		return errors.Trace(err)
 	}
-	if err = checkStorageClassRulesForNewPartitionKey(t.Meta(), newMeta); err != nil {
+	if err = checkStorageClassRulesForNewPartitionKey(e.ctx, t.Meta(), newMeta); err != nil {
 		return err
 	}
 

@@ -3368,7 +3368,7 @@ func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver 
 		if job.Type == model.ActionAlterTablePartitioning {
 			newTblInfo := tblInfo.Clone()
 			newTblInfo.Partition = partInfo
-			if err = checkStorageClassRulesForNewPartitionKey(tblInfo, newTblInfo); err != nil {
+			if err = checkStorageClassRulesForNewPartitionKey(jobCtx.ctx, tblInfo, newTblInfo); err != nil {
 				job.State = model.JobStateCancelled
 				return ver, err
 			}

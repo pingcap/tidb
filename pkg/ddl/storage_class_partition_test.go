@@ -15,6 +15,7 @@
 package ddl
 
 import (
+	"context"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
@@ -378,10 +379,10 @@ partition p0 values less than ('A'), partition p1 values less than ('Z'))`)
 	resplit := buildStorageClassTableInfo(t, ctx, `create table t (id int) partition by range (id) (
 partition p0 values less than (100), partition p1 values less than (200))`)
 	resplit.EngineAttribute = `{"storage_class": [{"tier": "STANDARD", "less_than": "MAXVALUE"}, {"tier": "IA", "less_than": "abc"}]}`
-	require.NoError(t, checkStorageClassRulesForNewPartitionKey(oneRange, resplit))
+	require.NoError(t, checkStorageClassRulesForNewPartitionKey(context.Background(), oneRange, resplit))
 	plain := resplit.Clone()
 	plain.Partition = nil
-	require.ErrorContains(t, checkStorageClassRulesForNewPartitionKey(plain, resplit), "invalid 'less_than' value")
+	require.ErrorContains(t, checkStorageClassRulesForNewPartitionKey(context.Background(), plain, resplit), "invalid 'less_than' value")
 	// A valid interval stored on a string key is a string boundary too.
 	interval := "INTERVAL 3 YEAR"
 	require.Equal(t, map[string]string{"p0": ia, "p1": std}, tiers(stringTable, &model.StorageClassDef{Tier: ia, LessThan: &interval}))

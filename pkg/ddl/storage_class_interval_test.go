@@ -15,6 +15,7 @@
 package ddl
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/stretchr/testify/require"
 )
 
@@ -309,25 +311,26 @@ partition p3 values less than ('2026-03-01'))`)
 
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
-	require.Equal(t, []string{"p2"}, changes.toIA)
+	require.Equal(t, []string{"p2"}, applyStorageClassIntervalChanges(tbInfo.Clone(), changes))
 
 	// The clock moved backwards: p1 would leave IA, which is not a change to IA.
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
 	require.Empty(t, changes.toIA)
 
-	tbInfo.ID = 100
-	for i := range tbInfo.Partition.Definitions {
-		tbInfo.Partition.Definitions[i].ID = int64(101 + i)
+	// A partition the rules would move out of IA, here a recent one left in IA,
+	// neither moves nor blocks the partitions that cross.
+	stale := tbInfo.Clone()
+	stale.Partition.Definitions[2].StorageClassTier = model.StorageClassTierIA
+	changes, err = evalStorageClassIntervalChanges(stale, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	require.NoError(t, err)
+	require.Equal(t, []string{"p2"}, applyStorageClassIntervalChanges(stale, changes))
+	tiers := make([]string, 0, len(stale.Partition.Definitions))
+	for _, def := range stale.Partition.Definitions {
+		tiers = append(tiers, def.StorageClassTier)
 	}
-	old := snapshotPhysicalStorageClasses(tbInfo)
-	toIA := tbInfo.Clone()
-	toIA.Partition.Definitions[1].StorageClassTier = model.StorageClassTierIA
-	require.True(t, shouldApplyStorageClassIntervalRecalculation(tbInfo, old, snapshotPhysicalStorageClasses(toIA)))
-	require.False(t, shouldApplyStorageClassIntervalRecalculation(tbInfo, old, old))
-	toStandard := toIA.Clone()
-	toStandard.Partition.Definitions[0].StorageClassTier = model.StorageClassTierStandard
-	require.False(t, shouldApplyStorageClassIntervalRecalculation(tbInfo, old, snapshotPhysicalStorageClasses(toStandard)))
+	ia := model.StorageClassTierIA
+	require.Equal(t, []string{ia, ia, ia}, tiers)
 
 	tbInfo.EngineAttribute = `{"storage_class":{"tier":"IA","names_in":["p1"]}}`
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Now())
@@ -387,4 +390,30 @@ func FuzzStorageClassIntervalLessThanTime(f *testing.F) {
 		require.NoError(t, err)
 		require.Equal(t, columnsMatched, toDaysMatched, "now %s, interval %+v, boundary %s", now, interval, boundary)
 	})
+}
+
+// A caller that leaves after its job was handed to the submitter does not leave
+// the job's done channel behind.
+func TestSubmitJobWithoutWaitingCleansUpLateAcknowledgement(t *testing.T) {
+	doneChMap := generic.NewSyncMap[int64, chan struct{}](8)
+	executorCtx, cancelExecutor := context.WithCancel(context.Background())
+	defer cancelExecutor()
+	e := &executor{ctx: executorCtx, limitJobCh: make(chan *JobWrapper, 1), ddlJobDoneChMap: &doneChMap}
+	ctx, cancel := context.WithCancel(context.Background())
+	job := &model.Job{Version: model.GetJobVerInUse(), Type: model.ActionRecalculateStorageClassInterval}
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := e.submitJobWithoutWaiting(ctx, NewJobWrapperWithArgs(job, &model.ModifyTableEngineAttributeArgs{}, false))
+		errCh <- err
+	}()
+	jobW := <-e.limitJobCh
+	cancel()
+	require.ErrorIs(t, <-errCh, context.Canceled)
+	// The submitter writes the job and registers its done channel afterwards.
+	doneChMap.Store(1, make(chan struct{}))
+	jobW.ResultCh[0] <- jobSubmitResult{jobID: 1}
+	require.Eventually(t, func() bool {
+		_, ok := doneChMap.Load(1)
+		return !ok
+	}, 10*time.Second, time.Millisecond)
 }
