@@ -304,6 +304,7 @@ func (e *BaseTaskExecutor) Run() {
 			return
 		}
 		if !skipBackoff {
+			failpoint.InjectCall("beforeRunBackoff")
 			select {
 			case <-e.ctx.Done():
 				return

@@ -95,21 +95,20 @@ func (c *resourceCtrlCaseContext) init(subtaskCntMap map[int64]map[proto.Step]in
 	})
 }
 
-// tasks are created in order, so they have increasing IDs starting from 1.
-func (c *resourceCtrlCaseContext) runTaskAsync(prefix string, slotsArr []int) {
-	c.runTaskAsyncWithParams(prefix, slotsArr, make([]proto.ExtraParams, len(slotsArr)))
+func (c *resourceCtrlCaseContext) submitTask(taskKey string, slots, maxNodeCnt int, extraParams proto.ExtraParams) {
+	scope := handle.GetTargetScope()
+	_, err := handle.SubmitTaskWithExtraParams(c.Ctx, taskKey, proto.TaskTypeExample, c.Store.GetKeyspace(), slots, scope, maxNodeCnt, extraParams, nil)
+	require.NoError(c.T, err)
+	c.taskWG.RunWithLog(func() {
+		task := testutil.WaitTaskDoneOrPaused(c.Ctx, c.T, taskKey)
+		require.Equal(c.T, proto.TaskStateSucceed, task.State)
+	})
 }
 
-func (c *resourceCtrlCaseContext) runTaskAsyncWithParams(prefix string, slotsArr []int, paramsArr []proto.ExtraParams) {
-	scope := handle.GetTargetScope()
+// tasks are created in order, so they have increasing IDs starting from 1.
+func (c *resourceCtrlCaseContext) runTaskAsync(prefix string, slotsArr []int) {
 	for i, slots := range slotsArr {
-		taskKey := fmt.Sprintf("%s-%d", prefix, i)
-		_, err := handle.SubmitTaskWithExtraParams(c.Ctx, taskKey, proto.TaskTypeExample, c.Store.GetKeyspace(), slots, scope, 0, paramsArr[i], nil)
-		require.NoError(c.T, err)
-		c.taskWG.RunWithLog(func() {
-			task := testutil.WaitTaskDoneOrPaused(c.Ctx, c.T, taskKey)
-			require.Equal(c.T, proto.TaskStateSucceed, task.State)
-		})
+		c.submitTask(fmt.Sprintf("%s-%d", prefix, i), slots, 0, proto.ExtraParams{})
 	}
 }
 
@@ -357,18 +356,17 @@ func TestResourceControl(t *testing.T) {
 				})
 			}
 		})
-		c.runTaskAsyncWithParams("np", []int{16, 16}, []proto.ExtraParams{
-			{},
-			{NonPreemptible: true},
-		})
+		// Start Task 1 first so it occupies one node in StepOne before Task 2 (maxNodeCnt=1)
+		// places both of its subtasks onto the other node and stays pinned there across
+		// Task 1's StepOne -> StepTwo transition.
+		c.submitTask("np-1", 16, 0, proto.ExtraParams{})
 		c.waitSubtaskCntByTask(1, 1)
+		c.submitTask("np-2", 16, 1, proto.ExtraParams{NonPreemptible: true})
 		c.waitSubtaskCntByTask(2, 1)
-		// Ensure both subtasks of Task 2 are consolidated onto the non-Task-1 node
-		// before Task 1 releases its StepOne node during step transition.
 		require.Eventually(t, func() bool {
 			sts, err := c.TaskMgr.GetActiveSubtasks(c.Ctx, 2)
 			return err == nil && len(sts) == 2 && sts[0].ExecID == sts[1].ExecID
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second, 50*time.Millisecond)
 		step1Subtasks := c.getAllSubtasks()
 
 		// Advance Task 1 to StepTwo: 1 subtask starts on its free node, while the 2nd

@@ -443,6 +443,7 @@ func TestBalanceOneTask(t *testing.T) {
 		manager.balancer.balance(ctx, manager)
 		require.Equal(t, "tidb2", pending.ExecID)
 		require.Equal(t, map[string]int{"tidb1": 0, "tidb2": 16}, manager.balancer.currUsedSlots)
+		require.True(t, ctrl.Satisfied())
 	})
 
 	t.Run("scheduler err or no instance", func(t *testing.T) {

@@ -630,7 +630,7 @@ func TestSlotManagerInManager(t *testing.T) {
 	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task1}})
 	require.Eventually(t, func() bool {
 		return ctrl.Satisfied()
-	}, 2*time.Second, 300*time.Millisecond)
+	}, 2*time.Second, 10*time.Millisecond)
 	mockInternalExecutors[task1.ID].EXPECT().Drain()
 	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task3}, {TaskBase: task2}})
 	require.True(t, ctrl.Satisfied())
@@ -662,7 +662,7 @@ func TestSlotManagerInManager(t *testing.T) {
 	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task1}, {TaskBase: task2}})
 	require.Eventually(t, func() bool {
 		return ctrl.Satisfied()
-	}, 2*time.Second, 300*time.Millisecond)
+	}, 2*time.Second, 10*time.Millisecond)
 	require.Equal(t, 0, m.slotManager.availableSlots())
 
 	// First pass drains only non-preemptible task2; preemptible task1 is not canceled yet.
@@ -675,8 +675,10 @@ func TestSlotManagerInManager(t *testing.T) {
 	mockInternalExecutors[task2.ID].EXPECT().Close()
 	ch2 <- nil
 	require.Eventually(t, func() bool {
-		return m.slotManager.availableSlots() == 5 && !m.isExecutorStarted(task2.ID)
-	}, 2*time.Second, 50*time.Millisecond)
+		m.slotManager.RLock()
+		defer m.slotManager.RUnlock()
+		return m.slotManager.availableSlots() == 5 && len(m.slotManager.executorTasks) == 1 && !m.isExecutorStarted(task2.ID)
+	}, 2*time.Second, 10*time.Millisecond)
 	mockInternalExecutors[task1.ID].EXPECT().Cancel()
 	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task3}, {TaskBase: task2}})
 	require.True(t, ctrl.Satisfied())

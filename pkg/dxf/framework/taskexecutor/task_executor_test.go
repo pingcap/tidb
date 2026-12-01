@@ -16,6 +16,7 @@ package taskexecutor
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -82,6 +84,14 @@ func setDetectParamModifyInterval(t *testing.T, newInterval time.Duration) {
 		DetectParamModifyInterval = bak
 	})
 	DetectParamModifyInterval = newInterval
+}
+
+func disableCheckBalanceSubtask(t *testing.T) {
+	bak := checkBalanceSubtaskInterval
+	t.Cleanup(func() {
+		checkBalanceSubtaskInterval = bak
+	})
+	checkBalanceSubtaskInterval = time.Hour
 }
 
 // StepExecWrap wraps mock step executor and StepExecFrameworkInfo, so we can
@@ -621,6 +631,7 @@ func TestTaskExecutorRun(t *testing.T) {
 
 	t.Run("drain finishes current subtask and exits before next pending subtask", func(t *testing.T) {
 		e := newTaskExecutorRunEnv(t)
+		disableCheckBalanceSubtask(t)
 		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
 		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
 			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
@@ -642,6 +653,23 @@ func TestTaskExecutorRun(t *testing.T) {
 		require.True(t, e.ctrl.Satisfied())
 	})
 
+	t.Run("drain before runSubtask skips starting pending subtask", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).DoAndReturn(func(context.Context) error {
+			e.taskExecutor.Drain()
+			return nil
+		})
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
 	t.Run("drain after retryable error demotes running subtask back to pending", func(t *testing.T) {
 		origRetry := scheduler.RetrySQLInterval
 		scheduler.RetrySQLInterval = time.Millisecond
@@ -649,6 +677,9 @@ func TestTaskExecutorRun(t *testing.T) {
 			scheduler.RetrySQLInterval = origRetry
 		})
 		e := newTaskExecutorRunEnv(t)
+		disableCheckBalanceSubtask(t)
+		nonIdempotentRunning := &proto.Subtask{SubtaskBase: proto.SubtaskBase{
+			ID: 3, Type: e.task1.Type, Step: proto.StepOne, State: proto.SubtaskStateRunning, ExecID: "id"}}
 		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
 		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
 			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
@@ -661,18 +692,21 @@ func TestTaskExecutorRun(t *testing.T) {
 			return retryErr
 		})
 		e.taskExecExt.EXPECT().IsRetryableError(retryErr).Return(true)
-		// Transient failure on the first reset attempt is retried before releasing slots.
+		// Transient failure on the first reset attempt is retried before releasing slots,
+		// and non-idempotent running subtasks are left untouched.
 		gomock.InOrder(
 			e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
 				gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
-				Return([]*proto.Subtask{e.runningSubtask2}, nil),
+				Return([]*proto.Subtask{e.runningSubtask2, nonIdempotentRunning}, nil),
 			e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true),
+			e.taskExecExt.EXPECT().IsIdempotent(nonIdempotentRunning).Return(false),
 			e.taskTable.EXPECT().RunningSubtasksBack2Pending(
 				gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(errors.New("transient sql err")),
 			e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
 				gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
-				Return([]*proto.Subtask{e.runningSubtask2}, nil),
+				Return([]*proto.Subtask{e.runningSubtask2, nonIdempotentRunning}, nil),
 			e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true),
+			e.taskExecExt.EXPECT().IsIdempotent(nonIdempotentRunning).Return(false),
 			e.taskTable.EXPECT().RunningSubtasksBack2Pending(
 				gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(nil),
 		)
@@ -683,10 +717,18 @@ func TestTaskExecutorRun(t *testing.T) {
 
 	t.Run("drain wakes up idle backoff immediately", func(t *testing.T) {
 		e := newTaskExecutorRunEnv(t)
+		defer e.taskExecutor.Cancel()
 		origCheck, origMax := SubtaskCheckInterval, MaxSubtaskCheckInterval
 		SubtaskCheckInterval, MaxSubtaskCheckInterval = 10*time.Second, 10*time.Second
 		t.Cleanup(func() {
 			SubtaskCheckInterval, MaxSubtaskCheckInterval = origCheck, origMax
+		})
+		enteredBackoff := make(chan struct{})
+		var once sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeRunBackoff", func() {
+			once.Do(func() {
+				close(enteredBackoff)
+			})
 		})
 		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
 			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
@@ -695,12 +737,15 @@ func TestTaskExecutorRun(t *testing.T) {
 			e.taskExecutor.Run()
 			close(done)
 		}()
-		// Let Run enter the 10s checkInterval select, then verify Drain wakes it up.
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-enteredBackoff:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Run to reach idle backoff")
+		}
 		e.taskExecutor.Drain()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("Drain did not wake up idle backoff")
 		}
 		require.True(t, e.ctrl.Satisfied())
