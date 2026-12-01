@@ -814,6 +814,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   are not ported. Roll-forward cases also check the history job's error
   count (not in Go) so Fail4/Fail5 are observable; all ten sites are
   mutation-checked.
+- [x] R5-35 (2026-12-01) `pkg/ddl`: `reorgPartitionAfterDataCopy` (at the
+  start of the index phase, which follows the row copy) with Go
+  `doPartitionReorgWork`'s recover: a panicking partition reorganization
+  fails as `ErrCancelledDDLJob` "reorganize partition for table `t` panic"
+  and rolls back (Rust had no recovery there). Go `TestReorgPartitionRollback`
+  ported (SHOW CREATE TABLE in the server's `int` form; no leftover-key
+  check). Mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

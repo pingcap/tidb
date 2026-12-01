@@ -1224,9 +1224,6 @@ fn do_partition_reorg_work(
     }
 }
 
-/// Go `rollbackReorganizePartitionWithErr` (`convertReorgPartitionJob2RollbackJob`):
-/// the job turns to roll back, the adding partitions to be dropped by
-/// `rollbackLikeDropPartition`.
 /// Go's `reorgPartFail*` failpoints: "Failures will retry, then do
 /// rollback" -- the error counts half the error limit.
 fn reorg_part_fail(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, path: &str) -> Option<DdlPlanError> {
@@ -1238,6 +1235,9 @@ fn reorg_part_fail(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, 
     Some(DdlPlanError::plain_refusal(format!("Injected error by {name}")))
 }
 
+/// Go `rollbackReorganizePartitionWithErr` (`convertReorgPartitionJob2RollbackJob`):
+/// the job turns to roll back, the adding partitions to be dropped by
+/// `rollbackLikeDropPartition`.
 fn rollback_reorganize_partition_with_err(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,

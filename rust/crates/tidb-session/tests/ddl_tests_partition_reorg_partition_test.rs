@@ -276,3 +276,47 @@ fn test_partition_by_non_partitioned_table() {
         &[],
     );
 }
+
+/// Go `TestReorgPartitionRollback`: a schema-version failure and a panic
+/// after the rows are copied (`reorgPartitionAfterDataCopy`, recovered as
+/// `ErrCancelledDDLJob`) both roll the reorganization back. Narrowed: Go
+/// also checks no new table keys are left (`noNewTablesAfter`).
+#[test]
+fn test_reorg_partition_rollback() {
+    let mut tk = TestKit::new();
+    let schema_name = "ReorgPartRollback";
+    tk.must_exec(&format!("create database {schema_name}"));
+    tk.must_exec(&format!("use {schema_name}"));
+    tk.must_exec(
+        "create table t (a int unsigned PRIMARY KEY, b varchar(255), c int, key (b), key (c,b)) \
+         partition by range (a) \
+         (partition p0 values less than (10), \
+          partition p1 values less than (20), \
+          partition pMax values less than (MAXVALUE))",
+    );
+    tk.must_exec(r#"insert into t values (1,"1",1), (12,"12",21),(23,"23",32),(34,"34",43),(45,"45",54),(56,"56",65)"#);
+    {
+        let _version = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "return(1)");
+        tk.must_exec_to_err("alter table t reorganize partition p1 into (partition p1a values less than (15), partition p1b values less than (20))");
+        tk.must_exec("admin check table t");
+    }
+    let _copy = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/reorgPartitionAfterDataCopy", "return(true)");
+    tk.must_exec_to_err("alter table t reorganize partition p1 into (partition p1a values less than (15), partition p1b values less than (20))");
+    tk.must_exec("admin check table t");
+    // Go's testkit prints `int(10)` / `int(11)`; a server (and this
+    // port) applies `deprecate-integer-display-length` and prints `int`.
+    tk.must_query("show create table t").check([concat!(
+        "t CREATE TABLE `t` (\n",
+        "  `a` int unsigned NOT NULL,\n",
+        "  `b` varchar(255) DEFAULT NULL,\n",
+        "  `c` int DEFAULT NULL,\n",
+        "  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */,\n",
+        "  KEY `b` (`b`),\n",
+        "  KEY `c` (`c`,`b`)\n",
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\n",
+        "PARTITION BY RANGE (`a`)\n",
+        "(PARTITION `p0` VALUES LESS THAN (10),\n",
+        " PARTITION `p1` VALUES LESS THAN (20),\n",
+        " PARTITION `pMax` VALUES LESS THAN (MAXVALUE))"
+    )]);
+}

@@ -741,19 +741,40 @@ where
     let (backfiller, handle, row_count) = (backfiller.shared(), handle.clone(), reorg.row_count);
     reorg_slot.run(step_cancelled_arc, row_count, warnings, move |total, warnings| {
         let check_owner = || backfiller.check_owner();
-        run_local_reorg(
-            &opener,
-            timeout,
-            backfiller.as_ref(),
-            &sess_pool,
-            &reorg,
-            &handle,
-            ingest_job,
-            &check_owner,
-            &step_cancelled,
-            &total,
-            &warnings,
-        )
+        let reorg_fn = || {
+            // Go `reorgPartitionDataAndIndex`: after the rows are copied,
+            // before the indexes are built.
+            if reorg.partition_phase == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::AddingIndexes)
+                && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartitionAfterDataCopy").is_some_and(|val| val.bool())
+            {
+                panic!("panic test in reorgPartitionAfterDataCopy");
+            }
+            run_local_reorg(
+                &opener,
+                timeout,
+                backfiller.as_ref(),
+                &sess_pool,
+                &reorg,
+                &handle,
+                ingest_job,
+                &check_owner,
+                &step_cancelled,
+                &total,
+                &warnings,
+            )
+        };
+        if reorg.partition_phase.is_none() {
+            return reorg_fn();
+        }
+        // Go `doPartitionReorgWork`'s `reorgFn` recovers a panic as
+        // `ErrCancelledDDLJob`, which rolls the job back.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(reorg_fn)).unwrap_or_else(|_| {
+            let error = tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(format!(
+                "reorganize partition for table `{}` panic",
+                reorg.table.name.original()
+            )));
+            Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)))
+        })
     })
 }
 
