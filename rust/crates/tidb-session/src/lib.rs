@@ -975,6 +975,8 @@ pub struct Session {
     /// Go `StmtCtx.ReadFromTableCache` of the statement now running, which
     /// `FinishExecuteStmt` counts.
     read_from_table_cache: Arc<std::sync::atomic::AtomicBool>,
+    /// Go `ExecStmt.PointGet`: the statement took the short point-get path.
+    short_point_get: Arc<std::sync::atomic::AtomicBool>,
     /// Go `doCommit`'s `CommitDetailCtxKey` value for the running
     /// statement, merged into its exec details when it finishes.
     statement_commit_details: tikv_client::util::SharedCommitDetails,
@@ -1254,6 +1256,7 @@ impl Session {
             client_local_file_reader: None,
             planned_apply: Arc::default(),
             read_from_table_cache: Arc::default(),
+            short_point_get: Arc::default(),
             statement_commit_details: Arc::default(),
             txn_fair_locking: (false, false),
             telemetry_info: Arc::default(),

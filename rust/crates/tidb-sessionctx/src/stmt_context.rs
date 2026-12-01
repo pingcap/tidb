@@ -601,6 +601,8 @@ pub struct StmtContextSessionState {
     pub planned_apply: Arc<AtomicBool>,
     /// The session's cell for Go `StmtCtx.ReadFromTableCache`.
     pub read_from_table_cache: Arc<AtomicBool>,
+    /// The session's cell for Go `ExecStmt.PointGet`'s short path.
+    pub short_point_get: Arc<AtomicBool>,
     /// The session's cell for Go `ExecStmt.Ti`.
     pub telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// Current catalog sequence snapshot; `None` reaches no sequence.
@@ -690,6 +692,7 @@ impl Default for StmtContextSessionState {
             row_id_shards: Arc::default(),
             planned_apply: Arc::default(),
             read_from_table_cache: Arc::default(),
+            short_point_get: Arc::default(),
             telemetry_info: Arc::default(),
             sequences: None,
             sequence_state: Arc::default(),
@@ -1280,6 +1283,8 @@ pub struct StmtContextData {
     /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
     /// by a cached table's in-memory copy.
     read_from_table_cache: Arc<AtomicBool>,
+    /// Go `ExecStmt.PointGet`: the statement ran the short point-get path.
+    short_point_get: Arc<AtomicBool>,
     /// Go `ExecStmt.Ti`, which the executor builder writes.
     telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// The exact Go `func(string)` value copied from the session context.
@@ -3725,6 +3730,7 @@ impl StmtContext {
             runaway: session.runaway,
             index_force: Arc::default(),
             read_from_table_cache: Arc::clone(&session.read_from_table_cache),
+            short_point_get: Arc::clone(&session.short_point_get),
             telemetry_info: Arc::clone(&session.telemetry_info),
             breakpoint_notify_func: session.breakpoint_notify_func,
             division_by_zero,
@@ -5753,6 +5759,12 @@ impl StmtContext {
     /// Go `StmtCtx.ReadFromTableCache = true`.
     pub fn set_read_from_table_cache(&self) {
         self.0.read_from_table_cache.store(true, Ordering::Release);
+    }
+
+    /// Go `ExecStmt.PointGet` in place of `runStmt`: the statement took the
+    /// short point-get path.
+    pub fn set_short_point_get(&self) {
+        self.0.short_point_get.store(true, Ordering::Release);
     }
 
     /// Go `StmtCtx.ReadFromTableCache`.

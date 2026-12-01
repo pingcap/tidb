@@ -7912,6 +7912,7 @@ pub(super) fn open_query(
         && !ctx.optimistic_transaction()
         && !ctx.is_staleness()
     {
+        ctx.set_short_point_get();
         super::begin_point_get_region();
     } else {
         super::begin_run_stmt_region();

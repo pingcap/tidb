@@ -29,6 +29,7 @@ fn setup_txn_context_test() -> (TestKit, TxnContextFailpoints) {
         "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile",
         "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor",
         "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
+        "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan",
         "github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt",
     ]
     .map(|name| tidb_failpoint::enable_for_test(name, "return"))
@@ -268,6 +269,193 @@ fn test_txn_context_in_pessimistic_key_conflict() {
     let mut path = vec!["assertTxnManagerAfterPessimisticLockErrorRetry"];
     path.extend(NORMAL_PATH_RECORDS);
     do_with_check_path(&mut tk, &path, |tk| tk.must_exec("update t1 set v=12 where id=1"));
+
+    tk.must_exec("rollback");
+}
+
+/// Go's `INSERT INTO mysql.tidb ... tikv_gc_safe_point` of 2016, so old
+/// snapshots stay readable.
+fn set_old_gc_safe_point(tk: &mut TestKit) {
+    let safe_point = "20160102-15:04:05 -0700";
+    tk.must_exec(&format!(
+        "INSERT INTO mysql.tidb VALUES ('tikv_gc_safe_point', '{safe_point}', '') ON DUPLICATE KEY UPDATE variable_value = '{safe_point}', comment=''"
+    ));
+}
+
+/// Go `TestTxnContextForHistoricalRead`.
+#[test]
+fn test_txn_context_for_historical_read() {
+    let (setup, _fp) = setup_txn_context_test();
+    let mut set_txn_tk = setup.new_tk();
+    set_txn_tk.must_exec("set global tidb_txn_mode=''");
+    let mut tk = setup.new_tk();
+    tk.must_exec("use test");
+    set_old_gc_safe_point(&mut tk);
+
+    let is1 = setup.schema_version();
+    tk.must_exec("do sleep(0.1)");
+    tk.must_exec("set @a=now(6)");
+    // change schema
+    tk.must_exec("alter table t2 add column(c1 int)");
+    tk.must_exec("update t1 set v=11 where id=1");
+
+    tk.must_exec("set @@tidb_snapshot=@a");
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 10"]);
+    });
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1 for update").check(["1 10"]);
+    });
+
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tidb_snapshot=''");
+    tk.must_exec("begin");
+
+    let latest = setup.schema_version();
+    expect_info_schema(&mut tk, latest);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 11"]);
+    });
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1 for update").check(["1 11"]);
+    });
+
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tidb_snapshot=@a");
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 10"]);
+    });
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1 for update").check(["1 10"]);
+    });
+    tk.must_exec("rollback");
+}
+
+/// Go `TestTxnContextForStaleRead`.
+#[test]
+fn test_txn_context_for_stale_read() {
+    let (setup, _fp) = setup_txn_context_test();
+    let mut tk = setup.new_tk();
+    tk.must_exec("use test");
+    set_old_gc_safe_point(&mut tk);
+
+    let is1 = setup.schema_version();
+    tk.must_exec("do sleep(0.1)");
+    tk.must_exec("set @a=now(6)");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    // change schema
+    tk.must_exec("alter table t2 add column(c1 int)");
+    tk.must_exec("update t1 set v=11 where id=1");
+
+    // @@tidb_read_staleness
+    tk.must_exec("set @@tidb_read_staleness=-1");
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 as of timestamp @a").check(["1 10"]);
+    });
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tidb_read_staleness=''");
+
+    // select ... as of ...
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 as of timestamp @a").check(["1 10"]);
+    });
+
+    // @@tx_read_ts
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tx_read_ts=@a");
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 10"]);
+    });
+    let latest = setup.schema_version();
+    expect_info_schema(&mut tk, latest);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 11"]);
+    });
+
+    // txn begin with @tx_read_ts
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tx_read_ts=@a");
+    tk.must_exec("begin");
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 10"]);
+    });
+    tk.must_exec("rollback");
+    expect_info_schema(&mut tk, latest);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 11"]);
+    });
+
+    // txn begin ... as of ...
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("start transaction read only as of timestamp @a");
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 10"]);
+    });
+    tk.must_exec("rollback");
+    expect_info_schema(&mut tk, latest);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("select * from t1 where id=1").check(["1 11"]);
+    });
+}
+
+/// Go `se.ExecutePreparedStmt(ctx, stmtID, nil)` checked against `rows`.
+fn execute_prepared(tk: &mut TestKit, stmt_id: u32, rows: &[&str]) {
+    let (result, error) = tk.execute_prepared_stmt(stmt_id, &[]);
+    assert!(error.is_none(), "{error:?}");
+    result.check(rows.iter().copied());
+}
+
+/// Go `TestTxnContextForPrepareExecute`.
+#[test]
+fn test_txn_context_for_prepare_execute() {
+    let (setup, _fp) = setup_txn_context_test();
+    let mut tk = setup.new_tk();
+    tk.must_exec("use test");
+    tk.must_exec("set tidb_enable_prepared_plan_cache=ON");
+
+    let (stmt_id, _, _, error) = tk.prepare_stmt("select * from t1 where id=1");
+    assert!(error.is_none(), "{error:?}");
+
+    let is1 = setup.schema_version();
+    expect_info_schema(&mut tk, is1);
+
+    // Test prepare/execute in SQL
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| tk.must_exec("prepare s from 'select * from t1 where id=1'"));
+    let short_path = ["assertTxnManagerInCompile", "assertTxnManagerInShortPointGetPlan"];
+    do_with_check_path(&mut tk, &short_path, |tk| {
+        tk.must_query("execute s").check(["1 10"]);
+    });
+
+    // Test ExecutePreparedStmt
+    do_with_check_path(&mut tk, &short_path, |tk| execute_prepared(tk, stmt_id, &["1 10"]));
+
+    // Test PlanCache
+    do_with_check_path(&mut tk, &[], |tk| execute_prepared(tk, stmt_id, &["1 10"]));
+
+    // In txn
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("begin");
+
+    // change schema
+    let mut tk2 = setup.new_tk();
+    tk2.must_exec("use test");
+    tk2.must_exec("alter table t2 add column(c1 int)");
+    tk2.must_exec("update t1 set v=11 where id=1");
+
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| tk.must_exec("prepare s from 'select * from t1 where id=1'"));
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| {
+        tk.must_query("execute s").check(["1 10"]);
+    });
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| execute_prepared(tk, stmt_id, &["1 10"]));
 
     tk.must_exec("rollback");
 }

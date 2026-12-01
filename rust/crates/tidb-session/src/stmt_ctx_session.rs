@@ -170,6 +170,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.telemetry_info
     }
 
+    fn short_point_get_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+        &self.short_point_get
+    }
+
     fn read_from_table_cache_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
         &self.read_from_table_cache
     }

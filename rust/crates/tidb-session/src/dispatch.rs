@@ -910,6 +910,11 @@ impl Session {
         for warning in execution.take_planning_warnings() {
             self.append_sql_warning(warning);
         }
+        self.short_point_get.store(false, std::sync::atomic::Ordering::Relaxed);
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
+            self.record_assert("assertTxnManagerInCompile");
+            self.assert_txn_manager_info_schema(None);
+        });
 
         let opened = execution.with_plan(|statement, physical| {
             self.apply_set_var_hints(statement)?;
@@ -959,6 +964,7 @@ impl Session {
         let Some((record_set, stmt_ctx)) = opened? else {
             return Ok(None);
         };
+        self.assert_executed_statement_path();
 
         tidb_metrics::session::observe_compile_duration(
             self.observed_compile_duration()
@@ -1556,11 +1562,6 @@ impl Session {
         select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
     ) -> Result<PendingExecution, DriverError> {
-        // Go `runStmt`.
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
-            self.record_assert("assertTxnManagerInRunStmt");
-            self.assert_txn_manager_info_schema(None);
-        });
         // Go charges `SessionExecuteCompileDuration` for every statement whose
         // compile succeeds (`session.go:2624`); a failed compile returns
         // before the observation. This door is where preprocess, privilege,
@@ -2119,9 +2120,9 @@ impl Session {
     }
 
 
-    /// Go `Compiler.Compile` then `ExecStmt.buildExecutor` for the statement:
-    /// their `assertTxnManagerInCompile` / `assertTxnManagerAfterBuildExecutor`
-    /// checks around the planning and execution below.
+    /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor` for the
+    /// statement: their `assertTxnManagerInCompile`, `...InRunStmt` and
+    /// `...AfterBuildExecutor` checks around the planning and execution below.
     fn execute_parsed_statement_inner(
         &mut self,
         sql: &str,
@@ -2134,14 +2135,40 @@ impl Session {
             self.record_assert("assertTxnManagerInCompile");
             self.assert_txn_manager_info_schema(None);
         });
+        // Go `runStmt`, after `Compile` set up the statement's transaction
+        // context (a stale read's included).
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
+            self.record_assert("assertTxnManagerInRunStmt");
+            self.assert_txn_manager_info_schema(None);
+        });
         let execution = self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
         if execution.is_ok() {
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
-                self.record_assert("assertTxnManagerAfterBuildExecutor");
+            self.assert_executed_statement_path();
+        }
+        execution
+    }
+
+    /// The executed statement's path checks: Go `ExecStmt.PointGet`'s
+    /// `assertTxnManagerInShortPointGetPlan` (a stale read never reaches
+    /// it) when the statement took that path, and `runStmt` /
+    /// `buildExecutor`'s. (A PREPARE's column probe may take the short path
+    /// inside the PREPARE, which Go's PREPARE does not run.)
+    fn assert_executed_statement_path(&mut self) {
+        if self.short_point_get.load(std::sync::atomic::Ordering::Acquire) {
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan", |_| {
+                self.record_assert("assertTxnManagerInShortPointGetPlan");
+                assert!(!self.is_stmt_staleness(), "stale read should not reach the short point get");
                 self.assert_txn_manager_info_schema(None);
             });
         }
-        execution
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
+            self.record_assert("assertTxnManagerInRunStmt");
+            self.assert_txn_manager_info_schema(None);
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+            self.record_assert("assertTxnManagerAfterBuildExecutor");
+            self.assert_txn_manager_info_schema(None);
+        });
     }
 
     fn plan_and_execute_parsed_statement(
@@ -2314,6 +2341,8 @@ impl Session {
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
         self.read_from_table_cache
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.short_point_get
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.wait_lock_lease_time = std::time::Duration::ZERO;
         // Go's row-id shard generator belongs to the TRANSACTION, so a
