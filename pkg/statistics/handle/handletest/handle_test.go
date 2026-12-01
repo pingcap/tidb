@@ -1046,39 +1046,50 @@ func TestLoadStatsForEnumColumnWithInvalidValue(t *testing.T) {
 	tk.MustExec("set @@sql_mode = ''")
 
 	testCases := []struct {
-		elems string
-		// lowestValue is the string inserted for the lowest ENUM value. It's always read as the empty string.
-		lowestValue string
-		// expectedLowestIndex is the index of the lowest ENUM value.
-		expectedLowestIndex uint64
+		colType string
+		// values are the strings inserted into the column, in the order of the ENUM index they are stored as.
+		values []string
+		// expectedIndexes are the ENUM indexes of the values.
+		expectedIndexes []uint64
+		// expectedBoundsHex are the bounds of the values stored in mysql.stats_buckets.
+		expectedBoundsHex []string
 	}{
 		// The invalid value.
-		{"'a', 'b'", "x", 0},
+		{"enum('a', 'b')", []string{"x", "a", "b"}, []uint64{0, 1, 2}, []string{"", "61", "62"}},
 		// The empty string is a valid element of the ENUM.
-		{"'', 'a', 'b'", "", 1},
+		{"enum('', 'a', 'b')", []string{"", "a", "b"}, []uint64{1, 2, 3}, []string{"", "61", "62"}},
+		// U+200B is equal to the empty string in utf8mb4_unicode_ci, but it's not stored as an empty bound. So the
+		// empty bound is still the invalid value.
+		{
+			"enum('a', '\u200b') collate utf8mb4_unicode_ci",
+			[]string{"x", "a", "\u200b"}, []uint64{0, 1, 2}, []string{"", "61", "E2808B"},
+		},
 	}
 	for i, testCase := range testCases {
 		tableName := fmt.Sprintf("t%d", i)
 
-		tk.MustExec(fmt.Sprintf("create table %s(a enum(%s));", tableName, testCase.elems))
+		tk.MustExec(fmt.Sprintf("create table %s(a %s);", tableName, testCase.colType))
 		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(tableName))
 		require.NoError(t, err)
 		tblInfo := tbl.Meta()
 		colID := tblInfo.Columns[0].ID
 
-		tk.MustExec(fmt.Sprintf("insert into %s values ('%s'), ('a'), ('b');", tableName, testCase.lowestValue))
-		tk.MustQuery(fmt.Sprintf("select a + 0, hex(a) from %s order by a + 0", tableName)).Check(testkit.Rows(
-			fmt.Sprintf("%d ", testCase.expectedLowestIndex),
-			fmt.Sprintf("%d 61", testCase.expectedLowestIndex+1),
-			fmt.Sprintf("%d 62", testCase.expectedLowestIndex+2),
-		))
+		expectedRows := make([]string, 0, len(testCase.values))
+		expectedBuckets := make([]string, 0, len(testCase.values))
+		for j, value := range testCase.values {
+			tk.MustExec(fmt.Sprintf("insert into %s values ('%s');", tableName, value))
+			boundHex := testCase.expectedBoundsHex[j]
+			expectedRows = append(expectedRows, fmt.Sprintf("%d %s", testCase.expectedIndexes[j], boundHex))
+			expectedBuckets = append(expectedBuckets, fmt.Sprintf("%s %s", boundHex, boundHex))
+		}
+		tk.MustQuery(fmt.Sprintf("select a + 0, hex(a) from %s order by a + 0", tableName)).Check(testkit.Rows(expectedRows...))
 		tk.MustExec(fmt.Sprintf("analyze table %s all columns with 0 topn;", tableName))
 
-		// The lowest value is stored as an empty bound in both cases.
+		// Each value has its own bucket. The lowest value is stored as an empty bound in all cases.
 		checkBucketsInStorage := func() {
 			tk.MustQuery(
 				fmt.Sprintf("SELECT hex(lower_bound), hex(upper_bound) FROM mysql.stats_buckets WHERE table_id = %d ORDER BY bucket_id", tblInfo.ID),
-			).Check(testkit.Rows(" ", "61 61", "62 62"))
+			).Check(testkit.Rows(expectedBuckets...))
 		}
 		checkBucketsInStorage()
 
@@ -1087,11 +1098,11 @@ func TestLoadStatsForEnumColumnWithInvalidValue(t *testing.T) {
 			statsTbl, err := h.Cache().TableStatsFromStorage(tblInfo, tblInfo.ID, true, 0)
 			require.NoError(t, err)
 			hist := &statsTbl.GetCol(colID).Histogram
-			require.Equal(t, 3, hist.Len())
+			require.Equal(t, len(testCase.expectedIndexes), hist.Len())
 			for bktIdx := range hist.Len() {
 				for _, bound := range []*types.Datum{hist.GetLower(bktIdx), hist.GetUpper(bktIdx)} {
 					require.Equal(t, types.KindMysqlEnum, bound.Kind())
-					require.Equal(t, testCase.expectedLowestIndex+uint64(bktIdx), bound.GetMysqlEnum().Value)
+					require.Equal(t, testCase.expectedIndexes[bktIdx], bound.GetMysqlEnum().Value)
 				}
 			}
 			require.Equal(t, "", hist.GetLower(0).GetMysqlEnum().Name)
