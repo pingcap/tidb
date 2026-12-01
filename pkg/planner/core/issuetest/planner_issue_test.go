@@ -1345,15 +1345,26 @@ func TestMatchAgainstKeepsItsColumns(t *testing.T) {
 		return out
 	}
 
-	// 'cafe' = 'café' under the collation, but the two are different words.
+	// 'THE' = 'the' under the column's collation, but stopwords are compared
+	// under collation_server, utf8mb4_bin here: 'the' is a stopword and is not
+	// indexed, 'THE' is a word. A MATCH reading the constant 'the' instead of
+	// the column would find neither row.
 	tk.MustExec("create table c (id int primary key, a varchar(200) collate utf8mb4_general_ci)")
-	tk.MustExec("insert into c values (1, 'café'), (2, 'cafe')")
+	tk.MustExec("insert into c values (1, 'THE'), (2, 'the')")
 	tk.MustExec("set names utf8mb4 collate utf8mb4_general_ci")
+	tk.MustExec("set @@collation_server = utf8mb4_bin")
 	tk.MustExec("set @@tidb_enable_local_match_against = on")
-	tk.MustQuery("select id from c where a = 'cafe' and match(a) against('café' in boolean mode) order by id").
+	tk.MustQuery("select id from c where a = 'the' order by id").Check(testkit.Rows("1", "2"))
+	tk.MustQuery("select id from c where a = 'the' and match(a) against('+THE' in boolean mode) order by id").
 		Check(testkit.Rows("1"))
-	tk.MustQuery("select id from c where a = 'cafe' and match(a) against('cafe' in boolean mode) order by id").
-		Check(testkit.Rows("2"))
+	// Words are compared under the column's collation, as in InnoDB.
+	tk.MustExec("insert into c values (3, 'café'), (4, 'cafe')")
+	tk.MustQuery("select id from c where match(a) against('CAFE' in boolean mode) order by id").
+		Check(testkit.Rows("3", "4"))
+	// One MATCH compares under one collation, so its columns must share it.
+	tk.MustExec("create table c2 (a text collate utf8mb4_general_ci, b text collate utf8mb4_bin)")
+	tk.MustContainErrMsg("select * from c2 where match(a, b) against('x' in boolean mode)",
+		"MATCH ... AGAINST over columns of different collations")
 
 	// Columns an equality ties, which propagation substitutes for one another
 	// when their collation is binary.
