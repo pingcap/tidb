@@ -585,7 +585,30 @@ func TestStorageClassIntervalRecalcWaitsForSysVarCache(t *testing.T) {
 	h.waitTicksWithoutRounds(t)
 	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
 
-	vardef.SysVarCacheLoaded.Store(true)
+	// The cache is published, with a saved period of zero, right after the loop
+	// read a nonzero period: no round runs on that stale period.
+	savedPeriod := vardef.StorageClassIntervalRecalcPeriod.Load()
+	t.Cleanup(func() { vardef.StorageClassIntervalRecalcPeriod.Store(savedPeriod) })
+	var published atomic.Bool
+	submittedBefore := h.submitted.Load()
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/mockStorageClassIntervalRecalcPeriod", func(p *time.Duration) {
+		if published.CompareAndSwap(false, true) {
+			// The loop read a nonzero period before the saved zero was stored.
+			*p = time.Millisecond
+			vardef.StorageClassIntervalRecalcPeriod.Store(0)
+			vardef.SysVarCacheLoaded.Store(true)
+		}
+	})
+	h.waitTicks(t, 5)
+	require.True(t, published.Load())
+	require.Equal(t, submittedBefore, h.submitted.Load())
+	waitStorageClassJobsDone(t, tk)
+	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
+
+	// A nonzero period after the cache is loaded runs a round.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/mockStorageClassIntervalRecalcPeriod", func(p *time.Duration) {
+		*p = time.Millisecond
+	})
 	require.Eventually(t, func() bool {
 		return storageClassPartitionTiers(t, tk, "t")["p202311"] == "IA"
 	}, 10*time.Second, 10*time.Millisecond)

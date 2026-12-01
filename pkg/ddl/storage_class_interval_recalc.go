@@ -185,11 +185,14 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
+		// Until the system variable cache is loaded, the period is its default
+		// rather than the value saved for the cluster, which can be zero. The
+		// rebuild stores the period before it publishes readiness, so readiness
+		// is read first and a period read after it is the saved one.
+		sysVarCacheLoaded := vardef.SysVarCacheLoaded.Load()
 		period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
 		failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
-		// Until the system variable cache is loaded, the period is its default
-		// rather than the value saved for the cluster, which can be zero.
-		if vardef.SysVarCacheLoaded.Load() && period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
+		if sysVarCacheLoaded && period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
 			config.GetGlobalConfig().EnableStorageClass {
 			lastRound = time.Now()
 			r.runRound(ctx)
