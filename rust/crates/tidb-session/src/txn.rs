@@ -1337,3 +1337,28 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         Session::append_driver_error(self, level, error);
     }
 }
+
+/// Go `hasMockAutoIncIDRetry` (`pkg/session/txn.go`), a process global.
+static HAS_MOCK_AUTO_INC_ID_RETRY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// Go `mockAutoRandIDRetryCount`, a process global.
+static MOCK_AUTO_RAND_ID_RETRY_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Go `enableMockAutoIncIDRetry`.
+pub(crate) fn enable_mock_auto_inc_id_retry() {
+    HAS_MOCK_AUTO_INC_ID_RETRY.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Go `mockAutoIncIDRetry`.
+pub(crate) fn mock_auto_inc_id_retry() -> bool {
+    HAS_MOCK_AUTO_INC_ID_RETRY.load(std::sync::atomic::Ordering::SeqCst) == 1
+}
+
+/// Go `needMockAutoRandIDRetry`.
+pub(crate) fn need_mock_auto_rand_id_retry() -> bool {
+    MOCK_AUTO_RAND_ID_RETRY_COUNT.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// Go `decreaseMockAutoRandIDRetryCount`.
+pub(crate) fn decrease_mock_auto_rand_id_retry_count() {
+    MOCK_AUTO_RAND_ID_RETRY_COUNT.fetch_add(-1, std::sync::atomic::Ordering::SeqCst);
+}

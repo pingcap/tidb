@@ -629,6 +629,10 @@ impl ClusterSnapshot for LazySnapshot {
         self.state().open()?.stmt_for_update_ts()
     }
 
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.state().open()?.stmt_read_ts()
+    }
+
     fn point_rpc_counts(&self) -> (u64, u64) {
         self.state()
             .opened

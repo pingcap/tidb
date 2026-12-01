@@ -837,6 +837,9 @@ pub struct Session {
     /// The statement's provider has had its `OnStmtStart` (Go calls it once,
     /// in `ExecuteStmt`, before `Compile`).
     stmt_provider_started: bool,
+    /// Go `SessionVars.LastCommitTS` as the transaction openers read it at
+    /// activation (`ActivateTxn`'s start-ts check).
+    last_commit_ts_cell: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Go `StmtCtx.WeakConsistency`, decided at statement start
     /// (`ResetContextOfStmt`'s `isWeakConsistencyRead`).
     stmt_weak_consistency: bool,
@@ -1205,6 +1208,7 @@ impl Session {
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
             stmt_provider_started: false,
+            last_commit_ts_cell: std::sync::Arc::default(),
             stmt_weak_consistency: false,
             stmt_is_read_only: false,
             row_id_shards: Arc::default(),

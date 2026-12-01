@@ -359,6 +359,10 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
         self.snap.stmt_for_update_ts()
     }
 
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.snap.stmt_read_ts()
+    }
+
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.snap.set_statement_kv_context(context);
     }

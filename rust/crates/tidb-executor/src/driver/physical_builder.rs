@@ -6294,11 +6294,12 @@ fn register_snapshot_stats_on_close(
 /// takes the statement's read timestamp, which activates its transaction
 /// (`GetStmtReadTS` -> `ActivateTxn`) -- under a plain EXPLAIN too, whose
 /// executors are built and never read. A timestamp that fails to arrive is
-/// `0` here; the reader's first read reports the error.
-fn get_snapshot_ts(ctx: &crate::StmtContext) {
+/// the build's error, as Go's `getSnapshotTS` returns it.
+fn get_snapshot_ts(ctx: &crate::StmtContext) -> Result<(), DriverError> {
     if let Some(store) = ctx.txn_store() {
-        store.start_ts();
+        store.stmt_read_ts()?;
     }
+    Ok(())
 }
 
 fn build_with_state(
@@ -6347,17 +6348,17 @@ fn build_with_state(
             build_cluster_table_reader(plan, read, catalog, ctx)
         }
         PhysicalPlan::TableSample(sample) => {
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_table_sample(plan, sample, catalog, ctx)
         }
         PhysicalPlan::TableReader(_) | PhysicalPlan::IndexReader(_) => {
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_reader_node(plan, catalog, ctx, state)
         }
         PhysicalPlan::IndexLookUpReader(_) => {
             // Go `buildIndexLookUpReader`: `b.Ti.UseTableLookUp.Store(true)`.
             ctx.telemetry_info().use_table_lookup = true;
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_reader_node(plan, catalog, ctx, state)
         }
         PhysicalPlan::IndexMergeReader(reader) => {
@@ -6367,7 +6368,7 @@ fn build_with_state(
                 ti.use_index_merge = true;
                 ti.use_table_lookup = true;
             }
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             let executor = build_index_merge_reader(plan, reader, catalog, ctx, state)?;
             ctx.mark_physical_table_reader();
             Ok(executor)
@@ -6378,7 +6379,7 @@ fn build_with_state(
             let lock_ctx = point.select_lock.and_then(|_| ctx.for_update_view());
             let ctx = lock_ctx.as_ref().unwrap_or(ctx);
             // Go `buildPointGet`'s `b.getSnapshot()`.
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             let snapshot_stats = state.point_snapshot_runtime_stats();
             with_select_lock(
                 plan,
@@ -6398,7 +6399,7 @@ fn build_with_state(
             let lock_ctx = batch.select_lock.and_then(|_| ctx.for_update_view());
             let ctx = lock_ctx.as_ref().unwrap_or(ctx);
             // Go `buildBatchPointGet`'s `b.getSnapshot()`.
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             let snapshot_stats = state.point_snapshot_runtime_stats();
             with_select_lock(
                 plan,
@@ -6732,11 +6733,11 @@ fn build_with_state(
         PhysicalPlan::IndexJoin(join) => {
             // Go `buildIndexLookUpJoin` -> `newDataReaderBuilder`'s
             // `getSnapshotTS`, for the inner reader it builds per task.
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_index_join(plan, join, None, catalog, ctx, state)
         }
         PhysicalPlan::IndexHashJoin(join) => {
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_index_join(plan, &join.physical_index_join, Some(join.keep_outer_order), catalog, ctx, state)
         }
         PhysicalPlan::Apply(apply) => build_apply(plan, apply, catalog, ctx, state),

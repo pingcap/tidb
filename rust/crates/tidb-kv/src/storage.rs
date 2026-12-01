@@ -237,6 +237,16 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         Ok(self.start_ts())
     }
 
+    /// Go `TxnManager.GetStmtReadTS`: the statement's read timestamp, whose
+    /// failure to arrive (a refused activation) is the statement's error.
+    ///
+    /// # Errors
+    ///
+    /// The transaction could not be activated.
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        Ok(self.start_ts())
+    }
+
     /// Go snapshot runtime command totals. In-process storage has no RPCs.
     fn point_rpc_counts(&mut self) -> (u64, u64) {
         (0, 0)

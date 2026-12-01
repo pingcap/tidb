@@ -441,6 +441,7 @@ impl TxnManager {
                     options,
                     read_ts.clone(),
                     Arc::clone(session.tso_counters()),
+                    Arc::clone(&session.last_commit_ts_cell),
                 );
                 Ok(())
             }
@@ -501,6 +502,7 @@ impl TxnManager {
         options: SessionTransactionOptions,
         read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
         tso_counters: Arc<tidb_sessiontxn::failpoint::TsoCounters>,
+        last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
     ) {
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
@@ -520,7 +522,7 @@ impl TxnManager {
                     pipelined,
                     options,
                 );
-                oracle_opener(pending, read_ts)
+                oracle_opener(pending, read_ts, last_commit_ts)
             })
         };
         let constant: Option<ConstantFuture> = (!pessimistic).then(|| {
@@ -709,6 +711,7 @@ impl TxnManager {
         let observer = session.transaction_observer();
         let resource_group = resource_group.to_owned();
         let counters = Arc::clone(session.tso_counters());
+        let last_commit_ts = Arc::clone(&session.last_commit_ts_cell);
         let opener: TransactionOpener = Box::new(move |options| {
             // Go `prepareTxn`'s `newOracleFuture`.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
@@ -716,6 +719,7 @@ impl TxnManager {
             }
             let transaction =
                 transactions.begin(pessimistic, fair_locking, &resource_group, options)?;
+            check_start_ts(transaction.start_ts(), &last_commit_ts)?;
             current_tso.publish(transaction.start_ts());
             if let Some(observer) = observer {
                 observer.activated(transaction.start_ts());
@@ -778,6 +782,7 @@ impl TxnManager {
                 Self::statement_transaction_options(session),
             )
             .map_err(SqlQueryError::unknown)?;
+        check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(SqlQueryError::unknown)?;
         transaction.bind_mutation_buffer(&self.buffer);
         session.current_tso().publish(transaction.start_ts());
         if let Some(observer) = session.transaction_observer() {
@@ -813,14 +818,73 @@ impl TxnManager {
         self.buffer.restore(checkpoint.clone());
     }
 
+    /// Go `doCommit` -> `LazyTxn.Commit`: the store commit with their test
+    /// failpoints, which fail it as a retryable commit (`kv.ErrTxnRetryable`;
+    /// the caller rolls the transaction back, as `doCommitWithRetry` does) or
+    /// report a future commit timestamp.
+    fn commit_lazy_txn(
+        transaction: Box<dyn OpenClusterTransaction>,
+        buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
+    ) -> Result<u64, SqlQueryError> {
+        let retryable = || -> SqlQueryError { tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE).into() };
+        let mut fail = false;
+        // Go `doCommit`: "mockCommitError and mockGetTSErrorInRetry use to
+        // test PR #8743."
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockCommitError").is_some_and(|value| value.bool())
+            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/tikvclient/mockCommitErrorOpt").is_some()
+        {
+            fail = true;
+        }
+        // Go `LazyTxn.Commit`: "mockCommitError8942 is used for PR #8942."
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockCommitError8942").is_some_and(|value| value.bool()) {
+            fail = true;
+        }
+        // "mockCommitRetryForAutoIncID is used to mock an commit retry for
+        // adjustAutoIncrementDatum."
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockCommitRetryForAutoIncID")
+            .is_some_and(|value| value.bool())
+            && !crate::txn::mock_auto_inc_id_retry()
+        {
+            crate::txn::enable_mock_auto_inc_id_retry();
+            fail = true;
+        }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockCommitRetryForAutoRandID")
+            .is_some_and(|value| value.bool())
+            && crate::txn::need_mock_auto_rand_id_retry()
+        {
+            crate::txn::decrease_mock_auto_rand_id_retry_count();
+            fail = true;
+        }
+        if fail {
+            let _ = transaction.rollback();
+            return Err(retryable());
+        }
+        let commit_ts = transaction.commit(buffer)?;
+        // Go `LazyTxn.Commit`: `lastCommitTS` from `mockFutureCommitTS`.
+        Ok(tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockFutureCommitTS")
+            .and_then(|value| u64::try_from(value.int()).ok())
+            .unwrap_or(commit_ts))
+    }
+
     /// Go `LazyTxn.Commit`'s `lastCommitTS = CommitTS()` once the commit
     /// succeeded; a read-only commit (0) keeps the previous one, as Go's
     /// `CommitTxn` does. `@@tidb_last_txn_info` was written by the commit
     /// hook.
-    fn record_commit_ts(session: &mut Session, commit_ts: u64) {
+    /// Go `doCommitWithRetry`: a commit timestamp before the session's last
+    /// one fails the commit ("lastCommitTS could be the same, e.g. when the
+    /// txn is considered readonly").
+    fn record_commit_ts(session: &mut Session, commit_ts: u64) -> Result<(), SqlQueryError> {
         if commit_ts != 0 {
+            if commit_ts < session.vars.last_commit_ts {
+                return Err(SqlQueryError::unknown(format!(
+                    "txn commit_ts:{commit_ts} is before session last_commit_ts:{}",
+                    session.vars.last_commit_ts
+                )));
+            }
             session.vars.last_commit_ts = commit_ts;
+            session.last_commit_ts_cell.store(commit_ts, std::sync::atomic::Ordering::Release);
         }
+        Ok(())
     }
 
     /// The staged writes' size and key count, read before the commit resets
@@ -904,17 +968,22 @@ impl TxnManager {
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
             .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
-        let committed = transaction.commit(&self.buffer);
+        let committed = Self::commit_lazy_txn(transaction, &self.buffer);
         drop(renew);
         Session::finish_temporary_data_commit(temporary, committed.is_ok());
         let outcome = match committed {
-            Ok(committed) => {
-                Self::record_commit_ts(session, committed);
-                hooks.refresh_committed_bindings(bindings_changed);
-                Self::record_write_details(session, write_details);
-                session.publish_table_delta();
-                Ok(())
-            }
+            Ok(committed) => match Self::record_commit_ts(session, committed) {
+                Err(error) => {
+                    session.clear_table_delta();
+                    Err(error)
+                }
+                Ok(()) => {
+                    hooks.refresh_committed_bindings(bindings_changed);
+                    Self::record_write_details(session, write_details);
+                    session.publish_table_delta();
+                    Ok(())
+                }
+            },
             Err(error) => {
                 self.buffer.reset();
                 session.clear_table_delta();
@@ -1021,7 +1090,7 @@ impl TxnManager {
             .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
         // Go `LazyTxn.Commit`, after publishing TxnCommitting.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
-        let commit_result = transaction.commit(&self.buffer);
+        let commit_result = Self::commit_lazy_txn(transaction, &self.buffer);
         drop(renew);
         Session::finish_temporary_data_commit(temporary, commit_result.is_ok());
         if let Some(observer) = session.transaction_observer() {
@@ -1047,13 +1116,18 @@ impl TxnManager {
             }
         }
         match commit_result {
-            Ok(committed) => {
-                Self::record_commit_ts(session, committed);
-                hooks.refresh_committed_bindings(bindings_changed);
-                Self::record_write_details(session, write_details);
-                session.publish_table_delta();
-                Ok(())
-            }
+            Ok(committed) => match Self::record_commit_ts(session, committed) {
+                Err(error) => {
+                    session.clear_table_delta();
+                    Err(error)
+                }
+                Ok(()) => {
+                    hooks.refresh_committed_bindings(bindings_changed);
+                    Self::record_write_details(session, write_details);
+                    session.publish_table_delta();
+                    Ok(())
+                }
+            },
             Err(error) => {
                 self.buffer.reset();
                 session.clear_table_delta();
@@ -1206,13 +1280,27 @@ impl Drop for CachedTableRenewLease {
 fn oracle_opener(
     pending: Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterTransaction>, String>,
     read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
+    last_commit_ts: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> TransactionOpener {
     Box::new(move |_options| {
         let begin = std::time::Instant::now();
         let transaction = pending.and_then(|pending| pending.wait());
         read_ts.record_wait_ts(begin.elapsed());
         let transaction = transaction?;
+        check_start_ts(transaction.start_ts(), &last_commit_ts)?;
         read_ts.record(transaction.start_ts());
         Ok(transaction)
     })
+}
+
+/// Go `ActivateTxn`: "verify start_ts is later than any previous commit_ts
+/// in the session" (a preset start timestamp -- a constant one, a
+/// `tidb_snapshot` read -- is not checked; those open no oracle
+/// transaction).
+fn check_start_ts(start_ts: u64, last_commit_ts: &std::sync::atomic::AtomicU64) -> Result<(), String> {
+    let last = last_commit_ts.load(std::sync::atomic::Ordering::Acquire);
+    if last > 0 && last > start_ts {
+        return Err(format!("txn start_ts:{start_ts} is before session last_commit_ts:{last}"));
+    }
+    Ok(())
 }

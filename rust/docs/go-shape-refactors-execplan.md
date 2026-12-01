@@ -486,6 +486,19 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `...PrepareExecuteExtra` not yet ported, same cause). Not isolated by a
   test: `stmtUseStartTS` (mutant survives; the ported tests run explicit
   transactions).
+- [x] R5-2 (2026-12-01) `pkg/session` commit failpoints and the commit-ts
+  order checks: `mockCommitError` (+ `tikvclient/mockCommitErrorOpt`),
+  `mockCommitError8942`, `mockCommitRetryForAutoIncID` /
+  `...AutoRandID` (with Go's process-global mock counters) and
+  `mockFutureCommitTS` in one `commit_lazy_txn` both commit paths call;
+  Go's `txn commit_ts:%d is before session last_commit_ts:%d`
+  (`doCommitWithRetry`) and `txn start_ts:%d is before session
+  last_commit_ts:%d` (`ActivateTxn`, at every oracle opener). Found on the
+  way: a refused activation made the executor build read at timestamp 0
+  (an empty result instead of the error) -- `getSnapshotTS` now takes the
+  fallible `stmt_read_ts` (Go `GetStmtReadTS`). Test: Go
+  `TestCommitTSOrderCheck`. Not test-reachable: the commit-ts check (every
+  later activation fails first).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

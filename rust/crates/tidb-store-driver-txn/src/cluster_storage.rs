@@ -1140,6 +1140,13 @@ impl ClusterSnapshot for SwappableSnapshot {
         self.snapshot()?.stmt_for_update_ts()
     }
 
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        // A build with no statement snapshot bound (an EXPLAIN-only plan)
+        // reads nothing, as `start_ts` answers it; a bound one's failure to
+        // activate is the statement's.
+        self.bound().map_or(Ok(0), |snapshot| snapshot.stmt_read_ts())
+    }
+
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         if let Some(snapshot) = self.bound() {
             snapshot.set_statement_kv_context(context);
@@ -1226,6 +1233,10 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.inner().stmt_for_update_ts()
+    }
+
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.inner().stmt_read_ts()
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
@@ -1319,6 +1330,10 @@ impl ClusterSnapshot for CacheTableSnapshot {
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot.stmt_for_update_ts()
+    }
+
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.snapshot.stmt_read_ts()
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
@@ -1546,6 +1561,10 @@ impl TableStorage for ClusterTableStorage {
         self.snapshot
 
             .stmt_for_update_ts()
+    }
+
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.snapshot.stmt_read_ts()
     }
 
     fn has_external_statement_rollback(&self) -> bool {

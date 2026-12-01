@@ -61,6 +61,16 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
         Ok(self.start_ts())
     }
 
+    /// Go `TxnManager.GetStmtReadTS`: the statement's read timestamp, whose
+    /// failure to arrive (a refused activation) is the statement's error.
+    ///
+    /// # Errors
+    ///
+    /// The transaction could not be activated.
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        Ok(self.start_ts())
+    }
+
     /// Binds the session's statement ctx values (Go `RUDetails` and
     /// resource-group taggers) to every read this snapshot serves.
     fn set_statement_kv_context(&self, _context: &crate::StatementKvContextCell) {}
