@@ -801,6 +801,19 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `TestCreateDatabaseError` ported. All mutation-checked.
 - [x] R5-33 (2026-12-01) `pkg/ddl`: `onDDLCreateView` (`onCreateView`,
   with the job, before the exists check). Session test; mutation-checked.
+- [x] R5-34 (2026-12-01) `pkg/ddl`: the reorganize-partition failure
+  sites (`reorgPartCancel1`, `reorgPartFail1`-`5`, `reorgPartRollback1`-`4`)
+  at Go master's step positions (#72213's helpers, mapped onto Rust's one
+  state machine). Go `testReorganizePartitionFailures` and its eight tests
+  (`TestReorgPartitionFailures`, `TestRemovePartitionFailures`,
+  `TestPartitionByFailures`, `TestReorganizePartitionListFailures`,
+  `TestPartitionByListFailures`, `TestAddHashPartitionFailures`,
+  `TestCoalesceKeyPartitionFailures`, `TestPartitionByNonPartitionedTable`)
+  ported, narrowed: no mock GC delete ranges, no leftover-table-key or
+  placement-bundle checks, and the extra subtests of the first and fourth
+  are not ported. Roll-forward cases also check the history job's error
+  count (not in Go) so Fail4/Fail5 are observable; all ten sites are
+  mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
