@@ -1151,7 +1151,7 @@ fn do_partition_reorg_work(
     }
     match outcome.map(|outcome| (&outcome.result, outcome.partition_phase)) {
         // Only an index reorganization answers an error.
-        Some((ReorgResult::Error(error), _)) => Err(error.clone()),
+        Some((ReorgResult::Error(error) | ReorgResult::StepError(error), _)) => Err(error.clone()),
         // Go `getReorgInfoFromPartitions`: the first visit persists the
         // snapshot and the handle.
         None if active.job.snapshot_version == 0 => Ok(

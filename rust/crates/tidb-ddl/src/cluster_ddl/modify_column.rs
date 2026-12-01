@@ -3401,7 +3401,7 @@ fn do_reorg_work_for_modify_column(
         };
     Ok(match outcome.map(|outcome| &outcome.result) {
         // Only an index reorganization answers an error.
-        Some(ReorgResult::Error(error)) => return Err(error.clone()),
+        Some(ReorgResult::Error(error) | ReorgResult::StepError(error)) => return Err(error.clone()),
         None if active.job.snapshot_version == 0 => ColumnReorgVisit::Step(reorg_request(
             &active.job,
             request(active, ReorgStageRequest::Init),

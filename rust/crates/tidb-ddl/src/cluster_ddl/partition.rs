@@ -538,7 +538,7 @@ fn clean_global_index_entries_from_dropped_partitions(
         };
     match outcome.map(|outcome| &outcome.result) {
         // Only an index reorganization answers an error.
-        Some(ReorgResult::Error(error)) => Err(error.clone()),
+        Some(ReorgResult::Error(error) | ReorgResult::StepError(error)) => Err(error.clone()),
         // Go `getReorgInfoFromPartitions`: the first visit persists the
         // snapshot.
         None if active.job.snapshot_version == 0 => {

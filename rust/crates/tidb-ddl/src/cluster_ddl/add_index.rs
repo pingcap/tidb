@@ -217,6 +217,9 @@ pub enum ReorgResult {
     /// An index reorganization (Go `addTableIndex`) returned this error,
     /// which the next step handles as Go's `runReorgJobAndHandleErr`.
     Error(DdlPlanError),
+    /// Go `getReorgInfo` failed: the next step's own error, which
+    /// `countForError` counts and nothing turns into a rollback.
+    StepError(DdlPlanError),
     /// A materialized view's initial build finished at this read TS (Go
     /// master `setCreateMaterializedViewBuildReadTSInReorgCtx`).
     Built(u64),
@@ -1989,6 +1992,7 @@ pub(super) fn do_reorg_work_for_create_index(
             return run_reorg_job_error(active, crate::cluster_ddl::reorg_failure(*code, message, *identity));
         }
         Some(ReorgResult::Error(error)) => return run_reorg_job_error(active, error.clone()),
+        Some(ReorgResult::StepError(error)) => return Err(error.clone()),
     };
     active.job.row_count = finished;
     if active.job.reorg_meta.as_ref().is_some_and(|m|m.read().is_dist_reorg) { active.job.clear_resume_reason(); }

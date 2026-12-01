@@ -835,9 +835,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   cancelled it now", history error count 4). Mutation-checked.
 - [x] R5-38 (2026-12-01) `pkg/ddl`: `errorUpdateReorgHandle` (`getReorgInfo`,
   before `InitDDLReorgHandle`); Go `TestUpdateHandleFailed` ported. Go
-  counts the failure on the job; Rust retries the owner-side reorg step
-  uncounted (register T34), so the port checks the extra step instead.
-  Mutation-checked.
+  counts the failure on the job; Rust retried the owner-side reorg step
+  uncounted (register T34, fixed in R5-39). Mutation-checked.
+- [x] R5-39 (2026-12-02) T34: a `getReorgInfo` error (Rust `init_reorg`)
+  while the node still owns DDL is the next step's own error
+  (`ReorgResult::StepError`, counted by `countForError`, never routed
+  through `runReorgJobAndHandleErr`), not a silent rerun. A persistent
+  `errorUpdateReorgHandle` now fails the ADD INDEX past
+  `tidb_ddl_error_count_limit` 3 with Go master's message and error
+  count 5 (testkit probe); a single failure counts 1.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

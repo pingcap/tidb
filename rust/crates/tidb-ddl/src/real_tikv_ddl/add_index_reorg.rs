@@ -58,13 +58,12 @@ where
         ClusterDdlError::backfill_message("the DDL worker has no session pool".to_owned()))?;
     let mut warnings = Vec::new();
     let result = match &reorg.stage {
-        ReorgStageRequest::Init => init_reorg(
-            opener,
-            timeout,
-            backfiller,
-            sess_pool.as_ref(),
-            reorg,
-        )?,
+        ReorgStageRequest::Init => match init_reorg(opener, timeout, backfiller, sess_pool.as_ref(), reorg) {
+            // Go `getReorgInfo`'s error is the job step's error, which
+            // `countForError` counts, not a retry of this owner's.
+            Err(error) if check_owner().is_ok() => ReorgResult::StepError(reorg_fn_error(error)),
+            result => result?,
+        },
         ReorgStageRequest::Run(handle) => {
             // Go `jobCtx.initStepCtx`: a step a reorg timeout ended leaves
             // its context to the next.
