@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
-	"github.com/pingcap/tidb/pkg/types"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
@@ -160,29 +159,9 @@ func checkGeneratedColumnExprs(ctx expression.BuildContext, schemaName ast.CIStr
 	if schemaName.L == "" {
 		schemaName = ast.NewCIStr(ctx.GetEvalCtx().CurrentDB())
 	}
-	cols := tblInfo.Cols()
-	exprCols := make([]*expression.Column, 0, len(cols))
-	names := make(types.NameSlice, 0, len(cols))
-	for _, col := range cols {
-		name := &types.FieldName{
-			OrigTblName: tblInfo.Name,
-			OrigColName: col.Name,
-			DBName:      schemaName,
-			TblName:     tblInfo.Name,
-			ColName:     col.Name,
-		}
-		names = append(names, name)
-		exprCols = append(exprCols, &expression.Column{
-			RetType:  col.FieldType.Clone(),
-			ID:       col.ID,
-			UniqueID: ctx.AllocPlanColumnID(),
-			Index:    col.Offset,
-			OrigName: name.String(),
-			IsHidden: col.Hidden,
-		})
-	}
 	// Use a flat schema so an older invalid virtual expression does not block
 	// ALTER TABLE from replacing it with a valid definition.
+	exprCols, names := expression.ColumnInfos2ColumnsAndNamesWithoutVirtualExpr(ctx, schemaName, tblInfo.Name, tblInfo.Cols())
 	options := []expression.BuildOption{
 		expression.WithInputSchemaAndNames(expression.NewSchema(exprCols...), names, tblInfo),
 		expression.WithAllowCastArray(true),
