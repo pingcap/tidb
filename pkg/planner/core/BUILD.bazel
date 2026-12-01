@@ -27,6 +27,7 @@ go_library(
         "memtable_infoschema_extractor.go",
         "memtable_predicate_extractor.go",
         "mock.go",
+        "on_duplicate_expr_key.go",
         "optimizer.go",
         "partition_prune.go",
         "pb_to_plan.go",

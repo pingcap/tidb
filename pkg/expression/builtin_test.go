@@ -164,6 +164,31 @@ func TestDisplayName(t *testing.T) {
 	require.Equal(t, "other_unknown_func", GetDisplayName("other_unknown_func"))
 }
 
+func TestIsFunctionSafeToReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reusable bool
+	}{
+		{ast.Abs, true},
+		{ast.If, true},
+		{ast.JSONExtract, true},
+		{ast.Database, true},
+		{ast.ConnectionID, true},
+		{ast.RandomBytes, false},
+		{ast.Rand, false},
+		{ast.Now, false},
+		{ast.NextVal, false},
+		{ast.Benchmark, false},
+		{ast.LastInsertId, false},
+		{ast.GetLock, false},
+		{"custom_func", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.reusable, IsFunctionSafeToReuse(tc.name))
+		})
+	}
+}
+
 func TestBuiltinFuncCacheConcurrency(t *testing.T) {
 	cache := builtinFuncCache[int]{}
 	ctx := createContext(t)

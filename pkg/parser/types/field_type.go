@@ -633,10 +633,12 @@ func (ft *FieldType) Restore(ctx *format.RestoreCtx) error {
 
 // RestoreAsCastType is used for write AST back to string.
 func (ft *FieldType) RestoreAsCastType(ctx *format.RestoreCtx, explicitCharset bool) {
+	forExpressionKey := ctx.Flags.HasRestoreForExpressionKey()
 	switch ft.tp {
 	case mysql.TypeVarString, mysql.TypeString:
 		skipWriteBinary := false
-		if ft.charset == charset.CharsetBin && ft.collate == charset.CollationBin {
+		isBinaryString := ft.charset == charset.CharsetBin && ft.collate == charset.CollationBin
+		if isBinaryString && (!forExpressionKey || ft.tp == mysql.TypeString) {
 			ctx.WriteKeyWord("BINARY")
 			skipWriteBinary = true
 		} else {
@@ -646,12 +648,16 @@ func (ft *FieldType) RestoreAsCastType(ctx *format.RestoreCtx, explicitCharset b
 			ctx.WritePlainf("(%d)", ft.flen)
 		}
 		if !explicitCharset {
+			// CHAR ... BINARY does not pad with zeroes like BINARY(n).
+			if isBinaryString && !skipWriteBinary {
+				ctx.WriteKeyWord(" BINARY")
+			}
 			break
 		}
 		if !skipWriteBinary && ft.flag&mysql.BinaryFlag != 0 {
 			ctx.WriteKeyWord(" BINARY")
 		}
-		if ft.charset != charset.CharsetBin && ft.charset != mysql.DefaultCharset {
+		if forExpressionKey || (ft.charset != charset.CharsetBin && ft.charset != mysql.DefaultCharset) {
 			ctx.WriteKeyWord(" CHARSET ")
 			ctx.WriteKeyWord(ft.charset)
 		}
@@ -690,6 +696,9 @@ func (ft *FieldType) RestoreAsCastType(ctx *format.RestoreCtx, explicitCharset b
 		ctx.WriteKeyWord("YEAR")
 	case mysql.TypeTiDBVectorFloat32:
 		ctx.WriteKeyWord("VECTOR")
+		if forExpressionKey && ft.flen != UnspecifiedLength {
+			ctx.WritePlainf("(%d)", ft.flen)
+		}
 	}
 	if ft.array {
 		ctx.WritePlain(" ")

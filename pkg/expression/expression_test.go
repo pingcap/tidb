@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/errctx"
+	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -27,6 +29,222 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSharedExpressionRewrite(t *testing.T) {
+	ctx := createContext(t)
+	shared := make(SharedExpressions)
+	protected := shared.WithContext(ctx)
+	require.False(t, ctx.MayHaveSharedExpressions())
+	require.False(t, exprstatic.NewEvalContext().MayHaveSharedExpressions())
+	require.True(t, protected.GetEvalCtx().MayHaveSharedExpressions())
+	checkCopy := func(t *testing.T, original, rewritten *ScalarFunction) {
+		t.Helper()
+		require.NotSame(t, original, rewritten)
+		require.NotSame(t, original.RetType, rewritten.RetType)
+		require.Same(t, original.RetType, original.Function.getRetTp())
+		require.Same(t, rewritten.RetType, rewritten.Function.getRetTp())
+		require.Equal(t, original.IsExplicitCharset(), rewritten.IsExplicitCharset())
+	}
+
+	t.Run("unchanged folding keeps shared nodes", func(t *testing.T) {
+		col := newColumn(1)
+		plus, err := NewFunctionBase(ctx, ast.Plus, col.RetType, col, NewOne())
+		require.NoError(t, err)
+		caseWhen, err := NewFunctionBase(ctx, ast.Case, col.RetType, col, NewOne(), NewZero())
+		require.NoError(t, err)
+		ifNull, err := NewFunctionBase(ctx, ast.Ifnull, col.RetType, col, NewOne())
+		require.NoError(t, err)
+		for _, expr := range []Expression{col, NewOne(), plus, caseWhen, ifNull} {
+			shared.Mark(expr)
+			require.Same(t, expr, FoldConstant(protected, expr), "%T", expr)
+		}
+	})
+	t.Run("folded IFNULL preserves shared input collation", func(t *testing.T) {
+		unused, second := NewStrConst("unused"), NewStrConst("value")
+		unused.RetType.SetCollate("utf8mb4_bin")
+		second.RetType.SetCollate("utf8mb4_general_ci")
+		// Keep IF unfolded so IFNULL initially infers its collation from both arguments.
+		first, err := NewFunctionBase(ctx, ast.If, unused.RetType, NewOne(), NewNull(), unused)
+		require.NoError(t, err)
+		parent, err := NewFunctionBase(ctx, ast.Ifnull, second.RetType, first, second)
+		require.NoError(t, err)
+		originalType := parent.GetType(ctx).Clone()
+		require.NotEqual(t, originalType.GetCollate(), second.RetType.GetCollate())
+		shared.Mark(parent)
+		folded := FoldConstant(protected, parent)
+		require.True(t, originalType.Equals(parent.GetType(ctx)))
+		require.NotSame(t, second, folded)
+		require.Equal(t, second.RetType.GetCharset(), folded.GetType(ctx).GetCharset())
+		require.Equal(t, second.RetType.GetCollate(), folded.GetType(ctx).GetCollate())
+
+		outer, err := NewFunctionBase(ctx, ast.Ifnull, parent.GetType(ctx), first, parent)
+		require.NoError(t, err)
+		outerType := outer.GetType(ctx).Clone()
+		shared.Mark(outer)
+		folded = FoldConstant(protected, outer)
+		require.True(t, originalType.Equals(parent.GetType(ctx)))
+		require.True(t, outerType.Equals(outer.GetType(ctx)))
+		require.Equal(t, second.RetType.GetCollate(), folded.GetType(ctx).GetCollate())
+	})
+	t.Run("folded constants only copy shared types", func(t *testing.T) {
+		ctx := createContext(t)
+		plain := exprctx.WithNullRejectCheck(ctx.GetExprCtx())
+		protected := shared.WithContext(plain)
+		check := func(name string, expr Expression, retType *types.FieldType) {
+			t.Run(name, func(t *testing.T) {
+				for _, foldCtx := range []BuildContext{plain, protected} {
+					folded := FoldConstant(foldCtx, expr)
+					require.IsType(t, &Constant{}, folded)
+					require.Same(t, retType, folded.(*Constant).RetType)
+				}
+				shared.Mark(expr)
+				originalType := retType.Clone()
+				folded := FoldConstant(protected, expr)
+				require.IsType(t, &Constant{}, folded)
+				foldedType := folded.(*Constant).RetType
+				require.NotSame(t, retType, foldedType)
+				require.Equal(t, originalType, foldedType)
+				foldedType.SetDecimal(originalType.GetDecimal() + 1)
+				require.Equal(t, originalType, retType)
+			})
+		}
+		for _, deferred := range []bool{false, true} {
+			name := "ISNULL"
+			arg := NewOne()
+			if deferred {
+				name += " deferred"
+				arg.DeferredExpr = NewOne()
+			}
+			parent, err := NewFunctionBase(ctx, ast.IsNull, types.NewFieldType(mysql.TypeLonglong), arg)
+			require.NoError(t, err)
+			check(name, parent, parent.GetType(ctx))
+		}
+		for _, name := range []string{ast.Plus, ast.Field} {
+			// Replacing the column with 1 yields NULL for PLUS and 0 for FIELD.
+			parent, err := NewFunctionBase(ctx, name, types.NewFieldType(mysql.TypeLonglong), newColumn(1), NewNull())
+			require.NoError(t, err)
+			check(name, parent, parent.GetType(ctx))
+		}
+		param := NewOne()
+		param.ParamMarker = &ParamMarker{order: 0}
+		ctx.GetSessionVars().PlanCacheParams.Append(types.NewIntDatum(1))
+		check("parameter", param, param.RetType)
+		deferred := NewOne()
+		deferred.DeferredExpr = NewOne()
+		check("deferred", deferred, deferred.RetType)
+	})
+
+	t.Run("hybrid control function", func(t *testing.T) {
+		enumTp := types.NewFieldType(mysql.TypeEnum)
+		enumTp.SetElems([]string{"one", "two"})
+		enumCol := &Column{RetType: enumTp, UniqueID: 2}
+		cond := newColumn(1)
+		expr, err := newFunctionForTest(ctx, ast.If, cond, enumCol, NewStrConst("one"))
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		originalType := original.RetType.Clone()
+		originalArg := original.GetArgs()[1]
+		shared.Mark(original)
+		rewritten := TryPushCastIntoControlFunctionForHybridType(protected, original, types.NewFieldType(mysql.TypeLonglong)).(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, originalType.Equals(original.RetType))
+		require.Same(t, originalArg, original.GetArgs()[1])
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+		require.NotSame(t, original.GetArgs()[1], rewritten.GetArgs()[1])
+	})
+	t.Run("decimal propagation", func(t *testing.T) {
+		tp := types.NewFieldType(mysql.TypeNewDecimal)
+		tp.SetFlen(9)
+		tp.SetDecimal(8)
+		expr, err := newFunctionForTest(ctx, ast.Div, &Column{RetType: tp, UniqueID: 1}, NewInt64Const(36000))
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		originalType := original.RetType.Clone()
+		shared.Mark(original)
+		args := []Expression{original}
+		PropagateType(protected.GetEvalCtx(), types.ETReal, args...)
+		rewritten := args[0].(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, originalType.Equals(original.RetType))
+		require.NotEqual(t, original.RetType.GetDecimal(), rewritten.RetType.GetDecimal())
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+		require.Same(t, original.GetArgs()[1], rewritten.GetArgs()[1])
+	})
+	t.Run("folded child", func(t *testing.T) {
+		expr, err := newFunctionForTest(ctx, ast.Plus, newColumn(1), NewOne())
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		shared.Mark(original)
+		parent, err := NewFunctionBase(protected, ast.If, original.RetType, NewOne(), original, NewZero())
+		require.NoError(t, err)
+		rewritten := FoldConstant(protected, parent).(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+		require.Same(t, original, FoldConstant(ctx, parent))
+	})
+	t.Run("JSON parsing flag", func(t *testing.T) {
+		col := &Column{RetType: types.NewFieldType(mysql.TypeVarString), UniqueID: 1}
+		original := BuildCastFunction(ctx, col, types.NewFieldType(mysql.TypeJSON)).(*ScalarFunction)
+		original.SetExplicitCharset(true)
+		shared.Mark(original)
+		rewritten := DisableParseJSONFlag4Expr(protected.GetEvalCtx(), original).(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, mysql.HasParseToJSONFlag(original.RetType.GetFlag()))
+		require.False(t, mysql.HasParseToJSONFlag(rewritten.RetType.GetFlag()))
+		require.Same(t, original.GetArgs()[0], rewritten.GetArgs()[0])
+	})
+	t.Run("unpublished node and ordinary context", func(t *testing.T) {
+		expr := newColumn(1)
+		require.Same(t, expr, cloneIfShared(nil, expr))
+		require.Same(t, expr, cloneIfShared(protected.GetEvalCtx(), expr))
+		shared.Mark(expr)
+		require.Same(t, expr, cloneIfShared(ctx, expr))
+		require.NotSame(t, expr, cloneIfShared(protected.GetEvalCtx(), expr))
+	})
+	t.Run("extract input scale", func(t *testing.T) {
+		col := &Column{RetType: types.NewFieldType(mysql.TypeVarString), UniqueID: 1}
+		expr, err := newFunctionForTest(ctx, ast.Concat, col, NewStrConst("00:00:00"))
+		require.NoError(t, err)
+		original := expr.(*ScalarFunction)
+		originalType := original.RetType.Clone()
+		shared.Mark(original)
+		extract, err := newFunctionForTest(protected, ast.Extract, NewStrConst("day_second"), original)
+		require.NoError(t, err)
+		rewritten := extract.(*ScalarFunction).GetArgs()[1].(*ScalarFunction)
+		checkCopy(t, original, rewritten)
+		require.True(t, originalType.Equals(original.RetType))
+		require.Equal(t, types.MaxFsp, rewritten.RetType.GetDecimal())
+	})
+	t.Run("context override", func(t *testing.T) {
+		expr := newColumn(1)
+		shared.Mark(expr)
+		override := protected
+		for _, level := range []errctx.Level{errctx.LevelWarn, errctx.LevelIgnore} {
+			override = exprctx.CtxWithHandleTruncateErrLevel(override, level)
+			require.True(t, override.GetEvalCtx().MayHaveSharedExpressions())
+			require.NotSame(t, expr, cloneIfShared(override.GetEvalCtx(), expr))
+			ordinary := exprctx.CtxWithHandleTruncateErrLevel(ctx, level)
+			require.False(t, ordinary.GetEvalCtx().MayHaveSharedExpressions())
+			require.Same(t, expr, cloneIfShared(ordinary.GetEvalCtx(), expr))
+		}
+	})
+	for _, constantIndex := range []int{0, 1} {
+		t.Run("year comparison", func(t *testing.T) {
+			original := NewInt64Const(99)
+			col := &Column{RetType: types.NewFieldType(mysql.TypeYear), UniqueID: 1}
+			args := []Expression{col, col}
+			args[constantIndex] = original
+			shared.Mark(original)
+			cmp, err := newFunctionForTest(protected, ast.EQ, args...)
+			require.NoError(t, err)
+			rewritten := cmp.(*ScalarFunction).GetArgs()[constantIndex].(*Constant)
+			require.NotSame(t, original, rewritten)
+			require.Equal(t, int64(99), original.Value.GetInt64())
+			require.Equal(t, int64(1999), rewritten.Value.GetInt64())
+			require.Same(t, col, cmp.(*ScalarFunction).GetArgs()[1-constantIndex])
+		})
+	}
+}
 
 func TestNewValuesFunc(t *testing.T) {
 	ctx := createContext(t)

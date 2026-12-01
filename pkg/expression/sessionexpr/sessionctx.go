@@ -190,6 +190,9 @@ func (ctx *EvalContext) CtxID() uint64 {
 	return ctx.sctx.GetSessionVars().StmtCtx.CtxID()
 }
 
+// MayHaveSharedExpressions returns false for the base session context.
+func (ctx *EvalContext) MayHaveSharedExpressions() bool { return false }
+
 // SQLMode returns the sql mode
 func (ctx *EvalContext) SQLMode() mysql.SQLMode {
 	return ctx.sctx.GetSessionVars().SQLMode

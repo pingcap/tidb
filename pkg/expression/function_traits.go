@@ -251,6 +251,27 @@ var mutableEffectsFunctions = map[string]struct{}{
 	ast.AnyValue:    {},
 }
 
+// IsFunctionSafeToReuse reports whether a lower-case function name can be reused
+// within one statement before rewriting and constant folding. It classifies only
+// the function itself; callers must also check its arguments.
+func IsFunctionSafeToReuse(name string) bool {
+	if !IsFunctionSupported(name) {
+		return false
+	}
+	if _, ok := mutableEffectsFunctions[name]; ok {
+		return false
+	}
+	if _, ok := unFoldableFunctions[name]; ok {
+		return false
+	}
+	// These stateful functions are not covered by the categories above.
+	switch name {
+	case ast.LastInsertId, ast.GetLock, ast.ReleaseLock, ast.ReleaseAllLocks, ast.IsFreeLock, ast.IsUsedLock:
+		return false
+	}
+	return true
+}
+
 // some functions do NOT have right implementations, but may have noop ones(like with any inputs, always return 1)
 // if apps really need these "funcs" to run, we offer sys var(tidb_enable_noop_functions) to enable noop usage
 var noopFuncs = map[string]struct{}{}

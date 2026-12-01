@@ -81,6 +81,13 @@ func (n *ValueExpr) SetValue(res any) {
 
 // Restore implements Node interface.
 func (n *ValueExpr) Restore(ctx *format.RestoreCtx) error {
+	if ctx.Flags.HasRestoreForExpressionKey() {
+		return n.restoreForExpressionKey(ctx)
+	}
+	return n.restoreSQL(ctx)
+}
+
+func (n *ValueExpr) restoreSQL(ctx *format.RestoreCtx) error {
 	switch n.Kind() {
 	case types.KindNull:
 		ctx.WriteKeyWord("NULL")
@@ -134,6 +141,40 @@ func (n *ValueExpr) Restore(ctx *format.RestoreCtx) error {
 		return errors.New("Not implemented")
 	default:
 		return errors.New("can't format to string")
+	}
+	return nil
+}
+
+// restoreForExpressionKey preserves literal syntax that can affect expression semantics.
+func (n *ValueExpr) restoreForExpressionKey(ctx *format.RestoreCtx) error {
+	switch n.Kind() {
+	case types.KindString:
+		if n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0 && n.Type.GetCharset() != "" &&
+			!ctx.Flags.HasStringWithoutCharset() &&
+			(!ctx.Flags.HasStringWithoutDefaultCharset() || n.Type.GetCharset() != mysql.DefaultCharset) {
+			ctx.WritePlain("_")
+			ctx.WriteKeyWord(n.Type.GetCharset())
+		}
+		ctx.WriteString(strings.ReplaceAll(n.GetString(), "\\", "\\\\"))
+	case types.KindMysqlDecimal:
+		value := n.GetMysqlDecimal().String()
+		ctx.WritePlain(value)
+		if !strings.ContainsRune(value, '.') {
+			ctx.WritePlain(".")
+		}
+	case types.KindBinaryLiteral:
+		if n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0 {
+			ctx.WritePlain("_")
+			ctx.WriteKeyWord(n.Type.GetCharset())
+			ctx.WritePlain(" ")
+		}
+		if n.Type.GetFlag()&mysql.UnsignedFlag != 0 {
+			ctx.WritePlainf("x'%x'", n.GetBytes())
+		} else {
+			ctx.WritePlain(n.GetBinaryLiteral().ToBitLiteralString(false))
+		}
+	default:
+		return n.restoreSQL(ctx)
 	}
 	return nil
 }

@@ -65,6 +65,9 @@ type EvalContext interface {
 	ParamValues
 	// CtxID indicates the id of the context.
 	CtxID() uint64
+	// MayHaveSharedExpressions indicates whether expressions may belong to a shared rewrite cache.
+	// Context wrappers must preserve this capability of the underlying context.
+	MayHaveSharedExpressions() bool
 	// SQLMode returns the sql mode
 	SQLMode() mysql.SQLMode
 	// TypeCtx returns the types.Context
@@ -177,6 +180,11 @@ type innerOverrideEvalContext struct {
 	EvalContext
 	typeCtx types.Context
 	errCtx  errctx.Context
+}
+
+// Unwrap preserves access to optional capabilities of the underlying context.
+func (ctx *innerOverrideEvalContext) Unwrap() EvalContext {
+	return ctx.EvalContext
 }
 
 // TypeCtx implements EvalContext.TypeCtx
