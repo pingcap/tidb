@@ -609,11 +609,10 @@ func (b *builtinInetAtonSig) evalInt(ctx EvalContext, row chunk.Row) (int64, boo
 	if err != nil || isNull {
 		return 0, true, err
 	}
-	// MySQL returns NULL with a warning for invalid input.
+	// Invalid input is NULL with a warning, or an error in strict DML.
 	invalid := func() (int64, bool, error) {
-		tc := typeCtx(ctx)
-		tc.AppendWarning(errWrongValueForType.FastGenByArgs("string", val, "inet_aton"))
-		return 0, true, nil
+		ec := errCtx(ctx)
+		return 0, true, ec.HandleError(errWrongValueForType.FastGenByArgs("string", val, "inet_aton"))
 	}
 	// ip address should not end with '.'.
 	if len(val) == 0 || val[len(val)-1] == '.' {
