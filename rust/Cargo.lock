@@ -11135,6 +11135,7 @@ dependencies = [
  "tidb-codec",
  "tidb-cpuprofile",
  "tidb-datatype",
+ "tidb-failpoint",
  "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",

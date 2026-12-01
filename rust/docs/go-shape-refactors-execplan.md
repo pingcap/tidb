@@ -586,6 +586,10 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   them), `txnRetryPreExecError` / `preCommitHook` (Go's transaction-history
   `session.retry`; Rust replays one statement), and the index merge
   reader's 19 (Go's worker goroutines; the Rust reader is serial).
+- [x] R5-9 (2026-12-01) `pkg/statistics/handle/globalstats`: all six (the
+  IO and CPU workers' panics and errors, `PanicSameTime`/`ErrorSameTime` in
+  both). Tests: Go's six `TestGlobalStats*` failpoint tests (ANALYZE
+  survives each).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

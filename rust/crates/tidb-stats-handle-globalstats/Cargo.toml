@@ -11,6 +11,7 @@ description = "TiDB pkg/statistics/handle/globalstats (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 hashbrown.workspace = true
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-stats = { path = "../tidb-stats" }
@@ -35,4 +36,5 @@ name = "global_stats"
 harness = false
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
