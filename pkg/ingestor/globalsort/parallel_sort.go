@@ -48,23 +48,30 @@ func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
 		}
 		slices.SortFunc(samples[:], compare)
 		pivot := samples[len(samples)/2]
-		left, right := 0, len(data)-1
-		for left <= right {
-			for left <= right && compare(data[left], pivot) < 0 {
-				left++
+		var boundary int
+		select {
+		case tokens <- struct{}{}:
+			// Partition disjoint halves while a worker slot is available.
+			middle := len(data) / 2
+			done := make(chan int, 1)
+			go func() {
+				done <- partitionForSort(data[:middle], pivot, compare)
+			}()
+			right := partitionForSort(data[middle:], pivot, compare)
+			left := <-done
+			// Return the partition slot before scheduling either child.
+			<-tokens
+			// Each half has low keys followed by high keys. Exchange the
+			// misplaced high tail of the left half and low head of the right
+			// half; their combined low range then has left+right elements.
+			for i, j := left, middle+right-1; i < middle && j >= middle; i, j = i+1, j-1 {
+				data[i], data[j] = data[j], data[i]
 			}
-			for left <= right && compare(data[right], pivot) > 0 {
-				right--
-			}
-			if left > right {
-				break
-			}
-			data[left], data[right] = data[right], data[left]
-			// Advance both cursors on equal elements, including all-equal inputs.
-			left++
-			right--
+			boundary = left + right
+		default:
+			boundary = partitionForSort(data, pivot, compare)
 		}
-		smaller, larger := data[:right+1], data[left:]
+		smaller, larger := data[:boundary], data[boundary:]
 		if len(smaller) > len(larger) {
 			smaller, larger = larger, smaller
 		}
@@ -87,4 +94,26 @@ func parallelSort[T any](data []T, compare func(T, T) int, concurrency int) {
 	// bounding work to O(n log n) even when the sampled pivots are poor.
 	sortRange(data, 2*bits.Len(uint(len(data))))
 	workers.Wait()
+}
+
+// partitionForSort returns a split where data[:split] <= pivot <= data[split:].
+// The pivot need not occur in data, since each half is partitioned independently.
+func partitionForSort[T any](data []T, pivot T, compare func(T, T) int) int {
+	left, right := 0, len(data)-1
+	for left <= right {
+		for left <= right && compare(data[left], pivot) < 0 {
+			left++
+		}
+		for left <= right && compare(data[right], pivot) > 0 {
+			right--
+		}
+		if left > right {
+			break
+		}
+		data[left], data[right] = data[right], data[left]
+		// Advance both cursors on equal elements, including all-equal inputs.
+		left++
+		right--
+	}
+	return left
 }

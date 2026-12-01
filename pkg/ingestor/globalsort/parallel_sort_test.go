@@ -33,6 +33,27 @@ import (
 )
 
 func TestParallelSort(t *testing.T) {
+	t.Run("partition", func(t *testing.T) {
+		for _, input := range [][]int{nil, {1}, {1, 1, 1}, {0, 1, 2, 3}, {3, 1, 2, 0, 1}} {
+			want := slices.Clone(input)
+			slices.Sort(want)
+			for _, pivot := range []int{-1, 0, 1, 2, 3, 4} {
+				data := slices.Clone(input)
+				boundary := partitionForSort(data, pivot, cmp.Compare[int])
+				require.GreaterOrEqual(t, boundary, 0)
+				require.LessOrEqual(t, boundary, len(data))
+				for _, value := range data[:boundary] {
+					require.LessOrEqual(t, value, pivot)
+				}
+				for _, value := range data[boundary:] {
+					require.GreaterOrEqual(t, value, pivot)
+				}
+				slices.Sort(data)
+				require.Equal(t, want, data)
+			}
+		}
+	})
+
 	type pair struct {
 		key   int
 		value int
@@ -174,11 +195,18 @@ func TestParallelSortConcurrency(t *testing.T) {
 }
 
 func BenchmarkParallelSort(b *testing.B) {
+	for _, size := range []int{1 << 18, 1 << 20} {
+		b.Run(fmt.Sprintf("n=%d", size), func(b *testing.B) {
+			benchmarkParallelSort(b, size)
+		})
+	}
+}
+
+func benchmarkParallelSort(b *testing.B, size int) {
 	type kv struct {
 		key   []byte
 		value []byte
 	}
-	const size = 1 << 18
 	compare := func(a, b kv) int { return bytes.Compare(a.key, b.key) }
 	for _, keySize := range []int{16, 256} {
 		keys := make([]byte, size*keySize)
