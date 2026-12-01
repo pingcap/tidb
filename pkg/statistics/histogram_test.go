@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
@@ -70,25 +71,33 @@ func TestConvertBlobHistogramToEnum(t *testing.T) {
 		return hist
 	}
 
+	// U+200B is equal to the empty string in utf8mb4_unicode_ci, but it's not stored as an empty bound.
+	unicodeCITp := newEnumTp("a", "\u200b")
+	unicodeCITp.SetCollate("utf8mb4_unicode_ci")
+	require.Zero(t, collate.GetCollator(unicodeCITp.GetCollate()).Compare("", "\u200b"))
+
 	testCases := []struct {
-		tp *types.FieldType
-		// expectedLowestIndex is the index of the ENUM value that the empty bound is converted to.
-		expectedLowestIndex uint64
+		tp     *types.FieldType
+		bounds []string
+		// expectedIndexes are the indexes of the ENUM values that the bounds are converted to.
+		expectedIndexes []uint64
 	}{
 		// The empty string is not an element of the ENUM, so the empty bound is the invalid value.
-		{newEnumTp("a", "b"), 0},
+		{newEnumTp("a", "b"), []string{"", "a", "b"}, []uint64{0, 1, 2}},
 		// The empty string is an element of the ENUM.
-		{newEnumTp("", "a", "b"), 1},
+		{newEnumTp("", "a", "b"), []string{"", "a", "b"}, []uint64{1, 2, 3}},
+		// No element is the empty string, so the empty bound is still the invalid value.
+		{unicodeCITp, []string{"", "a", "\u200b"}, []uint64{0, 1, 2}},
 	}
 	for _, testCase := range testCases {
-		blobHist := newBlobHist("", "a", "b")
+		blobHist := newBlobHist(testCase.bounds...)
 		enumHist, err := blobHist.ConvertTo(tctx, testCase.tp)
 		require.NoError(t, err)
-		require.Equal(t, 3, enumHist.Len())
+		require.Equal(t, len(testCase.expectedIndexes), enumHist.Len())
 		for i := range enumHist.Len() {
 			for _, bound := range []*types.Datum{enumHist.GetLower(i), enumHist.GetUpper(i)} {
 				require.Equal(t, types.KindMysqlEnum, bound.Kind())
-				require.Equal(t, testCase.expectedLowestIndex+uint64(i), bound.GetMysqlEnum().Value)
+				require.Equal(t, testCase.expectedIndexes[i], bound.GetMysqlEnum().Value)
 			}
 		}
 		// It's converted back to the same bounds.
@@ -117,6 +126,9 @@ func TestConvertBlobHistogramToEnum(t *testing.T) {
 	// The normal conversion is used if the empty string is an element of the ENUM.
 	_, ok = EnumZeroValueFromBlobBound(emptyBound, newEnumTp("", "a"))
 	require.False(t, ok)
+	// An element that is only equal to the empty string in the collation doesn't count.
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, unicodeCITp)
+	require.True(t, ok)
 	zero, ok := EnumZeroValueFromBlobBound(emptyBound, newEnumTp("a", "b"))
 	require.True(t, ok)
 	require.Equal(t, types.KindMysqlEnum, zero.Kind())
