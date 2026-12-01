@@ -85,16 +85,10 @@ func preserveRetryableSubJobProgress(
 	if !postSubSnapshot.IsNormal() {
 		return
 	}
-	// Preserve out-of-transaction reorg progress and warnings across entry-baseline
-	// step rollbacks so backfill resumes from committed chunks cleanly.
-	dstSub.RowCount = postSubSnapshot.RowCount
-	dstSub.Warning = postSubSnapshot.Warning
-	dstSub.ReorgStage = postSubSnapshot.ReorgStage
-	dstSub.AnalyzeState = postSubSnapshot.AnalyzeState
-	if prevSnapshotVer != 0 && postSubSnapshot.SnapshotVer != 0 {
-		dstSub.SnapshotVer = postSubSnapshot.SnapshotVer
-	}
-	restored.ResumeReason = postStep.ResumeReason
+	// Preserve out-of-transaction reorg warnings across entry-baseline step
+	// rollbacks. Keep the entry RowCount instead of postSubSnapshot.RowCount:
+	// mysql.tidb_ddl_reorg checkpoints start_key only periodically, so persisting
+	// an uncheckpointed RowCount would double-count replayed ranges on retry.
 	if restored.ReorgMeta != nil && postStep.ReorgMeta != nil {
 		if postStep.ReorgMeta.Warnings != nil {
 			restored.ReorgMeta.Warnings = maps.Clone(postStep.ReorgMeta.Warnings)

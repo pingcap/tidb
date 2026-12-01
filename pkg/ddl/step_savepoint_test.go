@@ -91,8 +91,8 @@ func newTestDDLCtx(ctx context.Context, store kv.Storage, ownerMgr owner.Manager
 }
 
 func newSavepointTestWorker(
-	t *testing.T,
 	ctx context.Context,
+	t *testing.T,
 	store kv.Storage,
 	ownerMgr owner.Manager,
 	sctx sessionctx.Context,
@@ -117,7 +117,7 @@ func TestStepSavepointSameTxnAndFallback(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 
 	t.Run("same txn rollback on empty memdb savepoint handles same-length overwrite", func(t *testing.T) {
-		w, sessCtx := newSavepointTestWorker(t, ctx, store, nil, nil)
+		w, sessCtx := newSavepointTestWorker(ctx, t, store, nil, nil)
 		sessCtx.GetSessionVars().TxnCtx = &variable.TransactionContext{}
 
 		job := &model.Job{ID: 101, Version: model.GetJobVerInUse(), Type: model.ActionModifyEngineAttribute}
@@ -139,10 +139,22 @@ func TestStepSavepointSameTxnAndFallback(t *testing.T) {
 		require.NoError(t, err)
 		jobCtx := &jobContext{ctx: ctx, logger: zap.NewNop(), metaMut: meta.NewMutator(txn)}
 
-		// Simulate step mutations (including same-length overwrite + StmtCommit).
+		// Stage and release a statement mutation (including a same-length overwrite) into
+		// the outer MemDB, then confirm rolling back a subsequent statement cannot undo it
+		// while stepSavepoint discards it in place on the same TSO.
+		memBuf := txn.GetMemBuffer()
+		h := memBuf.Staging()
 		require.NoError(t, txn.Set(kv.Key("step-key"), []byte("val1")))
 		require.NoError(t, txn.Set(kv.Key("step-key"), []byte("val2")))
-		w.sess.StmtCommit(ctx)
+		memBuf.Release(h)
+		h2 := memBuf.Staging()
+		require.NoError(t, txn.Set(kv.Key("stmt-only-key"), []byte("tmp")))
+		memBuf.Cleanup(h2)
+		_, err = txn.Get(ctx, kv.Key("stmt-only-key"))
+		require.True(t, kv.ErrNotExist.Equal(err), "%v", err)
+		val, err := txn.Get(ctx, kv.Key("step-key"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("val2"), val.Value)
 		txnCtx.TableDeltaMap[2] = variable.TableDelta{Delta: 9, Count: 11}
 		txnCtx.InsertTTLRowsCount = 99
 
@@ -166,7 +178,7 @@ func TestStepSavepointSameTxnAndFallback(t *testing.T) {
 	t.Run("dirty pre-step memdb falls back to reopen instead of in-place rollback", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		sysTblMgr := ddlmock.NewMockManager(ctrl)
-		w, _ := newSavepointTestWorker(t, ctx, store, nil, nil)
+		w, _ := newSavepointTestWorker(ctx, t, store, nil, nil)
 
 		job := &model.Job{ID: 1011, Version: model.GetJobVerInUse(), Type: model.ActionModifyEngineAttribute}
 		entryBytes, err := job.Encode(true)
@@ -210,7 +222,7 @@ func TestStepSavepointSameTxnAndFallback(t *testing.T) {
 	t.Run("fallback reopens txn and guards durable job bytes", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		sysTblMgr := ddlmock.NewMockManager(ctrl)
-		w, _ := newSavepointTestWorker(t, ctx, store, nil, nil)
+		w, _ := newSavepointTestWorker(ctx, t, store, nil, nil)
 
 		job := &model.Job{ID: 102, Version: model.GetJobVerInUse(), Type: model.ActionModifyEngineAttribute}
 		rawBytes, err := job.Encode(true)
@@ -410,7 +422,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 	t.Run("lost owner aborts before apply", func(t *testing.T) {
 		ctx := context.Background()
 		ownerMgr := owner.NewMockManager(ctx, "not-owner", store, ddlutil.DDLOwnerKey)
-		w, sessCtx := newSavepointTestWorker(t, ctx, store, ownerMgr, nil)
+		w, sessCtx := newSavepointTestWorker(ctx, t, store, ownerMgr, nil)
 		require.NoError(t, w.sess.Begin(ctx))
 		txn, err := w.sess.Txn()
 		require.NoError(t, err)
@@ -436,7 +448,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 
 		workCtx, cancel := context.WithCancel(baseCtx)
 		cancel()
-		w, _ := newSavepointTestWorker(t, workCtx, store, ownerMgr, nil)
+		w, _ := newSavepointTestWorker(workCtx, t, store, ownerMgr, nil)
 		require.NoError(t, w.sess.Begin(baseCtx))
 
 		_, err = w.applyStepOutcome(&jobContext{ctx: baseCtx}, model.NewJobW(&model.Job{ID: 2}, nil), nil, stepOutcome{
@@ -447,7 +459,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 
 	t.Run("revertible cancelled sub-job with error discards writes", func(t *testing.T) {
 		ctx := context.Background()
-		w, _ := newSavepointTestWorker(t, ctx, store, nil, nil)
+		w, _ := newSavepointTestWorker(ctx, t, store, nil, nil)
 		require.NoError(t, w.sess.Begin(ctx))
 		txn, err := w.sess.Txn()
 		require.NoError(t, err)
@@ -501,7 +513,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 			Context: baseCtx,
 			rows:    map[int64][]byte{entryJob.ID: append([]byte(nil), entryBytes...)},
 		}
-		w, _ := newSavepointTestWorker(t, ctx, store, ownerMgr, rowCtx)
+		w, _ := newSavepointTestWorker(ctx, t, store, ownerMgr, rowCtx)
 
 		txn, err := w.prepareTxn(entryJob)
 		require.NoError(t, err)

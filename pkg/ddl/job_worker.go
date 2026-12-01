@@ -1121,7 +1121,7 @@ func (w *worker) runOneJobStep(
 			if !jobCtx.inInnerRunOneJobStep {
 				w.countForPanic(jobCtx, job)
 			} else if err1 := w.loadGlobalVars(vardef.TiDBDDLErrorCountLimit); err1 != nil {
-				jobCtx.logger.Error("load DDL global variable failed", zap.Error(err1))
+				jobCtx.logger.Warn("load DDL global variable failed", zap.Error(err1))
 			}
 		}, false)
 

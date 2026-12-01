@@ -1396,7 +1396,10 @@ func TestStorageClassMultiSchemaBatchFailureRollbackAndRetry(t *testing.T) {
 		tk.MustExec("ADMIN CHECK TABLE t_reorg")
 	})
 
-	t.Run("multi-schema backfill error preserves RowCount and Warnings", func(t *testing.T) {
+	t.Run("multi-schema backfill error restores RowCount and preserves Warnings", func(t *testing.T) {
+		if cluster == nil {
+			t.Skip("region split via mock cluster inspector requires mockstore")
+		}
 		tk.MustExec("CREATE TABLE t_warn (id INT PRIMARY KEY, c1 VARCHAR(20))")
 		for i := 1; i <= 40; i++ {
 			tk.MustExec(fmt.Sprintf("INSERT INTO t_warn VALUES (%d, 'abc')", i))
@@ -1444,7 +1447,7 @@ func TestStorageClassMultiSchemaBatchFailureRollbackAndRetry(t *testing.T) {
 			}
 			jobID.Store(job.ID)
 			if job.ErrorCount > 0 &&
-				job.MultiSchemaInfo.SubJobs[0].RowCount > 0 &&
+				job.MultiSchemaInfo.SubJobs[0].RowCount == 0 &&
 				job.ReorgMeta != nil && len(job.ReorgMeta.Warnings) > 0 {
 				sawPreservedState.Store(true)
 			}
@@ -1452,7 +1455,12 @@ func TestStorageClassMultiSchemaBatchFailureRollbackAndRetry(t *testing.T) {
 
 		tk.MustExec("ALTER TABLE t_warn MODIFY COLUMN c1 INT, STORAGE_CLASS STANDARD")
 		require.True(t, injectedErrOnce.Load())
-		require.True(t, sawPreservedState.Load(), "committed chunk RowCount and Warnings must survive retry")
+		require.True(t, sawPreservedState.Load(), "retry must keep entry RowCount while preserving Warnings")
+		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, histErr)
+		require.NotNil(t, historyJob)
+		require.Positive(t, historyJob.MultiSchemaInfo.SubJobs[0].RowCount)
+		require.LessOrEqual(t, historyJob.MultiSchemaInfo.SubJobs[0].RowCount, int64(40))
 		warnings := tk.MustQuery("SHOW WARNINGS").Rows()
 		require.NotEmpty(t, warnings)
 		tk.MustExec("ADMIN CHECK TABLE t_warn")
@@ -1606,7 +1614,8 @@ func TestStorageClassMultiSchemaKVDiskFullPausePrefix(t *testing.T) {
 			retryPublicCols    int
 			retryPendingColSt  model.SchemaState
 			retryStorageTier   string
-			retryHistoryCount  int
+			retryComment       string
+			retryHistory       [][]any
 		)
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 			if job.Type != model.ActionMultiSchemaChange || job.ErrorCount != 1 {
@@ -1638,15 +1647,13 @@ func TestStorageClassMultiSchemaKVDiskFullPausePrefix(t *testing.T) {
 						}
 					}
 					retryStorageTier = tblInfo.StorageClassTier
+					retryComment = tblInfo.Comment
 				}
 				return nil
 			})
-			rows := tkInspect.MustQuery(
-				"SELECT COUNT(*) FROM mysql.tidb_storage_class_transition_history WHERE table_schema = 'test' AND table_name = 't_pause_discard'",
+			retryHistory = tkInspect.MustQuery(
+				"SELECT direction, state FROM mysql.tidb_storage_class_transition_history WHERE table_schema = 'test' AND table_name = 't_pause_discard' ORDER BY start_ts",
 			).Rows()
-			if len(rows) == 1 {
-				_, _ = fmt.Sscan(rows[0][0].(string), &retryHistoryCount)
-			}
 		})
 
 		tk.MustExec(ddlSQL)
@@ -1659,7 +1666,8 @@ func TestStorageClassMultiSchemaKVDiskFullPausePrefix(t *testing.T) {
 		gotRetryPublicCols := retryPublicCols
 		gotRetryPendingColSt := retryPendingColSt
 		gotRetryStorageTier := retryStorageTier
-		gotRetryHistoryCount := retryHistoryCount
+		gotRetryComment := retryComment
+		gotRetryHistory := retryHistory
 		mu.Unlock()
 		require.True(t, gotSawRetryEntry)
 		require.Equal(t, model.JobStateRunning, gotRetryJobState)
@@ -1671,7 +1679,8 @@ func TestStorageClassMultiSchemaKVDiskFullPausePrefix(t *testing.T) {
 		require.Equal(t, 1, gotRetryPublicCols)
 		require.Equal(t, model.StateWriteReorganization, gotRetryPendingColSt)
 		require.Equal(t, model.StorageClassTierIA, gotRetryStorageTier)
-		require.Equal(t, 1, gotRetryHistoryCount)
+		require.Empty(t, gotRetryComment)
+		require.Equal(t, testkit.Rows("TO_IA RUNNING"), gotRetryHistory)
 
 		finalTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
 			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_pause_discard"))
