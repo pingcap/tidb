@@ -707,6 +707,7 @@ pub(super) fn on_create_view(
         .iter_deref()
         .find(|table| table.read().name.lowercase() == info.name.lowercase())
         .map(|table| table.read().id);
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onDDLCreateView", &mut active.job);
     if old.is_some() && !or_replace {
         return Err(cancel_ddl_job(
             active,

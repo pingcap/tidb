@@ -799,6 +799,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `deliveryJob`). Go `ddl_error_test.go`'s `TestTableError`,
   `TestForeignKeyError`, `TestIndexError`, `TestColumnError`,
   `TestCreateDatabaseError` ported. All mutation-checked.
+- [x] R5-33 (2026-12-01) `pkg/ddl`: `onDDLCreateView` (`onCreateView`,
+  with the job, before the exists check). Session test; mutation-checked.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;

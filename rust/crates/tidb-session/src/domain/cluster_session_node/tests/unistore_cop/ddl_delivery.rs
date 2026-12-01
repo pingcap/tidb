@@ -474,3 +474,28 @@ fn before_init_reorg_meta_sets_the_jobs_reorg_meta() {
     );
     assert_eq!(displayed(concurrency), [["1"]]);
 }
+
+/// Go `onCreateView`'s `onDDLCreateView` (Go `TestCreateViewConcurrently`'s
+/// counter): once per CREATE VIEW job step, with the job.
+#[test]
+fn on_ddl_create_view_sees_each_create_view_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2913)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table create_view_src (a int)");
+    let views = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&views);
+    let _view = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onDDLCreateView", move |job| {
+        let job = job.downcast_mut::<Job>().expect("a DDL job");
+        seen.lock().unwrap().push((job.type_, job.table_name.to_string()));
+    });
+    rows(&mut tk, "create view v1 as select * from create_view_src");
+    rows(&mut tk, "create or replace view v1 as select a from create_view_src");
+    assert_eq!(
+        *views.lock().unwrap(),
+        [
+            (tidb_model::ActionType::ACTION_CREATE_VIEW, "v1".to_owned()),
+            (tidb_model::ActionType::ACTION_CREATE_VIEW, "v1".to_owned()),
+        ]
+    );
+}
