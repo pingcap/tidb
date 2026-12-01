@@ -2005,13 +2005,6 @@ func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session
 				zap.Error(err))
 			return nil
 		}
-		if ddl.IsDropSchemaWithUnknownAffinity(historyJob) {
-			logutil.Logger(ctx).Warn("skip gc affinity groups for drop schema with unknown affinity state",
-				zap.String("category", "gc worker"),
-				zap.Int64("jobID", dr.JobID),
-				zap.Error(err))
-			return nil
-		}
 		return errors.Trace(err)
 	}
 	if len(groupIDs) == 0 {
