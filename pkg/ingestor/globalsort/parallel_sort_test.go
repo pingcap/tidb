@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -282,7 +283,12 @@ func TestParallelSortConcurrency(t *testing.T) {
 }
 
 func BenchmarkParallelSort(b *testing.B) {
-	for _, size := range []int{1 << 18, 1 << 20} {
+	sizes := []int{1 << 18, 1 << 20}
+	// Large fixtures need substantial memory; opt in and filter key/value sizes.
+	if os.Getenv("TIDB_GLOBALSORT_BENCH_LARGE") == "1" {
+		sizes = append(sizes, 10<<20, 100<<20)
+	}
+	for _, size := range sizes {
 		b.Run(fmt.Sprintf("n=%d", size), func(b *testing.B) {
 			benchmarkParallelSort(b, size)
 		})
