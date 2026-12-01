@@ -15,6 +15,7 @@
 package ddl
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"regexp"
@@ -22,7 +23,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -164,6 +167,45 @@ func getStorageClassIntervalKeyKind(tbInfo *model.TableInfo) (storageClassInterv
 	return 0, errStorageClassIntervalUnsupportedPartition()
 }
 
+// checkStorageClassRulesForNewPartitionKey checks the storage class rules of a
+// table as new rules when ALTER TABLE ... PARTITION BY gives it a new partition
+// key, which can give the rules a new meaning. It skips a key that does not
+// change and a move between string keys, where a value starting with INTERVAL
+// stays the boundary literal an older version stored.
+func checkStorageClassRulesForNewPartitionKey(oldTbInfo, newTbInfo *model.TableInfo) error {
+	if !storageClassPartitionKeyChanged(oldTbInfo.Partition, newTbInfo.Partition) ||
+		(isStorageClassStringRangeKey(oldTbInfo) && isStorageClassStringRangeKey(newTbInfo)) {
+		return nil
+	}
+	return checkStorageClassLessThanPartitionKey(newTbInfo.EngineAttribute, newTbInfo)
+}
+
+func storageClassPartitionKeyChanged(oldPI, newPI *model.PartitionInfo) bool {
+	if oldPI == nil || newPI == nil || oldPI.Type == ast.PartitionTypeNone {
+		return true
+	}
+	if oldPI.Type != newPI.Type || !strings.EqualFold(oldPI.Expr, newPI.Expr) || len(oldPI.Columns) != len(newPI.Columns) {
+		return true
+	}
+	for i := range oldPI.Columns {
+		if oldPI.Columns[i].L != newPI.Columns[i].L {
+			return true
+		}
+	}
+	return false
+}
+
+// isStorageClassStringRangeKey reports whether tbInfo is partitioned by RANGE
+// COLUMNS on a single string column.
+func isStorageClassStringRangeKey(tbInfo *model.TableInfo) bool {
+	pi := tbInfo.Partition
+	if pi == nil || pi.Type != ast.PartitionTypeRange || len(pi.Columns) != 1 {
+		return false
+	}
+	col := findColumnByName(pi.Columns[0].L, tbInfo)
+	return col != nil && types.IsString(col.GetType())
+}
+
 // convertStorageClassIntervalToLessThan converts an interval to the 'less_than'
 // literal it stands for at now, in the partition key domain, so partitions are
 // matched exactly as for a literal selector.
@@ -238,12 +280,13 @@ func checkStorageClassLessThanPartitionKey(engineAttribute string, tbInfo *model
 	if err != nil {
 		return err
 	}
-	integerRangeKey := tbInfo.Partition != nil && tbInfo.Partition.Type == ast.PartitionTypeRange && len(tbInfo.Partition.Columns) == 0
+	rangeKey := tbInfo.Partition.Type == ast.PartitionTypeRange
+	integerRangeKey := rangeKey && len(tbInfo.Partition.Columns) == 0
 	for _, def := range settings.Defs {
 		if def.LessThan == nil {
 			continue
 		}
-		_, isInterval, err := parseStorageClassInterval(*def.LessThan)
+		interval, isInterval, err := parseStorageClassInterval(*def.LessThan)
 		if err != nil {
 			return err
 		}
@@ -252,10 +295,69 @@ func checkStorageClassLessThanPartitionKey(engineAttribute string, tbInfo *model
 				return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs(fmt.Sprintf(
 					"'less_than' value '%-.64s' is a date, but the RANGE partition key is an integer; use 'INTERVAL <n> <unit>' or an integer value", *def.LessThan))
 			}
+			// Parse every literal, even one that no partition reaches, such as
+			// when names_in names every partition.
+			if rangeKey {
+				if err := checkStorageClassLessThanValue(tbInfo, *def.LessThan); err != nil {
+					return err
+				}
+			}
 			continue
+		}
+		if err := checkStorageClassIntervalDef(def); err != nil {
+			return err
 		}
 		if _, err := getStorageClassIntervalKeyKind(tbInfo); err != nil {
 			return err
+		}
+		// An out-of-range interval does not depend on the time, so reject it
+		// now rather than when a partition first reaches the rule.
+		if _, err := interval.lessThanTime(storageClassIntervalNow()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkStorageClassIntervalCompatibility rejects a new rule with an interval
+// selector until every TiDB node evaluates intervals. During a rolling upgrade a
+// CREATE TABLE on an upgraded node stores the rule through an older owner, and
+// older nodes would then fail partition DDL on the table.
+func checkStorageClassIntervalCompatibility(ctx context.Context, engineAttribute string) error {
+	if engineAttribute == "" {
+		return nil
+	}
+	// A malformed rule is reported by the other admission checks or the job.
+	attr, err := model.ParseEngineAttributeFromString(engineAttribute)
+	if err != nil || attr.StorageClass == nil {
+		return nil
+	}
+	settings, err := BuildStorageClassSettingsFromJSON(attr.StorageClass)
+	if err != nil {
+		return nil
+	}
+	hasInterval := false
+	for _, def := range settings.Defs {
+		if def.LessThan != nil {
+			if _, isInterval, _ := parseStorageClassInterval(*def.LessThan); isInterval {
+				hasInterval = true
+				break
+			}
+		}
+	}
+	if !hasInterval {
+		return nil
+	}
+	servers, err := infosync.GetAllServerInfo(ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if len(servers) == 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("cannot determine whether all TiDB nodes support storage class interval selectors")
+	}
+	for _, server := range servers {
+		if server == nil || !server.StorageClassInterval {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("some TiDB nodes do not support storage class interval selectors; finish upgrading all nodes before using them")
 		}
 	}
 	return nil

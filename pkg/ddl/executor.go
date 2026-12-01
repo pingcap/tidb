@@ -1170,6 +1170,9 @@ func (e *executor) CreateTable(ctx sessionctx.Context, s *ast.CreateTableStmt) (
 		if err = checkStorageClassLessThanPartitionKey(tbInfo.EngineAttribute, tbInfo); err != nil {
 			return err
 		}
+		if err = checkStorageClassIntervalCompatibility(e.ctx, tbInfo.EngineAttribute); err != nil {
+			return err
+		}
 	}
 
 	// Process region split policies from CREATE TABLE
@@ -3028,6 +3031,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	newPartInfo := newMeta.Partition
 	if err = rewritePartitionQueryString(ctx, spec.Partition, newMeta); err != nil {
 		return errors.Trace(err)
+	}
+	if err = checkStorageClassRulesForNewPartitionKey(t.Meta(), newMeta); err != nil {
+		return err
 	}
 
 	if err = handlePartitionPlacement(ctx, newPartInfo); err != nil {

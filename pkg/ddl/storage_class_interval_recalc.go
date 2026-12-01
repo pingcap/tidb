@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
-	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"go.uber.org/zap"
 )
@@ -119,7 +118,7 @@ func shouldApplyStorageClassIntervalRecalculation(tblInfo *model.TableInfo, old,
 }
 
 // storageClassIntervalRecalculator periodically re-evaluates interval
-// selectors on the DDL owner and submits ActionModifyEngineAttribute jobs for
+// selectors on the DDL owner and submits ActionRecalculateStorageClassInterval jobs for
 // tables with partitions newly crossing their less_than time.
 type storageClassIntervalRecalculator struct {
 	infoCache *infoschema.InfoCache
@@ -161,11 +160,6 @@ func (r *storageClassIntervalRecalculator) forgetFinishedJobs() {
 func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 	defer r.forgetPendingJobs()
 	var lastRound time.Time
-	// loggedDisabled makes the disabled log appear once each time the loop sees
-	// the period become zero, and once when a new owner starts with a zero
-	// period. The loop runs one round at a time, so the log never comes before a
-	// round that was running when the period changed.
-	loggedDisabled := false
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -174,31 +168,18 @@ func (r *storageClassIntervalRecalculator) run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		period := storageClassIntervalRecalcPeriod()
-		if period <= 0 {
-			if !loggedDisabled {
-				logutil.DDLLogger().Info("storage class interval recalculation disabled")
-				loggedDisabled = true
-				failpoint.InjectCall("afterStorageClassIntervalRecalcDisabled")
-			}
-		} else {
-			loggedDisabled = false
-			if (lastRound.IsZero() || time.Since(lastRound) >= period) && config.GetGlobalConfig().EnableStorageClass {
-				lastRound = time.Now()
-				r.runRound(ctx)
-				failpoint.InjectCall("afterStorageClassIntervalRecalcRound")
-			}
+		period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
+		failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
+		if period > 0 && (lastRound.IsZero() || time.Since(lastRound) >= period) &&
+			config.GetGlobalConfig().EnableStorageClass {
+			lastRound = time.Now()
+			r.runRound(ctx)
+			failpoint.InjectCall("afterStorageClassIntervalRecalcRound")
 		}
 		checkInterval := storageClassIntervalRecalcCheckInterval
 		failpoint.InjectCall("mockStorageClassIntervalRecalcCheckInterval", &checkInterval)
 		timer.Reset(checkInterval)
 	}
-}
-
-func storageClassIntervalRecalcPeriod() time.Duration {
-	period := time.Duration(vardef.StorageClassIntervalRecalcPeriod.Load())
-	failpoint.InjectCall("mockStorageClassIntervalRecalcPeriod", &period)
-	return period
 }
 
 func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
@@ -217,15 +198,6 @@ func (r *storageClassIntervalRecalculator) runRound(ctx context.Context) {
 	}
 	r.forgetFinishedJobs()
 	now := storageClassIntervalNow()
-	// The downgrade procedure treats the owner as idle when its latest
-	// recalculation line is the disabled one, so every round logs its start and
-	// then reads the period again: a period set to zero before the start line is
-	// seen here, and one set after it leaves the start line as the latest.
-	logutil.DDLLogger().Info("storage class interval recalculation round started", zap.Time("now", now))
-	failpoint.InjectCall("afterStorageClassIntervalRecalcRoundStarted")
-	if storageClassIntervalRecalcPeriod() <= 0 {
-		return
-	}
 	var tables, submitted, failed int
 	defer func() {
 		logutil.DDLLogger().Info("storage class interval recalculation round finished",
@@ -295,25 +267,22 @@ func (r *storageClassIntervalRecalculator) submit(
 	tblInfo *model.TableInfo,
 	toIA []string,
 ) error {
-	query, err := sqlescape.EscapeSQL("ALTER TABLE %n.%n ENGINE_ATTRIBUTE = %?", dbInfo.Name.O, tblInfo.Name.O, tblInfo.EngineAttribute)
-	if err != nil {
-		return errors.Trace(err)
-	}
+	// The job carries the EngineAttribute it read, and does nothing unless the
+	// table still has it and re-evaluation only converts partitions from
+	// STANDARD to IA. It has its own type and no Query: an older owner cancels a
+	// job type it does not know instead of running it as a user ALTER, and BR
+	// incremental restore does not replay it.
 	job := &model.Job{
 		Version:    model.GetJobVerInUse(),
 		SchemaID:   dbInfo.ID,
 		TableID:    tblInfo.ID,
 		SchemaName: dbInfo.Name.L,
 		TableName:  tblInfo.Name.L,
-		Type:       model.ActionModifyEngineAttribute,
+		Type:       model.ActionRecalculateStorageClassInterval,
 		BinlogInfo: &model.HistoryInfo{},
 		TraceInfo:  &tracing.TraceInfo{},
-		Query:      query,
 	}
-	args := &model.ModifyTableEngineAttributeArgs{
-		EngineAttribute:       tblInfo.EngineAttribute,
-		IntervalRecalculation: true,
-	}
+	args := &model.ModifyTableEngineAttributeArgs{EngineAttribute: tblInfo.EngineAttribute}
 	// The job is not checked against READ ONLY databases: like
 	// ActionUpdateTiFlashReplicaStatus, it updates system-managed placement
 	// metadata, not user data.

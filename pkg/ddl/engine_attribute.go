@@ -124,6 +124,7 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
+	intervalRecalculation := job.Type == model.ActionRecalculateStorageClassInterval
 
 	attr, err := model.ParseEngineAttributeFromString(args.EngineAttribute)
 	if err != nil {
@@ -136,11 +137,24 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 		return ver, errors.Trace(err)
 	}
 
-	if args.IntervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
+	if intervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
 		logutil.BgLogger().Info("storage class interval recalculation skipped, engine attribute changed",
 			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O))
 		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 		return ver, nil
+	}
+
+	// An older SQL node submits a new rule without the admission checks, so the
+	// owner repeats them, as the schema read-only check does.
+	if !intervalRecalculation {
+		if err := checkStorageClassLessThanPartitionKey(args.EngineAttribute, tblInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
+		if err := checkStorageClassIntervalCompatibility(jobCtx.ctx, args.EngineAttribute); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
 	}
 
 	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
@@ -150,18 +164,18 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 	oldState := snapshotPhysicalStorageClasses(tblInfo)
 
 	newTblInfo := tblInfo
-	if args.IntervalRecalculation {
+	if intervalRecalculation {
 		// Evaluate on a copy so the checked result is exactly what is applied.
 		newTblInfo = tblInfo.Clone()
 	}
 	// Keep the original string for SHOW CREATE TABLE.
 	newTblInfo.EngineAttribute = args.EngineAttribute
 
-	if err := onAlterTableStorageClassSettings(attr.StorageClass, newTblInfo, !args.IntervalRecalculation); err != nil {
+	if err := onAlterTableStorageClassSettings(attr.StorageClass, newTblInfo); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
-	if args.IntervalRecalculation && !shouldApplyStorageClassIntervalRecalculation(newTblInfo, oldState, snapshotPhysicalStorageClasses(newTblInfo)) {
+	if intervalRecalculation && !shouldApplyStorageClassIntervalRecalculation(newTblInfo, oldState, snapshotPhysicalStorageClasses(newTblInfo)) {
 		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 		return ver, nil
 	}
@@ -217,7 +231,7 @@ func checkpointStorageClassTransitionStep(se *sess.Session, txn kv.Transaction, 
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
-	stagesHistory := job.Type == model.ActionModifyEngineAttribute
+	stagesHistory := job.Type == model.ActionModifyEngineAttribute || job.Type == model.ActionRecalculateStorageClassInterval
 	if job.Type == model.ActionMultiSchemaChange && job.MultiSchemaInfo != nil {
 		for _, sub := range job.MultiSchemaInfo.SubJobs {
 			if sub.Type == model.ActionModifyEngineAttribute {
@@ -312,7 +326,7 @@ func (w *worker) flushPendingStorageClassTransitions(jobCtx *jobContext) error {
 	return nil
 }
 
-func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *model.TableInfo, checkLessThanValues bool) error {
+func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *model.TableInfo) error {
 	if storageClass == nil {
 		return nil
 	}
@@ -329,7 +343,7 @@ func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *mod
 		return errors.Trace(err)
 	}
 	if tblInfo.Partition != nil && len(tblInfo.Partition.Definitions) > 0 {
-		if err = buildStorageClassForPartitions(tblInfo.Partition.Definitions, tblInfo, settings, checkLessThanValues); err != nil {
+		if err = BuildStorageClassForPartitions(tblInfo.Partition.Definitions, tblInfo, settings); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -353,6 +367,9 @@ func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.I
 		return dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
 	}
 	if err = checkStorageClassLessThanPartitionKey(engineAttribute, tb.Meta()); err != nil {
+		return err
+	}
+	if err = checkStorageClassIntervalCompatibility(e.ctx, engineAttribute); err != nil {
 		return err
 	}
 

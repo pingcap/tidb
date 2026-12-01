@@ -83,6 +83,10 @@ type StaticInfo struct {
 	// SchemaReadOnly advertises that this node preserves and enforces DBInfo.ReadOnly.
 	// Older nodes omit it and must prevent activation during a rolling upgrade.
 	SchemaReadOnly bool `json:"schema_read_only,omitempty"`
+	// StorageClassInterval advertises that this node evaluates storage class
+	// 'less_than' interval selectors. Older nodes omit it, and new interval rules
+	// are rejected until every node advertises it.
+	StorageClassInterval bool `json:"storage_class_interval,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.

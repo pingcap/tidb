@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -138,9 +139,75 @@ func TestStorageClassIntervalSelector(t *testing.T) {
 	tk.MustExec(`CREATE TABLE nonpartitioned (dt DATE) ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'`)
 	tk.MustExec(`ALTER TABLE days ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "739215"}}'`)
 
+	// ALTER TABLE ... PARTITION BY checks the rules against the new key: an
+	// interval cannot move to a string key, and a rule a nonpartitioned table
+	// ignored cannot take effect unchecked.
+	tk.MustExec(`CREATE TABLE t_ds (dt DATE, ds VARCHAR(20)) ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'
+PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))`)
+	require.ErrorContains(t, tk.ExecToErr(`ALTER TABLE t_ds PARTITION BY RANGE COLUMNS (ds) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))`),
+		"interval only supports")
+	tk.MustExec(`CREATE TABLE plain_std (dt DATE) ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "STANDARD", "less_than": "INTERVAL 1 YEAR"}}'`)
+	require.ErrorContains(t, tk.ExecToErr(`ALTER TABLE plain_std PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))`),
+		"only supports tier 'IA'")
+	// The rules can change after the SQL node checked them for the new key, so
+	// the owner checks them again: here an ALTER that sets an interval rule runs
+	// first while PARTITION BY onto a string key waits behind it.
+	tk.MustExec(`CREATE TABLE t_race (dt DATE, ds VARCHAR(20)) PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))`)
+	releaseAlter := make(chan struct{})
+	var alterBlocked atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionModifyEngineAttribute && job.TableName == "t_race" && alterBlocked.CompareAndSwap(false, true) {
+			<-releaseAlter
+		}
+	})
+	tkAlter, tkRepartition := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+	tkAlter.MustExec("USE test")
+	tkRepartition.MustExec("USE test")
+	alterErr, repartitionErr := make(chan error, 1), make(chan error, 1)
+	go func() {
+		alterErr <- tkAlter.ExecToErr(`ALTER TABLE t_race ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'`)
+	}()
+	require.Eventually(t, alterBlocked.Load, 10*time.Second, time.Millisecond)
+	go func() {
+		repartitionErr <- tkRepartition.ExecToErr(`ALTER TABLE t_race PARTITION BY RANGE COLUMNS (ds) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))`)
+	}()
+	require.Eventually(t, func() bool {
+		return tk.MustQuery("SELECT COUNT(*) FROM mysql.tidb_ddl_job").Rows()[0][0] == "2"
+	}, 10*time.Second, 10*time.Millisecond)
+	close(releaseAlter)
+	require.NoError(t, <-alterErr)
+	require.ErrorContains(t, <-repartitionErr, "interval only supports")
+	// An out-of-range interval is rejected even when no partition reaches it.
+	require.ErrorContains(t, tk.ExecToErr(`ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": [{"tier": "STANDARD", "names_in": ["p202310", "p202311", "p202312", "p202401", "pmax"]}, {"tier": "IA", "less_than": "INTERVAL 400 YEAR"}]}'`),
+		"out of range")
+
 	// CREATE TABLE ... LIKE copies the interval rule.
 	tk.MustExec("CREATE TABLE t_like LIKE t")
 	require.Equal(t, tiersBefore["p202310"], storageClassPartitionTiers(t, tk, "t_like")["p202310"])
+
+	// While a TiDB node does not support interval selectors, new interval rules
+	// are rejected and literal rules are not.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"new\":{\"storage_class_interval\":true},\"old\":{}}`)")
+	const notUpgraded = "some TiDB nodes do not support storage class interval selectors"
+	require.ErrorContains(t, tk.ExecToErr(`ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 2 YEAR"}}'`), notUpgraded)
+	require.ErrorContains(t, tk.ExecToErr(`CREATE TABLE mixed (dt DATE) ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'
+PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2023-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))`), notUpgraded)
+	tk.MustExec(`ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "2023-10-01"}}'`)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo")
+	tk.MustExec(`ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 2 YEAR"}}'`)
+
+	// A job an older SQL node submits skips admission; the owner repeats the
+	// check. Here the node set changes after admission passed.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionModifyEngineAttribute {
+			require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+				"return(`{\"new\":{\"storage_class_interval\":true},\"old\":{}}`)"))
+		}
+	})
+	require.ErrorContains(t, tk.ExecToErr(`ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 1 YEAR"}}'`), notUpgraded)
+	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo"))
+	require.Contains(t, external.GetTableByName(t, tk, "test", "t").Meta().EngineAttribute, "INTERVAL 2 YEAR")
 }
 
 func TestStorageClassIntervalRecalcPeriodVariable(t *testing.T) {
@@ -175,7 +242,6 @@ type storageClassIntervalRecalcHooks struct {
 	ticks     atomic.Int64
 	period    atomic.Int64
 	submitted atomic.Int64
-	disabled  atomic.Int64
 	rounds    chan struct{}
 	// beforeSubmit runs once, before the next job is submitted.
 	beforeSubmit atomic.Pointer[func()]
@@ -196,9 +262,6 @@ func enableStorageClassIntervalRecalcHooks(t *testing.T) *storageClassIntervalRe
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterStorageClassIntervalRecalcRound", func() {
 		h.rounds <- struct{}{}
-	})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterStorageClassIntervalRecalcDisabled", func() {
-		h.disabled.Add(1)
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeStorageClassIntervalRecalcSubmit", func(int64) {
 		h.submitted.Add(1)
@@ -290,6 +353,10 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		require.NotEqual(t, transitionsBefore, storageClassTransitionCount(t, tk), "the job must stage a TiKV transition")
 	}
+	// The job has its own type and no query, so an older owner cancels it and
+	// BR incremental restore does not replay it.
+	tk.MustQuery("SELECT job_type, query FROM information_schema.ddl_jobs WHERE table_name = 't' ORDER BY job_id DESC LIMIT 1").
+		Check(testkit.Rows("recalculate storage class interval "))
 
 	// The clock moves backwards: partitions would leave IA, so nothing is submitted.
 	h.submitted.Store(0)
@@ -379,7 +446,7 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	tkCancel := testkit.NewTestKit(t, store)
 	var cancelled atomic.Bool
 	cancelJob := func(job *model.Job) {
-		if job.Type == model.ActionModifyEngineAttribute && cancelled.CompareAndSwap(false, true) {
+		if job.Type == model.ActionRecalculateStorageClassInterval && cancelled.CompareAndSwap(false, true) {
 			tkCancel.MustQuery("ADMIN CANCEL DDL JOBS " + strconv.FormatInt(job.ID, 10))
 		}
 	}
@@ -441,60 +508,6 @@ func TestStorageClassIntervalRecalcDisabled(t *testing.T) {
 	})
 	h.waitTicksWithoutRounds(t)
 	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
-	// The disabled log is written once, not on every check.
-	require.EqualValues(t, 1, h.disabled.Load())
-
-	// The period becomes zero while a round is running: the disabled log comes
-	// only after that round finishes.
-	releaseRound := make(chan struct{})
-	roundBlocked := make(chan struct{})
-	blockRound := func() {
-		close(roundBlocked)
-		<-releaseRound
-	}
-	h.beforeSubmit.Store(&blockRound)
-	h.period.Store(int64(time.Millisecond))
-	select {
-	case <-roundBlocked:
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "storage class interval recalculation round did not submit")
-	}
-	h.period.Store(-1)
-	time.Sleep(100 * time.Millisecond)
-	require.EqualValues(t, 1, h.disabled.Load())
-	for len(h.rounds) > 0 {
-		<-h.rounds
-	}
-	close(releaseRound)
-	require.Eventually(t, func() bool { return h.disabled.Load() == 2 }, 10*time.Second, time.Millisecond)
-	require.Len(t, h.rounds, 1, "the blocked round finishes before the disabled log")
-	waitStorageClassJobsDone(t, tk)
-
-	// The period becomes zero after a round decided to start but before it logs
-	// its start: the round reads the period again and submits nothing, although
-	// p202312 has crossed.
-	releaseStart := make(chan struct{})
-	startBlocked := make(chan struct{})
-	var blockStartOnce sync.Once
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterStorageClassIntervalRecalcRoundStarted", func() {
-		blockStartOnce.Do(func() {
-			close(startBlocked)
-			<-releaseStart
-		})
-	})
-	setMockStorageClassIntervalNow(h.now, "2026-12-01 00:00:00")
-	submittedBefore := h.submitted.Load()
-	h.period.Store(int64(time.Millisecond))
-	select {
-	case <-startBlocked:
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "storage class interval recalculation round did not start")
-	}
-	h.period.Store(-1)
-	close(releaseStart)
-	require.Eventually(t, func() bool { return h.disabled.Load() == 3 }, 10*time.Second, time.Millisecond)
-	require.Equal(t, submittedBefore, h.submitted.Load())
-	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202312"])
 }
 
 // TestStorageClassIntervalRecalcUnreachableInvalidLessThan checks that a rule an
@@ -524,6 +537,8 @@ func TestStorageClassIntervalRecalcUnreachableInvalidLessThan(t *testing.T) {
 	require.Contains(t, external.GetTableByName(t, tk, "test", "t").Meta().EngineAttribute, "abc")
 	tk.MustGetErrMsg("ALTER TABLE t ENGINE_ATTRIBUTE = '"+tblInfo.EngineAttribute+"'",
 		"[ddl:8271]Invalid storage class: invalid 'less_than' value: 'abc'")
+	// Partition maintenance keeps using the stored rule.
+	tk.MustExec("ALTER TABLE t REORGANIZE PARTITION pmax INTO (PARTITION p202401 VALUES LESS THAN ('2024-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))")
 
 	// p202311 crosses the less_than time at 2026-11-01 UTC.
 	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
@@ -531,6 +546,6 @@ func TestStorageClassIntervalRecalcUnreachableInvalidLessThan(t *testing.T) {
 		return storageClassPartitionTiers(t, tk, "t")["p202311"] == "IA"
 	}, 10*time.Second, 10*time.Millisecond)
 	waitStorageClassJobsDone(t, tk)
-	require.Equal(t, map[string]string{"p202310": "IA", "p202311": "IA", "p202312": "STANDARD", "pmax": "STANDARD"},
+	require.Equal(t, map[string]string{"p202310": "IA", "p202311": "IA", "p202312": "STANDARD", "p202401": "STANDARD", "pmax": "STANDARD"},
 		storageClassPartitionTiers(t, tk, "t"))
 }

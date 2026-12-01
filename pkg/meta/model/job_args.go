@@ -2023,22 +2023,18 @@ func GetRefreshMetaArgs(job *Job) (*RefreshMetaArgs, error) {
 // ModifyTableEngineAttributeArgs is the arguments for ActionModifyTableEngineAttribute ddl.
 type ModifyTableEngineAttributeArgs struct {
 	EngineAttribute string `json:"engine_attribute,omitempty"`
-	// IntervalRecalculation marks a job submitted by the DDL owner to re-evaluate
-	// storage class interval selectors. Such a job carries the EngineAttribute it
-	// read, and does nothing unless the table still has that EngineAttribute and
-	// re-evaluation only converts partitions from STANDARD to IA.
-	IntervalRecalculation bool `json:"interval_recalculation,omitempty"`
 }
 
 func (a *ModifyTableEngineAttributeArgs) getArgsV1(*Job) []any {
-	return []any{a.EngineAttribute, a.IntervalRecalculation}
+	return []any{a.EngineAttribute}
 }
 
 func (a *ModifyTableEngineAttributeArgs) decodeV1(job *Job) error {
-	return errors.Trace(job.decodeArgs(&a.EngineAttribute, &a.IntervalRecalculation))
+	return errors.Trace(job.decodeArgs(&a.EngineAttribute))
 }
 
-// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute.
+// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute
+// and ActionRecalculateStorageClassInterval.
 func GetModifyTableEngineAttributeArgs(job *Job) (*ModifyTableEngineAttributeArgs, error) {
 	return getOrDecodeArgs[*ModifyTableEngineAttributeArgs](&ModifyTableEngineAttributeArgs{}, job)
 }

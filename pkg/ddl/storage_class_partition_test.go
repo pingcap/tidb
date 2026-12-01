@@ -101,7 +101,7 @@ partition by range (id) (partition p0 values less than (100), partition p1 value
 		require.Equal(t, model.StorageClassTierIA, tbInfo.Partition.Definitions[1].StorageClassTier)
 
 		tbInfo.EngineAttribute = `{"future_field":true}`
-		require.NoError(t, onAlterTableStorageClassSettings(nil, tbInfo, true))
+		require.NoError(t, onAlterTableStorageClassSettings(nil, tbInfo))
 		require.Equal(t, model.StorageClassTierIA, tbInfo.StorageClassTier)
 		require.Equal(t, model.StorageClassTierIA, tbInfo.Partition.Definitions[0].StorageClassTier)
 		require.Equal(t, model.StorageClassTierIA, tbInfo.Partition.Definitions[1].StorageClassTier)
@@ -345,19 +345,50 @@ partition p0 values in (1, 2), partition p1 values in (3, 4))`)
 		&model.StorageClassDef{Tier: ia, ValuesIn: []string{"2", "4"}},
 		&model.StorageClassDef{Tier: std, NamesIn: []string{"p0"}}))
 
-	// An invalid less_than is rejected even when no partition reaches its rule.
+	// A new rule with an invalid less_than is rejected even when no partition
+	// reaches it, but a stored one does not fail partition maintenance, such as
+	// ADD PARTITION on a table an older version accepted.
 	invalid := "abc"
+	maxValue := "MAXVALUE"
 	oneRange := buildStorageClassTableInfo(t, ctx, `create table t (id int) partition by range (id) (partition p0 values less than (100))`)
-	err := BuildStorageClassForPartitions(oneRange.Partition.Definitions, oneRange, &model.StorageClassSettings{Defs: []*model.StorageClassDef{
-		{Tier: ia, LessThan: &invalid}, {Tier: std, NamesIn: []string{"p0"}}}})
-	require.ErrorContains(t, err, "invalid 'less_than' value")
+	require.Equal(t, map[string]string{"p0": std}, tiers(oneRange,
+		&model.StorageClassDef{Tier: std, LessThan: &maxValue}, &model.StorageClassDef{Tier: ia, LessThan: &invalid}))
+	require.ErrorContains(t, checkStorageClassLessThanPartitionKey(
+		`{"storage_class": [{"tier": "STANDARD", "less_than": "MAXVALUE"}, {"tier": "IA", "less_than": "abc"}]}`, oneRange),
+		"invalid 'less_than' value")
 	dateTable := buildStorageClassTableInfo(t, ctx, `create table t (d date) partition by range columns (d) (partition p0 values less than ('2020-01-01'))`)
-	err = BuildStorageClassForPartitions(dateTable.Partition.Definitions, dateTable, &model.StorageClassSettings{Defs: []*model.StorageClassDef{
-		{Tier: std, NamesIn: []string{"p0"}}, {Tier: ia, LessThan: &invalid}}})
-	require.ErrorContains(t, err, "invalid 'less_than' value")
+	require.Equal(t, map[string]string{"p0": std}, tiers(dateTable,
+		&model.StorageClassDef{Tier: std, NamesIn: []string{"p0"}}, &model.StorageClassDef{Tier: ia, LessThan: &invalid}))
+	require.ErrorContains(t, checkStorageClassLessThanPartitionKey(
+		`{"storage_class": [{"tier": "STANDARD", "names_in": ["p0"]}, {"tier": "IA", "less_than": "abc"}]}`, dateTable),
+		"invalid 'less_than' value")
 	// DEFAULT is a plain string on a string RANGE COLUMNS key.
 	defaultValue := "DEFAULT"
 	stringTable := buildStorageClassTableInfo(t, ctx, `create table t (c varchar(20)) partition by range columns (c) (
 partition p0 values less than ('A'), partition p1 values less than ('Z'))`)
 	require.Equal(t, map[string]string{"p0": ia, "p1": std}, tiers(stringTable, &model.StorageClassDef{Tier: ia, LessThan: &defaultValue}))
+	// A stored value that starts with INTERVAL is a plain string on a string key,
+	// as in older versions, but a new rule with it is rejected.
+	intervalString := "INTERVAL Z"
+	require.Equal(t, map[string]string{"p0": ia, "p1": std}, tiers(stringTable, &model.StorageClassDef{Tier: ia, LessThan: &intervalString}))
+	require.Error(t, checkStorageClassLessThanPartitionKey(`{"storage_class": {"tier": "IA", "less_than": "INTERVAL Z"}}`, stringTable))
+	require.Error(t, checkStorageClassLessThanPartitionKey(`{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}`, stringTable))
+	// ALTER TABLE ... PARTITION BY checks the rules only when the key changes, so
+	// re-splitting a table with a rule an older version stored keeps working.
+	resplit := buildStorageClassTableInfo(t, ctx, `create table t (id int) partition by range (id) (
+partition p0 values less than (100), partition p1 values less than (200))`)
+	resplit.EngineAttribute = `{"storage_class": [{"tier": "STANDARD", "less_than": "MAXVALUE"}, {"tier": "IA", "less_than": "abc"}]}`
+	require.NoError(t, checkStorageClassRulesForNewPartitionKey(oneRange, resplit))
+	plain := resplit.Clone()
+	plain.Partition = nil
+	require.ErrorContains(t, checkStorageClassRulesForNewPartitionKey(plain, resplit), "invalid 'less_than' value")
+	// A valid interval stored on a string key is a string boundary too.
+	interval := "INTERVAL 3 YEAR"
+	require.Equal(t, map[string]string{"p0": ia, "p1": std}, tiers(stringTable, &model.StorageClassDef{Tier: ia, LessThan: &interval}))
+	// An interval the key cannot use fails only when a partition reaches it, as
+	// a literal does, so a stored rule that names_in masks keeps working.
+	require.Equal(t, map[string]string{"part1": std, "part2": std, "part3": std}, tiers(rangeTable,
+		&model.StorageClassDef{Tier: std, NamesIn: []string{"part1", "part2", "part3"}}, &model.StorageClassDef{Tier: ia, LessThan: &interval}))
+	require.ErrorContains(t, BuildStorageClassForPartitions(rangeTable.Partition.Definitions, rangeTable,
+		&model.StorageClassSettings{Defs: []*model.StorageClassDef{{Tier: ia, LessThan: &interval}}}), "interval only supports")
 }

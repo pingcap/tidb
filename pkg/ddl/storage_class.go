@@ -352,7 +352,7 @@ func checkStorageClassDef(def *model.StorageClassDef) error {
 		return dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs(msg)
 	}
 
-	return checkStorageClassIntervalDef(def)
+	return nil
 }
 
 func setStorageClassForTable(tbInfo *model.TableInfo, tier string, transitions []model.StorageClassTransitRule) {
@@ -393,39 +393,12 @@ func BuildStorageClassForPartitions(
 	tbInfo *model.TableInfo,
 	settings *model.StorageClassSettings,
 ) error {
-	return buildStorageClassForPartitions(partitions, tbInfo, settings, true)
-}
-
-// buildStorageClassForPartitions builds storage class tier for partitions.
-// checkLessThanValues parses every literal less_than, even one that no partition
-// reaches, such as when names_in names every partition. Interval recalculation
-// jobs pass false, so a rule an older version stored does not cancel them.
-func buildStorageClassForPartitions(
-	partitions []model.PartitionDefinition,
-	tbInfo *model.TableInfo,
-	settings *model.StorageClassSettings,
-	checkLessThanValues bool,
-) error {
 	if settings == nil {
 		return nil
 	}
 	evaluator, err := newStorageClassPartitionEvaluator(tbInfo, partitions, settings, storageClassIntervalNow())
 	if err != nil {
 		return err
-	}
-	for _, def := range settings.Defs {
-		if !checkLessThanValues {
-			break
-		}
-		if def.LessThan == nil {
-			continue
-		}
-		if _, isInterval, _ := parseStorageClassInterval(*def.LessThan); isInterval {
-			continue
-		}
-		if err := checkStorageClassLessThanValue(tbInfo, *def.LessThan); err != nil {
-			return err
-		}
 	}
 	for i := range partitions {
 		part := &partitions[i]
@@ -451,7 +424,11 @@ type storageClassPartitionEvaluator struct {
 	// lessThanLiterals[i] is the 'less_than' literal of defs[i]; an interval is
 	// converted to the literal it stands for at the evaluation time.
 	lessThanLiterals []string
-	hasInterval      bool
+	// lessThanErrs[i] is the error of an interval in defs[i] that cannot be
+	// converted. Like a literal that does not parse, it is reported only when a
+	// partition reaches the rule, as older versions do.
+	lessThanErrs []error
+	hasInterval  bool
 }
 
 func newStorageClassPartitionEvaluator(
@@ -465,6 +442,7 @@ func newStorageClassPartitionEvaluator(
 		defs:             settings.Defs,
 		defaultDef:       firstNoScopeStorageClassDef(settings.Defs),
 		lessThanLiterals: make([]string, len(settings.Defs)),
+		lessThanErrs:     make([]error, len(settings.Defs)),
 	}
 	for i, def := range settings.Defs {
 		if err := checkStorageClassPartitionScope(tbInfo, partitions, def); err != nil {
@@ -475,16 +453,26 @@ func newStorageClassPartitionEvaluator(
 		}
 		evaluator.lessThanLiterals[i] = *def.LessThan
 		interval, isInterval, err := parseStorageClassInterval(*def.LessThan)
+		// On a string key a value starting with INTERVAL is a boundary literal,
+		// as in older versions. New rules are checked on admission by
+		// checkStorageClassLessThanPartitionKey, and so is a key change by
+		// ALTER TABLE ... PARTITION BY.
+		if (err != nil || isInterval) && isStorageClassStringRangeKey(tbInfo) {
+			continue
+		}
 		if err != nil {
-			return nil, err
+			evaluator.lessThanErrs[i] = err
+			continue
 		}
 		if !isInterval {
 			continue
 		}
-		evaluator.lessThanLiterals[i], err = convertStorageClassIntervalToLessThan(tbInfo, interval, now)
+		literal, err := convertStorageClassIntervalToLessThan(tbInfo, interval, now)
 		if err != nil {
-			return nil, err
+			evaluator.lessThanErrs[i] = err
+			continue
 		}
+		evaluator.lessThanLiterals[i] = literal
 		evaluator.hasInterval = true
 	}
 	return evaluator, nil
@@ -506,6 +494,9 @@ func (e *storageClassPartitionEvaluator) matchingDef(part *model.PartitionDefini
 		}
 
 		if def.LessThan != nil {
+			if e.lessThanErrs[i] != nil {
+				return nil, e.lessThanErrs[i]
+			}
 			matched, err := isPartitionMatchLessThan(e.tbInfo, part, e.lessThanLiterals[i])
 			if err != nil {
 				return nil, err

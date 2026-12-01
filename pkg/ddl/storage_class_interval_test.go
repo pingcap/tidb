@@ -233,17 +233,20 @@ partition pmax values less than maxvalue)`,
 }
 
 func TestCheckStorageClassIntervalDef(t *testing.T) {
+	// Interval rules are checked on admission, where the partition key is known.
+	tbInfo := buildStorageClassTableInfo(t, metabuild.NewContext(), `create table t (d date) partition by range columns (d) (
+partition p0 values less than ('2020-01-01'))`)
+	admit := func(storageClass string) error {
+		return checkStorageClassLessThanPartitionKey(`{"storage_class": `+storageClass+`}`, tbInfo)
+	}
 	for _, storageClass := range []string{
 		`{"tier":"STANDARD","less_than":"INTERVAL 1 YEAR"}`,
 		`[{"tier":"IA"},{"tier":"STANDARD","less_than":"INTERVAL 1 YEAR"}]`,
 	} {
-		_, err := BuildStorageClassSettingsFromJSON(json.RawMessage(storageClass))
-		require.ErrorContains(t, err, "only supports tier 'IA'", storageClass)
+		require.ErrorContains(t, admit(storageClass), "only supports tier 'IA'", storageClass)
 	}
-	_, err := BuildStorageClassSettingsFromJSON(json.RawMessage(
-		`{"tier":"IA","less_than":"INTERVAL 1 YEAR","transitions":[{"tier":"IA","after_days":1}]}`))
-	require.Error(t, err)
-	err = checkStorageClassIntervalDef(&model.StorageClassDef{
+	require.Error(t, admit(`{"tier":"IA","less_than":"INTERVAL 1 YEAR","transitions":[{"tier":"IA","after_days":1}]}`))
+	err := checkStorageClassIntervalDef(&model.StorageClassDef{
 		Tier: model.StorageClassTierIA, LessThan: new(string), Transitions: []model.StorageClassTransitRule{{Tier: "IA", AfterDays: 1}},
 	})
 	require.NoError(t, err)
@@ -252,10 +255,11 @@ func TestCheckStorageClassIntervalDef(t *testing.T) {
 		Tier: model.StorageClassTierIA, LessThan: &lessThan, Transitions: []model.StorageClassTransitRule{{Tier: "IA", AfterDays: 1}},
 	})
 	require.ErrorContains(t, err, "'transitions' together")
-	_, err = BuildStorageClassSettingsFromJSON(json.RawMessage(`{"tier":"ia","less_than":"interval 1 year"}`))
+	require.NoError(t, admit(`{"tier":"ia","less_than":"interval 1 year"}`))
+	require.ErrorContains(t, admit(`{"tier":"IA","less_than":"INTERVAL 1 HOUR"}`), "invalid 'less_than' interval")
+	// Stored rules are parsed without the key, so they keep any less_than.
+	_, err = BuildStorageClassSettingsFromJSON(json.RawMessage(`{"tier":"STANDARD","less_than":"INTERVAL 1 HOUR"}`))
 	require.NoError(t, err)
-	_, err = BuildStorageClassSettingsFromJSON(json.RawMessage(`{"tier":"IA","less_than":"INTERVAL 1 HOUR"}`))
-	require.ErrorContains(t, err, "invalid 'less_than' interval")
 }
 
 func TestCheckStorageClassLessThanPartitionKey(t *testing.T) {
@@ -331,15 +335,15 @@ partition p3 values less than ('2026-03-01'))`)
 	require.False(t, changes.hasInterval)
 
 	// A rule an older version stored with an invalid value that no partition
-	// reaches fails neither the evaluation nor the recalculation job; user DDL
-	// rejects it.
+	// reaches fails neither the evaluation nor the recalculation job; admission
+	// of a new rule rejects it.
 	storedStorageClass := `[{"tier":"STANDARD","names_in":["p1","p2","p3"]},{"tier":"IA","less_than":"abc"},{"tier":"IA","less_than":"INTERVAL 1 MONTH"}]`
 	tbInfo.EngineAttribute = `{"storage_class":` + storedStorageClass + `}`
 	changes, err = evalStorageClassIntervalChanges(tbInfo, time.Now())
 	require.NoError(t, err)
 	require.True(t, changes.hasInterval)
-	require.NoError(t, onAlterTableStorageClassSettings(json.RawMessage(storedStorageClass), tbInfo.Clone(), false))
-	require.ErrorContains(t, onAlterTableStorageClassSettings(json.RawMessage(storedStorageClass), tbInfo.Clone(), true), "invalid 'less_than' value")
+	require.NoError(t, onAlterTableStorageClassSettings(json.RawMessage(storedStorageClass), tbInfo.Clone()))
+	require.ErrorContains(t, checkStorageClassLessThanPartitionKey(tbInfo.EngineAttribute, tbInfo), "invalid 'less_than' value")
 }
 
 func mustStorageClassSettings(t *testing.T, storageClass string) *model.StorageClassSettings {
