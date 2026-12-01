@@ -11,7 +11,6 @@ go_library(
     deps = [
         "@org_golang_x_sync//errgroup",
         "@org_golang_x_tools//cover",
-        "@org_uber_go_automaxprocs//:automaxprocs",
     ],
 )
 

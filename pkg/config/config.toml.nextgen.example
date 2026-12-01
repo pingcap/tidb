@@ -278,7 +278,7 @@ record-db-qps = false
 record-db-label = false
 
 [performance]
-# Max CPUs to use, 0 use number of CPUs in the machine.
+# Max CPUs to use, 0 uses the Go runtime default based on available CPUs and container CPU quota.
 max-procs = 0
 
 # Memory size quota for tidb server, 0 means unlimited
