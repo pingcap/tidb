@@ -119,6 +119,7 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 			status              any
 			regionCount         any
 			affinityRegionCount any
+			balancePolicy       any
 		)
 
 		if exists && state != nil {
@@ -149,6 +150,11 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 
 			regionCount = state.RegionCount
 			affinityRegionCount = state.AffinityRegionCount
+			policy := state.BalancePolicy
+			if policy == "" {
+				policy = ast.TableAffinityPolicyAuto
+			}
+			balancePolicy = policy
 		}
 		// If group doesn't exist in PD, all fields remain as nil (native NULL)
 		e.appendRow([]any{
@@ -160,6 +166,7 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 			status,
 			regionCount,
 			affinityRegionCount,
+			balancePolicy,
 		})
 	}
 

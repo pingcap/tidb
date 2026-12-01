@@ -2753,7 +2753,8 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		// truncate, and passing postDefs also backfills missing groups for
 		// untouched partitions (e.g. tables created before PD supported affinity).
 		if tblInfo.Affinity != nil {
-			if err = createTableAffinityGroupsInPD(jobCtx, tblInfo, postDefs...); err != nil {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom, postDefs...); err != nil {
 				return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, err, tblInfo)
 			}
 			args.AffinityGroupsPrepared = true
@@ -2775,7 +2776,8 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		if tblInfo.Affinity != nil && !args.AffinityGroupsPrepared {
 			postDefs := slices.Clone(pi.Definitions)
 			replaceTruncatePartitions(postDefs, oldIDs, newIDs)
-			if err = createTableAffinityGroupsInPD(jobCtx, tblInfo, postDefs...); err != nil {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom, postDefs...); err != nil {
 				return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, err, tblInfo)
 			}
 			args.AffinityGroupsPrepared = true
@@ -2862,7 +2864,8 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		// published the replacement without preparing affinity groups.
 		// Retry on failure because the replacement is already visible.
 		if tblInfo.Affinity != nil && !args.AffinityGroupsPrepared {
-			if err = createTableAffinityGroupsInPD(jobCtx, tblInfo); err != nil {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom); err != nil {
 				return ver, errors.Trace(err)
 			}
 		}

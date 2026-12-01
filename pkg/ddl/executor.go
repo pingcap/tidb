@@ -2515,6 +2515,8 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			err = e.AlterTableAttributes(sctx, ident, spec)
 		case ast.AlterTablePartitionAttributes:
 			err = e.AlterTablePartitionAttributes(sctx, ident, spec)
+		case ast.AlterTableAffinityPolicy, ast.AlterTablePartitionAffinityPolicy:
+			err = e.AlterTableAffinityPolicy(sctx, ident, spec)
 		case ast.AlterTablePartitionOptions:
 			err = e.AlterTablePartitionOptions(sctx, ident, spec)
 		case ast.AlterTableCache:
@@ -4555,6 +4557,52 @@ func (e *executor) AlterTableAffinity(ctx sessionctx.Context, ident ast.Ident, a
 		SQLMode:        ctx.GetSessionVars().SQLMode,
 	}
 	err = e.doDDLJob2(ctx, job, &model.AlterTableAffinityArgs{Affinity: affinity})
+	return errors.Trace(err)
+}
+
+// errTableAffinityPolicyNotBalanced tells that PD does not balance the group of
+// a table with AFFINITY='table', so its policy only decides whether first-win
+// may change its leader target while the group is degraded.
+var errTableAffinityPolicyNotBalanced = errors.NewNoStackError(
+	"PD does not balance the affinity group of a table with AFFINITY='table'; " +
+		"AFFINITY_POLICY only decides whether PD may change the leader of the group target while the group is degraded")
+
+// AlterTableAffinityPolicy sets the balance policy of the affinity groups of a
+// table, or of the group of a partition, which PD stores.
+func (e *executor) AlterTableAffinityPolicy(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+	if ctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
+		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("AFFINITY_POLICY")
+	}
+	policy, ok := ast.NormalizeTableAffinityPolicy(spec.AffinityPolicy)
+	if !ok {
+		return dbterror.ErrInvalidAffinityPolicy.GenWithStackByArgs(fmt.Sprintf("'%s'", spec.AffinityPolicy))
+	}
+	schema, tb, err := e.getSchemaAndTableByIdent(ident)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	tblInfo := tb.Meta()
+	// The job resolves the groups again when it runs.
+	if _, err = affinityPolicyGroupIDs(e.store.GetCodec(), tblInfo, spec.PartitionNames); err != nil {
+		return errors.Trace(err)
+	}
+	if tblInfo.Affinity.Level == ast.TableAffinityLevelTable {
+		ctx.GetSessionVars().StmtCtx.AppendNote(errTableAffinityPolicyNotBalanced)
+	}
+
+	job := &model.Job{
+		Version:        model.GetJobVerInUse(),
+		SchemaID:       schema.ID,
+		TableID:        tblInfo.ID,
+		SchemaName:     schema.Name.L,
+		TableName:      tblInfo.Name.L,
+		Type:           model.ActionAlterTableAffinityPolicy,
+		BinlogInfo:     &model.HistoryInfo{},
+		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
+		SQLMode:        ctx.GetSessionVars().SQLMode,
+	}
+	args := &model.AlterTableAffinityPolicyArgs{Policy: policy, PartitionNames: spec.PartitionNames}
+	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
 }
 
