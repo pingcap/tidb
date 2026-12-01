@@ -154,10 +154,11 @@ func TestMetaBuildContext(t *testing.T) {
 				return analyzer
 			},
 			checkDefault: model.TiKVFullTextIndexInfo{
-				MinTokenSize:   vardef.DefInnodbFtMinTokenSize,
-				MaxTokenSize:   vardef.DefInnodbFtMaxTokenSize,
-				EnableStopword: vardef.DefInnodbFtEnableStopword,
-				NgramTokenSize: vardef.DefNgramTokenSize,
+				MinTokenSize:      vardef.DefInnodbFtMinTokenSize,
+				MaxTokenSize:      vardef.DefInnodbFtMaxTokenSize,
+				EnableStopword:    vardef.DefInnodbFtEnableStopword,
+				NgramTokenSize:    vardef.DefNgramTokenSize,
+				StopwordCollation: mysql.DefaultCollationName,
 			},
 			option: func(val any) metabuild.Option {
 				return metabuild.WithTiKVFullTextAnalyzer(val.(model.TiKVFullTextIndexInfo))

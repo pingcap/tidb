@@ -272,7 +272,8 @@ type FullTextIndexInfo struct {
 // The two are never set together.
 //
 // The analyzer settings are a snapshot of the innodb_ft_* and ngram_token_size
-// variables taken when the index was created. Every write and every query
+// variables, collation_server and the tokenized column's collation, taken when
+// the index was created. Every write and every query
 // tokenizes with this snapshot rather than with the current variables, so the
 // entries in the index and the terms looked up in it always agree.
 //
@@ -287,7 +288,13 @@ type TiKVFullTextIndexInfo struct {
 	MaxTokenSize   int                `json:"max_token_size"`
 	EnableStopword bool               `json:"enable_stopword"`
 	NgramTokenSize int                `json:"ngram_token_size,omitempty"`
-	Version        int                `json:"version,omitempty"`
+	// Collation is the tokenized column's collation, which decides which
+	// tokens are equal: each term is stored as its sort key under it.
+	Collation string `json:"collation,omitempty"`
+	// StopwordCollation is collation_server, which decides which tokens are
+	// stopwords, independently of the column, as in MySQL.
+	StopwordCollation string `json:"stopword_collation,omitempty"`
+	Version           int    `json:"version,omitempty"`
 }
 
 const (

@@ -290,6 +290,41 @@ func TestFullTextIndexBuiltInTiKVRefusals(t *testing.T) {
 	tk.MustContainErrMsg("set global innodb_ft_max_token_size = 10", "innodb_ft_max_token_size (10) cannot be less than innodb_ft_min_token_size (16)")
 }
 
+// TestFullTextIndexCollation covers the collations a FULLTEXT index built in
+// TiKV is analyzed under: the tokenized column's, which its terms are sort
+// keys under, and collation_server, which decides the stopwords. Both are
+// frozen when the index is created, and the column cannot leave its
+// collation while the index exists.
+func TestFullTextIndexCollation(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("FULLTEXT indexes are held by the columnar engine on the next-gen kernel")
+	}
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_tikv_fulltext_index = on")
+	tk.MustExec("set @@collation_server = utf8mb4_general_ci")
+	tk.MustExec("create table t (id int primary key, body text collate utf8mb4_0900_ai_ci, fulltext index idx (body))")
+	tk.MustExec("set @@collation_server = utf8mb4_bin")
+	info, idx := tikvFullTextIndex(t, dom, "t", "idx")
+	require.Equal(t, "utf8mb4_0900_ai_ci", idx.TiKVFullText.Collation)
+	require.Equal(t, "utf8mb4_general_ci", idx.TiKVFullText.StopwordCollation)
+
+	// Tokens the collation calls equal share one entry.
+	tk.MustExec("insert into t values (1, 'Café cafe CAFE')")
+	entries, _ := fullTextEntries(t, tk, info, idx)
+	require.Len(t, entries[1], 1)
+	tk.MustExec("admin check table t")
+
+	// A change that keeps the collation is allowed; one that changes it
+	// would leave every term looked up under the wrong sort key.
+	tk.MustExec("alter table t modify body mediumtext collate utf8mb4_0900_ai_ci")
+	tk.MustContainErrMsg("alter table t modify body text collate utf8mb4_bin", "which FULLTEXT index idx tokenizes, from utf8mb4_0900_ai_ci to utf8mb4_bin; drop the index first")
+	// TiDB already refuses converting the collation of an indexed column.
+	tk.MustContainErrMsg("alter table t convert to character set utf8mb4 collate utf8mb4_bin", "Unsupported converting collation of column 'body'")
+	tk.MustExec("admin check table t")
+}
+
 // fullTextEntries reads every entry of a FULLTEXT index built in TiKV as
 // handle -> term -> positions, and the decoded key-column values each
 // handle's entries were written under, which must agree across its terms.
@@ -471,11 +506,12 @@ func TestFullTextIndexBuiltInTiKVEntries(t *testing.T) {
 
 	// NGRAM entries are the grams, positioned by character.
 	tk.MustExec("create table ng (id int primary key, body varchar(100), fulltext index idx (body) with parser ngram)")
-	tk.MustExec("insert into ng values (1, 'abcab'), (2, '数据库')")
+	// The default stopwords drop every gram holding one, such as "a".
+	tk.MustExec("insert into ng values (1, 'xyzxy'), (2, '数据库')")
 	ngInfo, ngIdx := tikvFullTextIndex(t, dom, "ng", "idx")
 	entries, _ = fullTextEntries(t, tk, ngInfo, ngIdx)
 	require.Equal(t, map[int64]map[string][]int{
-		1: {"ab": {0, 3}, "bc": {1}, "ca": {2}},
+		1: {"xy": {0, 3}, "yz": {1}, "zx": {2}},
 		2: {"数据": {0}, "据库": {1}},
 	}, entries)
 	tk.MustExec("admin check table ng")
@@ -490,7 +526,9 @@ func TestFullTextIndexBuiltInTiKVEntries(t *testing.T) {
 	bfInfo, bfIdx := tikvFullTextIndex(t, dom, "backfilled", "idx")
 	entries, _ = fullTextEntries(t, tk, bfInfo, bfIdx)
 	require.Len(t, entries, 2)
-	require.Equal(t, []int{0}, entries[1]["di"])
+	// The default stopwords drop "di" and "is", which hold "i", but the grams
+	// after them keep their places.
+	require.Equal(t, []int{2}, entries[1]["st"])
 	// Grams are positioned densely across the token stream: "the" is the
 	// first word and, 19 grams later, the seventh.
 	require.Len(t, entries[3]["th"], 1000)

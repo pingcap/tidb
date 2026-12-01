@@ -2617,6 +2617,13 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 			if err := checkTiKVFullTextColumn(col); err != nil {
 				return err
 			}
+			// The terms are sort keys under the collation the index was
+			// built with; under another one they would be looked up wrong.
+			if built := idxInfo.TiKVFullText.Collation; built != "" && built != col.GetCollate() {
+				return dbterror.ErrUnsupportedModifyColumn.GenWithStack(
+					"changing the collation of %s, which FULLTEXT index %s tokenizes, from %s to %s; drop the index first",
+					col.Name, idxInfo.Name, built, col.GetCollate())
+			}
 			continue
 		}
 

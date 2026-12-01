@@ -37,9 +37,9 @@ import (
 // entries of one value of them, such as one tenant, form a contiguous range.
 // The index object tokenizes the column itself, with the analyzer frozen in
 // its metadata, and fans the row out into one (key values..., term,
-// payload) tuple per term. The term is encoded as binary bytes so that no
-// collation is involved; the payload, the document's length and the term's
-// positions, becomes the value. See tablecodec.EncodeTiKVFullTextIndexValue
+// payload) tuple per term. The term is the token's sort key under the
+// column's collation (see fulltext.TermEncoder), encoded as binary bytes; the
+// payload, the document's length and the term's positions, becomes the value. See tablecodec.EncodeTiKVFullTextIndexValue
 // for the value layout.
 //
 // The tuples this file produces have the shape [key values..., term, encoded
@@ -49,6 +49,7 @@ import (
 // fullTextIndex is the per-index state of a FULLTEXT index built in TiKV.
 type fullTextIndex struct {
 	analyzer fulltext.Analyzer
+	terms    fulltext.TermEncoder
 	// unusable is set instead of analyzer when this binary cannot analyze
 	// documents as the index was built to: its version is newer than this
 	// binary knows, or its analyzer settings are invalid. Loading the schema
@@ -67,12 +68,13 @@ func (c *index) initFullText() error {
 			c.idxInfo.Name.O, info.EffectiveVersion(), model.CurrentTiKVFullTextVersion)}
 		return nil
 	}
-	analyzer, err := fulltext.GetAnalyzer(fulltext.AnalyzerConfigFromTiKVFullTextIndex(info))
+	config := fulltext.AnalyzerConfigFromTiKVFullTextIndex(info)
+	analyzer, err := fulltext.GetAnalyzer(config)
 	if err != nil {
 		c.fullText = &fullTextIndex{unusable: errors.Annotatef(err, "FULLTEXT index %s", c.idxInfo.Name.O)}
 		return nil
 	}
-	c.fullText = &fullTextIndex{analyzer: analyzer}
+	c.fullText = &fullTextIndex{analyzer: analyzer, terms: fulltext.NewTermEncoder(config)}
 	return nil
 }
 
@@ -118,7 +120,8 @@ func (c *index) fullTextIndexedValues(indexedValues []types.Datum) ([][]types.Da
 
 // fullTextPositions tokenizes a document and returns the positions of each
 // distinct term in it, and its length: the number of tokens it analyzes to.
-// A NULL document has none.
+// Tokens the collation calls equal are one term, and their positions are
+// merged. A NULL document has none.
 func (c *index) fullTextPositions(doc types.Datum) (map[string][]int, int, error) {
 	if c.fullText.unusable != nil {
 		return nil, 0, c.fullText.unusable
@@ -132,7 +135,8 @@ func (c *index) fullTextPositions(doc types.Datum) (map[string][]int, int, error
 	}
 	positions := make(map[string][]int, len(tokens))
 	for _, token := range tokens {
-		positions[token.Text] = append(positions[token.Text], token.Position)
+		term := string(c.fullText.terms.Term(token.Text))
+		positions[term] = append(positions[term], token.Position)
 	}
 	return positions, len(tokens), nil
 }
