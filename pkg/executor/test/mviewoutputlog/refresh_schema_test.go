@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
-	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -276,7 +275,7 @@ func TestMaterializedViewRefreshSchemaReloadConcurrent(t *testing.T) {
 	}
 }
 
-func TestMaterializedViewRefreshCreateMLogConflict(t *testing.T) {
+func TestMaterializedViewRefreshConcurrentCreateMLog(t *testing.T) {
 	for _, tc := range []struct {
 		mode     string
 		rollback bool
@@ -307,20 +306,21 @@ func TestMaterializedViewRefreshCreateMLogConflict(t *testing.T) {
 					close(resume)
 				}
 			}
+			pauseFailpoint := "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterDataChanges"
 			if tc.mode == "complete out of place" {
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func(uint64) { pause() })
+				pauseFailpoint = "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterBuildDataLoad"
+				testfailpoint.EnableCall(t, pauseFailpoint, func(uint64) { pause() })
 			} else {
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterDataChanges", pause)
+				testfailpoint.EnableCall(t, pauseFailpoint, pause)
 			}
 			if tc.rollback {
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorAfterDataChanges", `return("rollback refresh for lock test")`)
 			}
-			var createAttempts atomic.Int32
-			var cancelled atomic.Bool
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
-				if job.Type == model.ActionCreateMaterializedViewLog && job.TableName == "$mlog$mv_mlog_refresh" {
-					createAttempts.Add(1)
-					cancelled.Store(job.IsCancelled())
+			schemaSync := make(chan struct{})
+			var syncSignalled atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, ver int64) {
+				if job.Type == model.ActionCreateMaterializedViewLog && job.TableName == "$mlog$mv_mlog_refresh" && ver != 0 && syncSignalled.CompareAndSwap(false, true) {
+					close(schemaSync)
 				}
 			})
 			tkRefresh := newMViewTestKit(t, store)
@@ -356,38 +356,62 @@ func TestMaterializedViewRefreshCreateMLogConflict(t *testing.T) {
 					}
 				}
 			}()
-			select {
-			case err := <-ddlDone:
-				ddlFinished = true
-				require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
-				require.ErrorContains(t, err, "materialized view refresh is running")
-				require.ErrorContains(t, err, "please retry later")
-			case <-time.After(15 * time.Second):
-				t.Fatal("CREATE MLog must terminate while refresh still holds its lock")
+			if tc.mode == "complete out of place" {
+				select {
+				case err := <-ddlDone:
+					ddlFinished = true
+					require.NoError(t, err)
+				case <-time.After(15 * time.Second):
+					t.Fatal("CREATE MLog must finish while the shadow build is paused")
+				}
+			} else {
+				select {
+				case <-schemaSync:
+				case err := <-ddlDone:
+					ddlFinished = true
+					t.Fatalf("CREATE MLog finished before reaching MDL synchronization: %v", err)
+				case <-time.After(15 * time.Second):
+					t.Fatal("timeout waiting for CREATE MLog schema sync")
+				}
+				select {
+				case err := <-ddlDone:
+					ddlFinished = true
+					t.Fatalf("CREATE MLog must wait for the refresh transaction's MDL: %v", err)
+				case <-time.After(500 * time.Millisecond):
+				}
 			}
-			require.EqualValues(t, 1, createAttempts.Load(), "lock conflict must not retry the same job")
-			require.True(t, cancelled.Load())
-			tk.MustQuery("show tables like '$mlog$mv_mlog_refresh'").Check(testkit.Rows())
 			release()
 			select {
 			case err := <-refreshDone:
 				refreshFinished = true
 				if tc.rollback {
 					require.ErrorContains(t, err, "rollback refresh for lock test")
+				} else if tc.mode == "complete out of place" {
+					require.ErrorContains(t, err, "stale old materialized view revision")
 				} else {
-					require.NoError(t, err, "OOP cutover must remain runnable after CREATE MLog is cancelled")
+					require.NoError(t, err)
 				}
 			case <-time.After(15 * time.Second):
 				t.Fatal("timeout waiting for refresh completion")
+			}
+			testfailpoint.Disable(t, pauseFailpoint)
+			if !ddlFinished {
+				select {
+				case err := <-ddlDone:
+					ddlFinished = true
+					require.NoError(t, err)
+				case <-time.After(15 * time.Second):
+					t.Fatal("timeout waiting for CREATE MLog completion")
+				}
+			}
+			if tc.mode == "complete out of place" {
+				tkRefresh.MustExec("refresh materialized view mv_mlog_refresh complete out of place")
 			}
 			if tc.rollback {
 				tk.MustQuery("select * from mv_mlog_refresh order by a").Check(testkit.Rows("1 10 1"))
 			} else {
 				tk.MustQuery("select * from mv_mlog_refresh order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
 			}
-			// A new user retry succeeds after refresh releases its lock, including
-			// after OOP cutover has replaced the MV's table ID.
-			tk.MustExec("create materialized view log on mv_mlog_refresh (a, s, cnt)")
 			mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_mlog_refresh"))
 			require.NoError(t, err)
 			mlog, ok := dom.InfoSchema().TableByID(context.Background(), mv.Meta().MaterializedViewBase.MLogID)
