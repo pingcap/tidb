@@ -129,20 +129,20 @@ Each round works as follows:
 
 1. Take the latest schema snapshot and list its partitioned tables from memory.
 2. For each table with an interval rule, evaluate the rules in memory with one current time for the round, and collect partitions that would move from Standard to IA.
-3. If there are any, submit an `ActionModifyEngineAttribute` job that carries the table's current `EngineAttribute` and an `IntervalRecalculation` flag in the job args.
+3. If there are any, submit an `ActionRecalculateStorageClassInterval` job that carries the table's current `EngineAttribute`. The job has its own type and no query; the owner runs it with the `ALTER TABLE ... ENGINE_ATTRIBUTE` handler.
 
 The round only waits until the job is written to the DDL job table, not until it runs. **A table whose job has not finished is skipped, so while one owner runs, a blocked DDL queue holds at most one recalculation job per table.** The owner keeps these pending jobs in memory and drops one when the job scheduler signals that it finished. A new owner starts with no pending jobs, so each owner change can add one more job per table. Errors and panics in one table are logged and counted in `tidb_ddl_worker_operation_total{type="storage_class_interval_recalc_failed"}`, and the round goes on to the next table.
 
-The rule or the clock can change while the job waits in the queue, so when the owner runs a job with the `IntervalRecalculation` flag, it evaluates the rule again with its own current time and checks two things before it changes metadata:
+The rule or the clock can change while the job waits in the queue, so when the owner runs a recalculation job, it evaluates the rule again with its own current time and checks two things before it changes metadata:
 
 ```go
-if args.IntervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
+if intervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
 	// The user changed the rule after the round read it: do nothing.
 }
 ...
 newTblInfo := tblInfo.Clone() // evaluate on a copy, so the checked result is what is applied
 ...
-if args.IntervalRecalculation && !shouldApplyStorageClassIntervalRecalculation(newTblInfo, oldState, newState) {
+if intervalRecalculation && !shouldApplyStorageClassIntervalRecalculation(newTblInfo, oldState, newState) {
 	// Nothing changes, or a partition would leave IA: do nothing.
 }
 ```
@@ -152,7 +152,7 @@ if args.IntervalRecalculation && !shouldApplyStorageClassIntervalRecalculation(n
 
 **A job that does not apply finishes without a schema version increase.** A job that applies uses the existing schema update and transition history path, so in the next-generation kernel it starts the TiKV conversion the same way a user ALTER does.
 
-The recalculation runs in both kernels. In the classic kernel the jobs only update partition metadata, which keeps the metadata consistent with the rules; only the next-generation kernel moves data. READ ONLY databases do not block jobs with the `IntervalRecalculation` flag: like `ActionUpdateTiFlashReplicaStatus`, they update system-managed placement metadata, not user data.
+The recalculation runs in both kernels. In the classic kernel the jobs only update partition metadata, which keeps the metadata consistent with the rules; only the next-generation kernel moves data. READ ONLY databases do not block recalculation jobs: like `ActionUpdateTiFlashReplicaStatus`, they update system-managed placement metadata, not user data.
 
 ### Recalculation Period
 
@@ -170,18 +170,12 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 
 ### Compatibility
 
-- **Job args.** `ModifyTableEngineAttributeArgs` gets an `IntervalRecalculation` field. Version 1 args append it to the argument array, and version 2 args add it as an `omitempty` JSON field. Jobs written by older versions decode with the flag false.
-- **Mixed versions.** The two DDL paths behave differently while TiDB nodes run different versions:
-  - `ALTER TABLE ... ENGINE_ATTRIBUTE` is evaluated by the DDL owner. An older owner rejects a rule with an interval with `ErrStorageClassInvalidSpec` and changes nothing.
-  - `CREATE TABLE` is evaluated by the SQL node that receives it, which sends the finished table info to the owner. When that node is upgraded, an older owner stores the table with its interval rule, and later partition DDL on the table fails on older nodes until they are upgraded.
-
-  Nothing blocks the syntax during a rolling upgrade, because the feature is announced only after the upgrade finishes. **Users should only use it after all TiDB nodes are upgraded.**
-- **Downgrade.** An older version cannot evaluate interval rules when it runs partition DDL. Before downgrade:
-  1. Set the period to zero, and do not change it again until the downgrade finishes. If it was changed in the last five minutes, wait five minutes first: other TiDB nodes apply a global variable change through the sysvar cache, normally within seconds and at most after its 30-second rebuild, so the owner then acts on the value you see.
-  2. Wait until, on the current DDL owner, the latest of the lines `storage class interval recalculation round started` and `storage class interval recalculation disabled` is the disabled one. Every round logs its start and then reads the period again, doing nothing if it is zero, and the owner checks the period every minute and logs `disabled` when it sees zero, after any running round finishes; a new owner logs it when it starts. So this state means no round is running and none will start while the period stays zero.
-  3. Wait until all submitted jobs finish, as `ADMIN SHOW DDL JOBS` shows.
-  4. Replace interval rules with literal rules that keep the wanted tiers. Do not remove the whole storage class setting from `ENGINE_ATTRIBUTE` instead; that moves partitions back to Standard.
+- **Job type.** Recalculation jobs use a new `ActionRecalculateStorageClassInterval` (95, reserved in [#73971](https://github.com/pingcap/tidb/pull/73971)) with no query. An older owner cancels a job of a type it does not know without changing the table, BR incremental restore skips it, and TiCDC ignores it.
+- **Mixed versions.** New interval rules are rejected until every TiDB node advertises interval support in its server info, as the database read-only mode does. Both the SQL node and the DDL owner check this, so a CREATE TABLE on an upgraded node and an ALTER sent through an older node are both rejected during a rolling upgrade, and older nodes never see an interval rule.
+- **New and stored rules.** CREATE TABLE, ALTER TABLE ... ENGINE_ATTRIBUTE, and ALTER TABLE ... PARTITION BY onto a new key check every `less_than` value against the partition key, even one in a rule that no partition reaches, and reject an interval that is out of range. A stored rule is evaluated as in older versions: a value is parsed only when a partition reaches its rule, and on a string RANGE COLUMNS key a value starting with INTERVAL is a boundary literal. Partition DDL and recalculation therefore keep working on a rule an older version accepted.
+- **Downgrade.** An older version cannot evaluate interval rules: partition DDL on a table with one fails, and its partitions stop moving to IA. Before downgrade, replace interval rules with literal rules that keep the wanted tiers; do not remove the whole storage class setting instead, which moves partitions back to Standard. A recalculation job left in the queue is cancelled by an older owner as a job of an unknown type.
 - **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on a `RANGE(expr)` key are now rejected. The precedence changes the result only for a partition matched both by a `names_in` rule and by an earlier `less_than` or `values_in` rule with another tier, and only when the table's rules are evaluated again, by ALTER TABLE ... ENGINE_ATTRIBUTE or REORGANIZE PARTITION. **Before upgrade, existing rules are checked for this case, and the owner of each affected table confirms the wanted tier**: to keep such a partition on IA, remove it from the `names_in` list.
+- **Rules that no partition reaches.** New CREATE and ALTER statements check every `less_than` value against the partition key, even one in a rule that no partition reaches. Older versions parsed a value only when a partition reached its rule, so they could store an invalid one. Such a stored rule keeps working for partition DDL and recalculation, but replaying its CREATE TABLE on the new version, through Dumpling and Lightning or TiCDC, fails until the value is fixed. BR restores table metadata and is not affected.
 - **BR and PITR.** The rule is part of `EngineAttribute` and the tiers are part of partition metadata, so both are restored with the table.
 
 ## Test Design
@@ -211,7 +205,9 @@ We also ran the feature on a local next-generation cluster: a partition crossing
 
 ### Compatibility Tests
 
-- Job args round trip in version 1 and version 2, including version 1 args written without the flag.
+- Recalculation jobs have their own type and an empty query; both job types decode the same args in version 1 and version 2.
+- With a node that does not advertise interval support, CREATE TABLE and ALTER TABLE ... ENGINE_ATTRIBUTE with an interval are rejected, including when the owner runs a job that skipped the SQL node check.
+- Partition DDL works on a stored rule with an unreachable invalid value and on a string key with a value starting with INTERVAL.
 - An owner without this change rejects interval rules with `ErrStorageClassInvalidSpec` and leaves partition tiers unchanged.
 - PITR restore keeps the rule and the tiers.
 
