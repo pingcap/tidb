@@ -100,7 +100,7 @@ New CREATE TABLE and ALTER TABLE ... ENGINE_ATTRIBUTE statements also reject a d
 
 ### Computing the Less-than Time
 
-TTL already turns `INTERVAL n unit` into a time with MySQL semantics. We reuse it: **the less_than time is computed by [`ttl/cache.EvalExpireTime`](https://github.com/pingcap/tidb/blob/727915525b98b6fabf74f4455f451cee299f4a75/pkg/ttl/cache/table.go#L204) with the current UTC time, so it follows the same `DATE_SUB` calendar arithmetic as a TTL expire time and is truncated to the second.** Subtracting one month from `2024-03-31` gives `2024-02-29`. An interval whose result is not a valid date fails with `'less_than' interval is out of range`, for example `INTERVAL 3650001 DAY`. So does an interval longer than about 292 years, because `EvalExpireTime` goes through a `time.Duration`, and a WEEK or QUARTER count that overflows when multiplied into days or months. A count that does not fit in a 64-bit integer already fails when the rule is parsed.
+**The less_than time is the current UTC time, truncated to the second, minus the interval with [`types.AddDate`](https://github.com/pingcap/tidb/blob/727915525b98b6fabf74f4455f451cee299f4a75/pkg/types/core_time.go#L283)**, the helper `DATE_SUB` uses, so it follows MySQL month-end semantics: subtracting one month from `2024-03-31` gives `2024-02-29`. An interval whose result is not a valid date fails with `'less_than' interval is out of range`, for example `INTERVAL 3650001 DAY`, and so does an interval longer than about 292 years, which a `time.Duration` cannot measure, and a WEEK or QUARTER count that overflows when multiplied into days or months. A count that does not fit in a 64-bit integer already fails when the rule is parsed.
 
 UTC is used on every node, so the result does not depend on the server or session time zone. For example, a DATE boundary is midnight UTC, so a user in UTC+8 sees it cross at 08:00 local time.
 
@@ -123,7 +123,7 @@ The evaluator is used in the same places as today: ALTER TABLE ... ENGINE_ATTRIB
 
 Evaluating the rules only when DDL runs is not enough, because the less_than time moves every day. We add a goroutine to the DDL owner that re-evaluates the rules periodically. It starts when the node becomes the owner, waits until the owner has loaded the schema, and stops when the node is no longer the owner. It is separate from `storageClassTransitionManager`, so a slow round does not delay conversion progress.
 
-The goroutine wakes up every minute. It runs a round when `enable-storage-class` is on, `tidb_storage_class_interval_recalc_period` is not zero, and at least one period has passed since the last round started. The first check runs right after the node becomes the owner, so a new owner runs a round at once and no last-run time needs to be stored.
+The goroutine wakes up every minute. It runs a round when `enable-storage-class` is on, `tidb_storage_class_interval_recalc_period` is not zero, and at least one period has passed since the last round started. The first check runs right after the node becomes the owner, so a new owner runs a round at once and no last-run time needs to be stored. A node that has not yet loaded the global system variable cache does not run a round, because until then the period is its default rather than the value saved for the cluster, which can be zero.
 
 Each round works as follows:
 
@@ -131,24 +131,24 @@ Each round works as follows:
 2. For each table with an interval rule, evaluate the rules in memory with one current time for the round, and collect partitions that would move from Standard to IA.
 3. If there are any, submit an `ActionRecalculateStorageClassInterval` job that carries the table's current `EngineAttribute`. The job has its own type and no query; the owner runs it with the `ALTER TABLE ... ENGINE_ATTRIBUTE` handler.
 
-The round only waits until the job is written to the DDL job table, not until it runs. **A table whose job has not finished is skipped, so while one owner runs, a blocked DDL queue holds at most one recalculation job per table.** The owner keeps these pending jobs in memory and drops one when the job scheduler signals that it finished. A new owner starts with no pending jobs, so each owner change can add one more job per table. Errors and panics in one table are logged and counted in `tidb_ddl_worker_operation_total{type="storage_class_interval_recalc_failed"}`, and the round goes on to the next table.
+The round only waits until the job is written to the DDL job table, not until it runs. **A table whose job has not finished is skipped, so while one owner runs, a blocked DDL queue holds at most one recalculation job per table.** The owner keeps these pending jobs in memory and drops one when the job scheduler signals that it finished, or, because a job can finish without that signal, when a later round finds it in the DDL history. A new owner starts with no pending jobs, so each owner change can add one more job per table. Errors and panics in one table are logged and counted in `tidb_ddl_worker_operation_total{type="storage_class_interval_recalc_failed"}`, and the round goes on to the next table.
 
-The rule or the clock can change while the job waits in the queue, so when the owner runs a recalculation job, it evaluates the rule again with its own current time and checks two things before it changes metadata:
+The rule or the clock can change while the job waits in the queue, so when the owner runs a recalculation job, it evaluates the rule again on the current metadata with its own current time:
 
 ```go
 if intervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
 	// The user changed the rule after the round read it: do nothing.
 }
 ...
-newTblInfo := tblInfo.Clone() // evaluate on a copy, so the checked result is what is applied
-...
-if intervalRecalculation && !shouldApplyStorageClassIntervalRecalculation(newTblInfo, oldState, newState) {
-	// Nothing changes, or a partition would leave IA: do nothing.
+changes, err := evalStorageClassIntervalChanges(tblInfo, storageClassIntervalNow())
+if len(changes.toIA) == 0 {
+	// No partition moves from Standard to IA: do nothing.
 }
+applyStorageClassIntervalChanges(tblInfo, changes) // only these partitions change
 ```
 
 - If a user changed the rule after the round read it, the job finishes without a change, and the next round uses the new rule.
-- If nothing changes, or any partition would leave IA (for example after the system clock moved back), the whole job finishes without a change, including its Standard-to-IA moves. Later rounds submit the moves again, and they are rejected the same way until the owner's clock passes that boundary again.
+- **The job moves only the partitions that go from Standard to IA, and leaves every other partition as it is.** A partition the rules would move out of IA, for example after the system clock moved back, or one that a concurrent partition DDL left in IA, neither moves nor stops the other partitions from moving. A user ALTER still evaluates the whole table.
 
 **A job that does not apply finishes without a schema version increase.** A job that applies uses the existing schema update and transition history path, so in the next-generation kernel it starts the TiKV conversion the same way a user ALTER does.
 
@@ -171,11 +171,11 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 ### Compatibility
 
 - **Job type.** Recalculation jobs use a new `ActionRecalculateStorageClassInterval` (95, reserved in [#73971](https://github.com/pingcap/tidb/pull/73971)) with no query. An older owner cancels a job of a type it does not know without changing the table, BR incremental restore skips it, and TiCDC ignores it.
-- **Mixed versions.** New interval rules are rejected until every TiDB node advertises interval support in its server info, as the database read-only mode does. Both the SQL node and the DDL owner check this, so a CREATE TABLE on an upgraded node and an ALTER sent through an older node are both rejected during a rolling upgrade, and older nodes never see an interval rule.
+- **Mixed versions.** New interval rules are rejected until every TiDB node advertises interval support in its server info, as the database read-only mode does. Both the SQL node and the DDL owner check this, so a CREATE TABLE on an upgraded node and an ALTER sent through an older node are both rejected during a rolling upgrade. ALTER TABLE ... PARTITION BY onto a new key is gated the same way, because the new key can turn a stored value into an active interval. Older nodes never see an active interval rule.
 - **New and stored rules.** CREATE TABLE, ALTER TABLE ... ENGINE_ATTRIBUTE, and ALTER TABLE ... PARTITION BY onto a new key check every `less_than` value against the partition key, even one in a rule that no partition reaches, and reject an interval that is out of range. A stored rule is evaluated as in older versions: a value is parsed only when a partition reaches its rule, and on a string RANGE COLUMNS key a value starting with INTERVAL is a boundary literal. Partition DDL and recalculation therefore keep working on a rule an older version accepted.
 - **Downgrade.** An older version cannot evaluate interval rules: partition DDL on a table with one fails, and its partitions stop moving to IA. Before downgrade, replace interval rules with literal rules that keep the wanted tiers; do not remove the whole storage class setting instead, which moves partitions back to Standard. A recalculation job left in the queue is cancelled by an older owner as a job of an unknown type.
-- **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on a `RANGE(expr)` key are now rejected. The precedence changes the result only for a partition matched both by a `names_in` rule and by an earlier `less_than` or `values_in` rule with another tier, and only when the table's rules are evaluated again, by ALTER TABLE ... ENGINE_ATTRIBUTE or REORGANIZE PARTITION. **Before upgrade, existing rules are checked for this case, and the owner of each affected table confirms the wanted tier**: to keep such a partition on IA, remove it from the `names_in` list.
-- **Rules that no partition reaches.** New CREATE and ALTER statements check every `less_than` value against the partition key, even one in a rule that no partition reaches. Older versions parsed a value only when a partition reached its rule, so they could store an invalid one. Such a stored rule keeps working for partition DDL and recalculation, but replaying its CREATE TABLE on the new version, through Dumpling and Lightning or TiCDC, fails until the value is fixed. BR restores table metadata and is not affected.
+- **Existing rules.** Rules without an interval behave as before, with two exceptions: the `names_in` precedence from #73567, and new CREATE and ALTER statements that put a date literal in `less_than` on a `RANGE(expr)` key are now rejected. The precedence changes the result only for a partition matched both by a `names_in` rule and by an earlier `less_than` or `values_in` rule with another tier, and only when the table's rules are evaluated again, by ALTER TABLE ... ENGINE_ATTRIBUTE, REORGANIZE PARTITION, or ALTER TABLE ... PARTITION BY. **Before upgrade, existing rules are checked for this case, and the owner of each affected table confirms the wanted tier**: to keep such a partition on IA, remove it from the `names_in` list.
+- **Rules that no partition reaches.** New CREATE and ALTER statements check every `less_than` value against the partition key, even one in a rule that no partition reaches. Older versions parsed a value only when a partition reached its rule, so they could store an invalid one. Such a stored rule keeps working for partition DDL and recalculation, but replaying its CREATE TABLE on the new version, through Dumpling and Lightning or TiCDC, fails until the value is fixed. The same holds for a value starting with INTERVAL that an older version stored as a boundary on a string key. BR restores table metadata and is not affected.
 - **BR and PITR.** The rule is part of `EngineAttribute` and the tiers are part of partition metadata, so both are restored with the table.
 
 ## Test Design
@@ -195,7 +195,9 @@ Setting the period to zero stops later rounds. It does not cancel a running roun
 Unit tests drive the DDL owner's own loop with an injected current time:
 
 - A partition crosses the less_than time and the next round moves it to IA; in the next-generation kernel one TiKV transition is staged.
-- A clock that moved back submits nothing.
+- A clock that moved back submits nothing, and a partition the rules would move out of IA does not stop the others from moving.
+- A job that finishes without closing its done channel is found in the DDL history, and the table is recalculated again.
+- No round runs before the system variable cache is loaded.
 - While DDL execution is blocked, later rounds do not submit another job for the same table.
 - The rule changes between the round and the job; the job does not overwrite it.
 - Owner change with `ResignOwner`; the new owner runs a round at once.
@@ -221,6 +223,8 @@ The feature adds no row scan, no new system table, and no new persisted rule for
 
 - **Many tables crossing in one round.** Tables partitioned by day can all cross at 00:00 UTC. The round submits one job per table, and the jobs share the general DDL worker pool, so user DDL submitted after them queues behind them. Each job is a short metadata change.
 - **Long transactions.** With metadata lock, a job waits for transactions that use the old schema of its table. Jobs of other tables keep running on other workers.
+- **Metadata lock off.** An applied recalculation job changes the schema version of its table like a user ALTER, so with `tidb_enable_metadata_lock` off, a transaction that writes the table across that version fails to commit, as it would after the same user ALTER. With metadata lock on, the default, the job waits for such transactions instead.
+- **BDR.** Like a user `ALTER ... ENGINE_ATTRIBUTE`, the recalculation job is an unsafe DDL for BDR, so on a cluster with a BDR role it is rejected and each round logs and counts the rejection for every table with crossing partitions.
 - **Clock.** The less_than time uses the local clock of the node that evaluates the rule, as TTL does: the DDL owner for ALTER and background jobs, the statement's node for CREATE TABLE and ADD or REORGANIZE PARTITION. A user DDL evaluated with a clock that is behind can put a partition near the boundary on Standard; the next round moves it to IA. A clock that is ahead can move a partition to IA before it reaches the boundary, and background recalculation does not move it back; a user ALTER TABLE ... ENGINE_ATTRIBUTE after the clock is corrected, or a `names_in` rule, does.
 - **Delay.** A partition can wait up to one period (default 24 hours) plus one check interval (one minute) after it crosses the less_than time before its job is submitted. A round that is still running when the period ends delays the next one, a table whose earlier job is still queued waits until that job finishes, and the job and the TiKV conversion take extra time.
 - **Coarse partitions with a short interval.** A partition moves only when all of its rows are older than the less_than time. With monthly partitions and `INTERVAL 7 DAY`, the November partition moves around December 8.
