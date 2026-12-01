@@ -91,6 +91,14 @@ impl NewTxnError for MetaTxnError {
     fn is_retryable(&self) -> bool {
         self.retryable
     }
+
+    fn txn_retryable() -> Self {
+        Self::write_conflict(tidb_kv::kv_errors::ERR_TXN_RETRYABLE.to_string())
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self::terminal(message)
+    }
 }
 
 impl From<MetaError> for MetaTxnError {

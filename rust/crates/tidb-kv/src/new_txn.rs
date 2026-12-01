@@ -71,11 +71,23 @@ pub trait NewTxnStorage {
 pub trait NewTxnError: Error {
     /// Whether this error has a source retryable transaction identity.
     fn is_retryable(&self) -> bool;
+    /// Go `kv.ErrTxnRetryable` as this error.
+    fn txn_retryable() -> Self;
+    /// Go `errors.New(message)` as this error.
+    fn new_error(message: &str) -> Self;
 }
 
 impl NewTxnError for tidb_terror::TerrorError {
     fn is_retryable(&self) -> bool {
         is_txn_retryable_error(Some(self))
+    }
+
+    fn txn_retryable() -> Self {
+        crate::kv_errors::ERR_TXN_RETRYABLE.clone()
+    }
+
+    fn new_error(message: &str) -> Self {
+        tidb_terror::TerrorError::compatible(tidb_terror::TerrorCode::new(isize::from(tidb_errno::errcode::ErrUnknown as i16)), message)
     }
 }
 
@@ -161,7 +173,20 @@ where
             return Err(error);
         }
 
-        match transaction.commit() {
+        let mut injected = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn", |val| {
+            match val.string().as_str() {
+                "retry_once" if attempt == 0 => injected = Some(Err(S::Error::txn_retryable())),
+                "no_retry" => injected = Some(Ok(S::Error::new_error("mock commit error"))),
+                _ => {}
+            }
+        });
+        let committed = match injected {
+            Some(Ok(error)) => return Err(error),
+            Some(Err(error)) => Err(error),
+            None => transaction.commit(),
+        };
+        match committed {
             Ok(()) => return Ok(()),
             Err(error) if retryable && error.is_retryable() => {
                 last_error = Some(error);
@@ -273,6 +298,14 @@ mod tests {
     impl NewTxnError for MockTxnError {
         fn is_retryable(&self) -> bool {
             matches!(self, Self::Retryable)
+        }
+
+        fn txn_retryable() -> Self {
+            Self::Retryable
+        }
+
+        fn new_error(_message: &str) -> Self {
+            Self::Fatal("mock commit error")
         }
     }
 

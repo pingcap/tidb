@@ -135,7 +135,8 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn get_bootstrap_version(&self) -> Result<i64, String> {
         let mut version = 0;
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
+        // Go `mustGetStoreBootstrapVersion`: `RunInNewTxn(..., true, ...)`.
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
             version = mutator.get_bootstrap_version().map_err(MetaTxnError::from)?;
             Ok(())
         })?;

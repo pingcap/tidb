@@ -57,7 +57,7 @@ tikv-client.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
-tidb-failpoint = { path = "../tidb-failpoint", optional = true }
+tidb-failpoint = { path = "../tidb-failpoint" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
@@ -67,7 +67,7 @@ tonic-prost.workspace = true
 
 [features]
 # Go's failpoints (tidb-failpoint), compiled in for tests.
-failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
+failpoints = ["tidb-failpoint/failpoints"]
 
 [[test]]
 name = "all"

@@ -647,6 +647,14 @@ impl NewTxnError for MockError {
     fn is_retryable(&self) -> bool {
         matches!(self, Self::Retryable)
     }
+
+    fn txn_retryable() -> Self {
+        Self::Retryable
+    }
+
+    fn new_error(_message: &str) -> Self {
+        Self::Ordinary
+    }
 }
 
 #[derive(Default)]

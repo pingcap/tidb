@@ -912,10 +912,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   Go `TestGlobalIndexVersion0` ported: a legacy-format global index after
   EXCHANGE PARTITION collides on duplicate `_tidb_rowid`s (13 vs 14 rows,
   8223, assertion failures) exactly as Go's does.
-- [ ] R5-47 (in progress; part 1 landed: `RecordAssert`, `AssertTxnManagerInfoSchema`,
-  the Compile / RunStmt / AfterBuildExecutor / AfterPessimisticLockErrorRetry sites,
-  six `txn_context_test.go` tests, and Go `PrepareTxnCtx`'s schema refresh before a
-  transaction statement -- BEGIN right after a failed COMMIT pinned the stale schema)
+- [ ] R5-47 (in progress; `txn_context_test.go` fully ported, all 19 tests.
+  Landed: `RecordAssert`, `AssertTxnManagerInfoSchema`, the Compile / RunStmt /
+  ShortPointGet / AfterBuildExecutor / AfterPessimisticLockErrorRetry sites,
+  `pkg/testkit/stepped.go`, and the mismatches the tests found: `PrepareTxnCtx`'s
+  schema refresh before a transaction statement; `PlanCacheStmt.SnapshotTSEvaluator`
+  (a statement PREPAREd under `@@tx_read_ts` read the latest data); PREPARE's stale
+  read processor (names resolve against the stale schema, `AS OF` refusals);
+  a protocol PREPARE builds its plan (a missing table is 1146 at PREPARE); the
+  `autocommit = 0` transaction enters unprepared (`isTxnPrepared`); `PrepareTxnCtx`
+  enters nothing over a valid or pending transaction. Left: the sites
+  `...InRebuildPlan`, `assertStmtCtxIsStaleness`, `assertTxnManagerForUpdateTSEqual`,
+  `assertTSONotRequest`, the replica-option and prepare-staleness asserts,
+  `AssertTxnManagerReadTS`, `AddAssertEntranceForLockError`, `ExecTestHook`, with
+  the Go tests that enable them.)
   Go `sessiontxn/failpoint.go`'s assert machinery
   (`RecordAssert`, `AssertTxnManagerInfoSchema`, `AssertTxnManagerReadTS`,
   `AddAssertEntranceForLockError`, `ExecTestHook`) on the session's value

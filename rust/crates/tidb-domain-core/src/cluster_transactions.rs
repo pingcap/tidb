@@ -1558,6 +1558,14 @@ impl tidb_kv::NewTxnError for ClusterWriteTxnError {
             _ => false,
         }
     }
+
+    fn txn_retryable() -> Self {
+        Self(StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self(StorageError::Backend(message.to_owned()))
+    }
 }
 
 impl tidb_kv::TxnResourceGroup for ClusterWriteTxn {
@@ -1692,6 +1700,14 @@ impl tidb_kv::NewTxnError for ClusterNewTxnError {
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         matches!(self.0.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
+    }
+
+    fn txn_retryable() -> Self {
+        Self(SqlQueryError::from(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self(SqlQueryError::unknown(message))
     }
 }
 

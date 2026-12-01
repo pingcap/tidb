@@ -398,3 +398,16 @@ fn test_init_legacy_ecdsa_session_token() {
     }
     tidb_vardef::set_legacy_ecdsa_session_token_disabled(original);
 }
+
+/// Go `TestMustGetStoreBootstrapVersionRetriesTransaction`: the read runs in
+/// a retryable internal transaction, so one retryable commit failure
+/// (`mockCommitErrorInNewTxn`) is retried rather than fatal.
+#[test]
+fn must_get_store_bootstrap_version_retries_transaction() {
+    let (stack, _users) = cop_backed_stack();
+    store(&stack).finish_bootstrap(CURRENT_BOOTSTRAP_VERSION).unwrap();
+
+    let _retry_once =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn", r#"return("retry_once")"#);
+    assert_eq!(must_get_store_bootstrap_version(&store(&stack)).unwrap(), CURRENT_BOOTSTRAP_VERSION);
+}
