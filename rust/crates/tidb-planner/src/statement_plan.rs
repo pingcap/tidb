@@ -613,6 +613,10 @@ pub fn try_fill_view_column_type(
         session_ctx: None,
     };
     parts.build(None, None, |builder| {
+        // Go `PlanBuilderOptNoExecution`: building the view's body never runs
+        // an executor, so an uncorrelated scalar subquery becomes an Apply
+        // instead of being evaluated (issue 36426).
+        builder.flags.disable_subquery_preprocessing = true;
         let view = builder
             .source
             .find_view(database, view_name)
