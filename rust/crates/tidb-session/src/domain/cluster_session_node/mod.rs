@@ -2199,6 +2199,8 @@ impl<'s> ClusterServerSession<'s> {
         let params = crate::domain::pipeline_session::prepared_parameters(values);
         let sql = statement.sql().to_owned();
         let prepared_ast = statement.prepared_ast().cloned();
+        let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
+        self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
         let retained = statement.template();
         let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
             let (effective, binding_sql) =
@@ -2266,10 +2268,13 @@ impl<'s> ClusterServerSession<'s> {
                 .update_prepared_tables_for_plan_cache(template)
                 .map_err(map_error)?;
         }
-        let cache_allowed = effective.is_some_and(|template| {
-            self.session
-                .prepared_plan_cache_allowed_for_statement(template)
-        });
+        // A stale read plans afresh, as every other stale read here does
+        // (`prepared_plan_cache_environment`).
+        let cache_allowed = snapshot_ts_evaluator.is_none()
+            && effective.is_some_and(|template| {
+                self.session
+                    .prepared_plan_cache_allowed_for_statement(template)
+            });
         // On a Go plan-cache miss, physical optimization first gives
         // TryFastPlan this shape; the point plan it returns is what later
         // cache hits rebuild. Do not substitute the generic SELECT tree for

@@ -1028,6 +1028,10 @@ pub struct Session {
     binary_prepared_execution: bool,
     /// The running statement is a text `EXECUTE`.
     in_execute: bool,
+    /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
+    /// running EXECUTE runs, which its preprocess hands the stale read
+    /// processor (`resolveExecuteStmt`).
+    executing_snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     /// Go `currentPlan` is nil for the running statement: a binary-protocol
     /// EXECUTE, whose process info keeps the last valid plan.
     current_plan_nil: bool,
@@ -1275,6 +1279,7 @@ impl Session {
             last_ruv2_metrics: None,
             binary_prepared_execution: false,
             in_execute: false,
+            executing_snapshot_ts_evaluator: None,
             current_plan_nil: false,
             pending_explain_analyze: None,
             store_keyspace_id: node.keyspace_id(),

@@ -18,6 +18,13 @@
 use crate::*;
 
 impl tidb_executor::compiler::CompilerSession for Session {
+    fn prepare_snapshot_ts_evaluator(
+        &mut self,
+        statement: &tidb_ast::Stmt,
+        preprocessed: &tidb_planner::preprocess::PreprocessorReturn,
+    ) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
+        self.prepared_snapshot_ts_evaluator(statement, preprocessed)
+    }
 
 
     fn defer_explain_analyze_render(&mut self, write: tidb_executor::AnalyzedWrite) {

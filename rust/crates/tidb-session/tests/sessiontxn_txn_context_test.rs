@@ -459,3 +459,93 @@ fn test_txn_context_for_prepare_execute() {
 
     tk.must_exec("rollback");
 }
+
+/// Go `requireSnapshotInfoSchemaVersion`: the session's snapshot
+/// information schema has `version`.
+fn require_snapshot_info_schema_version(tk: &mut TestKit, version: u64) {
+    assert!(tk.session().has_snapshot_info_schema(), "no snapshot information schema");
+    assert_eq!(tk.session().info_schema_version().unwrap(), version as i64);
+}
+
+/// Go `TestTxnContextForStaleReadInPrepare`. Go's checks of each
+/// `PlanCacheStmt`'s `SnapshotTSEvaluator` / `SchemaVersion` read planner
+/// internals this port does not expose; the paths, schemas and rows are
+/// checked as Go checks them.
+#[test]
+fn test_txn_context_for_stale_read_in_prepare() {
+    let (setup, _fp) = setup_txn_context_test();
+    let mut tk = setup.new_tk();
+    tk.must_exec("use test");
+
+    let is1 = setup.schema_version();
+    // Use a PD-backed TS so the stale-read prepare path doesn't depend on wall clock staying behind currentTS.
+    tk.must_exec("begin");
+    tk.must_exec("set @a=tidb_parse_tso(@@tidb_current_ts)");
+    tk.must_exec("commit");
+    tk.must_exec("prepare s1 from 'select * from t1 where id=1'");
+    tk.must_exec("prepare s2 from 'select * from t1 as of timestamp @a where id=1 '");
+
+    let (stmt_id1, _, _, error) = tk.prepare_stmt("select * from t1 where id=1");
+    assert!(error.is_none(), "{error:?}");
+    let (stmt_id2, _, _, error) = tk.prepare_stmt("select * from t1 as of timestamp @a where id=1 ");
+    assert!(error.is_none(), "{error:?}");
+
+    // change schema
+    tk.must_exec("use test");
+    tk.must_exec("alter table t2 add column(c1 int)");
+    tk.must_exec("update t1 set v=11 where id=1");
+
+    tk.must_exec("set @@tx_read_ts=@a");
+    let (stmt_id3, _, _, error) = tk.prepare_stmt("select * from t1 where id=1 ");
+    assert!(error.is_none(), "{error:?}");
+    tk.must_exec("set @@tx_read_ts=''");
+
+    tk.must_exec("set @@tx_read_ts=@a");
+    tk.must_exec("prepare s3 from 'select * from t1 where id=1 '");
+    tk.must_exec("set @@tx_read_ts=''");
+
+    // tx_read_ts
+    tk.must_exec("set @@tx_read_ts=@a");
+    require_snapshot_info_schema_version(&mut tk, is1);
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| execute_prepared(tk, stmt_id1, &["1 10"]));
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tx_read_ts=''");
+
+    tk.must_exec("set @@tx_read_ts=@a");
+    require_snapshot_info_schema_version(&mut tk, is1);
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| tk.must_exec("execute s1"));
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tx_read_ts=''");
+
+    // select ... as of ...
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| execute_prepared(tk, stmt_id2, &["1 10"]));
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| tk.must_exec("execute s2"));
+
+    // tx_read_ts in prepare
+    expect_info_schema(&mut tk, is1);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| execute_prepared(tk, stmt_id3, &["1 10"]));
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| tk.must_exec("execute s3"));
+    tk.session().set_assert_txn_info_schema(None);
+
+    // stale read should not use plan cache
+    let is2 = setup.schema_version();
+    tk.must_exec("set @@tx_read_ts=''");
+    tk.must_exec("begin");
+    tk.must_exec("set @b=tidb_parse_tso(@@tidb_current_ts)");
+    tk.must_exec("commit");
+    tk.must_exec("update t1 set v=v+1 where id=1");
+    expect_info_schema(&mut tk, is2);
+    do_with_check_path(&mut tk, &["assertTxnManagerInCompile", "assertTxnManagerInShortPointGetPlan"], |tk| {
+        // stale-read is not used since `tx_read_ts` is empty, so the plan cache should be used in this case.
+        execute_prepared(tk, stmt_id1, &["1 12"]);
+    });
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tx_read_ts=@b");
+    expect_info_schema(&mut tk, is2);
+    do_with_check_path(&mut tk, &NORMAL_PATH_RECORDS, |tk| execute_prepared(tk, stmt_id1, &["1 11"]));
+    tk.session().set_assert_txn_info_schema(None);
+    tk.must_exec("set @@tx_read_ts=''");
+}

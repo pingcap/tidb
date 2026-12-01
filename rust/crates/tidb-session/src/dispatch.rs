@@ -911,9 +911,13 @@ impl Session {
             self.append_sql_warning(warning);
         }
         self.short_point_get.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Checked once the cached plan opens: a plan that falls back (a stale
+        // read's included) compiles again on the statement path, which sets
+        // the statement's transaction context up first.
+        let mut check_compile = false;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
             self.record_assert("assertTxnManagerInCompile");
-            self.assert_txn_manager_info_schema(None);
+            check_compile = true;
         });
 
         let opened = execution.with_plan(|statement, physical| {
@@ -964,6 +968,9 @@ impl Session {
         let Some((record_set, stmt_ctx)) = opened? else {
             return Ok(None);
         };
+        if check_compile {
+            self.assert_txn_manager_info_schema(None);
+        }
         self.assert_executed_statement_path();
 
         tidb_metrics::session::observe_compile_duration(
@@ -1694,6 +1701,14 @@ impl Session {
             return self.run_snapshot_statement_in_transaction(self.vars.snapshot_ts(), stmt);
         }
         self.record_mdl_related_tables(&stmt, &scan.table_names)?;
+        // Go `resolveExecuteStmt`: an EXECUTE of a statement PREPAREd as a
+        // stale read reads where its evaluator says.
+        if prepared.is_some() {
+            if let Some(evaluator) = self.executing_snapshot_ts_evaluator {
+                let ts = self.executing_prepared_stale_read_ts(evaluator)?;
+                return self.run_statement_as_of(ts, stmt, true);
+            }
+        }
         // A statement whose table references carry `AS OF TIMESTAMP` runs
         // against the store's history -- Go's stale statement
         // (`StalenessTxnContextProvider` for one statement). Intercepted at
@@ -2131,17 +2146,23 @@ impl Session {
         select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
     ) -> Result<PendingExecution, DriverError> {
+        // The paths are recorded as the statement starts; their schema checks
+        // run once the statement set up its transaction context (a stale
+        // read's, which a prepared `AS OF` sets while it plans), below.
+        let mut check_compile = false;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
             self.record_assert("assertTxnManagerInCompile");
-            self.assert_txn_manager_info_schema(None);
+            check_compile = true;
         });
-        // Go `runStmt`, after `Compile` set up the statement's transaction
-        // context (a stale read's included).
+        let mut check_run_stmt = false;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
             self.record_assert("assertTxnManagerInRunStmt");
-            self.assert_txn_manager_info_schema(None);
+            check_run_stmt = true;
         });
         let execution = self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
+        if execution.is_ok() && (check_compile || check_run_stmt) {
+            self.assert_txn_manager_info_schema(None);
+        }
         if execution.is_ok() {
             self.assert_executed_statement_path();
         }
@@ -3005,6 +3026,75 @@ impl Session {
         Ok((ts != 0).then_some(ts))
     }
 
+    /// Go `staleReadProcessor.OnSelectTable` as PREPARE's preprocess runs it,
+    /// for the evaluator it leaves on `PlanCacheStmt.SnapshotTSEvaluator`:
+    /// in a transaction there is none (`evaluateFromTxn`), a table read
+    /// `AS OF` keeps its expression, and otherwise `@@tx_read_ts` (used, as
+    /// `UseTxnReadTS` marks it) or `tidb_read_staleness` fixes it. External
+    /// timestamps leave none (`setEvaluatedTSWithoutEvaluator`).
+    pub(crate) fn prepared_snapshot_ts_evaluator(
+        &mut self,
+        statement: &Stmt,
+        preprocessed: &tidb_planner::preprocess::PreprocessorReturn,
+    ) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
+        use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
+        if !reads_as_select(statement)
+            || preprocessed.table_names.is_empty()
+            || preprocessed.has_as_of
+            || self.in_transaction()
+        {
+            return None;
+        }
+        let txn_read_ts = self.vars.use_txn_read_ts();
+        if txn_read_ts > 0 {
+            return Some(SnapshotTsEvaluator::Ts(txn_read_ts));
+        }
+        let staleness = self.read_staleness_seconds();
+        (staleness != 0).then_some(SnapshotTsEvaluator::ReadStaleness(staleness))
+    }
+
+    /// Sets the evaluator of the prepared statement an EXECUTE runs (Go
+    /// `GetPreparedStmt` in `resolveExecuteStmt`).
+    pub(crate) fn set_executing_snapshot_ts_evaluator(
+        &mut self,
+        evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    ) {
+        self.executing_snapshot_ts_evaluator = evaluator;
+    }
+
+    /// Go `staleReadProcessor.OnExecutePreparedStmt` for a prepared statement
+    /// with an evaluator: the read ts its EXECUTE runs at.
+    fn executing_prepared_stale_read_ts(
+        &mut self,
+        evaluator: tidb_planner::plan_cache_utils::SnapshotTsEvaluator,
+    ) -> Result<u64, DriverError> {
+        use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
+        let as_of_error = |cause: &str| {
+            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+        };
+        if self.in_transaction() {
+            return Err(as_of_error("as of timestamp can't be set in transaction."));
+        }
+        let stmt_ts = match evaluator {
+            SnapshotTsEvaluator::Ts(ts) => ts,
+            SnapshotTsEvaluator::ReadStaleness(seconds) => self.calculate_ts_with_read_staleness(seconds)?,
+        };
+        // Go `evaluateFromStmtTSOrSysVariable`.
+        if self.vars.use_txn_read_ts() > 0 {
+            return Err(as_of_error("can't use select as of while already set transaction as of"));
+        }
+        Ok(stmt_ts)
+    }
+
+    /// `tidb_read_staleness`, in seconds.
+    fn read_staleness_seconds(&self) -> i64 {
+        self.vars
+            .get_system("tidb_read_staleness")
+            .unwrap_or_default()
+            .parse::<i64>()
+            .unwrap_or(0)
+    }
+
     /// Selects one statement timestamp before historical schema and row reads.
     /// Explicit transactions retain their selected timestamp in Transaction.
     fn configured_historical_read_ts(&mut self) -> Result<Option<u64>, DriverError> {
@@ -3019,15 +3109,15 @@ impl Session {
         if one_shot != 0 {
             return Ok(Some(one_shot));
         }
-        let seconds = self
-            .vars
-            .get_system("tidb_read_staleness")
-            .unwrap_or_default()
-            .parse::<i64>()
-            .unwrap_or(0);
+        let seconds = self.read_staleness_seconds();
         if seconds == 0 {
             return self.external_read_ts();
         }
+        self.calculate_ts_with_read_staleness(seconds).map(Some)
+    }
+
+    /// Go `CalculateTsWithReadStaleness`.
+    fn calculate_ts_with_read_staleness(&mut self, seconds: i64) -> Result<u64, DriverError> {
         let now = self.eval_value(&tidb_ast::Expr::Func {
             name: "NOW".into(),
             args: vec![tidb_ast::Expr::Int("6".into())],
@@ -3050,7 +3140,7 @@ impl Session {
             .map_or(0, |provider| provider(&tidb_config::tikvcfg::get_txn_scope_from_config()));
         let safe_physical = tikv_client::oracle::extract_physical(min_safe_ts);
         let read_physical = safe_physical.clamp(min_physical, now_physical);
-        Ok(Some(tikv_client::oracle::compose_ts(read_physical, 0)))
+        Ok(tikv_client::oracle::compose_ts(read_physical, 0))
     }
 
     fn refuse_pinned_historical_read(&mut self, stmt: &Stmt) -> Result<(), DriverError> {

@@ -47,6 +47,8 @@ pub struct PreparedAst {
     /// Go `PlanCacheStmt.StmtCacheable`: whether PREPARE found the statement
     /// cacheable; the cached plans above exist only while it holds.
     stmt_cacheable: bool,
+    /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
+    snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
 }
 
 pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
@@ -61,6 +63,7 @@ impl PreparedAst {
         dml_plan: Option<PlanCacheStmt>,
         select_plan: Option<PlanCacheStmt>,
         stmt_cacheable: bool,
+        snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     ) -> Self {
         Self {
             schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
@@ -71,7 +74,14 @@ impl PreparedAst {
             dml_plan: dml_plan.map(Arc::new),
             select_plan: select_plan.map(Arc::new),
             stmt_cacheable,
+            snapshot_ts_evaluator,
         }
+    }
+
+    /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
+    #[must_use]
+    pub fn snapshot_ts_evaluator(&self) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
+        self.snapshot_ts_evaluator
     }
 
     /// Go `PlanCacheStmt.StmtCacheable`.
@@ -210,7 +220,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
     /// [`Self::prepare_ast`] over the statement the front end already parsed
     /// from `sql` (Go `PrepareExec` works on the node `ParseSQL` produced).
     fn prepare_ast_parsed(
-        &self,
+        &mut self,
         sql: &str,
         mut statement: Stmt,
     ) -> Result<PreparedAst, DriverError> {
@@ -218,8 +228,10 @@ pub trait PreparedAstCompile: super::CompilerSession {
         // (`handleTableName` pins every unqualified name to the current
         // database), then collects the `VisitInfos` from it -- so the retained
         // statement, its requests and every EXECUTE name the same tables.
-        tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
-            .map_err(crate::driver::planner_error_to_driver)?;
+        let preprocessed =
+            tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
+                .map_err(crate::driver::planner_error_to_driver)?;
+        let snapshot_ts_evaluator = self.prepare_snapshot_ts_evaluator(&statement, &preprocessed);
         let parameter_count = crate::parsed_parameter_count(&statement);
         let privilege_requests = self.collect_table_privileges(&statement, true)?;
         let planner_context = self.statement_context_for_stmt(&statement, false);
@@ -269,6 +281,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
             dml_plan,
             select_plan,
             cacheable,
+            snapshot_ts_evaluator,
         ))
     }
 

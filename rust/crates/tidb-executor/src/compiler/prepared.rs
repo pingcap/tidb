@@ -106,6 +106,8 @@ pub struct PreparedStatement {
     /// last preprocessed against. An EXECUTE under another version
     /// re-preprocesses, and a failure there is `ErrSchemaChanged`.
     pub schema_version: u64,
+    /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
+    pub snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
 }
 
 /// SQL names retain their shared connection-wide prepared statement ID.
@@ -391,8 +393,10 @@ pub trait PrepareExec: super::CompilerSession {
         // Go `Preprocess` at PREPARE (`handleTableName`): the retained
         // statement names its tables by the database current NOW, so its
         // requests below and every EXECUTE after a `USE` agree.
-        tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
-            .map_err(crate::driver::planner_error_to_driver)?;
+        let preprocessed =
+            tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
+                .map_err(crate::driver::planner_error_to_driver)?;
+        let snapshot_ts_evaluator = self.prepare_snapshot_ts_evaluator(&statement, &preprocessed);
         let param_count = crate::parsed_parameter_count(&statement);
         let limit_markers = limit_marker_orders(&statement);
         // Go's PrepareExec builds the plan with each variable read as its value
@@ -543,6 +547,7 @@ pub trait PrepareExec: super::CompilerSession {
                 select_plan,
                 dml_plan,
                 schema_version,
+                snapshot_ts_evaluator,
             },
         );
         Ok(())
