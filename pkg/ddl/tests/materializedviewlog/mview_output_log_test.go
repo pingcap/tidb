@@ -23,17 +23,15 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
-	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/require"
 )
 
-func TestCreateMaterializedViewLogRefreshLockLifetime(t *testing.T) {
+func TestCreateMaterializedViewLogRefreshDuringSchemaSync(t *testing.T) {
 	for _, rollback := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
 			store, dom := testkit.CreateMockStoreAndDomain(t)
@@ -86,8 +84,8 @@ func TestCreateMaterializedViewLogRefreshLockLifetime(t *testing.T) {
 			}
 			tkLock := newMViewTestKit(t, store)
 			tkLock.MustExec("use test")
-			// The job must hold the refresh lock after its metadata transaction commits.
-			tkLock.MustGetErrCode("refresh materialized view mv_mlog_lock fast", errno.ErrMVAdvisoryLockConflict)
+			require.Zero(t, tkLock.Session().IsUsedAdvisoryLock(lockName), "CREATE MLog must synchronize through MDL")
+			tkLock.MustExec("refresh materialized view mv_mlog_lock fast")
 			release()
 			select {
 			case err = <-ddlDone:
@@ -102,8 +100,6 @@ func TestCreateMaterializedViewLogRefreshLockLifetime(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			require.NoError(t, tkLock.Session().GetAdvisoryLock(lockName, 1), "the worker must release the lock before reuse")
-			require.True(t, tkLock.Session().ReleaseAdvisoryLock(lockName))
 			if rollback {
 				tk.MustExec("create materialized view log on mv_mlog_lock (a, s, cnt)")
 			}
@@ -111,10 +107,19 @@ func TestCreateMaterializedViewLogRefreshLockLifetime(t *testing.T) {
 	}
 }
 
-func TestAlterMaterializedViewLogAddColumnRefreshConflict(t *testing.T) {
+func TestMaterializedViewLogDDLRefreshConcurrency(t *testing.T) {
 	for _, mode := range []string{"fast", "complete delta apply", "complete out of place"} {
-		for _, columns := range []string{"s", "s, cnt"} {
-			t.Run(mode+"/"+columns, func(t *testing.T) {
+		for _, change := range []struct {
+			name    string
+			columns string
+			create  bool
+		}{
+			{"create_single", "s", true},
+			{"create_multiple", "s, cnt", true},
+			{"add_single", "s", false},
+			{"add_multiple", "s, cnt", false},
+		} {
+			t.Run(mode+"/"+change.name, func(t *testing.T) {
 				store, dom := testkit.CreateMockStoreAndDomain(t)
 				tk := newMViewTestKit(t, store)
 				tk.MustExec("use test")
@@ -122,7 +127,9 @@ func TestAlterMaterializedViewLogAddColumnRefreshConflict(t *testing.T) {
 				tk.MustExec("insert into t_alter_mlog values (1, 10)")
 				tk.MustExec("create materialized view log on t_alter_mlog (a, b)")
 				tk.MustExec("create materialized view mv_alter_mlog (a, s, cnt) refresh fast as select a, sum(b), count(1) from t_alter_mlog group by a")
-				tk.MustExec("create materialized view log on mv_alter_mlog (a)")
+				if !change.create {
+					tk.MustExec("create materialized view log on mv_alter_mlog (a)")
+				}
 				tk.MustExec("insert into t_alter_mlog values (2, 20)")
 
 				paused := make(chan struct{})
@@ -163,9 +170,19 @@ func TestAlterMaterializedViewLogAddColumnRefreshConflict(t *testing.T) {
 					t.Fatal("timeout waiting for refresh")
 				}
 
-				alterSQL := "alter materialized view log on mv_alter_mlog add column (" + columns + ")"
+				ddlSQL := "alter materialized view log on mv_alter_mlog add column (" + change.columns + ")"
+				if change.create {
+					ddlSQL = "create materialized view log on mv_alter_mlog (a, " + change.columns + ")"
+				}
+				schemaSync := make(chan struct{})
+				var schemaSyncSignalled atomic.Bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, ver int64) {
+					if job.TableName == "$mlog$mv_alter_mlog" && ver != 0 && schemaSyncSignalled.CompareAndSwap(false, true) {
+						close(schemaSync)
+					}
+				})
 				ddlDone := make(chan error, 1)
-				go func() { ddlDone <- tk.ExecToErr(alterSQL) }()
+				go func() { ddlDone <- tk.ExecToErr(ddlSQL) }()
 				ddlFinished := false
 				defer func() {
 					release()
@@ -173,35 +190,70 @@ func TestAlterMaterializedViewLogAddColumnRefreshConflict(t *testing.T) {
 						select {
 						case <-ddlDone:
 						case <-time.After(15 * time.Second):
-							t.Error("timeout cleaning up ADD COLUMN")
+							t.Error("timeout cleaning up MLog DDL")
 						}
 					}
 				}()
-				select {
-				case err := <-ddlDone:
-					ddlFinished = true
-					require.Error(t, err, "ADD COLUMN must not complete while refresh holds its lock")
-					require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
-					require.ErrorContains(t, err, "materialized view refresh is running")
-				case <-time.After(15 * time.Second):
-					t.Fatal("ADD COLUMN must terminate without blocking refresh cutover")
+				if mode == "complete out of place" {
+					// Building a shadow table does not pin the old MV or its output log.
+					select {
+					case err := <-ddlDone:
+						ddlFinished = true
+						require.NoError(t, err)
+					case <-time.After(15 * time.Second):
+						t.Fatal("MLog DDL must finish while the shadow build is paused")
+					}
+				} else {
+					select {
+					case <-schemaSync:
+					case err := <-ddlDone:
+						ddlFinished = true
+						t.Fatalf("MLog DDL finished before reaching MDL synchronization: %v", err)
+					case <-time.After(15 * time.Second):
+						t.Fatal("timeout waiting for MLog DDL schema sync")
+					}
+					select {
+					case err := <-ddlDone:
+						ddlFinished = true
+						t.Fatalf("MLog DDL must wait for the refresh transaction's MDL: %v", err)
+					case <-time.After(500 * time.Millisecond):
+					}
 				}
-				mlog, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("$mlog$mv_alter_mlog"))
-				require.NoError(t, err)
-				require.Equal(t, []ast.CIStr{ast.NewCIStr("a")}, mlog.Meta().MaterializedViewLog.Columns)
-				require.Len(t, mlog.Meta().Columns, 3, "a rejected ADD COLUMN must leave no intermediate columns")
 
 				release()
 				select {
 				case err := <-refreshDone:
 					refreshFinished = true
-					require.NoError(t, err)
+					if mode == "complete out of place" && change.create {
+						require.ErrorContains(t, err, "stale old materialized view revision")
+					} else {
+						require.NoError(t, err)
+					}
 				case <-time.After(15 * time.Second):
 					t.Fatal("timeout waiting for refresh completion")
 				}
-				tk.MustExec(alterSQL)
-				tk.MustExec("insert into t_alter_mlog values (3, 30)")
 				testfailpoint.Disable(t, pauseFailpoint)
+				if !ddlFinished {
+					select {
+					case err := <-ddlDone:
+						ddlFinished = true
+						require.NoError(t, err)
+					case <-time.After(15 * time.Second):
+						t.Fatal("timeout waiting for MLog DDL completion")
+					}
+				}
+				if mode == "complete out of place" && change.create {
+					tkRefresh.MustExec("refresh materialized view mv_alter_mlog " + mode)
+				}
+				mlog, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("$mlog$mv_alter_mlog"))
+				require.NoError(t, err)
+				expectedColumns := []ast.CIStr{ast.NewCIStr("a"), ast.NewCIStr("s")}
+				if change.columns == "s, cnt" {
+					expectedColumns = append(expectedColumns, ast.NewCIStr("cnt"))
+				}
+				require.Equal(t, expectedColumns, mlog.Meta().MaterializedViewLog.Columns)
+				require.Len(t, mlog.Meta().Columns, len(expectedColumns)+2)
+				tk.MustExec("insert into t_alter_mlog values (3, 30)")
 				tk.MustExec("refresh materialized view mv_alter_mlog fast")
 				tk.MustQuery("select a, s from `$mlog$mv_alter_mlog` where a = 3").Check(testkit.Rows("3 30"))
 				tk.MustExec("update t_alter_mlog set b = 31 where a = 3")
@@ -212,7 +264,7 @@ func TestAlterMaterializedViewLogAddColumnRefreshConflict(t *testing.T) {
 	}
 }
 
-func TestAlterMaterializedViewLogAddColumnRefreshLockLifetime(t *testing.T) {
+func TestAlterMaterializedViewLogAddColumnRefreshDuringSchemaSync(t *testing.T) {
 	for _, columns := range []string{"s", "s, cnt"} {
 		for _, rollback := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/rollback=%t", columns, rollback), func(t *testing.T) {
@@ -279,7 +331,8 @@ func TestAlterMaterializedViewLogAddColumnRefreshLockLifetime(t *testing.T) {
 				}
 				tkLock := newMViewTestKit(t, store)
 				tkLock.MustExec("use test")
-				tkLock.MustGetErrCode("refresh materialized view mv_alter_mlog_lock fast", errno.ErrMVAdvisoryLockConflict)
+				require.Zero(t, tkLock.Session().IsUsedAdvisoryLock(lockName), "ALTER MLog must synchronize through MDL")
+				tkLock.MustExec("refresh materialized view mv_alter_mlog_lock fast")
 				release()
 				select {
 				case err = <-ddlDone:
@@ -292,8 +345,6 @@ func TestAlterMaterializedViewLogAddColumnRefreshLockLifetime(t *testing.T) {
 				} else {
 					require.NoError(t, err)
 				}
-				require.NoError(t, tkLock.Session().GetAdvisoryLock(lockName, 1), "the worker must release the lock before reuse")
-				require.True(t, tkLock.Session().ReleaseAdvisoryLock(lockName))
 				tkLock.MustExec("refresh materialized view mv_alter_mlog_lock fast")
 			})
 		}
@@ -339,16 +390,9 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 			var pauseRequested, pauseSignalled atomic.Bool
 			pauseResult := make(chan error, 1)
 			paused := make(chan struct{})
-			lockConflicts := make(chan *model.Job, 3)
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
 				if job.TableName != "$mlog$mv_paused_mlog" {
 					return
-				}
-				if job.ID == jobID.Load() && job.Error != nil && exeerrors.ErrMVAdvisoryLockConflict.Equal(job.Error) {
-					select {
-					case lockConflicts <- job.Clone():
-					default:
-					}
 				}
 				if job.MultiSchemaInfo != nil {
 					for i, sub := range job.MultiSchemaInfo.SubJobs {
@@ -363,9 +407,8 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 				} else if job.SchemaState != tc.state {
 					return
 				}
-				// Multi-column DDL first publishes the analyze-state change. Let that
-				// schema version synchronize before pausing, so resume reaches the
-				// advisory lock instead of waiting on the refresh's implicit MLog MDL.
+				// Publish the first multi-column schema change before pausing so
+				// refresh sees the intermediate output-log metadata.
 				if job.MultiSchemaInfo != nil && !tc.betweenSubJobs &&
 					job.ReorgMeta.AnalyzeState == model.AnalyzeStateNone {
 					return
@@ -432,8 +475,8 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 			testfailpoint.EnableCall(t, shadowFailpoint, func() {
 				shadowCreated.Store(true)
 			})
-			// Keep the regression bounded before the fix: without the schema check,
-			// OOP would wait on shadow DDL while holding the lock needed by resume.
+			// Keep the regression bounded: without the schema check, OOP could
+			// wait on shadow DDL while ADD COLUMN remains paused.
 			const beforeHistFailpoint = "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist"
 			testfailpoint.Enable(t, beforeHistFailpoint, `return("OOP passed the intermediate MLog schema")`)
 			if tc.stale {
@@ -454,9 +497,6 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload")
 			require.NoError(t, dom.Reload())
 
-			originalErrorCountLimit := vardef.GetDDLErrorCountLimit()
-			tkCtl.MustExec("set global tidb_ddl_error_count_limit = 1")
-			defer tkCtl.MustExec(fmt.Sprintf("set global tidb_ddl_error_count_limit = %d", originalErrorCountLimit))
 			refreshPaused := make(chan struct{})
 			allowRefresh := make(chan struct{})
 			releaseRefresh := func() {
@@ -494,20 +534,29 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 				t.Fatal("timeout waiting for refresh data changes")
 			}
 
-			// Resuming an existing schema change must wait for refresh without
-			// exhausting the DDL failure budget or rolling back intermediate columns.
-			resumeDDL()
-			for range 3 {
-				select {
-				case job := <-lockConflicts:
-					require.Equal(t, model.JobStateRunning, job.State)
-					require.Zero(t, job.ErrorCount, "refresh lock waits must not count as DDL failures")
-				case err := <-ddlDone:
-					finished = true
-					t.Fatalf("ADD COLUMN finished before refresh released its lock: %v", err)
-				case <-time.After(15 * time.Second):
-					t.Fatal("timeout waiting for resumed ADD COLUMN lock conflict")
+			mdlWait := make(chan *model.Job, 1)
+			var mdlWaitSignalled atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, ver int64) {
+				if job.ID == jobID.Load() && ver != 0 && mdlWaitSignalled.CompareAndSwap(false, true) {
+					mdlWait <- job.Clone()
 				}
+			})
+			// The resumed schema change waits for the refresh transaction's MDL.
+			resumeDDL()
+			select {
+			case job := <-mdlWait:
+				require.Zero(t, job.ErrorCount)
+			case err := <-ddlDone:
+				finished = true
+				t.Fatalf("ADD COLUMN finished before reaching MDL synchronization: %v", err)
+			case <-time.After(15 * time.Second):
+				t.Fatal("timeout waiting for resumed ADD COLUMN schema sync")
+			}
+			select {
+			case err := <-ddlDone:
+				finished = true
+				t.Fatalf("ADD COLUMN must wait for the refresh transaction's MDL: %v", err)
+			case <-time.After(500 * time.Millisecond):
 			}
 			releaseRefresh()
 			select {

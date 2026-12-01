@@ -527,9 +527,10 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, tblInfo.Name)
 	}
 	if refreshMode == ast.RefreshMaterializedViewModeCompleteOutOfPlace {
-		// A resumed MLog DDL can hold the DDL scheduling claim while waiting
-		// for this lock. Reject its intermediate schema before submitting any
-		// shadow/cutover DDL, which would otherwise form a circular wait.
+		// A paused MLog DDL can leave non-public output-log columns and block
+		// scheduling of subsequent shadow/cutover DDL. Reject its intermediate
+		// schema before submitting those jobs, rather than waiting for the MLog
+		// DDL to resume and finish.
 		if err := checkMVRefreshOutOfPlaceMLogSchema(kctx, currentIS, schemaName, currentTbl.Meta()); err != nil {
 			return err
 		}
@@ -1981,7 +1982,7 @@ func acquireMVRefreshAdvisoryLock(
 	if err := refreshSctx.GetAdvisoryLock(lockName, mvRefreshAdvisoryLockTimeoutSec); err != nil {
 		if storeerr.ErrLockWaitTimeout.Equal(err) {
 			return lockName, exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
-				"another refresh or materialized view log creation is running for materialized view %s.%s, please retry later",
+				"another refresh is running for materialized view %s.%s, please retry later",
 				schemaName.O,
 				tblInfo.Name.O,
 			))
