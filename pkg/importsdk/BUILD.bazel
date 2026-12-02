@@ -11,6 +11,13 @@ go_library(
         "//pkg/lightning/log",
         "//pkg/lightning/mydump",
         "//pkg/parser/mysql",
+<<<<<<< HEAD
+=======
+        "//pkg/planner/core",
+        "//pkg/table/tables",
+        "@com_github_docker_go_units//:go-units",
+        "@com_github_go_sql_driver_mysql//:mysql",
+>>>>>>> 2cceb0728ea (ddl: validate generated column expressions before schema changes (#73881))
         "@com_github_pingcap_errors//:errors",
     ],
 )
