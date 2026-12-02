@@ -2421,7 +2421,11 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 						// The durable high-water mark must survive deleting the largest ID.
 						require.GreaterOrEqual(t, base, int64(highID*2))
 					}
-					tk.MustExec(fmt.Sprintf("alter table t modify column id %s auto_random(5)", colType))
+					position := ""
+					if populated {
+						position = " after payload"
+					}
+					tk.MustExec(fmt.Sprintf("alter table t modify column id %s auto_random(5)%s", colType, position))
 					after := readIDs(t, tk)
 					require.Equal(t, base+1, after.RandomID)
 					if cache == 1 {
@@ -2447,6 +2451,46 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 					tk.MustExec("admin check table t")
 				})
 			}
+		}
+	}
+
+	for _, cache := range []int{1, 10} {
+		for _, multiSchema := range []bool{false, true} {
+			t.Run(fmt.Sprintf("rejected/cache=%d/multiSchema=%t", cache, multiSchema), func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+				tk.MustExec(fmt.Sprintf("create table t (id bigint primary key clustered auto_increment, payload int, key ip(payload)) auto_id_cache=%d", cache))
+				t.Cleanup(func() { tk.MustExec("drop table t") })
+				tk.MustExec(fmt.Sprintf("insert into t values (1,10),(2,20),(%d,30)", highID))
+				tk.MustExec(fmt.Sprintf("delete from t where id=%d", highID))
+				before := readIDs(t, tk)
+				beforeTable := external.GetTableByName(t, tk, "test", "t").Meta().Clone()
+
+				alter := "alter table t modify column id bigint auto_random(5) after id"
+				if multiSchema {
+					alter += ", add column extra int"
+				}
+				tk.MustGetErrCode(alter, errno.ErrBadField)
+				after := readIDs(t, tk)
+				t.Logf("durable allocator IDs before=%+v after=%+v", before, after)
+				require.Zero(t, after.RandomID)
+				require.GreaterOrEqual(t, after.RowID, before.RowID)
+				require.GreaterOrEqual(t, after.IncrementID, before.IncrementID)
+				require.Equal(t, beforeTable, external.GetTableByName(t, tk, "test", "t").Meta())
+				tk.MustQuery("select id,payload from t order by id").Check(testkit.Rows("1 10", "2 20"))
+
+				other := testkit.NewTestKit(t, store)
+				other.MustExec("use test")
+				other.MustExec("insert into t(payload) values (40)")
+				// Exhaust the existing allocator cache so a deleted durable counter
+				// cannot be hidden by IDs already reserved before the rejected DDL.
+				other.MustExec("insert into t(payload) values " + strings.Repeat("(50),", 5000) + "(50)")
+				tk.MustExec("insert into t(payload) values (60)")
+				tk.MustQuery(fmt.Sprintf("select count(*),count(distinct id),min(id)>%d from t where payload>=40", highID)).Check(testkit.Rows("5003 5003 1"))
+				tk.MustQuery("select id,payload from t force index(ip) where payload<40 order by id").Check(testkit.Rows("1 10", "2 20"))
+				tk.MustExec("admin check table t")
+			})
 		}
 	}
 
