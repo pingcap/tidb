@@ -1385,7 +1385,7 @@ Send a JSON object with these fields:
 | Field | Meaning |
 | --- | --- |
 | `keyspaces` | Required array of 1 to 1,000 valid user-keyspace names. Duplicates count toward the limit and are checked once, in first-occurrence order. `SYSTEM` is not accepted. |
-| `concurrency` | Optional integer limiting simultaneous keyspace checks per request. Defaults to 1. Values below 1 become 1; values above the process's usable CPU count become that CPU count. |
+| `concurrency` | Optional integer limiting simultaneous keyspace checks per request. Defaults to 1. Values below 1 become 1; values above four times the process's usable CPU count become that limit. |
 
 ```shell
 curl -X POST 'http://{TiDBIP}:10080/keyspaces/jobs/active' \
@@ -1435,9 +1435,10 @@ one two-minute timeout across the batch, subject to any earlier request deadline
 Individual runtime and session initialization operations and teardown can take longer.
 The handler returns the borrowed session to the pool on success and discards it
 if a query fails, including during result-set cleanup. It then releases its
-runtime handle without closing an idle runtime, so subsequent polls and DXF tasks
-can reuse it. The existing runtime manager evicts runtimes after 30 minutes without
-a holder, checking once per minute. Polling many distinct keyspaces can therefore
-retain their runtime resources during this window. The request limit bounds concurrent
-polling work; it does not bound the number of retained runtimes. An active cold
-check can still contend with DXF startup for the TiKV driver's store-open lock.
+runtime holder and closes the runtime immediately if that was the last holder,
+without waiting for idle eviction. Teardown is part of the request's work: the
+response and admission of other polls wait until cleanup finishes, even if the
+request is cancelled or its deadline expires. A runtime still held by DXF remains
+available to that task and follows its holder's release policy. Cold checks and
+DXF startup for the same keyspace still serialize store opening and teardown;
+different keyspace names can proceed independently.
