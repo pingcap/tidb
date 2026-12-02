@@ -32,32 +32,50 @@ import (
 	berrors "github.com/pingcap/tidb/br/pkg/errors"
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/br/pkg/restore/split"
+	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestcli"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/engine"
 	"github.com/pingcap/tidb/pkg/util/injectfailpoint"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
+	tikvclient "github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/util"
 	pdhttp "github.com/tikv/pd/client/http"
+	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
 
-// blkStoreRegionJobWorker is the retion job worker for block storage engine.
-type blkStoreRegionJobWorker struct {
-	*regionJobBaseWorker
-	checkTiKVSpace bool
-	pdHTTPCli      pdhttp.Client
+// blockStoreBackend writes and ingests region jobs into block storage.
+type blockStoreBackend struct {
+	importClientFactory importClientFactory
+	tikvCodec           tikvclient.Codec
+	pdHTTPCli           pdhttp.Client
+	bufferPool          *membuf.Pool
+	writeLimiter        StoreWriteLimiter
+	// Borrow the pointer so later imports can replace the shared limiter.
+	ingestLimiter *atomic.Pointer[ingestLimiter]
+	collector     execute.Collector
+
+	writeBatchSize        int64
+	supportMultiIngest    bool
+	checkTiKVSpace        bool
+	shouldCheckWriteStall bool
+	resourceGroupName     string
+	taskType              string
 }
 
-func (w *blkStoreRegionJobWorker) preRunJob(ctx context.Context, job *regionJob) error {
+var _ regionJobBackend = (*blockStoreBackend)(nil)
+
+func (w *blockStoreBackend) preRunJob(ctx context.Context, job *regionJob) error {
 	failpoint.Inject("WriteToTiKVNotEnoughDiskSpace", func(_ failpoint.Value) {
 		failpoint.Return(
 			errdef.ErrKVDiskFull.GenWithStack("the remaining storage capacity of TiKV is less than 10%%; please increase the storage capacity of TiKV and try again"))
@@ -124,7 +142,7 @@ func newWriteRequest(meta *sst.SSTMeta, resourceGroupName, taskType string) *sst
 	}
 }
 
-func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWriteResult, err error) {
+func (w *blockStoreBackend) write(ctx context.Context, j *regionJob) (ret *tikvWriteResult, err error) {
 	failpoint.Inject("fakeRegionJobs", func() {
 		front := j.injected[0]
 		j.injected = j.injected[1:]
@@ -135,11 +153,11 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 		failpoint.Return(front.write.result, err)
 	})
 
-	apiVersion := local.tikvCodec.GetAPIVersion()
-	clientFactory := local.importClientFactory
-	kvBatchSize := local.KVWriteBatchSize
-	bufferPool := local.bufferPool
-	writeLimiter := local.writeLimiter
+	apiVersion := w.tikvCodec.GetAPIVersion()
+	clientFactory := w.importClientFactory
+	kvBatchSize := w.writeBatchSize
+	bufferPool := w.bufferPool
+	writeLimiter := w.writeLimiter
 
 	begin := time.Now()
 	region := j.region.Region
@@ -196,7 +214,7 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 	leaderID := j.region.Leader.GetId()
 	clients := make([]sst.ImportSST_WriteClient, 0, len(region.GetPeers()))
 	allPeers := make([]*metapb.Peer, 0, len(region.GetPeers()))
-	req := newWriteRequest(meta, local.ResourceGroupName, local.TaskType)
+	req := newWriteRequest(meta, w.resourceGroupName, w.taskType)
 	for _, peer := range region.GetPeers() {
 		cli, err := clientFactory.create(ctx, peer.StoreId)
 		if err != nil {
@@ -286,8 +304,8 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 			}
 		}
 
-		if local.collector != nil {
-			local.collector.Processed(size, int64(count))
+		if w.collector != nil {
+			w.collector.Processed(size, int64(count))
 		}
 
 		failpoint.Inject("afterFlushKVs", func() {
@@ -403,7 +421,7 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 // ingest tries to finish the regionJob.
 // if any underlying logic has error, ingest will return an error to let caller
 // handle it.
-func (local *Ingestor) ingest(ctx context.Context, j *regionJob) (err error) {
+func (w *blockStoreBackend) ingest(ctx context.Context, j *regionJob) (err error) {
 	failpoint.Inject("fakeRegionJobs", func() {
 		front := j.injected[0]
 		j.injected = j.injected[1:]
@@ -425,7 +443,7 @@ func (local *Ingestor) ingest(ctx context.Context, j *regionJob) (err error) {
 
 	var lastRetriedErr error
 	for retry := range maxRetryTimes {
-		resp, err := local.doIngest(ctx, j)
+		resp, err := w.doIngest(ctx, j)
 		err = injectfailpoint.DXFRandomErrorWithOnePercentWrapper(err)
 		if err != nil {
 			if common.IsContextCanceledError(err) {
@@ -449,11 +467,11 @@ func (local *Ingestor) ingest(ctx context.Context, j *regionJob) (err error) {
 	return lastRetriedErr
 }
 
-func (local *Ingestor) checkWriteStall(
+func (w *blockStoreBackend) checkWriteStall(
 	ctx context.Context,
 	region *split.RegionInfo,
 ) (bool, *sst.IngestResponse, error) {
-	clientFactory := local.importClientFactory
+	clientFactory := w.importClientFactory
 	for _, peer := range region.Region.GetPeers() {
 		cli, err := clientFactory.create(ctx, peer.StoreId)
 		if err != nil {
@@ -474,7 +492,7 @@ func (local *Ingestor) checkWriteStall(
 
 // doIngest send ingest commands to TiKV based on regionJob.writeResult.sstMeta.
 // When meet error, it will remove finished sstMetas before return.
-func (local *Ingestor) doIngest(ctx context.Context, j *regionJob) (*sst.IngestResponse, error) {
+func (w *blockStoreBackend) doIngest(ctx context.Context, j *regionJob) (*sst.IngestResponse, error) {
 	failpoint.Inject("diskFullOnIngest", func() {
 		failpoint.Return(&sst.IngestResponse{
 			Error: &errorpb.Error{
@@ -488,19 +506,19 @@ func (local *Ingestor) doIngest(ctx context.Context, j *regionJob) (*sst.IngestR
 	failpoint.Inject("doIngestFailed", func() {
 		failpoint.Return(nil, errors.New("injected error"))
 	})
-	clientFactory := local.importClientFactory
-	supportMultiIngest := local.supportMultiIngest
-	shouldCheckWriteStall := local.ShouldCheckWriteStall
+	clientFactory := w.importClientFactory
+	supportMultiIngest := w.supportMultiIngest
+	shouldCheckWriteStall := w.shouldCheckWriteStall
 
 	var limiter *ingestLimiter
-	if x := local.ingestLimiter.Load(); x != nil {
+	if x := w.ingestLimiter.Load(); x != nil {
 		limiter = x
 	} else {
 		limiter = &ingestLimiter{}
 	}
 
 	if shouldCheckWriteStall && limiter.NoLimit() {
-		writeStall, resp, err := local.checkWriteStall(ctx, j.region)
+		writeStall, resp, err := w.checkWriteStall(ctx, j.region)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -564,9 +582,9 @@ func (local *Ingestor) doIngest(ctx context.Context, j *regionJob) (*sst.IngestR
 			RegionEpoch: j.region.Region.GetRegionEpoch(),
 			Peer:        leader,
 			ResourceControlContext: &kvrpcpb.ResourceControlContext{
-				ResourceGroupName: local.ResourceGroupName,
+				ResourceGroupName: w.resourceGroupName,
 			},
-			RequestSource: util.BuildRequestSource(true, kv.InternalTxnLightning, local.TaskType),
+			RequestSource: util.BuildRequestSource(true, kv.InternalTxnLightning, w.taskType),
 		}
 
 		err = limiter.Acquire(leader.StoreId, weight)

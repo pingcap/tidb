@@ -16,7 +16,6 @@ package ingestctrl
 
 import (
 	"context"
-	"encoding/hex"
 	"sync"
 	"time"
 
@@ -26,7 +25,6 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/br/pkg/pdutil"
-	"github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
@@ -46,10 +44,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/tikv/pd/client/opt"
 	"go.uber.org/zap"
-)
-
-const (
-	scanRegionLimit = 128
 )
 
 var (
@@ -278,6 +272,7 @@ func (local *Ingestor) generateAndSendJob(
 ) error {
 	eg, egCtx := util.NewErrorGroupWithRecoverWithCtx(ctx)
 
+	generator := regionJobGenerator{splitCli: local.splitCli, metrics: local.metrics}
 	dataAndRangeCh := make(chan engineapi.DataAndRanges)
 	conn := int(local.WorkerConcurrency.Load())
 	if _, ok := engine.(*globalsort.Engine); ok {
@@ -303,7 +298,7 @@ func (local *Ingestor) generateAndSendJob(
 						jobToWorkerCh <- &regionJob{}
 						time.Sleep(5 * time.Second)
 					})
-					jobs, err := local.generateJobForRange(egCtx, p.Data, p.SortedRanges, regionSplitSize, regionSplitKeys)
+					jobs, err := generator.generate(egCtx, p.Data, p.SortedRanges, regionSplitSize, regionSplitKeys)
 					if err != nil {
 						if common.IsContextCanceledError(err) {
 							return nil
@@ -349,76 +344,6 @@ func sendRegionJobs(ctx context.Context, jobs []*regionJob, out chan<- *regionJo
 		}
 	}
 	return nil
-}
-
-// fakeRegionJobs is used in test, the injected job can be found by (startKey, endKey).
-var fakeRegionJobs map[[2]string]struct {
-	jobs []*regionJob
-	err  error
-}
-
-// generateJobForRange will scan the region in `keyRange` and generate region jobs.
-// It will retry internally when scan region meet error.
-func (local *Ingestor) generateJobForRange(
-	ctx context.Context,
-	data engineapi.IngestData,
-	sortedJobRanges []engineapi.Range,
-	regionSplitSize, regionSplitKeys int64,
-) ([]*regionJob, error) {
-	startOfAllRanges, endOfAllRanges := sortedJobRanges[0].Start, sortedJobRanges[len(sortedJobRanges)-1].End
-
-	failpoint.Inject("fakeRegionJobs", func() {
-		if ctx.Err() != nil {
-			failpoint.Return(nil, ctx.Err())
-		}
-		key := [2]string{string(startOfAllRanges), string(endOfAllRanges)}
-		injected := fakeRegionJobs[key]
-		// overwrite the stage to regionScanned, because some time same sortedJobRanges
-		// will be generated more than once.
-		for _, job := range injected.jobs {
-			job.stage = regionScanned
-		}
-		failpoint.Return(injected.jobs, injected.err)
-	})
-
-	pairStart, pairEnd, err := data.GetFirstAndLastKey(startOfAllRanges, endOfAllRanges)
-	if err != nil {
-		return nil, err
-	}
-	if pairStart == nil {
-		logFn := tidblogutil.Logger(ctx).Info
-		if _, ok := data.(*globalsort.MemoryIngestData); ok {
-			logFn = tidblogutil.Logger(ctx).Warn
-		}
-		logFn("There is no pairs in range",
-			logutil.Key("startOfAllRanges", startOfAllRanges),
-			logutil.Key("endOfAllRanges", endOfAllRanges))
-		// trigger cleanup
-		data.IncRef()
-		data.DecRef()
-		return nil, nil
-	}
-
-	startKey := pairStart
-	endKey := nextKey(pairEnd)
-	regions, err := split.PaginateScanRegionWithCodecAware(ctx, local.splitCli, startKey, endKey, scanRegionLimit)
-	if err != nil {
-		tidblogutil.Logger(ctx).Error("scan region failed",
-			log.ShortError(err), zap.Int("region_len", len(regions)),
-			logutil.Key("startKey", startKey),
-			logutil.Key("endKey", endKey))
-		return nil, err
-	}
-
-	jobs := newRegionJobs(regions, data, sortedJobRanges, regionSplitSize, regionSplitKeys, local.metrics)
-	tidblogutil.Logger(ctx).Info("generate region jobs",
-		zap.Int("len(jobs)", len(jobs)),
-		zap.String("startOfAllRanges", hex.EncodeToString(startOfAllRanges)),
-		zap.String("endOfAllRanges", hex.EncodeToString(endOfAllRanges)),
-		zap.String("startKeyOfFirstRegion", hex.EncodeToString(regions[0].Region.GetStartKey())),
-		zap.String("endKeyOfLastRegion", hex.EncodeToString(regions[len(regions)-1].Region.GetEndKey())),
-	)
-	return jobs, nil
 }
 
 // verifyImportedStatistics compares the imported KV count with the external
@@ -818,13 +743,9 @@ func getRegionJobWorkerPool(
 	jobToWorkerCh, jobFromWorkerCh chan *regionJob,
 	clusterID uint64,
 ) *workerpool.WorkerPool[*regionJob, *regionJob] {
-	var (
-		sourceChannel   = jobToWorkerCh
-		afterExecuteJob func([]*metapb.Peer)
-	)
+	sourceChannel := jobToWorkerCh
 
 	if balancer != nil {
-		afterExecuteJob = balancer.releaseStoreLoad
 		sourceChannel = balancer.innerJobToWorkerCh
 	}
 
@@ -835,7 +756,7 @@ func getRegionJobWorkerPool(
 		rcmgrutil.DistTask,
 		local.GetWorkerConcurrency(),
 		func() workerpool.Worker[*regionJob, *regionJob] {
-			return local.newRegionJobWorker(workerCtx, clusterID, jobFromWorkerCh, jobWg, afterExecuteJob)
+			return local.newRegionJobWorker(workerCtx, clusterID, jobFromWorkerCh, jobWg, balancer)
 		},
 	)
 

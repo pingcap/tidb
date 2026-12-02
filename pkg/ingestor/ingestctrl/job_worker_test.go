@@ -33,62 +33,72 @@ import (
 	rcmgrutil "github.com/pingcap/tidb/pkg/resourcemanager/util"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
 
+type testRegionJobBackend struct {
+	preRunJobFn func(context.Context, *regionJob) error
+	writeFn     func(context.Context, *regionJob) (*tikvWriteResult, error)
+	ingestFn    func(context.Context, *regionJob) error
+}
+
+func (b *testRegionJobBackend) preRunJob(ctx context.Context, job *regionJob) error {
+	if b.preRunJobFn != nil {
+		return b.preRunJobFn(ctx, job)
+	}
+	return nil
+}
+
+func (b *testRegionJobBackend) write(ctx context.Context, job *regionJob) (*tikvWriteResult, error) {
+	if b.writeFn != nil {
+		return b.writeFn(ctx, job)
+	}
+	return &tikvWriteResult{}, nil
+}
+
+func (b *testRegionJobBackend) ingest(ctx context.Context, job *regionJob) error {
+	if b.ingestFn != nil {
+		return b.ingestFn(ctx, job)
+	}
+	return nil
+}
+
 func newRegionJobWorkerPoolForTest(
 	workerCtx context.Context,
-	preRunJobFn func(ctx context.Context, job *regionJob) error,
-	writeFn func(ctx context.Context, job *regionJob) (*tikvWriteResult, error),
-	ingestFn func(ctx context.Context, job *regionJob) error,
+	t *testing.T,
+	preRunJobFn func(context.Context, *regionJob) error,
+	writeFn func(context.Context, *regionJob) (*tikvWriteResult, error),
+	ingestFn func(context.Context, *regionJob) error,
 ) (
 	op *workerpool.WorkerPool[*regionJob, *regionJob],
 	jobWg *sync.WaitGroup,
 	inChan chan<- *regionJob,
 	outChan <-chan *regionJob,
 ) {
+	t.Helper()
 	jobWg = &sync.WaitGroup{}
 	wctx := workerpool.NewContext(workerCtx)
 	jobToWorkerCh := make(chan *regionJob, 256)
-	jobFromWorkerCh := make(chan *regionJob, 256) // make a larger channel for test
-
-	if preRunJobFn == nil {
-		preRunJobFn = func(ctx context.Context, job *regionJob) error {
-			return nil
-		}
+	jobFromWorkerCh := make(chan *regionJob, 256)
+	oldJobs := fakeRegionJobs
+	t.Cleanup(func() { fakeRegionJobs = oldJobs })
+	fakeRegionJobs = map[[2]string]struct {
+		jobs []*regionJob
+		err  error
+	}{
+		{"", ""}: {jobs: []*regionJob{{}, {}, {}}},
 	}
-	if writeFn == nil {
-		writeFn = func(ctx context.Context, job *regionJob) (*tikvWriteResult, error) {
-			return &tikvWriteResult{}, nil
-		}
-	}
-	if ingestFn == nil {
-		ingestFn = func(ctx context.Context, job *regionJob) error {
-			return nil
-		}
-	}
-
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/fakeRegionJobs", "return()")
 	pool := workerpool.NewWorkerPool(
-		"RegionJobOperator",
-		rcmgrutil.DistTask,
-		4,
+		"RegionJobOperator", rcmgrutil.DistTask, 4,
 		func() workerpool.Worker[*regionJob, *regionJob] {
-			return &regionJobBaseWorker{
-				ctx:         wctx,
-				jobOutCh:    jobFromWorkerCh,
-				jobWg:       jobWg,
-				preRunJobFn: preRunJobFn,
-				writeFn:     writeFn,
-				ingestFn:    ingestFn,
-				regenerateJobsFn: func(
-					ctx context.Context, data engineapi.IngestData, sortedJobRanges []engineapi.Range,
-					regionSplitSize, regionSplitKeys int64,
-				) ([]*regionJob, error) {
-					return []*regionJob{
-						{}, {}, {},
-					}, nil
-				},
+			return &regionJobWorker{
+				ctx: wctx, jobOutCh: jobFromWorkerCh, jobWg: jobWg,
+				executor: regionJobExecutor{backend: &testRegionJobBackend{
+					preRunJobFn: preRunJobFn, writeFn: writeFn, ingestFn: ingestFn,
+				}},
 			}
 		},
 	)
@@ -97,7 +107,7 @@ func newRegionJobWorkerPoolForTest(
 	return pool, jobWg, jobToWorkerCh, jobFromWorkerCh
 }
 
-func TestRegionJobBaseWorker(t *testing.T) {
+func TestRegionJobWorker(t *testing.T) {
 	// All below tests are for basic functionality of the region job operator, there
 	// are other tests inside local_test.go.
 	// To fully run a region job, we also need the job retryer and the routine to
@@ -106,6 +116,25 @@ func TestRegionJobBaseWorker(t *testing.T) {
 	dummyRegion := &split.RegionInfo{Region: &metapb.Region{
 		Id: 1, Peers: []*metapb.Peer{{StoreId: 1}}}, Leader: &metapb.Peer{StoreId: 1},
 	}
+
+	t.Run("empty rescan releases original job", func(t *testing.T) {
+		data := &refCountIngestData{}
+		job := &regionJob{
+			keyRange: engineapi.Range{Start: []byte("a"), End: []byte("z")},
+			stage:    regionScanned, ingestData: data,
+			region: &split.RegionInfo{Region: &metapb.Region{Id: 1}},
+		}
+		var jobWg sync.WaitGroup
+		job.ref(&jobWg)
+		worker := &regionJobWorker{
+			ctx: context.Background(), jobWg: &jobWg,
+			executor: regionJobExecutor{backend: &testRegionJobBackend{}},
+		}
+		require.NoError(t, worker.process(job))
+		require.Zero(t, data.GetRefCount())
+		require.True(t, data.IsCleaned())
+		jobWg.Wait()
+	})
 
 	prepareAndExecute := func(
 		t *testing.T,
@@ -120,7 +149,7 @@ func TestRegionJobBaseWorker(t *testing.T) {
 			"github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockJobWgDone",
 			fmt.Sprintf("return(%d)", generateCount))
 		workGroup, workerCtx := util.NewErrorGroupWithRecoverWithCtx(context.Background())
-		pool, jobWg, jobInCh, jobOutCh := newRegionJobWorkerPoolForTest(workerCtx, preRunFn, writeFn, ingestFn)
+		pool, jobWg, jobInCh, jobOutCh := newRegionJobWorkerPoolForTest(workerCtx, t, preRunFn, writeFn, ingestFn)
 
 		wctx := workerpool.NewContext(workerCtx)
 		workGroup.Go(func() error {
@@ -244,7 +273,7 @@ func TestRegionJobBaseWorker(t *testing.T) {
 			writeResult: writeResult,
 		}
 		var preRunCalls, writeCalls, ingestCalls int
-		worker := &regionJobBaseWorker{
+		backend := &testRegionJobBackend{
 			preRunJobFn: func(context.Context, *regionJob) error {
 				preRunCalls++
 				return nil
@@ -261,7 +290,8 @@ func TestRegionJobBaseWorker(t *testing.T) {
 				return nil
 			},
 		}
-		require.NoError(t, worker.runJob(context.Background(), job))
+		executor := regionJobExecutor{backend: backend}
+		require.NoError(t, executor.runJob(context.Background(), job))
 		require.Equal(t, 1, preRunCalls)
 		require.Zero(t, writeCalls)
 		require.Equal(t, 1, ingestCalls)
@@ -283,7 +313,7 @@ func TestRegionJobBaseWorker(t *testing.T) {
 			ingestData: data,
 		}
 		var calls []string
-		worker := &regionJobBaseWorker{
+		backend := &testRegionJobBackend{
 			preRunJobFn: func(context.Context, *regionJob) error {
 				calls = append(calls, "preRun")
 				return nil
@@ -306,7 +336,8 @@ func TestRegionJobBaseWorker(t *testing.T) {
 				return nil
 			},
 		}
-		require.NoError(t, worker.runJob(context.Background(), job))
+		executor := regionJobExecutor{backend: backend}
+		require.NoError(t, executor.runJob(context.Background(), job))
 		require.Equal(t, []string{"preRun", "write:a", "ingest:a", "write:m", "ingest:m"}, calls)
 		require.Equal(t, ingested, job.stage)
 		require.Equal(t, []byte("m"), job.keyRange.Start)
@@ -342,9 +373,83 @@ func TestRegionJobBaseWorker(t *testing.T) {
 }
 
 func TestIsRetryableTiKVWriteError(t *testing.T) {
-	w := &regionJobBaseWorker{}
+	w := &regionJobExecutor{}
 	require.True(t, w.isRetryableImportTiKVError(io.EOF))
 	require.True(t, w.isRetryableImportTiKVError(errors.Trace(io.EOF)))
+}
+
+func TestRegionJobWorkerRescan(t *testing.T) {
+	for _, count := range []int{1, 3} {
+		for _, outcome := range []string{"success", "cancel", "panic"} {
+			t.Run(fmt.Sprintf("%d replacements/%s", count, outcome), func(t *testing.T) {
+				data := &refCountIngestData{mockIngestData: mockIngestData{
+					{[]byte("a"), []byte("a")}, {[]byte("x"), []byte("x")},
+				}}
+				regions := make(map[uint64]*split.RegionInfo, count)
+				for i := range count {
+					peer := &metapb.Peer{Id: 1, StoreId: 1}
+					r := &metapb.Region{Id: uint64(i + 1), Peers: []*metapb.Peer{peer}}
+					if i > 0 {
+						r.StartKey = codec.EncodeBytes(nil, []byte{byte('a' + i)})
+					}
+					if i+1 < count {
+						r.EndKey = codec.EncodeBytes(nil, []byte{byte('a' + i + 1)})
+					}
+					regions[r.Id] = &split.RegionInfo{Region: r, Leader: peer}
+				}
+				var jobWg sync.WaitGroup
+				job := &regionJob{
+					keyRange: engineapi.Range{Start: []byte("a"), End: []byte("z")},
+					stage:    regionScanned, ingestData: data,
+					region: &split.RegionInfo{Region: &metapb.Region{Peers: []*metapb.Peer{{StoreId: 9}}}},
+				}
+				job.ref(&jobWg)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				out := make(chan *regionJob)
+				balancer := &storeBalancer{}
+				balancer.storeLoadMap.Store(uint64(9), 1)
+				worker := &regionJobWorker{
+					ctx: ctx, jobWg: &jobWg, jobOutCh: out, balancer: balancer,
+					executor:  regionJobExecutor{backend: &testRegionJobBackend{}},
+					generator: regionJobGenerator{splitCli: newTestSplitClient(nil, regions, uint64(count+1), nil)},
+				}
+				if outcome == "panic" {
+					// Sending to a closed result channel panics after all replacement
+					// references have been acquired and the original has been released.
+					close(out)
+					require.ErrorContains(t, worker.HandleTask(job, nil), "region job worker panic")
+				} else {
+					done := make(chan error, 1)
+					go func() { done <- worker.HandleTask(job, nil) }()
+					var first *regionJob
+					select {
+					case first = <-out:
+					case err := <-done:
+						require.NoError(t, err)
+						t.Fatal("worker returned without publishing a replacement")
+					}
+					require.EqualValues(t, count, data.GetRefCount())
+					require.False(t, data.IsCleaned())
+					require.ErrorIs(t, first.lastRetryableErr, errdef.ErrNoLeader)
+					first.done(&jobWg)
+					if outcome == "cancel" {
+						cancel()
+					} else {
+						for range count - 1 {
+							(<-out).done(&jobWg)
+						}
+					}
+					require.NoError(t, <-done)
+				}
+				require.Zero(t, data.GetRefCount())
+				require.True(t, data.IsCleaned())
+				jobWg.Wait()
+				load, _ := balancer.storeLoadMap.Load(uint64(9))
+				require.Zero(t, load)
+			})
+		}
+	}
 }
 
 func TestCloudRegionJobWorker(t *testing.T) {
@@ -352,15 +457,42 @@ func TestCloudRegionJobWorker(t *testing.T) {
 	defer ctrl.Finish()
 	mockIngestCli := ingestclimock.NewMockClient(ctrl)
 
-	cloudW := &objStoreRegionJobWorker{
-		regionJobBaseWorker: &regionJobBaseWorker{},
-		ingestCli:           mockIngestCli,
-		writeBatchSize:      8,
-		bufPool:             nil,
+	cloudW := &objStoreBackend{
+		ingestCli:      mockIngestCli,
+		writeBatchSize: 8,
+		bufPool:        nil,
 	}
-	cloudW.regionJobBaseWorker.writeFn = cloudW.write
-	cloudW.regionJobBaseWorker.ingestFn = cloudW.ingest
-	cloudW.regionJobBaseWorker.preRunJobFn = cloudW.preRunJob
+	executor := regionJobExecutor{backend: cloudW}
+
+	t.Run("another worker can resume a written job", func(t *testing.T) {
+		firstClient := ingestclimock.NewMockClient(ctrl)
+		secondClient := ingestclimock.NewMockClient(ctrl)
+		writeClient := ingestclimock.NewMockWriteClient(ctrl)
+		writeResponse := &ingestcli.WriteResponse{}
+		job := &regionJob{
+			keyRange: engineapi.Range{Start: []byte("a"), End: []byte("z")},
+			stage:    regionScanned,
+			region: &split.RegionInfo{
+				Region: &metapb.Region{Id: 1}, Leader: &metapb.Peer{StoreId: 1},
+			},
+			ingestData: mockIngestData{{[]byte("a"), []byte("value")}},
+		}
+		first := regionJobExecutor{backend: &objStoreBackend{ingestCli: firstClient, writeBatchSize: 8}}
+		second := regionJobExecutor{backend: &objStoreBackend{ingestCli: secondClient, writeBatchSize: 8}}
+		firstClient.EXPECT().WriteClient(gomock.Any(), gomock.Any()).Return(writeClient, nil)
+		writeClient.EXPECT().Write(gomock.Any()).Return(nil)
+		writeClient.EXPECT().Recv().Return(writeResponse, nil)
+		writeClient.EXPECT().Close()
+		ingestRequest := &ingestcli.IngestRequest{Region: job.region, WriteResp: writeResponse}
+		firstClient.EXPECT().Ingest(gomock.Any(), ingestRequest).
+			Return(&ingestcli.IngestAPIError{Err: errdef.ErrKVServerIsBusy})
+		require.NoError(t, first.runJob(context.Background(), job))
+		require.Equal(t, wrote, job.stage)
+		require.Same(t, writeResponse, job.writeResult.nextGenWriteResp)
+		secondClient.EXPECT().Ingest(gomock.Any(), ingestRequest).Return(nil)
+		require.NoError(t, second.runJob(context.Background(), job))
+		require.Equal(t, ingested, job.stage)
+	})
 
 	t.Run("empty job", func(t *testing.T) {
 		job := &regionJob{
@@ -399,7 +531,7 @@ func TestCloudRegionJobWorker(t *testing.T) {
 		mockIngestCli.EXPECT().WriteClient(gomock.Any(), gomock.Any()).Return(nil, context.DeadlineExceeded)
 		ctx, cancel := context.WithTimeoutCause(context.Background(), 0, common.ErrWriteTooSlow)
 		defer cancel()
-		err := cloudW.runJob(ctx, job)
+		err := executor.runJob(ctx, job)
 		require.NoError(t, err)
 		require.Equal(t, needRescan, job.stage)
 		require.ErrorIs(t, job.lastRetryableErr, common.ErrWriteTooSlow)

@@ -66,7 +66,7 @@ func TestIngestorWithoutLocalStorage(t *testing.T) {
 	var jobWg sync.WaitGroup
 	worker := ingestor.newRegionJobWorker(ctx, 1, nil, &jobWg, nil)
 	require.NoError(t, worker.Close())
-	if worker, ok := worker.(*objStoreRegionJobWorker); ok {
+	if worker, ok := worker.executor.backend.(*objStoreBackend); ok {
 		require.Same(t, ingestor.bufferPool, worker.bufPool)
 	}
 	buf := ingestor.bufferPool.NewBuffer()

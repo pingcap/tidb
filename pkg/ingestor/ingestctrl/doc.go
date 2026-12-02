@@ -31,8 +31,10 @@
 // Backend facade. The job pipeline and its shutdown ordering are documented
 // beside doImport in ingest_pipeline.go. region_job.go defines job state and
 // reference ownership, job_scheduler.go dispatches and schedules retries, and
-// job_worker.go drives the write and ingest stages. Classic TiKV RPCs live in
-// job_worker_block.go; import_client.go manages their connections.
+// job_worker.go owns worker handoffs and rescan references. job_executor.go
+// drives write and ingest stages through standalone storage backends in
+// job_worker_block.go and job_worker_object.go. job_generator.go scans regions
+// for initial jobs and rescans; import_client.go manages classic RPC connections.
 //
 // Local storage is organized around its owners: engine_mgr.go manages engines,
 // engine.go defines an Engine's lifecycle and data access, engine_ingest.go
