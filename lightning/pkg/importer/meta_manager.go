@@ -178,8 +178,30 @@ func parseMetaStatus(s string) (metaStatus, error) {
 	}
 }
 
+func getPessimisticConnection(ctx context.Context, db *sql.DB, logger log.Logger) (*sql.Conn, error) {
+	var conn *sql.Conn
+	err := common.Retry("enable pessimistic transaction", logger, func() error {
+		var err error
+		conn, err = db.Conn(ctx)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		// A dedicated Conn cannot be reused after driver.ErrBadConn. Retry both
+		// acquisition and session initialization before starting any transaction.
+		_, err = conn.ExecContext(ctx, "SET SESSION tidb_txn_mode = 'pessimistic';")
+		if err != nil {
+			_ = conn.Close()
+		}
+		return errors.Trace(err)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
 func (m *dbTableMetaMgr) AllocTableRowIDs(ctx context.Context, requiredRowIDCnt int64) (*verify.KVChecksum, int64, error) {
-	conn, err := m.session.Conn(ctx)
+	conn, err := getPessimisticConnection(ctx, m.session, m.tr.logger)
 	if err != nil {
 		return nil, 0, errors.Trace(err)
 	}
@@ -195,10 +217,6 @@ func (m *dbTableMetaMgr) AllocTableRowIDs(ctx context.Context, requiredRowIDCnt 
 	myStatus := metaStatusInitial
 	newStatus := metaStatusRowIDAllocated
 	var baseTotalKvs, baseTotalBytes, baseChecksum uint64
-	err = exec.Exec(ctx, "enable pessimistic transaction", "SET SESSION tidb_txn_mode = 'pessimistic';")
-	if err != nil {
-		return nil, 0, errors.Annotate(err, "enable pessimistic transaction failed")
-	}
 
 	hasAutoID := common.TableHasAutoID(m.tr.tableInfo.Core)
 	tableChecksumingMsg := "Target table is calculating checksum. Please wait until the checksum is finished and try again."
@@ -404,7 +422,7 @@ func (m *dbTableMetaMgr) UpdateTableStatus(ctx context.Context, status metaStatu
 func (m *dbTableMetaMgr) CheckAndUpdateLocalChecksum(ctx context.Context, checksum *verify.KVChecksum, hasLocalDupes bool) (
 	otherHasDupe bool, needRemoteDupe bool, baseTotalChecksum *verify.KVChecksum, err error,
 ) {
-	conn, err := m.session.Conn(ctx)
+	conn, err := getPessimisticConnection(ctx, m.session, m.tr.logger)
 	if err != nil {
 		return false, false, nil, errors.Trace(err)
 	}
@@ -413,10 +431,6 @@ func (m *dbTableMetaMgr) CheckAndUpdateLocalChecksum(ctx context.Context, checks
 	exec := &common.SQLWithRetry{
 		DB:     conn,
 		Logger: m.tr.logger,
-	}
-	err = exec.Exec(ctx, "enable pessimistic transaction", "SET SESSION tidb_txn_mode = 'pessimistic';")
-	if err != nil {
-		return false, false, nil, errors.Annotate(err, "enable pessimistic transaction failed")
 	}
 	var (
 		baseTotalKvs, baseTotalBytes, baseChecksum uint64
@@ -677,7 +691,7 @@ func (m *dbTaskMetaMgr) CheckTaskExist(ctx context.Context) (bool, error) {
 }
 
 func (m *dbTaskMetaMgr) CheckTasksExclusively(ctx context.Context, action func(tasks []taskMeta) ([]taskMeta, error)) error {
-	conn, err := m.session.Conn(ctx)
+	conn, err := getPessimisticConnection(ctx, m.session, log.Wrap(logutil.Logger(ctx)))
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -686,10 +700,6 @@ func (m *dbTaskMetaMgr) CheckTasksExclusively(ctx context.Context, action func(t
 	exec := &common.SQLWithRetry{
 		DB:     conn,
 		Logger: log.Wrap(logutil.Logger(ctx)),
-	}
-	err = exec.Exec(ctx, "enable pessimistic transaction", "SET SESSION tidb_txn_mode = 'pessimistic';")
-	if err != nil {
-		return errors.Annotate(err, "enable pessimistic transaction failed")
 	}
 	return exec.Transact(ctx, "check tasks exclusively", func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(
@@ -747,7 +757,7 @@ func (m *dbTaskMetaMgr) CheckTasksExclusively(ctx context.Context, action func(t
 
 func (m *dbTaskMetaMgr) CheckAndPausePdSchedulers(ctx context.Context) (pdutil.UndoFunc, error) {
 	pauseCtx, cancel := context.WithCancel(ctx)
-	conn, err := m.session.Conn(ctx)
+	conn, err := getPessimisticConnection(ctx, m.session, log.Wrap(logutil.Logger(ctx)))
 	if err != nil {
 		cancel()
 		return nil, errors.Trace(err)
@@ -757,11 +767,6 @@ func (m *dbTaskMetaMgr) CheckAndPausePdSchedulers(ctx context.Context) (pdutil.U
 	exec := &common.SQLWithRetry{
 		DB:     conn,
 		Logger: log.Wrap(logutil.Logger(ctx)),
-	}
-	err = exec.Exec(ctx, "enable pessimistic transaction", "SET SESSION tidb_txn_mode = 'pessimistic';")
-	if err != nil {
-		cancel()
-		return nil, errors.Annotate(err, "enable pessimistic transaction failed")
 	}
 
 	needSwitch := true
@@ -888,7 +893,7 @@ func (m *dbTaskMetaMgr) CanPauseSchedulerByKeyRange() bool {
 // Return values: first boolean indicates whether switch back tidb cluster to normal state (restore schedulers, switch tikv to normal)
 // the second boolean indicates whether to clean up the metadata in tidb
 func (m *dbTaskMetaMgr) CheckAndFinishRestore(ctx context.Context, finished bool) (switchBack bool, allFinished bool, err error) {
-	conn, err := m.session.Conn(ctx)
+	conn, err := getPessimisticConnection(ctx, m.session, log.Wrap(logutil.Logger(ctx)))
 	if err != nil {
 		return false, false, errors.Trace(err)
 	}
@@ -897,10 +902,6 @@ func (m *dbTaskMetaMgr) CheckAndFinishRestore(ctx context.Context, finished bool
 	exec := &common.SQLWithRetry{
 		DB:     conn,
 		Logger: log.Wrap(logutil.Logger(ctx)),
-	}
-	err = exec.Exec(ctx, "enable pessimistic transaction", "SET SESSION tidb_txn_mode = 'pessimistic';")
-	if err != nil {
-		return false, false, errors.Annotate(err, "enable pessimistic transaction failed")
 	}
 
 	switchBack = true
