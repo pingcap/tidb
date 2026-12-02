@@ -143,6 +143,7 @@ func (local *Ingestor) ingestEngine(
 	startKey, endKey := splitKeys[0], splitKeys[len(splitKeys)-1]
 
 	forceSplitThreshold := ForcePartitionRegionThreshold
+	cfg := local.BackendConfig.ingestionConfig()
 	failpoint.InjectCall("ForcePartitionRegionThreshold", &forceSplitThreshold)
 	// We only force partition range when the table is large enough (>= 100 regions).
 	// This is to avoid unnecessary RPC calls for small tables.
@@ -154,12 +155,12 @@ func (local *Ingestor) ingestEngine(
 		if err != nil {
 			return err
 		}
-		lease := startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency,
+		lease := startPartitionRangeLease(ctx, local.importClientFactory, cfg.workerConcurrency,
 			&sst.Range{Start: startKey, End: endKey}, stores)
 		defer lease.close(ctx)
 	}
 
-	if local.PausePDSchedulerScope == config.PausePDSchedulerScopeTable {
+	if cfg.pausePDSchedulerScope == config.PausePDSchedulerScopeTable {
 		tidblogutil.Logger(ctx).Info("pause pd scheduler of table scope")
 		subCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -175,7 +176,7 @@ func (local *Ingestor) ingestEngine(
 		}()
 	}
 
-	if local.BackendConfig.RaftKV2SwitchModeDuration > 0 {
+	if cfg.raftKV2SwitchModeDuration > 0 {
 		tidblogutil.Logger(ctx).Info("switch import mode of ranges",
 			zap.String("startKey", redact.Key(startKey)),
 			zap.String("endKey", redact.Key(endKey)))
@@ -222,14 +223,16 @@ func (local *Ingestor) ingestEngine(
 }
 
 func (local *Ingestor) newRegionJobProducer() *regionJobProducer {
+	cfg := local.BackendConfig.ingestionConfig()
 	return &regionJobProducer{
 		generator:   regionJobGenerator{splitCli: local.splitCli, metrics: local.metrics},
-		concurrency: local.GetWorkerConcurrency(),
+		concurrency: int(cfg.workerConcurrency.Load()),
 	}
 }
 
 func (local *Ingestor) doImport(ctx context.Context, engine engineapi.Engine,
 	regionSplitKeys [][]byte, regionSplitSize, regionSplitKeyCnt int64) error {
+	cfg := local.BackendConfig.ingestionConfig()
 	var clusterID uint64
 	if local.pdCli != nil {
 		clusterID = local.pdCli.GetClusterID(ctx)
@@ -237,7 +240,7 @@ func (local *Ingestor) doImport(ctx context.Context, engine engineapi.Engine,
 	pipeline := regionJobPipeline{
 		producer:    local.newRegionJobProducer(),
 		workers:     local.newRegionJobWorkerFactory(clusterID),
-		concurrency: local.GetWorkerConcurrency(),
+		concurrency: int(cfg.workerConcurrency.Load()),
 	}
 	return pipeline.run(ctx, engine, regionSplitKeys, regionSplitSize, regionSplitKeyCnt)
 }
@@ -249,6 +252,7 @@ func (local *Ingestor) switchModeBySplitKeys(
 	ctx context.Context,
 	splitKeys [][]byte,
 ) <-chan struct{} {
+	cfg := local.BackendConfig.ingestionConfig()
 	switcher := NewTiKVModeSwitcher(local.tls.TLSConfig(), local.pdHTTPCli, tidblogutil.Logger(ctx))
 	done := make(chan struct{})
 
@@ -256,7 +260,7 @@ func (local *Ingestor) switchModeBySplitKeys(
 
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(local.BackendConfig.RaftKV2SwitchModeDuration)
+		ticker := time.NewTicker(cfg.raftKV2SwitchModeDuration)
 		defer ticker.Stop()
 		switcher.ToImportMode(ctx, keyRange)
 	loop:

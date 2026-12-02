@@ -28,7 +28,9 @@
 // the shared buffer pool must outlive the local engines that borrow it.
 //
 // Ingestor's resources and lifecycle live in ingestor.go; local.go adds the
-// Backend facade. The job pipeline and its shutdown ordering are documented
+// Backend facade. BackendConfig remains the public configuration facade;
+// ingestion derives fresh settings from it, while engineManager keeps only
+// local storage settings. The job pipeline and its shutdown ordering are documented
 // beside regionJobPipeline.run in region_job_pipeline.go. The pipeline owns
 // shared channel closure after its producers stop; job_producer.go prepares
 // regions and holds each data batch until jobs acquire references.

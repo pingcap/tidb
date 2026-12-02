@@ -63,9 +63,19 @@ func TestIngestorWithoutLocalStorage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 123, ingestor.GetWriteSpeedLimit())
 	require.Same(t, codecPDClient.GetCodec(), ingestor.GetTiKVCodec())
+	// An operation retains live concurrency, while later operations observe
+	// configuration adjustments made after the ingestor was initialized.
+	ingestCfg := ingestor.BackendConfig.ingestionConfig()
+	ingestor.SetWorkerConcurrency(ingestor.GetWorkerConcurrency() + 1)
+	require.EqualValues(t, ingestor.GetWorkerConcurrency(), ingestCfg.workerConcurrency.Load())
+	require.Equal(t, ingestor.GetWorkerConcurrency(), ingestor.newRegionJobProducer().concurrency)
+	ingestor.ShouldCheckTiKV = !ingestCfg.shouldCheckTiKV
 	var jobWg sync.WaitGroup
 	worker := ingestor.newRegionJobWorkerFactory(1).newWorker(ctx, nil, &jobWg, nil)
 	require.NoError(t, worker.Close())
+	if backend, ok := worker.executor.backend.(*blockStoreBackend); ok {
+		require.Equal(t, ingestor.ShouldCheckTiKV, backend.checkTiKVSpace)
+	}
 	if worker, ok := worker.executor.backend.(*objStoreBackend); ok {
 		require.Same(t, ingestor.bufferPool, worker.bufPool)
 	}

@@ -146,11 +146,7 @@ func (w *blockStoreBackend) write(ctx context.Context, j *regionJob) (ret *tikvW
 	failpoint.Inject("fakeRegionJobs", func() {
 		front := j.injected[0]
 		j.injected = j.injected[1:]
-		err := front.write.err
-		if err == nil {
-			j.convertStageTo(wrote)
-		}
-		failpoint.Return(front.write.result, err)
+		failpoint.Return(front.write.result, front.write.err)
 	})
 
 	apiVersion := w.tikvCodec.GetAPIVersion()

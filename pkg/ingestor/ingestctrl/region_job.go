@@ -85,9 +85,9 @@ type regionJob struct {
 	keyRange engineapi.Range
 	// TODO: check the keyRange so that it's always included in region
 	region *split.RegionInfo
-	// stage should be updated only by convertStageTo
+	// stage is advanced by the transition methods below.
 	stage jobStageTp
-	// writeResult is available only in wrote and ingested stage
+	// writeResult survives ingest retries and rescans, and is cleared before rewriting.
 	writeResult *tikvWriteResult
 
 	ingestData      engineapi.IngestData
@@ -245,25 +245,34 @@ func newRegionJobs(
 	return ret
 }
 
-func (j *regionJob) convertStageTo(stage jobStageTp) {
-	j.stage = stage
-	switch stage {
-	case regionScanned:
-		j.writeResult = nil
-	case ingested:
-		// when writing is skipped because key range is empty
-		if j.writeResult == nil {
-			return
-		}
+func (j *regionJob) recordWriteResult(result *tikvWriteResult) {
+	j.writeResult = result
+	j.stage = wrote
+}
 
-		j.ingestData.Finish(j.writeResult.totalBytes, j.writeResult.count)
-		if j.metrics != nil {
-			j.metrics.BytesCounter.WithLabelValues(metric.StateImported).
-				Add(float64(j.writeResult.totalBytes))
-		}
-	case needRescan:
-		j.region = nil
+// completeIngest retains the result so the executor can continue a partial write.
+func (j *regionJob) completeIngest() {
+	j.stage = ingested
+	// Writing is skipped when the key range is empty.
+	if j.writeResult == nil {
+		return
 	}
+
+	j.ingestData.Finish(j.writeResult.totalBytes, j.writeResult.count)
+	if j.metrics != nil {
+		j.metrics.BytesCounter.WithLabelValues(metric.StateImported).
+			Add(float64(j.writeResult.totalBytes))
+	}
+}
+
+func (j *regionJob) restartWriting() {
+	j.stage = regionScanned
+	j.writeResult = nil
+}
+
+func (j *regionJob) requestRescan() {
+	j.stage = needRescan
+	j.region = nil
 }
 
 // ref means that the ingestData of job will be accessed soon.

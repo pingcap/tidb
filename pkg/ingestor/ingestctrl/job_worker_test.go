@@ -213,6 +213,7 @@ func TestRegionJobWorker(t *testing.T) {
 		require.Equal(t, 1, len(jobOutCh))
 		outJob := <-jobOutCh
 		require.Equal(t, ingested, outJob.stage)
+		require.Nil(t, outJob.writeResult)
 	})
 
 	t.Run("meet non-retryable error during ingest", func(t *testing.T) {
@@ -243,6 +244,8 @@ func TestRegionJobWorker(t *testing.T) {
 		require.Equal(t, 1, len(jobOutCh))
 		outJob := <-jobOutCh
 		require.Equal(t, regionScanned, outJob.stage)
+		require.Nil(t, outJob.writeResult)
+		require.Same(t, dummyRegion, outJob.region)
 		require.ErrorIs(t, outJob.lastRetryableErr, errdef.ErrKVIngestFailed)
 	})
 
@@ -258,6 +261,7 @@ func TestRegionJobWorker(t *testing.T) {
 		require.Equal(t, 1, len(jobOutCh))
 		outJob := <-jobOutCh
 		require.Equal(t, regionScanned, outJob.stage)
+		require.Nil(t, outJob.writeResult)
 		require.ErrorIs(t, outJob.lastRetryableErr, errdef.ErrKVEpochNotMatch)
 		require.Equal(t, &split.RegionInfo{Region: &metapb.Region{Id: 123}}, outJob.region)
 	})

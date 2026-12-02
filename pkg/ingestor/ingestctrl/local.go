@@ -218,7 +218,7 @@ func NewBackend(
 		return nil, err
 	}
 	local := &Backend{Ingestor: ingestor}
-	local.engineMgr, err = newEngineManager(config, ingestor, ingestor.logger, ingestor.bufferPool)
+	local.engineMgr, err = newEngineManager(config.localStorageConfig(), ingestor, ingestor.logger, ingestor.bufferPool)
 	if err != nil {
 		ingestor.Close()
 		return nil, err
@@ -231,7 +231,7 @@ func NewBackendForTest(ctx context.Context, config BackendConfig, storeHelper St
 	config.adjust()
 
 	ingestor := NewIngestorForTest(ctx, config, storeHelper)
-	engineMgr, err := newEngineManager(config, storeHelper, ingestor.logger, ingestor.bufferPool)
+	engineMgr, err := newEngineManager(config.localStorageConfig(), storeHelper, ingestor.logger, ingestor.bufferPool)
 	if err != nil {
 		ingestor.Close()
 		return nil, err
@@ -274,6 +274,37 @@ func (local *Backend) getTiKVClient(ctx context.Context) (*tikvclient.KVStore, e
 		return local.tikvCli, nil
 	}
 
+	tikvCli, err := local.createDuplicateKVStore(ctx)
+	if err != nil {
+		return nil, err
+	}
+	local.tikvCli = tikvCli
+	return tikvCli, nil
+}
+
+// createDuplicateKVStore transfers its private clients to the store on success.
+// The caller-owned PD client is never part of this ownership chain.
+func (local *Backend) createDuplicateKVStore(ctx context.Context) (_ *tikvclient.KVStore, err error) {
+	var (
+		spkv         tikvclient.SafePointKV
+		pdCliForTiKV pd.Client
+		rpcCli       tikvclient.Client
+	)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if rpcCli != nil {
+			_ = rpcCli.Close()
+		}
+		if pdCliForTiKV != nil {
+			pdCliForTiKV.Close()
+		}
+		if spkv != nil {
+			_ = spkv.Close()
+		}
+	}()
+
 	var tlsConfig *tls.Config
 	var rpcOpts []tikvclient.ClientOpt
 	if local.tls != nil {
@@ -284,10 +315,13 @@ func (local *Backend) getTiKVClient(ctx context.Context) (*tikvclient.KVStore, e
 
 	// Some constructors below use their own internal contexts or timeouts.
 	// Leave those as-is and pass ctx where the API accepts one.
-	spkv, err := newEtcdSafePointKV(local.pdAddrs, tlsConfig)
+	safePointKV, err := newEtcdSafePointKV(local.pdAddrs, tlsConfig)
 	if err != nil {
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
+	// A failed constructor can return a typed nil interface. Register ownership
+	// only after success so rollback never attempts to close a failed result.
+	spkv = safePointKV
 	// we have to build a separate PD client for tikv, as KVStore will manage
 	// the lifecycle of input PD client, while the PD client inside this is
 	// managed outside.
@@ -296,30 +330,22 @@ func (local *Backend) getTiKVClient(ctx context.Context) (*tikvclient.KVStore, e
 	if local.DisablePDClientRouterClient {
 		pdClientOptions = append(pdClientOptions, opt.WithEnableRouterClient(false))
 	}
-	pdCliForTiKV, err := newPDClient(ctx, apiContext, caller.Component("lightning-local-backend"), local.pdAddrs, pdSecurityOption(local.tls), pdClientOptions...)
+	privatePDCli, err := newPDClient(ctx, apiContext, caller.Component("lightning-local-backend"), local.pdAddrs, pdSecurityOption(local.tls), pdClientOptions...)
 	if err != nil {
-		_ = spkv.Close()
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
+	pdCliForTiKV = privatePDCli
 	codecPDCli, err := NewCodecPDClient(pdCliForTiKV, local.KeyspaceName)
 	if err != nil {
-		pdCliForTiKV.Close()
-		_ = spkv.Close()
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
-	rpcCli := newTiKVRPCClient(rpcOpts...)
+	// The wrapper now owns the private PD client; rollback closes it only once.
+	pdCliForTiKV = codecPDCli
+	rpcCli = newTiKVRPCClient(rpcOpts...)
 	tikvCli, err := newTiKVStore("lightning-local-backend", codecPDCli, spkv, rpcCli)
 	if err != nil {
-		if rpcCli != nil {
-			_ = rpcCli.Close()
-		}
-		if spkv != nil {
-			_ = spkv.Close()
-		}
-		codecPDCli.Close()
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
-	local.tikvCli = tikvCli
 	return tikvCli, nil
 }
 

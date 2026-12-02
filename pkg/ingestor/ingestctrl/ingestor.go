@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/manual"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
@@ -75,6 +76,8 @@ type Ingestor struct {
 
 	collector execute.Collector
 
+	// Keep the public configuration facade for existing callers. Internal
+	// operations derive ingestionConfig; local storage has its own settings.
 	BackendConfig
 
 	supportMultiIngest  bool
@@ -87,6 +90,45 @@ type Ingestor struct {
 
 	bufferPool     *membuf.Pool
 	nextgenHTTPCli *http.Client
+}
+
+// ingestionConfig is derived at each operation boundary, so changes such as
+// tikvSideCheckFreeSpace disabling client-side checks remain visible. Worker
+// concurrency stays live during an operation; borrow its atomic rather than copy it.
+type ingestionConfig struct {
+	maxConnPerStore           int
+	connCompressType          config.CompressionType
+	workerConcurrency         *atomic.Int32
+	kvWriteBatchSize          int64
+	regionSplitBatchSize      int
+	regionSplitConcurrency    int
+	shouldCheckTiKV           bool
+	tiKVWorkerURL             string
+	storeWriteBWLimit         int
+	shouldCheckWriteStall     bool
+	pausePDSchedulerScope     config.PausePDSchedulerScope
+	resourceGroupName         string
+	taskType                  string
+	raftKV2SwitchModeDuration time.Duration
+}
+
+func (c *BackendConfig) ingestionConfig() ingestionConfig {
+	return ingestionConfig{
+		maxConnPerStore:           c.MaxConnPerStore,
+		connCompressType:          c.ConnCompressType,
+		workerConcurrency:         &c.WorkerConcurrency,
+		kvWriteBatchSize:          c.KVWriteBatchSize,
+		regionSplitBatchSize:      c.RegionSplitBatchSize,
+		regionSplitConcurrency:    c.RegionSplitConcurrency,
+		shouldCheckTiKV:           c.ShouldCheckTiKV,
+		tiKVWorkerURL:             c.TiKVWorkerURL,
+		storeWriteBWLimit:         c.StoreWriteBWLimit,
+		shouldCheckWriteStall:     c.ShouldCheckWriteStall,
+		pausePDSchedulerScope:     c.PausePDSchedulerScope,
+		resourceGroupName:         c.ResourceGroupName,
+		taskType:                  c.TaskType,
+		raftKV2SwitchModeDuration: c.RaftKV2SwitchModeDuration,
+	}
 }
 
 const (
@@ -157,8 +199,9 @@ func NewIngestor(
 		pdSvcDiscovery,
 		pdhttp.WithTLSConfig(tls.TLSConfig()),
 	).WithBackoffer(retry.InitialBackoffer(time.Second, time.Second, pdutil.PDRequestRetryTime*time.Second))
-	splitCli := split.NewCodecAwareClient(callerOwnedCodecPDCli, pdHTTPCli, tls.TLSConfig(), config.RegionSplitBatchSize, config.RegionSplitConcurrency)
-	importClientFactory = newImportClientFactoryImpl(splitCli, tls, config.MaxConnPerStore, config.ConnCompressType)
+	ingestCfg := config.ingestionConfig()
+	splitCli := split.NewCodecAwareClient(callerOwnedCodecPDCli, pdHTTPCli, tls.TLSConfig(), ingestCfg.regionSplitBatchSize, ingestCfg.regionSplitConcurrency)
+	importClientFactory = newImportClientFactoryImpl(splitCli, tls, ingestCfg.maxConnPerStore, ingestCfg.connCompressType)
 
 	multiIngestSupported, err = checkMultiIngestSupport(ctx, callerOwnedCodecPDCli, importClientFactory)
 	if err != nil {
@@ -181,11 +224,12 @@ func NewIngestor(
 
 // newIngestor initializes resources shared by production and test constructors.
 func newIngestor(ctx context.Context, config BackendConfig) *Ingestor {
+	ingestCfg := config.ingestionConfig()
 	i := &Ingestor{
 		BackendConfig: config,
 		logger:        log.Wrap(tidblogutil.Logger(ctx)),
 		bufferPool:    newBufferPool(),
-		writeLimiter:  newStoreWriteLimiter(config.StoreWriteBWLimit),
+		writeLimiter:  newStoreWriteLimiter(ingestCfg.storeWriteBWLimit),
 	}
 	if m, ok := metric.GetCommonMetric(ctx); ok {
 		i.metrics = m

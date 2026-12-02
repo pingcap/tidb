@@ -65,14 +65,15 @@ func (f *regionJobWorkerFactory) newWorker(
 }
 
 func (local *Ingestor) newRegionJobBackend(clusterID uint64) regionJobBackend {
+	cfg := local.BackendConfig.ingestionConfig()
 	if kerneltype.IsNextGen() {
 		tlsConfig := local.tls.TLSConfig()
 		if local.nextgenHTTPCli == nil {
 			local.nextgenHTTPCli = putil.ClientWithTLS(tlsConfig)
 		}
 		return &objStoreBackend{
-			ingestCli:      ingestcli.NewClient(local.TiKVWorkerURL, clusterID, tlsConfig != nil, local.nextgenHTTPCli, local.splitCli),
-			writeBatchSize: local.KVWriteBatchSize,
+			ingestCli:      ingestcli.NewClient(cfg.tiKVWorkerURL, clusterID, tlsConfig != nil, local.nextgenHTTPCli, local.splitCli),
+			writeBatchSize: cfg.kvWriteBatchSize,
 			bufPool:        local.bufferPool,
 			collector:      local.collector,
 		}
@@ -85,12 +86,12 @@ func (local *Ingestor) newRegionJobBackend(clusterID uint64) regionJobBackend {
 		writeLimiter:          local.writeLimiter,
 		ingestLimiter:         &local.ingestLimiter,
 		collector:             local.collector,
-		writeBatchSize:        local.KVWriteBatchSize,
+		writeBatchSize:        cfg.kvWriteBatchSize,
 		supportMultiIngest:    local.supportMultiIngest,
-		checkTiKVSpace:        local.ShouldCheckTiKV,
-		shouldCheckWriteStall: local.ShouldCheckWriteStall,
-		resourceGroupName:     local.ResourceGroupName,
-		taskType:              local.TaskType,
+		checkTiKVSpace:        cfg.shouldCheckTiKV,
+		shouldCheckWriteStall: cfg.shouldCheckWriteStall,
+		resourceGroupName:     cfg.resourceGroupName,
+		taskType:              cfg.taskType,
 	}
 }
 

@@ -75,7 +75,7 @@ func validateIngestCommitTS(dataCommitTS uint64) error {
 // of the regionJob to determine what to do with it.
 func (w *regionJobExecutor) runJob(ctx context.Context, job *regionJob) error {
 	failpoint.Inject("mockRunJobSucceed", func(_ failpoint.Value) {
-		job.convertStageTo(regionScanned)
+		job.restartWriting()
 		failpoint.Return(nil)
 	})
 
@@ -111,7 +111,7 @@ func (w *regionJobExecutor) runJob(ctx context.Context, job *regionJob) error {
 		}
 		// partially write and ingest, update the job key range and continue
 		job.keyRange.Start = job.writeResult.remainingStartKey
-		job.convertStageTo(regionScanned)
+		job.restartWriting()
 	}
 }
 
@@ -125,7 +125,7 @@ func (w *regionJobExecutor) runWriteStage(ctx context.Context, job *regionJob) e
 	// empty Peer instead of nil; GetStoreId handles both, and valid IDs are > 0.
 	if job.region.Leader.GetStoreId() == 0 {
 		job.lastRetryableErr = errdef.ErrNoLeader.GenWithStackByArgs(job.region.Region.GetId())
-		job.convertStageTo(needRescan)
+		job.requestRescan()
 		return nil
 	}
 	res, err := w.writeWithTimeout(ctx, job)
@@ -139,9 +139,9 @@ func (w *regionJobExecutor) runWriteStage(ctx context.Context, job *regionJob) e
 		if strings.Contains(err.Error(), "RequestTooNew") {
 			// TiKV hasn't synced the newest region info with PD, it's ok to
 			// rewrite without rescan.
-			job.convertStageTo(regionScanned)
+			job.restartWriting()
 		} else {
-			job.convertStageTo(needRescan)
+			job.requestRescan()
 		}
 		job.lastRetryableErr = err
 		tidblogutil.Logger(ctx).Warn("meet retryable error when writing to TiKV",
@@ -149,10 +149,9 @@ func (w *regionJobExecutor) runWriteStage(ctx context.Context, job *regionJob) e
 		return nil
 	}
 	if res.emptyJob {
-		job.convertStageTo(ingested)
+		job.completeIngest()
 	} else {
-		job.writeResult = res
-		job.convertStageTo(wrote)
+		job.recordWriteResult(res)
 	}
 	return nil
 }
@@ -169,7 +168,14 @@ func (w *regionJobExecutor) runIngestStage(ctx context.Context, job *regionJob) 
 		metrics.RetryableErrorCount.WithLabelValues(err.Error()).Inc()
 
 		newRegion, nextStage := getNextStageOnIngestError(err)
-		job.convertStageTo(nextStage)
+		switch nextStage {
+		case regionScanned:
+			job.restartWriting()
+		case needRescan:
+			job.requestRescan()
+		case wrote:
+			// Retry ingestion with the existing write result and region.
+		}
 		if newRegion != nil {
 			job.region = newRegion
 		}
@@ -182,7 +188,7 @@ func (w *regionJobExecutor) runIngestStage(ctx context.Context, job *regionJob) 
 			logutil.Key("end", job.keyRange.End))
 		return nil
 	}
-	job.convertStageTo(ingested)
+	job.completeIngest()
 	return nil
 }
 
