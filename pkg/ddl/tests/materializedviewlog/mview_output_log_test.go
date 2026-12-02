@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
-	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -351,7 +350,7 @@ func TestAlterMaterializedViewLogAddColumnRefreshDuringSchemaSync(t *testing.T) 
 	}
 }
 
-func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *testing.T) {
+func TestAlterMaterializedViewLogAddColumnPausedRefresh(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		columns        string
@@ -359,14 +358,22 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 		stale          bool
 		refreshMode    string
 		betweenSubJobs bool
+		rollback       bool
 	}{
-		{"delete_only", "s", model.StateDeleteOnly, false, "fast", false},
-		{"write_only", "s", model.StateWriteOnly, false, "complete delta apply", false},
-		{"write_reorganization", "s", model.StateWriteReorganization, false, "fast", false},
-		{"multiple_columns", "s, cnt", model.StateWriteReorganization, false, "fast", false},
-		{"stale_schema", "s, cnt", model.StateWriteReorganization, true, "complete delta apply", false},
-		{"between_sub_jobs_fast", "s, cnt", model.StateWriteReorganization, false, "fast", true},
-		{"between_sub_jobs_delta_apply", "s, cnt", model.StateWriteReorganization, false, "complete delta apply", true},
+		{"delete_only", "s", model.StateDeleteOnly, false, "fast", false, false},
+		{"write_only", "s", model.StateWriteOnly, false, "complete delta apply", false, false},
+		{"write_reorganization", "s", model.StateWriteReorganization, false, "fast", false, false},
+		{"multiple_columns", "s, cnt", model.StateWriteReorganization, false, "fast", false, false},
+		{"delta_apply_multiple_columns", "s, cnt", model.StateWriteReorganization, false, "complete delta apply", false, false},
+		{"between_sub_jobs_fast", "s, cnt", model.StateWriteReorganization, false, "fast", true, false},
+		{"between_sub_jobs_delta_apply", "s, cnt", model.StateWriteReorganization, false, "complete delta apply", true, false},
+		{"oop_delete_only", "s", model.StateDeleteOnly, false, "complete out of place", false, false},
+		{"oop_write_only", "s", model.StateWriteOnly, false, "complete out of place", false, false},
+		{"oop_write_reorganization", "s", model.StateWriteReorganization, false, "complete out of place", false, false},
+		{"oop_multiple_columns", "s, cnt", model.StateWriteReorganization, false, "complete out of place", false, false},
+		{"oop_stale_schema", "s, cnt", model.StateWriteReorganization, true, "complete out of place", false, false},
+		{"oop_between_sub_jobs", "s, cnt", model.StateWriteReorganization, false, "complete out of place", true, false},
+		{"oop_rollback", "s", model.StateWriteOnly, false, "complete out of place", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, dom := testkit.CreateMockStoreAndDomain(t)
@@ -468,33 +475,104 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 				return tkCtl.Session().IsUsedAdvisoryLock(lockName) == 0
 			}, 10*time.Second, 10*time.Millisecond)
 
-			// An OOP refresh must reject intermediate output-log metadata before
-			// submitting any shadow/cutover DDL that could block a resumed ADD COLUMN.
-			var shadowCreated atomic.Bool
-			const shadowFailpoint = "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow"
-			testfailpoint.EnableCall(t, shadowFailpoint, func() {
-				shadowCreated.Store(true)
-			})
-			// Keep the regression bounded: without the schema check, OOP could
-			// wait on shadow DDL while ADD COLUMN remains paused.
-			const beforeHistFailpoint = "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist"
-			testfailpoint.Enable(t, beforeHistFailpoint, `return("OOP passed the intermediate MLog schema")`)
 			if tc.stale {
 				dom.InfoCache().Upsert(oldIS, 0)
 			}
-			err = tkCtl.ExecToErr("refresh materialized view mv_paused_mlog complete out of place")
-			require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
-			require.ErrorContains(t, err, "materialized view log schema change is in progress")
-			require.False(t, shadowCreated.Load())
-			testfailpoint.Disable(t, shadowFailpoint)
-			testfailpoint.Disable(t, beforeHistFailpoint)
-			if tc.stale {
-				require.Greater(t, dom.InfoSchema().SchemaMetaVersion(), oldIS.SchemaMetaVersion())
-			}
-			require.NoError(t, tkCtl.Session().GetAdvisoryLock(lockName, 1), "rejected refresh must release its lock")
-			require.True(t, tkCtl.Session().ReleaseAdvisoryLock(lockName))
-			tkCtl.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
 			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload")
+			if tc.refreshMode == "complete out of place" {
+				var shadowCreated atomic.Bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {
+					shadowCreated.Store(true)
+				})
+				submitted := make(chan struct{}, 1)
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+					select {
+					case submitted <- struct{}{}:
+					default:
+					}
+				})
+				tkRefresh := newMViewTestKit(t, store)
+				tkRefresh.MustExec("use test")
+				refreshDone := make(chan error, 1)
+				go func() {
+					refreshDone <- tkRefresh.ExecToErr("refresh materialized view mv_paused_mlog complete out of place")
+				}()
+				refreshFinished := false
+				defer func() {
+					resumeDDL()
+					if !refreshFinished {
+						select {
+						case <-refreshDone:
+						case <-time.After(15 * time.Second):
+							t.Error("timeout cleaning up OOP refresh during paused ADD COLUMN")
+						}
+					}
+				}()
+				select {
+				case <-submitted:
+				case err := <-refreshDone:
+					refreshFinished = true
+					t.Fatalf("OOP must queue behind paused ADD COLUMN, got %v", err)
+				case <-time.After(15 * time.Second):
+					t.Fatal("timeout waiting for OOP shadow DDL submission")
+				}
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+				require.False(t, shadowCreated.Load(), "shadow DDL must wait for the paused ADD COLUMN")
+				if tc.rollback {
+					errs, err := ddl.CancelJobs(context.Background(), tkCtl.Session(), []int64{jobID.Load()})
+					require.NoError(t, err)
+					require.Len(t, errs, 1)
+					require.NoError(t, errs[0])
+					resumed = true
+				} else {
+					resumeDDL()
+				}
+				select {
+				case err := <-ddlDone:
+					finished = true
+					if tc.rollback {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+					}
+				case <-time.After(15 * time.Second):
+					t.Fatal("timeout waiting for ADD COLUMN completion")
+				}
+				select {
+				case err := <-refreshDone:
+					refreshFinished = true
+					require.NoError(t, err)
+				case <-time.After(15 * time.Second):
+					t.Fatal("timeout waiting for OOP refresh completion")
+				}
+				require.True(t, shadowCreated.Load())
+				mlog, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("$mlog$mv_paused_mlog"))
+				require.NoError(t, err)
+				require.NotEqual(t, mv.Meta().MaterializedViewBase.MLogID, mlog.Meta().ID)
+				trackedCols := []ast.CIStr{ast.NewCIStr("a")}
+				if !tc.rollback {
+					trackedCols = append(trackedCols, ast.NewCIStr("s"))
+					if tc.columns == "s, cnt" {
+						trackedCols = append(trackedCols, ast.NewCIStr("cnt"))
+					}
+				}
+				require.Equal(t, trackedCols, mlog.Meta().MaterializedViewLog.Columns)
+				for _, col := range mlog.Meta().Columns {
+					require.Equal(t, model.StatePublic, col.State)
+				}
+				tkCtl.MustQuery("select * from mv_paused_mlog order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
+				tkCtl.MustExec("insert into t_paused_mlog values (3, 30)")
+				tkCtl.MustExec("refresh materialized view mv_paused_mlog fast")
+				tkCtl.MustQuery("select a from `$mlog$mv_paused_mlog`").Check(testkit.Rows("3"))
+				if !tc.rollback {
+					tkCtl.MustQuery("select a, s from `$mlog$mv_paused_mlog`").Check(testkit.Rows("3 30"))
+					if tc.columns == "s, cnt" {
+						tkCtl.MustQuery("select cnt from `$mlog$mv_paused_mlog`").Check(testkit.Rows("1"))
+					}
+				}
+				tkCtl.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
+				return
+			}
 			require.NoError(t, dom.Reload())
 
 			refreshPaused := make(chan struct{})

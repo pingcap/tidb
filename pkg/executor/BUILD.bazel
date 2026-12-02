@@ -175,7 +175,6 @@ go_library(
         "//pkg/importinto/jobstats",
         "//pkg/infoschema",
         "//pkg/infoschema/context",
-        "//pkg/infoschema/issyncer",
         "//pkg/keyspace",
         "//pkg/kv",
         "//pkg/lightning/backend/encode",
