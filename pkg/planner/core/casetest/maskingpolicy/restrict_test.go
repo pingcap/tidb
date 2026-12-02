@@ -713,9 +713,9 @@ func TestMaskingPolicySequenceStateWrite(t *testing.T) {
 	// calls must still prevent caching, including through another view.
 	root.MustExec("grant seq_unmask to root")
 	root.MustExec("set role all")
-	root.MustExec("create view seq_write_view as select 1 as v from seq_src where setval(mask_seq, n) > 0")
+	root.MustExec("create view seq_write_view as select 1 as v from seq_src where `setval`('test.mask_seq', n) > 0")
 	root.MustExec("create view seq_write_nested as select * from seq_write_view")
-	root.MustExec("create view seq_plain_view as select 1 as v from seq_src where setval(mask_seq, plain) > 0")
+	root.MustExec("create view seq_plain_view as select 1 as v from seq_src where `setval`('test.mask_seq', plain) > 0")
 	root.MustExec("create view seq_const_view as select setval(mask_seq, 100) as v")
 	root.MustExec("create view seq_read_view as select plain from seq_src")
 	for _, view := range []string{"seq_write_view", "seq_write_nested", "seq_plain_view", "seq_const_view", "seq_read_view"} {
