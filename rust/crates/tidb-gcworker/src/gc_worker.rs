@@ -1881,11 +1881,23 @@ impl GcJobContext {
 
     /// Go `doGCLabelRules`.
     pub(crate) fn do_gc_label_rules(&self, range: &DelRangeTask) -> GcResult<()> {
-        let mut history_job = {
-            let mut session = self.session();
-            session
-                .history_job(range.job_id)?
-                .ok_or_else(|| ddl_job_not_found(range.job_id))?
+        let mut mocked = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob", |val| {
+            let mut job = mock_job(range.job_id, tidb_model::ActionType::ACTION_DROP_TABLE, 0);
+            job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
+                old_rule_ids: vec![val.string()],
+                ..Default::default()
+            })));
+            mocked = round_trip(job);
+        });
+        let mut history_job = match mocked {
+            Some(job) => job,
+            None => {
+                let mut session = self.session();
+                session
+                    .history_job(range.job_id)?
+                    .ok_or_else(|| ddl_job_not_found(range.job_id))?
+            }
         };
         if history_job.type_ != tidb_model::ActionType::ACTION_DROP_TABLE {
             return Ok(());
@@ -2003,6 +2015,89 @@ pub fn needs_gc_operation_for_store(store: &metapb::Store) -> GcResult<bool> {
 /// Go `doGCPlacementRules`: removes the placement rules of the physical
 /// tables a finished job dropped. They cannot go at DROP / TRUNCATE time,
 /// because the table can still be flashed back or recovered.
+/// A finished job of `type_` for the job ID a failpoint mocks.
+fn mock_job(job_id: i64, type_: tidb_model::ActionType, table_id: i64) -> tidb_model::Job {
+    let mut job = tidb_model::Job::default();
+    job.version = tidb_model::job_enums::get_job_ver_in_use();
+    job.id = job_id;
+    job.type_ = type_;
+    job.table_id = table_id;
+    job
+}
+
+/// Go's `mockJ.Encode(true)` and `historyJob.Decode(bytes)`: the job as the
+/// history table would hand it back, or none when either step fails.
+fn round_trip(mut job: tidb_model::Job) -> Option<tidb_model::Job> {
+    let bytes = job.encode(true).ok()?;
+    let mut decoded = tidb_model::Job::default();
+    decoded.decode(&bytes).ok()?;
+    Some(decoded)
+}
+
+/// Go `doGCPlacementRules`' `mockHistoryJobForGC`: an int is a dropped
+/// table (and old partition) of that ID; a string names a materialized view
+/// job (`create-mv-rollback:`, `drop-mview:`, `drop-mlog:`,
+/// `mview-cutover:old:shadow[:oldLog[:newLog]]`). A value it cannot read
+/// mocks nothing.
+fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<tidb_model::Job> {
+    use tidb_model::ActionType;
+    if let Some(table_id) = val.as_int() {
+        let mut job = mock_job(job_id, ActionType::ACTION_DROP_TABLE, table_id);
+        job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
+            old_partition_ids: vec![table_id],
+            ..Default::default()
+        })));
+        return round_trip(job);
+    }
+    let value = val.as_string()?;
+    let job = if let Some(id) = value.strip_prefix("create-mv-rollback:") {
+        let mut job = mock_job(job_id, ActionType::ACTION_CREATE_MATERIALIZED_VIEW, id.parse().ok()?);
+        job.state = tidb_model::JobState::ROLLBACK_DONE;
+        job
+    } else if let Some((type_, id)) = value
+        .strip_prefix("drop-mview:")
+        .map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW, id))
+        .or_else(|| value.strip_prefix("drop-mlog:").map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, id)))
+    {
+        let mut job = mock_job(job_id, type_, id.parse().ok()?);
+        job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs::default())));
+        job
+    } else if let Some(values) = value.strip_prefix("mview-cutover:") {
+        let values: Vec<&str> = values.split(':').collect();
+        if !(2..=4).contains(&values.len()) {
+            return None;
+        }
+        let old_mview_id: i64 = values[0].parse().ok()?;
+        let shadow_table_id: i64 = values[1].parse().ok()?;
+        let old_mlog_id: i64 = match values.get(2) {
+            Some(id) => id.parse().ok()?,
+            None => 0,
+        };
+        let mut job = mock_job(job_id, ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, old_mview_id);
+        let new_mlog_id: i64 = match values.get(3) {
+            Some(id) => {
+                job.state = tidb_model::JobState::CANCELLED;
+                id.parse().ok()?
+            }
+            None => 0,
+        };
+        job.fill_args(Some(tidb_model::GoShared::new(
+            tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                old_mview_id,
+                shadow_table_id,
+                old_mlog_id,
+                new_mlog_id,
+                build_read_tso: 1,
+                ..Default::default()
+            },
+        )));
+        job
+    } else {
+        return None;
+    };
+    round_trip(job)
+}
+
 pub(crate) fn do_gc_placement_rules(
     session: &mut dyn GcSession,
     rules: &dyn GcRuleClient,
@@ -2012,9 +2107,16 @@ pub(crate) fn do_gc_placement_rules(
 ) -> GcResult<()> {
     use tidb_model::ActionType;
 
-    let mut history_job = session
-        .history_job(range.job_id)?
-        .ok_or_else(|| ddl_job_not_found(range.job_id))?;
+    let mut mocked = None;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC", |val| {
+        mocked = mock_history_job_for_gc(range.job_id, &val);
+    });
+    let mut history_job = match mocked {
+        Some(job) => job,
+        None => session
+            .history_job(range.job_id)?
+            .ok_or_else(|| ddl_job_not_found(range.job_id))?,
+    };
 
     // PD drops the rules of these ids, even if some have none.
     let decode_error = |error: serde_json::Error| GcError::new(error.to_string());
