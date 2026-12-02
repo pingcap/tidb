@@ -247,3 +247,49 @@ fn test_flashback_schema() {
     tk.must_exec("drop user 'testflashbackschema'@'localhost';");
 }
 
+
+/// Go `worker.removeRecoverGCDeleteRange` deletes the dropped table's
+/// `mysql.gc_delete_range` rows in the step's own transaction
+/// (`jobCtx.mustRollbackTxnOnError`): a recover step that fails after the
+/// delete keeps them, so its retry still finds them. Not a Go test.
+#[test]
+fn a_failed_recover_step_keeps_the_delete_ranges() {
+    use std::sync::{Arc, Mutex};
+    let _serial = serial();
+    let mut tk = TestKit::new();
+    tk.must_exec("create database if not exists test_recover");
+    tk.must_exec("use test_recover");
+    tk.must_exec("drop table if exists t_recover");
+    tk.must_exec("create table t_recover (a int)");
+    let gc = MockGc::new(&mut tk);
+    tk.must_exec("insert into t_recover values (1),(2),(3)");
+    tk.must_exec("drop table t_recover");
+    let job_id = tk.must_query("admin show ddl jobs").rows()[0][0].clone();
+    let ranges = format!("select count(*) from mysql.gc_delete_range where job_id = {job_id}");
+    assert_ne!(tk.must_query(&ranges).rows()[0][0], "0", "the drop left delete ranges");
+    tk.must_exec("set @@global.tidb_gc_enable = 1");
+    tk.must_exec(&gc.safe_point_sql());
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&seen);
+    let observer = Mutex::new(tk.new_tk());
+    let query = ranges.clone();
+    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
+        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ == tidb_model::ActionType::ACTION_RECOVER_TABLE {
+            let count = observer.lock().unwrap().must_query(&query).rows()[0][0].clone();
+            observed.lock().unwrap().push((job.schema_state, count));
+        }
+    });
+    {
+        let _clear =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr", "1*return()");
+        tk.must_exec("recover table t_recover");
+    }
+    let seen = seen.lock().unwrap().clone();
+    // The failed step and its retry both start with the ranges in place.
+    let retried = seen.windows(2).find(|pair| pair[0].0 == pair[1].0).expect("the failed step ran again");
+    assert_ne!(retried[1].1, "0", "the failed step's delete was rolled back: {seen:?}");
+    tk.must_query(&ranges).check(["0"]);
+    tk.must_query("select * from t_recover").check(["1", "2", "3"]);
+}

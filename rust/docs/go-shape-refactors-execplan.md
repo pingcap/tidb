@@ -991,8 +991,10 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   so client failpoints such as mockCommitError were inert there. Deferred:
   testIndexMergeIntersectionConcurrency (sequential reader),
   mockGetCurrentVersionFailed (fresh version read only after a restart).
-  Open: Go removes a recovered table's gc_delete_range rows inside the step
-  txn (mustRollbackTxnOnError); Rust deletes them through the session pool.
+  Fixed after: Go removes a recovered table's gc_delete_range rows in the
+  step txn (removeRecoverGCDeleteRange / removeRecoverSchemaGCDeleteRange,
+  mustRollbackTxnOnError) before recoverTable; Rust deleted them per table
+  through the session pool, so a failed step lost them.
 - [x] R-name (2026-12-03) named-class renames and citation fixes:
   `tidb_sqlexec::exec_sql` (Go `ExecSQL`); 104 `StmtCtx.X`/`TxnCtx.X`
   citations name the Go type (`StatementContext.X`/`TransactionContext.X`);

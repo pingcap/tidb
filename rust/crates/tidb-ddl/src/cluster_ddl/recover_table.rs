@@ -297,6 +297,7 @@ pub(super) fn on_recover_table(
             }
             tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
                 .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
+            remove_recover_gc_delete_range(txn, recover_info.read().drop_job_id)?;
             let mut placement_bundles = Vec::new();
             let mut label_rules = LabelRuleSteps::new();
             recover_table(
@@ -479,6 +480,7 @@ pub(super) fn on_recover_schema(
             // Check the GC safe point.
             tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
                 .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
+            remove_recover_schema_gc_delete_range(txn, drop_job_id, &recover_tables)?;
 
             let mut placement_bundles = Vec::new();
             let mut label_rules = LabelRuleSteps::new();
@@ -763,9 +765,9 @@ impl tidb_ast::Visitor for RecoveredViewSchemaRewriter {
     }
 }
 
-/// Go `recoverTable`: the table's delete ranges cancelled, its placement
-/// cleared, the table and its allocators back in meta, its label rules
-/// re-keyed.
+/// Go `recoverTable`: the table's placement cleared, the table and its
+/// allocators back in meta, its label rules re-keyed (its delete ranges are
+/// removed before, by `remove_recover_gc_delete_range`).
 fn recover_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
@@ -775,12 +777,11 @@ fn recover_table(
     label_rules: &mut LabelRuleSteps,
     start_ts: u64,
 ) -> Result<(), DdlPlanError> {
-    let (schema_id, table, drop_job_id, auto_ids, old_schema_name, old_table_name) = {
+    let (schema_id, table, auto_ids, old_schema_name, old_table_name) = {
         let info = recover_info.read();
         (
             info.schema_id,
             info.table_info.clone().expect("checked by onRecoverTable"),
-            info.drop_job_id,
             info.auto_ids,
             info.old_schema_name.clone(),
             info.old_table_name.clone(),
@@ -794,14 +795,6 @@ fn recover_table(
         &old_table_name,
     )
     .map_err(|error| cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error)))?;
-    // Remove the dropped table's job from `mysql.gc_delete_range`.
-    sessions
-        .sess_pool
-        .exec_restricted_sql_with(
-            "DELETE FROM mysql.gc_delete_range WHERE job_id = %?",
-            &[tidb_sqlescape::SqlArg::Signed(drop_job_id)],
-        )
-        .map_err(DdlPlanError::from_mysql_error)?;
     clear_table_placement_and_bundles(&table, placement_bundles)?;
     let mut table_info = table.read().clone_like_go();
     table_info.state = SchemaState::PUBLIC;
@@ -832,6 +825,47 @@ fn recover_table(
             Some("failed to update the label rule to PD"),
         )
         .map_err(|error| cancel_ddl_job(active, error))
+}
+
+/// Go `worker.removeRecoverGCDeleteRange`: the dropped job's delete ranges
+/// go, in the step's own transaction (`jobCtx.mustRollbackTxnOnError`), so a
+/// step that fails keeps them. Go's `w.sess == nil` branch
+/// (`delRange.removeFromGCDeleteRange` over the pool) has no counterpart: a
+/// step here always runs with its session.
+fn remove_recover_gc_delete_range(txn: &mut JobTxn<'_>, drop_job_id: i64) -> Result<(), DdlPlanError> {
+    if drop_job_id == 0 {
+        return Ok(());
+    }
+    txn.set_must_rollback_txn_on_error();
+    // Go `util.RemoveMultiFromGCDeleteRange`.
+    txn.execute(
+        "DELETE FROM mysql.gc_delete_range WHERE job_id = %?",
+        "recover_table",
+        &[tidb_sqlescape::SqlArg::Signed(drop_job_id)],
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
+    Ok(())
+}
+
+/// Go `worker.removeRecoverSchemaGCDeleteRange`: the delete ranges of the
+/// schema's drop job, else of each table's distinct drop job, once.
+fn remove_recover_schema_gc_delete_range(
+    txn: &mut JobTxn<'_>,
+    schema_drop_job_id: i64,
+    recover_tables: &[GoShared<tidb_model::RecoverTableInfo>],
+) -> Result<(), DdlPlanError> {
+    if schema_drop_job_id != 0 {
+        return remove_recover_gc_delete_range(txn, schema_drop_job_id);
+    }
+    let mut seen_drop_job_ids = std::collections::HashSet::new();
+    for recover_info in recover_tables {
+        let drop_job_id = recover_info.read().drop_job_id;
+        if drop_job_id == 0 || !seen_drop_job_ids.insert(drop_job_id) {
+            continue;
+        }
+        remove_recover_gc_delete_range(txn, drop_job_id)?;
+    }
+    Ok(())
 }
 
 /// Go `clearTablePlacementAndBundles`: the recovered table and its
