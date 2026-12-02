@@ -165,10 +165,7 @@ func getStreamAggs(lp base.LogicalPlan, prop *property.PhysicalProperty) []base.
 				req := copiedChildProperty.CloneEssentialFields()
 				req.SortItems = property.SortItemsFromCols(groupOrder, skipDesc)
 				if prop.IsPrefix(req) {
-					req.SkipScanInfo = &property.SkipScanInfo{
-						GroupByCols: append([]*expression.Column(nil), groupOrder...),
-						TargetCol:   skipTarget,
-					}
+					req.SkipScanInfo = &property.SkipScanInfo{TargetCol: skipTarget}
 					streamAggs = append(streamAggs, makeStreamAgg(req))
 				}
 			}
@@ -187,7 +184,7 @@ func getStreamAggs(lp base.LogicalPlan, prop *property.PhysicalProperty) []base.
 // 2. Each with one non-virtual column argument
 // 3. All arguments outside GROUP BY must refer to the same target column.
 // 4. MIN and MAX on the target cannot be combined.
-// 5. The type of column cannot be ENUM or SET
+// 5. MIN and MAX on the target cannot use ENUM, SET, or TIMESTAMP.
 // 6. The scan matcher verifies that the grouping columns form a full-length leftmost key prefix
 //
 // With an index on (a, b), SELECT a, MIN(b) FROM t GROUP BY a uses a as the
@@ -221,8 +218,10 @@ func getSkipScanAggRequirement(aggs []*aggregation.AggFuncDesc, groupBy []*expre
 		}
 		target = col
 		if agg.Name != ast.AggFuncFirstRow {
-			// ENUM and SET extrema use name order, unlike index traversal.
-			if tp := col.RetType.GetType(); tp == mysql.TypeEnum || tp == mysql.TypeSet {
+			// ENUM and SET extrema use name order. TIMESTAMP extrema can compare
+			// local times whose order differs from UTC index order at DST transitions.
+			switch col.RetType.GetType() {
+			case mysql.TypeEnum, mysql.TypeSet, mysql.TypeTimestamp:
 				return nil, false, false
 			}
 			hasMin = hasMin || agg.Name == ast.AggFuncMin

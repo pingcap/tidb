@@ -649,10 +649,9 @@ func findBestTask(super base.LogicalPlan, prop *property.PhysicalProperty) (best
 	// prop should be read only because its cached hashcode might be not consistent
 	// when it is changed. So we clone a new one for the temporary changes.
 	newProp := prop.CloneEssentialFields()
-	// here newProp is used as another complete copy for enforcer, fill indexJoinProp manually.
-	// for childProp := prop.CloneEssentialFields(), we do not clone indexJoinProp childProp for by default.
-	// and only call admitIndexJoinProp to inherit the indexJoinProp for special pattern operators.
+	// Enumeration still uses the same request and needs its scan constraints.
 	newProp.IndexJoinProp = prop.IndexJoinProp
+	newProp.SkipScanInfo = prop.SkipScanInfo
 	var plansFitsProp, plansNeedEnforce [][]base.PhysicalPlan
 	var hintWorksWithProp bool
 	// Maybe the plan can satisfy the required property,
@@ -2068,7 +2067,7 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 		if _, ok := ds.SCtx().GetSessionVars().GetIsolationReadEngines()[kv.TiKV]; !ok {
 			return nil
 		}
-		skipNDV = estimateSkipScanNDV(ds, skip.GroupByCols)
+		skipNDV = estimateSkipScanNDV(ds, prop.SortItems)
 		if !(skipNDV > 0) {
 			return nil
 		}
@@ -2083,7 +2082,7 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			continue
 		}
 		if skip != nil {
-			if !matchesSkipScanPath(ds, path, skip) {
+			if !matchesSkipScanPath(ds, path, prop) {
 				continue
 			}
 			// Keep matchProperty's range grouping changes local to this Skip Scan request.
@@ -2153,7 +2152,7 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			if currentCandidate.matchPropResult != property.PropMatched {
 				continue
 			}
-			currentCandidate.skipScanPrefixColumnCount = len(skip.GroupByCols)
+			currentCandidate.skipScanPrefixColumnCount = len(prop.SortItems)
 			currentCandidate.skipScanNDV = skipNDV
 		}
 		pruned := false
@@ -2678,10 +2677,14 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 // A prefix can span multiple Regions and produce a representative row in each one.
 // The global estimate can therefore undercount rows at both the DataSource scan
 // and partial aggregation stages.
-func estimateSkipScanNDV(ds *logicalop.DataSource, cols []*expression.Column) float64 {
+func estimateSkipScanNDV(ds *logicalop.DataSource, sortItems []property.SortItem) float64 {
 	stats := ds.TableStats
-	if len(cols) == 0 || stats == nil || ds.StatisticTable == nil || stats.StatsVersion == statistics.PseudoVersion {
+	if len(sortItems) == 0 || stats == nil || ds.StatisticTable == nil || stats.StatsVersion == statistics.PseudoVersion {
 		return 0
+	}
+	cols := make([]*expression.Column, len(sortItems))
+	for i, item := range sortItems {
+		cols[i] = item.Col
 	}
 	prefixStats := *stats
 	if stats.GetGroupNDV4Cols(cols) == nil {
@@ -2708,8 +2711,9 @@ func estimateSkipScanNDV(ds *logicalop.DataSource, cols []*expression.Column) fl
 	return ndv
 }
 
-func matchesSkipScanPath(ds *logicalop.DataSource, path *util.AccessPath, skip *property.SkipScanInfo) bool {
-	if path.StoreType != kv.TiKV || path.ForceNoKeepOrder ||
+func matchesSkipScanPath(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) bool {
+	skip := prop.SkipScanInfo
+	if skip == nil || path.StoreType != kv.TiKV || path.ForceNoKeepOrder ||
 		path.PartialIndexPaths != nil || path.PartialAlternativeIndexPaths != nil ||
 		len(path.AccessConds)+len(path.IndexFilters)+len(path.TableFilters) != 0 ||
 		!path.IsFullScanRange(ds.TableInfo) {
@@ -2730,7 +2734,7 @@ func matchesSkipScanPath(ds *logicalop.DataSource, path *util.AccessPath, skip *
 	} else if !path.IsSingleScan {
 		return false
 	}
-	n := len(skip.GroupByCols)
+	n := len(prop.SortItems)
 	requiredCols := n
 	if skip.TargetCol != nil {
 		requiredCols++
@@ -2738,7 +2742,8 @@ func matchesSkipScanPath(ds *logicalop.DataSource, path *util.AccessPath, skip *
 	if n == 0 || requiredCols > len(idx.Columns) || requiredCols > len(keyCols) || requiredCols > len(keyLengths) {
 		return false
 	}
-	for i, col := range skip.GroupByCols {
+	for i, item := range prop.SortItems {
+		col := item.Col
 		if keyCols[i] == nil || keyLengths[i] != types.UnspecifiedLength ||
 			col.VirtualExpr != nil || !col.EqualColumn(keyCols[i]) {
 			return false

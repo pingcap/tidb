@@ -180,6 +180,21 @@ func TestStreamAggSkipScan(t *testing.T) {
 	plan = explain(bothSQL)
 	require.Contains(t, plan, "IndexFullScan")
 	require.Contains(t, plan, "skip scan:true")
+	t.Run("timestamp extrema", func(t *testing.T) {
+		tk.MustExec("create table skip_timestamp (g int, ts timestamp null, key idx(g, ts))")
+		values := make([]string, 0, 120)
+		for i := range 120 {
+			values = append(values, fmt.Sprintf("(%d, '2024-01-01 00:00:%02d')", i%3, i/3))
+		}
+		tk.MustExec("insert into skip_timestamp values " + strings.Join(values, ","))
+		tk.MustExec("analyze table skip_timestamp")
+
+		require.Contains(t, explain("select /*+ stream_agg() */ g from skip_timestamp group by g"), "skip scan:true")
+		for _, agg := range []string{"min", "max"} {
+			sql := "select /*+ stream_agg() */ g, " + agg + "(ts) from skip_timestamp group by g"
+			require.NotContains(t, explain(sql), "skip scan:true", sql)
+		}
+	})
 	for _, sql := range []string{
 		"select /*+ stream_agg() */ g from skip_idx where n > 0 group by g",
 		"select /*+ stream_agg() */ g from skip_idx where g > 0 group by g",

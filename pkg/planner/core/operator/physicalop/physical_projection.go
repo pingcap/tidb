@@ -77,6 +77,7 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 		expression.ProjectionBenefitsFromPushedDown(p.Exprs, childSchema.Len()) {
 		copProp := newProp.CloneEssentialFields()
 		copProp.TaskTp = property.CopSingleReadTaskType
+		copProp.SkipScanInfo = newProp.SkipScanInfo
 		newProps = append(newProps, copProp)
 	}
 

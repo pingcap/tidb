@@ -542,23 +542,14 @@ func (p *LogicalProjection) TryToGetChildProp(prop *property.PhysicalProperty) (
 				return nil, false
 			}
 		}
-		cols := make([]*expression.Column, 0, len(skip.GroupByCols))
-		for _, col := range skip.GroupByCols {
-			idx := p.Schema().ColumnIndex(col)
-			if idx < 0 {
-				return nil, false
-			}
-			cols = append(cols, p.Exprs[idx].(*expression.Column))
-		}
-		newSkip := &property.SkipScanInfo{GroupByCols: cols}
+		newProp.SkipScanInfo = skip
 		if skip.TargetCol != nil {
 			idx := p.Schema().ColumnIndex(skip.TargetCol)
 			if idx < 0 {
 				return nil, false
 			}
-			newSkip.TargetCol = p.Exprs[idx].(*expression.Column)
+			newProp.SkipScanInfo = &property.SkipScanInfo{TargetCol: p.Exprs[idx].(*expression.Column)}
 		}
-		newProp.SkipScanInfo = newSkip
 	}
 	return newProp, true
 }
@@ -570,6 +561,9 @@ func (p *LogicalProjection) tryTransformSortItems(items []property.SortItem) ([]
 	newItems := make([]property.SortItem, 0, len(items))
 	for _, item := range items {
 		idx := p.Schema().ColumnIndex(item.Col)
+		if idx < 0 {
+			return nil, false
+		}
 		switch expr := p.Exprs[idx].(type) {
 		case *expression.Column:
 			newItems = append(newItems, property.SortItem{Col: expr, Desc: item.Desc})

@@ -45,18 +45,33 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		SortItems: []property.SortItem{{Col: groupCol}},
 	}
 	strict := normal.CloneEssentialFields()
-	strict.SkipScanInfo = &property.SkipScanInfo{GroupByCols: []*expression.Column{groupCol}}
-	otherGroup := normal.CloneEssentialFields()
-	otherGroup.SkipScanInfo = &property.SkipScanInfo{GroupByCols: []*expression.Column{secondCol}}
-	require.Equal(t, strict.HashCode(), strict.CloneEssentialFields().HashCode())
+	strict.SkipScanInfo = &property.SkipScanInfo{}
+	ordinaryClone := strict.CloneEssentialFields()
+	require.Nil(t, ordinaryClone.SkipScanInfo)
+	require.Equal(t, normal.HashCode(), ordinaryClone.HashCode())
+	otherGroup := strict.CloneEssentialFields()
+	otherGroup.SkipScanInfo = strict.SkipScanInfo
+	otherGroup.SortItems = []property.SortItem{{Col: secondCol}}
 	require.NotEqual(t, strict.HashCode(), normal.HashCode())
 	require.NotEqual(t, strict.HashCode(), otherGroup.HashCode())
+	twoColumnPrefix := strict.CloneEssentialFields()
+	twoColumnPrefix.SortItems = []property.SortItem{{Col: groupCol}, {Col: secondCol}}
+	twoColumnPrefix.SkipScanInfo = &property.SkipScanInfo{TargetCol: thirdCol}
+	reversedPrefix := twoColumnPrefix.CloneEssentialFields()
+	reversedPrefix.SkipScanInfo = twoColumnPrefix.SkipScanInfo
+	reversedPrefix.SortItems = []property.SortItem{{Col: secondCol}, {Col: groupCol}}
+	require.NotEqual(t, twoColumnPrefix.HashCode(), reversedPrefix.HashCode())
+
 	withTarget := strict.CloneEssentialFields()
-	withTarget.SkipScanInfo = &property.SkipScanInfo{GroupByCols: strict.SkipScanInfo.GroupByCols, TargetCol: secondCol}
+	withTarget.SkipScanInfo = &property.SkipScanInfo{TargetCol: secondCol}
 	otherTarget := strict.CloneEssentialFields()
-	otherTarget.SkipScanInfo = &property.SkipScanInfo{GroupByCols: strict.SkipScanInfo.GroupByCols, TargetCol: thirdCol}
+	otherTarget.SkipScanInfo = &property.SkipScanInfo{TargetCol: thirdCol}
 	require.NotEqual(t, strict.HashCode(), withTarget.HashCode())
 	require.NotEqual(t, withTarget.HashCode(), otherTarget.HashCode())
+	descendingTarget := withTarget.CloneEssentialFields()
+	descendingTarget.SkipScanInfo = withTarget.SkipScanInfo
+	descendingTarget.SortItems = []property.SortItem{{Col: groupCol, Desc: true}}
+	require.NotEqual(t, withTarget.HashCode(), descendingTarget.HashCode())
 
 	cols := []*expression.Column{groupCol, secondCol, thirdCol}
 	lengths := []int{types.UnspecifiedLength, types.UnspecifiedLength, types.UnspecifiedLength}
@@ -90,18 +105,21 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		Ranges:             ranger.FullRange(),
 		IsCommonHandlePath: true,
 	}
-	require.True(t, matchesSkipScanPath(ds, secondary, strict.SkipScanInfo))
-	require.True(t, matchesSkipScanPath(ds, clustered, strict.SkipScanInfo))
-	require.False(t, matchesSkipScanPath(ds, secondary, otherGroup.SkipScanInfo))
-	require.False(t, matchesSkipScanPath(ds, clustered, otherGroup.SkipScanInfo))
-	require.True(t, matchesSkipScanPath(ds, secondary, withTarget.SkipScanInfo))
-	require.True(t, matchesSkipScanPath(ds, clustered, withTarget.SkipScanInfo))
-	require.False(t, matchesSkipScanPath(ds, secondary, otherTarget.SkipScanInfo))
-	require.False(t, matchesSkipScanPath(ds, clustered, otherTarget.SkipScanInfo))
+	require.True(t, matchesSkipScanPath(ds, secondary, strict))
+	require.True(t, matchesSkipScanPath(ds, clustered, strict))
+	require.False(t, matchesSkipScanPath(ds, secondary, otherGroup))
+	require.False(t, matchesSkipScanPath(ds, clustered, otherGroup))
+	require.True(t, matchesSkipScanPath(ds, secondary, withTarget))
+	require.True(t, matchesSkipScanPath(ds, clustered, withTarget))
+	require.False(t, matchesSkipScanPath(ds, secondary, otherTarget))
+	require.False(t, matchesSkipScanPath(ds, clustered, otherTarget))
+	require.True(t, matchesSkipScanPath(ds, secondary, twoColumnPrefix))
+	require.True(t, matchesSkipScanPath(ds, clustered, twoColumnPrefix))
+	require.False(t, matchesSkipScanPath(ds, secondary, reversedPrefix))
 	prefix := *secondary
 	prefix.Index = secondary.Index.Clone()
 	prefix.Index.Columns[2].Length = 4
-	require.False(t, matchesSkipScanPath(ds, &prefix, withTarget.SkipScanInfo))
+	require.False(t, matchesSkipScanPath(ds, &prefix, withTarget))
 
 	t.Run("skyline filters paths before pruning", func(t *testing.T) {
 		ctx := mock.NewContext()
@@ -126,7 +144,10 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 				RowCount:     120,
 				StatsVersion: 1,
 				HistColl:     hist,
-				GroupNDVs:    []property.GroupNDV{{Cols: []int64{groupCol.UniqueID}, NDV: 3}},
+				GroupNDVs: []property.GroupNDV{
+					{Cols: []int64{groupCol.UniqueID}, NDV: 3},
+					{Cols: []int64{groupCol.UniqueID, secondCol.UniqueID}, NDV: 12},
+				},
 			},
 			StatisticTable: &statistics.Table{
 				HistColl:              *hist,
@@ -145,6 +166,12 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 			require.Equal(t, 1, candidate.skipScanPrefixColumnCount)
 			require.Equal(t, 3.0, candidate.skipScanNDV)
 		}
+		candidates = skylinePruning(ds, twoColumnPrefix)
+		require.Len(t, candidates, 2)
+		for _, candidate := range candidates {
+			require.Equal(t, 2, candidate.skipScanPrefixColumnCount)
+			require.Equal(t, 12.0, candidate.skipScanNDV)
+		}
 		ds.PossibleAccessPaths = ds.PossibleAccessPaths[:3]
 		require.Empty(t, skylinePruning(ds, withTarget))
 	})
@@ -156,6 +183,7 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		ds.SetStats(&property.StatsInfo{})
 		rootProp := strict.CloneEssentialFields()
 		rootProp.TaskTp = property.RootTaskType
+		rootProp.SkipScanInfo = strict.SkipScanInfo
 		task, err := physicalop.FindBestTask(ds, rootProp)
 		require.NoError(t, err)
 		require.IsType(t, &physicalop.PhysicalTableDual{}, task.Plan())
@@ -164,13 +192,41 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 	ctx := mock.NewContext()
 	projection := (logicalop.LogicalProjection{Exprs: []expression.Expression{secondCol, thirdCol}}).Init(ctx, 0)
 	projection.SetSchema(expression.NewSchema(groupCol, secondCol))
-	mapped, ok := projection.TryToGetChildProp(withTarget)
+	t.Run("projection missing sort column", func(t *testing.T) {
+		missing := strict.CloneEssentialFields()
+		missing.SkipScanInfo = strict.SkipScanInfo
+		missing.SortItems = []property.SortItem{{Col: thirdCol}}
+		_, ok := projection.TryToGetChildProp(missing)
+		require.False(t, ok)
+	})
+	groupingChild, ok := projection.TryToGetChildProp(strict)
 	require.True(t, ok)
-	require.Equal(t, secondCol, mapped.SkipScanInfo.GroupByCols[0])
-	require.Equal(t, secondCol, mapped.SortItems[0].Col)
+	require.Equal(t, []property.SortItem{{Col: secondCol}}, groupingChild.SortItems)
+	require.Same(t, strict.SkipScanInfo, groupingChild.SkipScanInfo)
+	mapped, ok := projection.TryToGetChildProp(descendingTarget)
+	require.True(t, ok)
+	require.Equal(t, []property.SortItem{{Col: secondCol, Desc: true}}, mapped.SortItems)
 	require.Equal(t, thirdCol, mapped.SkipScanInfo.TargetCol)
-	require.Equal(t, groupCol, strict.SkipScanInfo.GroupByCols[0])
-	require.Equal(t, secondCol, withTarget.SkipScanInfo.TargetCol)
+	require.Equal(t, groupCol, descendingTarget.SortItems[0].Col)
+	require.Equal(t, secondCol, descendingTarget.SkipScanInfo.TargetCol)
+	t.Run("cop projection preserves skip scan", func(t *testing.T) {
+		ctx.Store = &mock.Store{Client: &mock.Client{}}
+		ctx.GetSessionVars().AllowProjectionPushDown = true
+		child := (logicalop.DataSource{}).Init(ctx, 0)
+		child.SetSchema(expression.NewSchema(cols...))
+		projection.SetChildren(child)
+		projection.SetStats(&property.StatsInfo{RowCount: 1})
+		root := descendingTarget.CloneEssentialFields()
+		root.TaskTp = property.RootTaskType
+		root.SkipScanInfo = descendingTarget.SkipScanInfo
+		plans, _, err := physicalop.ExhaustPhysicalPlans4LogicalProjection(projection, root)
+		require.NoError(t, err)
+		require.Len(t, plans, 2)
+		cop := plans[1].GetChildReqProps(0)
+		require.Equal(t, property.CopSingleReadTaskType, cop.TaskTp)
+		require.Equal(t, mapped.SortItems, cop.SortItems)
+		require.Equal(t, mapped.SkipScanInfo, cop.SkipScanInfo)
+	})
 	_, ok = projection.TryToGetChildProp(otherTarget)
 	require.False(t, ok)
 	projection.Exprs[0] = &expression.Constant{RetType: retType}
@@ -192,9 +248,13 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 
 	rootProp := strict.CloneEssentialFields()
 	rootProp.TaskTp = property.RootTaskType
+	rootProp.SkipScanInfo = strict.SkipScanInfo
 	rootScan := &physicalop.RootTask{}
 	rootScan.SetPlan(scan)
 	rootProjection := (physicalop.PhysicalProjection{}).Init(ctx, stats, 0, rootProp)
+	cloned, err := rootProjection.Clone(ctx)
+	require.NoError(t, err)
+	require.True(t, cloned.(*physicalop.PhysicalProjection).RequiresSkipScan())
 	rootProjection.Attach2Task(rootScan)
 	require.Equal(t, scan.StatsCount(), rootProjection.StatsCount())
 
