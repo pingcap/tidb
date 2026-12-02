@@ -71,8 +71,8 @@ func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
 	if len(t.Columns) != len(tableEncoder.Columns) {
 		return false
 	}
-	for i, c := range tableEncoder.Columns {
-		if c.ChangingFieldType != nil || c.Offset != i {
+	for _, c := range tableEncoder.Columns {
+		if c.ChangingFieldType != nil {
 			return false
 		}
 	}
