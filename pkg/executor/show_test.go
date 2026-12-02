@@ -207,6 +207,13 @@ func TestShowStatusLikeIsCaseInsensitive(t *testing.T) {
 		}
 	}
 	tk.MustQuery("show status like 'no_such_status'").Check(testkit.Rows())
+
+	// An empty, NULL or numeric pattern matches nothing, as before.
+	for _, stmt := range []string{"status", "variables"} {
+		for _, pattern := range []string{"''", "null", "1"} {
+			tk.MustQuery("show " + stmt + " like " + pattern).Check(testkit.Rows())
+		}
+	}
 }
 
 func TestAdminShowSlowIARemoteReadStats(t *testing.T) {
