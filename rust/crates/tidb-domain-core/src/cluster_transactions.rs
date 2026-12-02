@@ -1025,6 +1025,11 @@ where
     fn lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
         let store = self.opener.store();
         let mut result = store.get_lock_waits()?;
+        let skip_resolving_locks =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_some();
+        if skip_resolving_locks {
+            return Ok(result);
+        }
         result.extend(store.resolving_locks().into_iter().map(|lock| {
             tidb_proto::KvrpcWaitForEntry {
                 txn: lock.txn_id,

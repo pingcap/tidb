@@ -946,6 +946,26 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-65 (2026-12-02) batch of eight, stale-read and replica asserts:
+  `assertRequestBuilderReplicaOption`, `assertPointReplicaOption`,
+  `assertBatchPointReplicaOption` (`TestStaleReadKVRequest`),
+  `assertExecutePrepareStatementStalenessOption` (`TestStaleReadPrepare`),
+  `assertStmtCtxIsStaleness` (Go's `TestStmtCtxStaleFlag` enables a misspelled
+  path, so it never fires there either), `assertTSONotRequest`
+  (`TestStaleReadNoExtraTSORequest`, also ported to the mock store),
+  `assertTxnManagerInRebuildPlan` (enabled in `setupTxnContextTest` as Go does)
+  and `dataLockWaitsSkipResolvingLocks`; `AssertStmtStaleness` reads the
+  session's stale transaction (Go's `StalenessTxnContextProvider`). Found:
+  every one-statement stale read requested a TSO -- the implicit provider's
+  plan advisor stayed published after the statement turned stale (Go replaces
+  the provider, whose `AdviseWarmup` is a no-op), and the `AS OF` /
+  `tidb_read_staleness` evaluation planned a SELECT that warmed it up (Go
+  evaluates the expression directly). Deferred (structural): the index merge
+  reader's `testIndexMergeProcessWorkerUnionHang`,
+  `testIndexMergeProcessWorkerIntersectionHang`,
+  `testIndexMergeResultChCloseEarly`, `testCancelContext` and
+  `testIndexMergeIntersectionConcurrency` (the port's reader is one thread with
+  no result / work channels and no intersection worker pool).
 - [x] R5-64 (2026-12-02) batch of eight: `mockRUConsumption`
   (`TestLastQueryInfo`), `assertSyncStatsFailed` / `assertSyncWaitFailed`
   (the sync-load timeout marks the statement; `MAX_EXECUTION_TIME` caps the

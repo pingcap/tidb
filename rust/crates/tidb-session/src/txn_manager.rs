@@ -186,6 +186,14 @@ struct EnteredTxn {
     provider: Box<dyn TxnContextProvider>,
 }
 
+/// Go `PrepareTSFuture`'s `assertTSONotRequest`: a future that requests a
+/// timestamp (not a `ConstantFuture`) of a user session (not `isInternal`).
+fn assert_tso_not_request(internal: bool) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/assertTSONotRequest").is_some() && !internal {
+        panic!("tso shouldn't be requested");
+    }
+}
+
 /// Go `newProviderWithRequest`: the staleness provider for a stale read,
 /// else optimistic, else the pessimistic provider of the level the
 /// transaction enters with (`IsolationLevelForNewTxn`), REPEATABLE-READ for
@@ -442,6 +450,7 @@ impl TxnManager {
                     read_ts.clone(),
                     Arc::clone(session.tso_counters()),
                     Arc::clone(&session.last_commit_ts_cell),
+                    session.vars().restricted_sql,
                 );
                 Ok(())
             }
@@ -503,6 +512,7 @@ impl TxnManager {
         read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
         tso_counters: Arc<tidb_sessiontxn::failpoint::TsoCounters>,
         last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
+        internal: bool,
     ) {
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
@@ -510,6 +520,7 @@ impl TxnManager {
             let options = options.clone();
             let read_ts = read_ts.clone();
             Box::new(move |pipelined| {
+                assert_tso_not_request(internal);
                 // Go `prepareTxn`'s `newOracleFuture`.
                 if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
                     tso_counters.tso_request_count_inc();
@@ -727,7 +738,9 @@ impl TxnManager {
         });
         // Go `prepareTxn`'s future is the warm-up's (or the activation's);
         // until then the transaction is not prepared.
+        let internal = session.vars().restricted_sql;
         let oracle: OracleFuture = Box::new(move |_pipelined| {
+            assert_tso_not_request(internal);
             // Go `prepareTxn`'s `newOracleFuture`.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
                 counters.tso_request_count_inc();

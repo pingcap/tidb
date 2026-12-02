@@ -997,6 +997,9 @@ impl Session {
         if check_compile {
             self.assert_txn_manager_info_schema(None);
         }
+        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness") {
+            self.assert_stmt_staleness(val.bool());
+        }
         self.assert_executed_statement_path();
 
         tidb_metrics::session::observe_compile_duration(
@@ -2178,6 +2181,28 @@ impl Session {
             self.assert_txn_manager_info_schema(None);
         }
         if execution.is_ok() {
+            if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness") {
+                self.assert_stmt_staleness(val.bool());
+            }
+            // Go `executorBuilder.buildExecute` (a text EXECUTE).
+            if self.in_execute {
+                if let Some(val) = tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/assertExecutePrepareStatementStalenessOption",
+                ) {
+                    let val = val.string();
+                    let vs: Vec<&str> = val.split('_').collect();
+                    let (assert_ts, assert_read_replica_scope) = (vs[0], vs[1]);
+                    self.assert_stmt_staleness(true);
+                    let ts = self.historical_read_ts().unwrap_or(0);
+                    if ts.to_string() != assert_ts
+                        || assert_read_replica_scope != self.statement_context(false).read_replica_scope()
+                    {
+                        panic!("execute prepare statement have wrong staleness option");
+                    }
+                }
+            }
+        }
+        if execution.is_ok() {
             self.assert_executed_statement_path();
         }
         execution
@@ -3205,11 +3230,16 @@ impl Session {
 
     /// Go `CalculateTsWithReadStaleness`.
     fn calculate_ts_with_read_staleness(&mut self, seconds: i64) -> Result<u64, DriverError> {
+        // Go `GetStmtTimestamp`, with no plan: the evaluation never warms the
+        // statement's transaction up.
+        let advisor = self.stmt_txn_plan_advisor.take();
         let now = self.eval_value(&tidb_ast::Expr::Func {
             name: "NOW".into(),
             args: vec![tidb_ast::Expr::Int("6".into())],
             origin_position: 0,
-        })?;
+        });
+        self.stmt_txn_plan_advisor = advisor;
+        let now = now?;
         let now_ts = self.as_of_value_to_ts(&tidb_ast::Expr::String(
             now.sql_string().unwrap_or_default(),
         ))?;

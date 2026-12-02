@@ -543,6 +543,12 @@ impl RequestBuilder {
                 value: request.read_replica_scope.clone(),
             }];
         }
+        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/assertRequestBuilderReplicaOption") {
+            let assert_scope = val.string();
+            if request.replica_read.is_closest_read() && assert_scope != request.read_replica_scope {
+                panic!("request builder get staleness option fail");
+            }
+        }
         if request.key_ranges.is_none() {
             request.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned(Vec::new())));
         }

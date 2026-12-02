@@ -4735,6 +4735,12 @@ fn build_point_get(
     let table = table_with_plan_index(table, point.index_id, ctx)?;
     let snapshot_stats =
         configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats);
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption") {
+        let assert_scope = val.string();
+        if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
+            panic!("point get replica option fail");
+        }
+    }
     let schema = plan_schema(plan)?;
     // Go `buildPointGet` / `buildBatchPointGet`: a cached table cannot
     // return the commit timestamp.
@@ -4819,6 +4825,12 @@ fn build_batch_point_get(
         .physical_kv_table_by_id(batch.table_id)
         .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
     let table = table_with_plan_index(table, batch.index_id, ctx)?;
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertBatchPointReplicaOption") {
+        let assert_scope = val.string();
+        if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
+            panic!("batch point get replica option fail");
+        }
+    }
     let snapshot_stats =
         configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats);
     let schema = plan_schema(plan)?;

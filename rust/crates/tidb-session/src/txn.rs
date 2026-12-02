@@ -561,6 +561,33 @@ impl Session {
         }
     }
 
+    /// Go `ExecStmt.RebuildPlan`'s `assertTxnManagerInRebuildPlan`. A
+    /// retried statement is a write, which Go's preprocess finds no
+    /// staleness in.
+    pub(crate) fn assert_txn_manager_in_rebuild_plan(&mut self) {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInRebuildPlan", |_| {
+            if let Some(is) = self.assert_txn_info_schema_after_retry.take() {
+                self.assert_txn_info_schema = Some(is);
+            }
+            self.record_assert("assertTxnManagerInRebuildPlan");
+            self.assert_txn_manager_info_schema(None);
+            self.assert_stmt_staleness(false);
+        });
+    }
+
+    /// Go `staleread.AssertStmtStaleness(sctx, expected)`: the statement's
+    /// staleness, and a stale statement's transaction is the stale one
+    /// (Go's `StalenessTxnContextProvider`, which sets `TxnCtx.IsStaleness`).
+    pub(crate) fn assert_stmt_staleness(&self, expected: bool) {
+        let actual = self.is_stmt_staleness();
+        if actual != expected {
+            panic!("stmtctx isStaleness wrong, expected:{expected}, got:{actual}");
+        }
+        if expected && !self.is_staleness_txn() {
+            panic!("stale read should be StalenessTxnContextProvider but current provider is not");
+        }
+    }
+
     /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor`'s
     /// checks for a statement that runs as a `SimpleExec` (transaction
     /// control).
@@ -683,6 +710,16 @@ impl Session {
     /// datetime, else as a raw TSO. `CalculateTsWithReadStaleness` reaches
     /// only this part (it installs no stale-TSO provider).
     pub(crate) fn as_of_value_to_ts(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
+        // Go evaluates the expression itself (`EvalAstExpr`), with no plan:
+        // the evaluation never warms the statement's transaction up, which
+        // the SELECT that evaluates it here would (`AdviseTxnWarmup`).
+        let advisor = self.stmt_txn_plan_advisor.take();
+        let ts = self.as_of_value_to_ts_evaluated(expr);
+        self.stmt_txn_plan_advisor = advisor;
+        ts
+    }
+
+    fn as_of_value_to_ts_evaluated(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         // 2013-01-01 00:00:00 UTC in milliseconds, Go's `minTSO` bound.
         const MIN_PHYSICAL_MS: u64 = 1_356_998_400_000;
         let value = self.eval_value(expr)?;
@@ -841,6 +878,10 @@ impl Session {
             .filter(|(selected, _)| *selected == ts)
             .map(|(_, catalog)| catalog);
         let read = provider(ts, self.current_resource_group(), schema)?;
+        // Go `EnterNewTxnWithReplaceProvider` / `activateStaleTxn`: the
+        // staleness provider replaces the statement's, and its
+        // `AdviseWarmup` requests no timestamp.
+        self.stmt_txn_plan_advisor = None;
         // A historical read also has an empty transaction membuffer.
         self.staged_writes = std::sync::Arc::default();
         self.vars.set_in_txn(true);

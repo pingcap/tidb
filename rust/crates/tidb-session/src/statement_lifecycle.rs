@@ -301,6 +301,7 @@ impl StatementLifecycle<'_> {
                     // (`pkg/session/session.go:1207`), so a schema that moved
                     // under the conflict is picked up before the next try.
                     self.follower.rebuild_if_stale(self.session, self.txn);
+                    self.session.assert_txn_manager_in_rebuild_plan();
                     // An autocommit attempt's failure ended its transaction
                     // and reset the whole buffer; the replay is a new
                     // transaction with a statement checkpoint of its own.

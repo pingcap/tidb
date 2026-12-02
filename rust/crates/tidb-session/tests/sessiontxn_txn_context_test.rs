@@ -27,6 +27,7 @@ struct TxnContextFailpoints(#[allow(dead_code)] Vec<tidb_failpoint::Guard>);
 fn setup_txn_context_test() -> (TestKit, TxnContextFailpoints) {
     let failpoints = [
         "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile",
+        "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInRebuildPlan",
         "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor",
         "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
         "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan",
@@ -1039,4 +1040,42 @@ fn test_stale_read_txn_with_autocommit_off() {
     tk.must_exec("create table t2 (id int)");
     assert!(!tk.session().server_status_in_trans(), "DDL should implicitly end the stale-read txn");
     tk.must_exec("drop table t2");
+}
+
+/// Go `txntest.TestStaleReadNoExtraTSORequest` (a realtikv test) on the mock
+/// store: no stale read requests a timestamp (`assertTSONotRequest`) -- not
+/// its `AS OF` expression's evaluation, nor the warm-up of the statement it
+/// turns stale.
+#[test]
+fn test_stale_read_no_extra_tso_request() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (id int)");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let no_tso = || tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/assertTSONotRequest", "return(true)");
+    {
+        let _guard = no_tso();
+        tk.must_exec("select * from t as of timestamp NOW() - INTERVAL 2 SECOND");
+    }
+    tk.must_exec("set transaction read only as of timestamp NOW() - INTERVAL 2 SECOND");
+    {
+        let _guard = no_tso();
+        tk.must_exec("select * from t");
+    }
+    {
+        let _guard = no_tso();
+        tk.must_exec("start transaction read only as of timestamp NOW() - INTERVAL 2 SECOND");
+        tk.must_exec("select * from t");
+        tk.must_exec("commit");
+    }
+    tk.must_exec("set transaction read only as of timestamp NOW() - INTERVAL 2 SECOND");
+    {
+        let _guard = no_tso();
+        tk.must_exec("begin");
+        tk.must_exec("select * from t");
+        tk.must_exec("commit");
+    }
+    tk.must_exec("set @@tidb_read_staleness='-1'");
+    let _guard = no_tso();
+    tk.must_exec("select * from t");
 }
