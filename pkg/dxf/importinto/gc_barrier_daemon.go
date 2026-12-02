@@ -30,7 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/kv"
-	tidbutil "github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"go.uber.org/zap"
 )
 
@@ -117,27 +117,31 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 
 	// Step 2: renew one barrier per keyspace (falling through to the next larger
 	// ReadTS if an older snapshot was already rejected by PD).
-	runBounded(ctx, len(groups), func(i int) {
-		d.renewKeyspace(ctx, groups[i])
+	_, _ = mydump.ParallelProcess(ctx, groups, gcBarrierConcurrency, func(ctx context.Context, group []querySnapshotTarget) (struct{}, error) {
+		d.renewKeyspace(ctx, group)
+		return struct{}{}, nil
 	})
 }
 
 func (d *gcBarrierDaemon) collectKeyspaceTargets(ctx context.Context, eligible []int64) [][]querySnapshotTarget {
-	results := make([]querySnapshotTarget, len(eligible))
-	runBounded(ctx, len(eligible), func(i int) {
+	results, err := mydump.ParallelProcess(ctx, eligible, gcBarrierConcurrency, func(ctx context.Context, taskID int64) (querySnapshotTarget, error) {
 		callCtx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
 		defer cancel()
-		target, need, err := d.readTaskSnapshot(callCtx, eligible[i])
+		target, need, err := d.readTaskSnapshot(callCtx, taskID)
 		if err != nil {
 			if ctx.Err() == nil {
-				d.param.Logger.Warn("read query snapshot metadata failed", zap.Int64("task-id", eligible[i]), zap.Error(err))
+				d.param.Logger.Warn("read query snapshot metadata failed", zap.Int64("task-id", taskID), zap.Error(err))
 			}
-			return
+			return querySnapshotTarget{}, nil
 		}
-		if need {
-			results[i] = target
+		if !need {
+			return querySnapshotTarget{}, nil
 		}
+		return target, nil
 	})
+	if err != nil {
+		return nil
+	}
 
 	targets := make([]querySnapshotTarget, 0, len(results))
 	for _, target := range results {
@@ -190,27 +194,6 @@ func (d *gcBarrierDaemon) renewKeyspace(ctx context.Context, group []querySnapsh
 				zap.Error(err))
 		}
 	}
-}
-
-func runBounded(ctx context.Context, n int, fn func(i int)) {
-	ch := make(chan int, n)
-	for i := range n {
-		ch <- i
-	}
-	close(ch)
-
-	var wg tidbutil.WaitGroupWrapper
-	for range min(gcBarrierConcurrency, n) {
-		wg.Run(func() {
-			for i := range ch {
-				if ctx.Err() != nil {
-					return
-				}
-				fn(i)
-			}
-		})
-	}
-	wg.Wait()
 }
 
 func (d *gcBarrierDaemon) readTaskSnapshot(ctx context.Context, taskID int64) (querySnapshotTarget, bool, error) {
