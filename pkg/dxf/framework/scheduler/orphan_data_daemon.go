@@ -54,6 +54,9 @@ func (d *orphanDataDaemon) Run(ctx context.Context) {
 	})
 	// Stop publishing this owner's last measurement when ownership ends.
 	defer cleaner.Reset()
+	// Runs independently from cleanTaskLoop: if finished task rows are still
+	// awaiting transfer to history, HasActiveProducers returns true and the
+	// sweep is safely deferred to the next DefaultCleanUpInterval tick.
 	cleaner.Trigger(ctx)
 	ticker := time.NewTicker(DefaultCleanUpInterval)
 	defer ticker.Stop()
