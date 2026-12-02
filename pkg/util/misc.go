@@ -402,6 +402,11 @@ func LoadTLSCertificates(ca, key, cert string, autoTLS bool, rsaKeySize int) (tl
 		}
 		autoReload = true
 		tempStoragePath := config.GetGlobalConfig().TempStoragePath
+		// Temporary storage may have been removed since the last rotation.
+		if err = os.MkdirAll(tempStoragePath, 0700); err != nil {
+			err = errors.Trace(err)
+			return
+		}
 		cert = filepath.Join(tempStoragePath, "/cert.pem")
 		key = filepath.Join(tempStoragePath, "/key.pem")
 		err = createTLSCertificates(cert, key, rsaKeySize)

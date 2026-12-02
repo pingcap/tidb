@@ -18,11 +18,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -43,6 +47,68 @@ import (
 	"github.com/stretchr/testify/require"
 	uatomic "go.uber.org/atomic"
 )
+
+func TestAutoTLSRotation(t *testing.T) {
+	for _, failure := range []string{"", "directory", "certificate", "private key"} {
+		name := failure
+		if name == "" {
+			name = "removed directory"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			certDir := filepath.Join(t.TempDir(), "auto-tls")
+			require.NoError(t, os.MkdirAll(certDir, 0700))
+			config.UpdateGlobal(func(cfg *config.Config) {
+				cfg.TempStoragePath = certDir
+			})
+			cfg := config.NewConfig()
+			cfg.Security.AutoTLS = true
+			cfg.Security.RSAKeySize = 1024
+			s := &Server{cfg: cfg}
+			require.NoError(t, s.rotateAutoTLSCertificates())
+			oldConfig := s.GetTLSConfig()
+
+			handshake := func() []byte {
+				t.Helper()
+				require.NotNil(t, s.GetTLSConfig())
+				serverConn, clientConn := net.Pipe()
+				defer serverConn.Close()
+				defer clientConn.Close()
+				deadline := time.Now().Add(10 * time.Second)
+				require.NoError(t, serverConn.SetDeadline(deadline))
+				require.NoError(t, clientConn.SetDeadline(deadline))
+				tlsServer := tls.Server(serverConn, s.GetTLSConfig())
+				tlsClient := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})
+				serverErr := make(chan error, 1)
+				go func() { serverErr <- tlsServer.Handshake() }()
+				require.NoError(t, tlsClient.Handshake())
+				require.NoError(t, <-serverErr)
+				return tlsClient.ConnectionState().PeerCertificates[0].Raw
+			}
+			oldCert := handshake()
+
+			require.NoError(t, os.RemoveAll(certDir))
+			switch failure {
+			case "directory":
+				require.NoError(t, os.WriteFile(certDir, nil, 0600))
+			case "certificate":
+				require.NoError(t, os.MkdirAll(filepath.Join(certDir, "cert.pem"), 0700))
+			case "private key":
+				require.NoError(t, os.MkdirAll(filepath.Join(certDir, "key.pem"), 0700))
+			}
+			err := s.rotateAutoTLSCertificates()
+			if failure != "" {
+				require.Error(t, err)
+				require.Same(t, oldConfig, s.GetTLSConfig())
+				require.Equal(t, oldCert, handshake())
+			} else {
+				require.NoError(t, err)
+				require.NotSame(t, oldConfig, s.GetTLSConfig())
+				require.NotEqual(t, oldCert, handshake())
+			}
+		})
+	}
+}
 
 type testStandbyController struct{}
 
