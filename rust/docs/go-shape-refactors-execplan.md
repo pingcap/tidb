@@ -946,6 +946,22 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] T-call (2026-12-03) `scripts/go-call-audit.py <go-master-tree>`: a
+  Rust port of a Go function must reach the ports of the Go functions it
+  calls (two helper hops). Go calls resolve as Go scopes them (same
+  package, import alias, receiver/parameter type); Rust ports by citation
+  or, uncited, by the Go-name convention (module's Go file/package +
+  snake_cased name). Proven on ngaut/tidb#87: the tree before 4657c146f43
+  reports `getTimestampWithRetry`'s port missing `Backoffer.Backoff`; the
+  tree after does not. Baseline 2625 of 14727 resolved ports (ratchet);
+  sampled rows are about half real candidates (`RunInNewTxn` without
+  `BackOff`, `VecEvalBool` without `IsEQCondFromIn`, ...), the rest Rust
+  restructuring.
+- [ ] T-recover: one `util.GetRecoverError` port (9 `panic_message` copies).
+- [ ] T-bo: client-rust committer paths carry `RetryBackoffer`, not
+  `BoSpanSlot`.
+- [ ] T-idiom: audit `AtomicBool` exit checks in worker loops (Go selects
+  on its channel and `ctx.Done()`).
 - [x] R5-70 (2026-12-02) `TestRandomPanicConsume` failed 2 in 16 copies:
   INL_JOIN reported "the index lookup join inner worker stopped without a
   result" instead of the panic's error. Go's `innerWorker.run` (and

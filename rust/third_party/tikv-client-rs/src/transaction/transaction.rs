@@ -2122,9 +2122,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.set_lock_resolver_context(self.lock_resolver_context.clone());
     }
 
-    /// client-go `LockKeysWithWaitTime`'s `txn.store.GetTimestampWithRetry(
-    /// retry.NewBackofferWithVars(context.Background(), TsoMaxBackoff, nil),
-    /// txn.scope)`.
+    /// The forUpdateTS client-go `LockKeysWithWaitTime` takes:
+    /// `txn.store.GetTimestampWithRetry(retry.NewBackofferWithVars(
+    /// context.Background(), TsoMaxBackoff, nil), txn.scope)`.
     async fn store_timestamp(&self) -> Result<Timestamp> {
         let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::default(), TSO_MAX_BACKOFF);
         self.lock_resolver_context
@@ -7168,8 +7168,8 @@ impl<PdC: PdClient> Committer<PdC> {
             .await
     }
 
-    /// client-go `retry.NewBackofferWithVars(ctx, maxSleep, c.txn.vars)`,
-    /// with `bo`'s span as its ctx.
+    /// The Backoffer client-go makes with `retry.NewBackofferWithVars(ctx,
+    /// maxSleep, c.txn.vars)`, with `bo`'s span as its ctx.
     fn new_txn_backoffer(&self, bo: &crate::trace::BoSpanSlot, max_sleep_ms: u64) -> RetryBackoffer {
         let mut backoffer = RetryBackoffer::with_variables(
             crate::async_util::Cancellation::default(),
