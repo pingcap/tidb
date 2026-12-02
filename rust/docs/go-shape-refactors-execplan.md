@@ -962,7 +962,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   deferred snapshot fetches the for-update ts; providers' `get_stmt_for_update_ts`
   has no caller), `afterFoundRowsLocked` (no `sc.mu` around found rows),
   `checkOptimizeCountOne` (counts by the optimized node's original text),
-  `TxnResourceGroupChecker` (an RPC interceptor the transport does not expose).
+  `TxnResourceGroupChecker` (an RPC interceptor the transport does not expose),
+  `afterFoundRowsLocked`, `MockReplaceDDL` (Go `Domain.Init` swaps in a prebuilt
+  DDL), `mockSessionPoolReturnError` (`pkg/util`'s pool; the Rust domain pool is
+  syssession's), `mockReadSlowLogSlow` (the slow log parses synchronously, with
+  no cancellable task channel).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
