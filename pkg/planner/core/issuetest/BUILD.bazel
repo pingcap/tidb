@@ -4,6 +4,7 @@ go_test(
     name = "issuetest_test",
     timeout = "short",
     srcs = [
+        "issue74038_test.go",
         "main_test.go",
         "planner_issue_test.go",
     ],
