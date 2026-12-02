@@ -42,6 +42,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const duplicateDBName = "duplicates"
+
 // StoreHelper have some api to help encode or store KV data
 type StoreHelper interface {
 	GetTS(ctx context.Context) (physical, logical int64, err error)
@@ -226,7 +228,7 @@ func openPebbleDB(dbPath string, opts *pebble.Options) (*pebble.DB, error) {
 	return db, err
 }
 
-// openEngine must be called with holding mutex of Engine.
+// openEngine acquires the engine mutex before initializing or updating its state.
 func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) (retErr error) {
 	db, err := em.openEngineDB(engineUUID, false)
 	if err != nil {
@@ -609,4 +611,8 @@ func prepareSortDir(config BackendConfig) error {
 		}
 	}
 	return nil
+}
+
+func engineSSTDir(storeDir string, engineUUID uuid.UUID) string {
+	return filepath.Join(storeDir, engineUUID.String()+".sst")
 }

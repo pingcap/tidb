@@ -62,14 +62,12 @@ func (p *pebbleIter) Value() []byte {
 var _ IngestLocalEngineIter = &pebbleIter{}
 
 type dupDetectIter struct {
-	keyAdapter  common.KeyAdapter
 	iter        *pebble.Iterator
 	dupDetector *common.DupDetector
 	err         error
 
 	curKey, curVal []byte
 	buf            *membuf.Buffer
-	logger         log.Logger
 }
 
 func (d *dupDetectIter) First() bool {
@@ -175,11 +173,9 @@ func newDupDetectIter(
 		panic("fail to create iterator")
 	}
 	return &dupDetectIter{
-		keyAdapter:  keyAdapter,
 		iter:        iter,
 		buf:         buf,
 		dupDetector: detector,
-		logger:      logger,
 	}
 }
 
@@ -243,12 +239,11 @@ type Iter interface {
 	Valid() bool
 	// Next moves this iter forward.
 	Next() bool
-	// Key returns current position pair's key. The key is accessible after more
-	// Next() or Key() invocations but is invalidated by Close() or ReleaseBuf().
+	// Key returns the current pair's key. The returned slice is borrowed and
+	// remains valid until the next iterator movement or Close().
 	Key() []byte
-	// Value returns current position pair's Value. The value is accessible after
-	// more Next() or Value() invocations but is invalidated by Close() or
-	// ReleaseBuf().
+	// Value returns the current pair's value. The returned slice is borrowed and
+	// remains valid until the next iterator movement or Close().
 	Value() []byte
 	// Close close this iter.
 	Close() error

@@ -27,6 +27,7 @@ import (
 	sst "github.com/pingcap/kvproto/pkg/import_sstpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/br/pkg/logutil"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
@@ -35,14 +36,18 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/pingcap/tidb/pkg/metrics"
-	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
-	rcmgrutil "github.com/pingcap/tidb/pkg/resourcemanager/util"
 	putil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/injectfailpoint"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
-	pdhttp "github.com/tikv/pd/client/http"
+	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
+)
+
+const (
+	// suppose each KV is about 32 bytes, 16 * units.KiB / 32 = 512
+	defaultKVBatchCount = 512
 )
 
 // util function to create atomic variable
@@ -54,6 +59,68 @@ type regionJobWorker interface {
 	HandleTask(job *regionJob, f func(*regionJob)) error
 
 	Close() error
+}
+
+func (local *Ingestor) newRegionJobWorker(
+	ctx context.Context,
+	clusterID uint64,
+	jobFromWorkerCh chan *regionJob,
+	jobWg *sync.WaitGroup,
+	afterExecuteJob func([]*metapb.Peer),
+) regionJobWorker {
+	base := &regionJobBaseWorker{
+		ctx:              ctx,
+		jobOutCh:         jobFromWorkerCh,
+		jobWg:            jobWg,
+		afterRunJobFn:    afterExecuteJob,
+		regenerateJobsFn: local.generateJobForRange,
+	}
+	if kerneltype.IsNextGen() {
+		tlsConfig := local.tls.TLSConfig()
+		if local.nextgenHTTPCli == nil {
+			local.nextgenHTTPCli = putil.ClientWithTLS(tlsConfig)
+		}
+		isHTTPS := tlsConfig != nil
+		cloudW := &objStoreRegionJobWorker{
+			ingestCli:      ingestcli.NewClient(local.TiKVWorkerURL, clusterID, isHTTPS, local.nextgenHTTPCli, local.splitCli),
+			writeBatchSize: local.KVWriteBatchSize,
+			bufPool:        local.bufferPool,
+			collector:      local.collector,
+		}
+		base.writeFn = cloudW.write
+		base.ingestFn = cloudW.ingest
+		base.preRunJobFn = cloudW.preRunJob
+		cloudW.regionJobBaseWorker = base
+		return cloudW
+	}
+
+	opWorker := &blkStoreRegionJobWorker{
+		checkTiKVSpace: local.ShouldCheckTiKV,
+		pdHTTPCli:      local.pdHTTPCli,
+	}
+	base.writeFn = local.doWrite
+	base.ingestFn = local.ingest
+	base.preRunJobFn = opWorker.preRunJob
+	opWorker.regionJobBaseWorker = base
+	return opWorker
+}
+
+func validateIngestCommitTS(dataCommitTS uint64) error {
+	intest.AssertFunc(func() bool {
+		timeOfTS := oracle.GetTimeFromTS(dataCommitTS)
+		now := time.Now()
+		if timeOfTS.Sub(now) > time.Hour {
+			return false
+		}
+		if now.Sub(timeOfTS) > 24*time.Hour {
+			return false
+		}
+		return true
+	}, "TS used in import should in [now-1d, now+1h], but got %d", dataCommitTS)
+	if dataCommitTS == 0 {
+		return errors.New("data commitTS is 0")
+	}
+	return nil
 }
 
 type regionJobBaseWorker struct {
@@ -320,34 +387,6 @@ func (*regionJobBaseWorker) isRetryableImportTiKVError(err error) bool {
 	return common.IsRetryableError(err)
 }
 
-// blkStoreRegionJobWorker is the retion job worker for block storage engine.
-type blkStoreRegionJobWorker struct {
-	*regionJobBaseWorker
-	checkTiKVSpace bool
-	pdHTTPCli      pdhttp.Client
-}
-
-func (w *blkStoreRegionJobWorker) preRunJob(ctx context.Context, job *regionJob) error {
-	failpoint.Inject("WriteToTiKVNotEnoughDiskSpace", func(_ failpoint.Value) {
-		failpoint.Return(
-			errdef.ErrKVDiskFull.GenWithStack("the remaining storage capacity of TiKV is less than 10%%; please increase the storage capacity of TiKV and try again"))
-	})
-	if w.checkTiKVSpace {
-		for _, peer := range job.region.Region.GetPeers() {
-			store, err := w.pdHTTPCli.GetStore(ctx, peer.StoreId)
-			if err != nil {
-				tidblogutil.Logger(ctx).Warn("failed to get StoreInfo from pd http api", zap.Error(err))
-				continue
-			}
-			err = checkDiskAvail(ctx, store)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // objStoreRegionJobWorker is the region job worker for object storage engine.
 type objStoreRegionJobWorker struct {
 	*regionJobBaseWorker
@@ -459,38 +498,4 @@ func (w *objStoreRegionJobWorker) ingest(ctx context.Context, job *regionJob) er
 		return err
 	}
 	return nil
-}
-
-func getRegionJobWorkerPool(
-	workerCtx context.Context,
-	jobWg *sync.WaitGroup,
-	local *Ingestor,
-	balancer *storeBalancer,
-	jobToWorkerCh, jobFromWorkerCh chan *regionJob,
-	clusterID uint64,
-) *workerpool.WorkerPool[*regionJob, *regionJob] {
-	var (
-		sourceChannel   = jobToWorkerCh
-		afterExecuteJob func([]*metapb.Peer)
-	)
-
-	if balancer != nil {
-		afterExecuteJob = balancer.releaseStoreLoad
-		sourceChannel = balancer.innerJobToWorkerCh
-	}
-
-	metrics.GlobalSortIngestWorkerCnt.WithLabelValues("execute job").Set(0)
-
-	pool := workerpool.NewWorkerPool(
-		"regionJobWorkerPool",
-		rcmgrutil.DistTask,
-		local.GetWorkerConcurrency(),
-		func() workerpool.Worker[*regionJob, *regionJob] {
-			return local.newRegionJobWorker(workerCtx, clusterID, jobFromWorkerCh, jobWg, afterExecuteJob)
-		},
-	)
-
-	pool.SetResultSender(jobFromWorkerCh)
-	pool.SetTaskReceiver(sourceChannel)
-	return pool
 }

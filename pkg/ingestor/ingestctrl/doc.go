@@ -27,7 +27,18 @@
 // its lazily created duplicate-check client, then closes the embedded Ingestor;
 // the shared buffer pool must outlive the local engines that borrow it.
 //
-// The job pipeline and its shutdown ordering are documented beside doImport in
-// local.go. Job transitions and retry scheduling are in region_job.go, while
-// job_worker.go implements the write and ingest stages for each storage mode.
+// Ingestor's resources and lifecycle live in ingestor.go; local.go adds the
+// Backend facade. The job pipeline and its shutdown ordering are documented
+// beside doImport in ingest_pipeline.go. region_job.go defines job state and
+// reference ownership, job_scheduler.go dispatches and schedules retries, and
+// job_worker.go drives the write and ingest stages. Classic TiKV RPCs live in
+// job_worker_block.go; import_client.go manages their connections.
+//
+// Local storage is organized around its owners: engine_mgr.go manages engines,
+// engine.go defines an Engine's lifecycle and data access, engine_ingest.go
+// ingests queued SSTs into Pebble, and engine_writer.go buffers and submits input.
+// engine_sst.go handles SST files, while engine_properties.go encodes and reads
+// their range-size properties. duplicate.go coordinates per-table detection;
+// duplicate_stream.go reads duplicate KVs and duplicate_controller.go exposes
+// collection and resolution using resources borrowed from Backend.
 package ingestctrl
