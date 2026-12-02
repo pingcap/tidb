@@ -960,8 +960,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 - [x] T-recover (2026-12-03) `tidb_goruntime::recovered::sprint` is Go's
   `fmt.Sprint(recover())`; nine local copies with invented fallbacks gone;
   index join workers use `get_recover_error` (Go `util.GetRecoverError`).
-- [ ] T-bo: client-rust committer paths carry `RetryBackoffer`, not
-  `BoSpanSlot`.
+- [x] T-bo (2026-12-03) the committer's timestamp retries spend the
+  caller's Backoffer: the async-commit linearizability fetch and
+  `prewriteMutations` share client-go's prewrite Backoffer (created
+  first, as `execute` does), and actionCommit's retry spends the commit
+  Backoffer; `BoSpanSlot` stays only where client-go has no Backoffer.
 - [x] T-idiom (2026-12-03) `go-call-audit.py --idiom`: a port that checks
   `finished` where its Go function (or a callee) does not. On the tree
   before R5-70 it reports both index join inner workers; now only

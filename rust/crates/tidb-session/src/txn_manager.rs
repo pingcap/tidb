@@ -855,7 +855,7 @@ impl TxnManager {
         // Go `doCommit`: "mockCommitError and mockGetTSErrorInRetry use to
         // test PR #8743."
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockCommitError").is_some_and(|value| value.bool())
-            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/tikvclient/mockCommitErrorOpt").is_some()
+            && tidb_failpoint::eval("tikvclient/mockCommitErrorOpt").is_some()
         {
             fail = true;
         }

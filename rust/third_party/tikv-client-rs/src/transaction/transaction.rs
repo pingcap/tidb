@@ -4383,6 +4383,20 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.cancel_aggressive_locking().await?;
         }
 
+        // client-go `KVTxn.Commit`: mockCommitError fails the commit once,
+        // while mockCommitErrorOpt is enabled, and disables that.
+        if crate::util::eval_failpoint_async("mockCommitError", |value| value)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|value| value == "true")
+            && crate::util::eval_failpoint("mockCommitErrorOpt", |_| ()).ok().flatten().is_some()
+        {
+            fail::remove("tikvclient/mockCommitErrorOpt");
+            return Err(Error::StringError("mock commit error".to_owned()));
+        }
+
         // client-go initializes the pipelined committer eagerly, then treats an
         // untouched MemBuffer as an ordinary read-only commit. Do not rotate an
         // empty generation: without a flushed key range there are no locks to
@@ -7501,17 +7515,20 @@ impl<PdC: PdClient> Committer<PdC> {
         // linearizability timestamp with it, so `prewriteMutations` reports
         // under that fetch's span.
         let prewrite_bo = crate::trace::BoSpanSlot::from_current();
+        let prewrite_owner = self.prewrite_backoffer(&prewrite_bo);
         if (self.options.async_commit || self.options.try_one_pc)
             && (!self.settings.causal_consistency || self.settings.commit_wait_until_tso > 0)
         {
             let started = Instant::now();
-            let latest = self
-                .get_timestamp_for_commit_with_bo(
-                    &prewrite_bo,
-                    PREWRITE_MAX_BACKOFF.load(atomic::Ordering::Relaxed),
-                )
-                .await?
-                .version();
+            let latest = match &prewrite_owner {
+                Some(owner) => self.get_timestamp_for_commit_with_bo(&mut *owner.lock().await).await?,
+                None => {
+                    let max_sleep = PREWRITE_MAX_BACKOFF.load(atomic::Ordering::Relaxed);
+                    self.get_timestamp_for_commit_with_bo(&mut self.new_txn_backoffer(&prewrite_bo, max_sleep))
+                        .await?
+                }
+            }
+            .version();
             // client-go `commitDetail.GetLatestTsTime`.
             self.detail.lock().unwrap().get_latest_ts_time = started.elapsed();
             self.min_commit_ts
@@ -7539,7 +7556,7 @@ impl<PdC: PdClient> Committer<PdC> {
         };
         let prewrite_started = Instant::now();
         let (prewrite_result, binlog_result) =
-            tokio::join!(self.prewrite_with_bo(&prewrite_bo), binlog_prewrite);
+            tokio::join!(self.prewrite_with_bo(&prewrite_bo, prewrite_owner), binlog_prewrite);
         // client-go `commitDetail.PrewriteTime`.
         self.detail.lock().unwrap().prewrite_time = prewrite_started.elapsed();
         if let Some(binlog_result) = binlog_result {
@@ -9290,21 +9307,16 @@ impl<PdC: PdClient> Committer<PdC> {
     async fn get_timestamp_for_commit(&self) -> Result<Timestamp> {
         // client-go `GetTimestampForCommit(retry.NewBackofferWithVars(ctx,
         // TsoMaxBackoff, c.txn.vars), ...)`.
-        self.get_timestamp_for_commit_with_bo(&crate::trace::BoSpanSlot::from_current(), TSO_MAX_BACKOFF)
+        let mut bo = self.new_txn_backoffer(&crate::trace::BoSpanSlot::from_current(), TSO_MAX_BACKOFF);
+        self.get_timestamp_for_commit_with_bo(&mut bo)
             .await
     }
 
     /// client-go `txn.GetTimestampForCommit(bo, ...)`.
-    /// `bo` and `max_sleep_ms` are the ctx span and budget of the caller's
-    /// Backoffer.
-    async fn get_timestamp_for_commit_with_bo(
-        &self,
-        bo: &crate::trace::BoSpanSlot,
-        max_sleep_ms: u64,
-    ) -> Result<Timestamp> {
-        let first = self
-            .store_timestamp_with_retry(&mut self.new_txn_backoffer(bo, max_sleep_ms))
-            .await?;
+    /// `bo` is the caller's Backoffer, whose budget the timestamp retries
+    /// spend.
+    async fn get_timestamp_for_commit_with_bo(&self, bo: &mut RetryBackoffer) -> Result<Timestamp> {
+        let first = self.store_timestamp_with_retry(bo).await?;
         let expected = self.settings.commit_wait_until_tso;
         if expected == 0 || first.version() > expected {
             return Ok(first);
@@ -9340,7 +9352,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 crate::async_util::Cancellation::default(),
                 timeout.as_millis().try_into().unwrap_or(u64::MAX),
             );
-            backoffer.share_client_span_slot(bo.copied());
+            backoffer.share_client_span_slot(bo.client_span_slot().copied());
             let mut last = first.clone();
             while last.version() <= expected {
                 if backoffer
@@ -9465,8 +9477,26 @@ impl<PdC: PdClient> Committer<PdC> {
     }
 
     async fn prewrite(&mut self) -> Result<Option<Timestamp>> {
-        self.prewrite_with_bo(&crate::trace::BoSpanSlot::from_current())
-            .await
+        let bo = crate::trace::BoSpanSlot::from_current();
+        let owner = self.prewrite_backoffer(&bo);
+        self.prewrite_with_bo(&bo, owner).await
+    }
+
+    /// client-go `execute`'s `bo := retry.NewBackofferWithVars(ctx,
+    /// PrewriteMaxBackoff, c.txn.vars)`, with `bo`'s span as its ctx: the
+    /// linearizability timestamp and `prewriteMutations` share it.
+    fn prewrite_backoffer(
+        &self,
+        bo: &crate::trace::BoSpanSlot,
+    ) -> Option<Arc<tokio::sync::Mutex<RetryBackoffer>>> {
+        let owner = self.source_retry_owner(PREWRITE_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
+        if let Some(owner) = &owner {
+            owner
+                .try_lock()
+                .expect("a new prewrite Backoffer is idle")
+                .share_client_span_slot(bo.clone());
+        }
+        owner
     }
 
     /// client-go `twoPhaseCommitter.prewriteMutations(bo, ...)`: its span
@@ -9474,15 +9504,8 @@ impl<PdC: PdClient> Committer<PdC> {
     async fn prewrite_with_bo(
         &mut self,
         bo: &crate::trace::BoSpanSlot,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
     ) -> Result<Option<Timestamp>> {
-        let source_retry_owner =
-            self.source_retry_owner(PREWRITE_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
-        if let Some(owner) = &source_retry_owner {
-            owner
-                .try_lock()
-                .expect("a new prewrite Backoffer is idle")
-                .share_client_span_slot(bo.clone());
-        }
         let span = bo.start_span("twoPhaseCommitter.prewriteMutations");
         let detail = Arc::clone(&self.detail);
         let trace_context = crate::util::context_with_committer_detail(
@@ -10223,12 +10246,14 @@ impl<PdC: PdClient> Committer<PdC> {
                             // are deliberately not repeated at this boundary.
                             // client-go `actionCommit` retries on its batch
                             // Backoffer, whose ctx the commit's sends set.
-                            commit_version = self
-                                .get_timestamp_for_commit_with_bo(
-                                    bo,
-                                    COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed),
-                                )
-                                .await?;
+                            commit_version = match &source_retry_owner {
+                                Some(owner) => self.get_timestamp_for_commit_with_bo(&mut *owner.lock().await).await?,
+                                None => {
+                                    let max_sleep = COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed);
+                                    self.get_timestamp_for_commit_with_bo(&mut self.new_txn_backoffer(bo, max_sleep))
+                                        .await?
+                                }
+                            };
                             continue;
                         } else {
                             return Err(Error::KeyError(key_err));
@@ -19652,6 +19677,57 @@ mod tests {
             details.detail.prewrite_backoff_types
         );
         assert!(details.resolve_lock.resolve_lock_time_ns == 0);
+    }
+
+    /// client-go `execute`: the linearizability timestamp of an async-commit
+    /// prewrite is fetched with the prewrite Backoffer itself, so a TSO
+    /// retry there is the prewrite's backoff (`pdRPC` in its details).
+    #[tokio::test]
+    async fn async_commit_latest_ts_retries_on_the_prewrite_backoffer() {
+        let rpc = Arc::new(MockPdClient::with_client_and_regions(
+            MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                if request.is::<kvrpcpb::PrewriteRequest>() {
+                    return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::CommitRequest>() {
+                    return Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected request while committing");
+            }),
+            vec![MockPdClient::region1()],
+        ));
+        rpc.set_timestamp(Timestamp::from_version(10));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(5),
+            rpc,
+            TransactionOptions::new_optimistic()
+                .use_async_commit()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        let oracle = Arc::new(crate::oracle::oracles::MockOracle::new());
+        oracle.disable();
+        transaction.lock_resolver_context.store_oracle.set(oracle.clone());
+        let recovered = Arc::clone(&oracle);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            recovered.enable();
+        });
+        transaction.put(vec![1], b"v".to_vec()).await.unwrap();
+        let details: crate::util::SharedCommitDetails = Arc::new(Mutex::new(None));
+        let context =
+            crate::util::context_with_commit_details(&crate::trace::TraceContext::new(), details.clone());
+        crate::trace::with_trace_context(context, transaction.commit())
+            .await
+            .unwrap();
+        let details = details.lock().unwrap();
+        let details = details.as_ref().expect("commit publishes its details");
+        assert!(
+            details.detail.prewrite_backoff_types.iter().any(|name| name == "pdRPC"),
+            "{:?}",
+            details.detail.prewrite_backoff_types
+        );
     }
 
     /// client-go `handleRegionError`: a lock batch whose region split is
