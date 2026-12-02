@@ -671,23 +671,35 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             );
         }
         let process_time_nanos = response.process_time_nanos();
-        let mut collect_cop_runtime_stats = response.collect_cop_runtime_stats(&address);
-        collect_cop_runtime_stats.resp_time = cost_time;
-        collect_cop_runtime_stats.request_rpc_stats_present = req_stats.rpc_type_count() > 0;
-        collect_cop_runtime_stats.req_stats = Some(tidb_kv::RequestStatsSample(req_stats));
-        // Go `collectKVClientRuntimeStats`: the task's backoffs, when it made
-        // any.
-        {
-            let backoffer = backoffer.try_lock().expect("the task's backoffer is free between sends");
-            if !backoffer.times_by_type().is_empty() {
-                collect_cop_runtime_stats.collect_backoff(&backoffer);
-            }
-        }
+        // Go `handleCollectExecutionInfo`: only an iterator built under
+        // `EnableCollectExecutionInfo` (`it.stats`) collects.
+        let collect_cop_runtime_stats = tidb_config::config_tree::config::get_global_config()
+            .instance
+            .enable_collect_execution_info
+            .load()
+            .then(|| {
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution")
+                    .is_some_and(|val| val.bool())
+                {
+                    panic!("shouldn't reachable");
+                }
+                let mut collect_cop_runtime_stats = response.collect_cop_runtime_stats(&address);
+                collect_cop_runtime_stats.resp_time = cost_time;
+                collect_cop_runtime_stats.request_rpc_stats_present = req_stats.rpc_type_count() > 0;
+                collect_cop_runtime_stats.req_stats = Some(tidb_kv::RequestStatsSample(req_stats));
+                // Go `collectKVClientRuntimeStats`: the task's backoffs, when
+                // it made any.
+                let backoffer = backoffer.try_lock().expect("the task's backoffer is free between sends");
+                if !backoffer.times_by_type().is_empty() {
+                    collect_cop_runtime_stats.collect_backoff(&backoffer);
+                }
+                collect_cop_runtime_stats
+            });
         let accepted = self.runtime.accept_response_with_runtime(
             attempt_id,
             response,
             process_time_nanos,
-            Some(collect_cop_runtime_stats),
+            collect_cop_runtime_stats,
             observation_time(),
         )?;
         if let Some(update) = accepted.buckets_update {

@@ -196,3 +196,21 @@ fn test_issue51998() {
         assert_eq!(err.message, "issue51998 build return error");
     }
 }
+
+/// Go `TestFix31038`: with execution-info collection off, a cop request
+/// collects no runtime stats (`disable-collect-execution` panics if it
+/// does).
+#[test]
+fn test_fix_31038() {
+    let mut tk = TestKit::new();
+    tk.must_exec("set @@tidb_enable_collect_execution_info=0");
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t123");
+    tk.must_exec("create table t123 (id int);");
+    {
+        let _disabled =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution", "return(true)");
+        tk.must_query("select * from t123;");
+    }
+    tk.must_exec("set @@tidb_enable_collect_execution_info=1");
+}

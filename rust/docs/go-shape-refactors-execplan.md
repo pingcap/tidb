@@ -946,6 +946,9 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-63 (2026-12-02) copr `disable-collect-execution`; found the cop transport
+  collected runtime stats with `EnableCollectExecutionInfo` off (Go's `it.stats`
+  is nil then); `TestFix31038`.
 - [x] R5-62 (2026-12-02) `GetReplicaRead`'s `GetReplicaReadUnadjusted`. Deferred:
   `mockRandomPlanID` (its test, `TestNormalizedDigest`, compares normalized plan
   digests this port does not expose).
