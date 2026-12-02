@@ -83,7 +83,7 @@ go_test(
     embed = [":ingest"],
     flaky = True,
     race = "on",
-    shard_count = 43,
+    shard_count = 44,
     deps = [
         "//pkg/config",
         "//pkg/ddl/ingest/testutil",
@@ -100,6 +100,7 @@ go_test(
         "//pkg/util/dbterror",
         "//pkg/util/logutil",
         "//pkg/util/size",
+        "@com_github_cockroachdb_pebble//:pebble",
         "@com_github_ngaut_pools//:pools",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_stretchr_testify//assert",

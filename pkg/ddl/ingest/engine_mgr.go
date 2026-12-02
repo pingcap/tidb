@@ -78,7 +78,9 @@ func (bc *litBackendCtx) Register(indexIDs []int64, uniques []bool, tbl table.Ta
 				zap.Error(err))
 
 			for _, e := range openedEngines {
-				e.Close(true)
+				// A resumed checkpoint can still refer to these local files if
+				// this attempt loses ownership and the job is retried.
+				e.Close(bc.checkpointMgr == nil)
 			}
 			return nil, errors.Trace(err)
 		}

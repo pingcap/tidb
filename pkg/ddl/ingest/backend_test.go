@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/backend/local"
@@ -165,6 +166,73 @@ func TestRegisterChecksDiskBeforeEveryEngine(t *testing.T) {
 			entries, err := os.ReadDir(bc.cfg.LocalStoreDir)
 			require.NoError(t, err)
 			require.Empty(t, entries, "previously opened engines must be cleaned up on admission failure")
+		})
+	}
+}
+
+func TestRegisterPreservesEngineDataOnAdmissionFailure(t *testing.T) {
+	for _, rejectAt := range []int{1, 2} {
+		t.Run(string(rune('0'+rejectAt)), func(t *testing.T) {
+			root := t.TempDir()
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(cfg *config.Config) { cfg.TempDir = root })
+			// A resumed checkpoint may skip these rows because both indexes were
+			// flushed locally. Rejecting another engine must preserve their data.
+			var paths []string
+			for _, indexID := range []int64{9, 3} {
+				_, engineUUID := backend.MakeUUID("t", indexID)
+				path := filepath.Join(root, engineUUID.String())
+				paths = append(paths, path)
+				db, err := pebble.Open(path, &pebble.Options{})
+				require.NoError(t, err)
+				require.NoError(t, db.Set([]byte("persisted-index-key"), []byte("persisted-value"), pebble.Sync))
+				require.NoError(t, db.Flush())
+				require.NoError(t, db.Close())
+			}
+			func() {
+				ctx := context.Background()
+				cfg := &local.BackendConfig{
+					LocalStoreDir: root, MemTableSize: 1 << 20,
+					MaxOpenFiles: 128, CheckpointEnabled: true,
+				}
+				be, err := local.NewBackendForTest(ctx, *cfg, nil)
+				require.NoError(t, err)
+				defer be.CloseEngineMgr()
+				cpMgr := &CheckpointManager{
+					ts: 1, localDataIsValid: true,
+					flushedKeyLowWatermark: []byte("persisted-index-key"),
+				}
+				bc := newBackendContext(ctx, 1, be, cfg, nil, NewMemRootImpl(math.MaxInt64), nil, 1, 1, cpMgr)
+				defer func() {
+					require.NoError(t, bc.FinishAndUnregisterEngines(OptCloseEngines))
+				}()
+				diskErr := dbterror.ErrIngestCheckEnvFailed.FastGenByArgs("disk is full")
+				checks := 0
+				setBackendTestDiskRoot(t, &backendTestDiskRoot{precheck: func() error {
+					checks++
+					if checks == rejectAt {
+						return diskErr
+					}
+					return nil
+				}})
+				tbl := tables.MockTableFromMeta(&model.TableInfo{Name: ast.NewCIStr("t")})
+				engines, err := bc.Register([]int64{9, 3}, []bool{false, false}, tbl)
+				require.ErrorIs(t, err, diskErr)
+				require.Nil(t, engines)
+				require.Empty(t, bc.engines)
+				require.Empty(t, bc.engineOrder)
+				require.True(t, cpMgr.IsKeyProcessed([]byte("persisted-index-key")))
+			}()
+			// The caller closes the backend before a later attempt resumes it.
+			for _, path := range paths {
+				db, err := pebble.Open(path, &pebble.Options{ReadOnly: true})
+				require.NoError(t, err)
+				value, closer, err := db.Get([]byte("persisted-index-key"))
+				require.NoError(t, err)
+				require.Equal(t, "persisted-value", string(value))
+				require.NoError(t, closer.Close())
+				require.NoError(t, db.Close())
+			}
 		})
 	}
 }
