@@ -929,16 +929,16 @@ fn a_prepare_under_autocommit_off_opens_no_transaction() {
 #[test]
 fn the_backoff_schedule_doubles_and_then_caps() {
     assert_eq!(
-        back_off_upper_ms(1),
+        tidb_kv::retry_backoff_upper_bound_ms(1),
         2,
         "the first sleep is drawn from [0,2)"
     );
-    assert_eq!(back_off_upper_ms(2), 4);
-    assert_eq!(back_off_upper_ms(6), 64);
+    assert_eq!(tidb_kv::retry_backoff_upper_bound_ms(2), 4);
+    assert_eq!(tidb_kv::retry_backoff_upper_bound_ms(6), 64);
     for attempts in 7..=AUTOCOMMIT_RETRY_LIMIT {
         assert_eq!(
-            back_off_upper_ms(attempts),
-            RETRY_BACK_OFF_CAP_MS,
+            tidb_kv::retry_backoff_upper_bound_ms(attempts),
+            tidb_kv::RETRY_BACKOFF_CAP_MS,
             "attempt {attempts} must be capped, not shifted off the end"
         );
     }
@@ -955,10 +955,10 @@ fn the_backoff_schedule_doubles_and_then_caps() {
 /// draw is invisible in every assertion except this one.
 #[test]
 fn the_backoff_jitter_is_not_degenerate_at_the_small_bounds() {
-    for upper in [2_u32, 4, 8, 16] {
+    for upper in [2_u64, 4, 8, 16] {
         let mut seen = [false; 16];
         for _ in 0..4096 {
-            let draw = jitter_below(upper);
+            let draw = tidb_kv::jitter_below(upper);
             assert!(draw < upper, "a draw must stay below its bound");
             seen[draw as usize] = true;
         }

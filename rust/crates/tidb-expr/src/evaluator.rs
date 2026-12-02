@@ -222,7 +222,11 @@ fn filter_physical_rows<C: Columns>(
             }
         }
         let mut kept = 0;
-        let eq_from_in = is_eq_cond_from_in(filter);
+        // Go: `eType != types.ETInt || !isEQCondFromIn` drops a NULL row.
+        let eq_from_in = crate::expression::is_eq_cond_from_in(filter)
+            && filter
+                .static_type()
+                .is_some_and(|ty| ty.eval_type() == tidb_datatype::EvalType::Int);
         for index in 0..sel.len() {
             let physical = sel[index];
             match is_zero[index] {
@@ -261,20 +265,6 @@ fn apply_input_selection(input: &Chunk, selected: &mut [bool]) {
     }
 }
 
-/// Go IsEQCondFromIn, without materializing a map of the matching columns.
-fn is_eq_cond_from_in(expr: &Expression) -> bool {
-    fn in_operand(expr: &Expression) -> bool {
-        match expr {
-            Expression::Column(column) => column.in_operand,
-            Expression::ScalarFunction(function) => function.get_args().iter().any(in_operand),
-            _ => false,
-        }
-    }
-    matches!(expr, Expression::ScalarFunction(function)
-        if function.func_name.lowercase() == "eq"
-            && function.ret_type.as_ref().is_some_and(|ty| ty.eval_type() == tidb_datatype::EvalType::Int)
-            && function.get_args().iter().any(in_operand))
-}
 
 /// Convenience form matching Go `VectorizedFilter` when the caller does not
 /// need the per-row NULL mask.

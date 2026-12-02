@@ -57,9 +57,79 @@ pub fn retry_backoff_upper_bound_ms(attempts: u32) -> u64 {
         .min(RETRY_BACKOFF_CAP_MS)
 }
 
+/// Go `kv.BackOff` (`pkg/kv/txn.go`): sleeps a uniform draw from
+/// `[0, min(retryBackOffCap, retryBackOffBase * 2^attempts))` milliseconds
+/// and returns it.
+pub fn back_off(attempts: u32) -> std::time::Duration {
+    let sleep = back_off_duration(attempts);
+    std::thread::sleep(sleep);
+    sleep
+}
+
+/// The draw [`back_off`] sleeps, without sleeping.
+#[must_use]
+pub fn back_off_duration(attempts: u32) -> std::time::Duration {
+    let upper = retry_backoff_upper_bound_ms(attempts);
+    if upper == 0 {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::from_millis(jitter_below(upper))
+}
+
+/// Go `rand.Intn(upper)` for [`back_off`]: a uniform draw from `[0, upper)`.
+///
+/// The clock is not a jitter source: this machine's advances in 1000 ns
+/// steps, so its nanoseconds modulo 2, 4 or 8 are always zero and racing
+/// sessions would sleep in lockstep. The generator is `xorshift64*`, seeded
+/// per thread from the clock and the thread-local's own address (two threads
+/// seeding in one tick still differ); a backoff needs decorrelation, not
+/// cryptographic quality.
+#[must_use]
+pub fn jitter_below(upper: u64) -> u64 {
+    use std::cell::Cell;
+    thread_local! {
+        static STATE: Cell<u64> = const { Cell::new(0) };
+    }
+    STATE.with(|state| {
+        let mut x = state.get();
+        if x == 0 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64);
+            x = nanos ^ (state as *const Cell<u64> as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if x == 0 {
+                x = 0x9E37_79B9_7F4A_7C15;
+            }
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state.set(x);
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % upper
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `BackOff`'s `rand.Intn`: the first backoffs ([0,2), [0,4) ms) take
+    /// every value. A clock-derived draw was always 0 there on this machine
+    /// (its nanoseconds advance in 1000 ns steps), so racing retries slept
+    /// in lockstep.
+    #[test]
+    fn back_off_draws_every_small_value() {
+        for attempts in 1..=2 {
+            let upper = retry_backoff_upper_bound_ms(attempts);
+            let mut seen = vec![false; upper as usize];
+            for _ in 0..4096 {
+                let draw = back_off_duration(attempts).as_millis() as u64;
+                assert!(draw < upper);
+                seen[draw as usize] = true;
+            }
+            assert!(seen.iter().all(|hit| *hit), "attempts {attempts}: {seen:?}");
+        }
+    }
 
     /// Go `collectKVClientRuntimeStats` / the batch coprocessor's
     /// `handleCollectExecutionInfo`: a response's `CopRuntimeStats` carries

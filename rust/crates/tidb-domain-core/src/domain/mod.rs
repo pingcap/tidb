@@ -2812,7 +2812,7 @@ impl GlobalIdGenerator for ClusterGlobalIds {
         loop {
             match allocate_once() {
                 Err(error) if error.code == 9007 && attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
-                    std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
+                    tidb_kv::back_off(attempt);
                     attempt += 1;
                 }
                 result => {

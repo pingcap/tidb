@@ -1298,7 +1298,7 @@ where
             // with it).
             LockKeysOutcome::RetryStatement { .. } if attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
                 let _ = transaction.rollback();
-                std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
+                tidb_kv::back_off(attempt);
                 attempt += 1;
                 continue;
             }
@@ -1361,7 +1361,7 @@ where
                     "insert job meet retryable error",
                     &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
                 );
-                std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
+                tidb_kv::back_off(attempt);
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
                 attempt += 1;
                 continue;
@@ -1378,7 +1378,7 @@ where
                 if matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
                     && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
                 {
-                    std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
+                    tidb_kv::back_off(attempt);
                     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
                     attempt += 1;
                     continue;

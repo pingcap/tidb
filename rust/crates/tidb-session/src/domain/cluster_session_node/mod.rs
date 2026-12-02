@@ -222,8 +222,6 @@ mod binding_maintenance;
 mod catalog_follower;
 pub use binding_maintenance::init_binding_handle;
 use tidb_ddl::worker as ddl;
-#[cfg(test)]
-use crate::statement_lifecycle::{back_off_upper_ms, jitter_below, RETRY_BACK_OFF_CAP_MS};
 use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
 #[cfg(test)]

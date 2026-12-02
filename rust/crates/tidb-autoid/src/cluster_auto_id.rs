@@ -723,7 +723,7 @@ impl ClusterAutoIdStore {
                     if conflicts >= MAX_RESERVE_RETRIES {
                         return Err(store_error("commit", &error));
                     }
-                    std::thread::sleep(tidb_kv::retry_backoff_delay((conflicts - 1) as u32));
+                    tidb_kv::back_off((conflicts - 1) as u32);
                 }
                 Err(error) => return Err(store_error("commit", &error)),
             }

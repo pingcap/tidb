@@ -740,7 +740,7 @@ fn TestBackOff() {
     assert_eq!(retry_backoff_upper_bound_ms(3), 8);
     assert_eq!(retry_backoff_upper_bound_ms(100_000), 100);
     for attempt in [1, 2, 3, 100_000] {
-        assert!(retry_backoff_delay(attempt) < Duration::from_millis(
+        assert!(back_off_duration(attempt) < Duration::from_millis(
             retry_backoff_upper_bound_ms(attempt)
         ));
     }

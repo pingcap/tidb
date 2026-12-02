@@ -149,7 +149,7 @@ pub use kv_response::{
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
 pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
 pub use new_txn::{
-    retry_backoff_delay, run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
+    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
     NewTxnStorage, NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup,
     MAX_RETRY_COUNT,
 };
@@ -170,8 +170,8 @@ pub use resource_group::{
     set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };
 pub use retry::{
-    retry_backoff_upper_bound_ms, should_retry_after_failure, RETRY_BACKOFF_BASE_MS,
-    RETRY_BACKOFF_CAP_MS,
+    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, should_retry_after_failure,
+    RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_CAP_MS,
 };
 pub use rpc::CancelHandle;
 pub use txn_scope::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};

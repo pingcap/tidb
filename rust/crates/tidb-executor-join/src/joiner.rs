@@ -161,29 +161,7 @@ pub enum NAAJType {
     LeftNotNullRightHasNull,
 }
 
-/// Go `expression.IsEQCondFromIn` (`pkg/expression/expression.go:325`): an EQ
-/// scalar function at least one of whose columns carries `InOperand`, i.e. one
-/// rewritten from an `IN` subquery.
-///
-/// [`eval_bool`] treats a NULL from such a condition as "unknown" rather than
-/// as an immediate FALSE, which is what lets an anti-semi join distinguish
-/// "no matching row" from "cannot tell".
-pub fn is_eq_cond_from_in(expr: &Expression) -> bool {
-    let Expression::ScalarFunction(sf) = expr else {
-        return false;
-    };
-    if sf.func_name.lowercase() != "eq" {
-        return false;
-    }
-    fn any_in_operand(expr: &Expression) -> bool {
-        match expr {
-            Expression::Column(column) => column.in_operand,
-            Expression::ScalarFunction(sf) => sf.get_args().iter().any(any_in_operand),
-            Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => false,
-        }
-    }
-    sf.get_args().iter().any(any_in_operand)
-}
+pub use tidb_expr::expression::is_eq_cond_from_in;
 
 /// Go `expression.EvalBool` (`pkg/expression/expression.go:348`): evaluate a
 /// CNF condition list over one row, returning `(matched, has_null)`.

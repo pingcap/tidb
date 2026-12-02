@@ -15,11 +15,9 @@
 //! Complete `RunInNewTxn` control flow from `pkg/kv/txn.go`.
 
 use std::error::Error;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    is_txn_retryable_error, retry_backoff_upper_bound_ms, InnerTxnStartTsBox, OptionKey,
+    is_txn_retryable_error, InnerTxnStartTsBox, OptionKey,
     RequestSource, GLOBAL_INNER_TXN_START_TS,
 };
 
@@ -135,8 +133,7 @@ where
         &GLOBAL_INNER_TXN_START_TS,
         callback,
         |attempt| {
-            let delay = retry_backoff_delay(attempt);
-            thread::sleep(delay);
+            crate::back_off(attempt);
         },
     )
 }
@@ -287,33 +284,21 @@ impl tikv_client::RpcInterceptor for ResourceGroupChecker {
     }
 }
 
-/// Samples Go's full-jitter delay for one commit retry.
-#[must_use]
-pub fn retry_backoff_delay(attempt: u32) -> Duration {
-    let upper = retry_backoff_upper_bound_ms(attempt);
-    if upper == 0 {
-        return Duration::ZERO;
-    }
-    let entropy = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            duration.as_secs() ^ u64::from(duration.subsec_nanos())
-        });
-    Duration::from_millis(entropy % upper)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retry_backoff_upper_bound_ms;
+    use std::time::Duration;
 
     /// Go `mustBackOff` (`txn_test.go:35`): the sampled delay never exceeds
     /// the attempt's exponential bound, capped at 100ms.
     #[test]
     fn go_test_back_off() {
-        assert!(retry_backoff_delay(1) <= Duration::from_millis(2));
-        assert!(retry_backoff_delay(2) <= Duration::from_millis(4));
-        assert!(retry_backoff_delay(3) <= Duration::from_millis(8));
-        assert!(retry_backoff_delay(100_000) <= Duration::from_millis(100));
+        assert!(crate::back_off_duration(1) <= Duration::from_millis(2));
+        assert!(crate::back_off_duration(2) <= Duration::from_millis(4));
+        assert!(crate::back_off_duration(3) <= Duration::from_millis(8));
+        assert!(crate::back_off_duration(100_000) <= Duration::from_millis(100));
         // The bounds themselves follow the source sequence.
         assert_eq!(retry_backoff_upper_bound_ms(1), 2);
         assert_eq!(retry_backoff_upper_bound_ms(2), 4);

@@ -326,7 +326,7 @@ where
                     && matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
                     && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
                 {
-                    std::thread::sleep(tidb_kv::retry_backoff_delay(attempt));
+                    tidb_kv::back_off(attempt);
                     attempt += 1;
                     continue;
                 }
@@ -1201,8 +1201,7 @@ where
         if batch_cnt > 1 {
             batch_cnt /= 2;
         }
-        let backoff = tidb_kv::retry_backoff_delay(attempts);
-        std::thread::sleep(backoff);
+        let backoff = tidb_kv::back_off(attempts);
         tidb_ddl_logutil::ddl_logger().warn(
             "temp index merge worker retry",
             &[

@@ -1354,23 +1354,7 @@ impl LogicalJoin {
     }
 }
 
-/// Go `expression.IsEQCondFromIn(expr)` (`pkg/expression/expression.go:325`):
-/// an `=` whose arguments carry a column marked `InOperand`, i.e. one produced
-/// by rewriting `IN (subq)`.
-#[must_use]
-pub fn is_eq_cond_from_in(expr: &Expression) -> bool {
-    let Expression::ScalarFunction(function) = expr else {
-        return false;
-    };
-    if function.func_name.lowercase() != "eq" {
-        return false;
-    }
-    function
-        .get_args()
-        .iter()
-        .flat_map(extract_columns)
-        .any(|column| column.in_operand)
-}
+pub use tidb_expr::expression::is_eq_cond_from_in;
 
 /// Go `redundantColumnRemapTypesMatch(redundantCol, visibleCol)`
 /// (`logical_join.go:810`).
