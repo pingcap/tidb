@@ -1116,6 +1116,15 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	require.NoError(t, err)
 	stats10 := h.GetPhysicalTableStats(tbl10.Meta().ID, tbl10.Meta())
 	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, stats10, "select * from t10 where c between 100 and 199 and g > 0"), 0.02)
+	// With point conditions on c, g > 2 is evaluated at the points, so c keeps
+	// its estimate of 1 row per value: 0.001 and 0.002 * 1/2, not the whole
+	// bucket that the matching lower bound stands for.
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats10, "select * from t10 where c = 1 and g > 0"), 0.0005)
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats10, "select * from t10 where c in (1, 2) and g > 2"), 0.0005)
+	// Estimating a condition must not change session state.
+	tk.MustQuery("select last_insert_id(123)").Check(testkit.Rows("123"))
+	selectivityOfWhere(t, tk, stats10, "select * from t10 where last_insert_id(g) > 0")
+	tk.MustQuery("select last_insert_id()").Check(testkit.Rows("123"))
 
 	// With TopN estimation of string matches disabled, a LIKE on lc keeps the
 	// configured default, as on any other column, and the other conditions are
@@ -1132,6 +1141,65 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	tk.MustExec("insert into t11(id, c) values (1, 1.235), (2, 2.5)")
 	tk.MustExec("analyze table t11 all columns")
 	tk.MustQuery("select g from t11 where g > 1 and g < 2").Check(testkit.Rows("1.24"))
+
+	// The statistics values of c lose trailing spaces under utf8mb4_bin, a PAD
+	// SPACE collation: g = LENGTH(c) keeps the default estimate, the same for
+	// g = 1 and g = 2, instead of being estimated from 'a' (1000 and 1 rows)
+	// for values that are all 'a '.
+	tk.MustExec(`create table t13(id int primary key, c varchar(8) collate utf8mb4_bin,
+		g bigint as (length(c)) virtual)`)
+	tk.MustExec(`insert into t13(id, c)
+		select x.a, 'a ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t13 all columns with 64 buckets, 100 topn")
+	estRows = getTableReaderEstRows(t, tk, "select * from t13 where g = 1")
+	require.Less(t, estRows, 500.0)
+	require.Equal(t, estRows, getTableReaderEstRows(t, tk, "select * from t13 where g = 2"))
+
+	// The statistics of c are loaded for lc without the indexes on c or on the
+	// other virtual columns over c, which the estimate doesn't use.
+	tk.MustExec(`create table t14(id int primary key, c varchar(32) collate utf8mb4_bin,
+		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual,
+		uc varchar(32) collate utf8mb4_bin as (upper(c)) virtual, index ic(c), index iuc(uc))`)
+	tk.MustExec("insert into t14(id, c) select id, c from t")
+	tk.MustExec("analyze table t14 all columns with 64 buckets, 100 topn")
+	tbl14, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t14"))
+	require.NoError(t, err)
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+	tk.MustExec("set @@tidb_opt_index_prune_threshold = -1")
+	require.InDelta(t, 300.0, getTableReaderEstRows(t, tk, "select * from t14 where lc = 'alpha'"), 30)
+	tk.MustExec("set @@tidb_opt_index_prune_threshold = default")
+	stats14 := h.GetPhysicalTableStats(tbl14.Meta().ID, tbl14.Meta())
+	require.True(t, stats14.GetCol(tbl14.Meta().FindPublicColumnByName("c").ID).IsFullLoad())
+	for _, idx := range []string{"ic", "iuc"} {
+		idxStats := stats14.GetIdx(tbl14.Meta().FindIndexByName(idx).ID)
+		require.True(t, idxStats == nil || !idxStats.IsFullLoad(), idx)
+	}
+
+	// Missing statistics of c are requested for asynchronous loading by c's ID
+	// in the table, not by its UniqueID in the plan.
+	tk.MustExec("create table t15(id int primary key, c int, g bigint as (c + 1) virtual)")
+	tk.MustExec("insert into t15(id, c) select id, c from t10")
+	tk.MustExec("analyze table t15 all columns")
+	tbl15, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t15"))
+	require.NoError(t, err)
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+	// Only the statistics of id are loaded.
+	tk.MustQuery("explain select * from t15 where id > 5")
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 0")
+	for _, item := range asyncload.AsyncLoadHistogramNeededItems.AllItems() {
+		asyncload.AsyncLoadHistogramNeededItems.Delete(item.TableItemID)
+	}
+	// Columns of t come first in the plan, so the UniqueID of t15.c isn't
+	// t15's column ID.
+	tk.MustQuery("explain select * from t join t15 on t.id = t15.id where t15.g = 7")
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 3000")
+	for _, item := range asyncload.AsyncLoadHistogramNeededItems.AllItems() {
+		if item.TableID == tbl15.Meta().ID && !item.IsIndex {
+			require.NotNil(t, tbl15.Meta().GetColumnByID(item.ID), "queued column %d", item.ID)
+		}
+	}
 
 	// The index (k, g) covers k = 1 and g = 0, so the node for g and h together
 	// partially overlaps it; h = 0 is still estimated from c on its own:

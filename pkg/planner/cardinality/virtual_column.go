@@ -17,6 +17,7 @@ package cardinality
 import (
 	"slices"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -24,6 +25,8 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/collate"
 )
 
 // VirtualColumnBaseColumn returns the only stored column that the generation
@@ -45,9 +48,72 @@ func VirtualColumnBaseColumn(col *expression.Column) *expression.Column {
 		if base.VirtualExpr != nil || !hasRestorableStatsValues(base.RetType) {
 			return nil
 		}
+		if padsTrailingSpaces(base.RetType) && !keepsTrailingSpaceEquivalence(col, base) {
+			return nil
+		}
 		return base
 	}
 	return nil
+}
+
+// padsTrailingSpaces reports whether tp is a string type with a PAD SPACE
+// collation. The statistics values of such a column are its collation keys,
+// which have no trailing spaces: 'a ' is analyzed as 'a'.
+func padsTrailingSpaces(tp *types.FieldType) bool {
+	return tp.EvalType() == types.ETString && collate.IsPadSpaceCollation(tp.GetCollate())
+}
+
+// keepsTrailingSpaceEquivalence reports whether trailing spaces of the base
+// column can't change how conditions on the virtual column col compare (see
+// ignoresTrailingSpaces): col is the base column, or LOWER or UPPER of it, in
+// a PAD SPACE collation. Others, such as LENGTH(c) or CONCAT(c, 'x'), depend
+// on the trailing spaces that the statistics values of c have lost.
+func keepsTrailingSpaceEquivalence(col, base *expression.Column) bool {
+	if !padsTrailingSpaces(col.RetType) {
+		return false
+	}
+	expr := col.VirtualExpr
+	for {
+		switch x := expr.(type) {
+		case *expression.Column:
+			return x.EqualColumn(base)
+		case *expression.ScalarFunction:
+			switch x.FuncName.L {
+			case ast.Lower, ast.Lcase, ast.Upper, ast.Ucase:
+				expr = x.GetArgs()[0]
+				continue
+			}
+		}
+		return false
+	}
+}
+
+// ignoresTrailingSpaces reports whether expr only compares columns with
+// constants (=, <=>, <>, <, <=, >, >=, IN, IS NULL, combined with AND, OR and
+// NOT), which a PAD SPACE collation does regardless of trailing spaces. LIKE
+// and REGEXP are accepted too: GetSelectivityByFilter already estimates them
+// on the base column from the same values.
+func ignoresTrailingSpaces(expr expression.Expression) bool {
+	f, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	args := f.GetArgs()
+	switch f.FuncName.L {
+	case ast.LogicAnd, ast.LogicOr, ast.UnaryNot:
+		return !slices.ContainsFunc(args, func(arg expression.Expression) bool { return !ignoresTrailingSpaces(arg) })
+	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.In, ast.IsNull,
+		ast.Like, ast.Ilike, ast.Regexp, ast.RegexpLike:
+		for _, arg := range args {
+			switch arg.(type) {
+			case *expression.Column, *expression.Constant:
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // castMatchesColumnValue reports whether CAST(generation expression AS col's
@@ -121,18 +187,18 @@ func intTypeRank(tp byte) int {
 // histogram bounds and NULL count, the way GetSelectivityByFilter handles LIKE
 // and REGEXP.
 //
-// Two nodes are built when there are also point conditions on c (see
-// isPointCondition): one for the conditions on the virtual columns, and one
-// that adds the point conditions, so that correlated conditions such as
-// `c = 'Alpha' AND lower_c = 'alpha'` are not multiplied as independent. Other
+// When there are also point conditions on c (see isPointCondition), the
+// virtual columns are functions of c, so their conditions are instead
+// evaluated at each of those points: the node's selectivity is the fraction of
+// the points that satisfy them, given the point conditions, which c's own node
+// (or an index) estimates. So correlated conditions such as `c = 'Alpha' AND
+// lower_c = 'alpha'` are not multiplied as independent, and a point keeps its
+// own frequency instead of the bucket that a matching bound stands for. Other
 // conditions on c, such as ranges, keep their own estimate: the histogram
 // estimates a range better than its bucket bounds do, including the part of
-// it beyond the values analyzed. GetUsableSetsByGreedy prefers the larger
-// node, unless an index or the handle covers some of the conditions on c: it
-// always prefers those over column nodes, and then the node for the virtual
-// columns alone still covers their conditions. With conditions on several
-// virtual columns, there is also a node for each column alone, used when an
-// index covers the conditions on some of them.
+// it beyond the values analyzed. With conditions on several virtual columns,
+// there is also a node for each column alone, used when an index covers the
+// conditions on some of them.
 func virtualColumnStatsNodes(
 	ctx planctx.PlanContext,
 	coll *statistics.HistColl,
@@ -151,7 +217,7 @@ func virtualColumnStatsNodes(
 	// is a virtual column over base estimated from base.
 	eligible := map[int64]bool{base.UniqueID: false}
 	var vcols []*expression.Column
-	var virtualMask, baseMask int64
+	var virtualMask int64
 	var virtualConds, baseConds []expression.Expression
 	// The conditions on exactly one of vcols, by the column's position in vcols.
 	type condGroup struct {
@@ -160,11 +226,15 @@ func virtualColumnStatsNodes(
 	}
 	groups := make(map[int]*condGroup)
 	strMatchTopN := ctx.GetSessionVars().EnableEvalTopNEstimationForStrMatch()
+	// The statistics values of c lose their trailing spaces with a PAD SPACE
+	// collation (see padsTrailingSpaces).
+	padsBase := padsTrailingSpaces(base.RetType)
 	for i, expr := range exprs {
 		cols := expression.ExtractColumnsMapFromExpressions(nil, expr)
 		// With TopN estimation of string matches disabled, they keep the
 		// configured default selectivity.
-		usable := len(cols) > 0 && (strMatchTopN || !containsStringMatch(expr))
+		usable := len(cols) > 0 && (strMatchTopN || !containsStringMatch(expr)) && isSafeToEvaluate(expr) &&
+			(!padsBase || ignoresTrailingSpaces(expr))
 		onVirtual, vcolIdx := false, -1
 		for id, c := range cols {
 			if id == base.UniqueID {
@@ -204,40 +274,135 @@ func virtualColumnStatsNodes(
 				g.conds = append(g.conds, expr)
 			}
 		case isPointCondition(expr, base):
-			baseMask |= 1 << uint64(i)
 			baseConds = append(baseConds, expr)
 		}
 	}
 	if len(virtualConds) == 0 {
 		return nil, false
 	}
-	sel := selectivityOverBaseColumn(ctx, coll, vcols, virtualConds)
+	// With point conditions on c, the conditions on the virtual columns are
+	// estimated given them: c's own node estimates the point conditions.
+	estimate := func(vcols []*expression.Column, conds []expression.Expression) float64 {
+		if len(baseConds) > 0 {
+			return fractionOfBasePoints(ctx, base, vcols, conds, baseConds)
+		}
+		return selectivityOverBaseColumn(ctx, coll, vcols, conds)
+	}
+	sel := estimate(vcols, virtualConds)
 	if sel < 0 {
 		coveredBases[base.UniqueID] = false
 		return nil, false
 	}
 	nodes = append(nodes, &StatsNode{Tp: ColType, ID: col.UniqueID, mask: virtualMask, numCols: 1, Selectivity: sel})
-	if len(baseConds) > 0 {
-		// Point conditions that can't be evaluated this way just leave out
-		// this node.
-		if sel := selectivityOverBaseColumn(ctx, coll, vcols, append(virtualConds, baseConds...)); sel >= 0 {
-			nodes = append(nodes, &StatsNode{Tp: ColType, ID: col.UniqueID, mask: virtualMask | baseMask, numCols: 1, Selectivity: sel})
-		}
-	}
 	// A node for the conditions on each virtual column alone, for when an
 	// index covers the conditions on some of them: GetUsableSetsByGreedy then
-	// drops the nodes above, which overlap it only partially.
+	// drops the node above, which overlaps it only partially.
 	for idx, vcol := range vcols {
 		g := groups[idx]
 		if g == nil || g.mask == virtualMask {
 			continue
 		}
-		if sel := selectivityOverBaseColumn(ctx, coll, []*expression.Column{vcol}, g.conds); sel >= 0 {
+		if sel := estimate([]*expression.Column{vcol}, g.conds); sel >= 0 {
 			nodes = append(nodes, &StatsNode{Tp: ColType, ID: vcol.UniqueID, mask: g.mask, numCols: 1, Selectivity: sel})
 		}
 	}
 	coveredBases[base.UniqueID] = true
 	return nodes, true
+}
+
+// fractionOfBasePoints returns the fraction of the values of base that satisfy
+// conds, with each of vcols substituted, among the values that satisfy the
+// point conditions baseConds (see isPointCondition). Each value counts once:
+// their frequencies are left to the estimate of baseConds. It returns -1 when
+// no value satisfies baseConds or the conditions can't be evaluated.
+func fractionOfBasePoints(
+	ctx planctx.PlanContext,
+	base *expression.Column,
+	vcols []*expression.Column,
+	conds, baseConds []expression.Expression,
+) float64 {
+	evalCtx := ctx.GetExprCtx().GetEvalCtx()
+	var points []types.Datum
+	for _, cond := range baseConds {
+		f := cond.(*expression.ScalarFunction)
+		if f.FuncName.L == ast.IsNull {
+			points = append(points, types.Datum{})
+			continue
+		}
+		for _, arg := range f.GetArgs() {
+			if c, ok := arg.(*expression.Constant); ok {
+				d, err := c.Eval(evalCtx, chunk.Row{})
+				if err != nil {
+					return -1
+				}
+				points = append(points, d)
+			}
+		}
+	}
+	all := append(slices.Clip(conds), baseConds...)
+	filter := substituteVirtualColumns(ctx, vcols, expression.ComposeCNFCondition(ctx.GetExprCtx(), all...))
+	if filter == nil {
+		return -1
+	}
+	pointFilter := expression.ComposeCNFCondition(ctx.GetExprCtx(), baseConds...)
+	warnHandler := ctx.GetSessionVars().StmtCtx.WarnHandler
+	warnCount := warnHandler.WarningCount()
+	defer warnHandler.TruncateWarnings(warnCount)
+	var matched, total int
+	for _, point := range points {
+		value, err := point.ConvertTo(evalCtx.TypeCtx(), base.RetType)
+		if err != nil {
+			return -1
+		}
+		atPoint := func(expr expression.Expression) (bool, error) {
+			constant := &expression.Constant{Value: value, RetType: base.RetType.Clone()}
+			hasFail, res := expression.ColumnSubstituteAll(ctx.GetExprCtx(), expr.Clone(), expression.NewSchema(base), []expression.Expression{constant})
+			if hasFail {
+				return false, errors.New("can't substitute the base column")
+			}
+			ok, _, err := expression.EvalBool(evalCtx, expression.CNFExprs{res}, chunk.Row{})
+			return ok, err
+		}
+		isPoint, err := atPoint(pointFilter)
+		if err != nil {
+			return -1
+		}
+		if !isPoint {
+			continue
+		}
+		total++
+		ok, err := atPoint(filter)
+		if err != nil {
+			return -1
+		}
+		if ok {
+			matched++
+		}
+	}
+	if total == 0 {
+		return -1
+	}
+	return float64(matched) / float64(total)
+}
+
+// isSafeToEvaluate reports whether evaluating expr while planning can't change
+// session state or depend on it: expr has no function that is mutable, has
+// side effects, or is not allowed in a generated column, such as
+// LAST_INSERT_ID(expr), including in the deferred expression of a constant.
+func isSafeToEvaluate(expr expression.Expression) bool {
+	if !expression.IsImmutableFunc(expr) || expression.IsMutableEffectsExpr(expr) {
+		return false
+	}
+	switch x := expr.(type) {
+	case *expression.ScalarFunction:
+		if _, ok := expression.IllegalFunctions4GeneratedColumns[x.FuncName.L]; ok {
+			return false
+		}
+		return !slices.ContainsFunc(x.GetArgs(), func(arg expression.Expression) bool { return !isSafeToEvaluate(arg) })
+	case *expression.Constant:
+		return x.DeferredExpr == nil || isSafeToEvaluate(x.DeferredExpr)
+	}
+	return true
 }
 
 // isPointCondition reports whether expr is `col = constant`, `col IN
@@ -335,7 +500,7 @@ func canEstimateFromBaseColumn(ctx planctx.PlanContext, coll *statistics.HistCol
 	}
 	// Only the base column's own statistics: the histogram bounds of an index
 	// are encoded keys, not values of the column's type.
-	isIndex, id := findAvailableStatsForCol(ctx, coll, base.UniqueID)
+	isIndex, id := findAvailableStatsForCol(ctx, coll, base.UniqueID, base.ID)
 	return id >= 0 && !isIndex
 }
 
