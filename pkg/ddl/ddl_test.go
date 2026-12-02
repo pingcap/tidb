@@ -858,6 +858,28 @@ func TestNormalizeGeneratedColumnWeekMode(t *testing.T) {
 		normalizedArgs[3].(ast.ValueExpr).GetValue().(types.BinaryLiteral)[0] = 'B'
 		require.Equal(t, byte('A'), originalArgs[3].(ast.ValueExpr).GetValue().(types.BinaryLiteral)[0])
 	})
+
+	t.Run("CastTypes", func(t *testing.T) {
+		stmt, err := parser.New().ParseOneStmt("select concat(week(d), cast('A' as char), convert('B', char), cast('C' as char character set latin1), convert('D', char character set ascii), binary 'E')", "utf8mb4", "utf8mb4_general_ci")
+		require.NoError(t, err)
+		expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+		originalArgs := expr.(*ast.FuncCallExpr).Args
+		ctx := exprstatic.NewEvalContext(exprstatic.WithDefaultWeekFormatMode("3"))
+		normalized, err := normalizeGeneratedColumnWeekMode(ctx, expr)
+		require.NoError(t, err)
+		normalizedArgs := normalized.(*ast.FuncCallExpr).Args
+		for i := 1; i < len(originalArgs); i++ {
+			original := originalArgs[i].(*ast.FuncCastExpr)
+			cloned := normalizedArgs[i].(*ast.FuncCastExpr)
+			require.Equal(t, original.Tp, cloned.Tp)
+			require.Equal(t, original.FunctionType, cloned.FunctionType)
+			require.Equal(t, original.ExplicitCharSet, cloned.ExplicitCharSet)
+			require.NotSame(t, original.Tp, cloned.Tp)
+			cloned.Tp.SetFlen(123)
+			require.NotEqual(t, 123, original.Tp.GetFlen())
+		}
+		require.Len(t, originalArgs[0].(*ast.FuncCallExpr).Args, 1)
+	})
 }
 
 func TestFieldCase(t *testing.T) {

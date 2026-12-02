@@ -71,8 +71,8 @@ func normalizeGeneratedColumnWeekMode(ctx exprctx.EvalContext, expr ast.ExprNode
 		return nil, errors.Trace(err)
 	}
 	visitor.mode = &mode
-	if !ast.Walk(normalized, visitor) || visitor.nextLiteral != len(visitor.literals) {
-		return nil, errors.New("generated expression literal count changed during WEEK normalization")
+	if !ast.Walk(normalized, visitor) || visitor.nextLiteral != len(visitor.literals) || visitor.nextCast != len(visitor.casts) {
+		return nil, errors.New("generated expression shape changed during WEEK normalization")
 	}
 	return normalized, nil
 }
@@ -83,9 +83,26 @@ type generatedColumnWeekModeVisitor struct {
 	found       bool
 	literals    []*driver.ValueExpr
 	nextLiteral int
+	casts       []*ast.FuncCastExpr
+	nextCast    int
 }
 
 func (v *generatedColumnWeekModeVisitor) Enter(n ast.Node) bool {
+	if cast, ok := n.(*ast.FuncCastExpr); ok {
+		if v.mode == nil {
+			v.casts = append(v.casts, cast)
+		} else {
+			v.nextCast++
+			if v.nextCast > len(v.casts) {
+				return true
+			}
+			// An implicit CHAR cast inherits the statement's charset and collation,
+			// which Restore omits. Keep its type independent of the caller's tree.
+			original := v.casts[v.nextCast-1]
+			cast.Tp = original.Tp.Clone()
+			cast.ExplicitCharSet = original.ExplicitCharSet
+		}
+	}
 	if literal, ok := n.(*driver.ValueExpr); ok {
 		if v.mode == nil {
 			v.literals = append(v.literals, literal)
@@ -110,7 +127,7 @@ func (v *generatedColumnWeekModeVisitor) Enter(n ast.Node) bool {
 
 func (v *generatedColumnWeekModeVisitor) Leave(n ast.Node) bool {
 	if v.mode != nil {
-		if v.nextLiteral > len(v.literals) {
+		if v.nextLiteral > len(v.literals) || v.nextCast > len(v.casts) {
 			return false
 		}
 		// Append after visiting the original arguments so the new mode is not
