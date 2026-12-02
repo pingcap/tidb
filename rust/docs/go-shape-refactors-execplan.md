@@ -946,6 +946,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-70 (2026-12-02) `TestRandomPanicConsume` failed 2 in 16 copies:
+  INL_JOIN reported "the index lookup join inner worker stopped without a
+  result" instead of the panic's error. Go's `innerWorker.run` (and
+  `indexHashJoinInnerWorker.run`) handles every task it takes from `taskCh`
+  and exits only when `taskCh` closes or `ctx.Done()`; the Rust inner
+  workers returned once `finished` was set, dropping queued tasks' result
+  senders ahead of the outer worker's error task. Both now select on the
+  task channel and the workers' context, which `Close` cancels (IndexHashJoin
+  gained Go's worker context).
 - [x] R5-69 (2026-12-02) `mock_cte_exec_panic_avoid_deadlock`
   (`TestCTEIssue49096`). Found two: a write executor's `Close` error
   (its source's included) failed the statement, where Go's

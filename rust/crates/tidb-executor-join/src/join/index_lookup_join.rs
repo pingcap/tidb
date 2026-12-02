@@ -381,6 +381,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
         // Go `e.ctx, e.cancelFunc = context.WithCancel(ctx)`.
         let (worker_ctx, worker_cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         self.worker_cancel = Some(worker_cancel);
+        let inner_ctx = worker_ctx.clone();
         let outer = OuterWorker {
             adaptive: self
                 .adaptive_limit_controller
@@ -422,6 +423,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             let inner_rx = inner_rx.clone();
             let shared = Arc::clone(&self.shared);
             let source = Arc::clone(&self.source);
+            let ctx = inner_ctx.clone();
             let finished = Arc::clone(&self.finished);
             let span = tidb_tracing::current_span();
             let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
@@ -429,7 +431,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
                 tidb_goruntime::goroutine::go(move || {
                         let _span = tidb_tracing::with_thread_span(span);
                         let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-                        inner_worker_run(&shared, &source, &finished, &inner_rx);
+                        inner_worker_run(&shared, &source, &finished, &ctx, &inner_rx);
                     })
                     .map_err(|error| ExecError::internal(format!("index lookup join inner worker: {error}")))?,
             );
@@ -548,19 +550,27 @@ impl<C: Columns> OuterWorker<C> {
     }
 }
 
-/// Go `innerWorker.run`.
+/// Go `innerWorker.run`: every task taken from `taskCh` gets its result;
+/// the worker ends when `taskCh` closes or the workers' context is done.
 fn inner_worker_run<C: Columns>(
     shared: &IndexTaskShared<C>,
     source: &IndexLookupSource,
     finished: &AtomicBool,
+    ctx: &tidb_gocontext::Context,
     task_ch: &crossbeam_channel::Receiver<InnerTask>,
 ) {
-    for (outer, charge, done) in task_ch.iter() {
-        if finished.load(Ordering::SeqCst) {
-            return;
-        }
+    let ctx_done = ctx.done();
+    loop {
+        let (outer, charge, done) = crossbeam_channel::select! {
+            recv(task_ch) -> task => match task {
+                Ok(task) => task,
+                Err(_) => return,
+            },
+            recv(ctx_done) -> _ => return,
+        };
         let result = catch_unwind(AssertUnwindSafe(|| handle_task(shared, source, outer, charge)))
             .unwrap_or_else(|panic| {
+                // Go `iw.lookup.Finished.Store(true)`.
                 finished.store(true, Ordering::SeqCst);
                 // Go `util.GetRecoverError(r)`.
                 Err(ExecError::internal(panic_message(&panic)))

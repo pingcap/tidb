@@ -86,6 +86,8 @@ pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     /// Go `curTask`.
     cur_task: Option<Receiver<HashJoinResult>>,
     finished: Arc<AtomicBool>,
+    /// Go `cancelFunc` of the workers' context.
+    worker_cancel: Option<tidb_gocontext::CancelFunc>,
     concurrency: usize,
     max_batch_size: usize,
     worker_ranges_bytes: i64,
@@ -141,6 +143,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             task_ch: None,
             cur_task: None,
             finished: Arc::new(AtomicBool::new(false)),
+            worker_cancel: None,
             concurrency: parts.concurrency,
             max_batch_size: parts.max_batch_size,
             worker_ranges_bytes: parts.worker_ranges_bytes,
@@ -197,6 +200,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         );
         let max_fetch_rows = self.support_incremental_look_up().then_some(MAX_ROWS_PER_FETCH);
         let held = if self.keep_outer_order { NUM_RES_CHK_HOLD } else { 1 };
+        // Go `workerCtx, cancelFunc := context.WithCancel(ctx)`, the inner
+        // workers' context.
+        let (worker_ctx, worker_cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        self.worker_cancel = Some(worker_cancel);
         for _ in 0..concurrency {
             self.shared
                 .memory
@@ -212,6 +220,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                 shared: Arc::clone(&self.shared),
                 source: Arc::clone(&self.source),
                 finished: Arc::clone(&self.finished),
+                ctx: worker_ctx.clone(),
                 joiner: self.joiner.clone_joiner(),
                 outer_hash: self.outer_hash.clone(),
                 inner_hash: self.inner_hash.clone(),
@@ -365,6 +374,8 @@ struct HashJoinInnerWorker<C: Columns> {
     shared: Arc<IndexTaskShared<C>>,
     source: Arc<IndexLookupSource>,
     finished: Arc<AtomicBool>,
+    /// Go `run(ctx, ...)`: the workers' context, done at `Close`.
+    ctx: tidb_gocontext::Context,
     joiner: Box<dyn Joiner>,
     outer_hash: HashKeys,
     inner_hash: HashKeys,
@@ -386,10 +397,17 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         let Ok(mut join_chk) = self.resource_rx.recv() else {
             return;
         };
-        for task in task_ch.iter() {
-            if self.finished.load(Ordering::SeqCst) {
-                return;
-            }
+        // Go: every task taken from `taskCh` is handled; the worker ends when
+        // `taskCh` closes or the context is done.
+        let ctx_done = self.ctx.done();
+        loop {
+            let task = crossbeam_channel::select! {
+                recv(ctx_done) -> _ => return,
+                recv(task_ch) -> task => match task {
+                    Ok(task) => task,
+                    Err(_) => break,
+                },
+            };
             let task_result = task.result_ch.clone();
             let outcome = catch_unwind(AssertUnwindSafe(|| self.handle_task(task, join_chk)))
                 .unwrap_or_else(|panic| {
@@ -752,6 +770,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
             source.register_stats(*plan_id, Box::new(stats.snapshot()));
         }
         self.finished.store(true, Ordering::SeqCst);
+        if let Some(cancel) = self.worker_cancel.take() {
+            cancel.cancel();
+        }
         self.result_ch = None;
         self.task_ch = None;
         self.cur_task = None;
