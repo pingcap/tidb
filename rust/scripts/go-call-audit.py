@@ -53,15 +53,24 @@ STDLIB_METHODS = {
     "WriteString", "WriteByte", "Grow", "Next", "Scan", "Stop", "Signal", "Broadcast", "Do",
     "Cancel", "Deadline", "Name", "Type", "Kind", "Elem", "Interface", "Contains", "Delete",
     "Keys", "Values", "Range", "Clone", "Copy", "Fill", "Push", "Pop", "Init", "Fix", "Remove",
+    # Prometheus collectors (metrics are not behavior a port must keep).
+    "Observe", "Inc", "Dec", "WithLabelValues", "Collect", "Describe",
 }
 # A shutdown check on the executor's finished flag: Go `<-e.finished` /
 # `e.Finished.Load()`, Rust `finished.load(...)`.
 GO_FINISHED = re.compile(
     r"(?:<-\s*[\w.]*\b[Ff]inished\b|\b[Ff]inished\s*\.\s*Load\s*\(|atomic\.Load\w*\(\s*&[\w.]*\b[Ff]inished\b)"
 )
+GO_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
+RUST_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
 RUST_FINISHED = re.compile(r"\bfinished\s*\.\s*load\s*\(")
-QUIET_PKGS = re.compile(r"/(?:logutil|metrics|tracing|trace|intest|dbterror/plannererrors)(?:/|$)")
-CLAIM = re.compile(r"^\s*///\s*(?:Go|Source|client-go)\s+`([A-Za-z_][\w.]*)")
+QUIET_PKGS = re.compile(r"/(?:logutil|metrics?|tracing|trace|traceevent|intest|dbterror/plannererrors)(?:/|$)")
+# A port's citation names the function and stops: "Go `X`.", "Go `X`:",
+# "Go `X` (...)". "Go `X`'s step", "Go `X` -> `Y`" or "Go `X` in place of"
+# name a function the Rust fn only takes part in.
+CLAIM = re.compile(
+    r"^\s*///\s*(?:Go|Source|client-go)\s+`([A-Za-z_][\w.]*)(?:\(\))?`(?=\s*$|[:.,;)]|\s+\(|\s+--|\s+and\b|\s+with\b|\s+over\b)"
+)
 RUST_FN = re.compile(
     r"^\s*(?:pub(?:\([\w:]+\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)"
 )
@@ -90,6 +99,7 @@ class Go:
         self.sizes = {}  # id -> non-blank body lines
         self.var_types = {}  # id -> {var: type}
         self.finished = {}  # id -> whether the body checks a finished flag
+        self.literals = {}  # id -> string literals (8+ chars) of the body
         self.by_home = collections.defaultdict(list)  # (file-or-pkg suffix, snake) -> [id]
 
     def parse(self, root: Path, label: str, module: str):
@@ -158,6 +168,9 @@ class Go:
                 self.finished[fid] = bool(GO_FINISHED.search("\n".join(body)))
                 self.sizes[fid] = sum(1 for l in body if l.strip())
                 self.raw_calls[fid] = calls
+                self.literals[fid] = {
+                    lit for line in body for lit in GO_STR.findall(line) if len(lit) >= 8
+                }
                 self.imports[fid] = (imports, module, label)
                 self.var_types[fid] = types
                 self.by_name[name].append(fid)
@@ -218,17 +231,64 @@ class Go:
 
 
 def strip_rust(text: str) -> str:
-    """Comments and literals blanked, newlines kept (line numbers hold)."""
+    """Comments and literals blanked, newlines kept (line numbers hold).
 
-    def blank(m):
-        return '""' + "\n" * m.group(0).count("\n")
+    One pass, so `//` or `/*` inside a string and quotes inside a comment
+    are what they are.
+    """
+    out = []
+    i, n = 0, len(text)
 
-    text = re.sub(r"/\*(?:.|\n)*?\*/", lambda m: "\n" * m.group(0).count("\n"), text)
-    text = re.sub(r"//[^\n]*", "", text)
-    text = re.sub(r'r(#*)"(?:.|\n)*?"\1', blank, text)
-    text = re.sub(r'"(?:\\.|[^"\\])*"', blank, text)
-    text = re.sub(r"'(?:\\.|[^'\\])'", "' '", text)
-    return text
+    def keep_newlines(chunk):
+        out.append("\n" * chunk.count("\n"))
+
+    while i < n:
+        c = text[i]
+        if c == "/" and text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c == "/" and text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            keep_newlines(text[i:j])
+            i = j
+            continue
+        m = re.match(r'(?:b|c)?r(#*)"', text[i:i + 300]) if c in "rbc" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")) else None
+        if m:
+            close = '"' + m.group(1)
+            j = text.find(close, i + m.end())
+            j = n if j < 0 else j + len(close)
+            out.append('""')
+            keep_newlines(text[i:j])
+            i = j
+            continue
+        if c == '"' or (c == "b" and text.startswith('b"', i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))):
+            j = i + (2 if c == "b" else 1)
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j += 1
+            out.append('""')
+            keep_newlines(text[i:j])
+            i = j
+            continue
+        if c == "'":
+            # A char literal ('x', '\n', '\u{..}', b'x'); a lifetime has no
+            # closing quote right after its name.
+            m = re.match(r"'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'", text[i:i + 16])
+            if m:
+                out.append("' '")
+                i += m.end()
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def is_test_path(path: Path) -> bool:
@@ -326,7 +386,10 @@ def rust_fns():
                     j += 1
                 words = frozenset(WORD.findall(stripped[brace:j]))
                 checks = bool(RUST_FINISHED.search(stripped[brace:j]))
-                out.append((rel, idx + 1, name, claim, words, home, checks))
+                last = stripped.count("\n", 0, j)
+                raw_body = "\n".join(lines[idx : last + 1])
+                literals = frozenset(l for l in RUST_STR.findall(raw_body) if len(l) >= 8)
+                out.append((rel, idx + 1, name, claim, words, home, checks, literals))
     return out
 
 
@@ -374,8 +437,10 @@ def main():
 
     fns = rust_fns()
     bodies = collections.defaultdict(list)  # rust fn name -> [words]
-    for _, _, name, _, words, _, _ in fns:
+    lits = collections.defaultdict(set)  # rust fn name -> literals
+    for _, _, name, _, words, _, _, literals in fns:
         bodies[name].append(words)
+        lits[name] |= literals
     hop1 = {}
 
     def one_hop(word):
@@ -393,7 +458,7 @@ def main():
     idiom_rows = []
     resolved = []
     by_convention = 0
-    for rel, line, name, claim, words, home, checks in fns:
+    for rel, line, name, claim, words, home, checks, _ in fns:
         gid = resolve_claim(claim, go) if claim else None
         if gid is None and home is not None:
             # The Go-name convention: a fn of a module whose Go home is a
@@ -441,6 +506,7 @@ def main():
         return
 
     rows = []
+    edge_classes = collections.Counter()
     for rel, line, name, claim, gid, words, names in merged:
         need = []
         for fid in sorted(go.calls.get(gid, ())):
@@ -466,9 +532,33 @@ def main():
             reach |= level2
             missing = [(n, t) for n, t in missing if not (reach & t)]
         if missing:
+            # Evidence that a counterpart exists under another name or
+            # inline: a reached fn named like the callee, the callee's
+            # string literals in reached code, or the callee's own ported
+            # callees reached directly.
+            reach_flat = {w.replace("_", "") for w in reach}
+            reach_lits = set()
+            for w in reach:
+                if w in lits and len(bodies.get(w, ())) <= 3:
+                    reach_lits |= lits[w]
+            for part in names:
+                reach_lits |= lits.get(part, set())
+            classes = []
+            for n, t in missing:
+                fid = next(f for f in go.calls[gid] if go.funcs[f][2] == n and ports.get(f, set()) - names == t)
+                if snake(n).replace("_", "") in reach_flat:
+                    classes.append("named")
+                elif go.literals.get(fid, set()) & reach_lits:
+                    classes.append("inlined")
+                elif any(reach & (ports[c] - names) for c in go.calls.get(fid, ()) if c in ports):
+                    classes.append("sub-steps")
+                else:
+                    classes.append("unexplained")
             row = f"- {rel}:{line} `{name}` (Go `{claim}`) misses: " + "; ".join(
-                f"{n} -> {'/'.join(sorted(t))}" for n, t in missing
+                f"{n} -> {'/'.join(sorted(t))} [{c}]" for (n, t), c in zip(missing, classes)
             )
+            for c in classes:
+                edge_classes[c] += 1
             if grep is None or grep in row:
                 rows.append(row)
 
@@ -486,6 +576,9 @@ def main():
                 print(f"go-call-audit: {k} grew {a} -> {b}")
             sys.exit(1)
         print(f"go-call-audit: {counts}, none above baseline")
+        return
+    if "--classes" in args:
+        print(f"{count} ports, missing edges by evidence: {dict(edge_classes)}")
         return
     if "--idiom" in args:
         print(f"## Ports that check `finished` where Go's function does not ({len(idiom_rows)})\n")

@@ -953,10 +953,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   or, uncited, by the Go-name convention (module's Go file/package +
   snake_cased name). Proven on ngaut/tidb#87: the tree before 4657c146f43
   reports `getTimestampWithRetry`'s port missing `Backoffer.Backoff`; the
-  tree after does not. Baseline 2625 of 14727 resolved ports (ratchet);
-  sampled rows are about half real candidates (`RunInNewTxn` without
-  `BackOff`, `VecEvalBool` without `IsEQCondFromIn`, ...), the rest Rust
-  restructuring.
+  tree after does not. Measured precision (2026-12-03, two random samples
+  of 20 "unexplained" edges verified by hand against Go and Rust): 1/20
+  and 3/20 true. False positives are counterparts the audit cannot see:
+  a renamed accessor or constructor (`get_datum` for `DatumWithBuffer`,
+  `FieldType::new` for `NewFieldType`), input passed in resolved instead
+  of looked up (`GetLatest`, `findColumnByName`), work moved to another
+  layer or hook, and docs citing a Go function the fn only takes part in.
+  Fixed from the samples: a one-pass Rust tokenizer (`//` inside strings
+  had blanked whole bodies), citations must name the function and stop
+  ("Go `X`'s ..." is not a port), metric calls skipped. Baseline 1679.
+  The count is a ratchet, not a worklist; true finds so far:
+  rebindDroppedResourceGroup's `SetTxnResourceGroup`, getAutoIncrementID's
+  `TableIsCached`, and two documented narrowings (TableFromMeta,
+  aggDefaultValueMap).
 - [x] T-recover (2026-12-03) `tidb_goruntime::recovered::sprint` is Go's
   `fmt.Sprint(recover())`; nine local copies with invented fallbacks gone;
   index join workers use `get_recover_error` (Go `util.GetRecoverError`).
