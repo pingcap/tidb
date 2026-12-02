@@ -16,6 +16,7 @@ package handler
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net"
@@ -40,8 +41,43 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
+	"github.com/soheilhy/cmux"
 	"go.uber.org/zap"
 )
+
+type tlsConnCtxKey struct{}
+
+// StatusConnContext is used as http.Server.ConnContext of the status server.
+// The status listener is wrapped by cmux, so net/http cannot see the underlying
+// *tls.Conn and req.TLS is always nil. Keep the TLS connection in the request
+// context so that handlers can still get the verified client certificate.
+func StatusConnContext(ctx context.Context, c net.Conn) context.Context {
+	if mc, ok := c.(*cmux.MuxConn); ok {
+		c = mc.Conn
+	}
+	if tc, ok := c.(*tls.Conn); ok {
+		return context.WithValue(ctx, tlsConnCtxKey{}, tc)
+	}
+	return ctx
+}
+
+// requestTLSState returns the TLS connection state of the request, falling back
+// to the TLS connection recorded by StatusConnContext.
+func requestTLSState(req *http.Request) *tls.ConnectionState {
+	if req == nil {
+		return nil
+	}
+	if req.TLS != nil {
+		return req.TLS
+	}
+	if tc, ok := req.Context().Value(tlsConnCtxKey{}).(*tls.Conn); ok {
+		state := tc.ConnectionState()
+		if state.HandshakeComplete {
+			return &state
+		}
+	}
+	return nil
+}
 
 const (
 	internalUserParam     = "username"
@@ -648,7 +684,7 @@ func auditUserFromRequest(req *http.Request) (*auth.UserIdentity, *variable.Conn
 	host, port := splitHostPort(req.RemoteAddr)
 	user := clientCertCommonName(req)
 	connType := variable.ConnTypeSocket
-	if req.TLS != nil {
+	if requestTLSState(req) != nil {
 		connType = variable.ConnTypeTLS
 	}
 	connInfo := &variable.ConnectionInfo{
@@ -668,10 +704,11 @@ func auditUserFromRequest(req *http.Request) (*auth.UserIdentity, *variable.Conn
 }
 
 func clientCertCommonName(req *http.Request) string {
-	if req == nil || req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
+	state := requestTLSState(req)
+	if state == nil || len(state.PeerCertificates) == 0 {
 		return ""
 	}
-	return req.TLS.PeerCertificates[0].Subject.CommonName
+	return state.PeerCertificates[0].Subject.CommonName
 }
 
 func splitHostPort(addr string) (host string, port string) {

@@ -37,6 +37,8 @@ type statusAPIAuditRecord struct {
 	sessionAlias string
 	sql          string
 	err          string
+	user         string
+	connType     string
 }
 
 type statusAPIAuditRecorder struct {
@@ -52,6 +54,12 @@ func (r *statusAPIAuditRecorder) onStmtEvent(tp extension.StmtEventTp, info exte
 		tp:           tp,
 		sessionAlias: info.SessionAlias(),
 		sql:          info.OriginalText(),
+	}
+	if u := info.User(); u != nil {
+		rec.user = u.Username
+	}
+	if ci := info.ConnectionInfo(); ci != nil {
+		rec.connType = ci.ConnectionType
 	}
 	if err := info.GetError(); err != nil {
 		rec.err = err.Error()

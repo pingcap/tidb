@@ -671,6 +671,12 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		require.NotContains(t, records[1].sql, "KXMF*ivNaLWd*oNhKC+REY2+")
 		require.Contains(t, records[2].sql, "GRANT")
 		require.Contains(t, records[3].sql, "DROP USER")
+		for _, rec := range records {
+			// The status listener is wrapped by cmux; the audit record must still carry
+			// the verified client certificate identity.
+			require.Equal(t, "tidb-client", rec.user)
+			require.Equal(t, "SSL/TLS", rec.connType)
+		}
 	})
 
 	t.Run("invalid create audit does not use synthetic user", func(t *testing.T) {
