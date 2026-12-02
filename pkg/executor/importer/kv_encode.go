@@ -72,7 +72,7 @@ func NewKVEncoder(config *encode.EncodingConfig, ctrl *LoadDataController) (KVEn
 
 // NewTableKVEncoder creates a general table encoder using the controller's input mappings.
 func NewTableKVEncoder(config *encode.EncodingConfig, ctrl *LoadDataController) (*TableKVEncoder, error) {
-	return newTableKVEncoder(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
+	return newTableKVEncoderInner(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
 }
 
 // NewTableKVEncoderForDupResolve creates a new TableKVEncoder for duplicate resolution.
@@ -81,10 +81,10 @@ func NewTableKVEncoderForDupResolve(
 	ctrl *LoadDataController,
 ) (*TableKVEncoder, error) {
 	mappings, _ := tableVisCols2FieldMappings(ctrl.Table)
-	return newTableKVEncoder(config, ctrl, mappings, ctrl.Table.VisibleCols())
+	return newTableKVEncoderInner(config, ctrl, mappings, ctrl.Table.VisibleCols())
 }
 
-func newTableKVEncoder(
+func newTableKVEncoderInner(
 	config *encode.EncodingConfig,
 	exprCreator simpleColAssignExprCreator,
 	fieldMappings []*FieldMapping,
