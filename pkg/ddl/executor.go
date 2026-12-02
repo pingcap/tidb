@@ -6791,6 +6791,11 @@ func (e *executor) LockTables(ctx sessionctx.Context, stmt *ast.LockTablesStmt) 
 	if err == nil {
 		ctx.ReleaseTableLocks(unlockTables)
 		ctx.AddTableLock(lockTables)
+	} else if infoschema.ErrSchemaInReadOnlyMode.Equal(err) {
+		// The owner rejects read-only schemas before changing any persisted locks.
+		// Remove provisional locks and restore the previous session lock types.
+		ctx.ReleaseTableLocks(lockTables)
+		ctx.AddTableLock(unlockTables)
 	}
 	return errors.Trace(err)
 }
