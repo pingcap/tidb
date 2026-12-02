@@ -16,6 +16,7 @@ package util
 
 import (
 	"bufio"
+	"crypto/tls"
 	"io"
 	"net"
 	"os"
@@ -82,7 +83,7 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 		n = copy(b, loop.pending[loop.pendingOffset:])
 		loop.pendingOffset += n
 		if loop.pendingOffset == len(loop.pending) {
-			loop.reusableChunks <- loop.pending[:cap(loop.pending)]
+			loop.reusableChunks <- loop.pending
 			loop.pending = nil
 			loop.pendingOffset = 0
 		}
@@ -113,7 +114,7 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 			loop.pending = chunk
 			loop.pendingOffset = n
 		} else {
-			loop.reusableChunks <- chunk[:cap(chunk)]
+			loop.reusableChunks <- chunk
 		}
 		return n, nil
 	case <-timeout:
@@ -146,6 +147,12 @@ func (conn *BufferedReadConn) StartReadLoop() {
 	conn.readLoop.Store(loop)
 	conn.readLoopWG.Run(func() {
 		defer close(loop.chunks)
+		maxChunkSize := 4 * DefaultReaderSize
+		if _, isTLS := conn.Conn.(*tls.Conn); isTLS {
+			// TLS reads expose at most one 16 KiB record, so larger buffers
+			// cannot reduce their read calls.
+			maxChunkSize = DefaultReaderSize
+		}
 		allocatedChunks := 0
 		for {
 			var buf []byte
@@ -153,14 +160,7 @@ func (conn *BufferedReadConn) StartReadLoop() {
 			case buf = <-loop.reusableChunks:
 			default:
 				if allocatedChunks < cap(loop.reusableChunks) {
-					// Wait for data before allocating a chunk so idle
-					// connections keep only the bufio.Reader buffer.
-					if _, err := conn.rb.Peek(1); err != nil {
-						loop.err = err
-						loop.alive.Store(false)
-						return
-					}
-					buf = make([]byte, DefaultReaderSize)
+					// Count logical slots, including buffers released while idle.
 					allocatedChunks++
 				} else {
 					select {
@@ -169,6 +169,22 @@ func (conn *BufferedReadConn) StartReadLoop() {
 						return
 					}
 				}
+			}
+			if buf == nil {
+				// New or released slots wait for data before allocating, so
+				// idle connections do not immediately refill spare buffers.
+				if _, err := conn.rb.Peek(1); err != nil {
+					loop.err = err
+					loop.alive.Store(false)
+					return
+				}
+				buf = make([]byte, DefaultReaderSize)
+			} else if len(buf) == cap(buf) && cap(buf) < maxChunkSize {
+				// Recycled slices retain their last read length. Grow only full
+				// chunks, keeping short commands small and the four-chunk bound.
+				buf = make([]byte, maxChunkSize)
+			} else {
+				buf = buf[:cap(buf)]
 			}
 			n, err := conn.rb.Read(buf)
 			if err != nil {
@@ -182,13 +198,33 @@ func (conn *BufferedReadConn) StartReadLoop() {
 					return
 				}
 			} else {
-				loop.reusableChunks <- buf
+				loop.reusableChunks <- buf[:0]
 			}
 			if err != nil {
 				return
 			}
 		}
 	})
+}
+
+// ReleaseReadBuffers releases unused read-ahead buffers after a bulk transfer.
+// The packet handler must call it only when no Read is pending. Queued and
+// partially consumed data remain intact, as does any buffer in a network read.
+func (conn *BufferedReadConn) ReleaseReadBuffers() {
+	loop := conn.readLoop.Load()
+	if loop == nil {
+		return
+	}
+	// Preserve each logical slot so the reader can allocate its replacement.
+	// Bound the scan because nil slots are returned to the same channel.
+	for range len(loop.reusableChunks) {
+		select {
+		case <-loop.reusableChunks:
+			loop.reusableChunks <- nil
+		default:
+			return
+		}
+	}
 }
 
 // SetReadDeadline applies to the packet handler after StartReadLoop. The packet

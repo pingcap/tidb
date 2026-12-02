@@ -2415,6 +2415,9 @@ func (cc *clientConn) postprocessLoadDataLocal() {
 			return
 		}
 		builder.Wg.Wait()
+		if cc.bufReadConn != nil {
+			cc.bufReadConn.ReleaseReadBuffers()
+		}
 		cc.ctx.ClearValue(executor.LoadDataReaderBuilderKey)
 	}
 }
