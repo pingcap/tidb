@@ -1877,6 +1877,16 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustGetErrCode("update parent_4 set id = 44 where id = 4", errno.ErrProtectedTableMode)
 	tk.MustGetErrCode("insert into parent_4 values (4, 'parent_44') on duplicate key update id =44", errno.ErrProtectedTableMode)
 
+	// 3. Parent in Import mode rejects child INSERT / UPDATE that checks the parent FK.
+	parent1Info := getTableInfo(t, domain, "test", "parent_1")
+	childCascadeInfo := getTableInfo(t, domain, "test", "child_delete_cascade")
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeNormal)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
+	tk.MustGetErrCode("insert into child_delete_cascade values(999, 1)", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("update child_delete_cascade set parent_id = 1 where id = 111", errno.ErrProtectedTableMode)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeImport)
+
 	// set table mode to normal, expect all operations are allowed
 	for _, tbl := range childTables {
 		tblInfo := getTableInfo(t, domain, "test", tbl)

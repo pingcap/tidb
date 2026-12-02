@@ -98,9 +98,56 @@ func TestTableModeBasic(t *testing.T) {
 	tk.MustExec("show index from t1_restore_import")
 	tk.MustExec("describe t1_restore_import")
 	tk.MustExec("create table t1_restore_import_2 like t1_restore_import")
+	likedTblInfo := getClonedTableInfoFromDomain(t, "test", "t1_restore_import_2", domain)
+	testutil.CheckTableMode(t, store, dbInfo, likedTblInfo, model.TableModeNormal)
+	tk.MustExec("insert into t1_restore_import_2 values(1, 1, 1)")
+	tk.MustQuery("select * from t1_restore_import_2").Check(testkit.Rows("1 1 1"))
+	tk.MustExec("drop table t1_restore_import_2")
+
 	tk.MustExec("create view t1_restore_import_view as select * from t1_restore_import")
-	tk.MustExec("create table foreign_key_child(id int, pid INT, INDEX idx_pid (pid),FOREIGN KEY (pid) REFERENCES t1_restore_import(c1) ON DELETE CASCADE)")
+	tk.MustExec("create view t1_restore_import_nested_view as select * from t1_restore_import_view")
+	tk.MustExec("show create view t1_restore_import_view")
+	tk.MustExec("show columns from t1_restore_import_view")
+	tk.MustExec("describe t1_restore_import_view")
+	tk.MustGetErrCode("select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("select * from t1_restore_import_nested_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("explain select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("desc select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("insert into t2 select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustExec("prepare stmt_view from 'select * from t1_restore_import_view where c1 = ?'")
+	tk.MustExec("set @v = 1")
+	tk.MustGetErrCode("execute stmt_view using @v", errno.ErrProtectedTableMode)
+	tk.MustExec("deallocate prepare stmt_view")
+
+	tk.MustExec("create table foreign_key_child(id int primary key, pid INT, INDEX idx_pid (pid),FOREIGN KEY (pid) REFERENCES t1_restore_import(c1) ON DELETE CASCADE)")
+	tk.MustGetErrCode("insert into foreign_key_child values(1, 1)", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("update foreign_key_child set pid = 2 where id = 1", errno.ErrProtectedTableMode)
 	tk.MustExec("drop table foreign_key_child")
+
+	// Verify fast-plan PointGet and BatchPointGet on PK/UK tables in ModeImport/ModeRestore.
+	tk.MustExec("create table t_pk_src(id int primary key, u int unique, v int)")
+	pkTblInfo := getClonedTableInfoFromDomain(t, "test", "t_pk_src", domain)
+	pkTblInfo.Name = ast.NewCIStr("t_pk_protected")
+	pkTblInfo.Mode = model.TableModeImport
+	require.NoError(t, de.CreateTableWithInfo(tk.Session(), ast.NewCIStr("test"), pkTblInfo, nil, ddl.WithOnExist(ddl.OnExistIgnore)))
+	tk.MustExec("create table t_pk_like like t_pk_protected")
+	likedPKInfo := getClonedTableInfoFromDomain(t, "test", "t_pk_like", domain)
+	testutil.CheckTableMode(t, store, dbInfo, likedPKInfo, model.TableModeNormal)
+	tk.MustExec("insert into t_pk_like values(1, 10, 100)")
+	tk.MustQuery("select * from t_pk_like where id = 1").Check(testkit.Rows("1 10 100"))
+	tk.MustExec("drop table t_pk_like")
+	for _, stmt := range []string{
+		"select * from t_pk_protected where id = 1",
+		"select * from t_pk_protected where id in (1, 2)",
+		"select * from t_pk_protected where u = 10",
+		"explain select * from t_pk_protected where id = 1",
+		"update t_pk_protected set v = 200 where id = 1",
+		"update t_pk_protected set v = 200 where id in (1, 2)",
+		"delete from t_pk_protected where id = 1",
+		"delete from t_pk_protected where id in (1, 2)",
+	} {
+		tk.MustGetErrCode(stmt, errno.ErrProtectedTableMode)
+	}
 	// special case allow admin checksum table for import into
 	tk.MustExec("admin checksum table t1_restore_import;")
 

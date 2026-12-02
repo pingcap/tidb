@@ -463,6 +463,9 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	if err != nil {
 		return nil, nil
 	}
+	if err := dbutil.CheckTableModeIsNormal(referTable.Meta().Name, referTable.Meta().Mode); err != nil {
+		return nil, err
+	}
 	fkCheck, err := buildFKCheck(ctx, referTable, fk.RefCols, failedErr)
 	if err != nil {
 		return nil, err
