@@ -173,9 +173,9 @@ func (h *KeyspaceActiveJobsHandler) countKeyspace(ctx context.Context, targetKS 
 	if err != nil {
 		return keyspaceJobCounts{}, err
 	}
-	// Leave idle runtimes for reuse and eviction so teardown does not delay the
-	// response or keep admission closed to other active-job requests.
-	defer runtime.Release(false)
+	// Retire an idle runtime immediately, but let teardown finish independently
+	// of the response and admission of other active-job requests.
+	defer runtime.ReleaseAndCloseAsync()
 	if err := ctx.Err(); err != nil {
 		return keyspaceJobCounts{}, err
 	}

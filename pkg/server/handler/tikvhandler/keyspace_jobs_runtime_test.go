@@ -90,8 +90,13 @@ func TestKeyspaceActiveJobsDXFRuntime(t *testing.T) {
 		},
 	)
 	// testkit owns the stores shared by the source domains and cross-keyspace runtimes.
+	storeCloseStarted := make(chan struct{}, 1)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/crossks/skipCloseStore", func(closeStore *bool) {
 		*closeStore = false
+		select {
+		case storeCloseStarted <- struct{}{}:
+		default:
+		}
 	})
 	targetStore, _ := testkit.CreateMockStoreAndDomainForKS(t, targetKS)
 	stores[targetKS] = targetStore
@@ -188,19 +193,22 @@ func TestKeyspaceActiveJobsDXFRuntime(t *testing.T) {
 			"polling must not close a runtime held by DXF")
 	})
 
-	t.Run("polling retains the idle runtime released by DXF", func(t *testing.T) {
-		taskRuntime, release, err := dxfutil.AcquireTaskRuntime(taskMgr, targetKS, "DXF/test/before-poll")
+	t.Run("polling closes the idle runtime released by DXF", func(t *testing.T) {
+		_, release, err := dxfutil.AcquireTaskRuntime(taskMgr, targetKS, "DXF/test/before-poll")
 		require.NoError(t, err)
 		t.Cleanup(release)
 		release()
 		w := post(newHandler(), targetKS)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.JSONEq(t, `{"keyspaces":[{"keyspace":"dxf-new","ddl_jobs":0,"import_jobs":0}]}`, w.Body.String())
-		require.Contains(t, sysDom.GetCrossKSMgr().GetAllKeyspace(), targetKS,
-			"polling must leave the idle runtime for reuse and idle eviction")
-		nextRuntime, nextRelease, err := dxfutil.AcquireTaskRuntime(taskMgr, targetKS, "DXF/test/after-poll")
-		require.NoError(t, err)
-		t.Cleanup(nextRelease)
-		require.Same(t, taskRuntime.SysSessionPool(), nextRuntime.SysSessionPool())
+		select {
+		case <-storeCloseStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("polling retained the idle runtime instead of starting teardown")
+		}
+		// Join the already-started cleanup before checking final state. Runtime
+		// visibility alone does not imply storage cleanup has finished.
+		sysDom.GetCrossKSMgr().Close()
+		require.NotContains(t, sysDom.GetCrossKSMgr().GetAllKeyspace(), targetKS)
 	})
 }

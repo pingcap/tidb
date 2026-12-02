@@ -1435,10 +1435,10 @@ one two-minute timeout across the batch, subject to any earlier request deadline
 Individual runtime and session initialization operations can take longer.
 The handler returns the borrowed session to the pool on success and discards it
 if a query fails, including during result-set cleanup. It then releases its
-runtime handle without waiting for runtime teardown. Idle runtimes remain
-available for reuse by subsequent polls or DXF and follow the normal idle
-eviction policy after their last holder releases them. Polling many distinct
-keyspaces retains their runtime resources during that idle window; repeated
-polls refresh it. Cold checks and DXF startup for the same keyspace still
-serialize store opening and teardown; different keyspace names can proceed
-independently.
+runtime holder immediately. If that was the last holder, the runtime is marked
+for closure immediately and its resources are cleaned up asynchronously,
+without waiting for idle eviction. The response and admission of other polls
+do not wait for that cleanup. A runtime still held by DXF remains available to
+that task and follows its holder's release policy. Cold checks and DXF startup
+for the same keyspace still wait for any in-progress teardown before reopening
+the store; different keyspace names can proceed independently.

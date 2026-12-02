@@ -104,8 +104,7 @@ func (e *runtimeEntry) startClosing() {
 //
 // Runtime state transitions are serialized by mu. Initialization, worker
 // startup, teardown and waits happen outside mu. TiKV store opens and closes
-// share a driver mutex, so cold acquisitions can still wait on work for another
-// keyspace.
+// share a lifecycle lock for each keyspace name.
 type Manager struct {
 	// the store of current instance
 	store kv.Storage
@@ -599,7 +598,7 @@ func (m *Manager) releaseEntry(h *runtimeHandle, closeIfIdle bool) (*runtimeEntr
 	return entry, holderCount, shouldClose
 }
 
-func (m *Manager) release(h *runtimeHandle, closeIfIdle bool) {
+func (m *Manager) release(h *runtimeHandle, closeIfIdle, asyncClose bool) {
 	entry, holderCount, shouldClose := m.releaseEntry(h, closeIfIdle)
 	if entry == nil {
 		return
@@ -609,7 +608,13 @@ func (m *Manager) release(h *runtimeHandle, closeIfIdle bool) {
 		zap.String("holderID", h.holderID),
 		zap.Int("activeHolderCount", holderCount))
 	if shouldClose {
-		m.closeEntry(h.targetKS, entry)
+		if asyncClose {
+			// releaseEntry has already claimed teardown. Its placeholder keeps
+			// new acquisitions and manager shutdown waiting until cleanup ends.
+			go m.closeEntry(h.targetKS, entry)
+		} else {
+			m.closeEntry(h.targetKS, entry)
+		}
 	}
 }
 
@@ -758,7 +763,13 @@ func (h *runtimeHandle) AlterTableMode(ctx context.Context, target model.AlterTa
 
 func (h *runtimeHandle) Release(closeIfIdle bool) {
 	h.releaseOnce.Do(func() {
-		h.manager.release(h, closeIfIdle)
+		h.manager.release(h, closeIfIdle, false)
+	})
+}
+
+func (h *runtimeHandle) ReleaseAndCloseAsync() {
+	h.releaseOnce.Do(func() {
+		h.manager.release(h, true, true)
 	})
 }
 
