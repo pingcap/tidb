@@ -279,6 +279,8 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 		return ver, nil
 
 	case model.StateWriteReorganization:
+		// Start the build after the refresh-info prewrite commits, ensuring prewrite commit TS < build read TS.
+		// See calcMaterializedViewLogSafePurgeTSO in pkg/executor/mlog_purge.go.
 		if w.getReorgCtx(job.ID) == nil && w.usesMViewDistTask() && args.ImportJobID == 0 {
 			jobCtx.mustRollbackTxnOnError = true
 			importJobID, err := importer.CreateJob(jobCtx.stepCtx, w.sess.GetSQLExecutor(),
