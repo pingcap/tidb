@@ -11,6 +11,7 @@ description = "TiDB pkg/planner/core/rule (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }

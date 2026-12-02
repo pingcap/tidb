@@ -946,6 +946,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-61 (2026-12-02) `PruneIndexesByWhereAndOrder`'s `InjectCheckForIndexPrune`;
+  `TestIndexPruneWithSharedClusteredPrefix` (its first five queries, classic planner).
 - [x] R5-60 (2026-12-02) cached table `mockRenewLeaseABA1` / `mockRenewLeaseABA2`
   (`TestMockRenewLeaseABA2`); `TestRenewLeaseABAFailPoint`.
 - [x] R5-59 (2026-12-02) `json_schema_valid`'s `jsonSchemaValidDisableCacheRefresh`;

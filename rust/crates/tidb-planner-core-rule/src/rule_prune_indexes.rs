@@ -354,6 +354,8 @@ pub fn prune_indexes_by_where_and_order(
     let maximum = (threshold.max(0) as usize).max(DEFAULT_MAX_INDEXES);
     result.extend(select_indexes(preferred, maximum, only_prune_zero_score));
 
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune", &mut result);
+
     // Go's two safety checks retain the original list when pruning would
     // leave nothing, or only table/MV paths because no regular index scored.
     if result.is_empty()
