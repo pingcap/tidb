@@ -206,13 +206,20 @@ func (w *worker) stopMViewDistTask(ctx context.Context, job *model.Job) error {
 	for {
 		done, err := cancelDistTask(ctx, key)
 		if goerrors.Is(err, storage.ErrTaskNotFound) {
-			sctx, err := w.sessPool.Get()
-			if err != nil {
-				return err
+			sctx, getErr := w.sessPool.Get()
+			if getErr != nil {
+				return getErr
 			}
 			err = importer.CancelJob(ctx, sctx.GetSQLExecutor(), args.ImportJobID)
 			w.sessPool.Put(sctx)
-			return errors.Trace(err)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			// A submission may have committed while the import job was being cancelled.
+			done, err = cancelDistTask(ctx, key)
+			if goerrors.Is(err, storage.ErrTaskNotFound) {
+				return nil
+			}
 		}
 		if err != nil {
 			return err

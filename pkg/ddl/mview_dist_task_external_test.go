@@ -202,6 +202,34 @@ func TestMViewBuildCancelPausedTask(t *testing.T) {
 			}
 		})
 	}
+	t.Run("late submission", func(t *testing.T) {
+		var f *mviewTaskTest
+		var taskID int64
+		var submitted atomic.Bool
+		hook := func(ctx context.Context, sql string, args []any, exec sqlexec.SQLExecutor) (sqlexec.RecordSet, error) {
+			if strings.Contains(strings.ToLower(sql), "update mysql.tidb_import_jobs") && submitted.CompareAndSwap(false, true) {
+				var err error
+				taskID, err = f.mgr.CreateTask(ctx, taskkey.ForJob(f.importJobID), proto.ImportInto, f.store.GetKeyspace(), 1, "", 1, proto.ExtraParams{}, f.meta)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return exec.ExecuteInternal(ctx, sql, args...)
+		}
+		f = newMViewTaskTest(t, hook)
+		worker := ddl.NewMViewBuildWorkerForTest(f.ctx, f.store, f.pool)
+		ctx, cancel := context.WithTimeout(f.ctx, 3*time.Second)
+		defer cancel()
+		err := worker.StopMViewBuildForTest(ctx, f.job)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		task, err := f.mgr.GetTaskByID(f.ctx, taskID)
+		require.NoError(t, err)
+		require.Equal(t, proto.TaskStateCancelling, task.State)
+		_, err = f.mgr.ExecuteSQLWithNewSession(f.ctx, "update mysql.tidb_global_task set state = %? where id = %?", proto.TaskStateReverted, taskID)
+		require.NoError(t, err)
+		require.NoError(t, worker.StopMViewBuildForTest(f.ctx, f.job))
+	})
+
 }
 
 func TestMViewBuildReconnectRetry(t *testing.T) {
