@@ -802,6 +802,96 @@ timezone.*
 
      `can_disable` is true only when `table_count` is 0. `tidb_columnar_storage_enabled` is always present as `ON` or `OFF` on HTTP 200; if the sysvar cannot be read, the API returns HTTP 5xx instead of omitting the field. `columnar_store_type` is this TiDB's `cse.columnar-store-type` (`tiflash`, `columnar`, or `both`). `reloaded` reports whether this request synced schema first. If schema reload fails, the API also returns HTTP 5xx instead of an empty success body. Old kernels do not serve this endpoint.
 
+## Internal user admin APIs (mTLS only)
+
+These APIs manage database accounts through the status port. They are always
+registered, but every request is rejected with HTTP 403 unless both
+`security.cluster-ssl-ca` and `security.cluster-verify-cn` are configured. With
+that configuration, the status port only accepts connections that present a
+client certificate signed by the cluster CA whose Common Name is listed in
+`cluster-verify-cn`.
+
+All APIs operate only on the account `'<username>'@'%'`; accounts of the same
+user name with other hosts are not touched. Each request, including rejected
+ones, emits an audit event to the registered extension statement-event
+listeners, with session alias `status-api`, the client certificate Common Name
+as the user, and the SQL text with the password replaced by `******`.
+
+Errors are returned as plain text with the HTTP status code listed below. Other
+methods return HTTP 405.
+
+1. Create a user
+
+    `POST /internal/v1/users` with body `{"username": "...", "password": "..."}`.
+    Returns HTTP 201, HTTP 400 if `username` or `password` is missing or the
+    password does not satisfy the password validation policy, or HTTP 409 if the
+    user already exists.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X POST "https://{TiDBIP}:10080/internal/v1/users" \
+      -H 'Content-Type: application/json' \
+      -d '{"username":"tmp_user","password":"Passw0rd!"}'
+    ```
+    ```json
+    {
+     "status": "success",
+     "username": "tmp_user",
+     "created_at": "2026-12-02T20:00:00Z"
+    }
+    ```
+
+1. Reset the password of a user
+
+    `POST /internal/v1/users/{username}/reset-password` with body
+    `{"new_password": "..."}`. The password is set to `new_password`. Returns
+    HTTP 200, HTTP 400 if `new_password` is missing, or HTTP 404 if the user does
+    not exist.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X POST "https://{TiDBIP}:10080/internal/v1/users/tmp_user/reset-password" \
+      -H 'Content-Type: application/json' \
+      -d '{"new_password":"N3w-Passw0rd!"}'
+    ```
+    ```json
+    {
+     "status": "success",
+     "message": "Password reset done."
+    }
+    ```
+
+1. Grant roles to a user
+
+    `POST /internal/v1/users/{username}/roles` with body `{"roles": [...]}` or
+    `{"role": "..."}`. A role is `name` (host `%`) or `name@host`. Returns HTTP
+    200, HTTP 400 if no valid role is given, or HTTP 404 if the user does not
+    exist.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X POST "https://{TiDBIP}:10080/internal/v1/users/tmp_user/roles" \
+      -H 'Content-Type: application/json' \
+      -d '{"roles":["diagnoser_role"]}'
+    ```
+    ```json
+    {
+     "status": "success",
+     "message": "Roles granted to user."
+    }
+    ```
+
+1. Delete a user
+
+    `DELETE /internal/v1/users/{username}`. Returns HTTP 204, also when the user
+    does not exist. Returns HTTP 409 if the user is the last account that is not
+    locked, or if another delete request holds the delete lock.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X DELETE "https://{TiDBIP}:10080/internal/v1/users/tmp_user"
+    ```
+
 ## Standby activation
 
 `POST /tidb-pool/activate` activates a TiDB process running in standby mode. Send the request to its status port. The response waits until the server is ready to accept connections.
