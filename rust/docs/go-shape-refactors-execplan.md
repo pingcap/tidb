@@ -946,11 +946,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
-- [ ] R5-52 (2026-12-02, gating) `SyncNormalRunning`'s `mockResumeAllJobsFailed`.
+- [x] R5-53 (2026-12-02) `GetStoreServerInfo`'s `mockStoreTombstone`.
+- [x] R5-52 (2026-12-02) `SyncNormalRunning`'s `mockResumeAllJobsFailed`.
   Deferred (no Rust call point): `assertTxnManagerForUpdateTSEqual` (the
   deferred snapshot fetches the for-update ts; providers' `get_stmt_for_update_ts`
   has no caller), `afterFoundRowsLocked` (no `sc.mu` around found rows),
-  `checkOptimizeCountOne` (counts by the optimized node's original text).
+  `checkOptimizeCountOne` (counts by the optimized node's original text),
+  `TxnResourceGroupChecker` (an RPC interceptor the transport does not expose).
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
   2026-12-01: the census and the lock audit already gate;
