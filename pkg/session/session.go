@@ -150,7 +150,6 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/trace"
-	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
 	gouberatomic "go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -1079,12 +1078,7 @@ func (s *session) setLastTxnInfoBeforeTxnEnd() {
 		return
 	}
 
-	lastTxnInfo, err := json.Marshal(transaction.TxnInfo{
-		TxnScope: txnCtx.TxnScope,
-		StartTS:  txnCtx.StartTS,
-	})
-	terror.Log(err)
-	s.GetSessionVars().LastTxnInfo = string(lastTxnInfo)
+	s.GetSessionVars().SetLastTxnInfoBeforeTxnEnd(txnCtx.TxnScope, txnCtx.StartTS)
 }
 
 func (s *session) GetClient() kv.Client {
