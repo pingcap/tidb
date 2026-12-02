@@ -408,6 +408,16 @@ func (updt *Update) buildTbl2UpdateColumns() map[int64]map[string]struct{} {
 	return tblID2UpdateColumns
 }
 
+// TryLockMDLAndUpdateSchemaIfNecessary refreshes unnamed table metadata and
+// registers MDL dependencies for foreign-key checks/cascades; wired by core.
+var TryLockMDLAndUpdateSchemaIfNecessary func(
+	ctx context.Context,
+	sctx base.PlanContext,
+	dbName ast.CIStr,
+	tbl table.Table,
+	is infoschema.InfoSchema,
+) (table.Table, error)
+
 func buildOnDeleteOrUpdateFKTrigger(ctx base.PlanContext, is infoschema.InfoSchema, referredFK *model.ReferredFKInfo, tp FKCascadeType) (*FKCheck, *FKCascade, error) {
 	childTable, err := is.TableByName(context.Background(), referredFK.ChildSchema, referredFK.ChildTable)
 	if err != nil {
@@ -417,8 +427,16 @@ func buildOnDeleteOrUpdateFKTrigger(ctx base.PlanContext, is infoschema.InfoSche
 	if fk == nil || fk.Version < 1 {
 		return nil, nil, nil
 	}
-	if err := checkFKTableModeIsNormal(ctx, referredFK.ChildSchema, childTable.Meta()); err != nil {
+	childTable, err = PinAndCheckFKTable(context.Background(), ctx, referredFK.ChildSchema, childTable, is)
+	if err != nil {
+		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+			return nil, nil, nil
+		}
 		return nil, nil, err
+	}
+	fk = model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
+	if fk == nil || fk.Version < 1 {
+		return nil, nil, nil
 	}
 	var fkReferOption ast.ReferOptionType
 	if fk.State != model.StatePublic {
@@ -463,7 +481,11 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	if err != nil {
 		return nil, nil
 	}
-	if err := checkFKTableModeIsNormal(ctx, fk.RefSchema, referTable.Meta()); err != nil {
+	referTable, err = PinAndCheckFKTable(context.Background(), ctx, fk.RefSchema, referTable, is)
+	if err != nil {
+		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	fkCheck, err := buildFKCheck(ctx, referTable, fk.RefCols, failedErr)
@@ -473,6 +495,129 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	fkCheck.CheckExist = true
 	fkCheck.FK = fk
 	return fkCheck, nil
+}
+
+// PinAndCheckFKTable refreshes unnamed FK table metadata, registers its MDL
+// dependency when executing a statement, and verifies TableModeNormal.
+func PinAndCheckFKTable(
+	ctx context.Context,
+	sctx base.PlanContext,
+	schemaName ast.CIStr,
+	tbl table.Table,
+	is infoschema.InfoSchema,
+) (table.Table, error) {
+	vars := sctx.GetSessionVars()
+	if vars.StmtCtx.StmtType == "Prepare" {
+		if vars.StmtCtx.RelatedTableIDs == nil {
+			vars.StmtCtx.RelatedTableIDs = make(map[int64]struct{})
+		}
+		vars.StmtCtx.RelatedTableIDs[tbl.Meta().ID] = struct{}{}
+		return tbl, nil
+	}
+	origTblInfo := tbl.Meta()
+	if err := checkFKTableModeIsNormal(sctx, schemaName, origTblInfo); err != nil {
+		vars.GetRelatedTableForMDL().Delete(origTblInfo.ID)
+		return nil, err
+	}
+	_, isSessExt := is.(*infoschema.SessionExtendedInfoSchema)
+	if isSessExt && !vars.StmtCtx.InExplainStmt && TryLockMDLAndUpdateSchemaIfNecessary != nil {
+		refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, schemaName, tbl, is)
+		if err != nil {
+			return nil, err
+		}
+		tbl = refreshedTbl
+		if err := checkFKTableModeIsNormal(sctx, schemaName, tbl.Meta()); err != nil {
+			vars.GetRelatedTableForMDL().Delete(origTblInfo.ID)
+			vars.GetRelatedTableForMDL().Delete(tbl.Meta().ID)
+			return nil, err
+		}
+	}
+	return tbl, nil
+}
+
+// CheckCachedPlanFKTables refreshes and validates unnamed FK parent/child tables
+// before reusing a cached DML plan. It returns (false, nil) when an FK table's
+// schema changed in Normal mode so the caller rebuilds the plan.
+func CheckCachedPlanFKTables(ctx context.Context, sctx base.PlanContext, is infoschema.InfoSchema, plan base.Plan) (bool, error) {
+	if !sctx.GetSessionVars().ForeignKeyChecks {
+		return true, nil
+	}
+	checkTbl := func(tbl table.Table) (bool, error) {
+		if tbl == nil {
+			return true, nil
+		}
+		var schemaName ast.CIStr
+		if dbInfo, ok := infoschema.SchemaByTable(is, tbl.Meta()); ok && dbInfo != nil {
+			schemaName = dbInfo.Name
+		} else if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
+			if dbInfo, ok := latestIS.SchemaByID(tbl.Meta().DBID); ok && dbInfo != nil {
+				schemaName = dbInfo.Name
+			}
+		}
+		refreshed, err := PinAndCheckFKTable(ctx, sctx, schemaName, tbl, is)
+		if err != nil {
+			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if refreshed.Meta().ID != tbl.Meta().ID || refreshed.Meta().Revision != tbl.Meta().Revision {
+			return false, nil
+		}
+		return true, nil
+	}
+	checkSlice := func(checks []*FKCheck, cascades []*FKCascade) (bool, error) {
+		for _, fkc := range checks {
+			if fkc == nil {
+				continue
+			}
+			ok, err := checkTbl(fkc.Tbl)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		for _, fkcas := range cascades {
+			if fkcas == nil {
+				continue
+			}
+			ok, err := checkTbl(fkcas.ChildTable)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	switch p := plan.(type) {
+	case *Insert:
+		return checkSlice(p.FKChecks, p.FKCascades)
+	case *Update:
+		for _, checks := range p.FKChecks {
+			ok, err := checkSlice(checks, nil)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		for _, cascades := range p.FKCascades {
+			ok, err := checkSlice(nil, cascades)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+	case *Delete:
+		for _, checks := range p.FKChecks {
+			ok, err := checkSlice(checks, nil)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		for _, cascades := range p.FKCascades {
+			ok, err := checkSlice(nil, cascades)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }
 
 func checkFKTableModeIsNormal(ctx base.PlanContext, schemaName ast.CIStr, tblInfo *model.TableInfo) error {
