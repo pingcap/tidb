@@ -2013,6 +2013,56 @@ func TestGeneratedColumnWeekMode(t *testing.T) {
 		}
 	})
 
+	t.Run("LegacyUnchangedDefinitions", func(t *testing.T) {
+		for _, columnKind := range []string{"stored", "virtual, key idx_w(w)"} {
+			t.Run(columnKind, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set default_week_format=0")
+				tk.MustExec("drop table if exists t_legacy")
+				tk.MustExec("create table t_legacy(d date, w int as (week(d)) " + columnKind + ")")
+
+				// Simulate metadata written before omitted WEEK modes were persisted.
+				db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr("test"))
+				require.True(t, ok)
+				info := external.GetTableByName(t, tk, "test", "t_legacy").Meta().Clone()
+				info.Columns[1].GeneratedExprString = "week(`d`)"
+				require.NoError(t, kv.RunInNewTxn(context.Background(), store, true, func(_ context.Context, txn kv.Transaction) error {
+					return meta.NewMutator(txn).UpdateTable(db.ID, info)
+				}))
+				tk.MustExec("alter table t_legacy add column extra int") // Load the legacy metadata.
+				require.Equal(t, "week(`d`)", external.GetTableByName(t, tk, "test", "t_legacy").Meta().Columns[1].GeneratedExprString)
+				tk.MustExec("insert into t_legacy(d) values ('2023-01-01')")
+
+				storage := "virtual"
+				if columnKind == "stored" {
+					storage = "stored"
+				}
+				for _, change := range []struct{ definition, name string }{
+					{"modify column w", "w"},
+					{"change column w renamed", "renamed"},
+				} {
+					// An unchanged definition must not capture a new session's week mode.
+					tk.MustExec("set default_week_format=3")
+					tk.MustExec("alter table t_legacy " + change.definition + " int as (week(d)) " + storage + " comment 'preserved'")
+					col := external.GetTableByName(t, tk, "test", "t_legacy").Meta().Columns[1]
+					require.Equal(t, "week(`d`)", col.GeneratedExprString)
+					require.Equal(t, "preserved", col.Comment)
+					tk.MustGetErrCode("alter table t_legacy modify column "+change.name+" int as (week(d,3)) "+storage, errno.ErrUnsupportedOnGeneratedColumn)
+					tk.MustGetErrCode("alter table t_legacy modify column "+change.name+" int as (week(d) + 1) "+storage, errno.ErrUnsupportedOnGeneratedColumn)
+
+					tk.MustExec("set default_week_format=0")
+					tk.MustQuery("select " + change.name + " from t_legacy").Check(testkit.Rows("1"))
+					if storage == "virtual" {
+						tk.MustQuery("select " + change.name + " from t_legacy ignore index(idx_w)").Check(testkit.Rows("1"))
+						tk.MustQuery("select " + change.name + " from t_legacy force index(idx_w)").Check(testkit.Rows("1"))
+					}
+					tk.MustExec("admin check table t_legacy")
+				}
+			})
+		}
+	})
+
 	t.Run("StoredNestedAndExplicitModes", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
