@@ -911,6 +911,7 @@ var MySQLErrName = map[uint16]*mysql.ErrMessage{
 	ErrSpatialFunctionalIndex:                                mysql.Message("Spatial expression index is not supported", nil),
 	ErrWrongKeyColumnFunctionalIndex:                         mysql.Message("The used storage engine cannot index the expression '%s'", nil),
 	ErrFunctionalIndexOnField:                                mysql.Message("Expression index on a column is not supported. Consider using a regular index instead", nil),
+	ErrGeneratedColumnNamedFunctionIsNotAllowed:              mysql.Message("Expression of generated column '%s' contains a disallowed function: %s.", nil),
 	ErrFKIncompatibleColumns:                                 mysql.Message("Referencing column '%s' and referenced column '%s' in foreign key constraint '%s' are incompatible.", nil),
 	ErrFunctionalIndexRowValueIsNotAllowed:                   mysql.Message("Expression of expression index '%s' cannot refer to a row value", nil),
 	ErrNonBooleanExprForCheckConstraint:                      mysql.Message("An expression of non-boolean type specified to a check constraint '%s'.", nil),
