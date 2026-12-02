@@ -180,8 +180,7 @@ pub(super) fn create_table(
         }
     }
     info.state = SchemaState::PUBLIC;
-    apply_create_table(txn, database_id, info, start_ts, placement_bundles)
-        .map_err(|error| cancel_ddl_job(active, error))
+    apply_create_table(txn, active, database_id, info, start_ts, placement_bundles)
 }
 
 /// Go `onCreateTable`.

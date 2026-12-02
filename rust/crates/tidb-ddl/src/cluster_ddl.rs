@@ -3256,6 +3256,11 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         } else {
             if !active.job.is_rollingback() {
                 active.job.state = JobState::RUNNING;
+                // Go `jobCtx.shouldPollDDLJob()` (the outermost step; sub-job
+                // steps run in `multi_schema`): Go starts the job-cancelled
+                // checker here; this port starts it around a reorganization
+                // (`run_add_index_reorg`), the only work it interrupts.
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforePollDDLJob", &mut ());
             }
             plan_action(snapshot, &catalog, &mut active)
         }
@@ -6025,37 +6030,42 @@ fn build_create_table_info(
 /// bundles (`NewFullTableBundles`, sent before the schema version is
 /// published), the affinity groups, the table key at the job transaction's
 /// start timestamp and `handleAutoIncID`'s counter seeds.
+///
+/// As Go's, only the placement and affinity failures cancel the job; a
+/// failed meta write is the step's error, retried.
 fn apply_create_table(
     txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     db_id: i64,
     info: &mut TableInfo,
     start_ts: u64,
     placement_bundles: &mut Vec<tidb_placement::Bundle>,
 ) -> Result<(), DdlPlanError> {
+    info.update_ts = start_ts;
+    // Go `createTableOrViewWithCheck`.
+    let meta = txn.meta();
+    meta.create_table_or_view(db_id, info)
+        .map_err(|error| job_meta_error(&meta, error))?;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/checkOwnerCheckAllVersionsWaitTime").is_some_and(|val| val.bool()) {
+        return Err(DdlPlanError::plain_refusal("mock create table error"));
+    }
+    // Go `placement.NewFullTableBundles`: its failure cancels the job.
     if info.placement_policy_ref.is_some()
         || info.partition.as_ref().is_some_and(|partition| {
             partition_has_placement(&partition.read())
         })
     {
         let policies = load_policies(txn)?;
-        *placement_bundles =
-            tidb_placement::new_full_table_bundles(&policies, info).map_err(|error| {
-                DdlPlanError::Admission(DdlAdmissionError::plain(
-                    error.to_string(),
-                ))
-            })?;
+        *placement_bundles = tidb_placement::new_full_table_bundles(&policies, info).map_err(|error| {
+            cancel_ddl_job(active, DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))
+        })?;
     }
     // Go `createTable`'s `createTableAffinityGroupsInPD`, after the
-    // placement bundles and wrapped as Go wraps it.
+    // placement bundles and wrapped as Go wraps it; its failure cancels.
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // groups, including groups PD created before it failed.
     crate::ddl_affinity::create_table_affinity_groups_in_pd(info, &[])
-        .map_err(|error| pd_step_error(Some(CREATE_TABLE_AFFINITY_ERROR), error))?;
-    info.update_ts = start_ts;
-    // Go `createTableOrViewWithCheck`.
-    let meta = txn.meta();
-    meta.create_table_or_view(db_id, info)
-        .map_err(|error| job_meta_error(&meta, error))?;
+        .map_err(|error| cancel_ddl_job(active, pd_step_error(Some(CREATE_TABLE_AFFINITY_ERROR), error)))?;
     // Go: "Updating auto id meta kv is done in a separate txn"; here it is
     // the job's, the ids being bound to a table no one reads before the
     // version publishes.

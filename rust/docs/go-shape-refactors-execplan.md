@@ -981,6 +981,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
+- [x] R5-72 (2026-12-03) beforePollDDLJob (outermost non-rollback step;
+  Go TestMultiSchemaChangePollJobCount: 30 runs, 10 polls) and
+  checkOwnerCheckAllVersionsWaitTime (Go TestCreateTableNoBlock). Found:
+  Rust cancelled a CREATE TABLE on any createTable error; Go cancels only
+  placement, TiFlash and affinity failures, so a failed meta write or this
+  failpoint is retried. Deferred: forceRowLevelChecksumOnUpdateColumnBackfill
+  (Go's closure restores the variable before it is read; Rust's column
+  backfill has no updateColumnWorker).
 - [x] R5-71 (2026-12-03) DDL failpoints mockClearTablePlacementAndBundlesErr,
   mockRecoverTableCommitErr, updateVersionAndTableInfoErrInStateDeleteReorganization,
   mockVerifyRemainDataSuccess, with Go TestRecoverTableByJobIDFail /
