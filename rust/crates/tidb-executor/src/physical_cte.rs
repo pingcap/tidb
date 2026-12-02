@@ -268,6 +268,13 @@ impl CteProducer {
         if !self.executor_opened {
             return Ok(());
         }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mock_cte_exec_panic_avoid_deadlock")
+            .is_some_and(|val| val.bool())
+        {
+            // Go mocks an oom panic, `ErrMemoryExceedForQuery` for error
+            // identification in recovery work.
+            std::panic::panic_any(tidb_exeerrors::ERR_MEMORY_EXCEED_FOR_QUERY.clone());
+        }
         let mut first_error = self.seed.close().err();
         if let Some(recursive) = self.recursive.as_mut() {
             if let Err(error) = recursive.close() {

@@ -2001,7 +2001,7 @@ fn run_insert_rows(
         }
     }
     if let Some(mut source) = source.take() {
-        source.close()?;
+        crate::driver::log_no_delay_close(source.close());
     }
     drop((updates, removals));
     // Go `InsertExec.exec` collects its snapshot's runtime stats only while

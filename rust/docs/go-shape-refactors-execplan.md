@@ -946,6 +946,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-69 (2026-12-02) `mock_cte_exec_panic_avoid_deadlock`
+  (`TestCTEIssue49096`). Found two: a write executor's `Close` error
+  (its source's included) failed the statement, where Go's
+  `handleNoDelayExecutor` only logs `exec.Close(e)`; `GetRecoverError`
+  turned an `error` panic value into "non-string panic payload" instead of
+  that error. (The CTE producer's Rust mutex poisons where Go's does not,
+  but Go's second reader reaches the same failpoint panic, so only the
+  logged error differs; left as is.)
 - [x] PR takeover (2026-12-02, ngaut/tidb #83-#88), reviewed against Go
   727915525b9. Landed #86 (Go `workerPool`: the index worker is the first
   pool task, table workers spawn by `needSpawn`) and #88 (prepared BEGIN/

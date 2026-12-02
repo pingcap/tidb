@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Go `pkg/executor/test/cte/cte_test.go` (`TestCTEPanic`,
-//! `TestCTEIterationMemTracker`), on the mock
+//! `TestCTEIterationMemTracker`, `TestCTEIssue49096`), on the mock
 //! store through the session, as Go's testkit runs it.
 
 use crate::support::testkit::*;
@@ -65,4 +65,31 @@ fn test_cte_iteration_mem_tracker() {
         "explain analyze with recursive cte1 as (select c1 from t1 union all select c1 + 1 c1 from cte1 where c1 < {max_iter}) select * from cte1"
     ));
     tk.must_exec("set global tidb_mem_oom_action = default;");
+}
+
+/// Go `TestCTEIssue49096`: a panic in a CTE reader's Close
+/// (`mock_cte_exec_panic_avoid_deadlock`, holding the producer) neither
+/// deadlocks the statement's other reader of that CTE nor fails the INSERT
+/// (Go's `exec.Close` recovers it and `handleNoDelay` only logs it).
+#[test]
+fn test_cte_issue49096() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test;");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mock_cte_exec_panic_avoid_deadlock",
+        "return(true)",
+    );
+    let mut insert = "insert into t1 values(0)".to_owned();
+    for i in 1..10 {
+        insert.push_str(&format!(", ({})", (i * 37) % 100));
+    }
+    tk.must_exec("drop table if exists t1, t2;");
+    tk.must_exec("create table t1(c1 int);");
+    tk.must_exec("create table t2(c1 int);");
+    tk.must_exec(&insert);
+    // should be insert statement, otherwise it couldn't step int
+    // resetCTEStorageMap in handleNoDelay func.
+    tk.must_exec(
+        "insert into t2 with cte1 as ( select c1 from t1) select c1 from cte1 natural join (select * from cte1 where c1 > 0) cte2 order by c1;",
+    ); // No deadlock
 }
