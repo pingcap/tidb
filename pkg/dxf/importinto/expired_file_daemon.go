@@ -26,7 +26,8 @@ import (
 	"go.uber.org/zap"
 )
 
-const expiredFileCleanInterval = 3 * time.Hour
+// DefaultExpiredFileCleanInterval is the interval of owner-side expired-file cleanup.
+var DefaultExpiredFileCleanInterval = 3 * time.Hour
 
 type expiredFileDaemon struct {
 	param scheduler.OwnerDaemonParam
@@ -40,7 +41,7 @@ func (d *expiredFileDaemon) logger() *zap.Logger {
 }
 
 func (d *expiredFileDaemon) Run(ctx context.Context) {
-	scheduler.RunPeriodic(ctx, expiredFileCleanInterval, d.clean)
+	scheduler.RunPeriodic(ctx, DefaultExpiredFileCleanInterval, d.clean)
 }
 
 func (d *expiredFileDaemon) clean(ctx context.Context) {
