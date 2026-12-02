@@ -117,11 +117,11 @@ func (s *mviewBuildSession) Close() { s.Context.(pools.Resource).Close() }
 
 func (s *mviewBuildSession) GetSQLExecutor() sqlexec.SQLExecutor { return s }
 
-func (e *mviewBuildSession) ExecuteInternal(ctx context.Context, sql string, args ...any) (sqlexec.RecordSet, error) {
-	if e.hook != nil {
-		return e.hook(ctx, sql, args, e.SQLExecutor)
+func (s *mviewBuildSession) ExecuteInternal(ctx context.Context, sql string, args ...any) (sqlexec.RecordSet, error) {
+	if s.hook != nil {
+		return s.hook(ctx, sql, args, s.SQLExecutor)
 	}
-	return e.SQLExecutor.ExecuteInternal(ctx, sql, args...)
+	return s.SQLExecutor.ExecuteInternal(ctx, sql, args...)
 }
 
 type mviewTaskTest struct {
