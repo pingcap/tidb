@@ -15,72 +15,18 @@
 package packetio
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/pingcap/tidb/pkg/server/internal/util"
 	"github.com/stretchr/testify/require"
 )
-
-func newReaderTLSConnPair(t *testing.T) (clientTLS, serverTLS *tls.Conn) {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		conn, _ := listener.Accept()
-		accepted <- conn
-	}()
-	client, err := net.Dial("tcp", listener.Addr().String())
-	require.NoError(t, err)
-	server := <-accepted
-	require.NotNil(t, server)
-	t.Cleanup(func() {
-		_ = client.Close()
-		_ = server.Close()
-	})
-
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-	certificate := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		DNSNames:     []string{"localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, publicKey, privateKey)
-	require.NoError(t, err)
-	parsed, err := x509.ParseCertificate(der)
-	require.NoError(t, err)
-	roots := x509.NewCertPool()
-	roots.AddCert(parsed)
-	serverTLS = tls.Server(server, &tls.Config{
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}},
-	})
-	clientTLS = tls.Client(client, &tls.Config{RootCAs: roots, ServerName: "localhost"})
-	require.NoError(t, serverTLS.SetDeadline(time.Now().Add(5*time.Second)))
-	require.NoError(t, clientTLS.SetDeadline(time.Now().Add(5*time.Second)))
-	serverHandshake := make(chan error, 1)
-	go func() { serverHandshake <- serverTLS.Handshake() }()
-	require.NoError(t, clientTLS.Handshake())
-	require.NoError(t, <-serverHandshake)
-	require.NoError(t, serverTLS.SetDeadline(time.Time{}))
-	require.NoError(t, clientTLS.SetDeadline(time.Time{}))
-	return clientTLS, serverTLS
-}
 
 type observedTLSReadConn struct {
 	net.Conn
@@ -98,7 +44,7 @@ func (conn *observedTLSReadConn) Read(data []byte) (int, error) {
 func TestPacketIOReadLoopTLSCommands(t *testing.T) {
 	for _, compression := range []int{mysql.CompressionNone, mysql.CompressionZlib, mysql.CompressionZstd} {
 		t.Run(fmt.Sprint(compression), func(t *testing.T) {
-			clientTLS, serverTLS := newReaderTLSConnPair(t)
+			clientTLS, serverTLS := testutil.NewTLSConnPair(t)
 			observed := &observedTLSReadConn{Conn: serverTLS}
 			conn := util.NewBufferedReadConn(observed)
 			t.Cleanup(func() { _ = conn.Close() })
@@ -144,7 +90,7 @@ func TestPacketIOReadLoopTLSCommands(t *testing.T) {
 }
 
 func TestPacketIOReadLoopTLSCloseAfterReadDeadline(t *testing.T) {
-	clientTLS, serverTLS := newReaderTLSConnPair(t)
+	clientTLS, serverTLS := testutil.NewTLSConnPair(t)
 	conn := util.NewBufferedReadConn(serverTLS)
 	t.Cleanup(func() { _ = conn.Close() })
 	p := New(conn)

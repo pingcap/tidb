@@ -29,6 +29,13 @@ type Command struct {
 	Type byte
 }
 
+type packetReadKind uint8
+
+const (
+	readPacketPayload packetReadKind = iota
+	readCommandPacket
+)
+
 type packetReadResult struct {
 	err     error
 	data    []byte
@@ -36,12 +43,14 @@ type packetReadResult struct {
 }
 
 type packetReadLoop struct {
-	requests chan bool // true: command; false: upload/authentication continuation
+	requests chan packetReadKind
 	results  chan packetReadResult
-	done     chan struct{}
+	// Unlike bufReadConn.Done, done closes only after the decoder exits and
+	// can no longer touch packet state.
+	done chan struct{}
 	// Orders the idle-read wakeup before decoding starts. It is never held
 	// across a network read or a result delivery.
-	mu sync.Mutex
+	wakeMu sync.Mutex
 }
 
 // StartReadLoop moves packet decoding to a single background reader after TLS
@@ -55,7 +64,7 @@ func (p *PacketIO) StartReadLoop() {
 		return
 	}
 	loop := &packetReadLoop{
-		requests: make(chan bool, 1),
+		requests: make(chan packetReadKind, 1),
 		results:  make(chan packetReadResult),
 		done:     make(chan struct{}),
 	}
@@ -69,62 +78,76 @@ func (p *PacketIO) runReadLoop(loop *packetReadLoop) {
 	defer close(loop.done)
 	// Handshake deadlines must not apply while the handler executes SQL.
 	_ = p.bufReadConn.SetReadDeadline(time.Time{})
-	prefetchStopped := false
 	for {
-		var command bool
-		select {
-		case command = <-loop.requests:
-		default:
-			if !prefetchStopped && p.bufReadConn.Buffered() < p.bufReadConn.Size() {
-				// Peek retains bytes for the protocol decoder. Keep filling the
-				// fixed buffer so a close after pending input is still observed.
-				_, err := p.bufReadConn.Peek(p.bufReadConn.Buffered() + 1)
-				prefetchStopped = err != nil
-				continue
-			}
-			select {
-			case command = <-loop.requests:
-			case <-p.bufReadConn.Done():
-				return
-			}
+		kind, ok := p.waitForReadRequest(loop)
+		if !ok {
+			return
 		}
-
-		// The requester may have woken an idle Peek with an expired deadline.
-		// Wait until that wakeup is installed, then remove it before parsing.
-		loop.mu.Lock()
-		err := p.bufReadConn.SetReadDeadline(time.Time{})
-		loop.mu.Unlock()
-		result := packetReadResult{err: err}
-		if err == nil {
-			result = p.decodeRead(command)
-		}
-		// Never leave wait_timeout armed during query execution. A permanent
-		// KILL interrupt cannot be cleared by this call.
-		if err := p.bufReadConn.SetReadDeadline(time.Time{}); result.err == nil {
-			result.err = err
-		}
+		result := p.decodeReadRequest(loop, kind)
 		select {
 		case loop.results <- result:
 		case <-p.bufReadConn.Done():
 			return
 		}
-		prefetchStopped = false
 	}
 }
 
-func (p *PacketIO) requestRead(command bool) packetReadResult {
+func (p *PacketIO) waitForReadRequest(loop *packetReadLoop) (packetReadKind, bool) {
+	prefetchStopped := false
+	for {
+		// Prioritize queued requests over idle prefetch and transport shutdown.
+		select {
+		case kind := <-loop.requests:
+			return kind, true
+		default:
+		}
+		if !prefetchStopped && p.bufReadConn.Buffered() < p.bufReadConn.Size() {
+			// Peek retains bytes for the protocol decoder. Keep filling the
+			// fixed buffer so a close after pending input is still observed.
+			_, err := p.bufReadConn.Peek(p.bufReadConn.Buffered() + 1)
+			prefetchStopped = err != nil
+			continue
+		}
+		select {
+		case kind := <-loop.requests:
+			return kind, true
+		case <-p.bufReadConn.Done():
+			return 0, false
+		}
+	}
+}
+
+func (p *PacketIO) decodeReadRequest(loop *packetReadLoop, kind packetReadKind) packetReadResult {
+	// The requester may have woken an idle Peek with an expired deadline.
+	// Wait until that wakeup is installed, then remove it before parsing.
+	loop.wakeMu.Lock()
+	err := p.bufReadConn.SetReadDeadline(time.Time{})
+	loop.wakeMu.Unlock()
+	result := packetReadResult{err: err}
+	if err == nil {
+		result = p.decodeRead(kind)
+	}
+	// Never leave wait_timeout armed during query execution. A permanent
+	// KILL interrupt cannot be cleared by this call.
+	if err := p.bufReadConn.SetReadDeadline(time.Time{}); result.err == nil {
+		result.err = err
+	}
+	return result
+}
+
+func (p *PacketIO) requestRead(kind packetReadKind) packetReadResult {
 	loop := p.readLoop
-	loop.mu.Lock()
+	loop.wakeMu.Lock()
 	select {
-	case loop.requests <- command:
+	case loop.requests <- kind:
 		// net.Conn permits concurrent deadline updates. This wakes an idle
 		// Peek even when a compressed envelope already holds the next packet.
 		_ = p.bufReadConn.SetReadDeadline(time.Now())
 	case <-loop.done:
-		loop.mu.Unlock()
+		loop.wakeMu.Unlock()
 		return packetReadResult{err: net.ErrClosed}
 	}
-	loop.mu.Unlock()
+	loop.wakeMu.Unlock()
 	select {
 	case result := <-loop.results:
 		return result
@@ -134,16 +157,17 @@ func (p *PacketIO) requestRead(command bool) packetReadResult {
 	}
 }
 
-func (p *PacketIO) decodeRead(command bool) packetReadResult {
+func (p *PacketIO) decodeRead(kind packetReadKind) packetReadResult {
 	data, err := p.readPacket()
 	result := packetReadResult{data: data, err: err}
-	if command && err == nil {
-		if len(data) == 0 {
-			result.err = mysql.ErrMalformPacket
-		} else {
-			result.command, result.data = data[0], data[1:]
-		}
+	if kind != readCommandPacket || err != nil {
+		return result
 	}
+	if len(data) == 0 {
+		result.err = mysql.ErrMalformPacket
+		return result
+	}
+	result.command, result.data = data[0], data[1:]
 	return result
 }
 
@@ -153,9 +177,9 @@ func (p *PacketIO) decodeRead(command bool) packetReadResult {
 func (p *PacketIO) ReadCommand() (Command, error) {
 	var result packetReadResult
 	if p.readLoop == nil {
-		result = p.decodeRead(true)
+		result = p.decodeRead(readCommandPacket)
 	} else {
-		result = p.requestRead(true)
+		result = p.requestRead(readCommandPacket)
 	}
 	return Command{Type: result.command, Data: result.data}, result.err
 }

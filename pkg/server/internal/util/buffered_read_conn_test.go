@@ -17,76 +17,17 @@ package util
 import (
 	"bufio"
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
-
-func newTCPConnPair(t testing.TB) (client, server net.Conn) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer ln.Close()
-
-	serverCh := make(chan net.Conn, 1)
-	go func() {
-		c, _ := ln.Accept()
-		serverCh <- c
-	}()
-
-	client, err = net.Dial("tcp", ln.Addr().String())
-	require.NoError(t, err)
-	server = <-serverCh
-	require.NotNil(t, server)
-
-	t.Cleanup(func() {
-		_ = client.Close()
-		_ = server.Close()
-	})
-	return client, server
-}
-
-func newTLSConnPair(t testing.TB) (clientTLS, serverTLS *tls.Conn) {
-	t.Helper()
-	client, server := newTCPConnPair(t)
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-	certificate := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		DNSNames:     []string{"localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, publicKey, privateKey)
-	require.NoError(t, err)
-	parsedCertificate, err := x509.ParseCertificate(der)
-	require.NoError(t, err)
-	roots := x509.NewCertPool()
-	roots.AddCert(parsedCertificate)
-
-	serverTLS = tls.Server(server, &tls.Config{
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}},
-	})
-	clientTLS = tls.Client(client, &tls.Config{RootCAs: roots, ServerName: "localhost"})
-	serverHandshake := make(chan error, 1)
-	go func() { serverHandshake <- serverTLS.Handshake() }()
-	require.NoError(t, clientTLS.Handshake())
-	require.NoError(t, <-serverHandshake)
-	return clientTLS, serverTLS
-}
 
 // startReadActions keeps all buffered reads on the connection's one reader.
 func startReadActions(t *testing.T, conn *BufferedReadConn) chan func() {
@@ -122,7 +63,7 @@ func runReadAction(t *testing.T, actions chan func(), action func()) {
 }
 
 func TestBufferedReadConnIsAlive(t *testing.T) {
-	client, server := newTCPConnPair(t)
+	client, server := testutil.NewTCPConnPair(t)
 	conn := NewBufferedReadConn(server)
 	require.Equal(t, -1, conn.IsAlive())
 	actions := startReadActions(t, conn)
@@ -148,7 +89,7 @@ func TestBufferedReadConnIsAlive(t *testing.T) {
 }
 
 func TestBufferedReadConnIsAliveAfterTLSClose(t *testing.T) {
-	clientTLS, serverTLS := newTLSConnPair(t)
+	clientTLS, serverTLS := testutil.NewTLSConnPair(t)
 	conn := NewBufferedReadConn(serverTLS)
 	actions := startReadActions(t, conn)
 	pending := []byte("next command")
@@ -196,7 +137,7 @@ func (conn *errorAfterDataConn) Read(data []byte) (int, error) {
 }
 
 func TestBufferedReadConnPreservesPeekError(t *testing.T) {
-	_, server := newTCPConnPair(t)
+	_, server := testutil.NewTCPConnPair(t)
 	terminal := errors.New("terminal transport error")
 	underlying := &errorAfterDataConn{Conn: server, err: terminal}
 	conn := NewBufferedReadConn(underlying)
@@ -226,9 +167,9 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 		t.Run(transport, func(t *testing.T) {
 			var client, server net.Conn
 			if transport == "tls" {
-				client, server = newTLSConnPair(t)
+				client, server = testutil.NewTLSConnPair(t)
 			} else {
-				client, server = newTCPConnPair(t)
+				client, server = testutil.NewTCPConnPair(t)
 			}
 			conn := NewBufferedReadConn(server)
 			first := []byte("buffered before the read loop starts")
@@ -272,7 +213,7 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 func TestBufferedReadConnInterruptRead(t *testing.T) {
 	for _, beforeStart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "running", true: "before start"}[beforeStart], func(t *testing.T) {
-			client, server := newTCPConnPair(t)
+			client, server := testutil.NewTCPConnPair(t)
 			conn := NewBufferedReadConn(server)
 			_, err := client.Write([]byte("pending"))
 			require.NoError(t, err)
@@ -293,7 +234,7 @@ func TestBufferedReadConnInterruptRead(t *testing.T) {
 	}
 
 	t.Run("blocked read", func(t *testing.T) {
-		_, server := newTCPConnPair(t)
+		_, server := testutil.NewTCPConnPair(t)
 		conn := NewBufferedReadConn(server)
 		started := make(chan struct{})
 		result := make(chan error, 1)
@@ -355,7 +296,7 @@ func TestBufferedReadConnPrefetchIsBounded(t *testing.T) {
 }
 
 func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
-	client, server := newTCPConnPair(t)
+	client, server := testutil.NewTCPConnPair(t)
 	conn := NewBufferedReadConn(server)
 	readDone := make(chan error, 1)
 	require.True(t, conn.StartReadLoop(func() {
@@ -445,7 +386,7 @@ func TestBufferedReadConnCloseWaitsForReadLoop(t *testing.T) {
 }
 
 func TestBufferedReadConnStartReadLoopAfterClose(t *testing.T) {
-	_, server := newTCPConnPair(t)
+	_, server := testutil.NewTCPConnPair(t)
 	conn := NewBufferedReadConn(server)
 	require.NoError(t, conn.Close())
 	require.False(t, conn.StartReadLoop(func() { t.Error("closed connection started a reader") }))

@@ -142,7 +142,8 @@ func (conn *BufferedReadConn) observeReadError(err error) {
 
 // StartReadLoop starts exactly one protocol reader after the connection
 // handshake. It returns false if the reader already started or Close ran first.
-// The callback must return when Done closes or its transport reads fail.
+// The callback must return when Done closes. After a terminal transport error,
+// it may continue serving buffered bytes and the retained error until Close.
 func (conn *BufferedReadConn) StartReadLoop(readLoop func()) bool {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()

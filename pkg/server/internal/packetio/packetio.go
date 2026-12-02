@@ -134,6 +134,7 @@ func (p *PacketIO) SetCompressionAlgorithm(ca int) {
 }
 
 // SetBufferedReadConn sets the BufferedReadConn of PacketIO.
+// The connection must be set before StartReadLoop.
 func (p *PacketIO) SetBufferedReadConn(bufReadConn *util.BufferedReadConn) {
 	p.bufReadConn = bufReadConn
 	p.bufWriter = bufio.NewWriterSize(bufReadConn, defaultWriterSize)
@@ -214,7 +215,7 @@ func (p *PacketIO) SetMaxAllowedPacket(maxAllowedPacket uint64) {
 // the protocol reader decodes it without treating its first byte as a command.
 func (p *PacketIO) ReadPacket() ([]byte, error) {
 	if p.readLoop != nil {
-		result := p.requestRead(false)
+		result := p.requestRead(readPacketPayload)
 		return result.data, result.err
 	}
 	return p.readPacket()

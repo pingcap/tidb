@@ -1209,11 +1209,6 @@ func (s *Server) KillAllConnections() {
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
 		}
-		if conn.bufReadConn != nil {
-			// Close wakes a blocked read; interrupt also prevents later reads from
-			// consuming bytes already buffered before shutdown.
-			conn.bufReadConn.InterruptRead()
-		}
 		killQuery(conn, false, false)
 	}
 

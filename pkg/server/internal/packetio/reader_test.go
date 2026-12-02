@@ -32,11 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func startPacketReader(t *testing.T, p *PacketIO) {
-	t.Helper()
-	p.StartReadLoop()
-}
-
 func TestPacketIOReadLoopContinuations(t *testing.T) {
 	for _, compression := range []int{mysql.CompressionNone, mysql.CompressionZlib, mysql.CompressionZstd} {
 		t.Run(fmt.Sprint(compression), func(t *testing.T) {
@@ -52,7 +47,7 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 			}
 			p.SetReadTimeout(3 * time.Second)
 			peer.SetReadTimeout(3 * time.Second)
-			startPacketReader(t, p)
+			p.StartReadLoop()
 			// Continuation bytes can look like commands. Both chunks and the
 			// empty terminator may share a compressed envelope.
 			upload := []byte{mysql.ComQuit, mysql.ComQuery, 'x'}
@@ -117,7 +112,7 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 	conn := util.NewBufferedReadConn(server)
 	defer conn.Close()
 	p := New(conn)
-	startPacketReader(t, p)
+	p.StartReadLoop()
 	p.SetReadTimeout(20 * time.Millisecond)
 	_, err := p.ReadPacket()
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
@@ -143,7 +138,7 @@ func TestPacketIOReadLoopCommandValidation(t *testing.T) {
 			conn := util.NewBufferedReadConn(&testutil.BytesConn{Buffer: *bytes.NewBuffer(tt.wire)})
 			defer conn.Close()
 			p := New(conn)
-			startPacketReader(t, p)
+			p.StartReadLoop()
 			// Update policy after startup; the reader must use this request's
 			// limit rather than a snapshot taken at handshake time.
 			p.SetMaxAllowedPacket(4)
@@ -159,7 +154,7 @@ func TestPacketIOReadLoopClose(t *testing.T) {
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
 	p := New(conn)
-	startPacketReader(t, p)
+	p.StartReadLoop()
 	result := make(chan error, 1)
 	go func() {
 		_, err := p.ReadCommand()
@@ -189,7 +184,7 @@ func TestPacketIOReadLoopMultiPacket(t *testing.T) {
 			}
 			p.SetReadTimeout(5 * time.Second)
 			p.SetMaxAllowedPacket(mysql.MaxPayloadLen + 1)
-			startPacketReader(t, p)
+			p.StartReadLoop()
 			payload := make([]byte, mysql.MaxPayloadLen+1)
 			payload[0], payload[len(payload)-1] = mysql.ComQuery, 'x'
 			written := make(chan error, 1)
