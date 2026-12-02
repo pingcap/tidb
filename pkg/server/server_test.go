@@ -108,8 +108,7 @@ func TestIssue46197(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table t1 (a int, b int)")
 
-	// 3 is mysql.ComQuery, followed by the SQL text.
-	require.NoError(t, cc.dispatch(ctx, []byte("\u0003plan replayer dump explain 'a.txt'")))
+	require.NoError(t, cc.dispatch(ctx, packetio.Command{Type: mysql.ComQuery, Data: []byte("plan replayer dump explain 'a.txt'")}))
 
 	// clean up
 	path := testdata.ConvertRowsToStrings(tk.MustQuery("select @@tidb_last_plan_replayer_token").Rows())

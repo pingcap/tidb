@@ -181,7 +181,7 @@ type clientConn struct {
 	salt         []byte                  // random bytes used for authentication.
 	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
 	chunkAlloc   chunk.Allocator
-	lastPacket   []byte // latest sql query string, currently used for logging error.
+	lastCommand  packetio.Command // latest command, currently used for logging errors.
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
@@ -540,6 +540,18 @@ func (cc *clientConn) readPacket() ([]byte, error) {
 		cc.ctx.GetSessionVars().InPacketBytes.Add(uint64(len(data)))
 	}
 	return data, err
+}
+
+func (cc *clientConn) readCommand() (packetio.Command, error) {
+	ctx := cc.getCtx()
+	if ctx != nil {
+		cc.pkt.SetMaxAllowedPacket(ctx.GetSessionVars().MaxAllowedPacket)
+	}
+	command, err := cc.pkt.ReadCommand()
+	if err == nil && ctx != nil {
+		ctx.GetSessionVars().InPacketBytes.Add(uint64(len(command.Data) + 1))
+	}
+	return command, err
 }
 
 func (cc *clientConn) writePacket(data []byte) error {
@@ -1180,7 +1192,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 
 	// The TLS handshake is complete. Keep reading the connection while Run
 	// dispatches a statement so SQLKiller can observe a graceful TLS close.
-	cc.bufReadConn.StartReadLoop()
+	cc.pkt.StartReadLoop()
 	cc.addConnMetrics()
 
 	var traceInfo *tracing.TraceInfo
@@ -1206,7 +1218,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		}
 
 		// Close connection between txn when we are going to shutdown server.
-		// Note the current implementation when shutting down, for an idle connection, the connection may block at readPacket()
+		// Note the current implementation when shutting down, for an idle connection, the connection may block at readCommand()
 		// consider provider a way to close the connection directly after sometime if we can not read any data.
 		if cc.server.inShutdownMode.Load() {
 			if !sessVars.InTxn() {
@@ -1227,7 +1239,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		waitTimeout := cc.getWaitTimeout(ctx)
 		cc.pkt.SetReadTimeout(time.Duration(waitTimeout) * time.Second)
 		start := time.Now()
-		data, err := cc.readPacket()
+		command, err := cc.readCommand()
 		if err != nil {
 			if terror.ErrorNotEqual(err, io.EOF) {
 				if netErr, isNetErr := errors.Cause(err).(net.Error); isNetErr && netErr.Timeout() {
@@ -1277,7 +1289,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		}
 
 		startTime := time.Now()
-		err = cc.dispatch(ctx, data)
+		err = cc.dispatch(ctx, command)
 		cc.ctx.GetSessionVars().ClearAlloc(&cc.chunkAlloc, err != nil)
 		cc.chunkAlloc.Reset()
 		trace.DiscardOrFlush(ctx)
@@ -1285,7 +1297,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		if err != nil {
 			cc.audit(context.Background(), plugin.Error) // tell the plugin API there was a dispatch error
 			if terror.ErrorEqual(err, io.EOF) {
-				cc.addQueryMetrics(data[0], startTime, nil)
+				cc.addQueryMetrics(command.Type, startTime, nil)
 				server_metrics.DisconnectNormal.Inc()
 				return
 			} else if terror.ErrResultUndetermined.Equal(err) {
@@ -1329,7 +1341,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 				} else {
 					logutil.Logger(ctx).Warn("command dispatched failed",
 						zap.String("connInfo", cc.String()),
-						zap.String("command", mysql.Command2Str[data[0]]),
+						zap.String("command", mysql.Command2Str[command.Type]),
 						zap.String("status", cc.SessionStatusToString()),
 						zap.String("sql", sqlStmt),
 						zap.String("txn_mode", txnMode),
@@ -1341,7 +1353,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 			err1 := cc.writeError(ctx, err)
 			terror.Log(err1)
 		}
-		cc.addQueryMetrics(data[0], startTime, err)
+		cc.addQueryMetrics(command.Type, startTime, err)
 		cc.pkt.SetSequence(0)
 		cc.pkt.SetCompressedSequence(0)
 	}
@@ -1441,10 +1453,10 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	}
 }
 
-// dispatch handles client request based on command which is the first byte of the data.
+// dispatch handles a client command parsed by the protocol reader.
 // It also gets a token from server which is used to limit the concurrently handling clients.
 // The most frequently used command is ComQuery.
-func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
+func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) error {
 	defer func() {
 		// reset killed for each request
 		cc.ctx.GetSessionVars().SQLKiller.Reset()
@@ -1471,9 +1483,8 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 	cc.mu.cancelFunc = cancelFunc
 	cc.mu.Unlock()
 
-	cc.lastPacket = data
-	cmd := data[0]
-	data = data[1:]
+	cc.lastCommand = command
+	cmd, data := command.Type, command.Data
 	if topsqlstate.TopProfilingEnabled() {
 		rawCtx := ctx
 		defer pprof.SetGoroutineLabels(rawCtx)
@@ -2415,9 +2426,6 @@ func (cc *clientConn) postprocessLoadDataLocal() {
 			return
 		}
 		builder.Wg.Wait()
-		if cc.bufReadConn != nil {
-			cc.bufReadConn.ReleaseReadBuffers()
-		}
 		cc.ctx.ClearValue(executor.LoadDataReaderBuilderKey)
 	}
 }
@@ -2873,10 +2881,10 @@ type getLastStmtInConn struct {
 }
 
 func (cc getLastStmtInConn) String() string {
-	if len(cc.lastPacket) == 0 {
+	if cc.lastCommand.Data == nil {
 		return ""
 	}
-	cmd, data := cc.lastPacket[0], cc.lastPacket[1:]
+	cmd, data := cc.lastCommand.Type, cc.lastCommand.Data
 	switch cmd {
 	case mysql.ComInitDB:
 		return "Use " + string(data)
@@ -2902,10 +2910,10 @@ func (cc getLastStmtInConn) String() string {
 
 // PProfLabel return sql label used to tag pprof.
 func (cc getLastStmtInConn) PProfLabel() string {
-	if len(cc.lastPacket) == 0 {
+	if cc.lastCommand.Data == nil {
 		return ""
 	}
-	cmd, data := cc.lastPacket[0], cc.lastPacket[1:]
+	cmd, data := cc.lastCommand.Type, cc.lastCommand.Data
 	switch cmd {
 	case mysql.ComInitDB:
 		return "UseDB"

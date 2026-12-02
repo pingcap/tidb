@@ -389,9 +389,14 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			vars.TxnManager = &stmtAttemptTxnManager{onError: func(context.Context, sessiontxn.StmtErrorHandlePoint, error) (sessiontxn.StmtErrorAction, error) {
 				return tt.action, nil
 			}}
-			// The failed upload must drain through the empty terminator while
-			// preserving the following packet, even when read-ahead is enabled.
-			input := &testutil.BytesConn{Buffer: *bytes.NewBuffer([]byte{1, 0, 0, 1, 'x', 0, 0, 0, 2, 4, 0, 0, 3, 'p', 'i', 'n', 'g'})}
+			// Upload contents may begin with a command byte. The failed upload
+			// must drain through the empty terminator while preserving the next
+			// command, even when the background reader is enabled.
+			input := &testutil.BytesConn{Buffer: *bytes.NewBuffer([]byte{
+				2, 0, 0, 1, mysql.ComQuery, 'x',
+				0, 0, 0, 2,
+				1, 0, 0, 0, mysql.ComPing,
+			})}
 			buffered := serverutil.NewBufferedReadConn(input)
 			var output bytes.Buffer
 			cc := &clientConn{
@@ -402,7 +407,7 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			}
 			if tt.readLoop {
 				cc.bufReadConn = buffered
-				buffered.StartReadLoop()
+				cc.pkt.StartReadLoop()
 				t.Cleanup(func() { _ = buffered.Close() })
 			}
 			cc.pkt.SetBufWriter(bufio.NewWriter(&output))
@@ -434,9 +439,10 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			require.Nil(t, se.Value(executor.LoadDataReaderBuilderKey))
 			if tt.local {
 				require.Equal(t, append([]byte{9, 0, 0, 0, mysql.LocalInFileHeader}, []byte("file.csv")...), output.Bytes())
-				next, err := cc.readPacket()
+				cc.pkt.SetSequence(0)
+				next, err := cc.readCommand()
 				require.NoError(t, err)
-				require.Equal(t, []byte("ping"), next)
+				require.Equal(t, packetio.Command{Type: mysql.ComPing, Data: []byte{}}, next)
 			} else {
 				require.Empty(t, output.Bytes())
 			}
