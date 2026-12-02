@@ -173,8 +173,8 @@ func (h *KeyspaceActiveJobsHandler) countKeyspace(ctx context.Context, targetKS 
 	if err != nil {
 		return keyspaceJobCounts{}, err
 	}
-	// Reuse the runtime for later polls and DXF work until normal idle eviction.
-	defer runtime.Release(false)
+	// Close the runtime after polling if no other caller is using it.
+	defer runtime.Release(true)
 	if err := ctx.Err(); err != nil {
 		return keyspaceJobCounts{}, err
 	}

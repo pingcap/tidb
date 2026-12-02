@@ -588,22 +588,22 @@ func TestKeyspaceActiveJobsRuntimeCleanup(t *testing.T) {
 			switch tc {
 			case "success":
 				require.NoError(t, err)
-				require.Equal(t, []string{"put", "release(false)"}, events)
+			require.Equal(t, []string{"put", "release(true)"}, events)
 			case "acquire error":
 				require.Error(t, err)
 				require.Empty(t, events)
 			case "session error":
 				require.Error(t, err)
-				require.Equal(t, []string{"release(false)"}, events)
+			require.Equal(t, []string{"release(true)"}, events)
 			case "cancellation":
 				require.ErrorIs(t, err, context.Canceled)
-				require.Equal(t, []string{"release(false)"}, events)
+			require.Equal(t, []string{"release(true)"}, events)
 			case "query error":
 				require.ErrorIs(t, err, queryErr)
-				require.Equal(t, []string{"destroy", "release(false)"}, events)
+			require.Equal(t, []string{"destroy", "release(true)"}, events)
 			case "import result close error":
 				require.ErrorIs(t, err, closeErr)
-				require.Equal(t, []string{"destroy", "release(false)"}, events)
+			require.Equal(t, []string{"destroy", "release(true)"}, events)
 			}
 		})
 	}

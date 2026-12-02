@@ -1435,10 +1435,10 @@ one two-minute timeout across the batch, subject to any earlier request deadline
 Individual runtime and session initialization operations and teardown can take longer.
 The handler returns the borrowed session to the pool on success and discards it
 if a query fails, including during result-set cleanup. It then releases its
-runtime handle without closing an idle runtime, so subsequent polls and DXF tasks
-can reuse it. The existing runtime manager evicts runtimes after 30 minutes without
-a holder, checking once per minute. Polling many distinct keyspaces can therefore
-retain their runtime resources during this window. The request limit bounds concurrent
-polling work; it does not bound the number of retained runtimes. Cold checks and
-DXF startup for the same keyspace still serialize store opening and teardown;
-different keyspace names can proceed independently.
+runtime handle and closes the runtime if no other caller holds it. This avoids
+retaining runtimes opened only for polling. A runtime still held by DXF remains
+available to that task and follows the normal idle eviction policy after its
+last holder releases it. Closing a runtime can extend response time beyond the
+two-minute request deadline. Cold checks and DXF startup for the same keyspace
+still serialize store opening and teardown; different keyspace names can proceed
+independently.
