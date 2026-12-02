@@ -36,6 +36,3 @@ func TestMain(m *testing.M) {
 	}
 	goleak.VerifyTestMain(m, opts...)
 }
-
-// CSVEncoderForTest exposes the selected worker type to external package tests.
-type CSVEncoderForTest = csvEncoder

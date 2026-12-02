@@ -183,8 +183,7 @@ func NewBaseKVEncoder(config *encode.EncodingConfig) (*BaseKVEncoder, error) {
 	}, nil
 }
 
-// GetOrCreateRecord returns an empty record buffer for the current row.
-// Its backing array is reused on subsequent calls.
+// GetOrCreateRecord returns a record slice from the cache if possible, otherwise creates a new one.
 func (e *BaseKVEncoder) GetOrCreateRecord() []types.Datum {
 	if e.recordCache == nil {
 		e.recordCache = make([]types.Datum, 0, len(e.Columns)+1)
