@@ -45,3 +45,11 @@ func init() {
 func GetBytesFromPtr(ptr unsafe.Pointer, length int) []byte {
 	return unsafe.Slice((*byte)(ptr), length)
 }
+
+// Cold runs fn without inlining, keeping cold-path stack allocations (such as
+// zap.Field arrays) out of the caller's stack frame.
+//
+//go:noinline
+func Cold(fn func()) {
+	fn()
+}
