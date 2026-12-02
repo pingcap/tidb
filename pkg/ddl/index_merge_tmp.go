@@ -339,7 +339,7 @@ func (b *tempIdxBuffers) len() int {
 type tempIdxResult struct {
 	nextWindow scanWindow
 	scanCount  int
-	addCount  int
+	addCount   int
 	// writtenBytes is the size of the transaction that merged this range. It is
 	// reported up so the merge DXF task can account RU the same way the
 	// transactional backfill workers do.
