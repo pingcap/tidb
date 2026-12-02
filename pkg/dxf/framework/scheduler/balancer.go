@@ -210,7 +210,7 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 	if task.ExtraParams.NonPreemptible {
 		runningNodes = b.liveRunningNodes(subtasks)
 	}
-	updateRunningNodes := func() {
+	addRunningUsedSlots := func() {
 		for node := range runningNodes {
 			b.currUsedSlots[node] += task.RequiredSlots
 		}
@@ -226,7 +226,7 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 	if len(adjustedNodes) == 0 {
 		// no node has enough slots to run the subtasks, skip balance and charge
 		// only protected running subtasks that keep running on live nodes.
-		updateRunningNodes()
+		addRunningUsedSlots()
 		return nil
 	}
 	if b.actualUsedSlots == nil {
@@ -239,7 +239,7 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 	if len(adjustedNodes) == 0 {
 		// All MaxNodeCount slots are occupied by running subtasks on live nodes
 		// outside the candidate set. Leave assignments alone and charge those nodes.
-		updateRunningNodes()
+		addRunningUsedSlots()
 		return nil
 	}
 	adjustedNodeMap := make(map[string]struct{}, len(adjustedNodes))
