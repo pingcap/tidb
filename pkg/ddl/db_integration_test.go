@@ -2178,6 +2178,7 @@ func TestGeneratedColumnWeekMode(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
 		tk.MustExec("set default_week_format=3")
+		tk.MustExec("drop table if exists t_modes")
 		tk.MustExec("create table t_modes(d date, m int, s int as (week(d)) stored, n int as (abs(week(d)) + week(d)), w0 int as (week(d,0)), w3 int as (week(d,3)), wn int as (week(d,null)), wm int as (week(d,m)), we int as (week(d,abs(m))))")
 		tbl := external.GetTableByName(t, tk, "test", "t_modes")
 		for i, expr := range []string{"week(`d`, 3)", "abs(week(`d`, 3)) + week(`d`, 3)", "week(`d`, 0)", "week(`d`, 3)", "week(`d`, null)", "week(`d`, `m`)", "week(`d`, abs(`m`))"} {
@@ -2202,6 +2203,7 @@ func TestExpressionIndexWeekMode(t *testing.T) {
 	other := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	other.MustExec("use test")
+	tk.MustExec("drop table if exists t_expr, t_date_sub")
 	tk.MustGetErrCode("create table t_expr(d date, key idx_w((week(d))))", errno.ErrUnsupportedDDLOperation)
 	tk.MustExec("create table t_expr(d date)")
 	tk.MustGetErrCode("create index idx_w on t_expr((week(d)))", errno.ErrUnsupportedDDLOperation)
@@ -2211,6 +2213,17 @@ func TestExpressionIndexWeekMode(t *testing.T) {
 	tk.MustQuery("select prev from t_date_sub force index(idx_prev)").Check(testkit.Rows("2022-12-31"))
 	tk.MustExec("admin check table t_date_sub")
 	config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = true })
+	checkWeekIndexRange := func(session *testkit.TestKit, query string) {
+		plan := session.MustQuery("explain format='brief' " + query).Rows()
+		for _, row := range plan {
+			if strings.Contains(row[0].(string), "IndexRangeScan") &&
+				strings.Contains(row[3].(string), "index:idx_w(") &&
+				strings.Contains(row[4].(string), "range:[52,52]") {
+				return
+			}
+		}
+		require.Failf(t, "expected an equality range on idx_w", "query: %s, plan: %v", query, plan)
+	}
 
 	for _, definition := range []string{
 		"create table t_expr(id int primary key, d date, key idx_w((week(d))))",
@@ -2234,11 +2247,13 @@ func TestExpressionIndexWeekMode(t *testing.T) {
 		other.MustExec("set default_week_format=0")
 		other.MustExec("insert into t_expr values (2,'2023-01-01')")
 		for _, session := range []*testkit.TestKit{tk, other} {
+			checkWeekIndexRange(session, "select id from t_expr force index(idx_w) where week(d,3)=52 order by id")
 			session.MustQuery("select id from t_expr force index(idx_w) where week(d,3)=52 order by id").Check(testkit.Rows("1", "2"))
 			session.MustExec("admin check table t_expr")
 		}
 		other.MustExec("update t_expr set d='2023-01-08' where id=2")
 		for _, session := range []*testkit.TestKit{tk, other} {
+			checkWeekIndexRange(session, "select id from t_expr force index(idx_w) where week(d,3)=52")
 			session.MustQuery("select id from t_expr force index(idx_w) where week(d,3)=52").Check(testkit.Rows("1"))
 			session.MustExec("admin check table t_expr")
 		}
