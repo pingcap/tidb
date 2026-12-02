@@ -8,9 +8,18 @@ go_test(
         "main_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
+=======
+    shard_count = 4,
+>>>>>>> 5d20b5fc6c4 (ddl: preserve read-only authorization for materialized view builds (#74000))
     deps = [
         "//pkg/config",
         "//pkg/ddl",
+<<<<<<< HEAD
+=======
+        "//pkg/errno",
+        "//pkg/parser/auth",
+>>>>>>> 5d20b5fc6c4 (ddl: preserve read-only authorization for materialized view builds (#74000))
         "//pkg/testkit",
         "//pkg/testkit/testfailpoint",
         "//tests/realtikvtest",

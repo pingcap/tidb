@@ -63,6 +63,7 @@ func TestJobCodec(t *testing.T) {
 			Location: &TimeZoneLocation{Name: tzName, Offset: tzOffset},
 		},
 	}
+<<<<<<< HEAD
 	job.FillArgs(&RenameTableArgs{OldSchemaID: 2, NewTableName: model.NewCIStr("table1")})
 	job.BinlogInfo.AddDBInfo(123, &DBInfo{ID: 1, Name: model.NewCIStr("test_history_db")})
 	job.BinlogInfo.AddTableInfo(123, &TableInfo{ID: 1, Name: model.NewCIStr("test_history_tbl")})
@@ -232,6 +233,13 @@ func TestJobCodec(t *testing.T) {
 			require.Equal(t, c.dependent, isDependent)
 		})
 	}
+=======
+	job.FillArgs(&RenameTableArgs{OldSchemaID: 2, NewTableName: ast.NewCIStr("table1")})
+	job.BinlogInfo.AddDBInfo(123, &DBInfo{ID: 1, Name: ast.NewCIStr("test_history_db")})
+	job.BinlogInfo.AddTableInfo(123, &TableInfo{ID: 1, Name: ast.NewCIStr("test_history_tbl")})
+	job.SetResumeReason(JobResumeReasonKVDiskFull)
+	job.SessionVars = map[string]string{"__tidb_mview_build_read_only_schema": "test"}
+>>>>>>> 5d20b5fc6c4 (ddl: preserve read-only authorization for materialized view builds (#74000))
 
 	require.Equal(t, false, job.IsCancelled())
 	b, err := job.Encode(false)
@@ -239,6 +247,11 @@ func TestJobCodec(t *testing.T) {
 	newJob := &Job{}
 	err = newJob.Decode(b)
 	require.NoError(t, err)
+<<<<<<< HEAD
+=======
+	require.Equal(t, job.RU, newJob.RU)
+	require.Equal(t, job.SessionVars, newJob.SessionVars)
+>>>>>>> 5d20b5fc6c4 (ddl: preserve read-only authorization for materialized view builds (#74000))
 	require.Equal(t, job.BinlogInfo, newJob.BinlogInfo)
 	require.NoError(t, err)
 	require.Greater(t, len(newJob.String()), 0)
@@ -261,6 +274,17 @@ func TestJobCodec(t *testing.T) {
 	err = newJob.Decode(b2)
 	require.NoError(t, err)
 	require.Greater(t, len(newJob.String()), 0)
+<<<<<<< HEAD
+=======
+	legacyJob := &Job{}
+	require.NoError(t, legacyJob.Decode([]byte(`{"id":1}`)))
+	require.Zero(t, legacyJob.RU)
+	require.Empty(t, legacyJob.SessionVars)
+	zeroRUJobBytes, err := legacyJob.Encode(true)
+	require.NoError(t, err)
+	require.NotContains(t, string(zeroRUJobBytes), `"ru"`)
+	require.NotContains(t, string(zeroRUJobBytes), `"session_vars"`)
+>>>>>>> 5d20b5fc6c4 (ddl: preserve read-only authorization for materialized view builds (#74000))
 
 	job.State = JobStateDone
 	require.True(t, job.IsDone())
@@ -312,6 +336,7 @@ func TestJobClone(t *testing.T) {
 		MultiSchemaInfo:     nil,
 		CheckSchemaReadOnly: true,
 	}
+	job.SessionVars = map[string]string{"__tidb_mview_build_read_only_schema": "test"}
 	clone := job.Clone()
 	require.Equal(t, job.ID, clone.ID)
 	require.Equal(t, job.Type, clone.Type)
@@ -321,6 +346,11 @@ func TestJobClone(t *testing.T) {
 	require.Equal(t, job.TableName, clone.TableName)
 	require.Equal(t, job.State, clone.State)
 	require.Equal(t, job.MultiSchemaInfo, clone.MultiSchemaInfo)
+<<<<<<< HEAD
+=======
+	require.Equal(t, job.ResumeReason, clone.ResumeReason)
+	require.Equal(t, job.SessionVars, clone.SessionVars)
+>>>>>>> 5d20b5fc6c4 (ddl: preserve read-only authorization for materialized view builds (#74000))
 	require.True(t, clone.CheckSchemaReadOnly)
 }
 
