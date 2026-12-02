@@ -35,6 +35,9 @@ type directKVEncoder struct {
 	*TableKVEncoder
 	columns      []directColumn
 	indexes      []directIndex
+	table        table.Table
+	primaryKey   *model.IndexInfo
+	handleBuf    []byte
 	handleOffset int
 	recordPrefix kv.Key
 	keyCodec     codec.Encoder
@@ -48,9 +51,8 @@ type directColumn struct {
 }
 
 type directIndex struct {
-	// Special local indexes use their table implementation for truncation,
-	// predicate evaluation and multi-value expansion.
-	general      table.Index
+	index table.Index
+	// Empty for indexes that need GenIndexKVIter for truncation, predicates or multi-value expansion.
 	offsets      []int
 	prefix       kv.Key
 	unique       bool
@@ -61,7 +63,7 @@ type directIndex struct {
 
 func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
 	t := tbl.Meta()
-	if t.IsCommonHandle || t.Partition != nil || len(tbl.WritableConstraint()) > 0 {
+	if t.Partition != nil || len(tbl.WritableConstraint()) > 0 {
 		return false
 	}
 	// The table encoder exposes only public columns. AddRecord also processes
@@ -80,7 +82,7 @@ func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
 		if idx.State != model.StatePublic {
 			return false
 		}
-		if !idx.IsColumnarIndex() {
+		if !idx.IsColumnarIndex() && !(idx.Primary && t.IsCommonHandle) {
 			hasRowIndex = true
 		}
 	}
@@ -93,6 +95,7 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 	// integer clustered primary key supplies the handle from its own offset.
 	p := &directKVEncoder{
 		TableKVEncoder: tableEncoder,
+		table:          tbl,
 		columns:        make([]directColumn, len(t.Columns)),
 		handleOffset:   len(t.Columns),
 		recordPrefix:   tbl.RecordPrefix(),
@@ -111,14 +114,27 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 		if idx.IsColumnarIndex() {
 			continue
 		}
-		plan := directIndex{values: make([]types.Datum, len(idx.Columns))}
-		if idx.HasPrefixIndex() || idx.HasCondition() || idx.MVIndex {
-			plan.general = index
-		} else {
+		if idx.Primary && t.IsCommonHandle {
+			p.primaryKey = idx
+			for _, pk := range idx.Columns {
+				col := t.Columns[pk.Offset]
+				full := pk.Length == types.UnspecifiedLength
+				// A full primary key column can be read from the handle unless
+				// its collation key loses information about the original value.
+				c := &p.columns[pk.Offset]
+				c.store = !full || types.NeedRestoredDataWithCollate(&col.FieldType, tbl.UseNewCollate())
+				c.indexed = c.indexed || full
+			}
+			continue
+		}
+		plan := directIndex{index: index, values: make([]types.Datum, len(idx.Columns))}
+		if !idx.HasPrefixIndex() && !idx.HasCondition() && !idx.MVIndex {
 			plan.unique = idx.Unique
 			plan.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
-			restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
-			plan.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
+			if !t.IsCommonHandle {
+				restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
+				plan.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
+			}
 			plan.entries = make([]kv.Entry, 1)
 			for _, col := range idx.Columns {
 				plan.offsets = append(plan.offsets, col.Offset)
@@ -152,11 +168,19 @@ func (p *directKVEncoder) Encode(source []types.Datum, rowID int64) (*lightningk
 			}
 		}
 	}
-	handle := kv.IntHandle(row[p.handleOffset].GetInt64())
+	handle, err := p.rowHandle(loc, row)
+	if err != nil {
+		return p.Record2KV(row, source, rowID)
+	}
 	// Fall back with the prepared row before publishing any KV. Re-evaluating
 	// SET expressions, defaults or generated IDs here could change their values.
 	for i := range p.indexes {
-		if err := p.indexes[i].encode(ctx.ErrCtx(), loc, row, p.columns, handle); err != nil {
+		idx := &p.indexes[i]
+		var restored []types.Datum
+		if p.primaryKey != nil {
+			restored = tables.TryGetHandleRestoredDataWrapper(p.table, row, nil, idx.index.Meta())
+		}
+		if err := idx.encode(ctx.ErrCtx(), loc, row, p.columns, handle, restored); err != nil {
 			return p.Record2KV(row, source, rowID)
 		}
 	}
@@ -181,9 +205,30 @@ func (p *directKVEncoder) Encode(source []types.Datum, rowID int64) (*lightningk
 	return pairs, nil
 }
 
-func (idx *directIndex) encode(ec errctx.Context, loc *time.Location, row []types.Datum, columns []directColumn, handle kv.IntHandle) error {
-	if idx.general != nil {
-		return idx.encodeGeneral(ec, loc, row, handle)
+func (p *directKVEncoder) rowHandle(loc *time.Location, row []types.Datum) (kv.Handle, error) {
+	if p.primaryKey == nil {
+		return kv.IntHandle(row[p.handleOffset].GetInt64()), nil
+	}
+	p.handleBuf = p.handleBuf[:0]
+	for _, col := range p.primaryKey.Columns {
+		if col.Length == types.UnspecifiedLength {
+			p.handleBuf = append(p.handleBuf, p.columns[col.Offset].key...)
+			continue
+		}
+		value := row[col.Offset]
+		tablecodec.TruncateIndexValue(&value, col, p.table.Meta().Columns[col.Offset])
+		var err error
+		p.handleBuf, err = p.keyCodec.EncodeKey(loc, p.handleBuf, value)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return kv.NewCommonHandle(p.handleBuf)
+}
+
+func (idx *directIndex) encode(ec errctx.Context, loc *time.Location, row []types.Datum, columns []directColumn, handle kv.Handle, restored []types.Datum) error {
+	if idx.offsets == nil {
+		return idx.encodeGeneral(ec, loc, row, handle, restored)
 	}
 	entry := &idx.entries[0]
 	entry.Key = append(entry.Key[:0], idx.prefix...)
@@ -197,25 +242,33 @@ func (idx *directIndex) encode(ec errctx.Context, loc *time.Location, row []type
 	}
 	// Non-unique keys and unique keys containing NULL include the row handle.
 	if !distinct {
-		entry.Key = append(entry.Key, codec.IntHandleFlag)
-		entry.Key = codec.EncodeInt(entry.Key, handle.IntValue())
+		if handle.IsInt() {
+			entry.Key = append(entry.Key, codec.IntHandleFlag)
+			entry.Key = codec.EncodeInt(entry.Key, handle.IntValue())
+		} else {
+			entry.Key = append(entry.Key, handle.Encoded()...)
+		}
 	}
 	var err error
-	entry.Value, err = idx.valueEncoder.Encode(loc, distinct, false, idx.values, handle, entry.Value)
+	if handle.IsInt() {
+		entry.Value, err = idx.valueEncoder.Encode(loc, distinct, false, idx.values, handle, entry.Value)
+	} else {
+		entry.Value, err = idx.index.GenIndexValue(ec, loc, distinct, false, idx.values, handle, restored, entry.Value)
+	}
 	return err
 }
 
-func (idx *directIndex) encodeGeneral(ec errctx.Context, loc *time.Location, row []types.Datum, handle kv.IntHandle) error {
+func (idx *directIndex) encodeGeneral(ec errctx.Context, loc *time.Location, row []types.Datum, handle kv.Handle, restored []types.Datum) error {
 	idx.entries = idx.entries[:0]
-	matches, err := idx.general.MeetPartialCondition(row)
+	matches, err := idx.index.MeetPartialCondition(row)
 	if err != nil || !matches {
 		return err
 	}
-	idx.values, err = idx.general.FetchValues(row, idx.values)
+	idx.values, err = idx.index.FetchValues(row, idx.values)
 	if err != nil {
 		return err
 	}
-	iter := idx.general.GenIndexKVIter(ec, loc, idx.values, handle, nil)
+	iter := idx.index.GenIndexKVIter(ec, loc, idx.values, handle, restored)
 	for iter.Valid() {
 		n := len(idx.entries)
 		idx.entries = slices.Grow(idx.entries, 1)[:n+1]

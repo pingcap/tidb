@@ -270,6 +270,8 @@ func TestDirectKVEncoderRowPreparation(t *testing.T) {
 	}{
 		{"unsigned clustered", "id bigint unsigned primary key clustered, s varchar(32), key(s)",
 			[][]types.Datum{types.MakeDatums("18446744073709551615", "a"), types.MakeDatums("9223372036854775808", "b")}, []int{2, 2}},
+		{"string clustered", "id varchar(32) primary key clustered, n int, key(n,id)",
+			[][]types.Datum{types.MakeDatums("杭州É  ", nil), types.MakeDatums("B", "7")}, []int{2, 2}},
 		{"implicit row handle", "v double, e enum('a','b'), j json, key(v,e),key(e)",
 			[][]types.Datum{types.MakeDatums("1.5", "a", `{"a":1}`), types.MakeDatums("-1.25", "b", "[]")}, []int{3, 3}},
 		{"nonclustered primary", "id varchar(32) primary key nonclustered, v float, key(v)",
@@ -310,6 +312,40 @@ func TestDirectKVEncoderRowPreparation(t *testing.T) {
 				require.EqualValues(t, 9000000, fastAllocs.Get(autoid.AutoRandomType).Base())
 			}
 		})
+	}
+}
+
+func TestDirectKVEncoderCommonHandle(t *testing.T) {
+	tbl := newKVEncoderTestTable(t, `create table t(
+		seq bigint, code varchar(32), label varchar(32), n int, j json,
+		primary key (code(3), seq, label) clustered,
+		unique key(n), key(label,seq), key(code(2)), key(n,code) where n is not null,
+		key((cast(j as signed array)))) charset=utf8mb4 collate=utf8mb4_general_ci`)
+	require.True(t, tbl.Meta().IsCommonHandle)
+	rows := [][]types.Datum{
+		types.MakeDatums(-1, "杭州Élong", "AbC  ", 3, "[1,2,2]"),
+		types.MakeDatums(2, "résumé", "É", nil, "[]"),
+	}
+	for _, version := range []uint16{0, 1} {
+		for _, newCollation := range []bool{false, true} {
+			t.Run(fmt.Sprintf("v%d/newCollation=%t", version, newCollation), func(t *testing.T) {
+				meta := tbl.Meta().Clone()
+				meta.CommonHandleVersion = version
+				worker, err := tables.TableFromMetaWithCollate(newCollation, lightningkv.NewPanickingAllocators(false), meta)
+				require.NoError(t, err)
+				en, _ := newTestKVEncoder(t, worker, importer.NewKVEncoder, mysql.ModeStrictAllTables)
+				ref, _ := newTestKVEncoder(t, worker, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
+				require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
+				for i, row := range rows {
+					id := int64(i + 100)
+					want, err := ref.Encode(row, id)
+					require.NoError(t, err)
+					got, err := en.Encode(row, id)
+					require.NoError(t, err)
+					require.Equal(t, want.Pairs, got.Pairs)
+				}
+			})
+		}
 	}
 }
 
@@ -375,7 +411,7 @@ func TestDirectKVEncoderFallback(t *testing.T) {
 	t.Cleanup(func() { vardef.EnableCheckConstraint.Store(oldCheckConstraint) })
 	for _, schema := range []string{
 		"id bigint primary key clustered, a int",
-		"id varchar(32) primary key clustered, a int, key(a)",
+		"id varchar(32) primary key clustered, a int",
 	} {
 		tbl := newKVEncoderTestTable(t, "create table t("+schema+")")
 		en, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
