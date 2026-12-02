@@ -461,13 +461,15 @@ func TestExplainFormatInCtx(t *testing.T) {
 	require.Equal(t, tk.Session().GetSessionVars().StmtCtx.ExplainFormat, types.ExplainFormatROW)
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
 	for _, format := range explainFormats {
-		tk.MustExec(fmt.Sprintf("explain analyze format = '%v' select * from t", format))
-		require.Equal(t, tk.Session().GetSessionVars().StmtCtx.InExplainStmt, true)
-		require.Equal(t, tk.Session().GetSessionVars().StmtCtx.ExplainFormat, format)
-		if format != types.ExplainFormatPlanCache {
-			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
-		} else {
-			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		for _, inputFormat := range []string{format, strings.ToUpper(format)} {
+			tk.MustExec(fmt.Sprintf("explain analyze format = '%v' select * from t", inputFormat))
+			require.Equal(t, tk.Session().GetSessionVars().StmtCtx.InExplainStmt, true)
+			require.Equal(t, tk.Session().GetSessionVars().StmtCtx.ExplainFormat, format)
+			if format != types.ExplainFormatPlanCache {
+				tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+			} else {
+				tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+			}
 		}
 	}
 }

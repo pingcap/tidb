@@ -285,9 +285,6 @@ func (p *PointGetPlan) SetOutputNames(names types.NameSlice) {
 	p.outputNames = names
 }
 
-// AppendChildCandidate implements PhysicalPlan interface.
-func (*PointGetPlan) AppendChildCandidate() {}
-
 const emptyPointGetPlanSize = int64(unsafe.Sizeof(PointGetPlan{}))
 
 // MemoryUsage return the memory usage of PointGetPlan
@@ -629,9 +626,6 @@ func (p *BatchPointGetPlan) OutputNames() types.NameSlice {
 func (p *BatchPointGetPlan) SetOutputNames(names types.NameSlice) {
 	p.names = names
 }
-
-// AppendChildCandidate implements PhysicalPlan interface.
-func (*BatchPointGetPlan) AppendChildCandidate() {}
 
 const emptyBatchPointGetPlanSize = int64(unsafe.Sizeof(BatchPointGetPlan{}))
 
