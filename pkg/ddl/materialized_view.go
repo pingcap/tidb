@@ -332,6 +332,16 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		return err
 	}
 
+	if sel.Where != nil {
+		// Current-time functions can be folded within one statement, but their
+		// results can change between refreshes without producing any MLog rows.
+		currentTimeChecker := &mviewCurrentTimeChecker{}
+		sel.Where.Accept(currentTimeChecker)
+		if currentTimeChecker.hasCurrentTime {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		}
+	}
+
 	// Validate Stage-1 query contract and ensure MV LOG columns cover query references.
 	queryAnalysis, err := validateCreateMaterializedViewQuery(
 		ctx,
@@ -1938,13 +1948,6 @@ func validateCreateMaterializedViewQuery(
 	}
 
 	if sel.Where != nil {
-		// Current-time functions can be folded within one statement, but their
-		// results can change between refreshes without producing any MLog rows.
-		currentTimeChecker := &mviewCurrentTimeChecker{}
-		sel.Where.Accept(currentTimeChecker)
-		if currentTimeChecker.hasCurrentTime {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
-		}
 		expr, err := buildMViewSingleTableExpr(sctx, baseTableName, fromAlias, baseTableInfo, sel.Where)
 		if err != nil {
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause is not supported")
