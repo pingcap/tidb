@@ -541,6 +541,10 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// into the enclosing stage.
     fn release(&mut self, _handle: StagingHandle) {}
 
+    /// Go `MemBuffer.RemoveFromBuffer(key)`: drops the key's buffered
+    /// write. A backend that stages nothing has none to drop.
+    fn remove_from_buffer(&mut self, _key: &Key) {}
+
     /// Go `MemBuffer.InspectStage(h, f)`: every key written since `handle`
     /// was opened, once, with its flags and current value (empty for a
     /// deletion). A backend that stages nothing reports nothing.

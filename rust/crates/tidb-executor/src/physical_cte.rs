@@ -439,6 +439,7 @@ impl CteProducer {
             return Ok(());
         }
 
+        let mut iter_num: u64 = 0;
         loop {
             let mut chunk = self
                 .recursive
@@ -455,6 +456,17 @@ impl CteProducer {
                     .ok_or_else(|| ExecError::internal("recursive CTE output storage is absent"))?
                     .add_chunk(chunk)?;
                 continue;
+            }
+            iter_num += 1;
+            if let Some(max_iter) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertIterTableSpillToDisk") {
+                if iter_num > 0
+                    && iter_num < max_iter.int() as u64
+                    && self.iter_in.lock().unwrap().disk_bytes() == 0
+                    && self.iter_out.as_ref().map_or(0, |output| output.disk_bytes()) == 0
+                    && self.result.lock().unwrap().disk_bytes() == 0
+                {
+                    panic!("assert row container spill disk failed");
+                }
             }
 
             self.finish_iteration()?;

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/test/cte/cte_test.go` (`TestCTEPanic`), on the mock
+//! Go `pkg/executor/test/cte/cte_test.go` (`TestCTEPanic`,
+//! `TestCTEIterationMemTracker`), on the mock
 //! store through the session, as Go's testkit runs it.
 
 use crate::support::testkit::*;
@@ -33,4 +34,35 @@ fn test_cte_panic() {
             .to_string();
         assert!(err.contains(fp), "{err}");
     }
+}
+
+/// Go `TestCTEIterationMemTracker`: under a 10-byte quota with the `log`
+/// OOM action, every recursive iteration finds a CTE storage spilled
+/// (`assertIterTableSpillToDisk`). Go draws the rows from `rand.Intn(100)`;
+/// any values in that range serve.
+#[test]
+fn test_cte_iteration_mem_tracker() {
+    let mut tk = TestKit::new();
+    let mut insert = "insert into t1 values(0)".to_owned();
+    let row_num = 1000;
+    for i in 1..row_num {
+        insert.push_str(&format!(", ({})", (i * 37) % 100));
+    }
+    tk.must_exec("use test;");
+    tk.must_exec("drop table if exists t1;");
+    tk.must_exec("create table t1(c1 int);");
+    tk.must_exec(&insert);
+
+    tk.must_exec("set @@cte_max_recursion_depth=1000000");
+    tk.must_exec("set global tidb_mem_oom_action = 'log';");
+    tk.must_exec("set @@tidb_mem_quota_query=10;");
+    let max_iter = 5000;
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/assertIterTableSpillToDisk",
+        &format!("return({max_iter})"),
+    );
+    tk.must_query(&format!(
+        "explain analyze with recursive cte1 as (select c1 from t1 union all select c1 + 1 c1 from cte1 where c1 < {max_iter}) select * from cte1"
+    ));
+    tk.must_exec("set global tidb_mem_oom_action = default;");
 }

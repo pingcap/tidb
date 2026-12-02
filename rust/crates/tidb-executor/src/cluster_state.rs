@@ -79,16 +79,22 @@ impl ViewerState {
         let client = self.cluster_config.clone().ok_or_else(|| {
             DriverError::unsupported("CLUSTER_CONFIG live retrieval is not installed")
         })?;
-        let topology = self.cluster_topology.clone().ok_or_else(|| {
-            DriverError::unsupported("CLUSTER_CONFIG cluster discovery is not installed")
-        })?;
         let mut warnings: Vec<String> = Vec::new();
-        let servers = topology.servers(&mut warnings);
+        let mut servers = match self.cluster_topology.clone() {
+            Some(topology) => topology.servers(&mut warnings).map_err(DriverError::unsupported),
+            None => Err(DriverError::unsupported("CLUSTER_CONFIG cluster discovery is not installed")),
+        };
         for warning in warnings.drain(..) {
             ctx.append_warning_parts(1105, &warning);
         }
-        let servers: Vec<_> = servers
-            .map_err(DriverError::unsupported)?
+        if let Some(mocked) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockClusterConfigServerInfo")
+            .map(|value| value.string())
+            .filter(|mocked| !mocked.is_empty())
+        {
+            // erase the error
+            servers = Ok(parse_failpoint_server_info(&mocked));
+        }
+        let servers: Vec<_> = servers?
             .into_iter()
             .filter(|server| {
                 filters
@@ -225,17 +231,8 @@ impl ViewerState {
             .map(|value| value.string())
             .filter(|servers| !servers.is_empty())
         {
-            Some(mocked) => mocked
-                .split(';')
-                .map(|server| {
-                    let parts: Vec<&str> = server.split(',').collect();
-                    tidb_domain::cluster_topology::ClusterServer {
-                        server_type: parts[0].to_owned(),
-                        address: parts[1].to_owned(),
-                        status_address: parts[2].to_owned(),
-                        ..Default::default()
-                    }
-                })
+            Some(mocked) => parse_failpoint_server_info(&mocked)
+                .into_iter()
                 .filter(|server| matches(&server.server_type, &server.address))
                 .collect(),
             None => servers,
@@ -1296,4 +1293,20 @@ impl ClusterTablesRetriever {
         }
         self.viewer.cluster_info_rows(ctx)
     }
+}
+
+/// Go `parseFailpointServerInfo`: `type,address,statusAddr` triples split by
+/// `;`.
+fn parse_failpoint_server_info(s: &str) -> Vec<tidb_domain::cluster_topology::ClusterServer> {
+    s.split(';')
+        .map(|server| {
+            let parts: Vec<&str> = server.split(',').collect();
+            tidb_domain::cluster_topology::ClusterServer {
+                status_address: parts[2].to_owned(),
+                address: parts[1].to_owned(),
+                server_type: parts[0].to_owned(),
+                ..Default::default()
+            }
+        })
+        .collect()
 }

@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use tidb_charset::Collation;
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_kv::storage::{StagingHandle, TableStorage};
+use tidb_kv::Key;
 use tidb_tablecodec::table_key::{decode_index_id, decode_row_key, decode_table_id};
 use tidb_tablecodec::{
     cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv_refs,
@@ -275,6 +276,85 @@ impl TableCommon {
             })
             .collect()
     }
+}
+
+/// Go `corruptMutations` (only used in tests): `cmds` is a comma separated
+/// list, each a kind of corruption to the stage's mutations. The injection
+/// depends on the actual encoding rules.
+fn corrupt_mutations(
+    physical_table_id: i64,
+    store: &mut dyn TableStorage,
+    sh: StagingHandle,
+    cmds: &str,
+) -> Result<(), KvTableError> {
+    let (mut index_mutations, _) = collect_table_mutations_from_buffer_stage(physical_table_id, &*store, sh)?;
+    // Go's `key[len(key)-1]++` on a byte.
+    let bump = |bytes: &mut Vec<u8>| {
+        let last = bytes.last_mut().expect("a nonempty key or value");
+        *last = last.wrapping_add(1);
+    };
+    for cmd in cmds.split(',') {
+        match cmd {
+            // an extra index mutation
+            "extraIndex" => {
+                let Some(index_mutation) = index_mutations.first() else {
+                    continue;
+                };
+                let mut key = index_mutation.key.clone();
+                bump(&mut key);
+                if index_mutation.value.is_empty() {
+                    store.delete(Key::from(key))?;
+                } else {
+                    store.set(Key::from(key), index_mutation.value.clone())?;
+                }
+            }
+            // an index mutation is missing; "missingIndex" should be placed in
+            // front of "extraIndex"es, in case it removes the mutation that
+            // was just added
+            "missingIndex" => {
+                store.remove_from_buffer(&Key::from(index_mutations[0].key.clone()));
+            }
+            // a corrupted index mutation. Go bumps the mutation's own key
+            // slice, which later commands see.
+            "corruptIndexKey" => {
+                let index_mutation = &mut index_mutations[0];
+                store.remove_from_buffer(&Key::from(index_mutation.key.clone()));
+                bump(&mut index_mutation.key);
+                if index_mutation.value.is_empty() {
+                    store.delete(Key::from(index_mutation.key.clone()))?;
+                } else {
+                    store.set(Key::from(index_mutation.key.clone()), index_mutation.value.clone())?;
+                }
+            }
+            "corruptIndexValue" => {
+                let Some(index_mutation) = index_mutations.first_mut() else {
+                    continue;
+                };
+                if !index_mutation.value.is_empty() {
+                    bump(&mut index_mutation.value);
+                    store.set(Key::from(index_mutation.key.clone()), index_mutation.value.clone())?;
+                }
+            }
+            _ => {
+                return Err(KvTableError::Mysql(tidb_terror::MysqlError::unknown(format!(
+                    "unknown command to corrupt mutation: {cmd}"
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Go `injectMutationError`.
+pub(super) fn inject_mutation_error(
+    physical_table_id: i64,
+    store: &mut dyn TableStorage,
+    sh: StagingHandle,
+) -> Result<(), KvTableError> {
+    if let Some(commands) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/corruptMutations") {
+        return corrupt_mutations(physical_table_id, store, sh, &commands.string());
+    }
+    Ok(())
 }
 
 /// Go `collectTableMutationsFromBufferStage`: the stage's index mutations

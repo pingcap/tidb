@@ -4950,6 +4950,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "tidb-charset",
+ "tidb-failpoint",
  "tidb-go-url",
  "tidb-goruntime",
  "tidb-jemalloc",

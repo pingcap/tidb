@@ -1317,6 +1317,19 @@ fn redact_url() {
     }
 }
 
+/// Go `forceRedactURL` (enabled by the importinto realtikv tests): every URL
+/// redacts as an s3 one, so a gs URL keeps and masks the s3 credentials.
+#[test]
+fn redact_url_force_redact_url() {
+    let url = "gs://test-show-job/t.csv?access-key=aaaaaa&secret-access-key=bbbbbb&endpoint=http://127.0.0.1:4443/storage/v1/";
+    assert_eq!(tidb_ast::redact_url(url), "gs://test-show-job/t.csv?endpoint=xxxxxx");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/parser/ast/forceRedactURL", "return(true)");
+    assert_eq!(
+        tidb_ast::redact_url(url),
+        "gs://test-show-job/t.csv?access-key=xxxxxx&endpoint=xxxxxx&secret-access-key=xxxxxx"
+    );
+}
+
 /// `pkg/parser/ast/misc_test.go::TestAddQueryWatchStmtRestore`.
 #[test]
 fn add_query_watch_stmt_restore() {

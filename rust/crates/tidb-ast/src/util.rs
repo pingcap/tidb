@@ -126,7 +126,11 @@ pub fn redact_url(value: &str) -> String {
     u.raw_fragment.clear();
     // The allowlist maps known options to whether their values are masked.
     // Unknown keys may be new secrets, misspellings or parts of split values.
-    let query_keys: &[(&str, bool)] = match identifier_to_lower(&String::from_utf8_lossy(&u.scheme)).as_str() {
+    let mut scheme = String::from_utf8_lossy(&u.scheme).into_owned();
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/parser/ast/forceRedactURL", |_| {
+        scheme = "s3".to_owned();
+    });
+    let query_keys: &[(&str, bool)] = match identifier_to_lower(&scheme).as_str() {
         "s3" | "ks3" | "oss" => &[
             // Endpoints can embed userinfo or signed query credentials.
             ("endpoint", true),

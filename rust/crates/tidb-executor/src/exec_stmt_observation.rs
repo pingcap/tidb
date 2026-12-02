@@ -549,6 +549,11 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             exec_retry_time: phases.exec_retry_time(elapsed),
             ..tidb_variable::slow_log::SlowQueryLogItems::default()
         };
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed").is_some_and(|val| val.bool())
+            && !items.is_sync_stats_failed
+        {
+            panic!("isSyncStatsFailed should be true");
+        }
         let vars = tidb_variable::slow_log::SlowLogSessionVars {
             client_ip: login.as_ref().map(|(_, host)| host.clone()),
             user: login,
@@ -701,11 +706,15 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             return;
         }
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
+        let mut last_ru_consumption = observation.ru_details.read_ru() + observation.ru_details.write_ru();
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRUConsumption").is_some() {
+            last_ru_consumption = observation.text.len() as f64;
+        }
         self.session_vars_mut().last_query_info = tidb_sessionstates::QueryInfo {
             txn_scope: "global".to_owned(),
             start_ts,
             for_update_ts,
-            ru_consumption: observation.ru_details.read_ru() + observation.ru_details.write_ru(),
+            ru_consumption: last_ru_consumption,
             // Go `statementRUTotal` (57214209653): `finishStatementRU`'s
             // total, which the classic kernel leaves 0 (Go's statement RU
             // collection is NextGen's).

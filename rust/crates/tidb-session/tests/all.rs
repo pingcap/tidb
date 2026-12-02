@@ -21,6 +21,7 @@ use tidb_jemalloc as _;
 tidb_planner_init::link!();
 
 mod planner_core_casetest_index_index_test;
+mod session_test_variable_variable_test;
 mod support;
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.

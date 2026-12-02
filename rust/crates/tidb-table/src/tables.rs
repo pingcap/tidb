@@ -4383,6 +4383,7 @@ impl TableCommon {
             ctx,
             row_encoding,
         )?;
+        mutation_checker::inject_mutation_error(physical_id, store, sh)?;
         if stats_ctx.is_some_and(tidb_tblctx::MutateContext::enable_mutation_checker) {
             self.check_data_consistency(&*store, &zone, physical_id, Some(row), None, sh)?;
         }
@@ -4830,6 +4831,7 @@ impl TableCommon {
                 ctx,
             )?;
         }
+        mutation_checker::inject_mutation_error(new_physical_id, store, sh)?;
         if ctx.enable_mutation_checker() {
             self.check_data_consistency(&*store, &zone, new_physical_id, Some(row), old_row, sh)?;
         }
@@ -4859,6 +4861,22 @@ impl TableCommon {
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
+        let sh = store.staging();
+        let removed = self.delete_row_staged(store, handle, ctx, sh);
+        match &removed {
+            Ok(()) => store.release(sh),
+            Err(_) => store.cleanup(sh),
+        }
+        removed
+    }
+
+    fn delete_row_staged(
+        &mut self,
+        store: &mut dyn TableStorage,
+        handle: &TableHandle,
+        ctx: &dyn tidb_tblctx::MutateContext,
+        sh: tidb_kv::storage::StagingHandle,
+    ) -> Result<(), KvTableError> {
         let Some(key) = self.stored_record_key(store, handle)? else {
             return Ok(());
         };
@@ -4879,10 +4897,14 @@ impl TableCommon {
         store
             .delete_with_assertion(key, remove_record_assertion(ctx))
             .map_err(KvTableError::from)?;
-        if let Some(row) = removed_row {
-            self.double_write_remove(store, physical_id, &row, handle, ctx)?;
+        if let Some(row) = &removed_row {
+            self.double_write_remove(store, physical_id, row, handle, ctx)?;
         }
+        mutation_checker::inject_mutation_error(physical_id, store, sh)?;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
+        if ctx.enable_mutation_checker() {
+            self.check_data_consistency(&*store, &ctx.session_zone(), physical_id, None, removed_row.as_deref(), sh)?;
+        }
         ctx.update_delta_for_table(physical_id, -1, 1);
         Ok(())
     }
@@ -4908,6 +4930,23 @@ impl TableCommon {
         old_row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
+        let sh = store.staging();
+        let removed = self.delete_old_row_staged(store, handle, old_row, ctx, sh);
+        match &removed {
+            Ok(()) => store.release(sh),
+            Err(_) => store.cleanup(sh),
+        }
+        removed
+    }
+
+    fn delete_old_row_staged(
+        &mut self,
+        store: &mut dyn TableStorage,
+        handle: &TableHandle,
+        old_row: &[Datum],
+        ctx: &dyn tidb_tblctx::MutateContext,
+        sh: tidb_kv::storage::StagingHandle,
+    ) -> Result<(), KvTableError> {
         let zone = ctx.session_zone();
         let physical_id = self.record_physical_id(old_row, ctx)?;
         let key = Key::from_bytes(encode_row_key_with_handle(
@@ -4925,7 +4964,11 @@ impl TableCommon {
             .delete_with_assertion(key, remove_record_assertion(ctx))
             .map_err(KvTableError::from)?;
         self.double_write_remove(store, physical_id, old_row, handle, ctx)?;
+        mutation_checker::inject_mutation_error(physical_id, store, sh)?;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
+        if ctx.enable_mutation_checker() {
+            self.check_data_consistency(&*store, &zone, physical_id, None, Some(old_row), sh)?;
+        }
         ctx.update_delta_for_table(physical_id, -1, 1);
         Ok(())
     }

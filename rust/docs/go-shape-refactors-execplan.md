@@ -946,6 +946,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-64 (2026-12-02) batch of eight: `mockRUConsumption`
+  (`TestLastQueryInfo`), `assertSyncStatsFailed` / `assertSyncWaitFailed`
+  (the sync-load timeout marks the statement; `MAX_EXECUTION_TIME` caps the
+  wait), `mockClusterConfigServerInfo` (erases discovery's error, shares
+  `parseFailpointServerInfo` with `mockClusterLogServerInfo`),
+  `mockStoreServerInfo` (`GetStoreServerInfo`, also in CLUSTER_INFO),
+  `forceRedactURL`, `assertIterTableSpillToDisk` (`TestCTEIterationMemTracker`)
+  and `corruptMutations` / `injectMutationError` (`TableStorage::remove_from_buffer`
+  over client-go's ART, which panics as Go's does). Found: `RemoveRecord`
+  never ran `checkDataConsistency` (Go stages and checks it), and DELETE
+  reported a table-layer error (8140, `ErrTempTableFull`) as a 1105.
+  Deferred (no Rust call point): `mockGetServerInfo`, `mockGetTiProxyServerInfo`
+  (Rust has no process-global `infosync.GetServerInfo` /
+  `GetTiProxyServerInfo`; each crate reads its own syncer).
 - [x] R5-63 (2026-12-02) copr `disable-collect-execution`; found the cop transport
   collected runtime stats with `EnableCollectExecutionInfo` off (Go's `it.stats`
   is nil then); `TestFix31038`.

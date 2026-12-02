@@ -634,6 +634,11 @@ impl MutationBuffer {
         self.state().memdb.release(handle);
     }
 
+    /// Go `MemBuffer.RemoveFromBuffer(key)`.
+    pub fn remove_from_buffer(&self, key: &Key) {
+        self.state().memdb.write(|buffer| buffer.remove_from_buffer(key.as_bytes()));
+    }
+
     /// Go `MemBuffer.InspectStage(h, f)`.
     pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
         self.state().memdb.read(|buffer| {
@@ -1595,6 +1600,10 @@ impl TableStorage for ClusterTableStorage {
         if handle.0 != 0 {
             self.buffer.inspect_stage(handle.0, inspect);
         }
+    }
+
+    fn remove_from_buffer(&mut self, key: &Key) {
+        self.buffer.remove_from_buffer(key);
     }
 
     fn point_rpc_counts(&mut self) -> (u64, u64) {

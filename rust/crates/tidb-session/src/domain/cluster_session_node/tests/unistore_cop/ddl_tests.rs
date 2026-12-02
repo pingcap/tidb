@@ -6859,3 +6859,56 @@ fn test_process_modify_column_options_generated() {
     tk.must_query("select generation_expression from information_schema.columns where table_schema = 'test' and table_name = 't' and column_name = 'b'")
         .check(["`a` + 2"]);
 }
+
+/// Go `TestPlanStatsLoadTimeout`'s failpoints (its paths are stale in Go's
+/// test; these are the sites'): a statement whose sync load fails goes on
+/// with pseudo statistics under `tidb_stats_load_pseudo_timeout` and its slow
+/// log records the failure (`assertSyncStatsFailed`), and
+/// `MAX_EXECUTION_TIME` caps the sync wait (`assertSyncWaitFailed`, issue
+/// 50872).
+#[test]
+fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(316)).unwrap();
+    rows(&mut session, "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a))");
+    rows(&mut session, "INSERT INTO test.t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)");
+    rows(&mut session, "SET @@session.tidb_analyze_version = 2");
+    rows(&mut session, "ANALYZE TABLE test.t ALL COLUMNS");
+    let table_id = match rows(
+        &mut session,
+        "SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't'",
+    )[0][0]
+    {
+        Datum::Int(id) => id,
+        ref other => panic!("table id: {other:?}"),
+    };
+    let stats = &stack.factory.stats;
+    let evict = || {
+        let evicted = Arc::new(stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable));
+        evicted.hist_coll.drop_evicted();
+        stats.publish_analyzed_table(table_id, evicted);
+        assert!(stats.get(table_id).unwrap().column_load_needed(3, true).1);
+    };
+    rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = ON");
+    rows(&mut session, "SET @@session.tidb_slow_log_threshold = 0");
+    rows(&mut session, "SET @@session.tidb_stats_load_sync_wait = 100");
+
+    evict();
+    {
+        let _fail = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail",
+            "return(true)",
+        );
+        let _assert = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed", "return(true)");
+        // not fail sql for timeout when pseudo=true
+        rows(&mut session, "select * from test.t where c > 1");
+    }
+
+    evict();
+    {
+        let _assert =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed", "return(true)");
+        rows(&mut session, "select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1");
+    }
+    rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT");
+}

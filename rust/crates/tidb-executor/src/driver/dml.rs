@@ -2452,6 +2452,10 @@ fn handle_partition_write_error(
 pub(crate) fn kv_read_error(operation: &str, error: tidb_table::tables::KvTableError) -> DriverError {
     match error {
         tidb_table::tables::KvTableError::Storage(error) => error.into(),
+        // The table layer's own error (the mutation checker's
+        // `ErrInconsistentIndexedValue`, `ErrTempTableFull`, ...) keeps the
+        // identity Go returns it with.
+        tidb_table::tables::KvTableError::Mysql(error) => DriverError::Exec(ExecError::Mysql(error)),
         // A row that could not be READ is a runtime storage/decode failure;
         // Go surfaces it through its generic 1105 path -- never a 1064, which
         // would tell the client its SQL TEXT was at fault.
