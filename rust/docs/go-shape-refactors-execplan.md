@@ -946,6 +946,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-67 (2026-12-02) DDL `mockErrEntrySizeTooLarge`
+  (`TestDDLJobErrEntrySizeTooLarge`, `TestDDLJobErrorCount`). Found: a job
+  update too large to save was returned as a step error (the job retried);
+  Go's `handleUpdateJobError` cancels it, discards the step, cleans its
+  binlog info and moves it to history with `ErrEntryTooLarge`, counted once.
 - [x] R5-66 (2026-12-02) batch: `unistoreRPCDeadlineExceeded`
   (`TestTiKVClientReadTimeout`), `analyzeColumnsRequestBuilt`
   (`TestAnalyzeBuildsRequest`), `mockCopCacheInUnistore`

@@ -3358,13 +3358,70 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         step_state.restore_all(&mut active.job, step.run_error.as_ref());
         step.update_raw_args = false;
     }
-    let mut update_err = update_ddl_job_2_table(&session, start_ts, &mut active.job, step.update_raw_args).err();
+    let raw_args_before_update = matches!(
+        active.job.type_,
+        ActionType::ACTION_TRUNCATE_TABLE | ActionType::ACTION_TRUNCATE_TABLE_PARTITION
+    )
+    .then(|| active.job.raw_args.clone());
+    // Go `w.updateDDLJob`.
+    let mut update_err = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge")
+        .is_some_and(|val| val.bool())
+    {
+        Some(DdlPlanError::Source(tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE.clone()))
+    } else {
+        update_ddl_job_2_table(&session, start_ts, &mut active.job, step.update_raw_args).err()
+    };
     tidb_failpoint::inject_call_ref::<AfterUpdateJobToTable>(
         "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable",
         |f| f(&active.job, &mut update_err),
     );
+    // Go `handleUpdateJobError`: a job too large to save is cancelled, its
+    // step discarded, and moved to history with that error.
     if let Some(error) = update_err {
-        return Err(error);
+        if !error.equal(&tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE) {
+            return Err(error);
+        }
+        tidb_log::warn(
+            "update DDL job failed",
+            &[
+                tidb_log::Field::new("job", tidb_log::Value::Str(active.job.to_string())),
+                tidb_logutil::zap_error(&error),
+            ],
+        );
+        step.write = job_only_write(ddl_job_id, Vec::new());
+        schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
+        // Discard rolled-back schema metadata and reduce the history entry
+        // size.
+        if let Some(binlog) = active.job.binlog_info.as_ref() {
+            binlog.write().clean();
+        }
+        active.job.last_schema_version = 0;
+        active.job.error = Some(GoShared::new(error.to_job_error()));
+        active.job.error_count += 1;
+        active.job.schema_state = SchemaState::NONE;
+        active.job.state = JobState::CANCELLED;
+        match raw_args_before_update {
+            // Decode the original arguments for cleanup without growing the
+            // history entry.
+            Some(raw_args) => {
+                let mut cleanup_job = Job::default();
+                cleanup_job.id = active.job.id;
+                cleanup_job.type_ = active.job.type_;
+                cleanup_job.schema_id = active.job.schema_id;
+                cleanup_job.table_id = active.job.table_id;
+                cleanup_job.version = active.job.version;
+                cleanup_job.raw_args = raw_args;
+                rollingback::delete_affinity_groups_of_cancelled_job(
+                    &mut JobTxn::new(snapshot, start_ts, step_session(&schema_state.worker)),
+                    &mut cleanup_job,
+                );
+            }
+            None => rollingback::delete_affinity_groups_of_cancelled_job(
+                &mut JobTxn::new(snapshot, start_ts, step_session(&schema_state.worker)),
+                &mut active.job,
+            ),
+        }
+        return finish_persisted_ddl_job(&mut active, start_ts, &session).map(PersistedDdlJobPlan::Step);
     }
     // Only a new diff publishes a schema version; cancellation is not a
     // publication of whatever catalog version happened to be read.

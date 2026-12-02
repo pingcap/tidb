@@ -174,6 +174,7 @@ mod executor_test_oomtest_oom_test;
 mod executor_test_plancache_plan_cache_test;
 mod executor_test_seqtest_prepared_test;
 mod executor_test_seqtest_seq_executor_test;
+mod ddl_db_test;
 mod ddl_table_split_test;
 mod executor_copr_cache_test;
 mod executor_executor_failpoint_test;
