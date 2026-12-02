@@ -291,7 +291,12 @@ func TestDirectKVEncoderRowPreparation(t *testing.T) {
 		{"mixed indexes", "id bigint primary key clustered, s varchar(32), n int, key(s,n),unique key(s(2)),key(n) where n is not null",
 			[][]types.Datum{types.MakeDatums("1", "杭州abc", "2"), types.MakeDatums("2", "杭州xyz", nil), types.MakeDatums("3", nil, "4")}, []int{4, 3, 4}},
 		{"multi-valued", "id bigint primary key clustered, j json, n int, index((cast(j as signed array))),key(n)",
-			[][]types.Datum{types.MakeDatums("1", "[1,2,2,3]", "1"), types.MakeDatums("2", "[]", "3"), types.MakeDatums("3", "[4]", "4")}, []int{5, 2, 3}},
+			[][]types.Datum{
+				types.MakeDatums("1", "[1,2,2,3]", "1"),
+				types.MakeDatums("2", "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70]", "2"),
+				types.MakeDatums("3", "[]", "3"),
+				types.MakeDatums("4", "[4]", "4"),
+			}, []int{5, 72, 2, 3}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -29,6 +29,13 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 )
 
+const (
+	// Cap iterator scratch retention so an outlier multi-valued row does not
+	// pin large expanded buffers for the remainder of the worker's chunk.
+	maxRetainedIteratorEntries = 64
+	maxRetainedIteratorBytes   = 64 << 10
+)
+
 // directKVEncoder encodes a row's record and index KVs directly into the
 // session membuffer instead of going through Table.AddRecord. It owns one
 // worker's scratch space and pre-encodes each column's comparable key fragment
@@ -100,14 +107,14 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 		keyCodec:       codec.NewEncoder(tbl.UseNewCollate()),
 	}
 	for i, c := range tableEncoder.Columns {
-		pk := c.IsPKHandleColumn(t)
-		if pk {
+		if c.IsPKHandleColumn(t) {
 			e.handleOffset = i
 		}
+		alwaysOmit, omitNull := tables.RecordColumnOmission(t, c, tbl.UseNewCollate())
 		e.columns[i] = directColumn{
 			id:            c.ID,
-			storeInRecord: !pk && !c.IsVirtualGenerated(),
-			omitNull:      c.GetDefaultValue() == nil && c.GetOriginDefaultValue() == nil,
+			storeInRecord: !alwaysOmit,
+			omitNull:      omitNull,
 		}
 	}
 	for _, index := range tbl.Indices() {
@@ -117,7 +124,7 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 			continue
 		}
 		if idx.Primary && t.IsCommonHandle {
-			e.initCommonHandlePK(tbl, idx)
+			e.initCommonHandlePK(idx)
 			continue
 		}
 		e.indexes = append(e.indexes, e.newIndexEncoder(tbl, index))
@@ -125,18 +132,11 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 	return e
 }
 
-func (e *directKVEncoder) initCommonHandlePK(tbl table.Table, idx *model.IndexInfo) {
-	t := tbl.Meta()
+func (e *directKVEncoder) initCommonHandlePK(idx *model.IndexInfo) {
 	e.commonHandlePK = idx
 	for _, pk := range idx.Columns {
-		col := t.Columns[pk.Offset]
-		full := pk.Length == types.UnspecifiedLength
-		// A full primary key column can be read from the handle unless
-		// its collation key loses information about the original value.
-		c := &e.columns[pk.Offset]
-		c.storeInRecord = !full || types.NeedRestoredDataWithCollate(&col.FieldType, tbl.UseNewCollate())
-		if full {
-			c.preencodeKey = true
+		if pk.Length == types.UnspecifiedLength {
+			e.columns[pk.Offset].preencodeKey = true
 		}
 	}
 }
@@ -208,6 +208,11 @@ func (e *directKVEncoder) encodeHandleAndIndexes(ec errctx.Context, loc *time.Lo
 			restored = tables.TryGetHandleRestoredDataWrapper(e.table, row, nil, idx.Meta())
 		}
 		if err := idx.encode(ec, loc, row, e.columns, handle, restored); err != nil {
+			for j := range i + 1 {
+				if e.indexes[j].useIndexIterator {
+					e.indexes[j].releaseOversizedIteratorScratch()
+				}
+			}
 			return nil, err
 		}
 	}
@@ -229,10 +234,14 @@ func (e *directKVEncoder) writeMemBuffer(ec errctx.Context, loc *time.Location, 
 		return nil, err
 	}
 	for i := range e.indexes {
-		for _, entry := range e.indexes[i].entries {
+		idx := &e.indexes[i]
+		for _, entry := range idx.entries {
 			if err := buf.Set(entry.Key, entry.Value); err != nil {
 				return nil, err
 			}
+		}
+		if idx.useIndexIterator {
+			idx.releaseOversizedIteratorScratch()
 		}
 	}
 	pairs := e.SessionCtx.TakeKvPairs()
@@ -326,4 +335,19 @@ func (idx *indexEncoder) encodeWithIterator(ec errctx.Context, loc *time.Locatio
 		}
 	}
 	return nil
+}
+
+func (idx *indexEncoder) releaseOversizedIteratorScratch() {
+	if cap(idx.entries) > maxRetainedIteratorEntries {
+		idx.entries = nil
+		return
+	}
+	retained := 0
+	for _, entry := range idx.entries[:cap(idx.entries)] {
+		retained += cap(entry.Key) + cap(entry.Value)
+		if retained > maxRetainedIteratorBytes {
+			idx.entries = nil
+			return
+		}
+	}
 }
