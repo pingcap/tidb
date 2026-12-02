@@ -65,7 +65,7 @@ func (o *DefaultJobOrchestrator) prepareTables(ctx context.Context, tables []*im
 				if err := egCtx.Err(); err != nil {
 					return errors.Trace(err)
 				}
-				identity, err := o.importIdentity(table)
+				identity, err := o.submitter.ImportIdentity(table)
 				if err != nil {
 					return err
 				}
@@ -90,19 +90,12 @@ func (o *DefaultJobOrchestrator) prepareTables(ctx context.Context, tables []*im
 	return prepared, nil
 }
 
-// importIdentity assumes source objects are immutable and the target is not
+// ImportIdentity assumes source objects are immutable and the target is not
 // recreated behind the same address/name. Only the digest is persisted: source
 // URLs and resource parameters can contain credentials.
-func (o *DefaultJobOrchestrator) importIdentity(table *importsdk.TableMeta) (string, error) {
-	cfg := o.config
-	submitter, ok := o.submitter.(*DefaultJobSubmitter)
-	if !ok {
-		submitter = &DefaultJobSubmitter{
-			config:                        cfg,
-			stripS3ExternalIDForImportSQL: cfg.TikvImporter.StripS3ExternalIDForImportSQL,
-		}
-	}
-	options := submitter.buildImportOptions(table)
+func (s *DefaultJobSubmitter) ImportIdentity(table *importsdk.TableMeta) (string, error) {
+	cfg := s.config
+	options := s.buildImportOptions(table)
 	options.GroupKey = ""
 	options.Detached = false
 	options.Thread = 0

@@ -54,6 +54,17 @@ func channelClosed(ch <-chan struct{}) bool {
 	}
 }
 
+// Keep identity preparation on the real submitter while mocking submission I/O.
+func newMockJobSubmitter(ctrl *gomock.Controller, cfg *config.Config) *mockimport.MockJobSubmitter {
+	if cfg == nil {
+		cfg = config.NewConfig()
+	}
+	submitter := mockimport.NewMockJobSubmitter(ctrl)
+	identityProvider := importinto.NewJobSubmitter(nil, cfg, "", log.L())
+	submitter.EXPECT().ImportIdentity(gomock.Any()).DoAndReturn(identityProvider.ImportIdentity).AnyTimes()
+	return submitter
+}
+
 // submittedCheckpoint exercises the real submission/checkpoint path when a test
 // needs a checkpoint compatible with its current table and configuration.
 func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.TableMeta) *importinto.TableCheckpoint {
@@ -62,7 +73,7 @@ func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.Tabl
 	cpMgr := importinto.NewFileCheckpointManager(filepath.Join(t.TempDir(), "checkpoints.json"))
 	require.NoError(t, cpMgr.Initialize(ctx))
 	ctrl := gomock.NewController(t)
-	submitter := mockimport.NewMockJobSubmitter(ctrl)
+	submitter := newMockJobSubmitter(ctrl, cfg)
 	submitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	monitor := mockimport.NewMockJobMonitor(ctrl)
 	submitter.EXPECT().SubmitTable(gomock.Any(), table).Return(&importinto.ImportJob{
@@ -70,7 +81,7 @@ func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.Tabl
 	}, nil)
 	monitor.EXPECT().WaitForJobs(gomock.Any(), gomock.Any()).Return(nil)
 	orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
-		Config: cfg, Submitter: submitter, CheckpointMgr: cpMgr, Monitor: monitor, Logger: log.L(),
+		Submitter: submitter, CheckpointMgr: cpMgr, Monitor: monitor, Logger: log.L(),
 	})
 	require.NoError(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table}))
 	cp, err := cpMgr.Get(ctx, common.UniqueTable(table.Database, table.Table))
@@ -80,6 +91,20 @@ func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.Tabl
 }
 
 func TestJobOrchestratorSubmitAndWait(t *testing.T) {
+	t.Run("identity preparation error stops preflight", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		submitter := mockimport.NewMockJobSubmitter(ctrl)
+		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+		table := &importsdk.TableMeta{Database: "db", Table: "t", TotalSize: 1, DataFiles: []importsdk.DataFileMeta{{Path: "t.csv"}}}
+		identityErr := errors.New("identity preparation failed")
+		cpMgr.EXPECT().Get(gomock.Any(), common.UniqueTable("db", "t")).Return(nil, nil)
+		submitter.EXPECT().ImportIdentity(table).Return("", identityErr)
+		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+			Submitter: submitter, CheckpointMgr: cpMgr, Monitor: mockimport.NewMockJobMonitor(ctrl), Logger: log.L(),
+		})
+		require.ErrorIs(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{table}), identityErr)
+		require.NoError(t, orchestrator.Cancel(context.Background()))
+	})
 	t.Run("preflight reads overlap within the concurrency limit", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
@@ -113,7 +138,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			}
 		}).AnyTimes()
 		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
-			Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+			Submitter: newMockJobSubmitter(ctrl, nil), CheckpointMgr: cpMgr,
 			Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(), SubmitConcurrency: 2,
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -142,7 +167,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 				}
 			}
 			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
-				Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+				Submitter: newMockJobSubmitter(ctrl, nil), CheckpointMgr: cpMgr,
 				Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(), SubmitConcurrency: 1,
 			})
 			require.ErrorIs(t, orchestrator.SubmitAndWait(ctx, tables), context.Canceled)
@@ -151,7 +176,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 	}
 	t.Run("canceled before submission has no group discovery authority", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		submitter := mockimport.NewMockJobSubmitter(ctrl)
+		submitter := newMockJobSubmitter(ctrl, nil)
 		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
 		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
 			Submitter: submitter, CheckpointMgr: cpMgr, Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
@@ -164,7 +189,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 	t.Run("no data skips checkpoint lookup", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
-			Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: mockimport.NewMockCheckpointManager(ctrl),
+			Submitter: newMockJobSubmitter(ctrl, nil), CheckpointMgr: mockimport.NewMockCheckpointManager(ctrl),
 			Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
 		})
 		require.NoError(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{
@@ -182,7 +207,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 		cpMgr := importinto.NewFileCheckpointManager(path)
 		require.NoError(t, cpMgr.Initialize(ctx))
 		ctrl := gomock.NewController(t)
-		submitter := mockimport.NewMockJobSubmitter(ctrl)
+		submitter := newMockJobSubmitter(ctrl, nil)
 		submitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 		monitor := mockimport.NewMockJobMonitor(ctrl)
 		sdk := sdkmock.NewMockSDK(ctrl)
@@ -309,7 +334,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			require.NoError(t, cpMgr.Initialize(ctx))
 			ctrl := gomock.NewController(t)
 			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
-				Config: cfg, Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+				Submitter: newMockJobSubmitter(ctrl, cfg), CheckpointMgr: cpMgr,
 				Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
 			})
 			err = orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table})
@@ -329,25 +354,34 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 		})
 	}
 
-	t.Run("effective submitter options", func(t *testing.T) {
-		ctx := context.Background()
-		cfg := config.NewConfig()
-		cfg.Mydumper.SourceDir = "s3://bucket/dump?external-id=external-value"
-		table := &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: "t1.csv"}}}
-		cp := submittedCheckpoint(t, cfg, table)
-		cp.Status = importinto.CheckpointStatusFinished
-		cpMgr := importinto.NewFileCheckpointManager(filepath.Join(t.TempDir(), "checkpoints.json"))
-		require.NoError(t, cpMgr.Initialize(ctx))
-		require.NoError(t, cpMgr.Update(ctx, cp))
-		ctrl := gomock.NewController(t)
-		sdk := sdkmock.NewMockSDK(ctrl)
-		submitter := importinto.NewJobSubmitter(sdk, cfg, "group1", log.L(), importinto.WithJobSubmitterStripS3ExternalIDForImportSQL(true))
-		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
-			Config: cfg, Submitter: submitter, CheckpointMgr: cpMgr,
-			Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdk, Logger: log.L(),
+	for _, wrapped := range []bool{false, true} {
+		name := "effective submitter options"
+		if wrapped {
+			name += " through interface wrapper"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := config.NewConfig()
+			cfg.Mydumper.SourceDir = "s3://bucket/dump?external-id=external-value"
+			table := &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: "t1.csv"}}}
+			cp := submittedCheckpoint(t, cfg, table)
+			cp.Status = importinto.CheckpointStatusFinished
+			cpMgr := importinto.NewFileCheckpointManager(filepath.Join(t.TempDir(), "checkpoints.json"))
+			require.NoError(t, cpMgr.Initialize(ctx))
+			require.NoError(t, cpMgr.Update(ctx, cp))
+			ctrl := gomock.NewController(t)
+			sdk := sdkmock.NewMockSDK(ctrl)
+			submitter := importinto.NewJobSubmitter(sdk, cfg, "group1", log.L(), importinto.WithJobSubmitterStripS3ExternalIDForImportSQL(true))
+			if wrapped {
+				submitter = struct{ importinto.JobSubmitter }{submitter}
+			}
+			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+				Submitter: submitter, CheckpointMgr: cpMgr,
+				Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdk, Logger: log.L(),
+			})
+			require.ErrorContains(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table}), "checkpoint import identity")
 		})
-		require.ErrorContains(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table}), "checkpoint import identity")
-	})
+	}
 
 	for _, status := range []importinto.CheckpointStatus{importinto.CheckpointStatusFinished, importinto.CheckpointStatusRunning} {
 		t.Run("mixed batch rejects "+status.String(), func(t *testing.T) {
@@ -367,7 +401,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			require.NoError(t, err)
 			ctrl := gomock.NewController(t)
 			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
-				Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+				Submitter: newMockJobSubmitter(ctrl, nil), CheckpointMgr: cpMgr,
 				Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
 			})
 			for _, tables := range [][]*importsdk.TableMeta{{fresh, running, table}, {table, running, fresh}} {
@@ -507,7 +541,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
-			mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+			mockSubmitter := newMockJobSubmitter(ctrl, nil)
 			mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 			mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 			mockMonitor := mockimport.NewMockJobMonitor(ctrl)
@@ -538,7 +572,7 @@ func TestJobOrchestratorSubmissionErrorStillRecordsSubmittedJobs(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter := newMockJobSubmitter(ctrl, nil)
 	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
@@ -617,7 +651,7 @@ func TestJobOrchestratorSubmissionErrorStillCancelsRunningCheckpointJobs(t *test
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter := newMockJobSubmitter(ctrl, nil)
 	mockSubmitter.EXPECT().StartBatch().Return("fresh-group")
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
@@ -678,7 +712,7 @@ func TestJobOrchestratorSubmitGraceStartsAfterContextCancel(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/lightning/pkg/importinto/setSubmitGraceTimeout"))
 	})
 
-	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter := newMockJobSubmitter(ctrl, nil)
 	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
@@ -762,7 +796,7 @@ func TestJobOrchestratorRecordSubmissionGetsFreshGraceTimeout(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/lightning/pkg/importinto/setSubmitGraceTimeout"))
 	})
 
-	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter := newMockJobSubmitter(ctrl, nil)
 	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
@@ -858,7 +892,7 @@ func TestJobOrchestratorCancel(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter := newMockJobSubmitter(ctrl, nil)
 	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
@@ -939,7 +973,7 @@ func TestJobOrchestratorCancelWithoutActiveJobs(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter := newMockJobSubmitter(ctrl, nil)
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 	mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -976,7 +1010,7 @@ func TestJobOrchestratorCancelRetriesOnTaskNotFound(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter := newMockJobSubmitter(ctrl, nil)
 	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
@@ -1040,7 +1074,7 @@ func TestJobOrchestratorGroupOwnership(t *testing.T) {
 				}
 			}
 			ctrl := gomock.NewController(t)
-			submitter := mockimport.NewMockJobSubmitter(ctrl)
+			submitter := newMockJobSubmitter(ctrl, nil)
 			monitor := mockimport.NewMockJobMonitor(ctrl)
 			sdk := sdkmock.NewMockSDK(ctrl)
 			submitter.EXPECT().StartBatch().Return("new-group")

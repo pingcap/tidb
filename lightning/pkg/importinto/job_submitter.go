@@ -39,6 +39,9 @@ type ImportJob struct {
 
 // JobSubmitter is responsible for submitting import jobs to TiDB.
 type JobSubmitter interface {
+	// ImportIdentity identifies the table's source, target, and effective import
+	// options. It must be safe for concurrent preflight calls without side effects.
+	ImportIdentity(table *importsdk.TableMeta) (string, error)
 	// StartBatch creates a fresh group before any concurrent submissions begin.
 	// The returned group remains unchanged until the batch finishes.
 	StartBatch() string

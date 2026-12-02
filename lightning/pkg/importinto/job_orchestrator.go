@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/lightning/common"
-	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -67,7 +66,6 @@ type DefaultJobOrchestrator struct {
 	submitConcurrency int
 	logger            log.Logger
 	sdk               importsdk.SDK
-	config            *config.Config
 
 	activeJobs           []*ImportJob
 	checkpointsValidated bool
@@ -79,7 +77,6 @@ const cancelledByUserMessage = "cancelled by user"
 
 // OrchestratorConfig configures the job orchestrator.
 type OrchestratorConfig struct {
-	Config            *config.Config
 	Submitter         JobSubmitter
 	CheckpointMgr     CheckpointManager
 	SDK               importsdk.SDK
@@ -93,13 +90,6 @@ type OrchestratorConfig struct {
 
 // NewJobOrchestrator creates a new job orchestrator.
 func NewJobOrchestrator(cfg OrchestratorConfig) JobOrchestrator {
-	if cfg.Config == nil {
-		if submitter, ok := cfg.Submitter.(*DefaultJobSubmitter); ok {
-			cfg.Config = submitter.config
-		} else {
-			cfg.Config = config.NewConfig()
-		}
-	}
 	submitConcurrency := cfg.SubmitConcurrency
 	if submitConcurrency <= 0 {
 		submitConcurrency = DefaultSubmitConcurrency
@@ -125,7 +115,6 @@ func NewJobOrchestrator(cfg OrchestratorConfig) JobOrchestrator {
 		submitConcurrency: submitConcurrency,
 		logger:            cfg.Logger,
 		sdk:               cfg.SDK,
-		config:            cfg.Config,
 	}
 }
 

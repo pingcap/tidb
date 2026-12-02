@@ -246,6 +246,21 @@ func (mr *MockJobSubmitterMockRecorder) GetGroupKey() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGroupKey", reflect.TypeOf((*MockJobSubmitter)(nil).GetGroupKey))
 }
 
+// ImportIdentity mocks base method.
+func (m *MockJobSubmitter) ImportIdentity(arg0 *importsdk.TableMeta) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ImportIdentity", arg0)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ImportIdentity indicates an expected call of ImportIdentity.
+func (mr *MockJobSubmitterMockRecorder) ImportIdentity(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ImportIdentity", reflect.TypeOf((*MockJobSubmitter)(nil).ImportIdentity), arg0)
+}
+
 // StartBatch mocks base method.
 func (m *MockJobSubmitter) StartBatch() string {
 	m.ctrl.T.Helper()
