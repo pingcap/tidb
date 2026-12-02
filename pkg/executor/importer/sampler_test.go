@@ -224,6 +224,39 @@ func TestSampleIndexSizeRatio(t *testing.T) {
 		})
 	}
 
+	t.Run("parser_close_on_error", func(t *testing.T) {
+		newChunk := func() *Chunk {
+			return &Chunk{
+				Path:         "test.sql",
+				FileSize:     16,
+				Offset:       1,
+				PrevRowIDMax: 1,
+			}
+		}
+
+		reader := newTrackingReader("INSERT INTO t VALUES (1);\n")
+		sampler := &kvSizeSampler{
+			cfg: &KVSizeSampleConfig{
+				Format: DataFormatSQL,
+			},
+			dataStore: &trackingStorage{reader: reader},
+			logger:    zap.NewNop(),
+		}
+		_, err := sampler.getParser(context.Background(), newChunk())
+		require.Error(t, err)
+		require.True(t, reader.closed)
+
+		reader = newTrackingReader("INSERT INTO t VALUES (1);\n")
+		ctrl := &LoadDataController{
+			Plan:      &Plan{Format: DataFormatSQL},
+			dataStore: &trackingStorage{reader: reader},
+			logger:    zap.NewNop(),
+		}
+		_, err = ctrl.getParser(context.Background(), newChunk())
+		require.Error(t, err)
+		require.True(t, reader.closed)
+	})
+
 	t.Run("sql_source_size_uses_consumed_bytes_not_buffered_progress", func(t *testing.T) {
 		dir := t.TempDir()
 		var fileSB strings.Builder
@@ -276,37 +309,4 @@ func TestSampleIndexSizeRatioVeryLongRows(t *testing.T) {
 	// early return when reach maxSampleFileSize
 	longRowCase := caseTp{10, 10, units.MiB + 100*units.KiB, nil, simpleTbl, 0}
 	runCaseFn(t, -1, longRowCase)
-}
-
-func TestSamplerParserCloseOnError(t *testing.T) {
-	newChunk := func() *Chunk {
-		return &Chunk{
-			Path:         "test.sql",
-			FileSize:     16,
-			Offset:       1,
-			PrevRowIDMax: 1,
-		}
-	}
-
-	reader := newTrackingReader("INSERT INTO t VALUES (1);\n")
-	sampler := &kvSizeSampler{
-		cfg: &KVSizeSampleConfig{
-			Format: DataFormatSQL,
-		},
-		dataStore: &trackingStorage{reader: reader},
-		logger:    zap.NewNop(),
-	}
-	_, err := sampler.getParser(context.Background(), newChunk())
-	require.Error(t, err)
-	require.True(t, reader.closed)
-
-	reader = newTrackingReader("INSERT INTO t VALUES (1);\n")
-	ctrl := &LoadDataController{
-		Plan:      &Plan{Format: DataFormatSQL},
-		dataStore: &trackingStorage{reader: reader},
-		logger:    zap.NewNop(),
-	}
-	_, err = ctrl.getParser(context.Background(), newChunk())
-	require.Error(t, err)
-	require.True(t, reader.closed)
 }
