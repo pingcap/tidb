@@ -226,13 +226,16 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	pdMetricsOnce.Do(func() {
 		pdmetrics.InitAndRegisterMetrics(metricscommon.GetConstLabels())
 	})
-	pdCli, err = pd.NewClientWithAPIContext(context.Background(), apiCtx, "tidb-tikv-driver", pdAddrsInConfigPath,
-		pd.SecurityOption{
-			CAPath:   driver.security.ClusterSSLCA,
-			CertPath: driver.security.ClusterSSLCert,
-			KeyPath:  driver.security.ClusterSSLKey,
-		},
-		pdClientOptions...)
+	failpoint.InjectCall("mockOpenWithOptionsPDClient", &pdCli)
+	if pdCli == nil {
+		pdCli, err = pd.NewClientWithAPIContext(context.Background(), apiCtx, "tidb-tikv-driver", pdAddrsInConfigPath,
+			pd.SecurityOption{
+				CAPath:   driver.security.ClusterSSLCA,
+				CertPath: driver.security.ClusterSSLCert,
+				KeyPath:  driver.security.ClusterSSLKey,
+			},
+			pdClientOptions...)
+	}
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

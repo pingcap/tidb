@@ -173,8 +173,9 @@ func (h *KeyspaceActiveJobsHandler) countKeyspace(ctx context.Context, targetKS 
 	if err != nil {
 		return keyspaceJobCounts{}, err
 	}
-	// Close the runtime after polling if no other caller is using it.
-	defer runtime.Release(true)
+	// Leave idle runtimes for reuse and eviction so teardown does not delay the
+	// response or keep admission closed to other active-job requests.
+	defer runtime.Release(false)
 	if err := ctx.Err(); err != nil {
 		return keyspaceJobCounts{}, err
 	}

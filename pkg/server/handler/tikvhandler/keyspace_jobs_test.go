@@ -531,19 +531,81 @@ func (p *jobCountTestPool) Destroy(pools.Resource)       { *p.events = append(*p
 
 type jobCountTestRuntime struct {
 	sqlsvrapi.KSRuntimeHandle
-	pool   *jobCountTestPool
-	events *[]string
+	pool      *jobCountTestPool
+	events    *[]string
+	onRelease func(bool)
 }
 
 func (r *jobCountTestRuntime) SysSessionPool() util.DestroyableSessionPool { return r.pool }
 func (r *jobCountTestRuntime) Release(closeIfIdle bool) {
 	*r.events = append(*r.events, "release("+strconv.FormatBool(closeIfIdle)+")")
+	if r.onRelease != nil {
+		r.onRelease(closeIfIdle)
+	}
 }
 
 func TestKeyspaceActiveJobsRuntimeCleanup(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	dom.DDL().OwnerManager().CampaignCancel()
 	tk := testkit.NewTestKit(t, store)
+	t.Run("response and admission do not wait for teardown", func(t *testing.T) {
+		var events []string
+		releaseStarted := make(chan bool, 1)
+		unblockTeardown := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(unblockTeardown) })
+		runtime := &jobCountTestRuntime{
+			pool:   &jobCountTestPool{resource: tk.Session(), events: &events},
+			events: &events,
+			onRelease: func(closeIfIdle bool) {
+				releaseStarted <- closeIfIdle
+				if closeIfIdle {
+					<-unblockTeardown
+				}
+			},
+		}
+		h := &KeyspaceActiveJobsHandler{acquireRuntime: func(context.Context, string, string) (sqlsvrapi.KSRuntimeHandle, error) {
+			return runtime, nil
+		}}
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
+				strings.NewReader(`{"keyspaces":["user_ks"]}`)))
+		}()
+		t.Cleanup(func() {
+			unblock()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("polling did not finish after teardown was unblocked")
+			}
+		})
+		select {
+		case closeIfIdle := <-releaseStarted:
+			require.False(t, closeIfIdle, "polling must leave teardown to idle eviction")
+		case <-time.After(5 * time.Second):
+			t.Fatal("polling did not release its runtime")
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("polling response waited for runtime teardown")
+		}
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.Equal(t, []string{"put", "release(false)"}, events)
+
+		var acquired bool
+		next := &KeyspaceActiveJobsHandler{acquireRuntime: func(context.Context, string, string) (sqlsvrapi.KSRuntimeHandle, error) {
+			acquired = true
+			return nil, errors.New("keyspace unavailable")
+		}}
+		response = httptest.NewRecorder()
+		next.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
+			strings.NewReader(`{"keyspaces":["another_ks"]}`)))
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.True(t, acquired, "the next poll must be admitted without waiting for teardown")
+	})
 	t.Run("missing keyspace", func(t *testing.T) {
 		if !kv.IsSystemKS(store) {
 			t.Skip("requires a SYSTEM keyspace")
@@ -588,22 +650,22 @@ func TestKeyspaceActiveJobsRuntimeCleanup(t *testing.T) {
 			switch tc {
 			case "success":
 				require.NoError(t, err)
-			require.Equal(t, []string{"put", "release(true)"}, events)
+				require.Equal(t, []string{"put", "release(false)"}, events)
 			case "acquire error":
 				require.Error(t, err)
 				require.Empty(t, events)
 			case "session error":
 				require.Error(t, err)
-			require.Equal(t, []string{"release(true)"}, events)
+				require.Equal(t, []string{"release(false)"}, events)
 			case "cancellation":
 				require.ErrorIs(t, err, context.Canceled)
-			require.Equal(t, []string{"release(true)"}, events)
+				require.Equal(t, []string{"release(false)"}, events)
 			case "query error":
 				require.ErrorIs(t, err, queryErr)
-			require.Equal(t, []string{"destroy", "release(true)"}, events)
+				require.Equal(t, []string{"destroy", "release(false)"}, events)
 			case "import result close error":
 				require.ErrorIs(t, err, closeErr)
-			require.Equal(t, []string{"destroy", "release(true)"}, events)
+				require.Equal(t, []string{"destroy", "release(false)"}, events)
 			}
 		})
 	}

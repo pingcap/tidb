@@ -15,6 +15,8 @@
 package driver
 
 import (
+	"context"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -23,13 +25,17 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/tikv"
+	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/constants"
+	"go.etcd.io/etcd/tests/v3/integration"
 )
 
 func waitDriverResult[T any](t *testing.T, ch <-chan T) T {
@@ -197,6 +203,111 @@ func TestOpenWithOptionsSerializesKeyspace(t *testing.T) {
 			require.Same(t, lock, waitDriverKeyspaceUsers(t, name, 1))
 			release[last]()
 			finish(last)
+			require.Nil(t, waitDriverKeyspaceUsers(t, name, 0))
+		})
+	}
+}
+
+type blockingMembersPDClient struct {
+	pd.Client
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (c *blockingMembersPDClient) GetAllMembers(ctx context.Context) (*pdpb.GetMembersResponse, error) {
+	if c.calls.Add(1) == 1 {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Client.GetAllMembers(ctx)
+}
+
+func TestOpenWithOptionsReusesCachedStore(t *testing.T) {
+	integration.BeforeTestExternal(t)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	t.Cleanup(func() { cluster.Terminate(t) })
+	for _, name := range []string{"shared", ""} {
+		t.Run("keyspace="+name, func(t *testing.T) {
+			keyspaceID := constants.NullKeyspaceID
+			var keyspaces []*keyspacepb.KeyspaceMeta
+			if name != "" {
+				keyspaceID = 42
+				keyspaces = []*keyspacepb.KeyspaceMeta{{
+					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID},
+					Name:     name,
+					State:    keyspacepb.KeyspaceState_ENABLED,
+				}}
+			}
+			rpcClient, pdClient, _, err := unistore.New("", cluster.Client(0).Endpoints(), keyspaceID, keyspaces)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rpcClient.Close()) })
+			client := &blockingMembersPDClient{
+				Client: pdClient, entered: make(chan struct{}), release: make(chan struct{}),
+			}
+			const failpointName = "github.com/pingcap/tidb/pkg/store/driver/mockOpenWithOptionsPDClient"
+			require.NoError(t, failpoint.EnableCall(failpointName, func(c *pd.Client) { *c = client }))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(failpointName)) })
+			unblock := sync.OnceFunc(func() { close(client.release) })
+			var results [2]struct {
+				store kv.Storage
+				err   error
+			}
+			var done [2]chan struct{}
+			t.Cleanup(func() {
+				unblock()
+				for i, ch := range done {
+					if ch == nil {
+						continue
+					}
+					waitDriverResult(t, ch)
+					if results[i].store != nil {
+						require.NoError(t, results[i].store.Close())
+					}
+				}
+			})
+			d := &TiKVDriver{}
+			start := func(i int, endpoint string) {
+				done[i] = make(chan struct{})
+				go func() {
+					defer close(done[i])
+					results[i].store, results[i].err = d.OpenWithOptions(
+						"tikv://"+endpoint+"?keyspaceName="+name, WithSecurity(config.Security{}))
+				}()
+			}
+			start(0, "pd")
+			// Member discovery runs after the cache miss and before store publication.
+			waitDriverResult(t, client.entered)
+			start(1, "pd-alias")
+			waitDriverKeyspaceUsers(t, name, 2)
+			for _, ch := range done {
+				select {
+				case <-ch:
+					t.Fatal("open returned before initialization was released")
+				default:
+				}
+			}
+			unblock()
+			for i, ch := range done {
+				waitDriverResult(t, ch)
+				require.NoError(t, results[i].err)
+			}
+			require.Same(t, results[0].store, results[1].store)
+			require.Equal(t, int32(1), client.calls.Load(), "the waiting opener must reuse the initialized store")
+			uuid := fmt.Sprintf("tikv-%v/%s", pdClient.GetClusterID(context.Background()), name)
+			require.Equal(t, uuid, results[0].store.UUID())
+			mc.Lock()
+			cached := mc.cache[uuid]
+			mc.Unlock()
+			require.Same(t, results[0].store, cached)
+			var matching int
+			for _, store := range ListCachedStores() {
+				if store.UUID() == uuid {
+					matching++
+					require.Same(t, results[0].store, store)
+				}
+			}
+			require.Equal(t, 1, matching)
 			require.Nil(t, waitDriverKeyspaceUsers(t, name, 0))
 		})
 	}
