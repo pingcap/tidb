@@ -1232,6 +1232,7 @@ func (w *mergeTempIndexWorker) HandleTask(task tempIndexScanTask, sender func(te
 	failpoint.Inject("injectPanicForTableScan", func() {
 		panic("mock panic")
 	})
+	w.buffers.scanWindow = scanWindow{}
 	start := task.Start
 	done := false
 	for !done {
@@ -1341,6 +1342,7 @@ func (w *mergeTempIndexWorker) handleOneRange(
 			w.ctx.OnError(err)
 			return result, err
 		}
+		w.buffers.scanWindow = result.nextWindow
 		break
 	}
 
