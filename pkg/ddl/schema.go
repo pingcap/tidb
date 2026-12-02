@@ -564,11 +564,11 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			}
 		}
 		// Finish this job.
-		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, dbInfo)
 		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
 			HasAffinityTables:  &hasAffinityTables,
 		})
+		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, dbInfo)
 	default:
 		// We can't enter here.
 		return ver, errors.Trace(errors.Errorf("invalid db state %v", dbInfo.State))

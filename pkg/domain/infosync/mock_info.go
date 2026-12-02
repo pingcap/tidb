@@ -89,15 +89,14 @@ func (m *MockGlobalServerInfoManager) getServerInfo(id string, serverIDGetter fu
 	// TODO: each mock server can have different config
 	info := &serverinfo.ServerInfo{
 		StaticInfo: serverinfo.StaticInfo{
-			ID:               id,
-			IP:               cfg.AdvertiseAddress,
-			Port:             m.mockServerPort,
-			StatusPort:       cfg.Status.StatusPort,
-			Lease:            cfg.Lease,
-			StartTimestamp:   time.Now().Unix(),
-			Keyspace:         config.GetGlobalKeyspaceName(),
-			ServerIDGetter:   serverIDGetter,
-			GCAffinityGroups: true,
+			ID:             id,
+			IP:             cfg.AdvertiseAddress,
+			Port:           m.mockServerPort,
+			StatusPort:     cfg.Status.StatusPort,
+			Lease:          cfg.Lease,
+			StartTimestamp: time.Now().Unix(),
+			Keyspace:       config.GetGlobalKeyspaceName(),
+			ServerIDGetter: serverIDGetter,
 		},
 		DynamicInfo: serverinfo.DynamicInfo{
 			Labels: cfg.Labels,

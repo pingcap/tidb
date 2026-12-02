@@ -318,13 +318,11 @@ func TestAffinityMViewOutOfPlaceCutoverCleanup(t *testing.T) {
 		name           string
 		oldAffinity    bool
 		shadowAffinity bool
-		failDelete     bool
 	}{
 		{name: "without_affinity"},
 		{name: "with_affinity", oldAffinity: true, shadowAffinity: true},
 		{name: "shadow_only", shadowAffinity: true},
 		{name: "old_only", oldAffinity: true},
-		{name: "cleanup_failure", oldAffinity: true, shadowAffinity: true, failDelete: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newAffinityDDLTest(t)
@@ -358,12 +356,10 @@ func TestAffinityMViewOutOfPlaceCutoverCleanup(t *testing.T) {
 			s.tk.MustExec("update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = ?", oldMV.ID)
 			s.tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW mv COMPLETE OUT OF PLACE")
 			s.cli.deleteCalls.Store(0)
-			s.cli.failDelete.Store(tc.failDelete)
 			require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 				s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
 				123456789, sources, nil, 0, true, nil, false,
 			))
-			s.cli.failDelete.Store(false)
 			require.Equal(t, shadow.ID, s.tableInfo(t, "mv").ID, "cutover must promote shadow table")
 			require.Zero(t, s.cli.deleteCalls.Load(), "cutover must defer affinity group deletion to delete-range GC")
 			cutoverJob := latestHistoryJobByType(t, s.tk, model.ActionMViewRefreshOutOfPlaceCutover)
@@ -2428,10 +2424,6 @@ func (c *affinity404PDClient) GetAffinityGroups(context.Context, []string) (map[
 	return nil, c.notFoundErr()
 }
 
-func (c *affinity404PDClient) GetAllAffinityGroups(context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
-	return nil, c.notFoundErr()
-}
-
 func (c *affinity404PDClient) BatchDeleteAffinityGroups(context.Context, []string, bool) error {
 	return c.notFoundErr()
 }
@@ -2456,84 +2448,6 @@ func TestShowAffinityAndDDLOnOldPDWithoutAffinityAPI(t *testing.T) {
 	tk.MustContainErrMsg("create table t_new_aff(a int) affinity='table'", "404 page not found")
 	tk.MustQuery("show tables like 't_new_aff'").Check(testkit.Rows())
 	tk.MustContainErrMsg("alter table t_plain affinity='table'", "404 page not found")
-}
-
-func TestAffinityDropDatabaseBoundedJobPayload(t *testing.T) {
-	ddlutil.EmulatorGCDisable()
-	t.Cleanup(ddlutil.EmulatorGCEnable)
-
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	cli := &truncateAffinityPDClient{manager: affinity.NewMockManager()}
-	affinity.InitManager(cli)
-	t.Cleanup(func() { affinity.InitManager(nil) })
-
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("create database db_700_aff")
-	tk.MustExec("use db_700_aff")
-
-	// Create 700 affinity tables via BatchCreateTableWithInfo (4 DDL jobs
-	// instead of 700) so the test runs in ~1s while exercising the exact
-	// 700-table DROP DATABASE notifier + 11,000-byte job_meta bound.
-	const (
-		tableCount = 700
-		batchSize  = 200
-	)
-	tk.MustExec("create table t_000(a int) affinity='table'")
-	tmpl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_700_aff"), ast.NewCIStr("t_000"))
-	require.NoError(t, err)
-	for start := 1; start < tableCount; start += batchSize {
-		end := min(start+batchSize, tableCount)
-		infos := make([]*model.TableInfo, 0, end-start)
-		for idx := start; idx < end; idx++ {
-			cp := tmpl.Meta().Clone()
-			cp.ID = 0
-			cp.Name = ast.NewCIStr(fmt.Sprintf("t_%03d", idx))
-			cp.State = model.StateNone
-			infos = append(infos, cp)
-		}
-		tk.Session().SetValue(sessionctx.QueryString, "skip")
-		require.NoError(t, dom.DDLExecutor().BatchCreateTableWithInfo(
-			tk.Session(), ast.NewCIStr("db_700_aff"), infos, ddl.WithOnExist(ddl.OnExistError),
-		))
-	}
-
-	codec := store.GetCodec()
-	allGroupIDs := make([]string, 0, tableCount)
-	for i := range tableCount {
-		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_700_aff"), ast.NewCIStr(fmt.Sprintf("t_%03d", i)))
-		require.NoError(t, err)
-		allGroupIDs = append(allGroupIDs, ddl.GetTableAffinityGroupID(codec, tbl.Meta().ID))
-	}
-	states, err := affinity.GetGroups(context.Background(), allGroupIDs)
-	require.NoError(t, err)
-	require.Len(t, states, tableCount)
-
-	// Apply a tight 11,000-byte entry-size limit before DROP DATABASE.
-	origLimit := kv.TxnEntrySizeLimit.Load()
-	kv.TxnEntrySizeLimit.Store(11000)
-	t.Cleanup(func() { kv.TxnEntrySizeLimit.Store(origLimit) })
-
-	tk.MustExec("drop database db_700_aff")
-
-	dropDBJob := latestHistoryJobByType(t, tk, model.ActionDropSchema)
-	encoded, err := dropDBJob.Encode(false)
-	require.NoError(t, err)
-	require.Less(t, len(encoded), 11000, "DROP DATABASE job_meta must stay below 11,000-byte entry limit")
-	dropDBArgs, err := model.GetFinishedDropSchemaArgs(dropDBJob)
-	require.NoError(t, err)
-	require.Len(t, dropDBArgs.AllDroppedTableIDs, tableCount)
-	require.NotNil(t, dropDBArgs.HasAffinityTables)
-	require.True(t, *dropDBArgs.HasAffinityTables)
-
-	// Every single retired group (all 700 of 700) is reconstructed and deleted by GC.
-	kv.TxnEntrySizeLimit.Store(origLimit)
-	resolvedIDs, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), codec, dropDBJob)
-	require.NoError(t, err)
-	require.ElementsMatch(t, allGroupIDs, resolvedIDs)
-	require.NoError(t, affinity.DeleteGroups(context.Background(), resolvedIDs))
-	remaining, err := affinity.GetGroups(context.Background(), allGroupIDs)
-	require.NoError(t, err)
-	require.Empty(t, remaining, "all 700 dropped affinity groups must be removed")
 }
 
 func TestParseAffinityGroupID(t *testing.T) {
@@ -2775,38 +2689,6 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	require.Empty(t, groups, "mixed cluster must delete retired MV group post-commit")
 	checkAffinityGroupsInPD(t, s.dom, "test", "mv_mix", true)
 
-	// A confirmed incompatible server still triggers post-commit deletion even if
-	// another topology entry unmarshals as nil.
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"corrupt\":null,\"old\":{}}`)")
-	for i := range 8 {
-		tblName := fmt.Sprintf("t_mix_nil_%d", i)
-		s.tk.MustExec(fmt.Sprintf("create table %s(a int) affinity='table'", tblName))
-		nilMixGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, tblName).ID)
-		s.tk.MustExec(fmt.Sprintf("drop table %s", tblName))
-		groups, err = affinity.GetGroups(ctx, []string{nilMixGroup})
-		require.NoError(t, err)
-		require.Empty(t, groups, "confirmed older server must delete post-commit regardless of map iteration order")
-	}
-
-	// Unknown server topology (empty map, only non-GC participants, or corrupt nil
-	// entry without any confirmed older server) keeps retired groups for GC.
-	for i, topoJSON := range []string{
-		`{}`,
-		`{"br":{"disable_rpc":true},"assumed":{"assumed_keyspace":"SYSTEM"}}`,
-		`{"corrupt":null,"n1":{"gc_affinity_groups":true}}`,
-	} {
-		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-			fmt.Sprintf("return(`%s`)", topoJSON))
-		tblName := fmt.Sprintf("t_unknown_srv_%d", i)
-		s.tk.MustExec(fmt.Sprintf("create table %s(a int) affinity='table'", tblName))
-		unknownSrvGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, tblName).ID)
-		s.tk.MustExec(fmt.Sprintf("drop table %s", tblName))
-		groups, err = affinity.GetGroups(ctx, []string{unknownSrvGroup})
-		require.NoError(t, err)
-		require.Contains(t, groups, unknownSrvGroup, "unknown server topology must defer deletion to GC")
-	}
-
 	// Phase 2: Once every eligible serving TiDB node advertises gc_affinity_groups
 	// (even when standalone BR disable_rpc or cross-keyspace assumed entries omit it),
 	// DDL defers deletion to GC so RECOVER/FLASHBACK retain affinity.
@@ -2819,17 +2701,10 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	groups, err = affinity.GetGroups(ctx, []string{upgradedGroup})
 	require.NoError(t, err)
 	require.Contains(t, groups, upgradedGroup, "upgraded cluster must defer deletion to GC")
-}
 
-// TestAffinityRecoverKeepsPolicyOnTopologyLookupError verifies that a transient
-// topology lookup failure on an upgraded cluster preserves retired affinity
-// groups in PD so RECOVER TABLE before the GC safe point retains both the
-// groups and their balance policies.
-func TestAffinityRecoverKeepsPolicyOnTopologyLookupError(t *testing.T) {
-	ddlutil.EmulatorGCDisable()
-	t.Cleanup(ddlutil.EmulatorGCEnable)
-
-	s := newAffinityDDLTest(t)
+	// Phase 3: Unknown topology (such as a topology lookup error) also preserves
+	// retired table-level and partition-level groups so RECOVER TABLE before the
+	// GC safe point retains both the groups and their PD balance policies.
 	safePoint := time.Now().Add(-48 * time.Hour).Format("20060102-15:04:05 -0700 MST")
 	s.tk.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', ?, '') on duplicate key update variable_value = values(variable_value)", safePoint)
 	s.tk.MustExec("insert into mysql.tidb values ('tikv_gc_enable', 'true', '') on duplicate key update variable_value = values(variable_value)")

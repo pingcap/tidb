@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
@@ -204,5 +205,47 @@ func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 		require.NoError(t, err)
 		require.ElementsMatch(t, expectedGroups, resolved)
 		require.NotContains(t, resolved, unrelatedGroup)
+
+		decoded.State = model.JobStateRunning
+		inFlight, err := ResolveRetiredAffinityGroupIDs(context.Background(), codec, &decoded)
+		require.NoError(t, err)
+		require.Empty(t, inFlight)
 	}
+}
+
+func TestCheckGCAffinityTopology(t *testing.T) {
+	ctx := context.Background()
+
+	// A confirmed incompatible serving node returns HasIncompatible regardless of
+	// Go map iteration order even when another entry unmarshals as nil.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"corrupt\":null,\"old\":{}}`)")
+	for range 32 {
+		topo, err := checkGCAffinityTopology(ctx)
+		require.NoError(t, err)
+		require.Equal(t, gcAffinityTopologyHasIncompatible, topo)
+	}
+
+	for _, topoJSON := range []string{
+		`{}`,
+		`{"br":{"disable_rpc":true},"assumed":{"assumed_keyspace":"SYSTEM"}}`,
+		`{"corrupt":null,"n1":{"gc_affinity_groups":true}}`,
+	} {
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+			"return(`"+topoJSON+"`)")
+		topo, err := checkGCAffinityTopology(ctx)
+		require.NoError(t, err)
+		require.Equal(t, gcAffinityTopologyUnknown, topo, topoJSON)
+	}
+
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("invalid json")`)
+	topo, err := checkGCAffinityTopology(ctx)
+	require.Error(t, err)
+	require.Equal(t, gcAffinityTopologyUnknown, topo)
+
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"n1\":{\"gc_affinity_groups\":true},\"n2\":{\"gc_affinity_groups\":true},\"br\":{\"disable_rpc\":true},\"assumed\":{\"assumed_keyspace\":\"SYSTEM\"}}`)")
+	topo, err = checkGCAffinityTopology(ctx)
+	require.NoError(t, err)
+	require.Equal(t, gcAffinityTopologyAllSupported, topo)
 }

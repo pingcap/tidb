@@ -95,10 +95,10 @@ Affinity groups follow two rules:
   topology shows a serving TiDB server without `gc_affinity_groups`. An
   unknown topology (a lookup error or no complete eligible server set) keeps
   the groups for GC so `RECOVER` and `FLASHBACK` retain the groups and their
-  PD balance policies. Leftover groups depend on the still-open reconcile in
-  [pingcap/tidb#73928](https://github.com/pingcap/tidb/pull/73928) only when an
-  older GC leader consumes `mysql.gc_delete_range` rows first (after handover
-  to an older DDL owner, an unknown topology, or a timed-out fallback cleanup).
+  PD balance policies; if an older GC leader consumes `mysql.gc_delete_range`
+  rows first (for example after handover to an older DDL owner, an unknown
+  topology, or a timed-out fallback cleanup), unused retired groups may remain
+  in PD.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

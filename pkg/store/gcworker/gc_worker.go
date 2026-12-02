@@ -1950,44 +1950,29 @@ type gcAffinityJobState struct {
 }
 
 func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session, dr util.DelRangeTask, gcAffinityJobCache *sync.Map) (retErr error) {
-	var state *gcAffinityJobState
-	if gcAffinityJobCache != nil {
-		v, _ := gcAffinityJobCache.LoadOrStore(dr.JobID, &gcAffinityJobState{})
-		state = v.(*gcAffinityJobState)
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		if state.tried {
-			return state.err
-		}
-		defer func() {
-			state.tried = true
-			state.err = retErr
-		}()
+	v, _ := gcAffinityJobCache.LoadOrStore(dr.JobID, &gcAffinityJobState{})
+	state := v.(*gcAffinityJobState)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.tried {
+		return state.err
 	}
+	defer func() {
+		state.tried = true
+		state.err = retErr
+	}()
 
 	var historyJob *model.Job
 	failpoint.InjectCall("mockGCAffinityHistoryJob", dr.JobID, &historyJob)
 	if historyJob == nil {
-		var skipForLegacyMock bool
 		failpoint.Inject("mockHistoryJobForGC", func() {
-			skipForLegacyMock = true
+			failpoint.Return(nil)
 		})
 		failpoint.Inject("mockHistoryJob", func() {
-			skipForLegacyMock = true
+			failpoint.Return(nil)
 		})
-		if skipForLegacyMock {
-			return nil
-		}
-		ownSession := false
-		if se == nil {
-			se = createSession(w.store)
-			ownSession = true
-		}
 		var err error
 		historyJob, err = ddl.GetHistoryJobByID(se, dr.JobID)
-		if ownSession {
-			se.Close()
-		}
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -1997,30 +1982,10 @@ func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session
 	}
 
 	groupIDs, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, w.store.GetCodec(), historyJob)
-	if err != nil {
-		if affinity.IsUnsupportedError(err) {
-			logutil.Logger(ctx).Info("skip gc affinity groups because PD does not support affinity API",
-				zap.String("category", "gc worker"),
-				zap.Int64("jobID", dr.JobID),
-				zap.Error(err))
-			return nil
-		}
+	if err != nil || len(groupIDs) == 0 {
 		return errors.Trace(err)
 	}
-	if len(groupIDs) == 0 {
-		return nil
-	}
-	if err := affinity.DeleteGroups(ctx, groupIDs); err != nil {
-		if affinity.IsUnsupportedError(err) {
-			logutil.Logger(ctx).Info("skip gc affinity groups because PD does not support affinity API",
-				zap.String("category", "gc worker"),
-				zap.Int64("jobID", dr.JobID),
-				zap.Error(err))
-			return nil
-		}
-		return errors.Trace(err)
-	}
-	return nil
+	return errors.Trace(affinity.DeleteGroups(ctx, groupIDs))
 }
 
 func getGCRules(ids []int64, rules map[string]*label.Rule) []string {

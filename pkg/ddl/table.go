@@ -91,7 +91,6 @@ func (w *worker) cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx *jobContext, jo
 			)
 		}
 	}
-	cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 }
 
 func repairTableOrViewWithCheck(t *meta.Mutator, job *model.Job, schemaID int64, tbInfo *model.TableInfo) error {
@@ -2633,10 +2632,8 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 		return ver, errors.Trace(err)
 	}
 	args.OldMViewHasAffinity = oldMViewTblInfo.Affinity != nil
+	job.FillArgs(args)
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, newMViewTblInfo)
-	if args.OldMViewHasAffinity {
-		job.FillArgs(args)
-	}
 	return ver, nil
 }
 

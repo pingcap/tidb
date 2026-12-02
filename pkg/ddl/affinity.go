@@ -307,11 +307,7 @@ func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.Tab
 	// Rollback and post-commit cleanup can run after the step context is canceled.
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
-	return deleteTableAffinityGroups(ctx, jobCtx.store.GetCodec(), tblInfo, partitionDefs)
-}
-
-func deleteTableAffinityGroups(ctx context.Context, codec tikv.Codec, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
-	groups, err := buildAffinityGroupDefinitions(codec, tblInfo, partitionDefs)
+	groups, err := buildAffinityGroupDefinitions(jobCtx.store.GetCodec(), tblInfo, partitionDefs)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -357,51 +353,67 @@ func jobHistoryTableAffinity(job *model.Job) *model.TableAffinityInfo {
 	return job.BinlogInfo.TableInfo.Affinity
 }
 
-func jobMayHaveRetiredAffinityGroups(job *model.Job) (bool, error) {
-	if job == nil || job.IsCancelled() || job.IsRollbackDone() || job.IsRollingback() {
-		return false, nil
+// inspectRetiredAffinityTargets inspects a finished job purely in memory without
+// etcd or PD I/O. Single-table jobs return their retired group IDs directly;
+// DROP DATABASE returns AllDroppedTableIDs when PD group listing is required.
+func inspectRetiredAffinityTargets(codec tikv.Codec, job *model.Job) (groupIDs []string, droppedSchemaIDs []int64, err error) {
+	if job == nil || (!job.IsDone() && !job.IsSynced()) {
+		return nil, nil, nil
 	}
 	switch job.Type {
 	case model.ActionDropTable, model.ActionDropMaterializedView,
-		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow,
-		model.ActionTruncateTable:
-		return jobHistoryTableAffinity(job) != nil, nil
+		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
+		aff := jobHistoryTableAffinity(job)
+		if aff == nil {
+			return nil, nil, nil
+		}
+		args, err := model.GetFinishedDropTableArgs(job)
+		if err != nil {
+			return nil, nil, errors.Trace(err)
+		}
+		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil, nil
+	case model.ActionTruncateTable:
+		aff := jobHistoryTableAffinity(job)
+		if aff == nil {
+			return nil, nil, nil
+		}
+		args, err := model.GetFinishedTruncateTableArgs(job)
+		if err != nil {
+			return nil, nil, errors.Trace(err)
+		}
+		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil, nil
 	case model.ActionTruncateTablePartition:
 		aff := jobHistoryTableAffinity(job)
-		return aff != nil && aff.Level == ast.TableAffinityLevelPartition, nil
+		if aff == nil || aff.Level != ast.TableAffinityLevelPartition {
+			return nil, nil, nil
+		}
+		args, err := model.GetFinishedTruncateTableArgs(job)
+		if err != nil {
+			return nil, nil, errors.Trace(err)
+		}
+		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil, nil
 	case model.ActionMViewRefreshOutOfPlaceCutover:
 		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
 		if err != nil {
-			return false, errors.Trace(err)
+			return nil, nil, errors.Trace(err)
 		}
-		return args.OldMViewHasAffinity && args.OldMViewID != 0, nil
+		if !args.OldMViewHasAffinity || args.OldMViewID == 0 {
+			return nil, nil, nil
+		}
+		return []string{GetTableAffinityGroupID(codec, args.OldMViewID)}, nil, nil
 	case model.ActionDropSchema:
 		args, err := model.GetFinishedDropSchemaArgs(job)
 		if err != nil {
-			return false, errors.Trace(err)
+			return nil, nil, errors.Trace(err)
 		}
-		if args.HasAffinityTables != nil && !*args.HasAffinityTables {
-			return false, nil
+		if (args.HasAffinityTables != nil && !*args.HasAffinityTables) || len(args.AllDroppedTableIDs) == 0 {
+			return nil, nil, nil
 		}
-		return len(args.AllDroppedTableIDs) > 0, nil
+		return nil, args.AllDroppedTableIDs, nil
 	default:
-		return false, nil
+		return nil, nil, nil
 	}
 }
-
-type dropSchemaGroupMatch int
-
-const (
-	// dropSchemaMatchExactPhysicalIDs matches table-level groups by dropped
-	// table ID and partition-level groups strictly by dropped partition ID,
-	// avoiding premature deletion of partition groups retired by an earlier
-	// truncate that are still within the GC window.
-	dropSchemaMatchExactPhysicalIDs dropSchemaGroupMatch = iota
-	// dropSchemaMatchAnyTablePartition also matches partition-level groups
-	// whose parent table ID was dropped, which is safe after the GC safe point
-	// because every earlier partition of that table retired before the drop.
-	dropSchemaMatchAnyTablePartition
-)
 
 // ResolveRetiredAffinityGroupIDs returns the PD affinity group IDs retired by a
 // finished DDL job for delete-range GC after the safe point. Single-table DDLs
@@ -410,102 +422,53 @@ const (
 // otherwise lists all PD affinity groups once and filters locally by the
 // current keyspace and AllDroppedTableIDs.
 func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *model.Job) ([]string, error) {
-	return resolveRetiredAffinityGroupIDs(ctx, codec, job, dropSchemaMatchAnyTablePartition)
+	groupIDs, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
+	if err != nil || len(droppedSchemaIDs) == 0 {
+		return groupIDs, err
+	}
+	// After the GC safe point, any earlier truncated partition of a dropped table
+	// has also passed the GC window and is safe to sweep by parent table ID.
+	return resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, true)
 }
 
-func resolveRetiredAffinityGroupIDs(
+func resolveDropSchemaAffinityGroupIDs(
 	ctx context.Context,
 	codec tikv.Codec,
-	job *model.Job,
-	schemaMatch dropSchemaGroupMatch,
+	allDroppedTableIDs []int64,
+	matchParentTable bool,
 ) ([]string, error) {
-	if job == nil || job.IsCancelled() || job.IsRollbackDone() || job.IsRollingback() {
+	pdGroups, err := affinity.GetAllGroups(ctx)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if len(pdGroups) == 0 {
 		return nil, nil
 	}
-	switch job.Type {
-	case model.ActionDropTable, model.ActionDropMaterializedView,
-		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
-		aff := jobHistoryTableAffinity(job)
-		if aff == nil {
-			return nil, nil
+	droppedIDs := make(map[int64]struct{}, len(allDroppedTableIDs))
+	for _, id := range allDroppedTableIDs {
+		droppedIDs[id] = struct{}{}
+	}
+	var ids []string
+	for groupID := range pdGroups {
+		tblID, partID, isPart, ok := ParseAffinityGroupID(codec, groupID)
+		if !ok {
+			continue
 		}
-		args, err := model.GetFinishedDropTableArgs(job)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil
-	case model.ActionTruncateTable:
-		aff := jobHistoryTableAffinity(job)
-		if aff == nil {
-			return nil, nil
-		}
-		args, err := model.GetFinishedTruncateTableArgs(job)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil
-	case model.ActionTruncateTablePartition:
-		aff := jobHistoryTableAffinity(job)
-		if aff == nil || aff.Level != ast.TableAffinityLevelPartition {
-			return nil, nil
-		}
-		args, err := model.GetFinishedTruncateTableArgs(job)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if !args.OldMViewHasAffinity || args.OldMViewID == 0 {
-			return nil, nil
-		}
-		return []string{GetTableAffinityGroupID(codec, args.OldMViewID)}, nil
-	case model.ActionDropSchema:
-		args, err := model.GetFinishedDropSchemaArgs(job)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if (args.HasAffinityTables != nil && !*args.HasAffinityTables) || len(args.AllDroppedTableIDs) == 0 {
-			return nil, nil
-		}
-		pdGroups, err := affinity.GetAllGroups(ctx)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if len(pdGroups) == 0 {
-			return nil, nil
-		}
-		droppedIDs := make(map[int64]struct{}, len(args.AllDroppedTableIDs))
-		for _, id := range args.AllDroppedTableIDs {
-			droppedIDs[id] = struct{}{}
-		}
-		var ids []string
-		for groupID := range pdGroups {
-			tblID, partID, isPart, ok := ParseAffinityGroupID(codec, groupID)
-			if !ok {
-				continue
-			}
-			var dropped bool
-			if isPart {
-				_, dropped = droppedIDs[partID]
-				if !dropped && schemaMatch == dropSchemaMatchAnyTablePartition {
-					_, dropped = droppedIDs[tblID]
-				}
-			} else {
+		var dropped bool
+		if isPart {
+			_, dropped = droppedIDs[partID]
+			if !dropped && matchParentTable {
 				_, dropped = droppedIDs[tblID]
 			}
-			if dropped {
-				ids = append(ids, groupID)
-			}
+		} else {
+			_, dropped = droppedIDs[tblID]
 		}
-		slices.Sort(ids)
-		return ids, nil
-	default:
-		return nil, nil
+		if dropped {
+			ids = append(ids, groupID)
+		}
 	}
+	slices.Sort(ids)
+	return ids, nil
 }
 
 // gcAffinityTopology classifies what the TiDB server topology indicates about
@@ -565,13 +528,14 @@ func cleanupRetiredAffinityGroupsWithCheck(
 	job *model.Job,
 	checkTopology func(context.Context) (gcAffinityTopology, error),
 ) {
-	mayHave, err := jobMayHaveRetiredAffinityGroups(job)
+	codec := jobCtx.store.GetCodec()
+	groupIDs, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
 	if err != nil {
 		logutil.DDLLogger().Warn("failed to inspect job args for post-commit affinity cleanup",
 			zap.Int64("jobID", job.ID), zap.Error(err))
 		return
 	}
-	if !mayHave {
+	if len(groupIDs) == 0 && len(droppedSchemaIDs) == 0 {
 		return
 	}
 	topoCtx, cancelTopo := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
@@ -587,13 +551,16 @@ func cleanupRetiredAffinityGroupsWithCheck(
 	}
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
-	groupIDs, err := resolveRetiredAffinityGroupIDs(ctx, jobCtx.store.GetCodec(), job, dropSchemaMatchExactPhysicalIDs)
-	if err != nil {
-		if !affinity.IsUnsupportedError(err) {
+	if len(droppedSchemaIDs) > 0 {
+		// Scope post-commit DROP DATABASE cleanup strictly to physical IDs retired
+		// by this drop so earlier truncated partitions still inside the GC window
+		// retain their groups for FLASHBACK/RECOVER.
+		groupIDs, err = resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, false)
+		if err != nil {
 			logutil.DDLLogger().Warn("failed to resolve retired affinity groups during rolling upgrade",
 				zap.Int64("jobID", job.ID), zap.Error(err))
+			return
 		}
-		return
 	}
 	if err := affinity.DeleteGroupsWithRetry(ctx, groupIDs); err != nil {
 		logutil.DDLLogger().Warn("failed to delete retired affinity groups during rolling upgrade",

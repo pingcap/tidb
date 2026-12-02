@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/pingcap/errors"
 	pdhttp "github.com/tikv/pd/client/http"
@@ -125,10 +124,10 @@ func (m *pdManager) DeleteAffinityGroups(ctx context.Context, ids []string) erro
 		err := m.Client.BatchDeleteAffinityGroups(ctx, ids[i:end], true)
 		// PD ignores missing group IDs for a forced batch delete. Older PD
 		// versions without the affinity endpoint return unsupported status codes.
-		if IsUnsupportedError(err) || isPDGroupNotFound(err) {
+		if isUnsupportedError(err) {
 			return nil
 		}
-		if err != nil {
+		if err != nil && !isPDGroupNotFound(err) {
 			return err
 		}
 	}
@@ -190,7 +189,11 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 
 // GetAllAffinityGroups gets all affinity groups from PD.
 func (m *pdManager) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
-	return m.Client.GetAllAffinityGroups(ctx)
+	groups, err := m.Client.GetAllAffinityGroups(ctx)
+	if isUnsupportedError(err) {
+		return make(map[string]*pdhttp.AffinityGroupState), nil
+	}
+	return groups, err
 }
 
 func isValidAffinityGroupState(id string, state *pdhttp.AffinityGroupState) bool {
@@ -288,14 +291,12 @@ func (m *mockManager) CreateReplacementAffinityGroupsIfNotExists(_ context.Conte
 	// Idempotent: only create groups that don't already exist. As in PD, a new
 	// group takes the policy of its source group as the source was before this
 	// request.
-	now := uint64(time.Now().Unix())
 	created := make(map[string]*pdhttp.AffinityGroupState, len(groups))
 	for id, ranges := range groups {
 		if _, exists := m.groups[id]; !exists {
 			state := &pdhttp.AffinityGroupState{
 				AffinityGroup: pdhttp.AffinityGroup{
-					ID:              id,
-					CreateTimestamp: now,
+					ID: id,
 				},
 				RangeCount: len(ranges),
 			}
@@ -358,10 +359,6 @@ func (m *mockManager) GetAllAffinityGroups(_ context.Context) (map[string]*pdhtt
 
 	result := make(map[string]*pdhttp.AffinityGroupState, len(m.groups))
 	for id, state := range m.groups {
-		if state == nil {
-			result[id] = nil
-			continue
-		}
 		copied := *state
 		result[id] = &copied
 	}
