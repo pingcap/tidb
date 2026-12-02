@@ -31,6 +31,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGetOrCreateRecord(t *testing.T) {
+	var enc BaseKVEncoder
+	first := append(enc.GetOrCreateRecord(), types.Datum{})
+	buf := enc.GetOrCreateRecord()
+	require.Empty(t, buf)
+	second := append(buf, types.Datum{})
+	require.Same(t, &first[0], &second[0])
+}
+
 func TestLogKVConvertFailed(t *testing.T) {
 	tempPath := filepath.Join(t.TempDir(), "/temp.txt")
 	logCfg := &log.Config{File: tempPath, FileMaxSize: 1}

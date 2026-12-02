@@ -48,7 +48,6 @@ type TableKVEncoder struct {
 	// Following cache use to avoid `runtime.makeslice`.
 	insertColumnRowCache []types.Datum
 	rowCache             []types.Datum
-	recordBuf            []types.Datum
 	hasValueCache        []bool
 }
 
@@ -101,7 +100,6 @@ func newTableKVEncoderInner(
 
 	return &TableKVEncoder{
 		BaseKVEncoder:     baseKVEncoder,
-		recordBuf:         baseKVEncoder.GetOrCreateRecord(),
 		columnAssignments: colAssignExprs,
 		fieldMappings:     fieldMappings,
 		insertColumns:     insertColumns,
@@ -217,7 +215,7 @@ func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int6
 	var value types.Datum
 	var err error
 
-	record := en.recordBuf[:0]
+	record := en.GetOrCreateRecord()
 	for i, col := range en.Columns {
 		var theDatum *types.Datum
 		doCast := true

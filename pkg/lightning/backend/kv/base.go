@@ -183,12 +183,13 @@ func NewBaseKVEncoder(config *encode.EncodingConfig) (*BaseKVEncoder, error) {
 	}, nil
 }
 
-// GetOrCreateRecord returns a record slice from the cache if possible, otherwise creates a new one.
+// GetOrCreateRecord returns an empty record buffer for the current row.
+// Its backing array is reused on subsequent calls.
 func (e *BaseKVEncoder) GetOrCreateRecord() []types.Datum {
-	if e.recordCache != nil {
-		return e.recordCache
+	if e.recordCache == nil {
+		e.recordCache = make([]types.Datum, 0, len(e.Columns)+1)
 	}
-	return make([]types.Datum, 0, len(e.Columns)+1)
+	return e.recordCache
 }
 
 // Record2KV converts a row into a KV pair.
@@ -207,7 +208,6 @@ func (e *BaseKVEncoder) Record2KV(record, originalRow []types.Datum, rowID int64
 		var encoded [9]byte // The max length of encoded int64 is 9.
 		kvPairs.Pairs[i].RowID = codec.EncodeComparableVarint(encoded[:0], rowID)
 	}
-	e.recordCache = record[:0]
 	return kvPairs, nil
 }
 
