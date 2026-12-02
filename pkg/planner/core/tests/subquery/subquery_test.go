@@ -60,6 +60,111 @@ func TestInSubqueryRewrite(t *testing.T) {
 	setup.MustExec("create table t_outer (id int)")
 	setup.MustExec("insert into t_outer values (1), (2), (3), (4)")
 
+	t.Run("deduplicate outer handles", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table matches (k varchar(10)) charset utf8 collate utf8_unicode_ci")
+		tk.MustExec("insert into matches values ('A'), ('A'), (null)")
+		tk.MustExec("create table indexed_outer (id bigint primary key clustered, k varchar(10), key(k)) charset utf8mb4 collate utf8mb4_0900_ai_ci")
+		tk.MustExec("insert into indexed_outer values (1, 'A'), (2, 'A'), (3, null), (4, 'B')")
+		query := "select /*+ inl_join(indexed_outer) */ id from indexed_outer where k in (select k from matches)"
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=off, tidb_opt_enable_semi_join_rewrite=off")
+		tk.MustExec("set tidb_opt_insubq_to_join_and_agg=off")
+		tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2"))
+
+		tk.MustExec("set tidb_opt_insubq_to_join_and_agg=on")
+		plan := tk.MustQuery("explain format='brief' " + query)
+		plan.CheckContain("group by:test.indexed_outer.id")
+		plan.CheckContain("IndexJoin")
+		plan.CheckContain("table:indexed_outer, index:k(k)")
+		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2"))
+
+		// Both binary strings match each outer row under the IN collation.
+		tk.MustExec("create table distinct_bytes (k varchar(10) collate utf8mb4_bin not null)")
+		tk.MustExec("insert into distinct_bytes values ('A'), ('a')")
+		tk.MustQuery("select id from indexed_outer where k collate utf8mb4_general_ci in (select k from distinct_bytes)").
+			Sort().Check(testkit.Rows("1", "2"))
+
+		// The derived table projects away both components of its clustered handle.
+		tk.MustExec("create table composite_outer (a int, b int, k varchar(10), primary key(a,b) clustered) charset utf8mb4 collate utf8mb4_0900_ai_ci")
+		tk.MustExec("insert into composite_outer values (1,1,'A'), (1,2,'A'), (2,1,'A')")
+		query = "select d.* from (select k from composite_outer where a>0) d where k in (select k from matches)"
+		tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.composite_outer.a, test.composite_outer.b")
+		tk.MustQuery(query).Check(testkit.Rows("A", "A", "A"))
+
+		// Read committed rows and a dirty row through UnionScan, using the hidden rowid.
+		tk.MustExec("create table heap_outer (k varchar(10)) charset utf8mb4 collate utf8mb4_0900_ai_ci")
+		tk.MustExec("insert into heap_outer values ('A'), ('A')")
+		tk.MustExec("begin")
+		tk.MustExec("insert into heap_outer values ('A')")
+		query = "select d.* from (select k from heap_outer) d where k in (select k from matches)"
+		plan = tk.MustQuery("explain format='brief' " + query)
+		plan.CheckContain("UnionScan")
+		plan.CheckContain("group by:test.heap_outer._tidb_rowid")
+		tk.MustQuery(query).Check(testkit.Rows("A", "A", "A"))
+		tk.MustExec("rollback")
+
+		// UNION ALL can produce more than one outer row with the same source handle.
+		query = "select d.id from (select * from indexed_outer union all select * from indexed_outer) d where k in (select k from matches)"
+		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "1", "2", "2"))
+	})
+
+	t.Run("volatile RHS predicates", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("set tidb_executor_concurrency=1")
+		tk.MustExec("create table rand_outer (id int primary key clustered, k varchar(8) collate utf8mb4_general_ci)")
+		tk.MustExec("create table rand_rhs (id int, k varchar(8) collate utf8mb4_general_ci)")
+		tk.MustExec("create table rand_filter (p int)")
+		tk.MustExec("insert into rand_outer values (1,'a'), (2,'a')")
+		tk.MustExec("insert into rand_rhs values (1,'a')")
+		tk.MustExec("insert into rand_filter values (1), (2), (3)")
+		tk.MustExec("analyze table rand_outer, rand_rhs, rand_filter")
+
+		// RAND(9) rejects the only RHS match on its first call. Joining the
+		// two outer rows first gives the predicate a second call that passes.
+		for _, rhs := range []string{
+			"select r.k from rand_rhs r join rand_filter f on f.p = r.id where rand(9) > 0.5",
+			"select r.k from rand_filter f left join rand_rhs r on f.p = r.id and rand(9) > 0.5",
+			"select k from (select r.k, rand(9) as v from rand_rhs r join rand_filter f on f.p = r.id) d where v > 0.5",
+		} {
+			query := "select id from rand_outer where k in (" + rhs + ")"
+			tk.MustQuery(query).Check(testkit.Rows())
+			tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+		}
+
+		// Grouping the integer key on the RHS already keeps the predicate below DISTINCT.
+		query := "select id from rand_outer where id in (select r.id from rand_rhs r join rand_filter f on f.p = r.id where rand(9) > 0.5)"
+		tk.MustQuery(query).Check(testkit.Rows())
+		tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.rand_rhs.id")
+
+		// The first IN can request a correlate round for the entire UNION.
+		// The second IN must still evaluate RAND only once for its single RHS match.
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=on, tidb_mem_quota_apply_cache=0")
+		tk.MustQuery(`select 0, id from rand_outer where k in
+			(select r.k from rand_rhs r join rand_filter f on f.p=r.id where f.p>=1)
+			union all select 1, id from rand_outer where k in
+			(select r.k from rand_rhs r join rand_filter f on f.p=r.id where rand(9)>0.5)`).
+			Sort().Check(testkit.Rows("0 1", "0 2"))
+	})
+
+	t.Run("reverse index lookup", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table items (id bigint primary key clustered, uuid varchar(36) not null unique) charset utf8mb4 collate utf8mb4_0900_ai_ci")
+		tk.MustExec("insert into items with recursive nums(n) as (select 1 union all select n+1 from nums where n<900) select n, concat('v',n) from nums")
+		tk.MustExec("create table projects (id bigint primary key, uuid char(36) not null unique) charset utf8 collate utf8_unicode_ci")
+		tk.MustExec("insert into projects values (1,'v10'), (2,'v20')")
+		tk.MustExec("create table members (pid bigint, uid bigint, key(uid))")
+		tk.MustExec("insert into members values (1,4242), (1,4242), (2,4242), (2,1)")
+		tk.MustExec("analyze table items, projects, members")
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=off, tidb_opt_enable_semi_join_rewrite=off")
+		query := "select id from items where uuid in (select p.uuid from projects p join members m on m.pid=p.id where m.uid=4242)"
+		plan := tk.MustQuery("explain format='brief' " + query)
+		plan.CheckContain("group by:test.items.id")
+		plan.CheckContain("outer key:test.projects.uuid, inner key:test.items.uuid")
+		plan.CheckContain("range: decided by [eq(test.items.uuid, test.projects.uuid)]")
+		tk.MustQuery(query).Sort().Check(testkit.Rows("10", "20"))
+	})
+
 	t.Run("converted keys", func(t *testing.T) {
 		tk := newTestKit(t)
 		tk.MustExec("create table t_inner (a blob, b int)")
@@ -188,7 +293,7 @@ func TestInSubqueryRewrite(t *testing.T) {
 		tk.MustExec("create table special_keys (j json, v vector(1))")
 		for _, col := range []string{"j", "v"} {
 			query := "select " + col + " from special_keys where " + col + " in (select " + col + " from special_keys)"
-			tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+			tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.special_keys._tidb_rowid")
 		}
 	})
 
@@ -218,7 +323,7 @@ func TestInSubqueryRewrite(t *testing.T) {
 		tk.MustExec("create table labels (e enum('a','b'), s set('a','b'), b bit(8), y year)")
 		for _, col := range []string{"e", "s", "b", "y"} {
 			query := "select id from t_outer where id in (select " + col + " from labels)"
-			tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+			tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.t_outer._tidb_rowid")
 		}
 	})
 
@@ -244,14 +349,14 @@ func TestInSubqueryRewrite(t *testing.T) {
 
 		tk.MustQuery("select count(*) from o where (1, s collate utf8mb4_general_ci) in (select 1, b from t)").Check(testkit.Rows("1"))
 		tk.MustQuery("select count(*) from o where (1, s) in (select 1, b from t2)").Check(testkit.Rows("1"))
-		tk.MustQuery("explain format='brief' select * from o where (1, s) in (select 1, b from t2)").CheckContain("semi join")
+		tk.MustQuery("explain format='brief' select * from o where (1, s) in (select 1, b from t2)").CheckContain("group by:test.o._tidb_rowid")
 
 		tk.MustExec("create table pad_o (s varchar(10)) charset utf8mb4 collate utf8mb4_0900_ai_ci")
 		tk.MustExec("create table pad_i (s varchar(10)) charset utf8 collate utf8_unicode_ci")
 		tk.MustExec("insert into pad_o values ('a'), ('a ')")
 		tk.MustExec("insert into pad_i values ('a'), ('a ')")
 		tk.MustQuery("select concat('[', s, ']') from pad_o where s in (select s from pad_i) order by 1").Check(testkit.Rows("[a ]", "[a]"))
-		tk.MustQuery("explain format='brief' select * from pad_o where s in (select s from pad_i)").CheckContain("semi join")
+		tk.MustQuery("explain format='brief' select * from pad_o where s in (select s from pad_i)").CheckContain("group by:test.pad_o._tidb_rowid")
 
 		// A malformed probe can match different sort keys. The single outer row
 		// must appear exactly once if any comparison matches.
@@ -259,10 +364,9 @@ func TestInSubqueryRewrite(t *testing.T) {
 		expected := tk.MustQuery("select exists(select 1 from t2 where " + probe + " = b)").Rows()
 		tk.MustQuery("select count(*) from o where " + probe + " in (select b from t2)").Check(expected)
 
-		// With the same case-insensitive collation on both sides, retain the
-		// original keyed semi join when DISTINCT cannot prove matching sort keys.
+		// Keep the original EQ and group matches by the outer handle.
 		plan := tk.MustQuery("explain format='brief' select b from t2 where b in (select b from t2)")
-		plan.CheckContain("semi join")
+		plan.CheckContain("group by:test.t2._tidb_rowid")
 		plan.CheckContain("equal:[eq(")
 
 		// Correlated index lookups can stop at the first match even when DISTINCT is unsafe.

@@ -1430,6 +1430,83 @@ func isInnerColumnOrCastOf(expr expression.Expression, col *expression.Column) b
 	return ok && c.EqualColumn(col)
 }
 
+// Both join reorder after outer-handle dedup and a correlated Apply can evaluate
+// an RHS predicate once per outer match instead of once per RHS row.
+func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
+	if apply, ok := p.(*logicalop.LogicalApply); ok {
+		p = &apply.LogicalJoin
+	}
+	var exprs []expression.Expression
+	switch x := p.(type) {
+	case *logicalop.LogicalSelection:
+		exprs = x.Conditions
+	case *logicalop.LogicalProjection:
+		// A filter on a derived column can reference a volatile expression here.
+		exprs = x.Exprs
+	case *logicalop.LogicalJoin:
+		// At plan construction, equal conditions compare plain columns.
+		if !sliceutil.AllOf(x.LeftConditions, expression.IsImmutableFunc) ||
+			!sliceutil.AllOf(x.RightConditions, expression.IsImmutableFunc) {
+			return false
+		}
+		exprs = x.OtherConditions
+	}
+	return sliceutil.AllOf(exprs, expression.IsImmutableFunc) && sliceutil.AllOf(p.Children(), inSubqueryPredicatesAreImmutable)
+}
+
+// exposeInSubqueryOuterHandle exposes the handle of each original outer row, even
+// when different rows have identical visible values. Only cross operators that
+// preserve that identity across repeated index lookups.
+func exposeInSubqueryOuterHandle(p base.LogicalPlan) []*expression.Column {
+	switch x := p.(type) {
+	case *logicalop.DataSource:
+		if !x.Table.Type().IsNormalTable() || x.TableInfo.GetPartitionInfo() != nil || x.SampleInfo != nil || x.HandleCols == nil {
+			return nil
+		}
+		// All components must group exactly as the storage handle does.
+		// A partition-local handle would additionally need the partition ID.
+		cols := make([]*expression.Column, 0, x.HandleCols.NumCols())
+		for col := range x.HandleCols.IterColumns() {
+			if !mysql.IsIntegerType(col.RetType.GetType()) || !x.Schema().Contains(col) {
+				return nil
+			}
+			cols = append(cols, col)
+		}
+		return cols
+	case *logicalop.LogicalSelection:
+		if sliceutil.AllOf(x.Conditions, expression.IsImmutableFunc) {
+			return exposeInSubqueryOuterHandle(x.Children()[0])
+		}
+	case *logicalop.LogicalUnionScan:
+		return exposeInSubqueryOuterHandle(x.Children()[0])
+	case *logicalop.LogicalProjection:
+		if x.Proj4Expand || !sliceutil.AllOf(x.Exprs, expression.IsImmutableFunc) {
+			return nil
+		}
+		keys := exposeInSubqueryOuterHandle(x.Children()[0])
+		var extended *expression.Schema
+		for i, key := range keys {
+			idx := slices.IndexFunc(x.Exprs, key.EqualColumn)
+			if idx >= 0 {
+				keys[i] = x.Schema().Columns[idx]
+				continue
+			}
+			// Keep the original output schema for the aggregation above the join.
+			if extended == nil {
+				extended = x.Schema().Clone()
+			}
+			extended.Append(key)
+			x.Exprs = append(x.Exprs, key)
+			x.SetOutputNames(append(x.OutputNames(), types.EmptyName))
+		}
+		if extended != nil {
+			x.SetSchema(extended)
+		}
+		return keys
+	}
+	return nil
+}
+
 func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, v *ast.PatternInExpr) bool {
 	intest.AssertNotNil(planCtx)
 	ci := planCtx.builder.prepareCTECheckForSubQuery()
@@ -1485,44 +1562,54 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		return !ok || sliceutil.AllOf(proj.Exprs, expression.IsImmutableFunc)
 	}
 	var keys []expression.Expression
+	var outerHandle []*expression.Column
+	outer := planCtx.plan
+	outerSchema, outerNames := outer.Schema(), outer.OutputNames()
+	isCrossTableEQ := func(cond expression.Expression) bool {
+		eq, ok := cond.(*expression.ScalarFunction)
+		return ok && eq.FuncName.L == ast.EQ &&
+			expression.ExprReferenceSchema(eq.GetArgs()[0], outerSchema) &&
+			expression.ExprReferenceSchema(eq.GetArgs()[1], np.Schema())
+	}
 	if sessVars.GetAllowInSubqToJoinAndAgg() && !v.Not && !asScalar && len(corCols) == 0 &&
 		sliceutil.AllOf(onConds, expression.IsImmutableFunc) && projectionIsImmutable(planCtx.plan) && projectionIsImmutable(np) {
 		// A correlated semi join can stop at its first match even when DISTINCT
 		// cannot group the inner keys with the comparison's semantics.
 		sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-		if sessVars.EnableAlternativeLogicalPlans {
+		if sessVars.EnableAlternativeLogicalPlans && inSubqueryPredicatesAreImmutable(np) {
 			sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
 		}
-		if !sessVars.EnableCorrelateSubquery {
+		// Without a cross-table equality, rewriting IN would create a forbidden Cartesian join.
+		if !sessVars.EnableCorrelateSubquery && (AllowCartesianProduct.Load() || slices.ContainsFunc(onConds, isCrossTableEQ)) {
 			keys = er.inSubqueryDistinctKeys(lexpr, onConds, np)
+			if keys == nil && !planCtx.builder.buildingCTE && inSubqueryPredicatesAreImmutable(np) {
+				// When RHS grouping is unsafe, deduplicate the original outer
+				// rows after the join if their handles survive the rewrite.
+				outerHandle = exposeInSubqueryOuterHandle(outer)
+			}
 		}
 	}
-	if keys != nil {
-		// We need to try to eliminate the agg and the projection produced by this operation.
-		planCtx.builder.optFlag |= rule.FlagEliminateAgg
+	if keys != nil || outerHandle != nil {
 		planCtx.builder.optFlag |= rule.FlagEliminateProjection
 		planCtx.builder.optFlag |= rule.FlagJoinReOrder
 		planCtx.builder.optFlag |= rule.FlagEmptySelectionEliminator
-		// IN-subquery rewrite turns:
-		//   outer_col IN (SELECT inner_col ...)
-		// into:
-		//   outer JOIN DISTINCT(inner_col) ON outer_col = inner_col
-		distinctChild := planCtx.builder.projectInSubqueryKeys(np, keys, onConds)
-		agg, err := planCtx.builder.buildDistinct(distinctChild, len(keys))
-		if err != nil {
-			er.err = err
-			return true
+		if keys != nil {
+			planCtx.builder.optFlag |= rule.FlagEliminateAgg
+			distinctChild := planCtx.builder.projectInSubqueryKeys(np, keys, onConds)
+			np, er.err = planCtx.builder.buildDistinct(distinctChild, len(keys))
+			if er.err != nil {
+				return true
+			}
 		}
-		// Build inner join above the aggregation.
 		join := logicalop.LogicalJoin{JoinType: base.InnerJoin}.Init(planCtx.builder.ctx, planCtx.builder.getSelectOffset())
-		join.SetChildren(planCtx.plan, agg)
-		join.SetSchema(expression.MergeSchema(planCtx.plan.Schema(), agg.Schema()))
-		join.SetOutputNames(make([]*types.FieldName, planCtx.plan.Schema().Len()+agg.Schema().Len()))
-		copy(join.OutputNames(), planCtx.plan.OutputNames())
-		copy(join.OutputNames()[planCtx.plan.Schema().Len():], agg.OutputNames())
+		join.SetChildren(outer, np)
+		join.SetSchema(expression.MergeSchema(outer.Schema(), np.Schema()))
+		join.SetOutputNames(make([]*types.FieldName, join.Schema().Len()))
+		copy(join.OutputNames(), outer.OutputNames())
+		copy(join.OutputNames()[outer.Schema().Len():], np.OutputNames())
 		join.AttachOnConds(onConds)
 		// set FullSchema and FullNames for this join
-		if left, ok := planCtx.plan.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
+		if left, ok := outer.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
 			join.FullSchema = left.FullSchema
 			join.FullNames = left.FullNames
 		}
@@ -1531,6 +1618,12 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			join.SetPreferredJoinTypeAndOrder(planCtx.builder.TableHints())
 		}
 		planCtx.plan = join
+		if outerHandle != nil {
+			planCtx.plan, er.err = planCtx.builder.buildDistinctForSchema(join, outerSchema, outerNames, outerHandle)
+			if er.err != nil {
+				return true
+			}
+		}
 	} else {
 		semiRewrite := hintFlags&hint.HintFlagSemiJoinRewrite > 0
 		planCtx.plan, er.err = planCtx.builder.buildSemiApply(planCtx.plan, np, onConds, asScalar, v.Not, semiRewrite, noDecorrelate)
@@ -1544,7 +1637,8 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			planCtx.builder.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
 			if planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
 				if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
-					ap.PreferCorrelate = true
+					// Another IN may have requested this round for the whole statement.
+					ap.PreferCorrelate = inSubqueryPredicatesAreImmutable(np)
 				}
 			}
 		}

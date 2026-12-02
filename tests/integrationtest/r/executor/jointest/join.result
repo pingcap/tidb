@@ -259,13 +259,14 @@ count(*)
 1
 explain format='brief' select * from t_coll_o where (1, s) in (select 1, b from t_coll_i2);
 id	estRows	task	access object	operator info
-HashJoin	7992.00	root		semi join, left side:TableReader, equal:[eq(executor__jointest__join.t_coll_o.s, executor__jointest__join.t_coll_i2.b)]
-├─TableReader(Build)	9990.00	root		data:Selection
-│ └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_coll_i2.b))
-│   └─TableFullScan	10000.00	cop[tikv]	table:t_coll_i2	keep order:false, stats:pseudo
-└─TableReader(Probe)	9990.00	root		data:Selection
-  └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_coll_o.s))
-    └─TableFullScan	10000.00	cop[tikv]	table:t_coll_o	keep order:false, stats:pseudo
+HashAgg	7992.00	root		group by:executor__jointest__join.t_coll_o._tidb_rowid, funcs:firstrow(executor__jointest__join.t_coll_o.s)->executor__jointest__join.t_coll_o.s
+└─HashJoin	12487.50	root		inner join, equal:[eq(executor__jointest__join.t_coll_o.s, executor__jointest__join.t_coll_i2.b)]
+  ├─TableReader(Build)	9990.00	root		data:Selection
+  │ └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_coll_i2.b))
+  │   └─TableFullScan	10000.00	cop[tikv]	table:t_coll_i2	keep order:false, stats:pseudo
+  └─TableReader(Probe)	9990.00	root		data:Selection
+    └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_coll_o.s))
+      └─TableFullScan	10000.00	cop[tikv]	table:t_coll_o	keep order:false, stats:pseudo
 drop table t_coll_o, t_coll_i, t_coll_i2;
 create table t_pad_o (s varchar(10)) charset utf8mb4 collate utf8mb4_0900_ai_ci;
 create table t_pad_i (s varchar(10)) charset utf8 collate utf8_unicode_ci;
@@ -277,13 +278,14 @@ concat('[', s, ']')
 [a]
 explain format='brief' select * from t_pad_o where s in (select s from t_pad_i);
 id	estRows	task	access object	operator info
-HashJoin	7992.00	root		semi join, left side:TableReader, equal:[eq(executor__jointest__join.t_pad_o.s, executor__jointest__join.t_pad_i.s)]
-├─TableReader(Build)	9990.00	root		data:Selection
-│ └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_pad_i.s))
-│   └─TableFullScan	10000.00	cop[tikv]	table:t_pad_i	keep order:false, stats:pseudo
-└─TableReader(Probe)	9990.00	root		data:Selection
-  └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_pad_o.s))
-    └─TableFullScan	10000.00	cop[tikv]	table:t_pad_o	keep order:false, stats:pseudo
+HashAgg	7992.00	root		group by:executor__jointest__join.t_pad_o._tidb_rowid, funcs:firstrow(executor__jointest__join.t_pad_o.s)->executor__jointest__join.t_pad_o.s
+└─HashJoin	12487.50	root		inner join, equal:[eq(executor__jointest__join.t_pad_o.s, executor__jointest__join.t_pad_i.s)]
+  ├─TableReader(Build)	9990.00	root		data:Selection
+  │ └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_pad_i.s))
+  │   └─TableFullScan	10000.00	cop[tikv]	table:t_pad_i	keep order:false, stats:pseudo
+  └─TableReader(Probe)	9990.00	root		data:Selection
+    └─Selection	9990.00	cop[tikv]		not(isnull(executor__jointest__join.t_pad_o.s))
+      └─TableFullScan	10000.00	cop[tikv]	table:t_pad_o	keep order:false, stats:pseudo
 drop table t_pad_o, t_pad_i;
 drop table if exists t_outer, t_inner;
 drop table if exists t1, t2;

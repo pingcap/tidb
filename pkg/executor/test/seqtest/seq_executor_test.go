@@ -905,14 +905,30 @@ func TestCartesianProduct(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t(c1 int)")
-	plannercore.AllowCartesianProduct.Store(false)
+	previous := plannercore.AllowCartesianProduct.Swap(false)
+	t.Cleanup(func() { plannercore.AllowCartesianProduct.Store(previous) })
 	err := tk.ExecToErr("select * from t t1, t t2")
 	require.True(t, plannererrors.ErrCartesianProductUnsupported.Equal(err))
 	err = tk.ExecToErr("select * from t t1 left join t t2 on 1")
 	require.True(t, plannererrors.ErrCartesianProductUnsupported.Equal(err))
 	err = tk.ExecToErr("select * from t t1 right join t t2 on 1")
 	require.True(t, plannererrors.ErrCartesianProductUnsupported.Equal(err))
-	plannercore.AllowCartesianProduct.Store(true)
+
+	tk.MustExec("insert into t values (1), (2)")
+	tk.MustExec("create table r (k varchar(8) collate utf8mb4_general_ci, n int)")
+	tk.MustExec("insert into r values ('a',1), ('A',1)")
+	for _, predicate := range []string{
+		"'a' collate utf8mb4_general_ci in (select k from r)",
+		"1 in (select n from r)",
+	} {
+		query := "select c1 from t where " + predicate
+		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2"))
+		tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+	}
+	// One cross-table equality is enough, even if the other IN component is constant.
+	query := "select c1 from t where ('a' collate utf8mb4_general_ci, c1) in (select k, n from r)"
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustQuery("explain format='brief' " + query).CheckContain("inner join")
 }
 
 func TestBatchInsertDelete(t *testing.T) {
