@@ -1385,7 +1385,7 @@ Send a JSON object with these fields:
 | Field | Meaning |
 | --- | --- |
 | `keyspaces` | Required array of 1 to 1,000 valid user-keyspace names. Duplicates count toward the limit and are checked once, in first-occurrence order. `SYSTEM` is not accepted. |
-| `concurrency` | Optional integer limiting simultaneous keyspace checks per request. Defaults to 1. Values below 1 become 1; values above the process's usable CPU count become that CPU count. |
+| `concurrency` | Optional integer limiting simultaneous keyspace checks per request. Defaults to 1. Values below 1 become 1; values above four times the process's usable CPU count become that limit. |
 
 ```shell
 curl -X POST 'http://{TiDBIP}:10080/keyspaces/jobs/active' \

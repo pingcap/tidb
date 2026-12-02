@@ -121,7 +121,7 @@ func (h *KeyspaceActiveJobsHandler) ServeHTTP(w http.ResponseWriter, req *http.R
 			activeJobsRequestRunning.Store(false)
 		}
 	}()
-	concurrency := min(max(input.Concurrency, 1), max(cpu.GetCPUCount(), 1), len(results))
+	concurrency := min(max(input.Concurrency, 1), 4*max(cpu.GetCPUCount(), 1), len(results))
 	ctx, cancel := context.WithTimeout(req.Context(), activeJobsBatchTimeout)
 	defer cancel()
 	var next atomic.Int64

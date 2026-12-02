@@ -368,10 +368,10 @@ func TestKeyspaceActiveJobsConcurrency(t *testing.T) {
 		want int
 	}{
 		{"", 1}, {`,"concurrency":0`, 1}, {`,"concurrency":-2`, 1},
-		{`,"concurrency":2`, 2}, {`,"concurrency":100`, 3},
+		{`,"concurrency":2`, 2}, {`,"concurrency":100`, 12},
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
-			started := make(chan struct{}, 5)
+			started := make(chan struct{}, 13)
 			unblock := make(chan struct{})
 			defer func() {
 				if unblock != nil {
@@ -400,7 +400,7 @@ func TestKeyspaceActiveJobsConcurrency(t *testing.T) {
 			go func() {
 				defer close(done)
 				h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active", strings.NewReader(
-					`{"keyspaces":["ks1","ks2","ks3","ks4","ks5"]`+tc.raw+`}`)))
+					`{"keyspaces":["ks1","ks2","ks3","ks4","ks5","ks6","ks7","ks8","ks9","ks10","ks11","ks12","ks13"]`+tc.raw+`}`)))
 			}()
 			for range tc.want {
 				select {
