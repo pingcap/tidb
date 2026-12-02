@@ -168,6 +168,7 @@ func (i *Importer) buildOrchestrator() JobOrchestrator {
 	submitter := NewJobSubmitter(i.sdk, i.cfg, i.groupKey, i.logger.With(zap.String("component", "submitter")), jobSubmitterOpts...)
 
 	return NewJobOrchestrator(OrchestratorConfig{
+		Config:            i.cfg,
 		Submitter:         submitter,
 		CheckpointMgr:     i.cpMgr,
 		SDK:               i.sdk,

@@ -23,10 +23,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/joho/sqltocsv"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
@@ -69,6 +72,9 @@ type TableCheckpoint struct {
 	Status    CheckpointStatus `json:"status"`
 	Message   string           `json:"message,omitempty"`
 	GroupKey  string           `json:"group_key"`
+	// ImportIdentity binds the checkpoint to a versioned source/configuration digest.
+	// Empty identities from older checkpoints cannot be safely resumed.
+	ImportIdentity string `json:"import_identity,omitempty"`
 }
 
 // CheckpointManager defines the interface for managing checkpoints.
@@ -314,7 +320,7 @@ func (m *FileCheckpointManager) DumpTables(_ context.Context, writer io.Writer) 
 	w := csv.NewWriter(writer)
 
 	// Write header
-	if err := w.Write([]string{"table_name", "job_id", "status", "message", "group_key"}); err != nil {
+	if err := w.Write([]string{"table_name", "job_id", "status", "message", "group_key", "import_identity"}); err != nil {
 		return errors.Trace(err)
 	}
 
@@ -325,6 +331,7 @@ func (m *FileCheckpointManager) DumpTables(_ context.Context, writer io.Writer) 
 			fmt.Sprintf("%d", cp.Status),
 			cp.Message,
 			cp.GroupKey,
+			cp.ImportIdentity,
 		}
 		if err := w.Write(record); err != nil {
 			return errors.Trace(err)
@@ -405,6 +412,7 @@ func (m *MySQLCheckpointManager) Initialize(ctx context.Context) error {
 		status TINYINT NOT NULL,
 		message TEXT,
 		group_key VARCHAR(128),
+		import_identity VARCHAR(80) NOT NULL DEFAULT '',
 		update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 		PRIMARY KEY (table_name)
 	)`, common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
@@ -412,20 +420,54 @@ func (m *MySQLCheckpointManager) Initialize(ctx context.Context) error {
 	if _, err := m.db.ExecContext(ctx, createTableSQL); err != nil {
 		return errors.Trace(err)
 	}
+
+	var count int
+	if err := m.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = 'import_identity'",
+		m.schemaName, m.tableName).Scan(&count); err != nil {
+		return errors.Trace(err)
+	}
+	if count == 0 {
+		// MySQL does not support ADD COLUMN IF NOT EXISTS. Preserve legacy rows
+		// with an empty identity and tolerate only a concurrent identical migration.
+		query := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN import_identity VARCHAR(80) NOT NULL DEFAULT ''",
+			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		if _, err := m.db.ExecContext(ctx, query); err != nil {
+			mysqlErr, ok := errors.Cause(err).(*mysql.MySQLError)
+			if !ok || mysqlErr.Number != errno.ErrDupFieldName {
+				return errors.Trace(err)
+			}
+		}
+	}
 	return nil
+}
+
+// Checkpoint control commands open existing tables without Initialize. Keep
+// their legacy reads usable without requiring DDL privileges; only importing
+// migrates the schema. An empty identity still cannot authorize checkpoint reuse.
+func legacyCheckpointQuery(query string, err error) (string, bool) {
+	mysqlErr, ok := errors.Cause(err).(*mysql.MySQLError)
+	if !ok || mysqlErr.Number != errno.ErrBadField {
+		return "", false
+	}
+	return strings.Replace(query, ", import_identity FROM", ", '' AS import_identity FROM", 1), true
 }
 
 // Get fetches a checkpoint from the MySQL checkpoint table.
 func (m *MySQLCheckpointManager) Get(ctx context.Context, tableName string) (*TableCheckpoint, error) {
-	query := fmt.Sprintf("SELECT job_id, status, message, group_key FROM %s.%s WHERE table_name = ?",
+	query := fmt.Sprintf("SELECT job_id, status, message, group_key, import_identity FROM %s.%s WHERE table_name = ?",
 		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
 
 	var cp TableCheckpoint
 	cp.TableName = tableName
 	var msg sql.NullString
 	var groupKey sql.NullString
+	var identity sql.NullString
 
-	err := m.db.QueryRowContext(ctx, query, tableName).Scan(&cp.JobID, &cp.Status, &msg, &groupKey)
+	err := m.db.QueryRowContext(ctx, query, tableName).Scan(&cp.JobID, &cp.Status, &msg, &groupKey, &identity)
+	if legacyQuery, ok := legacyCheckpointQuery(query, err); ok {
+		err = m.db.QueryRowContext(ctx, legacyQuery, tableName).Scan(&cp.JobID, &cp.Status, &msg, &groupKey, &identity)
+	}
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -434,21 +476,23 @@ func (m *MySQLCheckpointManager) Get(ctx context.Context, tableName string) (*Ta
 	}
 	cp.Message = msg.String
 	cp.GroupKey = groupKey.String
+	cp.ImportIdentity = identity.String
 	return &cp, nil
 }
 
 // Update inserts or updates a checkpoint row.
 func (m *MySQLCheckpointManager) Update(ctx context.Context, cp *TableCheckpoint) error {
-	query := fmt.Sprintf(`INSERT INTO %s.%s (table_name, job_id, status, message, group_key)
-		VALUES (?, ?, ?, ?, ?)
+	query := fmt.Sprintf(`INSERT INTO %s.%s (table_name, job_id, status, message, group_key, import_identity)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 		job_id = VALUES(job_id),
 		status = VALUES(status),
 		message = VALUES(message),
-		group_key = VALUES(group_key)`,
+		group_key = VALUES(group_key),
+		import_identity = VALUES(import_identity)`,
 		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
 
-	_, err := m.db.ExecContext(ctx, query, cp.TableName, cp.JobID, cp.Status, cp.Message, cp.GroupKey)
+	_, err := m.db.ExecContext(ctx, query, cp.TableName, cp.JobID, cp.Status, cp.Message, cp.GroupKey, cp.ImportIdentity)
 	return errors.Trace(err)
 }
 
@@ -510,13 +554,13 @@ func (m *MySQLCheckpointManager) DestroyError(ctx context.Context, tableName str
 		args        []any
 	)
 	if tableName == common.AllTables {
-		selectQuery = fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s WHERE status = ?",
+		selectQuery = fmt.Sprintf("SELECT table_name, job_id, status, message, group_key, import_identity FROM %s.%s WHERE status = ?",
 			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
 		deleteQuery = fmt.Sprintf("DELETE FROM %s.%s WHERE status = ?",
 			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
 		args = []any{CheckpointStatusFailed}
 	} else {
-		selectQuery = fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s WHERE table_name = ? AND status = ?",
+		selectQuery = fmt.Sprintf("SELECT table_name, job_id, status, message, group_key, import_identity FROM %s.%s WHERE table_name = ? AND status = ?",
 			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
 		deleteQuery = fmt.Sprintf("DELETE FROM %s.%s WHERE table_name = ? AND status = ?",
 			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
@@ -529,6 +573,9 @@ func (m *MySQLCheckpointManager) DestroyError(ctx context.Context, tableName str
 		Logger: log.L(),
 	}.Transact(ctx, "destroy error checkpoints", func(c context.Context, tx *sql.Tx) error {
 		rows, e := tx.QueryContext(c, selectQuery, args...)
+		if legacyQuery, ok := legacyCheckpointQuery(selectQuery, e); ok {
+			rows, e = tx.QueryContext(c, legacyQuery, args...)
+		}
 		if e != nil {
 			return errors.Trace(e)
 		}
@@ -537,11 +584,13 @@ func (m *MySQLCheckpointManager) DestroyError(ctx context.Context, tableName str
 			var cp TableCheckpoint
 			var msg sql.NullString
 			var groupKey sql.NullString
-			if e := rows.Scan(&cp.TableName, &cp.JobID, &cp.Status, &msg, &groupKey); e != nil {
+			var identity sql.NullString
+			if e := rows.Scan(&cp.TableName, &cp.JobID, &cp.Status, &msg, &groupKey, &identity); e != nil {
 				return errors.Trace(e)
 			}
 			cp.Message = msg.String
 			cp.GroupKey = groupKey.String
+			cp.ImportIdentity = identity.String
 			destroyed = append(destroyed, &cp)
 		}
 		if e := rows.Err(); e != nil {
@@ -567,9 +616,12 @@ func (m *MySQLCheckpointManager) DestroyError(ctx context.Context, tableName str
 
 // DumpTables exports all checkpoint rows in CSV format.
 func (m *MySQLCheckpointManager) DumpTables(ctx context.Context, writer io.Writer) error {
-	query := fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s",
+	query := fmt.Sprintf("SELECT table_name, job_id, status, message, group_key, import_identity FROM %s.%s",
 		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
 	rows, err := m.db.QueryContext(ctx, query)
+	if legacyQuery, ok := legacyCheckpointQuery(query, err); ok {
+		rows, err = m.db.QueryContext(ctx, legacyQuery)
+	}
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -592,7 +644,7 @@ func (*MySQLCheckpointManager) DumpChunks(context.Context, io.Writer) error {
 
 // GetCheckpoints loads all checkpoints from MySQL.
 func (m *MySQLCheckpointManager) GetCheckpoints(ctx context.Context) ([]*TableCheckpoint, error) {
-	query := fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s",
+	query := fmt.Sprintf("SELECT table_name, job_id, status, message, group_key, import_identity FROM %s.%s",
 		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
 	rows, err := m.db.QueryContext(ctx, query)
 	if err != nil {
@@ -605,11 +657,13 @@ func (m *MySQLCheckpointManager) GetCheckpoints(ctx context.Context) ([]*TableCh
 		var cp TableCheckpoint
 		var msg sql.NullString
 		var groupKey sql.NullString
-		if err := rows.Scan(&cp.TableName, &cp.JobID, &cp.Status, &msg, &groupKey); err != nil {
+		var identity sql.NullString
+		if err := rows.Scan(&cp.TableName, &cp.JobID, &cp.Status, &msg, &groupKey, &identity); err != nil {
 			return nil, errors.Trace(err)
 		}
 		cp.Message = msg.String
 		cp.GroupKey = groupKey.String
+		cp.ImportIdentity = identity.String
 		cps = append(cps, &cp)
 	}
 	return cps, errors.Trace(rows.Err())

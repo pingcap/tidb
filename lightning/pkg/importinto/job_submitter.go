@@ -30,9 +30,10 @@ import (
 
 // ImportJob represents a submitted import job with its metadata.
 type ImportJob struct {
-	JobID     int64
-	TableMeta *importsdk.TableMeta
-	GroupKey  string
+	JobID          int64
+	TableMeta      *importsdk.TableMeta
+	GroupKey       string
+	ImportIdentity string
 }
 
 // JobSubmitter is responsible for submitting import jobs to TiDB.

@@ -50,7 +50,7 @@ func TestJobMonitorWaitForJobs(t *testing.T) {
 		{
 			name: "one job success",
 			jobs: []*importinto.ImportJob{
-				{JobID: 1, GroupKey: "g1", TableMeta: &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100 * mb}},
+				{JobID: 1, GroupKey: "g1", ImportIdentity: "v1:original", TableMeta: &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100 * mb}},
 			},
 			setup: func(mockSDK *sdkmock.MockSDK, mockCpMgr *mockimport.MockCheckpointManager, mockPU *mockimport.MockProgressUpdater) {
 				// First poll: running
@@ -79,6 +79,7 @@ func TestJobMonitorWaitForJobs(t *testing.T) {
 				mockCpMgr.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, cp *importinto.TableCheckpoint) error {
 					require.Equal(t, common.UniqueTable("db", "t1"), cp.TableName)
 					require.Equal(t, importinto.CheckpointStatusFinished, cp.Status)
+					require.Equal(t, "v1:original", cp.ImportIdentity)
 					return nil
 				})
 			},
@@ -86,7 +87,7 @@ func TestJobMonitorWaitForJobs(t *testing.T) {
 		{
 			name: "one job failed",
 			jobs: []*importinto.ImportJob{
-				{JobID: 1, GroupKey: "g1", TableMeta: &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100 * mb}},
+				{JobID: 1, GroupKey: "g1", ImportIdentity: "v1:original", TableMeta: &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100 * mb}},
 			},
 			setup: func(mockSDK *sdkmock.MockSDK, mockCpMgr *mockimport.MockCheckpointManager, mockPU *mockimport.MockProgressUpdater) {
 				mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "g1").Return([]*importsdk.JobStatus{
@@ -98,6 +99,7 @@ func TestJobMonitorWaitForJobs(t *testing.T) {
 				mockCpMgr.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, cp *importinto.TableCheckpoint) error {
 					require.Equal(t, common.UniqueTable("db", "t1"), cp.TableName)
 					require.Equal(t, importinto.CheckpointStatusFailed, cp.Status)
+					require.Equal(t, "v1:original", cp.ImportIdentity)
 					return nil
 				})
 			},

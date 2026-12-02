@@ -17,6 +17,8 @@ package importinto_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -26,7 +28,9 @@ import (
 	"github.com/pingcap/tidb/pkg/importsdk"
 	sdkmock "github.com/pingcap/tidb/pkg/importsdk/mock"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -49,7 +53,229 @@ func channelClosed(ch <-chan struct{}) bool {
 	}
 }
 
+// submittedCheckpoint exercises the real submission/checkpoint path when a test
+// needs a checkpoint compatible with its current table and configuration.
+func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.TableMeta) *importinto.TableCheckpoint {
+	t.Helper()
+	ctx := context.Background()
+	cpMgr := importinto.NewFileCheckpointManager(filepath.Join(t.TempDir(), "checkpoints.json"))
+	require.NoError(t, cpMgr.Initialize(ctx))
+	ctrl := gomock.NewController(t)
+	submitter := mockimport.NewMockJobSubmitter(ctrl)
+	monitor := mockimport.NewMockJobMonitor(ctrl)
+	submitter.EXPECT().SubmitTable(gomock.Any(), table).Return(&importinto.ImportJob{
+		JobID: 1, TableMeta: table, GroupKey: "group1",
+	}, nil)
+	monitor.EXPECT().WaitForJobs(gomock.Any(), gomock.Any()).Return(nil)
+	orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+		Config: cfg, Submitter: submitter, CheckpointMgr: cpMgr, Monitor: monitor, Logger: log.L(),
+	})
+	require.NoError(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table}))
+	cp, err := cpMgr.Get(ctx, common.UniqueTable(table.Database, table.Table))
+	require.NoError(t, err)
+	require.NotEmpty(t, cp.ImportIdentity)
+	return cp
+}
+
 func TestJobOrchestratorSubmitAndWait(t *testing.T) {
+	fixture := submittedCheckpoint(t, nil, &importsdk.TableMeta{
+		Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}, TotalSize: 100,
+	})
+	t.Run("finished checkpoint rejects another dump", func(t *testing.T) {
+		ctx := context.Background()
+		path := filepath.Join(t.TempDir(), "checkpoints.json")
+		cpMgr := importinto.NewFileCheckpointManager(path)
+		require.NoError(t, cpMgr.Initialize(ctx))
+		ctrl := gomock.NewController(t)
+		submitter := mockimport.NewMockJobSubmitter(ctrl)
+		monitor := mockimport.NewMockJobMonitor(ctrl)
+		sdk := sdkmock.NewMockSDK(ctrl)
+		table := &importsdk.TableMeta{
+			Database: "db", Table: "t1", TotalSize: 100,
+			DataFiles: []importsdk.DataFileMeta{{Path: "dump-a/t1.csv", Size: 100}},
+		}
+		submitter.EXPECT().SubmitTable(gomock.Any(), table).Return(&importinto.ImportJob{
+			JobID: 1, TableMeta: table, GroupKey: "group1",
+		}, nil)
+		monitor.EXPECT().WaitForJobs(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ []*importinto.ImportJob) error {
+			cp, err := cpMgr.Get(ctx, common.UniqueTable("db", "t1"))
+			require.NoError(t, err)
+			cp.Status = importinto.CheckpointStatusFinished
+			return cpMgr.Update(ctx, cp)
+		})
+		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+			Submitter: submitter, CheckpointMgr: cpMgr, Monitor: monitor, SDK: sdk, Logger: log.L(),
+		})
+		require.NoError(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table}))
+
+		cpMgr = importinto.NewFileCheckpointManager(path)
+		require.NoError(t, cpMgr.Initialize(ctx))
+		orchestrator = importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+			Submitter: submitter, CheckpointMgr: cpMgr, Monitor: monitor, SDK: sdk, Logger: log.L(),
+		})
+		table.DataFiles[0].Path = "dump-b/t1.csv"
+		// No submitter, monitor, or SDK expectations remain: a rejected restart
+		// must not submit new work or cancel the restored job group.
+		require.ErrorContains(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table}), "checkpoint import identity")
+	})
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*config.Config, *importsdk.TableMeta, *importinto.TableCheckpoint)
+		matches bool
+	}{
+		{name: "unchanged finished restart", matches: true},
+		{name: "reordered manifest", matches: true, mutate: func(_ *config.Config, table *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			table.DataFiles[0], table.DataFiles[1] = table.DataFiles[1], table.DataFiles[0]
+		}},
+		{name: "operational settings", matches: true, mutate: func(cfg *config.Config, _ *importsdk.TableMeta, cp *importinto.TableCheckpoint) {
+			cfg.TaskID++
+			cfg.App.TableConcurrency++
+			cfg.Cron.LogProgress.Duration++
+			cp.GroupKey = "another-group"
+		}},
+		{name: "source root", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.Mydumper.SourceDir += "/different"
+		}},
+		{name: "file size", mutate: func(_ *config.Config, table *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			table.DataFiles[0].Size++
+		}},
+		{name: "file format", mutate: func(_ *config.Config, table *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			table.DataFiles[0].Format = mydump.SourceTypeSQL
+		}},
+		{name: "file compression", mutate: func(_ *config.Config, table *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			table.DataFiles[0].Compression = mydump.CompressionGZ
+		}},
+		{name: "wildcard", mutate: func(_ *config.Config, table *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			table.WildcardPath += "/different"
+		}},
+		{name: "schema", mutate: func(_ *config.Config, table *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			table.SchemaFile += "/different"
+		}},
+		{name: "CSV options", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.Mydumper.CSV.FieldsTerminatedBy = "|"
+		}},
+		{name: "data charset", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.Mydumper.DataCharacterSet = "gbk"
+		}},
+		{name: "schema charset", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.Mydumper.CharacterSet = "gbk"
+		}},
+		{name: "SQL mode", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) { cfg.TiDB.SQLMode++ }},
+		{name: "session SQL mode", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.TiDB.Vars = map[string]string{"sql_mode": "ANSI_QUOTES"}
+		}},
+		{name: "session timezone", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.TiDB.Vars = map[string]string{"time_zone": "+08:00"}
+		}},
+		{name: "split file", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.Mydumper.StrictFormat = !cfg.Mydumper.StrictFormat
+		}},
+		{name: "target host", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.TiDB.Host = "another-host"
+		}},
+		{name: "target port", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) { cfg.TiDB.Port++ }},
+		{name: "target keyspace", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			cfg.TikvImporter.KeyspaceName = "another-keyspace"
+		}},
+		{name: "legacy checkpoint", mutate: func(_ *config.Config, _ *importsdk.TableMeta, cp *importinto.TableCheckpoint) { cp.ImportIdentity = "" }},
+		{name: "unknown identity version", mutate: func(_ *config.Config, _ *importsdk.TableMeta, cp *importinto.TableCheckpoint) {
+			cp.ImportIdentity = "v99:unknown"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := config.NewConfig()
+			cfg.Mydumper.SourceDir = "s3://bucket/dump?secret-access-key=checkpoint-secret"
+			table := &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100,
+				WildcardPath: "s3://bucket/dump/t1.*.csv", SchemaFile: "db.t1-schema.sql",
+				DataFiles: []importsdk.DataFileMeta{
+					{Path: "t1.1.csv", Size: 50, Format: mydump.SourceTypeCSV},
+					{Path: "t1.2.csv", Size: 50, Format: mydump.SourceTypeCSV},
+				},
+			}
+			cp := submittedCheckpoint(t, cfg, table)
+			cp.Status = importinto.CheckpointStatusFinished
+			if tc.mutate != nil {
+				tc.mutate(cfg, table, cp)
+			}
+			path := filepath.Join(t.TempDir(), "checkpoints.json")
+			cpMgr := importinto.NewFileCheckpointManager(path)
+			require.NoError(t, cpMgr.Initialize(ctx))
+			require.NoError(t, cpMgr.Update(ctx, cp))
+			before, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.NotContains(t, string(before), "checkpoint-secret")
+			cpMgr = importinto.NewFileCheckpointManager(path)
+			require.NoError(t, cpMgr.Initialize(ctx))
+			ctrl := gomock.NewController(t)
+			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+				Config: cfg, Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+				Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
+			})
+			err = orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table})
+			if tc.matches {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "checkpoint import identity")
+				require.Contains(t, err.Error(), "new checkpoint location")
+				require.NotContains(t, err.Error(), "checkpoint-secret")
+			}
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+
+	t.Run("effective submitter options", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := config.NewConfig()
+		cfg.Mydumper.SourceDir = "s3://bucket/dump?external-id=external-value"
+		table := &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: "t1.csv"}}}
+		cp := submittedCheckpoint(t, cfg, table)
+		cp.Status = importinto.CheckpointStatusFinished
+		cpMgr := importinto.NewFileCheckpointManager(filepath.Join(t.TempDir(), "checkpoints.json"))
+		require.NoError(t, cpMgr.Initialize(ctx))
+		require.NoError(t, cpMgr.Update(ctx, cp))
+		ctrl := gomock.NewController(t)
+		sdk := sdkmock.NewMockSDK(ctrl)
+		submitter := importinto.NewJobSubmitter(sdk, cfg, "group1", log.L(), importinto.WithJobSubmitterStripS3ExternalIDForImportSQL(true))
+		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+			Config: cfg, Submitter: submitter, CheckpointMgr: cpMgr,
+			Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdk, Logger: log.L(),
+		})
+		require.ErrorContains(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{table}), "checkpoint import identity")
+	})
+
+	for _, status := range []importinto.CheckpointStatus{importinto.CheckpointStatusFinished, importinto.CheckpointStatusRunning} {
+		t.Run("mixed batch rejects "+status.String(), func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "checkpoints.json")
+			cpMgr := importinto.NewFileCheckpointManager(path)
+			require.NoError(t, cpMgr.Initialize(ctx))
+			table := &importsdk.TableMeta{Database: "db", Table: "t1", TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: "dump-a"}}}
+			cp := submittedCheckpoint(t, nil, table)
+			cp.Status = status
+			require.NoError(t, cpMgr.Update(ctx, cp))
+			table.DataFiles[0].Path = "dump-b"
+			fresh := &importsdk.TableMeta{Database: "db", Table: "fresh", TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: "fresh"}}}
+			running := &importsdk.TableMeta{Database: "db", Table: "running", TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: "running"}}}
+			require.NoError(t, cpMgr.Update(ctx, submittedCheckpoint(t, nil, running)))
+			before, err := os.ReadFile(path)
+			require.NoError(t, err)
+			ctrl := gomock.NewController(t)
+			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+				Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+				Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
+			})
+			for _, tables := range [][]*importsdk.TableMeta{{fresh, running, table}, {table, running, fresh}} {
+				require.ErrorContains(t, orchestrator.SubmitAndWait(ctx, tables), "checkpoint import identity")
+			}
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+
 	tests := []struct {
 		name    string
 		tables  []*importsdk.TableMeta
@@ -85,7 +311,8 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			},
 			setup: func(mockSubmitter *mockimport.MockJobSubmitter, mockCpMgr *mockimport.MockCheckpointManager, mockMonitor *mockimport.MockJobMonitor, mockSDK *sdkmock.MockSDK) {
 				mockCpMgr.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&importinto.TableCheckpoint{
-					Status: importinto.CheckpointStatusFinished,
+					Status:         importinto.CheckpointStatusFinished,
+					ImportIdentity: fixture.ImportIdentity,
 				}, nil)
 			},
 		},
@@ -96,8 +323,9 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			},
 			setup: func(mockSubmitter *mockimport.MockJobSubmitter, mockCpMgr *mockimport.MockCheckpointManager, mockMonitor *mockimport.MockJobMonitor, mockSDK *sdkmock.MockSDK) {
 				mockCpMgr.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&importinto.TableCheckpoint{
-					JobID:  1,
-					Status: importinto.CheckpointStatusRunning,
+					JobID:          1,
+					Status:         importinto.CheckpointStatusRunning,
+					ImportIdentity: fixture.ImportIdentity,
 				}, nil)
 				mockSubmitter.EXPECT().GetGroupKey().Return("group1")
 				mockMonitor.EXPECT().WaitForJobs(gomock.Any(), gomock.Any()).Return(nil)
@@ -110,8 +338,9 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			},
 			setup: func(mockSubmitter *mockimport.MockJobSubmitter, mockCpMgr *mockimport.MockCheckpointManager, mockMonitor *mockimport.MockJobMonitor, mockSDK *sdkmock.MockSDK) {
 				mockCpMgr.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&importinto.TableCheckpoint{
-					JobID:  1,
-					Status: importinto.CheckpointStatusFailed,
+					JobID:          1,
+					Status:         importinto.CheckpointStatusFailed,
+					ImportIdentity: fixture.ImportIdentity,
 				}, nil)
 				mockSubmitter.EXPECT().SubmitTable(gomock.Any(), gomock.Any()).Return(&importinto.ImportJob{
 					JobID:     2,
@@ -298,16 +527,14 @@ func TestJobOrchestratorSubmissionErrorStillCancelsRunningCheckpointJobs(t *test
 		{Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}, TotalSize: 100},
 	}
 
+	checkpoint := submittedCheckpoint(t, nil, tables[1])
 	gomock.InOrder(
 		mockCpMgr.EXPECT().Get(gomock.Any(), common.UniqueTable("db", "t2")).Return(nil, nil),
+		mockCpMgr.EXPECT().Get(gomock.Any(), common.UniqueTable("db", "t1")).Return(checkpoint, nil),
 		mockSubmitter.EXPECT().SubmitTable(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, tableMeta *importsdk.TableMeta) (*importinto.ImportJob, error) {
 			require.Equal(t, "t2", tableMeta.Table)
 			return nil, errors.New("submit error")
 		}),
-		mockCpMgr.EXPECT().Get(gomock.Any(), common.UniqueTable("db", "t1")).Return(&importinto.TableCheckpoint{
-			JobID:  1,
-			Status: importinto.CheckpointStatusRunning,
-		}, nil),
 		mockSubmitter.EXPECT().GetGroupKey().Return("group1"),
 		mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "group1").Return([]*importsdk.JobStatus{
 			{JobID: 1, Status: "running"},
@@ -319,6 +546,7 @@ func TestJobOrchestratorSubmissionErrorStillCancelsRunningCheckpointJobs(t *test
 			require.Equal(t, importinto.CheckpointStatusFailed, cp.Status)
 			require.Equal(t, "cancelled by user", cp.Message)
 			require.Equal(t, "group1", cp.GroupKey)
+			require.Equal(t, checkpoint.ImportIdentity, cp.ImportIdentity)
 			return nil
 		}),
 	)
@@ -605,6 +833,17 @@ func TestJobOrchestratorCancelWithoutActiveJobs(t *testing.T) {
 		Logger:        log.L(),
 	})
 
+	// A restored group is ineligible for cancellation before a nonempty batch
+	// passes preflight, even when Cancel is called directly.
+	require.NoError(t, orchestrator.Cancel(context.Background()))
+	require.NoError(t, orchestrator.SubmitAndWait(context.Background(), nil))
+	require.NoError(t, orchestrator.Cancel(context.Background()))
+	table := &importsdk.TableMeta{Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}, TotalSize: 100}
+	cp := submittedCheckpoint(t, nil, table)
+	cp.Status = importinto.CheckpointStatusFinished
+	mockCpMgr.EXPECT().Get(gomock.Any(), cp.TableName).Return(cp, nil)
+	require.NoError(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{table}))
+
 	mockSubmitter.EXPECT().GetGroupKey().Return("group1")
 	mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "group1").Return([]*importsdk.JobStatus{
 		{JobID: 1, Status: "running"},
@@ -613,6 +852,12 @@ func TestJobOrchestratorCancelWithoutActiveJobs(t *testing.T) {
 	mockSDK.EXPECT().CancelJob(gomock.Any(), int64(1)).Return(nil)
 	mockSDK.EXPECT().CancelJob(gomock.Any(), int64(2)).Return(nil)
 
+	require.NoError(t, orchestrator.Cancel(context.Background()))
+
+	// A subsequent failed preflight revokes the earlier batch's eligibility.
+	cp.ImportIdentity = ""
+	mockCpMgr.EXPECT().Get(gomock.Any(), cp.TableName).Return(cp, nil)
+	require.ErrorContains(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{table}), "checkpoint import identity")
 	require.NoError(t, orchestrator.Cancel(context.Background()))
 }
 
@@ -632,6 +877,17 @@ func TestJobOrchestratorCancelRetriesOnTaskNotFound(t *testing.T) {
 		Monitor:       mockMonitor,
 		Logger:        log.L(),
 	})
+
+	// A restored group is ineligible for cancellation before a nonempty batch
+	// passes preflight, even when Cancel is called directly.
+	require.NoError(t, orchestrator.Cancel(context.Background()))
+	require.NoError(t, orchestrator.SubmitAndWait(context.Background(), nil))
+	require.NoError(t, orchestrator.Cancel(context.Background()))
+	table := &importsdk.TableMeta{Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}, TotalSize: 100}
+	cp := submittedCheckpoint(t, nil, table)
+	cp.Status = importinto.CheckpointStatusFinished
+	mockCpMgr.EXPECT().Get(gomock.Any(), cp.TableName).Return(cp, nil)
+	require.NoError(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{table}))
 
 	mockSubmitter.EXPECT().GetGroupKey().Return("group1")
 	mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "group1").Return([]*importsdk.JobStatus{

@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -64,14 +65,17 @@ type DefaultJobOrchestrator struct {
 	submitConcurrency int
 	logger            log.Logger
 	sdk               importsdk.SDK
+	config            *config.Config
 
-	activeJobs []*ImportJob
+	activeJobs           []*ImportJob
+	checkpointsValidated bool
 }
 
 const cancelledByUserMessage = "cancelled by user"
 
 // OrchestratorConfig configures the job orchestrator.
 type OrchestratorConfig struct {
+	Config            *config.Config
 	Submitter         JobSubmitter
 	CheckpointMgr     CheckpointManager
 	SDK               importsdk.SDK
@@ -85,6 +89,13 @@ type OrchestratorConfig struct {
 
 // NewJobOrchestrator creates a new job orchestrator.
 func NewJobOrchestrator(cfg OrchestratorConfig) JobOrchestrator {
+	if cfg.Config == nil {
+		if submitter, ok := cfg.Submitter.(*DefaultJobSubmitter); ok {
+			cfg.Config = submitter.config
+		} else {
+			cfg.Config = config.NewConfig()
+		}
+	}
 	submitConcurrency := cfg.SubmitConcurrency
 	if submitConcurrency <= 0 {
 		submitConcurrency = DefaultSubmitConcurrency
@@ -110,13 +121,24 @@ func NewJobOrchestrator(cfg OrchestratorConfig) JobOrchestrator {
 		submitConcurrency: submitConcurrency,
 		logger:            cfg.Logger,
 		sdk:               cfg.SDK,
+		config:            cfg.Config,
 	}
 }
 
 // SubmitAndWait submits all jobs and waits for their completion.
 func (o *DefaultJobOrchestrator) SubmitAndWait(ctx context.Context, tables []*importsdk.TableMeta) error {
+	o.checkpointsValidated = false
+	o.activeJobs = nil
+	// Validate the entire batch before starting work. In particular, an unrelated
+	// checkpoint must not enter submission-error cleanup and cancel its old group.
+	prepared, err := o.prepareTables(ctx, tables)
+	if err != nil {
+		return err
+	}
+	o.checkpointsValidated = len(prepared) > 0
+
 	// Phase 1: Submit all jobs
-	jobs, err := o.submitAllJobs(ctx, tables)
+	jobs, err := o.submitAllJobs(ctx, prepared)
 	if err != nil {
 		o.activeJobs = jobs
 		if !common.IsContextCanceledError(err) {
@@ -157,8 +179,14 @@ func (o *DefaultJobOrchestrator) SubmitAndWait(ctx context.Context, tables []*im
 	return err
 }
 
-// Cancel cancels all active jobs.
+// Cancel cancels jobs only after their checkpoint identities have been validated.
 func (o *DefaultJobOrchestrator) Cancel(ctx context.Context) error {
+	// Importer.Run also calls Cancel on context cancellation before or during
+	// preflight. The submitter's restored group must remain untouched until the
+	// entire batch has passed identity validation.
+	if !o.checkpointsValidated {
+		return nil
+	}
 	groupKey := o.getGroupKey()
 	if groupKey == "" {
 		o.logger.Warn("no group key found, skip cancelling jobs")
@@ -300,11 +328,12 @@ func (o *DefaultJobOrchestrator) updateCheckpointsAfterCancel(
 		}
 
 		if err := o.cpMgr.Update(ctx, &TableCheckpoint{
-			TableName: tableName,
-			JobID:     job.JobID,
-			Status:    cpStatus,
-			Message:   cpMessage,
-			GroupKey:  groupKey,
+			TableName:      tableName,
+			JobID:          job.JobID,
+			Status:         cpStatus,
+			Message:        cpMessage,
+			GroupKey:       groupKey,
+			ImportIdentity: job.ImportIdentity,
 		}); err != nil {
 			o.logger.Warn("failed to update checkpoint", zap.String("table", tableName), zap.Int64("jobID", job.JobID), zap.Error(err))
 			if firstErr == nil {
@@ -315,7 +344,7 @@ func (o *DefaultJobOrchestrator) updateCheckpointsAfterCancel(
 	return firstErr
 }
 
-func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []*importsdk.TableMeta) ([]*ImportJob, error) {
+func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []preparedTable) ([]*ImportJob, error) {
 	var (
 		mu   sync.Mutex
 		jobs []*ImportJob
@@ -331,24 +360,14 @@ func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []*im
 
 	// Note: In Go 1.22+, the loop variable 'table' is scoped to each iteration,
 	// so it is safe to capture directly in the goroutine below.
-	for _, table := range tables {
+	for _, prepared := range tables {
+		table, cp := prepared.table, prepared.checkpoint
 		if len(table.DataFiles) == 0 || table.TotalSize == 0 {
 			o.logger.Info("skipping table with no data", zap.String("database", table.Database), zap.String("table", table.Table))
 			continue
 		}
 		eg.Go(func() error {
 			logger := o.logger.With(zap.String("database", table.Database), zap.String("table", table.Table))
-
-			// Still inspect checkpoints after errgroup cancellation so previously
-			// running jobs remain tracked and can be reconciled during cleanup.
-			checkpointCtx, cancelCheckpoint := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
-			defer cancelCheckpoint()
-
-			// Check if we can resume an existing job
-			cp, err := o.cpMgr.Get(checkpointCtx, common.UniqueTable(table.Database, table.Table))
-			if err != nil {
-				return errors.Annotatef(err, "get checkpoint for %s.%s", table.Database, table.Table)
-			}
 
 			if cp != nil && cp.Status == CheckpointStatusFinished {
 				logger.Info("table already completed in previous run")
@@ -359,9 +378,10 @@ func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []*im
 				// Resume existing running job
 				logger.Info("resuming previously running job", zap.Int64("jobID", cp.JobID))
 				appendJob(&ImportJob{
-					JobID:     cp.JobID,
-					TableMeta: table,
-					GroupKey:  o.submitter.GetGroupKey(),
+					JobID:          cp.JobID,
+					TableMeta:      table,
+					GroupKey:       o.submitter.GetGroupKey(),
+					ImportIdentity: prepared.identity,
 				})
 				return nil
 			}
@@ -389,6 +409,7 @@ func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []*im
 				return errors.Annotatef(err, "submit table %s.%s", table.Database, table.Table)
 			}
 
+			job.ImportIdentity = prepared.identity
 			appendJob(job)
 			recordCtx, cancelRecord := newSubmissionRecordContext(ctx)
 			defer cancelRecord()
@@ -405,10 +426,11 @@ func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []*im
 
 func (o *DefaultJobOrchestrator) recordSubmission(ctx context.Context, job *ImportJob) error {
 	return o.cpMgr.Update(ctx, &TableCheckpoint{
-		TableName: common.UniqueTable(job.TableMeta.Database, job.TableMeta.Table),
-		JobID:     job.JobID,
-		Status:    CheckpointStatusRunning,
-		GroupKey:  job.GroupKey,
+		TableName:      common.UniqueTable(job.TableMeta.Database, job.TableMeta.Table),
+		JobID:          job.JobID,
+		Status:         CheckpointStatusRunning,
+		GroupKey:       job.GroupKey,
+		ImportIdentity: job.ImportIdentity,
 	})
 }
 

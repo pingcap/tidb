@@ -31,6 +31,33 @@ import (
 )
 
 func TestImporterRun(t *testing.T) {
+	t.Run("cancellation during identity preflight leaves old jobs untouched", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		sdk := mock.NewMockSDK(ctrl)
+		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+		cfg := config.NewConfig()
+		cfg.App.CheckRequirements = false
+		cpMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
+		cpMgr.EXPECT().GetCheckpoints(gomock.Any()).Return([]*importinto.TableCheckpoint{{
+			TableName: "`db`.`t1`", JobID: 1, Status: importinto.CheckpointStatusRunning, GroupKey: "old-group",
+		}}, nil)
+		importer, err := importinto.NewImporter(context.Background(), cfg, nil,
+			importinto.WithBackendSDK(sdk), importinto.WithCheckpointManager(cpMgr))
+		require.NoError(t, err)
+		sdk.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
+		sdk.EXPECT().GetTableMetas(gomock.Any()).Return([]*importsdk.TableMeta{{
+			Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "new-dump"}}, TotalSize: 100,
+		}}, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cpMgr.EXPECT().Get(gomock.Any(), "`db`.`t1`").DoAndReturn(func(ctx context.Context, _ string) (*importinto.TableCheckpoint, error) {
+			cancel()
+			return nil, ctx.Err()
+		})
+		// The real Importer calls the real orchestrator's Cancel after receiving
+		// context.Canceled; no SDK lookup or cancellation may happen before identity validation.
+		require.ErrorIs(t, importer.Run(ctx), context.Canceled)
+	})
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 

@@ -256,9 +256,10 @@ func (m *DefaultJobMonitor) logJobCompletion(job *ImportJob, status *importsdk.J
 
 func (m *DefaultJobMonitor) recordCompletion(ctx context.Context, job *ImportJob, status *importsdk.JobStatus) error {
 	checkpoint := &TableCheckpoint{
-		TableName: common.UniqueTable(job.TableMeta.Database, job.TableMeta.Table),
-		JobID:     job.JobID,
-		GroupKey:  job.GroupKey,
+		TableName:      common.UniqueTable(job.TableMeta.Database, job.TableMeta.Table),
+		JobID:          job.JobID,
+		GroupKey:       job.GroupKey,
+		ImportIdentity: job.ImportIdentity,
 	}
 
 	if status.IsFinished() {
