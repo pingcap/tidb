@@ -529,21 +529,25 @@ func TestDoGCAffinityGroups(t *testing.T) {
 				cli.setGetAllErr(t, nil)
 
 				// 2. Explicit true (affinity schema): GetAllAffinityGroups 503 fails closed so range retries.
+				// At GC time (after safe point), any orphaned earlier partition group of a dropped table is also removed.
 				hasTrue := true
+				orphanEarlierPartGroup := ddl.GetPartitionAffinityGroupID(codec, partTbl, partID+900)
 				affJob := &model.Job{Version: tc.ver, ID: tc.baseJob + 2, Type: model.ActionDropSchema, State: model.JobStateSynced}
 				affJob.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: droppedIDs, HasAffinityTables: &hasTrue})
 				currentJob = encodeDecodeJob(t, affJob)
-				cli.seed(tableGroup, partGroup, unrelated)
+				cli.seed(tableGroup, partGroup, orphanEarlierPartGroup, unrelated)
 				cli.setGetAllErr(t, pd503)
 				var errCache sync.Map
 				require.Error(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 2, ElementID: 1}, &errCache))
 				require.True(t, cli.has(tableGroup))
 				require.True(t, cli.has(partGroup))
+				require.True(t, cli.has(orphanEarlierPartGroup))
 				cli.setGetAllErr(t, nil)
 				var recoverCache sync.Map
 				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 2, ElementID: 1}, &recoverCache))
 				require.False(t, cli.has(tableGroup))
 				require.False(t, cli.has(partGroup))
+				require.False(t, cli.has(orphanEarlierPartGroup))
 				require.True(t, cli.has(unrelated))
 
 				// 3. Unknown nil (old owner re-encodes new-owner JobStateDone history without HasAffinityTables):
@@ -817,7 +821,7 @@ func TestDeleteRangesDedupsSameJobAffinityFailurePerRound(t *testing.T) {
 	// batch delete call may be issued in this round, and all 12 rows stay pending.
 	cli.setDeleteErr(t, fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary'"))
 	callsBefore := cli.deleteCallCount()
-	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 4}))
+	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 4 * ConcurrencyDivisor}))
 	require.Equal(t, callsBefore+1, cli.deleteCallCount(), "12 ranges of same JobID must issue only 1 PD batch delete call per round on 503")
 	pendingAfterErr, err := util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)
@@ -829,7 +833,7 @@ func TestDeleteRangesDedupsSameJobAffinityFailurePerRound(t *testing.T) {
 	// Recover PD in round 2: 1 PD batch delete call completes all 12 ranges.
 	cli.setDeleteErr(t, nil)
 	callsBeforeRecover := cli.deleteCallCount()
-	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 4}))
+	require.NoError(t, s.gcWorker.deleteRanges(ctx, futureSP, gcConcurrency{v: 4 * ConcurrencyDivisor}))
 	require.Equal(t, callsBeforeRecover+1, cli.deleteCallCount(), "recovery round must issue only 1 PD batch delete call for all 12 ranges")
 	pendingAfterRecover, err := util.LoadDeleteRanges(ctx, se, futureSP)
 	require.NoError(t, err)

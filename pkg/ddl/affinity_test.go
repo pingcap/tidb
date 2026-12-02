@@ -2449,7 +2449,7 @@ func TestShowAffinityAndDDLOnOldPDWithoutAffinityAPI(t *testing.T) {
 
 	// SHOW AFFINITY preserves empty/NULL PD state instead of returning a SQL error.
 	tk.MustQuery("show affinity like 't_existing_aff'").Check(
-		testkit.Rows("test t_existing_aff <nil> <nil> <nil> <nil> <nil> <nil>"),
+		testkit.Rows("test t_existing_aff <nil> <nil> <nil> <nil> <nil> <nil> <nil>"),
 	)
 
 	// Affinity-creating DDL fails with the PD 404 instead of succeeding without groups.
@@ -2663,13 +2663,38 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 
 	s.tk.MustExec("create database db_mix")
 	s.tk.MustExec("create table db_mix.t1(a int) affinity='table'")
+	s.tk.MustExec("create table db_mix.tp1(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	s.tk.MustExec("alter table db_mix.tp1 partition p0 affinity_policy = 'fixed'")
 	dbTbl, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix"), ast.NewCIStr("t1"))
 	require.NoError(t, err)
 	dbGroup := ddl.GetTableAffinityGroupID(codec, dbTbl.Meta().ID)
-	s.tk.MustExec("drop database db_mix")
-	groups, err = affinity.GetGroups(ctx, []string{dbGroup})
+	dbPartBefore, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix"), ast.NewCIStr("tp1"))
 	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete dropped schema groups post-commit")
+	earlierTruncPartGroup := ddl.GetPartitionAffinityGroupID(codec, dbPartBefore.Meta().ID, dbPartBefore.Meta().Partition.Definitions[0].ID)
+
+	// Truncate p0 under an unknown topology so earlierTruncPartGroup stays in PD
+	// with its fixed balance policy for flashback within the GC window.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("{}")`)
+	s.tk.MustExec("alter table db_mix.tp1 truncate partition p0")
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, []string{earlierTruncPartGroup}))
+
+	// When a subsequent DROP DATABASE runs with a confirmed older server visible,
+	// post-commit cleanup must remove the database's current table and partition
+	// groups without deleting earlierTruncPartGroup before the safe point.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
+	dbPartCurrent, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix"), ast.NewCIStr("tp1"))
+	require.NoError(t, err)
+	currentDBGroups := []string{dbGroup}
+	for _, def := range dbPartCurrent.Meta().Partition.Definitions {
+		currentDBGroups = append(currentDBGroups, ddl.GetPartitionAffinityGroupID(codec, dbPartCurrent.Meta().ID, def.ID))
+	}
+	s.tk.MustExec("drop database db_mix")
+	groups, err = affinity.GetGroups(ctx, currentDBGroups)
+	require.NoError(t, err)
+	require.Empty(t, groups, "mixed cluster must delete dropped schema's current groups post-commit")
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, []string{earlierTruncPartGroup}),
+		"eager DROP DATABASE cleanup must not delete partition groups retired by an earlier truncate")
 
 	// Ordinary DROP DATABASE without affinity tables must skip PD affinity listing.
 	s.tk.MustExec("create database db_mix_plain")
@@ -2712,6 +2737,8 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	groups, err = affinity.GetGroups(ctx, timeoutGroups)
 	require.NoError(t, err)
 	require.Empty(t, groups, "recovered PD must let the GC worker delete the retired groups")
+	require.Equal(t, []string{"missing"}, affinityPolicies(t, []string{earlierTruncPartGroup}),
+		"GC after safe point must delete the earlier truncated partition group")
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed")
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
 		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")

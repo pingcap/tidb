@@ -86,14 +86,16 @@ Affinity groups follow two rules:
   `HasAffinityTables` (`*bool`) alongside `AllDroppedTableIDs`: explicitly
   `false` skips PD affinity listing altogether, while `true` and `nil` (for
   example after an older DDL owner re-encodes `DropSchemaArgs` without the
-  flag) query PD for the current keyspace and keep `mysql.gc_delete_range` rows
-  pending on transient PD errors so later GC passes retry and delete every
-  retired group. During a rolling upgrade, `transitOneJobStep` falls back to
-  post-commit deletion only when the server topology shows a serving TiDB
-  server without `gc_affinity_groups`. An unknown topology (a lookup error or
-  no complete eligible server set) keeps the groups for GC so `RECOVER` and
-  `FLASHBACK` retain the groups and their PD balance policies. Leftover groups
-  depend on the still-open reconcile in
+  flag) list all PD affinity groups via `affinity.GetAllGroups`, filter
+  locally by the current keyspace and `AllDroppedTableIDs`, and keep
+  `mysql.gc_delete_range` rows pending on transient PD errors so later GC
+  passes retry and delete every retired group. During a rolling upgrade,
+  `transitOneJobStep` falls back to post-commit deletion (scoped strictly to
+  the table and partition IDs retired by that job) only when the server
+  topology shows a serving TiDB server without `gc_affinity_groups`. An
+  unknown topology (a lookup error or no complete eligible server set) keeps
+  the groups for GC so `RECOVER` and `FLASHBACK` retain the groups and their
+  PD balance policies. Leftover groups depend on the still-open reconcile in
   [pingcap/tidb#73928](https://github.com/pingcap/tidb/pull/73928) only when an
   older GC leader consumes `mysql.gc_delete_range` rows first (after handover
   to an older DDL owner, an unknown topology, or a timed-out fallback cleanup).

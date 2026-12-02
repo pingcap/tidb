@@ -389,12 +389,36 @@ func jobMayHaveRetiredAffinityGroups(job *model.Job) (bool, error) {
 	}
 }
 
+type dropSchemaGroupMatch int
+
+const (
+	// dropSchemaMatchExactPhysicalIDs matches table-level groups by dropped
+	// table ID and partition-level groups strictly by dropped partition ID,
+	// avoiding premature deletion of partition groups retired by an earlier
+	// truncate that are still within the GC window.
+	dropSchemaMatchExactPhysicalIDs dropSchemaGroupMatch = iota
+	// dropSchemaMatchAnyTablePartition also matches partition-level groups
+	// whose parent table ID was dropped, which is safe after the GC safe point
+	// because every earlier partition of that table retired before the drop.
+	dropSchemaMatchAnyTablePartition
+)
+
 // ResolveRetiredAffinityGroupIDs returns the PD affinity group IDs retired by a
-// finished DDL job. Single-table DDLs reconstruct group IDs directly from the
-// job's table and partition IDs; DROP DATABASE skips PD when HasAffinityTables
-// is explicitly false and otherwise queries PD once to filter groups in the
-// current keyspace belonging to AllDroppedTableIDs.
+// finished DDL job for delete-range GC after the safe point. Single-table DDLs
+// reconstruct group IDs directly from the job's table and partition IDs;
+// DROP DATABASE skips PD when HasAffinityTables is explicitly false and
+// otherwise lists all PD affinity groups once and filters locally by the
+// current keyspace and AllDroppedTableIDs.
 func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *model.Job) ([]string, error) {
+	return resolveRetiredAffinityGroupIDs(ctx, codec, job, dropSchemaMatchAnyTablePartition)
+}
+
+func resolveRetiredAffinityGroupIDs(
+	ctx context.Context,
+	codec tikv.Codec,
+	job *model.Job,
+	schemaMatch dropSchemaGroupMatch,
+) ([]string, error) {
 	if job == nil || job.IsCancelled() || job.IsRollbackDone() || job.IsRollingback() {
 		return nil, nil
 	}
@@ -464,9 +488,16 @@ func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *
 			if !ok {
 				continue
 			}
-			_, tblDropped := droppedIDs[tblID]
-			_, partDropped := droppedIDs[partID]
-			if tblDropped || (isPart && partDropped) {
+			var dropped bool
+			if isPart {
+				_, dropped = droppedIDs[partID]
+				if !dropped && schemaMatch == dropSchemaMatchAnyTablePartition {
+					_, dropped = droppedIDs[tblID]
+				}
+			} else {
+				_, dropped = droppedIDs[tblID]
+			}
+			if dropped {
 				ids = append(ids, groupID)
 			}
 		}
@@ -556,7 +587,7 @@ func cleanupRetiredAffinityGroupsWithCheck(
 	}
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
-	groupIDs, err := ResolveRetiredAffinityGroupIDs(ctx, jobCtx.store.GetCodec(), job)
+	groupIDs, err := resolveRetiredAffinityGroupIDs(ctx, jobCtx.store.GetCodec(), job, dropSchemaMatchExactPhysicalIDs)
 	if err != nil {
 		if !affinity.IsUnsupportedError(err) {
 			logutil.DDLLogger().Warn("failed to resolve retired affinity groups during rolling upgrade",
