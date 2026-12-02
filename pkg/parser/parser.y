@@ -80,6 +80,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	toTSO                "TO TSO"
 	memberof             "MEMBER OF"
 	optionallyEnclosedBy "OPTIONALLY ENCLOSED BY"
+	fullJoinType         "FULL OUTER JOIN"
 
 	/*yy:token "_%c"    */
 	underscoreCS "UNDERSCORE_CHARSET"
@@ -342,13 +343,16 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	after                      "AFTER"
 	against                    "AGAINST"
 	ago                        "AGO"
+	alert                      "ALERT"
 	algorithm                  "ALGORITHM"
 	always                     "ALWAYS"
 	any                        "ANY"
 	apply                      "APPLY"
 	ascii                      "ASCII"
+	async                      "ASYNC"
 	attribute                  "ATTRIBUTE"
 	attributes                 "ATTRIBUTES"
+	auto                       "AUTO"
 	autoextendSize             "AUTOEXTEND_SIZE"
 	autoIdCache                "AUTO_ID_CACHE"
 	autoIncrement              "AUTO_INCREMENT"
@@ -398,6 +402,8 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	commit                     "COMMIT"
 	committed                  "COMMITTED"
 	compact                    "COMPACT"
+	compare                    "COMPARE"
+	complete                   "COMPLETE"
 	compressed                 "COMPRESSED"
 	compression                "COMPRESSION"
 	compressionLevel           "COMPRESSION_LEVEL"
@@ -426,6 +432,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	declare                    "DECLARE"
 	definer                    "DEFINER"
 	delayKeyWrite              "DELAY_KEY_WRITE"
+	delta                      "DELTA"
 	digest                     "DIGEST"
 	directory                  "DIRECTORY"
 	disable                    "DISABLE"
@@ -460,6 +467,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	explore                    "EXPLORE"
 	extended                   "EXTENDED"
 	failedLoginAttempts        "FAILED_LOGIN_ATTEMPTS"
+	fast                       "FAST"
 	faultsSym                  "FAULTS"
 	fields                     "FIELDS"
 	file                       "FILE"
@@ -472,6 +480,9 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	full                       "FULL"
 	function                   "FUNCTION"
 	general                    "GENERAL"
+	geomCollection             "GEOMCOLLECTION"
+	geometry                   "GEOMETRY"
+	geometryCollection         "GEOMETRYCOLLECTION"
 	global                     "GLOBAL"
 	grants                     "GRANTS"
 	handler                    "HANDLER"
@@ -485,6 +496,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	identified                 "IDENTIFIED"
 	ietfQuotes                 "IETF_QUOTES"
 	ignoreStats                "IGNORE_STATS"
+	immediate                  "IMMEDIATE"
 	importKwd                  "IMPORT"
 	imports                    "IMPORTS"
 	increment                  "INCREMENT"
@@ -507,6 +519,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	lastBackup                 "LAST_BACKUP"
 	less                       "LESS"
 	level                      "LEVEL"
+	lineString                 "LINESTRING"
 	list                       "LIST"
 	loadStats                  "LOAD_STATS"
 	local                      "LOCAL"
@@ -515,6 +528,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	logs                       "LOGS"
 	masking                    "MASKING"
 	master                     "MASTER"
+	materialized               "MATERIALIZED"
 	maxConnectionsPerHour      "MAX_CONNECTIONS_PER_HOUR"
 	max_idxnum                 "MAX_IDXNUM"
 	max_minutes                "MAX_MINUTES"
@@ -534,6 +548,9 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	modify                     "MODIFY"
 	monitor                    "MONITOR"
 	month                      "MONTH"
+	multiLineString            "MULTILINESTRING"
+	multiPoint                 "MULTIPOINT"
+	multiPolygon               "MULTIPOLYGON"
 	names                      "NAMES"
 	national                   "NATIONAL"
 	ncharType                  "NCHAR"
@@ -561,7 +578,9 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	only                       "ONLY"
 	onDuplicate                "ON_DUPLICATE"
 	open                       "OPEN"
+	operate                    "OPERATE"
 	optional                   "OPTIONAL"
+	output                     "OUTPUT"
 	packKeys                   "PACK_KEYS"
 	pageSym                    "PAGE"
 	pageChecksum               "PAGE_CHECKSUM"
@@ -577,10 +596,12 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	percent                    "PERCENT"
 	per_db                     "PER_DB"
 	per_table                  "PER_TABLE"
+	place                      "PLACE"
 	pipesAsOr
 	plugins                    "PLUGINS"
 	point                      "POINT"
 	policy                     "POLICY"
+	polygon                    "POLYGON"
 	preceding                  "PRECEDING"
 	prepare                    "PREPARE"
 	preserve                   "PRESERVE"
@@ -616,8 +637,10 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	restart                    "RESTART"
 	restore                    "RESTORE"
 	restores                   "RESTORES"
+	result                     "RESULT"
 	resume                     "RESUME"
 	retain                     "RETAIN"
+	returnKwd                  "RETURN"
 	returning                  "RETURNING"
 	reuse                      "REUSE"
 	reverse                    "REVERSE"
@@ -669,6 +692,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	sqlTsiSecond               "SQL_TSI_SECOND"
 	sqlTsiWeek                 "SQL_TSI_WEEK"
 	sqlTsiYear                 "SQL_TSI_YEAR"
+	srid                       "SRID"
 	start                      "START"
 	statsAutoRecalc            "STATS_AUTO_RECALC"
 	statsColChoice             "STATS_COL_CHOICE"
@@ -679,6 +703,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	statsSampleRate            "STATS_SAMPLE_RATE"
 	status                     "STATUS"
 	storage                    "STORAGE"
+	storageClass               "STORAGE_CLASS"
 	strictFormat               "STRICT_FORMAT"
 	subject                    "SUBJECT"
 	subpartition               "SUBPARTITION"
@@ -706,6 +731,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	traditional                "TRADITIONAL"
 	transaction                "TRANSACTION"
 	transactional              "TRANSACTIONAL"
+	transitions                "TRANSITIONS"
 	triggers                   "TRIGGERS"
 	truncate                   "TRUNCATE"
 	tsoType                    "TSO"
@@ -720,11 +746,13 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	unknown                    "UNKNOWN"
 	unset                      "UNSET"
 	user                       "USER"
+	uuid                       "UUID"
 	validation                 "VALIDATION"
 	value                      "VALUE"
 	variables                  "VARIABLES"
 	vectorType                 "VECTOR"
 	view                       "VIEW"
+	views                      "VIEWS"
 	visible                    "VISIBLE"
 	wait                       "WAIT"
 	waitTiflashReady           "WAIT_TIFLASH_READY"
@@ -887,7 +915,9 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	builtinExtract
 	builtinGroupConcat
 	builtinMax
+	builtinMaxCount
 	builtinMin
+	builtinMinCount
 	builtinNow
 	builtinPosition
 	builtins                   "BUILTINS"
@@ -895,6 +925,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	builtinStddevSamp
 	builtinSubstring
 	builtinSum
+	builtinSumInt
 	builtinSysDate
 	builtinTranslate
 	builtinTrim
@@ -1014,143 +1045,153 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	ProcedureCall                   "Procedure call with Identifier or identifier"
 
 %type	<statement>
-	AdminStmt                  "Check table statement or show ddl statement"
-	AlterDatabaseStmt          "Alter database statement"
-	AlterTableStmt             "Alter table statement"
-	AlterUserStmt              "Alter user statement"
-	AlterInstanceStmt          "Alter instance statement"
-	AlterRangeStmt             "Alter data range configuration statement"
-	AlterPolicyStmt            "Alter Placement Policy statement"
-	AlterResourceGroupStmt     "Alter Resource Group statement"
-	AlterSequenceStmt          "Alter sequence statement"
-	AnalyzeTableStmt           "Analyze table statement"
-	BeginTransactionStmt       "BEGIN TRANSACTION statement"
-	BinlogStmt                 "Binlog base64 statement"
-	BRIEStmt                   "BACKUP or RESTORE statement"
-	CalibrateResourceStmt      "CALIBRATE RESOURCE statement"
-	CancelDistributionJobStmt  "CANCEL DISTRIBUTION JOB statement"
-	CommitStmt                 "COMMIT statement"
-	CreateTableStmt            "CREATE TABLE statement"
-	CreateViewStmt             "CREATE VIEW  statement"
-	CreateUserStmt             "CREATE User statement"
-	CreateRoleStmt             "CREATE Role statement"
-	CreateDatabaseStmt         "Create Database Statement"
-	CreateIndexStmt            "CREATE INDEX statement"
-	CreateBindingStmt          "CREATE BINDING statement"
-	CreatePolicyStmt           "CREATE PLACEMENT POLICY statement"
-	CreateMaskingPolicyStmt    "CREATE MASKING POLICY statement"
-	CreateProcedureStmt        "CREATE PROCEDURE statement"
-	AddQueryWatchStmt          "ADD QUERY WATCH statement"
-	CreateResourceGroupStmt    "CREATE RESOURCE GROUP statement"
-	CreateSequenceStmt         "CREATE SEQUENCE statement"
-	CreateStatisticsStmt       "CREATE STATISTICS statement"
-	DoStmt                     "Do statement"
-	DropDatabaseStmt           "DROP DATABASE statement"
-	DropIndexStmt              "DROP INDEX statement"
-	DropProcedureStmt          "DROP PROCEDURE statement"
-	DropQueryWatchStmt         "DROP QUERY WATCH statement"
-	DropResourceGroupStmt      "DROP RESOURCE GROUP statement"
-	DropStatisticsStmt         "DROP STATISTICS statement"
-	DropStatsStmt              "DROP STATS statement"
-	DropTableStmt              "DROP TABLE statement"
-	DropSequenceStmt           "DROP SEQUENCE statement"
-	DropUserStmt               "DROP USER"
-	DropRoleStmt               "DROP ROLE"
-	DropViewStmt               "DROP VIEW statement"
-	DropBindingStmt            "DROP BINDING  statement"
-	DropPolicyStmt             "DROP PLACEMENT POLICY statement"
-	DeallocateStmt             "Deallocate prepared statement"
-	DeleteFromStmt             "DELETE FROM statement"
-	DeleteWithoutUsingStmt     "Normal DELETE statement"
-	DeleteWithUsingStmt        "DELETE USING statement"
-	DistributeTableStmt        "Distribute table statement"
-	EmptyStmt                  "empty statement"
-	ExecuteStmt                "Execute statement"
-	ExplainStmt                "EXPLAIN statement"
-	ExplainableStmt            "explainable statement"
-	FlushStmt                  "Flush statement"
-	FlashbackTableStmt         "Flashback table statement"
-	FlashbackToTimestampStmt   "Flashback cluster statement"
-	FlashbackDatabaseStmt      "Flashback Database statement"
-	GrantStmt                  "Grant statement"
-	GrantProxyStmt             "Grant proxy statement"
-	GrantRoleStmt              "Grant role statement"
-	InsertIntoStmt             "INSERT INTO statement"
-	CallStmt                   "CALL statement"
-	ImportIntoStmt             "IMPORT INTO statement"
-	ImportFromSelectStmt       "SELECT statement of IMPORT INTO"
-	KillStmt                   "Kill statement"
-	LoadDataStmt               "Load data statement"
-	LoadStatsStmt              "Load statistic statement"
-	LockStatsStmt              "Lock statistic statement"
-	UnlockStatsStmt            "Unlock statistic statement"
-	LockTablesStmt             "Lock tables statement"
-	NonTransactionalDMLStmt    "Non-transactional DML statement"
-	OptimizeTableStmt          "OPTIMIZE statement"
-	PlanReplayerStmt           "Plan replayer statement"
-	PreparedStmt               "PreparedStmt"
-	ProcedureProcStmt          "The entrance of procedure statements which contains all kinds of statements in procedure"
-	ProcedureStatementStmt     "The normal statements in procedure, such as dml, select, set ..."
-	SelectStmt                 "SELECT statement"
-	SelectStmtWithClause       "common table expression SELECT statement"
-	RenameTableStmt            "rename table statement"
-	RenameUserStmt             "rename user statement"
-	ReplaceIntoStmt            "REPLACE INTO statement"
-	RecoverTableStmt           "recover table statement"
-	RevokeStmt                 "Revoke statement"
-	RevokeRoleStmt             "Revoke role statement"
-	RollbackStmt               "ROLLBACK statement"
-	ReleaseSavepointStmt       "RELEASE SAVEPOINT statement"
-	RefreshStatsStmt           "REFRESH STATS statement"
-	SavepointStmt              "SAVEPOINT statement"
-	SplitRegionStmt            "Split index region statement"
-	SetStmt                    "Set variable statement"
-	SetBindingStmt             "Set binding statement"
-	SetRoleStmt                "Set active role statement"
-	SetDefaultRoleStmt         "Set default statement for some user"
-	ShowStmt                   "Show engines/databases/tables/user/columns/warnings/status statement"
-	Statement                  "statement"
-	TraceStmt                  "TRACE statement"
-	TraceableStmt              "traceable statement"
-	TruncateTableStmt          "TRUNCATE TABLE statement"
-	UnlockTablesStmt           "Unlock tables statement"
-	UpdateStmt                 "UPDATE statement"
-	SetOprStmt                 "Union/Except/Intersect select statement"
-	SetOprStmtWithLimitOrderBy "Union/Except/Intersect select statement with limit and order by"
-	SetOprStmtWoutLimitOrderBy "Union/Except/Intersect select statement without limit and order by"
-	UseStmt                    "USE statement"
-	ShutdownStmt               "SHUTDOWN statement"
-	RestartStmt                "RESTART statement"
-	RecommendIndexStmt         "RECOMMEND INDEX statement"
-	CreateViewSelectOpt        "Select/Union/Except/Intersect statement in CREATE VIEW ... AS SELECT"
-	BindableStmt               "Statement that can be created binding on"
-	UpdateStmtNoWith           "Update statement without CTE clause"
-	HelpStmt                   "HELP statement"
-	ShardableStmt              "Shardable statement that can be used in non-transactional DMLs"
-	CancelImportStmt           "CANCEL IMPORT JOB statement"
-	TrafficStmt                "Traffic capture/replay statement"
-	ProcedureUnlabeledBlock    "The statement block without label in procedure"
-	ProcedureBlockContent      "The statement block in procedure expressed with 'Begin ... End'"
-	SimpleWhenThen             "Procedure case when then"
-	SearchWhenThen             "Procedure search when then"
-	ProcedureIfstmt            "The if statement in procedure, expressed by if ... elseif .. else ... end if"
-	procedurceElseIfs          "The else block in procedure, expressed by elseif or else or nil"
-	ProcedureIf                "The if block in procedure, expressed by expr then statement procedurceElseIfs"
-	ProcedureUnlabelLoopBlock  "The loop block without label in procedure "
-	ProcedureUnlabelLoopStmt   "The loop statement in procedure, expressed by repeat/do while/loop"
-	ProcedureCaseStmt          "Case statement in procedure, expressed by `case ... when.. then ..`"
-	ProcedureSimpleCase        "The simpe case statement in procedure, expressed by `case expr when expr then statement ... end case`"
-	ProcedureSearchedCase      "The searched case statement in procedure, expressed by `case when expr then statement ... end case`"
-	ProcedureCursorSelectStmt  "The select stmt can used in procedure cursor."
-	ProcedureOpenCur           "The open cursor statement in procedure, expressed by `open ...`"
-	ProcedureCloseCur          "The close cursor statement in procedure, expressed by `close ...`"
-	ProcedureFetchInto         "The fetch into statement in procedure, expressed by `fetch ... into ...`"
-	ProcedureHcond             "The handler value statement in procedure, expressed by condition_value"
-	ProcedurceCond             "The handler code statement in procedure, expressed by code error num or `sqlstate ...`"
-	ProcedureLabeledBlock      "The statement block with label in procedure"
-	ProcedurelabeledLoopStmt   "The loop block with label in procedure"
-	ProcedureIterate           "The iterate statement in procedure, expressed by `iterate ...`"
-	ProcedureLeave             "The leave statement in procedure, expressed by `leave ...`"
+	AdminStmt                     "Check table statement or show ddl statement"
+	AlterDatabaseStmt             "Alter database statement"
+	AlterTableStmt                "Alter table statement"
+	AlterUserStmt                 "Alter user statement"
+	AlterInstanceStmt             "Alter instance statement"
+	AlterRangeStmt                "Alter data range configuration statement"
+	AlterPolicyStmt               "Alter Placement Policy statement"
+	AlterResourceGroupStmt        "Alter Resource Group statement"
+	AlterSequenceStmt             "Alter sequence statement"
+	AnalyzeTableStmt              "Analyze table statement"
+	BeginTransactionStmt          "BEGIN TRANSACTION statement"
+	BinlogStmt                    "Binlog base64 statement"
+	BRIEStmt                      "BACKUP or RESTORE statement"
+	CalibrateResourceStmt         "CALIBRATE RESOURCE statement"
+	CancelDistributionJobStmt     "CANCEL DISTRIBUTION JOB statement"
+	CompareMaterializedViewStmt   "COMPARE MATERIALIZED VIEW statement"
+	CommitStmt                    "COMMIT statement"
+	CreateTableStmt               "CREATE TABLE statement"
+	CreateViewStmt                "CREATE VIEW  statement"
+	CreateMaterializedViewStmt    "CREATE MATERIALIZED VIEW statement"
+	CreateMaterializedViewLogStmt "CREATE MATERIALIZED VIEW LOG statement"
+	AlterMaterializedViewStmt     "ALTER MATERIALIZED VIEW statement"
+	AlterMaterializedViewLogStmt  "ALTER MATERIALIZED VIEW LOG statement"
+	DropMaterializedViewStmt      "DROP MATERIALIZED VIEW statement"
+	DropMaterializedViewLogStmt   "DROP MATERIALIZED VIEW LOG statement"
+	PurgeMaterializedViewLogStmt  "PURGE MATERIALIZED VIEW LOG statement"
+	CancelMaterializedViewJobStmt "CANCEL MATERIALIZED VIEW LOG PURGE JOB statement"
+	RefreshMaterializedViewStmt   "REFRESH MATERIALIZED VIEW statement"
+	CreateUserStmt                "CREATE User statement"
+	CreateRoleStmt                "CREATE Role statement"
+	CreateDatabaseStmt            "Create Database Statement"
+	CreateIndexStmt               "CREATE INDEX statement"
+	CreateBindingStmt             "CREATE BINDING statement"
+	CreatePolicyStmt              "CREATE PLACEMENT POLICY statement"
+	CreateMaskingPolicyStmt       "CREATE MASKING POLICY statement"
+	CreateProcedureStmt           "CREATE PROCEDURE statement"
+	AddQueryWatchStmt             "ADD QUERY WATCH statement"
+	CreateResourceGroupStmt       "CREATE RESOURCE GROUP statement"
+	CreateSequenceStmt            "CREATE SEQUENCE statement"
+	CreateStatisticsStmt          "CREATE STATISTICS statement"
+	DoStmt                        "Do statement"
+	DropDatabaseStmt              "DROP DATABASE statement"
+	DropIndexStmt                 "DROP INDEX statement"
+	DropProcedureStmt             "DROP PROCEDURE statement"
+	DropQueryWatchStmt            "DROP QUERY WATCH statement"
+	DropResourceGroupStmt         "DROP RESOURCE GROUP statement"
+	DropStatisticsStmt            "DROP STATISTICS statement"
+	DropStatsStmt                 "DROP STATS statement"
+	DropTableStmt                 "DROP TABLE statement"
+	DropSequenceStmt              "DROP SEQUENCE statement"
+	DropUserStmt                  "DROP USER"
+	DropRoleStmt                  "DROP ROLE"
+	DropViewStmt                  "DROP VIEW statement"
+	DropBindingStmt               "DROP BINDING  statement"
+	DropPolicyStmt                "DROP PLACEMENT POLICY statement"
+	DeallocateStmt                "Deallocate prepared statement"
+	DeleteFromStmt                "DELETE FROM statement"
+	DeleteWithoutUsingStmt        "Normal DELETE statement"
+	DeleteWithUsingStmt           "DELETE USING statement"
+	DistributeTableStmt           "Distribute table statement"
+	EmptyStmt                     "empty statement"
+	ExecuteStmt                   "Execute statement"
+	ExplainStmt                   "EXPLAIN statement"
+	ExplainableStmt               "explainable statement"
+	FlushStmt                     "Flush statement"
+	FlashbackTableStmt            "Flashback table statement"
+	FlashbackToTimestampStmt      "Flashback cluster statement"
+	FlashbackDatabaseStmt         "Flashback Database statement"
+	GrantStmt                     "Grant statement"
+	GrantProxyStmt                "Grant proxy statement"
+	GrantRoleStmt                 "Grant role statement"
+	InsertIntoStmt                "INSERT INTO statement"
+	CallStmt                      "CALL statement"
+	ImportIntoStmt                "IMPORT INTO statement"
+	ImportFromSelectStmt          "SELECT statement of IMPORT INTO"
+	KillStmt                      "Kill statement"
+	LoadDataStmt                  "Load data statement"
+	LoadStatsStmt                 "Load statistic statement"
+	LockStatsStmt                 "Lock statistic statement"
+	UnlockStatsStmt               "Unlock statistic statement"
+	LockTablesStmt                "Lock tables statement"
+	NonTransactionalDMLStmt       "Non-transactional DML statement"
+	OptimizeTableStmt             "OPTIMIZE statement"
+	PlanReplayerStmt              "Plan replayer statement"
+	PreparedStmt                  "PreparedStmt"
+	ProcedureProcStmt             "The entrance of procedure statements which contains all kinds of statements in procedure"
+	ProcedureStatementStmt        "The normal statements in procedure, such as dml, select, set ..."
+	SelectStmt                    "SELECT statement"
+	SelectStmtWithClause          "common table expression SELECT statement"
+	RenameTableStmt               "rename table statement"
+	RenameUserStmt                "rename user statement"
+	ReplaceIntoStmt               "REPLACE INTO statement"
+	RecoverTableStmt              "recover table statement"
+	RevokeStmt                    "Revoke statement"
+	RevokeRoleStmt                "Revoke role statement"
+	RollbackStmt                  "ROLLBACK statement"
+	ReleaseSavepointStmt          "RELEASE SAVEPOINT statement"
+	RefreshStatsStmt              "REFRESH STATS statement"
+	SavepointStmt                 "SAVEPOINT statement"
+	SplitRegionStmt               "Split index region statement"
+	SetStmt                       "Set variable statement"
+	SetBindingStmt                "Set binding statement"
+	SetRoleStmt                   "Set active role statement"
+	SetDefaultRoleStmt            "Set default statement for some user"
+	ShowStmt                      "Show engines/databases/tables/user/columns/warnings/status statement"
+	Statement                     "statement"
+	TraceStmt                     "TRACE statement"
+	TraceableStmt                 "traceable statement"
+	TruncateTableStmt             "TRUNCATE TABLE statement"
+	UnlockTablesStmt              "Unlock tables statement"
+	UpdateStmt                    "UPDATE statement"
+	SetOprStmt                    "Union/Except/Intersect select statement"
+	SetOprStmtWithLimitOrderBy    "Union/Except/Intersect select statement with limit and order by"
+	SetOprStmtWoutLimitOrderBy    "Union/Except/Intersect select statement without limit and order by"
+	UseStmt                       "USE statement"
+	ShutdownStmt                  "SHUTDOWN statement"
+	RestartStmt                   "RESTART statement"
+	RecommendIndexStmt            "RECOMMEND INDEX statement"
+	CreateViewSelectOpt           "Select/Union/Except/Intersect statement in CREATE VIEW ... AS SELECT"
+	BindableStmt                  "Statement that can be created binding on"
+	UpdateStmtNoWith              "Update statement without CTE clause"
+	HelpStmt                      "HELP statement"
+	ShardableStmt                 "Shardable statement that can be used in non-transactional DMLs"
+	CancelImportStmt              "CANCEL IMPORT JOB statement"
+	TrafficStmt                   "Traffic capture/replay statement"
+	ProcedureUnlabeledBlock       "The statement block without label in procedure"
+	ProcedureBlockContent         "The statement block in procedure expressed with 'Begin ... End'"
+	SimpleWhenThen                "Procedure case when then"
+	SearchWhenThen                "Procedure search when then"
+	ProcedureIfstmt               "The if statement in procedure, expressed by if ... elseif .. else ... end if"
+	procedurceElseIfs             "The else block in procedure, expressed by elseif or else or nil"
+	ProcedureIf                   "The if block in procedure, expressed by expr then statement procedurceElseIfs"
+	ProcedureUnlabelLoopBlock     "The loop block without label in procedure "
+	ProcedureUnlabelLoopStmt      "The loop statement in procedure, expressed by repeat/do while/loop"
+	ProcedureCaseStmt             "Case statement in procedure, expressed by `case ... when.. then ..`"
+	ProcedureSimpleCase           "The simpe case statement in procedure, expressed by `case expr when expr then statement ... end case`"
+	ProcedureSearchedCase         "The searched case statement in procedure, expressed by `case when expr then statement ... end case`"
+	ProcedureCursorSelectStmt     "The select stmt can used in procedure cursor."
+	ProcedureOpenCur              "The open cursor statement in procedure, expressed by `open ...`"
+	ProcedureCloseCur             "The close cursor statement in procedure, expressed by `close ...`"
+	ProcedureFetchInto            "The fetch into statement in procedure, expressed by `fetch ... into ...`"
+	ProcedureHcond                "The handler value statement in procedure, expressed by condition_value"
+	ProcedurceCond                "The handler code statement in procedure, expressed by code error num or `sqlstate ...`"
+	ProcedureLabeledBlock         "The statement block with label in procedure"
+	ProcedurelabeledLoopStmt      "The loop block with label in procedure"
+	ProcedureIterate              "The iterate statement in procedure, expressed by `iterate ...`"
+	ProcedureLeave                "The leave statement in procedure, expressed by `leave ...`"
 
 %type	<item>
 	AdminShowSlow                          "Admin Show Slow statement"
@@ -1158,6 +1199,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	LikeOrIlikeEscapeOpt                   "like or ilike escape option"
 	AllOrPartitionNameList                 "All or partition name list"
 	AlgorithmClause                        "Alter table algorithm"
+	AlterDatabaseOptionList                "Alter database option list"
 	AlterJobOptionList                     "Alter job option list"
 	AlterJobOption                         "Alter job option"
 	AlterTableSpecSingleOpt                "Alter table single option"
@@ -1213,11 +1255,15 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	ConstraintColumnarIndex                "columnar index"
 	ConstraintWithColumnarIndex            "table constraint with columnar index"
 	CreateSequenceOptionListOpt            "create sequence list opt"
+	CreateSequenceTableOptionListOpt       "create sequence table option list opt"
+	CreateTableOption                      "CREATE TABLE-specific option"
+	CreateTableOptionList                  "CREATE TABLE-specific option list"
 	CreateTableOptionListOpt               "create table option list opt"
 	CreateTableSelectOpt                   "Select/Union statement in CREATE TABLE ... SELECT"
 	DatabaseOption                         "CREATE Database specification"
 	DatabaseOptionList                     "CREATE Database specification list"
 	DatabaseOptionListOpt                  "CREATE Database specification list opt"
+	DatabaseReadOnlyOpt                    "Database read only option"
 	DistinctOpt                            "Explicit distinct option"
 	DefaultFalseDistinctOpt                "Distinct option which defaults to false"
 	DefaultTrueDistinctOpt                 "Distinct option which defaults to true"
@@ -1490,6 +1536,31 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	ViewDefiner                            "view definer"
 	ViewName                               "view name"
 	ViewFieldList                          "create view statement field list"
+	MViewTableOptionListOpt                "materialized view table options"
+	MViewTableOptionList                   "materialized view table option list"
+	MViewTableOption                       "materialized view table option"
+	MViewRefreshClause                     "materialized view refresh clause"
+	MViewStartWithOrNextOpt                "materialized view START WITH/NEXT option list"
+	MViewStartWithOrNext                   "materialized view START WITH/NEXT option"
+	MViewRefreshClauseOpt                  "optional materialized view refresh clause"
+	MViewAttributesOpt                     "optional materialized view attributes"
+	MLogCreateOptionListOpt                "materialized view log create options"
+	MLogCreateOptionList                   "materialized view log create option list"
+	MLogCreateOption                       "materialized view log create option"
+	MLogPurgeClauseOpt                     "materialized view log optional PURGE clause"
+	MLogPurgeClause                        "materialized view log PURGE clause"
+	AlterMLogPurgeClause                   "ALTER materialized view log PURGE clause"
+	MLogAccumulationAlertClauseOpt         "materialized view log optional ALERT ROWS clause"
+	MLogAccumulationAlertClause            "materialized view log ALERT ROWS clause"
+	MLogStartWithOpt                       "materialized view log START WITH option"
+	AlterMaterializedViewAction            "ALTER MATERIALIZED VIEW action"
+	AlterMaterializedViewActionList        "ALTER MATERIALIZED VIEW action list"
+	AlterMaterializedViewLogAction         "ALTER MATERIALIZED VIEW LOG action"
+	AlterMaterializedViewLogActionList     "ALTER MATERIALIZED VIEW LOG action list"
+	RefreshWithAsyncModeOpt                "REFRESH MATERIALIZED VIEW WITH ASYNC MODE option"
+	RefreshMaterializedViewObserveOpt      "REFRESH MATERIALIZED VIEW DRY RUN/WITH PROFILE option"
+	RefreshCompleteMode                    "REFRESH MATERIALIZED VIEW COMPLETE mode option"
+	CompareMaterializedViewOutputOpt       "COMPARE MATERIALIZED VIEW OUTPUT INTO TABLE option"
 	ViewSQLSecurity                        "view sql security"
 	WhereClause                            "WHERE clause"
 	WhereClauseOptional                    "Optional WHERE clause"
@@ -1542,6 +1613,8 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	FloatingPointType                      "Approximate value types"
 	BitValueType                           "bit value types"
 	StringType                             "String types"
+	GeometryTypeName                       "Geometry type names"
+	GeometrySubtypeName                    "Geometry subtype names"
 	BlobType                               "Blob types"
 	TextType                               "Text types"
 	DateAndTimeType                        "Date and Time types"
@@ -1666,6 +1739,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	GlobalOrLocalOpt  "GLOBAL, LOCAL or empty"
 
 %type	<ident>
+	AffinityPolicyLiteral           "Affinity policy clause and value"
 	Identifier                      "identifier or unreserved keyword"
 	NotKeywordToken                 "Tokens not mysql keyword but treated specially"
 	UnReservedKeyword               "MySQL unreserved keywords"
@@ -1752,7 +1826,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 %right '('
 %left ')'
 %precedence higherThanParenthese
-%left join straightJoin inner cross left right full natural
+%left join straightJoin inner cross left right full fullJoinType natural
 %precedence lowerThanOn
 %precedence on using
 %right assignmentEq
@@ -1796,7 +1870,15 @@ AlterTableStmt:
 	{
 		specs := $5.([]*ast.AlterTableSpec)
 		if $6 != nil {
-			specs = append(specs, $6.(*ast.AlterTableSpec))
+			spec := $6.(*ast.AlterTableSpec)
+			if spec.Tp == ast.AlterTableAffinityPolicy || spec.Tp == ast.AlterTablePartitionAffinityPolicy {
+				if len(specs) > 1 || (len(specs) == 1 && specs[0].Tp != ast.AlterTableAlgorithm) {
+					yylex.AppendError(yylex.Errorf("AFFINITY_POLICY must be the only ALTER TABLE action"))
+					return 1
+				}
+				spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
+			}
+			specs = append(specs, spec)
 		}
 		$$ = &ast.AlterTableStmt{
 			Table: $4.(*ast.TableName),
@@ -2309,6 +2391,21 @@ AlterTableSpecSingleOpt:
 			AttributesSpec: $3.(*ast.AttributesSpec),
 		}
 	}
+|	AffinityPolicyLiteral
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTableAffinityPolicy,
+			AffinityPolicy: $1,
+		}
+	}
+|	"PARTITION" Identifier AffinityPolicyLiteral
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTablePartitionAffinityPolicy,
+			PartitionNames: []ast.CIStr{ast.NewCIStr($2)},
+			AffinityPolicy: $3,
+		}
+	}
 |	"PARTITION" Identifier PartDefOptionList
 	{
 		$$ = &ast.AlterTableSpec{
@@ -2330,6 +2427,18 @@ LocationLabelList:
 	}
 |	"LOCATION" "LABELS" StringList
 	{
+		$$ = $3
+	}
+
+AffinityPolicyLiteral:
+	identifier EqOpt stringLit
+	{
+		// Keep AFFINITY_POLICY an ordinary identifier outside this clause.
+		first := parser.src[parser.yyVAL.offset]
+		if !strings.EqualFold($1, "AFFINITY_POLICY") || first == '`' || first == '"' {
+			yylex.AppendError(yylex.Errorf("expected AFFINITY_POLICY"))
+			return 1
+		}
 		$$ = $3
 	}
 
@@ -3718,6 +3827,26 @@ AnalyzeOption:
 	{
 		$$ = ast.AnalyzeOpt{Type: ast.AnalyzeOptNDVRate, Value: ast.NewValueExpr($1, "", "")}
 	}
+|	"DEFAULT" "BUCKETS"
+	{
+		$$ = ast.AnalyzeOpt{Type: ast.AnalyzeOptNumBuckets}
+	}
+|	"DEFAULT" "TOPN"
+	{
+		$$ = ast.AnalyzeOpt{Type: ast.AnalyzeOptNumTopN}
+	}
+|	"DEFAULT" "SAMPLES"
+	{
+		$$ = ast.AnalyzeOpt{Type: ast.AnalyzeOptNumSamples}
+	}
+|	"DEFAULT" "SAMPLERATE"
+	{
+		$$ = ast.AnalyzeOpt{Type: ast.AnalyzeOptSampleRate}
+	}
+|	"DEFAULT" "NDVRATE"
+	{
+		$$ = ast.AnalyzeOpt{Type: ast.AnalyzeOptNDVRate}
+	}
 
 /*******************************************************************************************/
 Assignment:
@@ -4094,6 +4223,44 @@ ColumnOption:
 			StrValue: $3,
 		}
 	}
+|	GeneratedAlways "AS" "ROW" "START"
+	{
+		// MariaDB period marker only; no engine semantics.
+		// Bare AS ROW START restores to the canonical GENERATED ALWAYS form.
+		if !parser.enableMariaDB {
+			yylex.AppendError(ErrSyntax)
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionMariaDBRowStart}
+	}
+|	GeneratedAlways "AS" "ROW" "END"
+	{
+		// MariaDB period marker only; no engine semantics.
+		// Bare AS ROW END restores to the canonical GENERATED ALWAYS form.
+		if !parser.enableMariaDB {
+			yylex.AppendError(ErrSyntax)
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionMariaDBRowEnd}
+	}
+|	"SRID" NUM
+	{
+		srid := getUint64FromNUM($2)
+		if srid > 0xffffffff { // math.MaxUint32
+			yylex.AppendError(ErrDataOutOfRange.GenWithStackByArgs("SRID", "SRID"))
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionSRID, SRID: uint32(srid)}
+	}
+|	"SRID" hexLit
+	{
+		srid, ok := getUint64FromBinaryLiteral($2.(ast.BinaryLiteral))
+		if !ok || srid > 0xffffffff { // math.MaxUint32
+			yylex.AppendError(ErrDataOutOfRange.GenWithStackByArgs("SRID", "SRID"))
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionSRID, SRID: uint32(srid)}
+	}
 
 AutoRandomOpt:
 	{
@@ -4209,6 +4376,21 @@ ConstraintElem:
 	{
 		c := &ast.Constraint{
 			Tp:           ast.ConstraintFulltext,
+			Keys:         $5.([]*ast.IndexPartSpecification),
+			Name:         $3.(*ast.NullString).String,
+			IsEmptyIndex: $3.(*ast.NullString).Empty,
+		}
+		if $7 != nil {
+			c.Option = $7.(*ast.IndexOption)
+		} else {
+			c.Option = &ast.IndexOption{}
+		}
+		$$ = c
+	}
+|	"SPATIAL" KeyOrIndexOpt IndexName '(' IndexPartSpecificationList ')' IndexOptionList
+	{
+		c := &ast.Constraint{
+			Tp:           ast.ConstraintSpatial,
 			Keys:         $5.([]*ast.IndexPartSpecification),
 			Name:         $3.(*ast.NullString).String,
 			IsEmptyIndex: $3.(*ast.NullString).Empty,
@@ -4418,6 +4600,13 @@ BuiltinFunction:
 		$$ = &ast.FuncCallExpr{
 			FnName: ast.NewCIStr($1),
 			Args:   $3.([]ast.ExprNode),
+		}
+	}
+|	"UUID" '(' ')'
+	{
+		// UUID is a keyword token now; keep DEFAULT UUID() accepted.
+		$$ = &ast.FuncCallExpr{
+			FnName: ast.NewCIStr($1),
 		}
 	}
 |	"REPLACE" '(' ExpressionList ')'
@@ -4731,7 +4920,7 @@ IndexKeyTypeOpt:
  * | [DEFAULT] ENCRYPTION [=] {'Y' | 'N'}
  *******************************************************************************************/
 AlterDatabaseStmt:
-	"ALTER" DatabaseSym DBName DatabaseOptionList
+	"ALTER" DatabaseSym DBName AlterDatabaseOptionList
 	{
 		$$ = &ast.AlterDatabaseStmt{
 			Name:                 ast.NewCIStr($3),
@@ -4739,12 +4928,40 @@ AlterDatabaseStmt:
 			Options:              $4.([]*ast.DatabaseOption),
 		}
 	}
-|	"ALTER" DatabaseSym DatabaseOptionList
+|	"ALTER" DatabaseSym AlterDatabaseOptionList
 	{
 		$$ = &ast.AlterDatabaseStmt{
 			Name:                 ast.NewCIStr(""),
 			AlterDefaultDatabase: true,
 			Options:              $3.([]*ast.DatabaseOption),
+		}
+	}
+
+AlterDatabaseOptionList:
+	DatabaseOptionList
+|	"READ" "ONLY" EqOpt DatabaseReadOnlyOpt
+	{
+		$$ = []*ast.DatabaseOption{{
+			Tp:    ast.DatabaseOptionReadOnly,
+			Value: $4.(string),
+		}}
+	}
+
+DatabaseReadOnlyOpt:
+	"DEFAULT"
+	{
+		$$ = "DEFAULT"
+	}
+|	NUM
+	{
+		switch getUint64FromNUM($1) {
+		case 0:
+			$$ = "0"
+		case 1:
+			$$ = "1"
+		default:
+			yylex.AppendError(ErrSyntax)
+			return 1
 		}
 	}
 
@@ -5549,6 +5766,12 @@ ViewCheckOption:
 	{
 		$$ = nil
 	}
+|	"WITH" "CHECK" "OPTION"
+	{
+		// Omitting the CASCADED or LOCAL qualifier is equivalent to CASCADED.
+		// See https://dev.mysql.com/doc/refman/5.7/en/create-view.html
+		$$ = ast.CheckOptionCascaded
+	}
 |	"WITH" "CASCADED" "CHECK" "OPTION"
 	{
 		$$ = ast.CheckOptionCascaded
@@ -5556,6 +5779,441 @@ ViewCheckOption:
 |	"WITH" "LOCAL" "CHECK" "OPTION"
 	{
 		$$ = ast.CheckOptionLocal
+	}
+
+/*******************************************************************
+ *
+ *  Materialized View Statements
+ *
+ *******************************************************************/
+CreateMaterializedViewStmt:
+	"CREATE" "MATERIALIZED" "VIEW" TableName '(' ColumnList ')' MViewTableOptionListOpt MViewRefreshClauseOpt MViewAttributesOpt "AS" CreateViewSelectOpt
+	{
+		opts := $8.(*mviewCreateOptions)
+		$$ = &ast.CreateMaterializedViewStmt{
+			ViewName:   $4.(*ast.TableName),
+			Cols:       $6.([]ast.CIStr),
+			Comment:    opts.comment,
+			Refresh:    $9.(*ast.MViewRefreshClause),
+			Attributes: $10.(string),
+			Options:    opts.options,
+			Select:     $12.(ast.StmtNode).(ast.ResultSetNode),
+		}
+	}
+|	"CREATE" "MATERIALIZED" "VIEW" "IF" NotSym "EXISTS" TableName '(' ColumnList ')' MViewTableOptionListOpt MViewRefreshClauseOpt MViewAttributesOpt "AS" CreateViewSelectOpt
+	{
+		opts := $11.(*mviewCreateOptions)
+		$$ = &ast.CreateMaterializedViewStmt{
+			IfNotExists: true,
+			ViewName:    $7.(*ast.TableName),
+			Cols:        $9.([]ast.CIStr),
+			Comment:     opts.comment,
+			Refresh:     $12.(*ast.MViewRefreshClause),
+			Attributes:  $13.(string),
+			Options:     opts.options,
+			Select:      $15.(ast.StmtNode).(ast.ResultSetNode),
+		}
+	}
+
+MViewTableOptionListOpt:
+	/* EMPTY */
+	{
+		$$ = &mviewCreateOptions{}
+	}
+|	MViewTableOptionList
+	{
+		$$ = $1
+	}
+
+MViewTableOptionList:
+	MViewTableOption
+	{
+		$$ = $1
+	}
+|	MViewTableOptionList MViewTableOption
+	{
+		opts := $1.(*mviewCreateOptions)
+		opt := $2.(*mviewCreateOptions)
+		if opt.hasComment {
+			if opts.hasComment {
+				yylex.AppendError(yylex.Errorf("Duplicate COMMENT specified in CREATE MATERIALIZED VIEW"))
+			}
+			opts.hasComment, opts.comment = true, opt.comment
+		}
+		if opt.hasShardRowIDBits {
+			if opts.hasShardRowIDBits {
+				yylex.AppendError(yylex.Errorf("Duplicate SHARD_ROW_ID_BITS specified in CREATE MATERIALIZED VIEW"))
+			}
+			opts.hasShardRowIDBits = true
+		}
+		if opt.hasPreSplitRegion {
+			if opts.hasPreSplitRegion {
+				yylex.AppendError(yylex.Errorf("Duplicate PRE_SPLIT_REGIONS specified in CREATE MATERIALIZED VIEW"))
+			}
+			opts.hasPreSplitRegion = true
+		}
+		opts.options = append(opts.options, opt.options...)
+		$$ = opts
+	}
+
+MViewTableOption:
+	"COMMENT" EqOpt stringLit
+	{
+		$$ = &mviewCreateOptions{hasComment: true, comment: $3}
+	}
+|	"SHARD_ROW_ID_BITS" EqOpt LengthNum
+	{
+		$$ = &mviewCreateOptions{
+			hasShardRowIDBits: true,
+			options:           []*ast.TableOption{{Tp: ast.TableOptionShardRowID, UintValue: $3.(uint64)}},
+		}
+	}
+|	"PRE_SPLIT_REGIONS" EqOpt LengthNum
+	{
+		$$ = &mviewCreateOptions{
+			hasPreSplitRegion: true,
+			options:           []*ast.TableOption{{Tp: ast.TableOptionPreSplitRegion, UintValue: $3.(uint64)}},
+		}
+	}
+
+MViewRefreshClauseOpt:
+	/* EMPTY */
+	{
+		$$ = (*ast.MViewRefreshClause)(nil)
+	}
+|	MViewRefreshClause
+	{
+		$$ = $1
+	}
+
+MViewAttributesOpt:
+	/* EMPTY */
+	{
+		$$ = ""
+	}
+|	"ATTRIBUTES" EqOpt stringLit
+	{
+		$$ = $3
+	}
+
+MViewRefreshClause:
+	"REFRESH" "FAST" MViewStartWithOrNextOpt
+	{
+		x := &ast.MViewRefreshClause{}
+		if $3 != nil {
+			x = $3.(*ast.MViewRefreshClause)
+		}
+		x.Method = ast.MViewRefreshMethodFast
+		$$ = x
+	}
+
+MViewStartWithOrNextOpt:
+	/* EMPTY */
+	{
+		// NOTE: don't use typed-nil here, otherwise `$2 != nil` checks may be wrong (Go interface nil gotcha).
+		$$ = nil
+	}
+|	MViewStartWithOrNext
+	{
+		$$ = $1
+	}
+
+MViewStartWithOrNext:
+	"START" "WITH" Expression "NEXT" Expression
+	{
+		$$ = &ast.MViewRefreshClause{StartWith: $3.(ast.ExprNode), Next: $5.(ast.ExprNode)}
+	}
+|	"NEXT" Expression
+	{
+		$$ = &ast.MViewRefreshClause{Next: $2.(ast.ExprNode)}
+	}
+
+CreateMaterializedViewLogStmt:
+	"CREATE" "MATERIALIZED" "VIEW" "LOG" IfNotExists "ON" TableName '(' ColumnList ')' MLogCreateOptionListOpt MLogPurgeClauseOpt MLogAccumulationAlertClauseOpt
+	{
+		opts := $11.(*mlogCreateOptions)
+		$$ = &ast.CreateMaterializedViewLogStmt{
+			IfNotExists:       $5.(bool),
+			Table:             $7.(*ast.TableName),
+			Cols:              $9.([]ast.CIStr),
+			Options:           opts.options,
+			Purge:             $12.(*ast.MLogPurgeClause),
+			AccumulationAlert: $13.(*ast.MLogAccumulationAlertClause),
+		}
+	}
+
+MLogCreateOptionListOpt:
+	/* EMPTY */
+	{
+		$$ = &mlogCreateOptions{}
+	}
+|	MLogCreateOptionList
+	{
+		$$ = $1
+	}
+
+MLogCreateOptionList:
+	MLogCreateOption
+	{
+		$$ = $1
+	}
+|	MLogCreateOptionList MLogCreateOption
+	{
+		opts := $1.(*mlogCreateOptions)
+		opt := $2.(*mlogCreateOptions)
+		if opt.hasShardRowIDBits {
+			if opts.hasShardRowIDBits {
+				yylex.AppendError(yylex.Errorf("Duplicate SHARD_ROW_ID_BITS specified in CREATE MATERIALIZED VIEW LOG"))
+			}
+			opts.hasShardRowIDBits = true
+		}
+		if opt.hasPreSplitRegion {
+			if opts.hasPreSplitRegion {
+				yylex.AppendError(yylex.Errorf("Duplicate PRE_SPLIT_REGIONS specified in CREATE MATERIALIZED VIEW LOG"))
+			}
+			opts.hasPreSplitRegion = true
+		}
+		opts.options = append(opts.options, opt.options...)
+		$$ = opts
+	}
+
+MLogCreateOption:
+	"SHARD_ROW_ID_BITS" EqOpt LengthNum
+	{
+		$$ = &mlogCreateOptions{hasShardRowIDBits: true, options: []*ast.TableOption{{Tp: ast.TableOptionShardRowID, UintValue: $3.(uint64)}}}
+	}
+|	"PRE_SPLIT_REGIONS" EqOpt LengthNum
+	{
+		$$ = &mlogCreateOptions{hasPreSplitRegion: true, options: []*ast.TableOption{{Tp: ast.TableOptionPreSplitRegion, UintValue: $3.(uint64)}}}
+	}
+
+MLogPurgeClauseOpt:
+	/* EMPTY */
+	{
+		$$ = (*ast.MLogPurgeClause)(nil)
+	}
+|	MLogPurgeClause
+	{
+		$$ = $1
+	}
+
+MLogPurgeClause:
+	"PURGE" "IMMEDIATE"
+	{
+		$$ = &ast.MLogPurgeClause{Immediate: true}
+	}
+|	"PURGE" MLogStartWithOpt "NEXT" Expression
+	{
+		var startWith ast.ExprNode
+		if $2 != nil {
+			startWith = $2.(ast.ExprNode)
+		}
+		$$ = &ast.MLogPurgeClause{Immediate: false, StartWith: startWith, Next: $4}
+	}
+
+MLogStartWithOpt:
+	/* EMPTY */
+	{
+		$$ = nil
+	}
+|	"START" "WITH" Expression
+	{
+		$$ = $3
+	}
+
+MLogAccumulationAlertClauseOpt:
+	/* EMPTY */
+	{
+		$$ = (*ast.MLogAccumulationAlertClause)(nil)
+	}
+|	MLogAccumulationAlertClause
+	{
+		$$ = $1
+	}
+
+MLogAccumulationAlertClause:
+	"ALERT" "ROWS" SignedNum
+	{
+		$$ = &ast.MLogAccumulationAlertClause{Rows: $3.(int64)}
+	}
+
+AlterMaterializedViewStmt:
+	"ALTER" "MATERIALIZED" "VIEW" TableName AlterMaterializedViewActionList
+	{
+		$$ = &ast.AlterMaterializedViewStmt{ViewName: $4.(*ast.TableName), Actions: $5.([]*ast.AlterMaterializedViewAction)}
+	}
+
+AlterMaterializedViewActionList:
+	AlterMaterializedViewAction
+	{
+		$$ = []*ast.AlterMaterializedViewAction{$1.(*ast.AlterMaterializedViewAction)}
+	}
+|	AlterMaterializedViewActionList ',' AlterMaterializedViewAction
+	{
+		$$ = append($1.([]*ast.AlterMaterializedViewAction), $3.(*ast.AlterMaterializedViewAction))
+	}
+
+AlterMaterializedViewAction:
+	"COMMENT" EqOpt stringLit
+	{
+		$$ = &ast.AlterMaterializedViewAction{Tp: ast.AlterMaterializedViewActionComment, Comment: $3}
+	}
+|	"REFRESH" MViewStartWithOrNextOpt
+	{
+		refresh := &ast.MViewRefreshClause{Method: ast.MViewRefreshMethodFast}
+		if $2 != nil {
+			schedule := $2.(*ast.MViewRefreshClause)
+			refresh.StartWith = schedule.StartWith
+			refresh.Next = schedule.Next
+		}
+		$$ = &ast.AlterMaterializedViewAction{Tp: ast.AlterMaterializedViewActionRefresh, Refresh: refresh}
+	}
+|	"ATTRIBUTES" EqOpt stringLit
+	{
+		$$ = &ast.AlterMaterializedViewAction{Tp: ast.AlterMaterializedViewActionAttributes, Attributes: $3}
+	}
+
+AlterMaterializedViewLogStmt:
+	"ALTER" "MATERIALIZED" "VIEW" "LOG" "ON" TableName AlterMaterializedViewLogActionList
+	{
+		$$ = &ast.AlterMaterializedViewLogStmt{Table: $6.(*ast.TableName), Actions: $7.([]*ast.AlterMaterializedViewLogAction)}
+	}
+
+AlterMaterializedViewLogActionList:
+	AlterMaterializedViewLogAction
+	{
+		$$ = []*ast.AlterMaterializedViewLogAction{$1.(*ast.AlterMaterializedViewLogAction)}
+	}
+|	AlterMaterializedViewLogActionList ',' AlterMaterializedViewLogAction
+	{
+		$$ = append($1.([]*ast.AlterMaterializedViewLogAction), $3.(*ast.AlterMaterializedViewLogAction))
+	}
+
+AlterMaterializedViewLogAction:
+	AlterMLogPurgeClause
+	{
+		$$ = &ast.AlterMaterializedViewLogAction{Tp: ast.AlterMaterializedViewLogActionPurge, Purge: $1.(*ast.MLogPurgeClause)}
+	}
+|	"ADD" ColumnKeywordOpt '(' ColumnList ')'
+	{
+		$$ = &ast.AlterMaterializedViewLogAction{Tp: ast.AlterMaterializedViewLogActionAddColumn, Cols: $4.([]ast.CIStr)}
+	}
+
+AlterMLogPurgeClause:
+	MLogPurgeClause
+	{
+		$$ = $1
+	}
+|	"PURGE"
+	{
+		$$ = &ast.MLogPurgeClause{}
+	}
+
+DropMaterializedViewStmt:
+	"DROP" "MATERIALIZED" "VIEW" TableName
+	{
+		$$ = &ast.DropMaterializedViewStmt{ViewName: $4.(*ast.TableName)}
+	}
+|	"DROP" "MATERIALIZED" "VIEW" "IF" "EXISTS" TableName
+	{
+		$$ = &ast.DropMaterializedViewStmt{IfExists: true, ViewName: $6.(*ast.TableName)}
+	}
+
+DropMaterializedViewLogStmt:
+	"DROP" "MATERIALIZED" "VIEW" "LOG" IfExists "ON" TableName
+	{
+		$$ = &ast.DropMaterializedViewLogStmt{IfExists: $5.(bool), Table: $7.(*ast.TableName)}
+	}
+
+PurgeMaterializedViewLogStmt:
+	"PURGE" "MATERIALIZED" "VIEW" "LOG" "ON" TableName
+	{
+		$$ = &ast.PurgeMaterializedViewLogStmt{Table: $6.(*ast.TableName)}
+	}
+
+CancelMaterializedViewJobStmt:
+	"CANCEL" "MATERIALIZED" "VIEW" "REFRESH" "JOB" Int64Num
+	{
+		$$ = &ast.CancelMaterializedViewJobStmt{Tp: ast.CancelMaterializedViewJobTypeRefresh, JobID: $6.(int64)}
+	}
+|	"CANCEL" "MATERIALIZED" "VIEW" "LOG" "PURGE" "JOB" Int64Num
+	{
+		$$ = &ast.CancelMaterializedViewJobStmt{
+			Tp:    ast.CancelMaterializedViewJobTypeLogPurge,
+			JobID: $7.(int64),
+		}
+	}
+
+CompareMaterializedViewStmt:
+	"COMPARE" "MATERIALIZED" "VIEW" TableName AsOfClause CompareMaterializedViewOutputOpt
+	{
+		$$ = &ast.CompareMaterializedViewStmt{
+			ViewName:    $4.(*ast.TableName),
+			AsOf:        $5.(*ast.AsOfClause),
+			OutputTable: $6.(*ast.TableName),
+		}
+	}
+
+CompareMaterializedViewOutputOpt:
+	%prec empty
+	{
+		$$ = (*ast.TableName)(nil)
+	}
+|	"OUTPUT" "INTO" "TABLE" TableName
+	{
+		$$ = $4.(*ast.TableName)
+	}
+
+RefreshMaterializedViewStmt:
+	"REFRESH" "MATERIALIZED" "VIEW" TableName RefreshWithAsyncModeOpt "COMPLETE" RefreshCompleteMode RefreshMaterializedViewObserveOpt
+	{
+		$$ = &ast.RefreshMaterializedViewStmt{ViewName: $4.(*ast.TableName), WithAsyncMode: $5.(bool), Type: ast.RefreshMaterializedViewTypeComplete, CompleteType: $7.(ast.RefreshMaterializedViewCompleteType), ObserveType: $8.(ast.RefreshMaterializedViewObserveType)}
+	}
+|	"REFRESH" "MATERIALIZED" "VIEW" TableName RefreshWithAsyncModeOpt "FAST" AsOfClauseOpt RefreshMaterializedViewObserveOpt
+	{
+		var asOf *ast.AsOfClause
+		if $7 != nil {
+			asOf = $7.(*ast.AsOfClause)
+		}
+		$$ = &ast.RefreshMaterializedViewStmt{ViewName: $4.(*ast.TableName), WithAsyncMode: $5.(bool), Type: ast.RefreshMaterializedViewTypeFast, CompleteType: ast.RefreshMaterializedViewCompleteTypeInPlace, AsOf: asOf, ObserveType: $8.(ast.RefreshMaterializedViewObserveType)}
+	}
+
+RefreshMaterializedViewObserveOpt:
+	/* EMPTY */
+	{
+		$$ = ast.RefreshMaterializedViewObserveNone
+	}
+|	"DRY" "RUN"
+	{
+		$$ = ast.RefreshMaterializedViewObserveDryRun
+	}
+|	"WITH" "PROFILE"
+	{
+		$$ = ast.RefreshMaterializedViewObserveProfile
+	}
+
+RefreshWithAsyncModeOpt:
+	/* EMPTY */
+	{
+		$$ = false
+	}
+|	"WITH" "ASYNC" "MODE"
+	{
+		$$ = true
+	}
+
+RefreshCompleteMode:
+	"IN" "PLACE"
+	{
+		$$ = ast.RefreshMaterializedViewCompleteTypeInPlace
+	}
+|	"OUT" "OF" "PLACE"
+	{
+		$$ = ast.RefreshMaterializedViewCompleteTypeOutOfPlace
+	}
+|	"DELTA" "APPLY"
+	{
+		$$ = ast.RefreshMaterializedViewCompleteTypeDeltaApply
 	}
 
 /******************************************************************
@@ -6037,6 +6695,7 @@ ExplainFormatType:
 |	"VERBOSE"
 |	"TRUE_CARD_COST"
 |	"TIDB_JSON"
+|	"RU"
 
 SavepointStmt:
 	"SAVEPOINT" Identifier
@@ -6487,7 +7146,7 @@ Int64Num:
 	{
 		v, rangeErrMsg := getInt64FromNUM($1)
 		if len(rangeErrMsg) != 0 {
-			yylex.AppendError(yylex.Errorf(rangeErrMsg))
+			yylex.AppendError(yylex.Errorf("%s", rangeErrMsg))
 			return 1
 		}
 		$$ = v
@@ -6634,8 +7293,14 @@ logAnd:
 	"&&"
 |	"AND"
 
+// At "INTERVAL" '(' Expression ',', goyacc can shift ',' to continue the
+// scalar INTERVAL(Expression, Expression) production or reduce Expression to
+// ExpressionList for the anonymous row expression (Expression, Expression).
+// %prec lowerThanComma makes that reduction lose to the lookahead comma and
+// resolves the conflict explicitly. Other expression lists still reduce
+// normally when no shift action competes.
 ExpressionList:
-	Expression
+	Expression %prec lowerThanComma
 	{
 		$$ = []ast.ExprNode{$1}
 	}
@@ -7088,6 +7753,13 @@ IndexOptionList:
 				opt1.Global = true
 			} else if opt2.SplitOpt != nil {
 				opt1.SplitOpt = opt2.SplitOpt
+				opt1.AutoPreSplit = false
+			} else if opt2.AutoPreSplit {
+				// Explicit manual boundaries always take precedence over AUTO,
+				// regardless of the order of repeated options.
+				if opt1.SplitOpt == nil {
+					opt1.AutoPreSplit = true
+				}
 			} else if len(opt2.SecondaryEngineAttr) > 0 {
 				opt1.SecondaryEngineAttr = opt2.SecondaryEngineAttr
 			} else if opt2.Condition != nil {
@@ -7164,6 +7836,12 @@ IndexOption:
 			SplitOpt: &ast.SplitOption{
 				Num: $3.(int64),
 			},
+		}
+	}
+|	"PRE_SPLIT_REGIONS" EqOpt "AUTO"
+	{
+		$$ = &ast.IndexOption{
+			AutoPreSplit: true,
 		}
 	}
 |	"SECONDARY_ENGINE_ATTRIBUTE" EqOpt stringLit
@@ -7284,8 +7962,11 @@ UnReservedKeyword:
 |	"STATS_COL_LIST"
 |	"AUTO_ID_CACHE"
 |	"AUTO_INCREMENT"
+|	"AUTO"
+|	"ASYNC"
 |	"AFFINITY"
 |	"AFTER"
+|	"ALERT"
 |	"ALWAYS"
 |	"AVG"
 |	"BDR"
@@ -7306,12 +7987,15 @@ UnReservedKeyword:
 |	"SAN"
 |	"COMMIT"
 |	"COMPACT"
+|	"COMPARE"
+|	"COMPLETE"
 |	"COMPRESSED"
 |	"CONSISTENCY"
 |	"CONSISTENT"
 |	"CURRENT"
 |	"DATA"
 |	"DATE" %prec lowerThanStringLitToken
+|	"DELTA"
 |	"DATETIME"
 |	"DAY"
 |	"DEALLOCATE"
@@ -7325,6 +8009,8 @@ UnReservedKeyword:
 |	"ENGINES"
 |	"ENGINE_ATTRIBUTE"
 |	"SECONDARY_ENGINE_ATTRIBUTE"
+|	"STORAGE_CLASS"
+|	"TRANSITIONS"
 |	"ENUM"
 |	"ERROR"
 |	"ERRORS"
@@ -7337,6 +8023,7 @@ UnReservedKeyword:
 |	"FILE"
 |	"FIRST"
 |	"FIXED"
+|	"FAST"
 |	"FLUSH"
 |	"FOLLOWING"
 |	"FORMAT"
@@ -7347,12 +8034,14 @@ UnReservedKeyword:
 |	"HELP"
 |	"HOUR"
 |	"INSERT_METHOD"
+|	"IMMEDIATE"
 |	"LESS"
 |	"LOCAL"
 |	"LAST"
 |	"NAMES"
 |	"NVARCHAR"
 |	"OFFSET"
+|	"OPERATE"
 |	"PACK_KEYS"
 |	"PARSER"
 |	"PASSWORD" %prec lowerThanEq
@@ -7405,6 +8094,7 @@ UnReservedKeyword:
 |	"ANY"
 |	"SOME"
 |	"USER"
+|	"UUID"
 |	"IDENTIFIED"
 |	"COLLATION"
 |	"COMMENT"
@@ -7414,6 +8104,7 @@ UnReservedKeyword:
 |	"COMPRESSION"
 |	"KEY_BLOCK_SIZE"
 |	"MASTER"
+|	"MATERIALIZED"
 |	"MAX_ROWS"
 |	"MIN_ROWS"
 |	"NATIONAL"
@@ -7448,6 +8139,7 @@ UnReservedKeyword:
 |	"BINLOG"
 |	"FUNCTION"
 |	"VIEW"
+|	"VIEWS"
 |	"BINDING"
 |	"BINDINGS"
 |	"MODIFY"
@@ -7514,6 +8206,7 @@ UnReservedKeyword:
 |	"CONTEXT"
 |	"SWITCHES"
 |	"PAGE"
+|	"PLACE"
 |	"FAULTS"
 |	"IPC"
 |	"SWAPS"
@@ -7624,9 +8317,12 @@ UnReservedKeyword:
 |	"PERCENT"
 |	"PAUSE"
 |	"RESUME"
+|	"RESULT"
+|	"RETURN"
 |	"RETURNING"
 |	"OFF"
 |	"OPTIONAL"
+|	"OUTPUT"
 |	"REQUIRED"
 |	"PURGE"
 |	"SKIP"
@@ -7671,6 +8367,15 @@ UnReservedKeyword:
 |	"PAGE_COMPRESSION_LEVEL"
 |	"TRANSACTIONAL"
 |	"IETF_QUOTES"
+|	"GEOMCOLLECTION"
+|	"GEOMETRY"
+|	"GEOMETRYCOLLECTION"
+|	"LINESTRING"
+|	"MULTILINESTRING"
+|	"MULTIPOINT"
+|	"MULTIPOLYGON"
+|	"POLYGON"
+|	"SRID"
 
 TiDBKeyword:
 	"ADMIN"
@@ -8711,17 +9416,23 @@ FunctionNameConflict:
 |	"DATE"
 |	"DATABASE"
 |	"DAY"
+|	"GEOMCOLLECTION"
+|	"GEOMETRYCOLLECTION"
 |	"HOUR"
 |	"IF"
-|	"INTERVAL"
 |	"LOG"
 |	"FORMAT"
 |	"LEFT"
+|	"LINESTRING"
 |	"MICROSECOND"
 |	"MINUTE"
 |	"MONTH"
+|	"MULTILINESTRING"
+|	"MULTIPOINT"
+|	"MULTIPOLYGON"
 |	builtinNow
 |	"POINT"
+|	"POLYGON"
 |	"QUARTER"
 |	"REPEAT"
 |	"REPLACE"
@@ -8733,6 +9444,7 @@ FunctionNameConflict:
 |	"TIMESTAMP"
 |	"TRUNCATE"
 |	"USER"
+|	"UUID"
 |	"WEEK"
 |	"YEAR"
 
@@ -8760,6 +9472,14 @@ FunctionCallKeyword:
 	FunctionNameConflict '(' ExpressionListOpt ')'
 	{
 		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr($1), Args: $3.([]ast.ExprNode)}
+	}
+|	"INTERVAL" '(' Expression ',' Expression ')'
+	{
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.Interval), Args: []ast.ExprNode{$3, $5}}
+	}
+|	"INTERVAL" '(' Expression ',' Expression ',' ExpressionList ')'
+	{
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.Interval), Args: append([]ast.ExprNode{$3, $5}, $7.([]ast.ExprNode)...)}
 	}
 |	builtinUser '(' ExpressionListOpt ')'
 	{
@@ -9178,6 +9898,22 @@ SumExpr:
 			$$ = &ast.AggregateFuncExpr{F: $1, Args: []ast.ExprNode{$4}, Distinct: $3.(bool)}
 		}
 	}
+|	builtinMaxCount '(' Expression ')' OptWindowingClause
+	{
+		if $5 != nil {
+			$$ = &ast.WindowFuncExpr{Name: $1, Args: []ast.ExprNode{$3}, Spec: *($5.(*ast.WindowSpec))}
+		} else {
+			$$ = &ast.AggregateFuncExpr{F: $1, Args: []ast.ExprNode{$3}}
+		}
+	}
+|	builtinMaxCount '(' "ALL" Expression ')' OptWindowingClause
+	{
+		if $6 != nil {
+			$$ = &ast.WindowFuncExpr{Name: $1, Args: []ast.ExprNode{$4}, Spec: *($6.(*ast.WindowSpec))}
+		} else {
+			$$ = &ast.AggregateFuncExpr{F: $1, Args: []ast.ExprNode{$4}}
+		}
+	}
 |	builtinMin '(' BuggyDefaultFalseDistinctOpt Expression ')' OptWindowingClause
 	{
 		if $6 != nil {
@@ -9186,7 +9922,31 @@ SumExpr:
 			$$ = &ast.AggregateFuncExpr{F: $1, Args: []ast.ExprNode{$4}, Distinct: $3.(bool)}
 		}
 	}
+|	builtinMinCount '(' Expression ')' OptWindowingClause
+	{
+		if $5 != nil {
+			$$ = &ast.WindowFuncExpr{Name: $1, Args: []ast.ExprNode{$3}, Spec: *($5.(*ast.WindowSpec))}
+		} else {
+			$$ = &ast.AggregateFuncExpr{F: $1, Args: []ast.ExprNode{$3}}
+		}
+	}
+|	builtinMinCount '(' "ALL" Expression ')' OptWindowingClause
+	{
+		if $6 != nil {
+			$$ = &ast.WindowFuncExpr{Name: $1, Args: []ast.ExprNode{$4}, Spec: *($6.(*ast.WindowSpec))}
+		} else {
+			$$ = &ast.AggregateFuncExpr{F: $1, Args: []ast.ExprNode{$4}}
+		}
+	}
 |	builtinSum '(' BuggyDefaultFalseDistinctOpt Expression ')' OptWindowingClause
+	{
+		if $6 != nil {
+			$$ = &ast.WindowFuncExpr{Name: $1, Args: []ast.ExprNode{$4}, Distinct: $3.(bool), Spec: *($6.(*ast.WindowSpec))}
+		} else {
+			$$ = &ast.AggregateFuncExpr{F: $1, Args: []ast.ExprNode{$4}, Distinct: $3.(bool)}
+		}
+	}
+|	builtinSumInt '(' BuggyDefaultFalseDistinctOpt Expression ')' OptWindowingClause
 	{
 		if $6 != nil {
 			$$ = &ast.WindowFuncExpr{Name: $1, Args: []ast.ExprNode{$4}, Distinct: $3.(bool), Spec: *($6.(*ast.WindowSpec))}
@@ -9642,6 +10402,15 @@ CastType:
 		tp := types.NewFieldType(mysql.TypeTiDBVectorFloat32)
 		tp.SetFlen($3.(int))
 		tp.SetDecimal(0)
+		tp.SetCharset(charset.CharsetBin)
+		tp.SetCollate(charset.CollationBin)
+		$$ = tp
+	}
+|	GeometrySubtypeName
+	{
+		tp := types.NewFieldType(mysql.TypeGeometry)
+		tp.SetGeometryType($1.(types.GeometryType))
+		tp.AddFlag(mysql.BinaryFlag)
 		tp.SetCharset(charset.CharsetBin)
 		tp.SetCollate(charset.CollationBin)
 		$$ = tp
@@ -10710,6 +11479,10 @@ JoinType:
 |	"RIGHT"
 	{
 		$$ = ast.RightJoin
+	}
+|	fullJoinType
+	{
+		$$ = ast.FullJoin
 	}
 
 OuterOpt:
@@ -12175,6 +12948,54 @@ ShowStmt:
 		}
 		$$ = stmt
 	}
+|	"SHOW" "MATERIALIZED" "VIEWS" ShowDatabaseNameOpt ShowLikeOrWhereOpt
+	{
+		stmt := &ast.ShowStmt{Tp: ast.ShowMaterializedViews}
+		stmt.DBName = $4
+		if $5 != nil {
+			if x, ok := $5.(*ast.PatternLikeOrIlikeExpr); ok && x.Expr == nil {
+				stmt.Pattern = x
+			} else {
+				stmt.Where = $5.(ast.ExprNode)
+			}
+		}
+		$$ = stmt
+	}
+|	"SHOW" "MATERIALIZED" "VIEW" "LOGS" ShowDatabaseNameOpt ShowLikeOrWhereOpt
+	{
+		stmt := &ast.ShowStmt{Tp: ast.ShowMaterializedViewLogs}
+		stmt.DBName = $5
+		if $6 != nil {
+			if x, ok := $6.(*ast.PatternLikeOrIlikeExpr); ok && x.Expr == nil {
+				stmt.Pattern = x
+			} else {
+				stmt.Where = $6.(ast.ExprNode)
+			}
+		}
+		$$ = stmt
+	}
+|	"SHOW" "MATERIALIZED" "VIEW" TableName identifier
+	{
+		if !strings.EqualFold($5, "remain_logs") {
+			yylex.AppendError(yylex.Errorf("syntax error: expected REMAIN_LOGS"))
+			return 1
+		}
+		$$ = &ast.ShowStmt{
+			Tp:    ast.ShowMaterializedViewRemainLogs,
+			Table: $4.(*ast.TableName),
+		}
+	}
+|	"SHOW" "MATERIALIZED" "VIEW" "LOG" "ON" TableName identifier
+	{
+		if !strings.EqualFold($7, "wait_purge") {
+			yylex.AppendError(yylex.Errorf("syntax error: expected WAIT_PURGE"))
+			return 1
+		}
+		$$ = &ast.ShowStmt{
+			Tp:    ast.ShowMaterializedViewLogWaitPurge,
+			Table: $6.(*ast.TableName),
+		}
+	}
 |	"SHOW" "CREATE" "TABLE" TableName
 	{
 		$$ = &ast.ShowStmt{
@@ -12187,6 +13008,20 @@ ShowStmt:
 		$$ = &ast.ShowStmt{
 			Tp:    ast.ShowCreateView,
 			Table: $4.(*ast.TableName),
+		}
+	}
+|	"SHOW" "CREATE" "MATERIALIZED" "VIEW" TableName
+	{
+		$$ = &ast.ShowStmt{
+			Tp:    ast.ShowCreateMaterializedView,
+			Table: $5.(*ast.TableName),
+		}
+	}
+|	"SHOW" "CREATE" "MATERIALIZED" "VIEW" "LOG" "ON" TableName
+	{
+		$$ = &ast.ShowStmt{
+			Tp:    ast.ShowCreateMaterializedViewLog,
+			Table: $7.(*ast.TableName),
 		}
 	}
 |	"SHOW" "CREATE" "DATABASE" IfNotExists DBName
@@ -12364,7 +13199,7 @@ ShowStmt:
 		$$ = &ast.ShowStmt{
 			Tp:           ast.ShowImportJobs,
 			ImportJobID:  &v,
-			ImportJobRaw: $2.(bool),
+			RawImportJob: $2.(bool),
 		}
 	}
 |	"SHOW" "DISTRIBUTION" "JOB" Int64Num
@@ -12504,6 +13339,10 @@ ShowTargetFilterable:
 	"ENGINES"
 	{
 		$$ = &ast.ShowStmt{Tp: ast.ShowEngines}
+	}
+|	"STORAGE_CLASS" "TRANSITIONS"
+	{
+		$$ = &ast.ShowStmt{Tp: ast.ShowStorageClassTransitions}
 	}
 |	"DATABASES"
 	{
@@ -12732,7 +13571,7 @@ ShowTargetFilterable:
 	}
 |	ShowImportJobsTarget
 	{
-		$$ = &ast.ShowStmt{Tp: ast.ShowImportJobs, ImportJobRaw: $1.(bool)}
+		$$ = &ast.ShowStmt{Tp: ast.ShowImportJobs, RawImportJob: $1.(bool)}
 	}
 |	"DISTRIBUTION" "JOBS"
 	{
@@ -12980,6 +13819,8 @@ Statement:
 |	AdminStmt
 |	AlterDatabaseStmt
 |	AlterTableStmt
+|	AlterMaterializedViewStmt
+|	AlterMaterializedViewLogStmt
 |	AlterUserStmt
 |	AlterInstanceStmt
 |	AlterRangeStmt
@@ -13001,6 +13842,8 @@ Statement:
 |	CreateIndexStmt
 |	CreateTableStmt
 |	CreateViewStmt
+|	CreateMaterializedViewStmt
+|	CreateMaterializedViewLogStmt
 |	CreateUserStmt
 |	CreateRoleStmt
 |	CreateBindingStmt
@@ -13013,6 +13856,12 @@ Statement:
 |	CreateStatisticsStmt
 |	DistributeTableStmt
 |	DoStmt
+|	RefreshMaterializedViewStmt
+|	DropMaterializedViewStmt
+|	DropMaterializedViewLogStmt
+|	PurgeMaterializedViewLogStmt
+|	CancelMaterializedViewJobStmt
+|	CompareMaterializedViewStmt
 |	DropDatabaseStmt
 |	DropIndexStmt
 |	DropTableStmt
@@ -13287,6 +14136,10 @@ TableElementListOpt:
 
 TableOption:
 	PartDefOption
+|	"STORAGE_CLASS" EqOpt StringName
+	{
+		$$ = &ast.TableOption{Tp: ast.TableOptionStorageClass, StrValue: strings.ToUpper($3)}
+	}
 |	DefaultKwdOpt CharsetKw EqOpt CharsetName
 	{
 		$$ = &ast.TableOption{Tp: ast.TableOptionCharset, StrValue: $4,
@@ -13571,7 +14424,32 @@ CreateTableOptionListOpt:
 	{
 		$$ = []*ast.TableOption{}
 	}
-|	TableOptionList %prec lowerThanComma
+|	CreateTableOptionList %prec lowerThanComma
+
+CreateTableOptionList:
+	CreateTableOption
+	{
+		$$ = []*ast.TableOption{$1.(*ast.TableOption)}
+	}
+|	CreateTableOptionList CreateTableOption
+	{
+		$$ = append($1.([]*ast.TableOption), $2.(*ast.TableOption))
+	}
+|	CreateTableOptionList ',' CreateTableOption
+	{
+		$$ = append($1.([]*ast.TableOption), $3.(*ast.TableOption))
+	}
+
+CreateTableOption:
+	TableOption
+|	"START" "TRANSACTION"
+	{
+		if !parser.enableUnsupportedMySQLSyntax {
+			yylex.AppendError(ErrSyntax)
+			return 1
+		}
+		$$ = &ast.TableOption{Tp: ast.TableOptionStartTransaction}
+	}
 
 TableOptionList:
 	TableOption
@@ -13586,6 +14464,13 @@ TableOptionList:
 	{
 		$$ = append($1.([]*ast.TableOption), $3.(*ast.TableOption))
 	}
+
+CreateSequenceTableOptionListOpt:
+	/* empty */ %prec lowerThanCreateTableSelect
+	{
+		$$ = []*ast.TableOption{}
+	}
+|	TableOptionList %prec lowerThanComma
 
 OptTable:
 	{}
@@ -14012,6 +14897,17 @@ StringType:
 		tp.SetCollate(charset.CollationBin)
 		$$ = tp
 	}
+|	"UUID"
+	{
+		if !parser.enableMariaDB {
+			yylex.AppendError(ErrSyntax)
+			return 1
+		}
+		// MariaDB UUID has no native TiDB type; restore emits CHAR(36).
+		tp := types.NewFieldType(mysql.TypeString)
+		tp.SetFlen(36)
+		$$ = tp
+	}
 |	"LONG" Varchar OptCharsetWithOptBinary
 	{
 		tp := types.NewFieldType(mysql.TypeMediumBlob)
@@ -14050,6 +14946,56 @@ StringType:
 		tp.SetCharset(charset.CharsetBin)
 		tp.SetCollate(charset.CollationBin)
 		$$ = tp
+	}
+|	GeometryTypeName
+	{
+		tp := types.NewFieldType(mysql.TypeGeometry)
+		tp.SetGeometryType($1.(types.GeometryType))
+		tp.AddFlag(mysql.BinaryFlag)
+		tp.SetCharset(charset.CharsetBin)
+		tp.SetCollate(charset.CollationBin)
+		$$ = tp
+	}
+
+GeometryTypeName:
+	"GEOMETRY"
+	{
+		$$ = types.GeomGeometry
+	}
+|	GeometrySubtypeName
+
+GeometrySubtypeName:
+	"POINT"
+	{
+		$$ = types.GeomPoint
+	}
+|	"LINESTRING"
+	{
+		$$ = types.GeomLineString
+	}
+|	"POLYGON"
+	{
+		$$ = types.GeomPolygon
+	}
+|	"MULTIPOINT"
+	{
+		$$ = types.GeomMultiPoint
+	}
+|	"MULTILINESTRING"
+	{
+		$$ = types.GeomMultiLineString
+	}
+|	"MULTIPOLYGON"
+	{
+		$$ = types.GeomMultiPolygon
+	}
+|	"GEOMETRYCOLLECTION"
+	{
+		$$ = types.GeomGeometryCollection
+	}
+|	"GEOMCOLLECTION"
+	{
+		$$ = types.GeomGeometryCollection
 	}
 
 Char:
@@ -15254,10 +16200,20 @@ SetBindingStmt:
 	}
 
 RecommendIndexStmt:
-	"RECOMMEND" "INDEX" "RUN" "FOR" stringLit RecommendIndexOptionListOpt
+	"RECOMMEND" "INDEX" "RETURN" "RESULT" "FOR" stringLit RecommendIndexOptionListOpt
 	{
 		x := &ast.RecommendIndexStmt{
-			Action:  "run",
+			Action:  ast.RecommendIndexActionReturn,
+			SQL:     $6,
+			Options: $7.([]ast.RecommendIndexOption),
+		}
+
+		$$ = x
+	}
+|	"RECOMMEND" "INDEX" "RUN" "FOR" stringLit RecommendIndexOptionListOpt
+	{
+		x := &ast.RecommendIndexStmt{
+			Action:  ast.RecommendIndexActionRun,
 			SQL:     $5,
 			Options: $6.([]ast.RecommendIndexOption),
 		}
@@ -15267,7 +16223,7 @@ RecommendIndexStmt:
 |	"RECOMMEND" "INDEX" "RUN" RecommendIndexOptionListOpt
 	{
 		x := &ast.RecommendIndexStmt{
-			Action:  "run",
+			Action:  ast.RecommendIndexActionRun,
 			Options: $4.([]ast.RecommendIndexOption),
 		}
 
@@ -15276,7 +16232,7 @@ RecommendIndexStmt:
 |	"RECOMMEND" "INDEX" "SHOW" "OPTION"
 	{
 		x := &ast.RecommendIndexStmt{
-			Action: "show",
+			Action: ast.RecommendIndexActionShow,
 		}
 
 		$$ = x
@@ -15284,7 +16240,7 @@ RecommendIndexStmt:
 |	"RECOMMEND" "INDEX" "APPLY" NUM
 	{
 		x := &ast.RecommendIndexStmt{
-			Action: "apply",
+			Action: ast.RecommendIndexActionApply,
 			ID:     $4.(int64),
 		}
 
@@ -15293,7 +16249,7 @@ RecommendIndexStmt:
 |	"RECOMMEND" "INDEX" "IGNORE" NUM
 	{
 		x := &ast.RecommendIndexStmt{
-			Action: "ignore",
+			Action: ast.RecommendIndexActionIgnore,
 			ID:     $4.(int64),
 		}
 
@@ -15302,7 +16258,7 @@ RecommendIndexStmt:
 |	"RECOMMEND" "INDEX" "SET" RecommendIndexOptionList
 	{
 		x := &ast.RecommendIndexStmt{
-			Action:  "set",
+			Action:  ast.RecommendIndexActionSet,
 			Options: $4.([]ast.RecommendIndexOption),
 		}
 
@@ -15419,7 +16375,25 @@ ExtendedPriv:
 	}
 
 RoleOrPrivElem:
-	PrivElem
+	"CREATE" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "CREATE MASKING POLICY",
+		}
+	}
+|	"ALTER" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "ALTER MASKING POLICY",
+		}
+	}
+|	"DROP" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "DROP MASKING POLICY",
+		}
+	}
+|	PrivElem
 	{
 		$$ = &ast.RoleOrPriv{
 			Node: $1,
@@ -15600,6 +16574,10 @@ PrivType:
 |	"SHOW" "VIEW"
 	{
 		$$ = mysql.ShowViewPriv
+	}
+|	"OPERATE" "VIEW"
+	{
+		$$ = mysql.OperateViewPriv
 	}
 |	"CREATE" "ROLE"
 	{
@@ -16539,7 +17517,7 @@ AlterPolicyStmt:
  *	[table_options]
  ********************************************************************************************/
 CreateSequenceStmt:
-	"CREATE" "SEQUENCE" IfNotExists TableName CreateSequenceOptionListOpt CreateTableOptionListOpt
+	"CREATE" "SEQUENCE" IfNotExists TableName CreateSequenceOptionListOpt CreateSequenceTableOptionListOpt
 	{
 		$$ = &ast.CreateSequenceStmt{
 			IfNotExists: $3.(bool),

@@ -49,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/crossks"
 	"github.com/pingcap/tidb/pkg/domain/globalconfigsync"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/metering"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
@@ -56,6 +57,8 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/extworkload"
+	"github.com/pingcap/tidb/pkg/inference"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer"
 	"github.com/pingcap/tidb/pkg/infoschema/isvalidator"
@@ -69,7 +72,9 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/mvservice"
 	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -158,6 +163,8 @@ type Domain struct {
 	isSyncer        *issyncer.Syncer
 	globalCfgSyncer *globalconfigsync.GlobalConfigSyncer
 	schemaLease     time.Duration
+
+	serverInfoSyncerOptions []serverinfo.SyncerOption
 	// advancedSysSessionPool is a more powerful session pool that returns a wrapped session which can detect
 	// some misuse of the session to avoid potential bugs.
 	// It is recommended to use this pool instead of `sysSessionPool`.
@@ -204,11 +211,10 @@ type Domain struct {
 		expiredTimeStamp types.Time
 	}
 
-	brOwnerMgr            owner.Manager
-	logBackupAdvancer     *daemon.OwnerDaemon
-	historicalStatsWorker *HistoricalStatsWorker
-	ttlJobManager         atomic.Pointer[ttlworker.JobManager]
-	runawayManager        *runaway.Manager
+	brOwnerMgr        owner.Manager
+	logBackupAdvancer *daemon.OwnerDaemon
+	ttlJobManager     atomic.Pointer[ttlworker.JobManager]
+	runawayManager    *runaway.Manager
 	// resourceGroupsController can be changed via `SetResourceGroupsController`
 	// in unit test.
 	resourceGroupsController atomic.Pointer[rmclient.ResourceGroupsController]
@@ -223,16 +229,26 @@ type Domain struct {
 
 	sysProcesses SysProcesses
 
+	mvService struct {
+		*mvservice.MVService
+		ddlNotify chan struct{}
+	}
+
 	stopAutoAnalyze   atomicutil.Bool
 	minJobIDRefresher *systable.MinJobIDRefresher
 
 	instancePlanCache sessionctx.InstancePlanCache // the instance level plan cache
+	embedFn           atomic.Pointer[inference.EmbedFn]
 
 	statsOwner owner.Manager
 
 	// only used for nextgen
 	crossKSSessMgr           *crossks.Manager
 	crossKSSessFactoryGetter func(string, validatorapi.Validator) pools.Factory
+
+	// extWorkloadMgr coordinates background workloads such as TTL with the
+	// external workload controller in Starter deployments.
+	extWorkloadMgr extworkload.Manager
 }
 
 var _ sqlsvrapi.Server = (*Domain)(nil)
@@ -254,13 +270,100 @@ func (do *Domain) InfoSchema() infoschema.InfoSchema {
 
 // GetSnapshotInfoSchema gets a snapshot information schema.
 func (do *Domain) GetSnapshotInfoSchema(snapshotTS uint64) (infoschema.InfoSchema, error) {
+	if snapshotTS == math.MaxUint64 {
+		// Latest reads still need a real timestamp for delayed policy SQL.
+		version, err := do.store.CurrentVersion(kv.GlobalTxnScope)
+		if err != nil {
+			return nil, err
+		}
+		snapshotTS = version.Ver
+	}
 	// if the snapshotTS is new enough, we can get infoschema directly through snapshotTS.
-	if is := do.infoCache.GetBySnapshotTS(snapshotTS); is != nil {
+	if is, valid := do.infoCache.GetBySnapshotTSWithValidity(snapshotTS); is != nil {
+		// The newest cached schema is returned for any later snapshotTS, even
+		// if a newer schema version has been committed but not loaded yet.
+		// Only advance its policy read time when it is known to be valid at
+		// snapshotTS. Otherwise, keep the time it was last verified at, which
+		// reload keeps advancing for the newest schema.
+		if valid {
+			infoschema.UpdateMaskingPolicySnapshotTS(is, snapshotTS)
+		}
 		return is, nil
 	}
 	is, _, _, _, err := do.isSyncer.LoadWithTS(snapshotTS, true)
 	infoschema_metrics.LoadSchemaCounterSnapshot.Inc()
 	return is, err
+}
+
+// GetHistoricalInfoSchema gets the information schema valid at snapshotTS for
+// an explicit historical read, such as one under tidb_snapshot or a stale
+// read. Unlike GetSnapshotInfoSchema, it does not take the newest cached
+// schema for a later snapshotTS unless it is known to be valid at that time:
+// a newer schema version may have been committed but not loaded by this node
+// yet. A schema newer than the cached ones is loaded on its own, without
+// being inserted into the cache, so the read does not publish a version that
+// this node has not applied.
+func (do *Domain) GetHistoricalInfoSchema(snapshotTS uint64) (infoschema.InfoSchema, error) {
+	if is, valid := do.infoCache.GetBySnapshotTSWithValidity(snapshotTS); is != nil {
+		// The newest cached schema is valid at snapshotTS if it was verified at
+		// a later time, or if it is still the schema at the current time.
+		if !valid {
+			valid = snapshotTS <= infoschema.MaskingPolicySnapshotTS(is)
+		}
+		if !valid {
+			var err error
+			if valid, err = do.verifyNewestInfoSchema(is); err != nil {
+				return nil, err
+			}
+		}
+		if valid {
+			infoschema.UpdateMaskingPolicySnapshotTS(is, snapshotTS)
+			return is, nil
+		}
+	}
+
+	snapshot := do.store.GetSnapshot(kv.NewVersion(snapshotTS))
+	snapshot.SetOption(kv.TiKVClientReadTimeout, uint64(3000))
+	m := meta.NewReader(snapshot)
+	neededSchemaVersion, err := m.GetSchemaVersionWithNonEmptyDiff()
+	if err != nil {
+		return nil, err
+	}
+	latest := do.infoCache.GetLatest()
+	if latest == nil || neededSchemaVersion <= latest.SchemaMetaVersion() {
+		// The schema is not newer than what this node has applied.
+		is, _, _, _, err := do.isSyncer.LoadWithTS(snapshotTS, true)
+		infoschema_metrics.LoadSchemaCounterSnapshot.Inc()
+		return is, err
+	}
+	// Build the newer schema on its own data, so neither the cache nor the
+	// data shared by infoschema v2 sees it before this node reloads.
+	is, err := do.isSyncer.LoadHistoricalWithTS(snapshotTS)
+	infoschema_metrics.LoadSchemaCounterSnapshot.Inc()
+	return is, err
+}
+
+// verifyNewestInfoSchema reports whether is, the newest cached schema, is
+// still the schema at the current time. If so, it is valid at any time since
+// it took effect, and its verified time is advanced to the current time, so
+// later historical reads up to that time need no further check. It does not
+// change the cache.
+func (do *Domain) verifyNewestInfoSchema(is infoschema.InfoSchema) (bool, error) {
+	version, err := do.store.CurrentVersion(kv.GlobalTxnScope)
+	if err != nil {
+		return false, err
+	}
+	snapshot := do.store.GetSnapshot(version)
+	snapshot.SetOption(kv.TiKVClientReadTimeout, uint64(3000))
+	schemaVersion, err := meta.NewReader(snapshot).GetSchemaVersionWithNonEmptyDiff()
+	if err != nil {
+		return false, err
+	}
+	if do.infoCache.GetByVersion(schemaVersion) != is {
+		return false, nil
+	}
+	infoschema.UpdateMaskingPolicySnapshotTS(is, version.Ver)
+	return true, nil
 }
 
 // GetSnapshotMeta gets a new snapshot meta at startTS.
@@ -307,7 +410,12 @@ func (do *Domain) GetRuntime() sqlsvrapi.Runtime {
 
 // AcquireKSRuntime implements the sqlsvrapi.Server interface.
 func (do *Domain) AcquireKSRuntime(targetKS string, holderID string) (sqlsvrapi.KSRuntimeHandle, error) {
-	hdl, err := do.crossKSSessMgr.Acquire(targetKS, holderID, do.crossKSSessFactoryGetter)
+	return do.AcquireKSRuntimeWithContext(context.Background(), targetKS, holderID)
+}
+
+// AcquireKSRuntimeWithContext allows cancellation while waiting for a closing runtime.
+func (do *Domain) AcquireKSRuntimeWithContext(ctx context.Context, targetKS, holderID string) (sqlsvrapi.KSRuntimeHandle, error) {
+	hdl, err := do.crossKSSessMgr.AcquireWithContext(ctx, targetKS, holderID, do.crossKSSessFactoryGetter)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -499,6 +607,7 @@ func (do *Domain) Close() {
 	if do.brOwnerMgr != nil {
 		do.brOwnerMgr.Close()
 	}
+	do.closeInferenceProviders()
 
 	do.runawayManager.Stop()
 
@@ -566,6 +675,7 @@ func NewDomainWithEtcdClient(
 	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
 	etcdClient *clientv3.Client,
 	schemaFilter issyncer.Filter,
+	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
 	intest.Assert(schemaLease > 0, "schema lease should be a positive duration")
 	do := &Domain{
@@ -579,10 +689,13 @@ func NewDomainWithEtcdClient(
 		dumpFileGcChecker: &dumpFileGcChecker{gcLease: dumpFileGcLease, paths: []string{replayer.GetPlanReplayerDirName(), GetOptimizerTraceDirName(), GetExtractTaskDirName()}},
 
 		crossKSSessFactoryGetter: crossKSSessFactoryGetter,
+		serverInfoSyncerOptions:  serverInfoSyncerOptions,
 	}
 
 	do.advancedSysSessionPool = syssession.NewAdvancedSessionPool(systemSessionPoolSize, func() (syssession.SessionContext, error) {
-		r, err := factory()
+		// Schema reload can request a statistics session while holding its lock.
+		// Use the Domain-bound factory installed by Init to avoid taking the global Domain map lock.
+		r, err := do.sysExecutorFactory(do)
 		if err != nil {
 			return nil, err
 		}
@@ -679,7 +792,7 @@ func (do *Domain) Init(
 	do.cancelFns.fns = append(do.cancelFns.fns, cancelFunc)
 	do.cancelFns.mu.Unlock()
 
-	ddlNotifierStore := notifier.OpenTableStore("mysql", metadef.NotifierTableName)
+	ddlNotifierStore := notifier.OpenTableStore("mysql", metadef.TiDBDDLNotifierTableName)
 	do.ddlNotifier = notifier.NewDDLNotifier(
 		do.sysSessionPool,
 		ddlNotifierStore,
@@ -687,6 +800,24 @@ func (do *Domain) Init(
 	)
 	// TODO(lance6716): find a more representative place for subscriber
 	failpoint.InjectCall("afterDDLNotifierCreated", do.ddlNotifier)
+	// Register MVS DDL handler before DDLNotifier may start.
+	do.mvService.ddlNotify = make(chan struct{}, 1)
+	do.mvService.MVService = mvservice.RegisterMVService(
+		do.ctx,
+		do.ddlNotifier.RegisterHandler,
+		do.sysSessionPool,
+		func() mvservice.StatsHandle {
+			return do.StatsHandle()
+		},
+		&do.sysProcesses,
+		do.stopAutoAnalyze.Load,
+		func() {
+			select {
+			case do.mvService.ddlNotify <- struct{}{}:
+			default:
+			}
+		},
+	)
 
 	d := do.ddl
 	eBak := do.ddlExecutor
@@ -699,6 +830,7 @@ func (do *Domain) Init(
 		ddl.WithLease(do.schemaLease),
 		ddl.WithSchemaLoader(do.isSyncer),
 		ddl.WithEventPublishStore(ddlNotifierStore),
+		ddl.WithExternalWorkloadManager(do.extWorkloadMgr),
 	)
 
 	failpoint.Inject("MockReplaceDDL", func(val failpoint.Value) {
@@ -720,7 +852,7 @@ func (do *Domain) Init(
 	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard
 	do.info, err = infosync.GlobalInfoSyncerInit(ctx, do.ddl.GetID(), do.ServerID,
 		do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
-		do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache)
+		do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache, do.serverInfoSyncerOptions...)
 	if err != nil {
 		return err
 	}
@@ -761,6 +893,7 @@ func (do *Domain) Init(
 		return err
 	}
 
+	do.isSyncer.SetSchemaLoadContext(do.ctx)
 	do.isSyncer.InitRequiredFields(
 		func() sessmgr.InfoSchemaCoordinator {
 			if do.info == nil {
@@ -821,7 +954,7 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	}, "mdlCheckLoop")
 	do.wg.Run(do.topNSlowQueryLoop, "topNSlowQueryLoop")
 	do.wg.Run(func() {
-		do.info.ServerInfoSyncer().ServerInfoSyncLoop(do.store, do.exit)
+		do.info.ServerInfoSyncer().ServerInfoSyncLoop(do.ctx, do.store, do.exit)
 	}, "infoSyncerKeeper")
 	do.wg.Run(do.globalConfigSyncerKeeper, "globalConfigSyncerKeeper")
 	do.wg.Run(do.runawayManager.RunawayRecordFlushLoop, "runawayRecordFlushLoop")
@@ -853,6 +986,19 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 			return err
 		}
 	}
+	// Only the SYSTEM keyspace domain runs this GC loop: user-keyspace domains
+	// only access the long-lived SYSTEM keyspace runtime, which is never evicted
+	// here.
+	// there are still calls to GetKSInfoCache/GetKSStore without holder ID, but
+	// they are only used in the path of creating session when the runtime is
+	// Acquired with a holder ID, so it's ok. we cannot remove those calls now
+	// as explained in the comments of GetKSStore.
+	if kv.IsSystemKS(do.store) {
+		do.wg.Run(func() {
+			do.crossKSSessMgr.RunSystemKSGCLoop(do.ctx)
+		}, "crossKSSessMgrGCLoop")
+	}
+	do.initInferenceProviders()
 
 	return nil
 }
@@ -889,6 +1035,16 @@ func (do *Domain) GetKSInfoCache(targetKS string) (*infoschema.InfoCache, error)
 	return mgr.InfoCache(), nil
 }
 
+// GetKSGlobalVarAccessor returns the global variable accessor of the sessions
+// of the runtime of the given keyspace.
+func (do *Domain) GetKSGlobalVarAccessor(targetKS string) (variable.GlobalVarAccessor, error) {
+	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return mgr.GlobalVarAccessor(), nil
+}
+
 // GetKSSessPool returns the session pool for the given keyspace.
 func (do *Domain) GetKSSessPool(targetKS string) (util.DestroyableSessionPool, error) {
 	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
@@ -922,6 +1078,17 @@ func (do *Domain) InitInfo4Test() {
 // SetOnClose used to set do.onClose func.
 func (do *Domain) SetOnClose(onClose func()) {
 	do.onClose = onClose
+}
+
+// SetExternalWorkloadManager installs the external workload manager used by
+// background components that coordinate work with an external controller.
+func (do *Domain) SetExternalWorkloadManager(manager extworkload.Manager) {
+	do.extWorkloadMgr = manager
+}
+
+// ExternalWorkloadManager returns the external workload manager for this domain.
+func (do *Domain) ExternalWorkloadManager() extworkload.Manager {
+	return do.extWorkloadMgr
 }
 
 func (do *Domain) initLogBackup(ctx context.Context, pdClient pd.Client) error {
@@ -1249,6 +1416,16 @@ func (do *Domain) SysSessionPool() util.DestroyableSessionPool {
 	return do.sysSessionPool
 }
 
+// AlterTableMode implements sqlsvrapi.Runtime.
+func (do *Domain) AlterTableMode(_ context.Context, target model.AlterTableModeTarget) error {
+	se, err := do.sysSessionPool.Get()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer do.sysSessionPool.Put(se)
+	return ddl.AlterTableMode(do.ddlExecutor, se.(sessionctx.Context), target.TargetMode, target.SchemaID, target.TableID)
+}
+
 // AdvancedSysSessionPool is a more powerful session pool that returns a wrapped session which can detect
 // some misuse of the session to avoid potential bugs.
 // It is recommended to use this pool instead of `sysSessionPool`.
@@ -1446,7 +1623,7 @@ func (do *Domain) LoadSysVarCacheLoop(ctx sessionctx.Context) error {
 	var watchCh clientv3.WatchChan
 	duration := 30 * time.Second
 	if do.etcdClient != nil {
-		watchCh = do.etcdClient.Watch(context.Background(), sysVarCacheKey)
+		watchCh = do.etcdClient.Watch(context.Background(), ddlutil.SysVarCacheKey)
 	}
 
 	do.wg.Run(func() {
@@ -1479,7 +1656,7 @@ func (do *Domain) LoadSysVarCacheLoop(ctx sessionctx.Context) error {
 
 			if !ok {
 				logutil.BgLogger().Warn("LoadSysVarCacheLoop loop watch channel closed")
-				watchCh = do.etcdClient.Watch(context.Background(), sysVarCacheKey)
+				watchCh = do.etcdClient.Watch(context.Background(), ddlutil.SysVarCacheKey)
 				count++
 				if count > 10 {
 					time.Sleep(time.Duration(count) * time.Second)
@@ -1571,8 +1748,7 @@ func (do *Domain) BindingHandle() bindinfo.BindingHandle {
 // InitBindingHandle create a goroutine loads BindInfo in a loop, it should
 // be called only once in BootstrapSession.
 func (do *Domain) InitBindingHandle() error {
-	do.bindHandle.Store(bindinfo.NewBindingHandle(do.sysSessionPool))
-	err := do.BindingHandle().LoadFromStorageToCache(true, false)
+	err := do.LoadBindingHandle()
 	if err != nil || bindinfo.Lease == 0 {
 		return err
 	}
@@ -1584,6 +1760,42 @@ func (do *Domain) InitBindingHandle() error {
 		return err
 	}
 	do.globalBindHandleWorkerLoop(owner)
+	return nil
+}
+
+// LoadBindingHandle loads existing bindings without starting binding maintenance.
+func (do *Domain) LoadBindingHandle() error {
+	do.bindHandle.Store(bindinfo.NewBindingHandle(do.sysSessionPool))
+	return do.BindingHandle().LoadFromStorageToCache(true, false)
+}
+
+// LoadBindingLoop loads bindings and periodically refreshes the cache. It only
+// starts the LoadFromStorageToCache path; unlike InitBindingHandle, it does not
+// start binding ownership, GC, or usage persistence.
+func (do *Domain) LoadBindingLoop() error {
+	if err := do.LoadBindingHandle(); err != nil {
+		return err
+	}
+	if bindinfo.Lease == 0 {
+		return nil
+	}
+
+	do.wg.Run(func() {
+		defer util.Recover(metrics.LabelDomain, "loadBindingLoop", nil, false)
+		ticker := time.NewTicker(bindinfo.Lease)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-do.exit:
+				do.BindingHandle().Close()
+				return
+			case <-ticker.C:
+				if err := do.BindingHandle().LoadFromStorageToCache(false, false); err != nil {
+					logutil.BgLogger().Warn("update bindinfo failed", zap.Error(err))
+				}
+			}
+		}
+	}, "loadBindingLoop")
 	return nil
 }
 
@@ -1612,7 +1824,7 @@ func (do *Domain) globalBindHandleWorkerLoop(owner owner.Manager) {
 				bindHandle := do.BindingHandle()
 				err := bindHandle.LoadFromStorageToCache(false, false)
 				if err != nil {
-					logutil.BgLogger().Error("update bindinfo failed", zap.Error(err))
+					logutil.BgLogger().Warn("update bindinfo failed", zap.Error(err))
 				}
 			case <-gcBindTicker.C:
 				if !owner.IsOwner() {
@@ -1683,7 +1895,7 @@ func (do *Domain) TelemetryLoop(ctx sessionctx.Context) {
 
 // SetupPlanReplayerHandle setup plan replayer handle
 func (do *Domain) SetupPlanReplayerHandle(collectorSctx sessionctx.Context, workersSctxs []sessionctx.Context) {
-	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnStats)
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnStatsForegroundPriority)
 	do.planReplayerHandle = &planReplayerHandle{}
 	do.planReplayerHandle.planReplayerTaskCollectorHandle = &planReplayerTaskCollectorHandle{
 		ctx:  ctx,
@@ -1734,14 +1946,6 @@ func (do *Domain) GetRUVersion() rmclient.RUVersion {
 	return rmclient.DefaultRUVersion
 }
 
-// SetupHistoricalStatsWorker setups worker
-func (do *Domain) SetupHistoricalStatsWorker(ctx sessionctx.Context) {
-	do.historicalStatsWorker = &HistoricalStatsWorker{
-		tblCH: make(chan int64, 16),
-		sctx:  ctx,
-	}
-}
-
 // SetupDumpFileGCChecker setup sctx
 func (do *Domain) SetupDumpFileGCChecker(ctx sessionctx.Context) {
 	do.dumpFileGcChecker.setupSctx(ctx)
@@ -1757,17 +1961,11 @@ var planReplayerHandleLease atomic.Uint64
 
 func init() {
 	planReplayerHandleLease.Store(uint64(10 * time.Second))
-	enableDumpHistoricalStats.Store(true)
 }
 
 // DisablePlanReplayerBackgroundJob4Test disable plan replayer handle for test
 func DisablePlanReplayerBackgroundJob4Test() {
 	planReplayerHandleLease.Store(0)
-}
-
-// DisableDumpHistoricalStats4Test disable historical dump worker for test
-func DisableDumpHistoricalStats4Test() {
-	enableDumpHistoricalStats.Store(false)
 }
 
 // StartPlanReplayerHandle start plan replayer handle job
@@ -1844,48 +2042,10 @@ func (do *Domain) DumpFileGcCheckerLoop() {
 			case <-do.exit:
 				return
 			case <-gcTicker.C:
-				do.dumpFileGcChecker.GCDumpFiles(do.ctx, time.Hour, time.Hour*24*7)
+				do.dumpFileGcChecker.GCDumpFiles(do.ctx, vardef.GetPlanReplayerFileRetentionTime(), time.Hour*24*7)
 			}
 		}
 	}, "dumpFileGcChecker")
-}
-
-// GetHistoricalStatsWorker gets historical workers
-func (do *Domain) GetHistoricalStatsWorker() *HistoricalStatsWorker {
-	return do.historicalStatsWorker
-}
-
-// EnableDumpHistoricalStats used to control whether enable dump stats for unit test
-var enableDumpHistoricalStats atomic.Bool
-
-// StartHistoricalStatsWorker start historical workers running
-func (do *Domain) StartHistoricalStatsWorker() {
-	if !enableDumpHistoricalStats.Load() {
-		return
-	}
-	do.wg.Run(func() {
-		logutil.BgLogger().Info("HistoricalStatsWorker started")
-		defer func() {
-			logutil.BgLogger().Info("HistoricalStatsWorker exited.")
-		}()
-		defer util.Recover(metrics.LabelDomain, "HistoricalStatsWorkerLoop", nil, false)
-
-		for {
-			select {
-			case <-do.exit:
-				close(do.historicalStatsWorker.tblCH)
-				return
-			case tblID, ok := <-do.historicalStatsWorker.tblCH:
-				if !ok {
-					return
-				}
-				err := do.historicalStatsWorker.DumpHistoricalStats(tblID, do.StatsHandle())
-				if err != nil {
-					logutil.BgLogger().Warn("dump historical stats failed", zap.Error(err), zap.Int64("tableID", tblID))
-				}
-			}
-		}
-	}, "HistoricalStatsWorker")
 }
 
 // StatsHandle returns the statistic handle.
@@ -1956,7 +2116,7 @@ func (do *Domain) UpdateTableStatsLoop() error {
 	do.ddl.RegisterStatsHandle(statsHandle)
 	// Negative stats lease indicates that it is in test or in br binary mode, it does not need update.
 	if do.statsLease >= 0 {
-		do.wg.Run(do.loadStatsWorker, "loadStatsWorker")
+		do.startStatsLoading()
 	}
 	variable.EnableStatsOwner = do.enableStatsOwner
 	variable.DisableStatsOwner = do.disableStatsOwner
@@ -2030,7 +2190,7 @@ func (do *Domain) StartLoadStatsSubWorkers(concurrency int) {
 	statsHandle := do.StatsHandle()
 	for range concurrency {
 		do.wg.Add(1)
-		go statsHandle.SubLoadWorker(do.exit, do.wg)
+		go statsHandle.SyncLoad().SubLoadWorker(do.exit, do.wg)
 	}
 	logutil.BgLogger().Info("start load stats sub workers", zap.Int("workerCount", concurrency))
 }
@@ -2068,7 +2228,7 @@ func (do *Domain) initStats(ctx context.Context) {
 	liteInitStats := config.GetGlobalConfig().Performance.LiteInitStats
 	var err error
 	if liteInitStats {
-		err = statsHandle.InitStatsLite(ctx)
+		err = statsHandle.InitStatsLite(ctx, do.InfoSchema())
 	} else {
 		err = statsHandle.InitStats(ctx, do.InfoSchema())
 	}
@@ -2077,6 +2237,26 @@ func (do *Domain) initStats(ctx context.Context) {
 	} else {
 		statslogutil.StatsLogger().Info("Init stats succeed", zap.Bool("isLiteInitStats", liteInitStats), zap.Duration("duration", time.Since(t)))
 	}
+}
+
+func (do *Domain) startStatsLoading() {
+	value, err := failpoint.Eval("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh")
+	skipPeriodicRefresh, _ := value.(bool)
+	skipPeriodicRefresh = err == nil && skipPeriodicRefresh
+	if do.statsLease >= 0 && !skipPeriodicRefresh {
+		do.wg.Run(do.loadStatsWorker, "loadStatsWorker")
+		return
+	}
+
+	do.wg.Run(func() {
+		// Initial stats loading is still required as part of normal server startup
+		// (normally handled by loadStatsWorker before its refresh loop), and it
+		// closes InitStatsDone so force-init-stats can open the SQL listener.
+		do.initStats(do.ctx)
+		if skipPeriodicRefresh {
+			statslogutil.StatsLogger().Info("periodic stats refresh disabled for SQL integration tests")
+		}
+	}, "initStats")
 }
 
 func (do *Domain) loadStatsWorker() {
@@ -2102,7 +2282,7 @@ func (do *Domain) loadStatsWorker() {
 	for {
 		select {
 		case <-loadTicker.C:
-			err = statsHandle.Update(ctx, do.InfoSchema())
+			err = statsHandle.Cache().Update(ctx, do.InfoSchema())
 			if err != nil {
 				logutil.BgLogger().Warn("update stats info failed", zap.Error(err))
 			}
@@ -2133,7 +2313,7 @@ func (do *Domain) asyncLoadHistogram() {
 	for {
 		select {
 		case <-cleanupTicker.C:
-			err = statsHandle.LoadNeededHistograms(do.InfoSchema())
+			err = statsHandle.Storage().LoadNeededHistograms(do.InfoSchema())
 			if err != nil {
 				statslogutil.StatsErrVerboseSampleLogger().Warn("Load histograms failed", zap.Error(err))
 			}
@@ -2155,7 +2335,7 @@ func (do *Domain) indexUsageWorker() {
 		case <-do.exit:
 			return
 		case <-gcStatsTicker.C:
-			if err := handle.GCIndexUsage(); err != nil {
+			if err := handle.Usage().GCIndexUsage(); err != nil {
 				statslogutil.StatsLogger().Error("gc index usage failed", zap.Error(err))
 			}
 		}
@@ -2230,21 +2410,34 @@ func (do *Domain) gcStatsWorker() {
 			do.gcStatsWorkerExitPreprocessing()
 			return
 		case <-gcStatsTicker.C:
-			if !do.statsOwner.IsOwner() {
-				continue
-			}
-			err := statsHandle.GCStats(do.InfoSchema(), do.GetSchemaLease())
-			if err != nil {
-				logutil.BgLogger().Warn("GC stats failed", zap.Error(err))
-			}
-			do.CheckAutoAnalyzeWindows()
+			callWithRecover("gcStatsWorker", func() {
+				if !do.statsOwner.IsOwner() {
+					return
+				}
+				err := statsHandle.GC().GCStats(do.InfoSchema(), do.GetSchemaLease())
+				if err != nil {
+					logutil.BgLogger().Warn("GC stats failed", zap.Error(err))
+				}
+				do.CheckAutoAnalyzeWindows()
+			})
 		case <-readMemTicker.C:
-			memory.ForceReadMemStats()
-			do.StatsHandle().StatsCache.TriggerEvict()
+			callWithRecover("gcStatsWorker", func() {
+				memory.ForceReadMemStats()
+				do.StatsHandle().Cache().TriggerEvict()
+			})
 		case <-updateStatsHealthyTicker.C:
-			statsHandle.UpdateStatsHealthyMetrics()
+			callWithRecover("gcStatsWorker", func() {
+				statsHandle.Cache().UpdateStatsHealthyMetrics()
+			})
 		}
 	}
+}
+
+// callWithRecover calls fn and recovers a panic in it. gcStatsWorker uses it for each
+// tick, because the worker does not restart after it exits.
+func callWithRecover(funcInfo string, fn func()) {
+	defer util.Recover(metrics.LabelDomain, funcInfo, nil, false)
+	fn()
 }
 
 func (do *Domain) dumpColStatsUsageWorker() {
@@ -2265,7 +2458,7 @@ func (do *Domain) dumpColStatsUsageWorker() {
 		case <-do.exit:
 			return
 		case <-dumpColStatsUsageTicker.C:
-			err := statsHandle.DumpColStatsUsageToKV()
+			err := statsHandle.Usage().DumpColStatsUsageToKV()
 			if err != nil {
 				logutil.BgLogger().Warn("dump column stats usage failed", zap.Error(err))
 			}
@@ -2292,7 +2485,7 @@ func (do *Domain) deltaUpdateTickerWorker() {
 			do.deltaUpdateTickerWorkerExitPreprocessing(statsHandle)
 			return
 		case <-deltaUpdateTicker.C:
-			err := statsHandle.DumpStatsDeltaToKV(false)
+			err := statsHandle.Usage().DumpStatsDeltaToKV(false)
 			if err != nil {
 				logutil.BgLogger().Warn("dump stats delta failed", zap.Error(err))
 			}
@@ -2328,13 +2521,13 @@ func (do *Domain) autoAnalyzeWorker() {
 			// at the same time.
 			// This causes the auto analyze task to be triggered all the time and block the shutdown of tidb.
 			if vardef.RunAutoAnalyze.Load() && !do.stopAutoAnalyze.Load() && do.statsOwner.IsOwner() {
-				statsHandle.HandleAutoAnalyze()
+				statsHandle.AutoAnalyze().HandleAutoAnalyze()
 			} else if !vardef.RunAutoAnalyze.Load() || !do.statsOwner.IsOwner() {
 				// Once the auto analyze is disabled or this instance is not the owner,
 				// we close the priority queue to release resources.
 				// This would guarantee that when auto analyze is re-enabled or this instance becomes the owner again,
 				// the priority queue would be re-initialized.
-				statsHandle.ClosePriorityQueue()
+				statsHandle.AutoAnalyze().ClosePriorityQueue()
 			}
 		case <-do.exit:
 			return
@@ -2379,7 +2572,7 @@ func (do *Domain) analyzeJobsCleanupWorker() {
 			// Only the owner should perform this operation.
 			if do.statsOwner.IsOwner() {
 				updateTime := time.Now().AddDate(0, 0, -daysToKeep)
-				err := statsHandle.DeleteAnalyzeJobs(updateTime)
+				err := statsHandle.AutoAnalyze().DeleteAnalyzeJobs(updateTime)
 				if err != nil {
 					logutil.BgLogger().Warn("gc analyze history failed", zap.Error(err))
 				}
@@ -2396,13 +2589,13 @@ func (do *Domain) analyzeJobsCleanupWorker() {
 				}
 			}
 
-			err := statsHandle.CleanupCorruptedAnalyzeJobsOnCurrentInstance(analyzeProcessIDs)
+			err := statsHandle.AutoAnalyze().CleanupCorruptedAnalyzeJobsOnCurrentInstance(analyzeProcessIDs)
 			if err != nil {
 				logutil.BgLogger().Warn("cleanup analyze jobs on current instance failed", zap.Error(err))
 			}
 
 			if do.statsOwner.IsOwner() {
-				err = statsHandle.CleanupCorruptedAnalyzeJobsOnDeadInstances()
+				err = statsHandle.AutoAnalyze().CleanupCorruptedAnalyzeJobsOnDeadInstances()
 				if err != nil {
 					logutil.BgLogger().Warn("cleanup analyze jobs on dead instances failed", zap.Error(err))
 				}
@@ -2436,7 +2629,6 @@ func (do *Domain) ServerMemoryLimitHandle() *servermemorylimit.Handle {
 
 const (
 	privilegeKey          = "/tidb/privilege"
-	sysVarCacheKey        = "/tidb/sysvars"
 	tiflashComputeNodeKey = "/tiflash/new_tiflash_compute_nodes"
 )
 
@@ -2494,7 +2686,7 @@ func (do *Domain) notifyUpdatePrivilege(event PrivilegeEvent) error {
 // synchronously so that the effect is immediate.
 func (do *Domain) NotifyUpdateSysVarCache(updateLocal bool) {
 	if do.etcdClient != nil {
-		err := ddlutil.PutKVToEtcd(context.Background(), do.etcdClient, etcd.KeyOpDefaultRetryCnt, sysVarCacheKey, "")
+		err := ddlutil.PutKVToEtcd(context.Background(), do.etcdClient, etcd.KeyOpDefaultRetryCnt, ddlutil.SysVarCacheKey, "")
 		if err != nil {
 			logutil.BgLogger().Warn("notify update sysvar cache failed", zap.Error(err))
 		}
@@ -2850,11 +3042,50 @@ func (do *Domain) serverIDKeeper() {
 	}
 }
 
-// StartTTLJobManager creates and starts the ttl job manager
+// StartTTLJobManager creates and starts the ttl job manager when this domain
+// should run it; otherwise it returns without storing a manager instance.
 func (do *Domain) StartTTLJobManager() {
-	ttlJobManager := ttlworker.NewJobManager(do.ddl.GetID(), do.advancedSysSessionPool, do.store, do.etcdClient, do.ddl.OwnerManager().IsOwner)
+	failpoint.Inject("skipStartTTLJobManager", func() {
+		failpoint.Return()
+	})
+	role, configured := do.ttlExternalWorkloadRole()
+	if !do.shouldStartTTLJobManager() {
+		fields := make([]zap.Field, 0, 1)
+		if configured {
+			fields = append(fields, zap.String("role", string(role)))
+		}
+		logutil.BgLogger().Info("don't run ttl job manager", fields...)
+		return
+	}
+	ttlJobManager := ttlworker.NewJobManager(do.ddl.GetID(), do.advancedSysSessionPool, do.store, do.etcdClient, do.ddl.OwnerManager().IsOwner, ttlworker.WithExternalWorkloadManager(do.extWorkloadMgr))
 	do.ttlJobManager.Store(ttlJobManager)
 	ttlJobManager.Start()
+}
+
+func (do *Domain) ttlExternalWorkloadRole() (config.ExternalWorkloadRole, bool) {
+	if do.extWorkloadMgr != nil {
+		return do.extWorkloadMgr.Role(), true
+	}
+	cfg := config.GetGlobalConfig().ExternalWorkload
+	if !cfg.Enable {
+		return "", false
+	}
+	if cfg.Role == "" {
+		return config.RoleMaster, true
+	}
+	return cfg.Role, true
+}
+
+func (do *Domain) shouldStartTTLJobManager() bool {
+	// Once external workload is configured, TTL jobs must run only on the
+	// dedicated TTL task worker with a live controller manager. Falling back to
+	// local TTL scheduling when controller coordination is unavailable can cause
+	// split-brain ownership with externally assigned TTL tasks.
+	role, configured := do.ttlExternalWorkloadRole()
+	if !configured {
+		return true
+	}
+	return do.extWorkloadMgr != nil && role == config.RoleTTLTaskWorker
 }
 
 // TTLJobManager returns the ttl job manager on this domain
@@ -3045,3 +3276,83 @@ func (s *SysProcesses) KillSysProcess(id uint64) {
 		proc.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 	}
 }
+
+// StartMVService starts background MV maintenance and cross-server DDL notifications.
+func (do *Domain) StartMVService() error {
+	if do.GetMVService() == nil {
+		return errors.New("failed to register MV service")
+	}
+	runMVServiceLoopWithRecover := func(loopName string, loop func()) {
+		do.wg.RunWithRecover(loop, func(r any) {
+			if r == nil {
+				return
+			}
+			logutil.BgLogger().Error("panic in MVService domain loop",
+				zap.String("loop", loopName),
+				zap.Any("panic", r),
+				zap.Stack("stack"),
+			)
+			metrics.PanicCounter.WithLabelValues(metrics.LabelDomain).Inc()
+			metrics.MVServicePanicGauge.Inc()
+		}, loopName)
+	}
+	runMVServiceLoopWithRecover("mvService", do.mvService.Run)
+	runMVServiceLoopWithRecover("mvServiceNotify", do.notifyMVSMetadataChange)
+	runMVServiceLoopWithRecover("watchMVSMetaChange", do.watchMVSMetaChange)
+	return nil
+}
+
+// GetMVService returns the materialized view maintenance service.
+func (do *Domain) GetMVService() *mvservice.MVService {
+	return do.mvService.MVService
+}
+
+// watchMVSMetaChange reloads service metadata after DDL notifications from any server.
+func (do *Domain) watchMVSMetaChange() {
+	if do.etcdClient == nil {
+		return
+	}
+
+	watchCh := do.etcdClient.Watch(do.ctx, mvsDDLNotifyKey)
+	count := 0
+	for {
+		ok := true
+		select {
+		case <-do.exit:
+			return
+		case _, ok = <-watchCh:
+		}
+		if !ok {
+			logutil.BgLogger().Warn("watch MVS metadata change loop watch channel closed")
+			watchCh = do.etcdClient.Watch(do.ctx, mvsDDLNotifyKey)
+			count++
+			if count > 10 {
+				time.Sleep(time.Duration(count) * time.Second)
+			}
+			continue
+		}
+		count = 0
+		do.mvService.NotifyDDLChange()
+	}
+}
+
+// notifyMVSMetadataChange broadcasts local MV DDL notifications to other servers.
+func (do *Domain) notifyMVSMetadataChange() {
+	if do.etcdClient == nil {
+		return
+	}
+	client := do.etcdClient.KV
+	for {
+		select {
+		case <-do.exit:
+			return
+		case <-do.mvService.ddlNotify:
+			_, err := client.Put(do.ctx, mvsDDLNotifyKey, "")
+			if err != nil && !errors.ErrorEqual(err, context.Canceled) {
+				logutil.BgLogger().Warn("notify mvservice metadata change failed", zap.Error(err))
+			}
+		}
+	}
+}
+
+const mvsDDLNotifyKey = "/tidb/mvservice/ddl"

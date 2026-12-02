@@ -57,7 +57,7 @@ func (p LogicalProjection) Init(ctx base.PlanContext, qbOffset int) *LogicalProj
 // ExplainInfo implements Plan interface.
 func (p *LogicalProjection) ExplainInfo() string {
 	eCtx := p.SCtx().GetExprCtx().GetEvalCtx()
-	enableRedactLog := p.SCtx().GetSessionVars().EnableRedactLog
+	enableRedactLog := p.SCtx().GetSessionVars().PlanRedactLog()
 	return expression.ExplainExpressionList(eCtx, p.Exprs, p.Schema(), enableRedactLog)
 }
 
@@ -479,16 +479,6 @@ func (p *LogicalProjection) ExtractFD() *fd.FDSet {
 }
 
 // GetBaseLogicalPlan inherits BaseLogicalPlan.<23rd> implementation.
-
-// ConvertOuterToInnerJoin implements base.LogicalPlan.<24th> interface.
-func (p *LogicalProjection) ConvertOuterToInnerJoin(predicates []expression.Expression) base.LogicalPlan {
-	proj := p.Self().(*LogicalProjection)
-	canBePushed, _ := breakDownPredicates(proj, predicates)
-	child := proj.Children()[0]
-	child = child.ConvertOuterToInnerJoin(canBePushed)
-	proj.SetChildren(child)
-	return proj
-}
 
 // *************************** end implementation of logicalPlan interface ***************************
 

@@ -17,8 +17,10 @@ package sessionexpr
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/expression/expropt"
@@ -33,7 +35,9 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/mathutil"
@@ -71,6 +75,11 @@ func (ctx *ExprContext) GetCharsetInfo() (string, string) {
 // GetDefaultCollationForUTF8MB4 returns the default collation of UTF8MB4.
 func (ctx *ExprContext) GetDefaultCollationForUTF8MB4() string {
 	return ctx.sctx.GetSessionVars().DefaultCollationForUTF8MB4
+}
+
+// NewCollationEnabled returns whether expression building should use new collation semantics.
+func (ctx *ExprContext) NewCollationEnabled() bool {
+	return collate.NewCollationEnabled()
 }
 
 // GetBlockEncryptionMode returns the variable block_encryption_mode
@@ -135,6 +144,11 @@ func (ctx *ExprContext) GetGroupConcatMaxLen() uint64 {
 	return ctx.sctx.GetSessionVars().GroupConcatMaxLen
 }
 
+// SetGroupConcatMaxLenForTest sets the `GroupConcatMaxLen` only for test
+func (ctx *ExprContext) SetGroupConcatMaxLenForTest(val uint64) {
+	ctx.sctx.GetSessionVars().GroupConcatMaxLen = val
+}
+
 // ConnectionID indicates the connection ID of the current session.
 // If the context is not in a session, it should return 0.
 func (ctx *ExprContext) ConnectionID() uint64 {
@@ -165,6 +179,7 @@ func NewEvalContext(sctx sessionctx.Context) *EvalContext {
 	// set all optional properties
 	ctx.setOptionalProp(currentUserProp(sctx))
 	ctx.setOptionalProp(expropt.NewSessionVarsProvider(sctx))
+	ctx.setOptionalProp(expropt.NewSessionContextPropProvider(sctx))
 	ctx.setOptionalProp(infoSchemaProp(sctx))
 	ctx.setOptionalProp(expropt.KVStorePropProvider(sctx.GetStore))
 	ctx.setOptionalProp(sqlExecutorProp(sctx))
@@ -221,12 +236,12 @@ func (ctx *EvalContext) Location() *time.Location {
 
 // AppendWarning append warnings to the context.
 func (ctx *EvalContext) AppendWarning(err error) {
-	ctx.sctx.GetSessionVars().StmtCtx.AppendWarning(err)
+	ctx.sctx.GetSessionVars().StmtCtx.EvalWarnAppender().AppendWarning(err)
 }
 
 // AppendNote appends notes to the context.
 func (ctx *EvalContext) AppendNote(err error) {
-	ctx.sctx.GetSessionVars().StmtCtx.AppendNote(err)
+	ctx.sctx.GetSessionVars().StmtCtx.EvalWarnAppender().AppendNote(err)
 }
 
 // WarningCount gets warning count.
@@ -261,7 +276,7 @@ func (ctx *EvalContext) GetMaxAllowedPacket() uint64 {
 
 // GetTiDBRedactLog returns the value of the 'tidb_redact_log' system variable.
 func (ctx *EvalContext) GetTiDBRedactLog() string {
-	return ctx.sctx.GetSessionVars().EnableRedactLog
+	return ctx.sctx.GetSessionVars().PlanRedactLog()
 }
 
 // GetDefaultWeekFormatMode returns the value of the 'default_week_format' system variable.
@@ -378,10 +393,11 @@ func sqlExecutorProp(sctx sessionctx.Context) expropt.SQLExecutorPropProvider {
 }
 
 type sequenceOperator struct {
-	sctx sessionctx.Context
-	db   string
-	name string
-	tbl  util.SequenceTable
+	sctx  sessionctx.Context
+	db    string
+	name  string
+	tbl   util.SequenceTable
+	txnMu *sync.Mutex
 }
 
 func (s *sequenceOperator) GetSequenceID() int64 {
@@ -389,20 +405,47 @@ func (s *sequenceOperator) GetSequenceID() int64 {
 }
 
 func (s *sequenceOperator) GetSequenceNextVal() (int64, error) {
+	if err := s.checkReadOnly(); err != nil {
+		return 0, err
+	}
 	return s.tbl.GetSequenceNextVal(s.sctx, s.db, s.name)
 }
 
 func (s *sequenceOperator) SetSequenceVal(newVal int64) (int64, bool, error) {
+	if err := s.checkReadOnly(); err != nil {
+		return 0, false, err
+	}
 	return s.tbl.SetSequenceVal(s.sctx, newVal, s.db, s.name)
 }
 
+func (s *sequenceOperator) checkReadOnly() error {
+	// Sequence allocation uses an independent metadata transaction. Publish its
+	// access and activate the session transaction so read-only draining can wait
+	// for it, then recheck the flag in case publication preceded activation.
+	// Parallel projections share this provider; session transaction activation
+	// itself must remain serial even when no KV reader has activated it yet.
+	s.txnMu.Lock()
+	defer s.txnMu.Unlock()
+	s.sctx.GetSessionVars().GetRelatedTableForReadOnly().Store(s.GetSequenceID(), ast.NewCIStr(s.db))
+	if _, err := s.sctx.Txn(true); err != nil {
+		return err
+	}
+	is := s.sctx.GetLatestISWithoutSessExt()
+	if db, ok := is.SchemaByName(ast.NewCIStr(s.db)); ok && db.ReadOnly && !privilege.CanWriteReadOnlySchema(s.sctx, db.Name.L) {
+		return dbterror.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O)
+	}
+	failpoint.InjectCall("afterSequenceReadOnlyCheck")
+	return nil
+}
+
 func sequenceOperatorProp(sctx sessionctx.Context) expropt.SequenceOperatorProvider {
+	var txnMu sync.Mutex
 	return func(db, name string) (expropt.SequenceOperator, error) {
 		sequence, err := util.GetSequenceByName(sctx.GetInfoSchema(), ast.NewCIStr(db), ast.NewCIStr(name))
 		if err != nil {
 			return nil, err
 		}
-		return &sequenceOperator{sctx, db, name, sequence}, nil
+		return &sequenceOperator{sctx: sctx, db: db, name: name, tbl: sequence, txnMu: &txnMu}, nil
 	}
 }
 

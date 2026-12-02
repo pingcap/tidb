@@ -283,8 +283,9 @@ func (c *LoadKeyspaceController) Handler(svr *server.Server) (string, *http.Serv
 		select {
 		case <-r.Context().Done(): // client closed connection.
 			go func() {
-				c.EndStandby(errors.New("client closed connection"))
-				tidbExit(syscall.SIGTERM)
+				if c.endStandby(errors.New("client closed connection")) {
+					tidbExit(syscall.SIGTERM)
+				}
 			}()
 		case <-timeout: // reach hardlimit timeout from config.
 			logutil.BgLogger().Warn("timeout waiting for activation")
@@ -294,8 +295,9 @@ func (c *LoadKeyspaceController) Handler(svr *server.Server) (string, *http.Serv
 				logutil.BgLogger().Error("failed to write response", zap.Error(err))
 			}
 			go func() {
-				c.EndStandby(errors.New("timeout waiting for activation"))
-				tidbExit(syscall.SIGTERM)
+				if c.endStandby(errors.New("timeout waiting for activation")) {
+					tidbExit(syscall.SIGTERM)
+				}
 			}()
 		case <-c.serverStartCh:
 			if c.startServerErr != nil {
@@ -331,10 +333,6 @@ func (c *LoadKeyspaceController) Handler(svr *server.Server) (string, *http.Serv
 				if options.skipAutoIDOwner && svr.IsAutoIDOwner() {
 					logutil.BgLogger().Info("auto id service is owner, skip exit")
 					w.WriteHeader(http.StatusNotModified)
-					_, err := w.Write([]byte("auto id service is owner"))
-					if err != nil {
-						logutil.BgLogger().Warn("failed to write response", zap.Error(err))
-					}
 					return
 				}
 				if !options.graceful {
@@ -558,9 +556,25 @@ func (c *LoadKeyspaceController) WaitForActivate() {
 	})
 }
 
+// PrepareForActivation binds the server listener and only then ends standby, so the
+// activation API reports success after the server is ready to accept connections.
+func (c *LoadKeyspaceController) PrepareForActivation(svr server.StandbyReadyServer) error {
+	err := svr.InitTiDBListener()
+	c.EndStandby(err)
+	return err
+}
+
 // EndStandby is used to notify the temp http server that the tidb server is ready or failed to init.
 func (c *LoadKeyspaceController) EndStandby(err error) {
+	c.endStandby(err)
+}
+
+// endStandby reports whether this call completed activation. Only the winning
+// cancellation or timeout may terminate the server; later retries must not.
+func (c *LoadKeyspaceController) endStandby(err error) bool {
+	completed := false
 	c.endOnce.Do(func() {
+		completed = true
 		c.startServerErr = err
 		close(c.serverStartCh)
 		if httpServer != nil {
@@ -572,6 +586,7 @@ func (c *LoadKeyspaceController) EndStandby(err error) {
 			}
 		}
 	})
+	return completed
 }
 
 // OnServerShutdown is called when the server is going to shut down.

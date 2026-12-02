@@ -20,12 +20,14 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
 
@@ -143,10 +145,42 @@ func findDependedColumnNames(schemaName ast.CIStr, tableName ast.CIStr, colDef *
 	return
 }
 
+// checkGeneratedColumnExprs builds new generated expressions against the table's
+// column types before DDL persists them. For non-partitioned tables, TableFromMeta
+// only resolves generated ASTs, so invalid argument types can otherwise persist.
+func checkGeneratedColumnExprs(ctx expression.BuildContext, schemaName ast.CIStr, tblInfo *model.TableInfo, exprs ...ast.ExprNode) error {
+	if len(exprs) == 0 {
+		return nil
+	}
+	if expression.BuildSimpleExpr == nil {
+		// Standalone metadata parsers may not initialize the planner.
+		return nil
+	}
+	if schemaName.L == "" {
+		schemaName = ast.NewCIStr(ctx.GetEvalCtx().CurrentDB())
+	}
+	// Use a flat schema so an older invalid virtual expression does not block
+	// ALTER TABLE from replacing it with a valid definition.
+	exprCols, names := expression.ColumnInfos2ColumnsNoExpr(ctx, schemaName, tblInfo.Name, tblInfo.Cols())
+	options := []expression.BuildOption{
+		expression.WithInputSchemaAndNames(expression.NewSchema(exprCols...), names, tblInfo),
+		expression.WithAllowCastArray(true),
+	}
+	// Constant and implicit-cast folding can produce speculative warnings.
+	// Record them separately without changing the statement's error policies.
+	ctx = exprctx.CtxWithWarnHandler(ctx, contextutil.NewStaticWarnHandler(0))
+	for _, expr := range exprs {
+		if _, err := expression.BuildSimpleExpr(ctx, expr, options...); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
+}
+
 // FindColumnNamesInExpr returns a slice of ast.ColumnName which is referred in expr.
 func FindColumnNamesInExpr(expr ast.ExprNode) []*ast.ColumnName {
 	var c generatedColumnChecker
-	expr.Accept(&c)
+	ast.Walk(expr, &c)
 	return c.cols
 }
 
@@ -181,15 +215,15 @@ type generatedColumnChecker struct {
 	cols []*ast.ColumnName
 }
 
-func (*generatedColumnChecker) Enter(inNode ast.Node) (outNode ast.Node, skipChildren bool) {
-	return inNode, false
+func (*generatedColumnChecker) Enter(ast.Node) (skipChildren bool) {
+	return false
 }
 
-func (c *generatedColumnChecker) Leave(inNode ast.Node) (node ast.Node, ok bool) {
+func (c *generatedColumnChecker) Leave(inNode ast.Node) (proceed bool) {
 	if x, ok := inNode.(*ast.ColumnName); ok {
 		c.cols = append(c.cols, x)
 	}
-	return inNode, true
+	return true
 }
 
 // checkModifyGeneratedColumn checks the modification between
@@ -257,6 +291,9 @@ func checkModifyGeneratedColumn(sctx sessionctx.Context, schemaName ast.CIStr, t
 		if err := checkIllegalFn4Generated(newCol.Name.L, typeColumn, newCol.GeneratedExpr.Internal()); err != nil {
 			return errors.Trace(err)
 		}
+		if err := checkEmbedTextGeneratedColumn(newCol.Name.L, newCol.GeneratedExpr.Internal(), newCol.GeneratedStored); err != nil {
+			return errors.Trace(err)
+		}
 
 		// rule 4.
 		_, dependColNames, err := findDependedColumnNames(schemaName, tbl.Meta().Name, newColDef)
@@ -269,9 +306,15 @@ func checkModifyGeneratedColumn(sctx sessionctx.Context, schemaName ast.CIStr, t
 				return errors.Trace(err)
 			}
 		}
+		if depCol, ok := findEmbedTextDependency(dependColNames, tbl.Cols()); ok {
+			return embedTextDependencyErr(newCol.Name.L, depCol)
+		}
 
 		// rule 5.
 		if err := checkIndexOrStored(tbl, oldCol, newCol); err != nil {
+			return errors.Trace(err)
+		}
+		if err := checkGeneratedColumnExprs(sctx.GetExprCtx(), schemaName, tbl.Meta(), newCol.GeneratedExpr.Internal()); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -280,6 +323,7 @@ func checkModifyGeneratedColumn(sctx sessionctx.Context, schemaName ast.CIStr, t
 
 type illegalFunctionChecker struct {
 	hasIllegalFunc        bool
+	hasMatchAgainst       bool
 	hasAggFunc            bool
 	hasRowVal             bool // hasRowVal checks whether the functional index refers to a row value
 	hasWindowFunc         bool
@@ -287,26 +331,27 @@ type illegalFunctionChecker struct {
 	hasCastArrayFunc      bool
 	disallowCastArrayFunc bool
 	otherErr              error
+	allowEmbedText        bool
 }
 
-func (c *illegalFunctionChecker) Enter(inNode ast.Node) (outNode ast.Node, skipChildren bool) {
+func (c *illegalFunctionChecker) Enter(inNode ast.Node) (skipChildren bool) {
 	switch node := inNode.(type) {
 	case *ast.FuncCallExpr:
 		// Grouping function is not allowed, issue #49909.
 		if node.FnName.L == ast.Grouping {
 			c.hasAggFunc = true
-			return inNode, true
+			return true
 		}
 		// Blocked functions & non-builtin functions is not allowed
 		_, isFunctionBlocked := expression.IllegalFunctions4GeneratedColumns[node.FnName.L]
-		if isFunctionBlocked || !expression.IsFunctionSupported(node.FnName.L) {
+		if (isFunctionBlocked && !(c.allowEmbedText && node.FnName.L == ast.EmbedText)) || !expression.IsFunctionSupported(node.FnName.L) {
 			c.hasIllegalFunc = true
-			return inNode, true
+			return true
 		}
 		err := expression.VerifyArgsWrapper(node.FnName.L, len(node.Args))
 		if err != nil {
 			c.otherErr = err
-			return inNode, true
+			return true
 		}
 		_, isFuncGA := variable.GAFunction4ExpressionIndex[node.FnName.L]
 		if !isFuncGA {
@@ -315,32 +360,35 @@ func (c *illegalFunctionChecker) Enter(inNode ast.Node) (outNode ast.Node, skipC
 	case *ast.SubqueryExpr, *ast.ValuesExpr, *ast.VariableExpr:
 		// Subquery & `values(x)` & variable is not allowed
 		c.hasIllegalFunc = true
-		return inNode, true
+		return true
+	case *ast.MatchAgainst:
+		c.hasMatchAgainst = true
+		return true
 	case *ast.AggregateFuncExpr:
 		// Aggregate function is not allowed
 		c.hasAggFunc = true
-		return inNode, true
+		return true
 	case *ast.RowExpr:
 		c.hasRowVal = true
-		return inNode, true
+		return true
 	case *ast.WindowFuncExpr:
 		c.hasWindowFunc = true
-		return inNode, true
+		return true
 	case *ast.FuncCastExpr:
 		c.hasCastArrayFunc = c.hasCastArrayFunc || node.Tp.IsArray()
 		if c.disallowCastArrayFunc && node.Tp.IsArray() {
 			c.otherErr = expression.ErrNotSupportedYet.GenWithStackByArgs("Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions")
-			return inNode, true
+			return true
 		}
 	case *ast.ParenthesesExpr:
-		return inNode, false
+		return false
 	}
 	c.disallowCastArrayFunc = true
-	return inNode, false
+	return false
 }
 
-func (*illegalFunctionChecker) Leave(inNode ast.Node) (node ast.Node, ok bool) {
-	return inNode, true
+func (*illegalFunctionChecker) Leave(ast.Node) (proceed bool) {
+	return true
 }
 
 const (
@@ -352,11 +400,17 @@ func checkIllegalFn4Generated(name string, genType int, expr ast.ExprNode) error
 	if expr == nil {
 		return nil
 	}
-	var c illegalFunctionChecker
-	expr.Accept(&c)
-	if c.hasIllegalFunc {
+	// All generated-column call sites apply checkEmbedTextGeneratedColumn next,
+	// which admits only the dedicated STORED EMBED_TEXT form. Functional
+	// indexes keep EMBED_TEXT blocked by the general illegal-function list.
+	c := illegalFunctionChecker{allowEmbedText: genType == typeColumn}
+	ast.Walk(expr, &c)
+	if c.hasIllegalFunc || c.hasMatchAgainst {
 		switch genType {
 		case typeColumn:
+			if c.hasMatchAgainst && !c.hasIllegalFunc {
+				return dbterror.ErrGeneratedColumnNamedFunctionIsNotAllowed.GenWithStackByArgs(name, "match")
+			}
 			return dbterror.ErrGeneratedColumnFunctionIsNotAllowed.GenWithStackByArgs(name)
 		case typeIndex:
 			return dbterror.ErrFunctionalIndexFunctionIsNotAllowed.GenWithStackByArgs(name)
@@ -440,4 +494,39 @@ func checkExpressionIndexAutoIncrement(name string, dependencies map[string]stru
 		}
 	}
 	return nil
+}
+
+func checkEmbedTextGeneratedColumn(name string, expr ast.ExprNode, isStored bool) error {
+	if !expression.ContainsEmbedTextFunc(expr) {
+		return nil
+	}
+	if err := expression.CheckEmbedTextAllowed(); err != nil {
+		return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStack(err.Error())
+	}
+	if !expression.IsEmbedTextFuncCall(expr) {
+		return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStack("using EMBED_TEXT() as a nested expression inside other functions or expressions")
+	}
+	if !isStored {
+		return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStack("using EMBED_TEXT() in a virtual generated column")
+	}
+	if _, err := expression.ExtractEmbedTextInfo(expr); err != nil {
+		return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStack("EMBED_TEXT() usage in generated column '%s': %v", name, err)
+	}
+	return nil
+}
+
+func findEmbedTextDependency(dependColNames map[string]struct{}, cols []*table.Column) (string, bool) {
+	for _, col := range cols {
+		if _, ok := dependColNames[col.Name.L]; !ok {
+			continue
+		}
+		if col.IsGenerated() && expression.IsEmbedTextFuncCall(col.GeneratedExpr.Internal()) {
+			return col.Name.L, true
+		}
+	}
+	return "", false
+}
+
+func embedTextDependencyErr(colName, depCol string) error {
+	return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStack("generated column '%s' depends on generated column '%s' that uses EMBED_TEXT()", colName, depCol)
 }

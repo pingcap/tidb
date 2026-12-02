@@ -18,16 +18,20 @@ import (
 	"context"
 	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 )
 
 func TestTiDBOptOn(t *testing.T) {
@@ -53,11 +57,16 @@ func TestTiDBOptOn(t *testing.T) {
 
 func TestNewSessionVars(t *testing.T) {
 	vars := NewSessionVars(nil)
+	require.Equal(t, vardef.On, vars.EnableRedactLog)
+	require.Equal(t, vardef.On, GetSysVar(vardef.TiDBRedactLog).Value)
 
+	require.Same(t, &vars.SQLKiller, vars.KVVars.KillSignalHandler)
 	require.Equal(t, vardef.DefIndexJoinBatchSize, vars.IndexJoinBatchSize)
 	require.Equal(t, vardef.DefIndexLookupSize, vars.IndexLookupSize)
 	require.Equal(t, vardef.ConcurrencyUnset, vars.indexLookupConcurrency)
 	require.Equal(t, vardef.ConcurrencyUnset, vars.indexLookupJoinConcurrency)
+	require.False(t, vardef.DefTiDBEnableAdaptiveLimitScan)
+	require.False(t, vars.EnableAdaptiveLimitScan)
 	require.Equal(t, vardef.DefTiDBHashJoinConcurrency, vars.hashJoinConcurrency)
 	require.Equal(t, vardef.DefExecutorConcurrency, vars.IndexLookupConcurrency())
 	require.Equal(t, vardef.DefExecutorConcurrency, vars.IndexLookupJoinConcurrency())
@@ -81,6 +90,7 @@ func TestNewSessionVars(t *testing.T) {
 	require.Equal(t, vardef.DefExecutorConcurrency, vars.ExecutorConcurrency)
 	require.Equal(t, vardef.DefMaxChunkSize, vars.MaxChunkSize)
 	require.Equal(t, vardef.DefDMLBatchSize, vars.DMLBatchSize)
+	require.Equal(t, vardef.DefTiDBMLogPurgeBatchSize, vars.MLogPurgeBatchSize)
 	require.Equal(t, int64(vardef.DefTiDBMemQuotaApplyCache), vars.MemQuotaApplyCache)
 	require.Equal(t, vardef.DefOptWriteRowID, vars.AllowWriteRowID)
 	require.Equal(t, vardef.DefTiDBOptJoinReorderThreshold, vars.TiDBOptJoinReorderThreshold)
@@ -93,9 +103,65 @@ func TestNewSessionVars(t *testing.T) {
 	require.Equal(t, vardef.DefCTEMaxRecursionDepth, vars.CTEMaxRecursionDepth)
 	require.Equal(t, int64(vardef.DefTiDBTmpTableMaxSize), vars.TMPTableSize)
 	require.Equal(t, vardef.DefOptEnableAlternativeLogicalPlans, vars.EnableAlternativeLogicalPlans)
+	require.Equal(t, vardef.DefTiDBEnableSharedLockUpgrade, vars.EnableSharedLockUpgrade)
 
 	assertFieldsGreaterThanZero(t, reflect.ValueOf(vars.MemQuota))
 	assertFieldsGreaterThanZero(t, reflect.ValueOf(vars.BatchSize))
+
+	t.Run("read-only tracking waits for transaction replacement", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		vars.TxnCtxMu.Lock()
+		done := make(chan struct{})
+		go func() {
+			vars.GetRelatedTableForReadOnly()
+			close(done)
+		}()
+		select {
+		case <-done:
+			vars.TxnCtxMu.Unlock()
+			t.Fatal("transaction tracking accessed TxnCtx without its mutex")
+		case <-time.After(50 * time.Millisecond):
+		}
+		vars.TxnCtx = &TransactionContext{}
+		vars.TxnCtxMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("tracking did not resume after transaction replacement")
+		}
+		require.NotNil(t, vars.TxnCtx.relatedTableForReadOnly)
+	})
+
+	t.Run("read-only tracking during transaction replacement", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		done := make(chan struct{}, 2)
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for range 1000 {
+				vars.TxnCtxMu.Lock()
+				vars.TxnCtx = &TransactionContext{}
+				vars.TxnCtxMu.Unlock()
+			}
+		}()
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for range 1000 {
+				vars.GetRelatedTableForReadOnly().Store(int64(1), "test")
+			}
+		}()
+		<-done
+		<-done
+	})
+
+	// MDL cleanup must not discard the independent read-only tracking set,
+	// while ending the transaction must discard it.
+	vars.GetRelatedTableForReadOnly().Store(int64(1), "test")
+	vars.ClearRelatedTableForMDL()
+	_, tracked := vars.GetRelatedTableForReadOnly().Load(int64(1))
+	require.True(t, tracked)
+	vars.TxnCtx.Cleanup()
+	_, tracked = vars.GetRelatedTableForReadOnly().Load(int64(1))
+	require.False(t, tracked)
 }
 
 func assertFieldsGreaterThanZero(t *testing.T, val reflect.Value) {
@@ -548,6 +614,14 @@ func TestValidate(t *testing.T) {
 		{vardef.TiDBAllowFallbackToTiKV, "tikv", true},
 		{vardef.TiDBAllowFallbackToTiKV, "tidb", true},
 		{vardef.TiDBAllowFallbackToTiKV, "tiflash,tikv,tidb", true},
+		{vardef.TiDBMLogPurgeMinRate, "0", true},
+		{vardef.TiDBMLogPurgeMinRate, "1", false},
+		{vardef.TiDBMLogPurgeRateBudgetRatio, "0", true},
+		{vardef.TiDBMLogPurgeRateBudgetRatio, "0.5", false},
+		{vardef.TiDBMLogPurgeRateBudgetRatio, "1.1", true},
+		{vardef.TiDBMLogPurgeDeleteTiFlashThreads, "-1", true},
+		{vardef.TiDBMLogPurgeDeleteTiFlashThreads, "0", false},
+		{vardef.TiDBMLogPurgeDeleteTiFlashThreads, "1", false},
 	}
 
 	for _, tc := range testCases {
@@ -571,6 +645,14 @@ func TestValidate(t *testing.T) {
 		{vardef.TiDBIsolationReadEngines, "tikv", false},
 		{vardef.TiDBIsolationReadEngines, "TiKV,tiflash", false},
 		{vardef.TiDBIsolationReadEngines, "   tikv,   tiflash  ", false},
+		{vardef.TiDBMLogPurgeMinRate, "0", true},
+		{vardef.TiDBMLogPurgeMinRate, "1", false},
+		{vardef.TiDBMLogPurgeRateBudgetRatio, "0", true},
+		{vardef.TiDBMLogPurgeRateBudgetRatio, "0.5", false},
+		{vardef.TiDBMLogPurgeRateBudgetRatio, "1.1", true},
+		{vardef.TiDBMLogPurgeDeleteTiFlashThreads, "-1", true},
+		{vardef.TiDBMLogPurgeDeleteTiFlashThreads, "0", false},
+		{vardef.TiDBMLogPurgeDeleteTiFlashThreads, "1", false},
 	}
 
 	for _, tc := range testCases {
@@ -683,6 +765,68 @@ func TestHelperFuncs(t *testing.T) {
 }
 
 func TestSessionStatesSystemVar(t *testing.T) {
+	t.Run("snapshot readback", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		require.NoError(t, vars.SetSystemVar(vardef.TimeZone, "+08:00"))
+		const snapshot = "2020-01-02 03:04:05.123456"
+		require.NoError(t, vars.SetSystemVar(vardef.TiDBSnapshot, snapshot))
+		value, keep, err := vars.GetSessionStatesSystemVar(vardef.TiDBSnapshot)
+		require.NoError(t, err)
+		require.True(t, keep)
+		require.Equal(t, snapshot, value)
+	})
+	t.Run("ambiguous read timestamp", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		require.NoError(t, vars.SetSystemVar(vardef.TimeZone, "+00:00"))
+		// This is the second occurrence of 01:30 during the DST rollback.
+		require.NoError(t, vars.SetSystemVar(vardef.TiDBTxnReadTS, "2020-11-01 06:30:00"))
+		require.NoError(t, vars.SetSystemVar(vardef.TimeZone, "America/New_York"))
+		_, _, err := vars.GetSessionStatesSystemVar(vardef.TiDBTxnReadTS)
+		require.ErrorContains(t, err, "tx_read_ts cannot be represented")
+	})
+	t.Run("read timestamps", func(t *testing.T) {
+		for _, tt := range []struct {
+			name string
+			sets [][2]string
+		}{
+			{"snapshot timezone changed", [][2]string{{vardef.TiDBSnapshot, "2020-01-02 03:04:05.123456"}, {vardef.TimeZone, "+00:00"}}},
+			{"numeric snapshot", [][2]string{{vardef.TiDBSnapshot, "420000000000000123"}}},
+			{"read timestamp timezone changed", [][2]string{{vardef.TiDBTxnReadTS, "2020-01-02 03:04:05.123456"}, {vardef.TimeZone, "+00:00"}}},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				source := NewSessionVars(nil)
+				require.NoError(t, source.SetSystemVar(vardef.TimeZone, "+08:00"))
+				for _, setting := range tt.sets {
+					require.NoError(t, source.SetSystemVar(setting[0], setting[1]))
+				}
+				states := make(map[string]string)
+				for _, name := range []string{vardef.TimeZone, vardef.TiDBSnapshot, vardef.TiDBTxnReadTS} {
+					value, keep, err := source.GetSessionStatesSystemVar(name)
+					require.NoError(t, err)
+					if keep {
+						states[name] = value
+					}
+				}
+				if source.SnapshotTS != 0 {
+					require.Equal(t, strconv.FormatUint(source.SnapshotTS, 10), states[vardef.TiDBSnapshot])
+				} else {
+					require.Empty(t, states[vardef.TiDBSnapshot])
+				}
+				if source.TxnReadTS.PeakTxnReadTS() == 0 {
+					require.Empty(t, states[vardef.TiDBTxnReadTS])
+				}
+				for range 20 {
+					dest := NewSessionVars(nil)
+					require.NoError(t, dest.SetSystemVar(vardef.TimeZone, "-07:00"))
+					for _, name := range OrderByDependency(states) {
+						require.NoError(t, dest.SetSystemVar(name, states[name]))
+					}
+					require.Equal(t, source.SnapshotTS, dest.SnapshotTS)
+					require.Equal(t, source.TxnReadTS.PeakTxnReadTS(), dest.TxnReadTS.PeakTxnReadTS())
+				}
+			})
+		}
+	})
 	vars := NewSessionVars(nil)
 	err := vars.SetSystemVar("autocommit", "1")
 	require.NoError(t, err)
@@ -723,4 +867,84 @@ func TestAssertionLevel(t *testing.T) {
 	require.Equal(t, AssertionLevelOff, tidbOptAssertionLevel(vardef.AssertionOffStr))
 	require.Equal(t, AssertionLevelFast, tidbOptAssertionLevel(vardef.AssertionFastStr))
 	require.Equal(t, AssertionLevelOff, tidbOptAssertionLevel("bogus"))
+}
+
+// TestRemoveLockDDLJobsForInternalSession verifies that transactions on internal
+// sessions participate in MDL. Before the fix RemoveLockDDLJobs returned early for
+// `InRestrictedSQL` sessions, so such transactions never blocked a DDL job.
+func TestRemoveLockDDLJobsForInternalSession(t *testing.T) {
+	sv := NewSessionVars(nil)
+	sv.TxnCtx.StartTS = oracle.GoTimeToTS(time.Now())
+	sv.InRestrictedSQL = true
+	sv.TxnCtx.SetRequestSource(true, kv.InternalTxnTTL)
+
+	newJobs := func() map[int64]*mdldef.JobMDL {
+		return map[int64]*mdldef.JobMDL{
+			1: {Ver: 20, TableIDs: map[int64]struct{}{100: {}}},
+		}
+	}
+
+	sv.GetRelatedTableForMDL().Store(int64(100), int64(10))
+	jobs := newJobs()
+	RemoveLockDDLJobs(sv, jobs, false)
+	require.Empty(t, jobs, "an internal session holding an older schema version must block the DDL job")
+
+	sv.ClearRelatedTableForMDL()
+	sv.GetRelatedTableForMDL().Store(int64(100), int64(30))
+	jobs = newJobs()
+	RemoveLockDDLJobs(sv, jobs, false)
+	require.Len(t, jobs, 1, "a newer schema version must not block the DDL job")
+
+	t.Run("concurrent RemoveLockDDLJobs and Cleanup", func(t *testing.T) {
+		const iterations = 200
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				RemoveLockDDLJobs(sv, newJobs(), false)
+			}
+		}()
+		for range iterations {
+			sv.TxnCtx.SetRequestSource(true, kv.InternalTxnTTL)
+			sv.GetRelatedTableForMDL().Store(int64(100), int64(10))
+			sv.TxnCtx.Cleanup()
+		}
+		wg.Wait()
+	})
+}
+
+func TestSchemaDeltaCheckTableIDs(t *testing.T) {
+	sv := NewSessionVars(nil)
+	require.Nil(t, sv.GetSkippedMDLTableIDs())
+
+	sv.TxnCtx.CouldRetry = true
+	sv.RecordSkippedMDL(&model.TableInfo{
+		ID: 10,
+		Partition: &model.PartitionInfo{
+			Enable: true,
+			Definitions: []model.PartitionDefinition{
+				{ID: 11},
+				{ID: 12},
+			},
+		},
+	}, false)
+	require.ElementsMatch(t, []int64{10, 11, 12}, sv.GetSkippedMDLTableIDs())
+	require.False(t, sv.HasReadOnlySkippedMDL())
+	require.True(t, sv.TxnCtx.CouldRetry)
+
+	sv.TxnCtx.SetRequestSource(true, kv.InternalTxnTTL)
+	sv.RecordSkippedMDL(&model.TableInfo{ID: 10}, true)
+	// A subsequent non-readonly record must keep the read-only marker sticky.
+	sv.RecordSkippedMDL(&model.TableInfo{ID: 10}, false)
+	require.True(t, sv.HasReadOnlySkippedMDL())
+	require.False(t, sv.TxnCtx.CouldRetry)
+
+	sv.TxnCtxMu.Lock()
+	sv.TxnCtx.Cleanup()
+	require.Nil(t, sv.GetSkippedMDLTableIDs())
+	require.False(t, sv.HasReadOnlySkippedMDL())
+	sv.TxnCtxMu.Unlock()
+	require.False(t, sv.TxnCtx.mdlRequestSource.RequestSourceInternal)
+	require.Empty(t, sv.TxnCtx.mdlRequestSource.RequestSourceType)
 }

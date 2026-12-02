@@ -69,9 +69,19 @@ func AllocateTaskID() uint64 {
 // SQLWarn relates a sql warning and it's level.
 type SQLWarn = contextutil.SQLWarn
 
+// MaskingPolicyCheck records a source column whose restricted operation must be
+// authorized again when a physical plan is reused. A check without an
+// operation records a column that the statement reads: reusing the plan only
+// decides again whether the diagnostics of the statement are redacted.
+type MaskingPolicyCheck struct {
+	PolicyID, TableID, ColumnID int64
+	Operation                   ast.MaskingPolicyRestrictOps
+}
+
 // LogicalPlanBuildState stores the statement-scoped planner state that is mutated while
 // building a logical plan from AST.
 type LogicalPlanBuildState struct {
+	maskingPolicyChecks  []MaskingPolicyCheck
 	warnings             []SQLWarn
 	extraWarnings        []SQLWarn
 	tables               []TableEntry
@@ -80,6 +90,7 @@ type LogicalPlanBuildState struct {
 	tblInfo2UnionScan    map[*model.TableInfo]bool
 	useDynamicPruneMode  bool
 	viewDepth            int32
+	ignoreCalcFoundRows  bool
 	colRefFromUpdatePlan intset.FastIntSet
 	// plan cache related stuff
 	planCacheUseCache    bool
@@ -135,6 +146,11 @@ type ReservedRowIDAlloc struct {
 func (r *ReservedRowIDAlloc) Reset(base int64, maxv int64) {
 	r.base = base
 	r.max = maxv
+}
+
+// Current returns the current base and max of reserved rowIDs.
+func (r *ReservedRowIDAlloc) Current() (base int64, maxv int64) {
+	return r.base, r.max
 }
 
 // Consume consumes a reserved rowID.
@@ -270,6 +286,7 @@ type StatementContext struct {
 	// the min start TS to PD.
 	IsDDLJobInQueue        atomic.Bool
 	DDLJobID               int64
+	MaskingPolicyChecks    []MaskingPolicyCheck
 	InInsertStmt           bool
 	InUpdateStmt           bool
 	InDeleteStmt           bool
@@ -281,6 +298,10 @@ type StatementContext struct {
 	InCreateOrAlterStmt    bool
 	InSetSessionStatesStmt bool
 	InShowWarning          bool
+	// PreserveFoundRows prevents result consumption from replacing the preceding FOUND_ROWS() value.
+	PreserveFoundRows bool
+	RedactDiagnostics bool
+	ReadsMaskedColumn bool
 
 	contextutil.PlanCacheTracker
 	contextutil.RangeFallbackHandler
@@ -453,6 +474,8 @@ type StatementContext struct {
 
 	// SysdateIsNow indicates whether sysdate() is an alias of now() in this statement
 	SysdateIsNow bool
+	// EnableTiKVShortCircuitExpression indicates whether short-circuit expression evaluation is enabled in TiKV.
+	EnableTiKVShortCircuitExpression bool
 
 	// RCCheckTS indicates the current read-consistency read select statement will use `RCCheckTS` path.
 	RCCheckTS bool
@@ -486,6 +509,9 @@ type StatementContext struct {
 	// build round encountered a non-correlated IN subquery eligible for the
 	// correlate-to-Apply alternative.
 	AlternativeLogicalPlanPreferCorrelate bool
+	// AlternativeLogicalPlanSemiJoinRewrite indicates whether the current logical
+	// build found a semi join that can try an additional SEMI_JOIN_REWRITE round.
+	AlternativeLogicalPlanSemiJoinRewrite bool
 	// AlternativeLogicalPlanFTSLikeFallback is a mode flag controlling how the
 	// expression rewriter handles MATCH...AGAINST in predicate contexts. When
 	// false (the default, matching Alt-disabled behavior) the rewriter emits
@@ -507,16 +533,31 @@ type StatementContext struct {
 	// uses this to enable the fts-like-fallback round for cost competition even
 	// when round 1's native plan is executable.
 	AlternativeLogicalPlanHasPredicateContextMatch bool
+	// AlternativeLogicalPlanMixedStorageEngines indicates that round 1's chosen
+	// physical plan reads from both TiKV and TiFlash, and holds no single-scan
+	// index join that an engine-restricted rebuild could trade for a full scan.
+	// The round driver uses this to enable the tikv-only / tiflash-only rounds,
+	// which rebuild the plan with a single storage engine so a fully homogeneous
+	// plan competes on cost.
+	AlternativeLogicalPlanMixedStorageEngines bool
+	// AlternativeLogicalPlanMissingTiFlashPath indicates that some DataSource in
+	// round 1's build ended up without any TiFlash access path (no replica, a
+	// system table, or a FOR UPDATE read). A fully-TiFlash plan is impossible,
+	// so the tiflash-only round is skipped.
+	AlternativeLogicalPlanMissingTiFlashPath bool
+	// AlternativeLogicalPlanHasStoreTypeHint indicates that some DataSource in
+	// round 1's build carries an explicit engine preference from a
+	// READ_FROM_STORAGE hint. The engine-restricted rounds are skipped so the
+	// cost comparison cannot override the user's explicit engine choice.
+	AlternativeLogicalPlanHasStoreTypeHint bool
+	// FTSFunctionIsUsed indicates that FTS_MATCH_WORD() appears in the current
+	// statement, allowing the optimizer to run FTS-specific validation and
+	// rewrite rules only when needed.
+	FTSFunctionIsUsed bool
 
 	// IsExplainAnalyzeDML is true if the statement is "explain analyze DML executors", before responding the explain
 	// results to the client, the transaction should be committed first. See issue #37373 for more details.
 	IsExplainAnalyzeDML bool
-	// InsertRowsAsRUV2Recorded tracks whether the statement-level insert-row RUv2 cost has already been
-	// applied to RUV2Metrics. This must stay idempotent because EXPLAIN ANALYZE INSERT snapshots RU before
-	// FinishExecuteStmt runs, while FinishExecuteStmt still needs to reuse the same accounting path for the
-	// final slow-log and resource-group reporting.
-	InsertRowsAsRUV2Recorded bool
-
 	// InHandleForeignKeyTrigger indicates currently are handling foreign key trigger.
 	InHandleForeignKeyTrigger bool
 
@@ -552,6 +593,11 @@ type StatementContext struct {
 	// acquired in this case.
 	ForShareLockEnabledByNoop bool
 
+	// IgnoreCalcFoundRows indicates that SQL_CALC_FOUND_ROWS is ignored for this
+	// statement because its shape has no native count plan and
+	// tidb_enable_noop_functions is ON or WARN.
+	IgnoreCalcFoundRows bool
+
 	// OperatorNum is used to record the number of operators in the current logical plan.
 	OperatorNum uint64
 }
@@ -577,8 +623,8 @@ func NewStmtCtxWithTimeZone(tz *time.Location) *StatementContext {
 		StaleTSOProvider:     &staleTSOProvider{},
 		MatchSQLBindingCache: nil,
 	}
-	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, tz, sc)
-	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc)
+	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, tz, sc.EvalWarnAppender())
+	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
 	sc.WarnHandler = contextutil.NewStaticWarnHandler(0)
@@ -625,8 +671,8 @@ func (sc *StatementContext) Reset() bool {
 	sc.affectedRows.Store(0)
 	sc.stmtCache = sc.stmtCache.reset()
 	sc.StaleTSOProvider = sc.StaleTSOProvider.reset()
-	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc)
-	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc)
+	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc.EvalWarnAppender())
+	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
 	if h, ok := sc.WarnHandler.(interface{ Reset() }); ok && sc.WarnHandler != nil {
@@ -647,6 +693,7 @@ func (sc *StatementContext) Reset() bool {
 func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 	planCacheUseCache, planCacheType, planCacheUnqualified, planCacheForce, planCacheAlwaysWarn := sc.PlanCacheTracker.Save()
 	return LogicalPlanBuildState{
+		maskingPolicyChecks:  slices.Clone(sc.MaskingPolicyChecks),
 		warnings:             slices.Clone(sc.GetWarnings()),
 		extraWarnings:        slices.Clone(sc.GetExtraWarnings()),
 		tables:               slices.Clone(sc.Tables),
@@ -655,6 +702,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 		tblInfo2UnionScan:    maps.Clone(sc.TblInfo2UnionScan),
 		useDynamicPruneMode:  sc.UseDynamicPruneMode,
 		viewDepth:            sc.ViewDepth,
+		ignoreCalcFoundRows:  sc.IgnoreCalcFoundRows,
 		colRefFromUpdatePlan: sc.ColRefFromUpdatePlan.Copy(),
 		planCacheUseCache:    planCacheUseCache,
 		planCacheType:        planCacheType,
@@ -667,6 +715,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 // RestoreLogicalPlanBuildState restores the statement-scoped planner state after a
 // discarded logical plan build attempt.
 func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildState) {
+	sc.MaskingPolicyChecks = slices.Clone(state.maskingPolicyChecks)
 	sc.SetWarnings(slices.Clone(state.warnings))
 	sc.SetExtraWarnings(slices.Clone(state.extraWarnings))
 	sc.Tables = slices.Clone(state.tables)
@@ -675,6 +724,7 @@ func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildS
 	sc.TblInfo2UnionScan = maps.Clone(state.tblInfo2UnionScan)
 	sc.UseDynamicPruneMode = state.useDynamicPruneMode
 	sc.ViewDepth = state.viewDepth
+	sc.IgnoreCalcFoundRows = state.ignoreCalcFoundRows
 	sc.ColRefFromUpdatePlan.CopyFrom(state.colRefFromUpdatePlan)
 	sc.PlanCacheTracker.Restore(state.planCacheUseCache, state.planCacheType, state.planCacheUnqualified, state.planCacheForce, state.planCacheAlwaysWarn)
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
@@ -689,6 +739,11 @@ func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
 	sc.AlternativeLogicalPlanFTSLikeFallback = false
 	sc.AlternativeLogicalPlanHasPredicateContextMatch = false
 	sc.AlternativeLogicalPlanPreferCorrelate = false
+	sc.AlternativeLogicalPlanSemiJoinRewrite = false
+	sc.AlternativeLogicalPlanMixedStorageEngines = false
+	sc.AlternativeLogicalPlanMissingTiFlashPath = false
+	sc.AlternativeLogicalPlanHasStoreTypeHint = false
+	sc.FTSFunctionIsUsed = false
 }
 
 // MarkAlternativeLogicalPlanDecorrelatedApply records that at least one Apply has
@@ -714,6 +769,31 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanOrderAwareJoinReorder() {
 // the correlate-to-Apply alternative.
 func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 	sc.AlternativeLogicalPlanPreferCorrelate = true
+}
+
+// MarkAlternativeLogicalPlanSemiJoinRewrite records that the current first round
+// found a semi join that can try an extra SEMI_JOIN_REWRITE-based logical round.
+func (sc *StatementContext) MarkAlternativeLogicalPlanSemiJoinRewrite() {
+	sc.AlternativeLogicalPlanSemiJoinRewrite = true
+}
+
+// MarkAlternativeLogicalPlanMixedStorageEngines records that round 1's chosen
+// physical plan reads from both TiKV and TiFlash and is eligible for the
+// engine-restricted rounds.
+func (sc *StatementContext) MarkAlternativeLogicalPlanMixedStorageEngines() {
+	sc.AlternativeLogicalPlanMixedStorageEngines = true
+}
+
+// MarkAlternativeLogicalPlanMissingTiFlashPath records that a DataSource in the
+// current build has no TiFlash access path, making a fully-TiFlash plan impossible.
+func (sc *StatementContext) MarkAlternativeLogicalPlanMissingTiFlashPath() {
+	sc.AlternativeLogicalPlanMissingTiFlashPath = true
+}
+
+// MarkAlternativeLogicalPlanHasStoreTypeHint records that a DataSource in the
+// current build carries an explicit READ_FROM_STORAGE engine preference.
+func (sc *StatementContext) MarkAlternativeLogicalPlanHasStoreTypeHint() {
+	sc.AlternativeLogicalPlanHasStoreTypeHint = true
 }
 
 // CtxID returns the context id of the statement
@@ -750,7 +830,7 @@ func (sc *StatementContext) ErrCtx() errctx.Context {
 // SetErrLevels sets the error levels for statement
 // The argument otherLevels is used to set the error levels except truncate
 func (sc *StatementContext) SetErrLevels(otherLevels errctx.LevelMap) {
-	sc.errCtx = newErrCtx(sc.typeCtx, otherLevels, sc)
+	sc.errCtx = newErrCtx(sc.typeCtx, otherLevels, sc.EvalWarnAppender())
 }
 
 // ErrLevels returns the current `errctx.LevelMap`
@@ -771,7 +851,7 @@ func (sc *StatementContext) TypeFlags() types.Flags {
 // SetTypeFlags sets the type flags
 func (sc *StatementContext) SetTypeFlags(flags types.Flags) {
 	sc.typeCtx = sc.typeCtx.WithFlags(flags)
-	sc.errCtx = newErrCtx(sc.typeCtx, sc.errCtx.LevelMap(), sc)
+	sc.errCtx = newErrCtx(sc.typeCtx, sc.errCtx.LevelMap(), sc.EvalWarnAppender())
 }
 
 // HandleTruncate ignores or returns the error based on the TypeContext inside.
@@ -1033,11 +1113,11 @@ func (sc *StatementContext) FoundRows() uint64 {
 	return sc.mu.foundRows
 }
 
-// AddFoundRows adds found rows.
-func (sc *StatementContext) AddFoundRows(rows uint64) {
+// SetFoundRows sets the final row count after successful result consumption.
+func (sc *StatementContext) SetFoundRows(rows uint64) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	sc.mu.foundRows += rows
+	sc.mu.foundRows = rows
 }
 
 // RecordRows is used to generate info message
@@ -1243,6 +1323,9 @@ func (sc *StatementContext) GetExecDetails() execdetails.ExecDetails {
 func (sc *StatementContext) PushDownFlags() uint64 {
 	ec := sc.ErrCtx()
 	flags := PushDownFlagsWithTypeFlagsAndErrLevels(sc.TypeFlags(), ec.LevelMap())
+	if sc.EnableTiKVShortCircuitExpression {
+		flags |= model.FlagEnableTiKVShortCircuitExpression
+	}
 	if sc.InInsertStmt {
 		flags |= model.FlagInInsertStmt
 	} else if sc.InUpdateStmt || sc.InDeleteStmt {
@@ -1284,6 +1367,7 @@ func (sc *StatementContext) InitFromPBFlagAndTz(flags uint64, tz *time.Location)
 	sc.InInsertStmt = (flags & model.FlagInInsertStmt) > 0
 	sc.InSelectStmt = (flags & model.FlagInSelectStmt) > 0
 	sc.InDeleteStmt = (flags & model.FlagInUpdateOrDeleteStmt) > 0
+	sc.EnableTiKVShortCircuitExpression = (flags & model.FlagEnableTiKVShortCircuitExpression) > 0
 	levels := sc.ErrLevels()
 	levels[errctx.ErrGroupDividedByZero] = errctx.ResolveErrLevel(false,
 		(flags&model.FlagDividedByZeroAsWarning) > 0,

@@ -654,6 +654,7 @@ default_func
 degrees
 div
 elt
+embed_text
 encode
 eq
 exp
@@ -754,6 +755,10 @@ ltrim
 make_set
 makedate
 maketime
+mask_date
+mask_full
+mask_null
+mask_partial
 match_against
 md5
 microsecond
@@ -816,6 +821,7 @@ sign
 sin
 sleep
 sm3
+soundex
 space
 sqrt
 str_to_date

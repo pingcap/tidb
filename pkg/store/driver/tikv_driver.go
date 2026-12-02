@@ -19,22 +19,26 @@ import (
 	"crypto/tls"
 	"fmt"
 	"math"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	deadlockpb "github.com/pingcap/kvproto/pkg/deadlock"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/metaservice"
 	"github.com/pingcap/tidb/pkg/metrics"
 	metricscommon "github.com/pingcap/tidb/pkg/metrics/common"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	txn_driver "github.com/pingcap/tidb/pkg/store/driver/txn"
 	"github.com/pingcap/tidb/pkg/store/gcworker"
+	"github.com/pingcap/tidb/pkg/util/diagclient"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
@@ -45,6 +49,7 @@ import (
 	"github.com/tikv/client-go/v2/util/async"
 	pd "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
+	pdmetrics "github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -52,18 +57,64 @@ import (
 )
 
 type storeCache struct {
-	sync.Mutex
-	cache map[string]*tikvStore
+	sync.Mutex    // Protects both maps, not store initialization or teardown.
+	cache         map[string]*tikvStore
+	keyspaceLocks map[string]*keyspaceLock
+}
+
+type keyspaceLock struct {
+	mu    sync.Mutex
+	users int // Holders and waiters, protected by storeCache.Mutex.
 }
 
 var mc storeCache
+var pdMetricsOnce sync.Once
 
 func init() {
 	mc.cache = make(map[string]*tikvStore)
+	mc.keyspaceLocks = make(map[string]*keyspaceLock)
 
 	// Setup the Hooks to dynamic control global resource controller.
 	variable.EnableGlobalResourceControlFunc = tikv.EnableResourceControl
 	variable.DisableGlobalResourceControlFunc = tikv.DisableResourceControl
+}
+
+// lockKeyspace serializes initialization and teardown for a keyspace name. Cache
+// UUIDs include the name, so endpoint aliases also share this lifecycle lock.
+// Equal names in different clusters are conservatively serialized.
+func (c *storeCache) lockKeyspace(name string) func() {
+	c.Lock()
+	lock := c.keyspaceLocks[name]
+	if lock == nil {
+		lock = &keyspaceLock{}
+		c.keyspaceLocks[name] = lock
+	}
+	lock.users++
+	c.Unlock()
+
+	// Never wait for a keyspace while holding the cache mutex.
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		c.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(c.keyspaceLocks, name)
+		}
+		c.Unlock()
+	}
+}
+
+// ListCachedStores returns a snapshot of fully initialized, registered TiKV stores.
+// A returned store can be closed after the snapshot is taken.
+func ListCachedStores() []kv.Storage {
+	mc.Lock()
+	defer mc.Unlock()
+	out := make([]kv.Storage, 0, len(mc.cache))
+	for _, s := range mc.cache {
+		out = append(out, s)
+	}
+	return out
 }
 
 // Option is a function that changes some config of Driver
@@ -124,22 +175,29 @@ func (d *TiKVDriver) setDefaultAndOptions(options ...Option) {
 
 // OpenWithOptions is used by other program that use tidb as a library, to avoid modifying GlobalConfig
 // unspecified options will be set to global config
-func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore kv.Storage, err error) {
-	mc.Lock()
-	defer mc.Unlock()
-	d.setDefaultAndOptions(options...)
-	etcdAddrs, disableGC, keyspaceName, err := config.ParsePath(path)
+func (*TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore kv.Storage, err error) {
+	pdAddrsInConfigPath, disableGC, keyspaceName, err := config.ParsePath(path)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	unlock := mc.lockKeyspace(keyspaceName)
+	// Error cleanup below must complete before another open can acquire the lock.
+	defer unlock()
+	// Drivers are registered once and can serve concurrent opens.
+	driver := TiKVDriver{}
+	driver.setDefaultAndOptions(options...)
 
 	var (
 		pdCli pd.Client
 		spkv  *tikv.EtcdSafePointKV
 		s     *tikv.KVStore
+
+		metaServiceInfo *metaservice.Info
+		pdAddrs         []string
 	)
 	defer func() {
 		if err != nil {
+			failpoint.InjectCall("beforeOpenWithOptionsCleanup", keyspaceName)
 			if s != nil {
 				// if store is created, it will close spkv and pdCli inside
 				_ = s.Close()
@@ -154,18 +212,7 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 		}
 	}()
 
-	var apiCtx = pd.NewAPIContextV1()
-	if len(keyspaceName) > 0 {
-		apiCtx = pd.NewAPIContextV2(keyspaceName)
-	}
-
-	pdCli, err = pd.NewClientWithAPIContext(context.Background(), apiCtx, "tidb-tikv-driver", etcdAddrs,
-		pd.SecurityOption{
-			CAPath:   d.security.ClusterSSLCA,
-			CertPath: d.security.ClusterSSLCert,
-			KeyPath:  d.security.ClusterSSLKey,
-		},
-		d.pdClientOptions()...)
+	pdCli, err = driver.newPDClient(pdAddrsInConfigPath, keyspaceName)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -174,25 +221,21 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	// FIXME: uuid will be a very long and ugly string, simplify it.
 	clusterID := pdCli.GetClusterID(context.TODO())
 	uuid := fmt.Sprintf("tikv-%v/%s", clusterID, keyspaceName)
-	if store, ok := mc.cache[uuid]; ok {
+	mc.Lock()
+	cachedStore, ok := mc.cache[uuid]
+	mc.Unlock()
+	if ok {
 		pdCli.Close()
-		return store, nil
+		return cachedStore, nil
 	}
 
-	tlsConfig, err := d.security.ToTLSConfig()
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	spkv, err = tikv.NewEtcdSafePointKV(etcdAddrs, tlsConfig)
+	tlsConfig, err := driver.security.ToTLSConfig()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
 	// ---------------- keyspace logic  ----------------
-	var (
-		pdClient *tikv.CodecPDClient
-	)
+	var pdClient *tikv.CodecPDClient
 
 	if keyspaceName == "" {
 		logutil.BgLogger().Info("using API V1.")
@@ -206,21 +249,38 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	}
 
 	codec := pdClient.GetCodec()
-
-	rpcClient := tikv.NewRPCClient(
-		tikv.WithSecurity(d.security),
+	rpcClient := diagclient.WrapKV(tikv.NewRPCClient(
+		tikv.WithSecurity(driver.security),
 		tikv.WithCodec(codec),
-	)
+	))
 
-	s, err = tikv.NewKVStore(uuid, pdClient, spkv, &injectTraceClient{Client: rpcClient},
-		tikv.WithPDHTTPClient("tikv-driver", etcdAddrs, pdhttp.WithTLSConfig(tlsConfig), pdhttp.WithMetrics(metrics.PDAPIRequestCounter, metrics.PDAPIExecutionHistogram)))
+	safePointSetup, err := newSafePointKV(pdCli, codec, tlsConfig)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	metaServiceInfo = safePointSetup.metaServiceInfo
+	pdAddrs = safePointSetup.pdAddrs
+	spkv = safePointSetup.spkv
+
+	s, err = tikv.NewKVStore(
+		uuid,
+		pdClient,
+		spkv,
+		&injectTraceClient{Client: rpcClient},
+		tikv.WithPDHTTPClient(
+			"tikv-driver",
+			pdAddrs,
+			pdhttp.WithTLSConfig(tlsConfig),
+			pdhttp.WithMetrics(metrics.PDAPIRequestCounter, metrics.PDAPIExecutionHistogram),
+		),
+	)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
 	// ---------------- keyspace logic  ----------------
-	if d.txnLocalLatches.Enabled {
-		s.EnableTxnLocalLatches(d.txnLocalLatches.Capacity)
+	if driver.txnLocalLatches.Enabled {
+		s.EnableTxnLocalLatches(driver.txnLocalLatches.Capacity)
 	}
 	coprCacheConfig := &config.GetGlobalConfig().TiKVClient.CoprCache
 	coprStore, err := copr.NewStore(s, coprCacheConfig)
@@ -230,7 +290,6 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 
 	store := &tikvStore{
 		KVStore:   s,
-		etcdAddrs: etcdAddrs,
 		tlsConfig: tlsConfig,
 		memCache:  kv.NewCacheDB(),
 		enableGC:  !disableGC,
@@ -238,14 +297,104 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 		codec:     codec,
 		clusterID: clusterID,
 		keyspace:  keyspaceName,
+
+		metaServiceInfo: metaServiceInfo,
 	}
 
+	mc.Lock()
 	mc.cache[uuid] = store
+	mc.Unlock()
 	return store, nil
 }
 
+type safePointKVSetup struct {
+	metaServiceInfo *metaservice.Info
+	pdAddrs         []string
+	groupAddrs      []string
+	spkv            *tikv.EtcdSafePointKV
+}
+
+func newSafePointKV(
+	pdCli pd.Client,
+	codec tikv.Codec,
+	tlsConfig *tls.Config,
+) (safePointKVSetup, error) {
+	metaServiceInfo, groupAddrs, err := metaservice.GetInfoAndGroupAddrs(
+		context.Background(), pdCli, codec.GetKeyspaceMeta())
+	if err != nil {
+		return safePointKVSetup{}, errors.Trace(err)
+	}
+	spkv, err := tikv.NewEtcdSafePointKV(groupAddrs, tlsConfig)
+	if err != nil {
+		return safePointKVSetup{}, errors.Trace(err)
+	}
+	return safePointKVSetup{
+		metaServiceInfo: metaServiceInfo,
+		pdAddrs:         metaServiceInfo.PDAddrs,
+		groupAddrs:      groupAddrs,
+		spkv:            spkv,
+	}, nil
+}
+
+func (d *TiKVDriver) newPDClient(pdAddrs []string, keyspaceName string) (pd.Client, error) {
+	apiCtx := pd.NewAPIContextV1()
+	if len(keyspaceName) > 0 {
+		apiCtx = pd.NewAPIContextV2(keyspaceName)
+	}
+
+	pdClientOptions := d.pdClientOptions()
+	if diagnosticmode.Enabled() {
+		pdClientOptions = append(pdClientOptions, diagclient.PDClientOption())
+	}
+	// PD's initializer marks metrics initialized before populating shared globals.
+	// Finish initialization before concurrent constructors can read those globals.
+	pdMetricsOnce.Do(func() {
+		pdmetrics.InitAndRegisterMetrics(metricscommon.GetConstLabels())
+	})
+	var pdCli pd.Client
+	failpoint.InjectCall("mockOpenWithOptionsPDClient", &pdCli)
+	if pdCli != nil {
+		return pdCli, nil
+	}
+	return pd.NewClientWithAPIContext(context.Background(), apiCtx, "tidb-tikv-driver", pdAddrs,
+		pd.SecurityOption{
+			CAPath:   d.security.ClusterSSLCA,
+			CertPath: d.security.ClusterSSLCert,
+			KeyPath:  d.security.ClusterSSLKey,
+		},
+		pdClientOptions...)
+}
+
 func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
-	opts := []opt.ClientOption{
+	tsoBatchWaitInterval := time.Duration(float64(time.Millisecond) * vardef.DefTiDBTSOClientBatchMaxWaitTime)
+	tsoRPCConcurrency := vardef.TSOClientRPCModeToConcurrency(vardef.DefTiDBTSOClientRPCMode)
+	if tsoRPCConcurrency == 0 {
+		logutil.BgLogger().Warn("invalid TiDB default for PD client TSO RPC mode; using PD client default",
+			zap.String("variable", vardef.TiDBTSOClientRPCMode),
+			zap.String("value", vardef.DefTiDBTSOClientRPCMode))
+	}
+	opts := make([]opt.ClientOption, 0, 9)
+	opts = append(opts,
+		opt.ClientOption(func(o *opt.Option) {
+			if err := o.SetMaxTSOBatchWaitInterval(tsoBatchWaitInterval); err != nil {
+				logutil.BgLogger().Warn("invalid TiDB default for PD client TSO batch wait interval; using PD client default",
+					zap.String("variable", vardef.TiDBTSOClientBatchMaxWaitTime),
+					zap.Float64("value_ms", vardef.DefTiDBTSOClientBatchMaxWaitTime),
+					zap.Error(err))
+			}
+		}),
+		opt.ClientOption(func(o *opt.Option) {
+			o.SetEnableTSOFollowerProxy(vardef.DefTiDBEnableTSOFollowerProxy)
+		}),
+		opt.WithEnableFollowerHandle(vardef.DefPDEnableFollowerHandleRegion),
+	)
+	if tsoRPCConcurrency != 0 {
+		opts = append(opts, opt.ClientOption(func(o *opt.Option) {
+			o.SetTSOClientRPCConcurrency(tsoRPCConcurrency)
+		}))
+	}
+	opts = append(opts,
+		opt.WithEnableRouterClient(vardef.DefTiDBEnableBatchQueryRegion),
 		opt.WithGRPCDialOptions(
 			// keep the same with etcd, see
 			// https://github.com/etcd-io/etcd/blob/5704c6148d798ea444db26a966394406d8c10526/server/etcdserver/api/v3rpc/grpc.go#L34
@@ -255,9 +404,9 @@ func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
 				Timeout: time.Duration(d.tikvConfig.GrpcKeepAliveTimeout) * time.Second,
 			}),
 		),
-		opt.WithCustomTimeoutOption(time.Duration(d.pdConfig.PDServerTimeout) * time.Second),
+		opt.WithCustomTimeoutOption(time.Duration(d.pdConfig.PDServerTimeout)*time.Second),
 		opt.WithForwardingOption(config.GetGlobalConfig().EnableForwarding),
-	}
+	)
 	if labels := metricscommon.GetConstLabels(); len(labels) > 0 {
 		opts = append(opts, opt.WithMetricsLabels(labels))
 	}
@@ -266,7 +415,6 @@ func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
 
 type tikvStore struct {
 	*tikv.KVStore
-	etcdAddrs []string
 	tlsConfig *tls.Config
 	memCache  kv.MemManager // this is used to query from memory
 	enableGC  bool
@@ -276,7 +424,9 @@ type tikvStore struct {
 	opts      sync.Map
 	clusterID uint64
 	keyspace  string
-	closed    bool
+	closed    bool // Protected by the keyspace lifecycle lock.
+
+	metaServiceInfo *metaservice.Info
 }
 
 // GetOption wraps around sync.Map.
@@ -305,49 +455,37 @@ func (s *tikvStore) Describe() string {
 
 var ldflagGetEtcdAddrsFromConfig = "0" // 1:Yes, otherwise:No
 
-const getAllMembersBackoff = 5000
-
-// EtcdAddrs returns etcd server addresses.
+// EtcdAddrs returns the etcd-compatible metadata endpoints for the current keyspace.
 func (s *tikvStore) EtcdAddrs() ([]string, error) {
-	if s.etcdAddrs == nil {
-		return nil, nil
-	}
-
 	if ldflagGetEtcdAddrsFromConfig == "1" {
 		// For automated test purpose.
 		// To manipulate connection to etcd by mandatorily setting path to a proxy.
 		cfg := config.GetGlobalConfig()
 		return strings.Split(cfg.Path, ","), nil
 	}
+	metaServiceInfo, err := s.getMetaServiceInfo()
+	if err != nil {
+		return nil, errors.Annotate(err, "get meta service info")
+	}
+	return metaServiceInfo.GroupAddrs(), nil
+}
 
-	ctx := context.Background()
-	bo := tikv.NewBackoffer(ctx, getAllMembersBackoff)
-	etcdAddrs := make([]string, 0)
-	pdClient := s.GetPDClient()
-	if pdClient == nil {
-		return nil, errors.New("Etcd client not found")
+// GetPDAddrs returns PD addresses for PD-aware callers.
+func (s *tikvStore) GetPDAddrs() ([]string, error) {
+	return metaservice.GetPDAddrs(context.Background(), s.GetPDClient(), false)
+}
+
+// getMetaServiceInfo returns the cached or lazily built keyspace meta service info.
+func (s *tikvStore) getMetaServiceInfo() (*metaservice.Info, error) {
+	if s.metaServiceInfo != nil {
+		return s.metaServiceInfo, nil
 	}
-	for {
-		members, err := pdClient.GetAllMembers(ctx)
-		if err != nil {
-			err := bo.Backoff(tikv.BoRegionMiss(), err)
-			if err != nil {
-				return nil, err
-			}
-			continue
-		}
-		for _, member := range members.GetMembers() {
-			if len(member.ClientUrls) > 0 {
-				u, err := url.Parse(member.ClientUrls[0])
-				if err != nil {
-					logutil.BgLogger().Error("fail to parse client url from pd members", zap.String("client_url", member.ClientUrls[0]), zap.Error(err))
-					return nil, err
-				}
-				etcdAddrs = append(etcdAddrs, u.Host)
-			}
-		}
-		return etcdAddrs, nil
+	metaServiceInfo, err := metaservice.FetchInfo(context.Background(), s.GetPDClient(), s.codec.GetKeyspaceMeta())
+	if err != nil {
+		return nil, errors.Annotate(err, "build meta service info")
 	}
+	s.metaServiceInfo = metaServiceInfo
+	return metaServiceInfo, nil
 }
 
 // TLSConfig returns the tls config to connect to etcd.
@@ -380,17 +518,19 @@ func (s *tikvStore) GetMPPClient() kv.MPPClient {
 
 // Close and unregister the store.
 func (s *tikvStore) Close() error {
-	mc.Lock()
-	defer mc.Unlock()
-	// we shouldn't call Close twice, but store is cached, and in some real TiKV
-	// test of nextgen, we have multiple places want to manage the store's lifecycle,
-	// such as real TiKV testkit and cross keyspace session manager, so we add it
-	// to avoid double close.
+	unlock := mc.lockKeyspace(s.keyspace)
+	defer unlock()
+	// Cached stores can have multiple owners, so Close must be idempotent.
 	if s.closed {
 		return nil
 	}
 	s.closed = true
-	delete(mc.cache, s.UUID())
+	mc.Lock()
+	// A stale store must not unregister its replacement.
+	if mc.cache[s.UUID()] == s {
+		delete(mc.cache, s.UUID())
+	}
+	mc.Unlock()
 	if s.gcWorker != nil {
 		s.gcWorker.Close()
 	}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/dxf/operator"
@@ -134,7 +135,7 @@ func newChunkWorker(
 				SetMemorySizeLimit(perIndexKVMemSizePerCon).
 				SetBlockSize(indexBlockSize).
 				SetOnDup(onDup).
-				SetTiKVCodec(op.tableImporter.Backend().GetTiKVCodec())
+				SetTiKVCodec(op.tableImporter.Ingestor().GetTiKVCodec())
 			prefix := subtaskPrefix(op.taskID, op.subtaskID)
 			// writer id for index: index/{indexID}/{workerID}
 			writerID := path.Join("index", globalsort.IndexID2KVGroup(indexID), workerUUID)
@@ -151,7 +152,7 @@ func newChunkWorker(
 			SetMemorySizeLimit(dataKVMemSizePerCon).
 			SetBlockSize(dataBlockSize).
 			SetOnDup(getOnDupForConflictedKV(op.onDupKey)).
-			SetTiKVCodec(op.tableImporter.Backend().GetTiKVCodec())
+			SetTiKVCodec(op.tableImporter.Ingestor().GetTiKVCodec())
 		prefix := subtaskPrefix(op.taskID, op.subtaskID)
 		// writer id for data: data/{workerID}
 		writerID := path.Join(globalsort.DataKVGroup, workerUUID)
@@ -182,12 +183,12 @@ func (w *chunkWorker) Close() error {
 		// Note: we cannot ignore close error as we're writing to S3 or GCS.
 		// ignore error might cause data loss. below too.
 		if _, err := w.dataWriter.Close(closeCtx); err != nil {
-			return err
+			return errors.Trace(err)
 		}
 	}
 	if w.indexWriter != nil {
 		if _, err := w.indexWriter.Close(closeCtx); err != nil {
-			return err
+			return errors.Trace(err)
 		}
 	}
 

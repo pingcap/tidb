@@ -102,6 +102,10 @@ type BuildContext interface {
 	GetCharsetInfo() (string, string)
 	// GetDefaultCollationForUTF8MB4 returns the default collation of UTF8MB4.
 	GetDefaultCollationForUTF8MB4() string
+	// NewCollationEnabled returns the collation mode to use when building expressions.
+	// Builtins read it from the context instead of the process-global setting because a DXF worker can build
+	// expressions for a task submitted from a user keyspace with a different collation mode.
+	NewCollationEnabled() bool
 	// GetBlockEncryptionMode returns the variable `block_encryption_mode`.
 	GetBlockEncryptionMode() string
 	// GetSysdateIsNow returns a bool to determine whether Sysdate is an alias of Now function.
@@ -197,6 +201,29 @@ type innerOverrideBuildContext struct {
 // GetEvalCtx implements BuildContext.GetEvalCtx
 func (ctx *innerOverrideBuildContext) GetEvalCtx() EvalContext {
 	return ctx.evalCtx
+}
+
+type warnHandlerEvalContext struct {
+	innerOverrideEvalContext
+	contextutil.WarnHandler
+}
+
+// CtxWithWarnHandler returns a new BuildContext that sends evaluation warnings to
+// handler while retaining the original context's error policies and properties.
+func CtxWithWarnHandler(ctx BuildContext, handler contextutil.WarnHandler) BuildContext {
+	evalCtx := ctx.GetEvalCtx()
+	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
+	return &innerOverrideBuildContext{
+		BuildContext: ctx,
+		evalCtx: &warnHandlerEvalContext{
+			innerOverrideEvalContext: innerOverrideEvalContext{
+				EvalContext: evalCtx,
+				typeCtx:     types.NewContext(tc.Flags(), tc.Location(), handler),
+				errCtx:      errctx.NewContextWithLevels(ec.LevelMap(), handler),
+			},
+			WarnHandler: handler,
+		},
+	}
 }
 
 // CtxWithHandleTruncateErrLevel returns a new BuildContext with the specified level for handling truncate error.

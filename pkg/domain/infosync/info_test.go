@@ -17,15 +17,21 @@ package infosync
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/failpoint"
+	keyspacepb "github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
+	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -33,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
 	"github.com/stretchr/testify/require"
 	pdhttp "github.com/tikv/pd/client/http"
+	"github.com/tikv/pd/client/servicediscovery"
 	"go.uber.org/goleak"
 )
 
@@ -46,6 +53,152 @@ func TestMain(m *testing.M) {
 		goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"),
 	}
 	goleak.VerifyTestMain(m, opts...)
+}
+
+func TestAffinityCreatePDHTTPStatus(t *testing.T) {
+	const body = "group already exists"
+	for _, tt := range []struct {
+		name      string
+		status    int
+		body      string
+		truncated bool
+	}{
+		{"bad request", http.StatusBadRequest, body, false},
+		{"conflict", http.StatusConflict, body, false},
+		{"misleading body", http.StatusBadRequest, "request pd http api failed with status: '409 Conflict'", false},
+		{"missing API", http.StatusNotFound, body, false},
+		{"failed precondition", http.StatusPreconditionFailed, body, false},
+		{"truncated conflict", http.StatusConflict, body, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.URL.Path != pdhttp.AffinityGroups:
+					t.Errorf("unexpected PD request: %s %s", req.Method, req.URL)
+					w.WriteHeader(http.StatusInternalServerError)
+				case req.Method == http.MethodPost && req.URL.Query().Get("skip_exist_check") == "true":
+					if tt.truncated {
+						w.Header().Set("Content-Length", strconv.Itoa(len(tt.body)+1))
+					}
+					w.WriteHeader(tt.status)
+					_, _ = io.WriteString(w, tt.body)
+				default:
+					t.Errorf("unexpected PD request: %s %s", req.Method, req.URL)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+
+			discovery := servicediscovery.NewMockServiceDiscovery([]string{server.URL}, nil)
+			require.NoError(t, discovery.Init())
+			client := pdhttp.NewClientWithServiceDiscovery("test", discovery).WithRespHandler(pdResponseHandler)
+			defer client.Close()
+			groups := map[string][]pdhttp.AffinityGroupKeyRange{
+				"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
+			}
+			err := affinity.NewPDManager(client).CreateAffinityGroupsIfNotExists(context.Background(), groups)
+			var statusError interface{ HTTPStatusCode() int }
+			require.ErrorAs(t, err, &statusError)
+			require.Equal(t, tt.status, statusError.HTTPStatusCode())
+			if tt.truncated {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				require.EqualError(t, err, "[domain:8243]"+tt.body)
+				require.True(t, ErrHTTPServiceError.Equal(err))
+			}
+		})
+	}
+
+	t.Run("gateway paths", func(t *testing.T) {
+		for _, path := range []string{
+			"/gateway" + pdhttp.AffinityGroups,
+			"/gateway" + pdhttp.AffinityGroups + "/policies",
+		} {
+			for _, status := range []int{http.StatusNotFound, http.StatusPreconditionFailed} {
+				t.Run(path+"/"+strconv.Itoa(status), func(t *testing.T) {
+					recorder := httptest.NewRecorder()
+					recorder.WriteHeader(status)
+					_, err := io.WriteString(recorder, body)
+					require.NoError(t, err)
+					resp := recorder.Result()
+					resp.Request = httptest.NewRequest(http.MethodPost, path, nil)
+
+					err = pdResponseHandler(resp, nil)
+					require.EqualError(t, err, "[domain:8243]"+body)
+					var statusError interface{ HTTPStatusCode() int }
+					require.ErrorAs(t, err, &statusError)
+					require.Equal(t, status, statusError.HTTPStatusCode())
+				})
+			}
+		}
+	})
+}
+
+func TestAffinityGetPDHTTPNotFound(t *testing.T) {
+	ids := make([]string, 101)
+	for i := range ids {
+		ids[i] = "g" + strconv.Itoa(i)
+	}
+	for _, firstBatchOK := range []bool{false, true} {
+		t.Run("first_batch_succeeds="+strconv.FormatBool(firstBatchOK), func(t *testing.T) {
+			var batchCalls, scanCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodGet || req.URL.Path != pdhttp.AffinityGroups {
+					t.Errorf("unexpected PD request: %s %s", req.Method, req.URL)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				batchIDs := req.URL.Query()["ids"]
+				if len(batchIDs) == 0 {
+					scanCalls.Add(1)
+				} else if batchCalls.Add(1) == 1 && firstBatchOK {
+					_, _ = io.WriteString(w, `{"affinity_groups":{"g0":{"id":"g0","range_count":1}}}`)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, "unsupported affinity GET")
+			}))
+			defer server.Close()
+
+			discovery := servicediscovery.NewMockServiceDiscovery([]string{server.URL}, nil)
+			require.NoError(t, discovery.Init())
+			client := pdhttp.NewClientWithServiceDiscovery("test", discovery).WithRespHandler(pdResponseHandler)
+			defer client.Close()
+			t.Cleanup(affinity.SetPDClientForTest(client))
+			result, err := affinity.GetGroupStates(context.Background(), ids)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Zero(t, scanCalls.Load())
+			if firstBatchOK {
+				require.EqualValues(t, 2, batchCalls.Load())
+				require.Len(t, result, 1)
+				require.Equal(t, "g0", result["g0"].ID)
+				require.Nil(t, result["g100"])
+			} else {
+				require.EqualValues(t, 1, batchCalls.Load())
+				require.Empty(t, result)
+			}
+		})
+	}
+}
+
+func TestPDResponseHandlerPlacementCompatibility(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusPreconditionFailed, http.StatusBadRequest} {
+		recorder := httptest.NewRecorder()
+		recorder.WriteHeader(status)
+		_, err := io.WriteString(recorder, "placement rule error")
+		require.NoError(t, err)
+		resp := recorder.Result()
+		resp.Request = httptest.NewRequest(http.MethodGet, "/pd/api/v1/config/placement-rule", nil)
+		err = pdResponseHandler(resp, nil)
+		if status == http.StatusBadRequest {
+			require.EqualError(t, err, "[domain:8243]placement rule error")
+			require.True(t, ErrHTTPServiceError.Equal(err))
+			require.ErrorIs(t, err, ErrHTTPServiceError)
+		} else {
+			require.NoError(t, err)
+		}
+	}
 }
 
 func TestPutBundlesRetry(t *testing.T) {
@@ -136,17 +289,18 @@ func TestTiFlashManager(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, stats.Count)
 
-	t.Run("circuitBreakerCancelsProgressCollection", func(t *testing.T) {
+	t.Run("circuitBreakerReturnsOnTimeout", func(t *testing.T) {
 		restore := config.RestoreFunc()
 		defer restore()
 		config.UpdateGlobal(func(conf *config.Config) {
+			// Set a short columnar collect timeout to trigger the circuit breaker quickly.
 			conf.CSE.ColumnarCollectTimeout = 50 * time.Millisecond
 		})
 
-		requestCanceled := make(chan struct{}, 1)
+		// Block forever so progress collection can only finish via the circuit-breaker timeout.
+		// Cancellation propagation is covered separately in helper.CollectColumnarStatusWithCtx tests.
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			<-r.Context().Done()
-			requestCanceled <- struct{}{}
 		}))
 		defer server.Close()
 
@@ -160,15 +314,77 @@ func TestTiFlashManager(t *testing.T) {
 			},
 		}
 
+		// Must trigger the circuit breaker due to the short timeout.
 		progress, circuitBreakerTriggered, err := MustGetTiFlashProgressWithCircuitBreaker(context.Background(), 1024, 1, nil, tikvStores)
 		require.NoError(t, err)
 		require.True(t, circuitBreakerTriggered)
 		require.Equal(t, 1.0, progress)
+	})
 
+	t.Run("storageClassStatusCollectsCounters", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"ready":2,"total":3}`))
+		}))
+		defer server.Close()
+
+		tikvStores := map[int64]pdhttp.StoreInfo{
+			3: {Store: pdhttp.MetaStore{ID: 3, StatusAddress: strings.TrimPrefix(server.URL, "http://"), StateName: "Up"}},
+			1: {Store: pdhttp.MetaStore{ID: 1, StatusAddress: strings.TrimPrefix(server.URL, "http://"), StateName: "Offline"}},
+			2: {Store: pdhttp.MetaStore{ID: 2, StatusAddress: "127.0.0.1:1", StateName: "Tombstone"}},
+		}
+		statuses, err := CollectStorageClassStatus(context.Background(), 1024, model.StorageClassTierIA, tikvStores)
+		require.NoError(t, err)
+		require.Equal(t, []StorageClassStoreStatus{
+			{StoreID: 1, Ready: 2, Total: 3},
+			{StoreID: 3, Ready: 2, Total: 3},
+		}, statuses)
+	})
+
+	t.Run("storageClassStatusCancelsPendingRequests", func(t *testing.T) {
+		requestStarted := make(chan struct{})
+		requestCanceled := make(chan struct{})
+		schemaVersionSeen := make(chan bool, 1)
+		blockingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(requestStarted)
+			<-r.Context().Done()
+			close(requestCanceled)
+		}))
+		defer blockingServer.Close()
+
+		failedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-requestStarted
+			schemaVersionSeen <- r.URL.Query().Has("schema_version")
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer failedServer.Close()
+
+		requestCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tikvStores := map[int64]pdhttp.StoreInfo{
+			1: {
+				Store: pdhttp.MetaStore{
+					ID:            1,
+					StatusAddress: strings.TrimPrefix(failedServer.URL, "http://"),
+					StateName:     "Up",
+				},
+			},
+			2: {
+				Store: pdhttp.MetaStore{
+					ID:            2,
+					StatusAddress: strings.TrimPrefix(blockingServer.URL, "http://"),
+					StateName:     "Up",
+				},
+			},
+		}
+
+		statuses, err := CollectStorageClassStatus(requestCtx, 1024, model.StorageClassTierIA, tikvStores)
+		require.ErrorContains(t, err, "status 503")
+		require.Nil(t, statuses)
+		require.False(t, <-schemaVersionSeen)
 		select {
 		case <-requestCanceled:
 		case <-time.After(time.Second):
-			t.Fatal("expected progress collection request to be canceled")
+			t.Fatal("expected pending storage class status request to be canceled")
 		}
 	})
 
@@ -250,4 +466,89 @@ func TestInfoSyncerMarshal(t *testing.T) {
 	require.Equal(t, info.StartTimestamp, decodeInfo.StartTimestamp)
 	require.Equal(t, info.JSONServerID, decodeInfo.JSONServerID)
 	require.Equal(t, info.Labels, decodeInfo.Labels)
+}
+
+type mockKeyspaceConfigPDHTTPClient struct {
+	pdhttp.Client
+	t              *testing.T
+	expectedName   string
+	expectedParams *pdhttp.UpdateKeyspaceConfigParams
+	retErr         error
+}
+
+func (m *mockKeyspaceConfigPDHTTPClient) UpdateKeyspaceConfig(
+	ctx context.Context,
+	keyspaceName string,
+	params *pdhttp.UpdateKeyspaceConfigParams,
+) (*keyspacepb.KeyspaceMeta, error) {
+	require.NotNil(m.t, ctx)
+	require.Equal(m.t, m.expectedName, keyspaceName)
+	require.Equal(m.t, m.expectedParams, params)
+	if m.retErr != nil {
+		return nil, m.retErr
+	}
+	return &keyspacepb.KeyspaceMeta{}, nil
+}
+
+func TestSetKeyspaceConfig(t *testing.T) {
+	_, err := GlobalInfoSyncerInit(context.TODO(), "test", func() uint64 { return 1 }, nil, nil, nil, nil, keyspace.CodecV1, false, nil)
+	require.NoError(t, err)
+
+	value := "True"
+	precondition := "False"
+	expected := &pdhttp.UpdateKeyspaceConfigParams{
+		Config: map[string]*string{
+			"serverless_is_bootstrapped_for_restore": &value,
+		},
+		Preconditions: map[string]*string{
+			"serverless_is_bootstrapped_for_restore": &precondition,
+		},
+	}
+	restore := SetPDHttpCliForTest(&mockKeyspaceConfigPDHTTPClient{
+		t:              t,
+		expectedName:   "test-keyspace",
+		expectedParams: expected,
+	})
+	defer restore()
+
+	input := pdhttp.UpdateKeyspaceConfigParams{
+		Config: map[string]*string{
+			"serverless_is_bootstrapped_for_restore": &value,
+		},
+		Preconditions: map[string]*string{
+			"serverless_is_bootstrapped_for_restore": &precondition,
+		},
+	}
+
+	require.NoError(t, SetKeyspaceConfig(context.Background(), "test-keyspace", input))
+}
+
+func TestSetKeyspaceConfigWithoutPDHTTPClient(t *testing.T) {
+	_, err := GlobalInfoSyncerInit(context.TODO(), "test", func() uint64 { return 1 }, nil, nil, nil, nil, keyspace.CodecV1, false, nil)
+	require.NoError(t, err)
+
+	err = SetKeyspaceConfig(context.Background(), "test-keyspace", pdhttp.UpdateKeyspaceConfigParams{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "pd http cli is nil")
+}
+
+func TestSetKeyspaceConfigPropagatesPDHTTPError(t *testing.T) {
+	_, err := GlobalInfoSyncerInit(context.TODO(), "test", func() uint64 { return 1 }, nil, nil, nil, nil, keyspace.CodecV1, false, nil)
+	require.NoError(t, err)
+
+	expectedErr := errors.New("update keyspace config failed")
+	restore := SetPDHttpCliForTest(&mockKeyspaceConfigPDHTTPClient{
+		t:            t,
+		expectedName: "test-keyspace",
+		expectedParams: &pdhttp.UpdateKeyspaceConfigParams{
+			Config: map[string]*string{"k": nil},
+		},
+		retErr: expectedErr,
+	})
+	defer restore()
+
+	err = SetKeyspaceConfig(context.Background(), "test-keyspace", pdhttp.UpdateKeyspaceConfigParams{
+		Config: map[string]*string{"k": nil},
+	})
+	require.ErrorIs(t, err, expectedErr)
 }

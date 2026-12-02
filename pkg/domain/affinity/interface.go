@@ -16,8 +16,10 @@ package affinity
 
 import (
 	"context"
+	"net/http"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
@@ -35,6 +37,13 @@ var (
 	pdClient pdhttp.Client
 )
 
+var (
+	// ErrGroupNotFound means that PD has no affinity group with a requested ID.
+	ErrGroupNotFound = errors.New("affinity group not found in PD")
+	// ErrPolicyNotSupported means that PD has no API to set the balance policy of affinity groups.
+	ErrPolicyNotSupported = errors.New("PD does not support the balance policy of affinity groups")
+)
+
 // InitManager initializes the package-level affinity manager and PD client.
 // This is called by infosync during initialization.
 func InitManager(pdCli pdhttp.Client) {
@@ -47,18 +56,97 @@ func InitManager(pdCli pdhttp.Client) {
 }
 
 // CreateGroupsIfNotExists creates affinity groups in PD (idempotent).
-// It checks which groups already exist and only creates the ones that don't exist.
+// PD skips groups that already exist.
 // This makes the operation safe for DDL job retries (e.g., after Owner switch or network failures).
 func CreateGroupsIfNotExists(ctx context.Context, groups map[string][]pdhttp.AffinityGroupKeyRange) error {
 	if len(groups) == 0 {
 		return nil
 	}
-	return manager.CreateAffinityGroupsIfNotExists(ctx, groups)
+	return retryTransientError(ctx, func(reqCtx context.Context) error {
+		return manager.CreateAffinityGroupsIfNotExists(reqCtx, groups)
+	}, isRetryableError)
 }
 
-// DeleteGroups removes affinity groups in PD with force=true.
-func DeleteGroups(ctx context.Context, ids []string) error {
+// CreateReplacementGroupsIfNotExists is CreateGroupsIfNotExists for groups that
+// replace others, such as the groups of the tables and partitions that TRUNCATE
+// gives new IDs. A new group takes the balance policy of the group that
+// inheritPolicyFrom maps its ID to. PD skips a source group that does not exist,
+// and a group that exists keeps its policy, so a retried DDL job does not reset
+// it. A PD without balance policies ignores the mapping.
+func CreateReplacementGroupsIfNotExists(ctx context.Context, groups map[string][]pdhttp.AffinityGroupKeyRange, inheritPolicyFrom map[string]string) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	return retryTransientError(ctx, func(reqCtx context.Context) error {
+		return manager.CreateReplacementAffinityGroupsIfNotExists(reqCtx, groups, inheritPolicyFrom)
+	}, isRetryableError)
+}
+
+// UpdateGroupPoliciesWithRetry sets the balance policy of affinity groups in PD.
+// It retries an error that may pass, such as an unavailable PD, and returns
+// ErrGroupNotFound or ErrPolicyNotSupported without a retry. After a failure,
+// some groups may have the policy already, and setting it again finishes the
+// change, because PD does not write a group that has the policy.
+func UpdateGroupPoliciesWithRetry(ctx context.Context, ids []string, policy string) error {
 	if len(ids) == 0 {
+		return nil
+	}
+	return retryTransientError(ctx, func(reqCtx context.Context) error {
+		return manager.UpdateAffinityGroupPolicies(reqCtx, ids, policy)
+	}, IsRetryablePolicyError)
+}
+
+// retryTransientError retries idempotent PD requests without holding up a
+// cancelled job step. maxRetryTimes counts retries after the first request.
+func retryTransientError(ctx context.Context, operation func(context.Context) error, isRetryable func(error) bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return errors.Trace(err)
+		}
+		err := operation(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return errors.Trace(ctx.Err())
+		}
+		if !isRetryable(err) || i == maxRetryTimes {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Trace(ctx.Err())
+		case <-time.After(retryInterval):
+		}
+	}
+}
+
+func isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, ok := extractPDHTTPStatusCode(err)
+	return !ok || code >= http.StatusInternalServerError
+}
+
+// IsRetryablePolicyError reports whether an error of a policy request may pass:
+// an error without an HTTP status, such as a network error, or a 5xx status.
+// A cancelled or timed-out request can be retried with a new job step context.
+func IsRetryablePolicyError(err error) bool {
+	switch errors.Cause(err) {
+	case nil, ErrGroupNotFound, ErrPolicyNotSupported:
+		return false
+	}
+	return isRetryableError(err)
+}
+
+// DeleteGroups removes affinity groups in PD with force=true. It succeeds if
+// the groups are already absent or PD does not support affinity groups.
+func DeleteGroups(ctx context.Context, ids []string) error {
+	if len(ids) == 0 || manager == nil {
 		return nil
 	}
 	return manager.DeleteAffinityGroups(ctx, ids)
@@ -70,15 +158,25 @@ func DeleteGroupsWithRetry(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	var err error
 	for i := 0; i <= maxRetryTimes; i++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		err = DeleteGroups(ctx, ids)
 		if err == nil {
 			return nil
 		}
 		if i != maxRetryTimes {
-			time.Sleep(retryInterval)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retryInterval):
+			}
 		} else {
 			// Only log error on final retry failure
 			logutil.BgLogger().Error("Failed to delete affinity groups after retries", zap.Error(err), zap.Strings("groupIDs", ids))
@@ -95,13 +193,37 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 	return manager.GetAffinityGroups(ctx, ids)
 }
 
-// GetAllGroupStates gets all affinity group states from PD.
-// This is used by SHOW AFFINITY to directly query PD without going through the manager.
-func GetAllGroupStates(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
-	if pdClient == nil {
+// GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.
+// PD versions without prefix filtering return all groups, so callers must
+// still filter the result.
+func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	if manager == nil {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
-	return pdClient.GetAllAffinityGroups(ctx)
+	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
+}
+
+// isUnsupportedError reports whether err carries a PD HTTP response status
+// showing that PD does not support the affinity group HTTP API (404/405/501 on
+// an older PD). Errors without a response status, such as network, timeout, or
+// proxy CONNECT failures, return false because PD may not have received the
+// request. Transient 5xx errors also return false.
+func isUnsupportedError(err error) bool {
+	if isPDGroupNotFound(err) {
+		return false
+	}
+	code, ok := extractPDHTTPStatusCode(err)
+	return ok && (code == http.StatusNotFound ||
+		code == http.StatusMethodNotAllowed ||
+		code == http.StatusNotImplemented)
+}
+
+// GetGroupStates gets the requested affinity group states from PD for SHOW AFFINITY.
+func GetGroupStates(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
+	if pdClient == nil || len(ids) == 0 {
+		return make(map[string]*pdhttp.AffinityGroupState), nil
+	}
+	return NewPDManager(pdClient).GetAffinityGroups(ctx, ids)
 }
 
 // SetPDClientForTest sets the PD client for testing.

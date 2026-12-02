@@ -58,10 +58,10 @@ func TestDDLVisitorCover(t *testing.T) {
 
 	for _, v := range stmts {
 		ce.reset()
-		v.node.Accept(checkVisitor{})
+		Walk(v.node, checkVisitor{})
 		require.Equal(t, v.expectedEnterCnt, ce.enterCnt)
 		require.Equal(t, v.expectedLeaveCnt, ce.leaveCnt)
-		v.node.Accept(visitor1{})
+		Walk(v.node, visitor1{})
 	}
 }
 
@@ -559,6 +559,7 @@ func TestAlterTableSpecRestore(t *testing.T) {
 
 func TestAlterTableWithSpecialCommentRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
+		{"affinity='table'", "/*T![affinity] AFFINITY = 'table' */"},
 		{"placement policy p1", "/*T![placement] PLACEMENT POLICY = `p1` */"},
 		{"placement policy p1 comment='aaa'", "/*T![placement] PLACEMENT POLICY = `p1` */ COMMENT = 'aaa'"},
 		{"partition p0 placement policy p1", "/*T![placement] PARTITION `p0` PLACEMENT POLICY = `p1` */"},
@@ -568,6 +569,13 @@ func TestAlterTableWithSpecialCommentRestore(t *testing.T) {
 		return node.(*AlterTableStmt).Specs[0]
 	}
 	runNodeRestoreTestWithFlags(t, testCases, "ALTER TABLE t %s", extractNodeFunc, format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
+
+	policies := []NodeRestoreTestCase{
+		{"ALTER TABLE t affinity_policy='fixed'", "/*T![affinity_policy] ALTER TABLE `t` AFFINITY_POLICY = 'fixed' */"},
+		{"ALTER TABLE t algorithm=default partition `p 0` affinity_policy='AUTO'", "/*T![affinity_policy] ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */"},
+	}
+	runNodeRestoreTestWithFlags(t, policies, "%s", func(node Node) Node { return node },
+		format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
 }
 
 func TestAlterTableOptionRestore(t *testing.T) {
@@ -994,7 +1002,7 @@ func TestTableOptionTTLRestoreWithTTLEnableOffFlag(t *testing.T) {
 	}
 }
 
-func TestPresplitIndexSpecialComments(t *testing.T) {
+func TestPreSplitIndexSpecialComments(t *testing.T) {
 	specialCmtFlag := format.DefaultRestoreFlags | format.RestoreTiDBSpecialComment
 	cases := []struct {
 		sourceSQL string
@@ -1003,6 +1011,8 @@ func TestPresplitIndexSpecialComments(t *testing.T) {
 	}{
 		{"ALTER TABLE t ADD INDEX (a) PRE_SPLIT_REGIONS = 4", specialCmtFlag, "ALTER TABLE `t` ADD INDEX(`a`) /*T![pre_split] PRE_SPLIT_REGIONS = 4 */"},
 		{"ALTER TABLE t ADD INDEX (a) PRE_SPLIT_REGIONS 4", specialCmtFlag, "ALTER TABLE `t` ADD INDEX(`a`) /*T![pre_split] PRE_SPLIT_REGIONS = 4 */"},
+		{"ALTER TABLE t ADD INDEX (a) PRE_SPLIT_REGIONS = AUTO", specialCmtFlag, "ALTER TABLE `t` ADD INDEX(`a`) /*T![auto_presplit] PRE_SPLIT_REGIONS = AUTO */"},
+		{"ALTER TABLE t ADD INDEX (a) PRE_SPLIT_REGIONS AUTO", specialCmtFlag, "ALTER TABLE `t` ADD INDEX(`a`) /*T![auto_presplit] PRE_SPLIT_REGIONS = AUTO */"},
 		{"ALTER TABLE t ADD PRIMARY KEY (a) CLUSTERED PRE_SPLIT_REGIONS = 4", specialCmtFlag, "ALTER TABLE `t` ADD PRIMARY KEY(`a`) /*T![clustered_index] CLUSTERED */ /*T![pre_split] PRE_SPLIT_REGIONS = 4 */"},
 		{"ALTER TABLE t ADD PRIMARY KEY (a) PRE_SPLIT_REGIONS = 4 NONCLUSTERED", specialCmtFlag, "ALTER TABLE `t` ADD PRIMARY KEY(`a`) /*T![clustered_index] NONCLUSTERED */ /*T![pre_split] PRE_SPLIT_REGIONS = 4 */"},
 		{"ALTER TABLE t ADD INDEX (a) PRE_SPLIT_REGIONS = (between (1, 'a') and (2, 'b') regions 4);", specialCmtFlag, "ALTER TABLE `t` ADD INDEX(`a`) /*T![pre_split] PRE_SPLIT_REGIONS = (BETWEEN (1,_UTF8MB4'a') AND (2,_UTF8MB4'b') REGIONS 4) */"},

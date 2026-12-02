@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/cascades/base"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/zeropool"
@@ -62,6 +63,10 @@ type BuildOptions struct {
 	SourceTable *model.TableInfo
 	// AllowCastArray specifies whether to allow casting to an array type.
 	AllowCastArray bool
+	// DisableFold preserves the expression tree while a caller classifies its dependencies.
+	DisableFold bool
+	// DeferredFunctions are evaluated in the execution context rather than at build time.
+	DeferredFunctions map[string]struct{}
 	// TargetFieldType indicates to cast the expression to the target field type if it is not nil
 	TargetFieldType *types.FieldType
 }
@@ -87,6 +92,17 @@ func WithInputSchemaAndNames(schema *Schema, names types.NameSlice, table *model
 	}
 }
 
+// WithDisableConstantFolding preserves functions when building a simple expression.
+func WithDisableConstantFolding() BuildOption {
+	return func(options *BuildOptions) { options.DisableFold = true }
+}
+
+// WithDeferredFunctions keeps the specified functions as deferred constants.
+// Callers must ensure each function is constant within a statement and has no column arguments.
+func WithDeferredFunctions(functions map[string]struct{}) BuildOption {
+	return func(options *BuildOptions) { options.DeferredFunctions = functions }
+}
+
 // WithAllowCastArray specifies whether to allow casting to an array type.
 func WithAllowCastArray(allow bool) BuildOption {
 	return func(options *BuildOptions) {
@@ -99,6 +115,10 @@ func WithCastExprTo(targetFt *types.FieldType) BuildOption {
 	return func(options *BuildOptions) {
 		options.TargetFieldType = targetFt
 	}
+}
+
+func getCollator(ctx BuildContext, collation string) collate.Collator {
+	return collate.GetCollatorWithCollate(ctx.NewCollationEnabled(), collation)
 }
 
 // BuildSimpleExpr builds a simple expression from an ast node.
@@ -1055,7 +1075,7 @@ func TableInfo2SchemaAndNames(ctx BuildContext, dbName ast.CIStr, tbl *model.Tab
 	}
 	keys := make([]KeyInfo, 0, len(tbl.Indices)+1)
 	for _, idx := range tbl.Indices {
-		if !idx.Unique || idx.State != model.StatePublic {
+		if !idx.Unique || idx.State != model.StatePublic || idx.HasCondition() {
 			continue
 		}
 		ok := true
@@ -1094,8 +1114,13 @@ func TableInfo2SchemaAndNames(ctx BuildContext, dbName ast.CIStr, tbl *model.Tab
 	return schema, names, nil
 }
 
-// ColumnInfos2ColumnsAndNames converts the ColumnInfo to the *Column and NameSlice.
-func ColumnInfos2ColumnsAndNames(ctx BuildContext, dbName, tblName ast.CIStr, colInfos []*model.ColumnInfo, tblInfo *model.TableInfo) ([]*Column, types.NameSlice, error) {
+// ColumnInfos2ColumnsNoExpr converts column metadata to columns and names without
+// resolving virtual generated expressions.
+func ColumnInfos2ColumnsNoExpr(
+	ctx BuildContext,
+	dbName, tblName ast.CIStr,
+	colInfos []*model.ColumnInfo,
+) ([]*Column, types.NameSlice) {
 	columns := make([]*Column, 0, len(colInfos))
 	names := make([]*types.FieldName, 0, len(colInfos))
 	for i, col := range colInfos {
@@ -1116,6 +1141,17 @@ func ColumnInfos2ColumnsAndNames(ctx BuildContext, dbName, tblName ast.CIStr, co
 		}
 		columns = append(columns, newCol)
 	}
+	return columns, names
+}
+
+// ColumnInfos2ColumnsAndNames converts the ColumnInfo to the *Column and NameSlice.
+func ColumnInfos2ColumnsAndNames(
+	ctx BuildContext,
+	dbName, tblName ast.CIStr,
+	colInfos []*model.ColumnInfo,
+	tblInfo *model.TableInfo,
+) ([]*Column, types.NameSlice, error) {
+	columns, names := ColumnInfos2ColumnsNoExpr(ctx, dbName, tblName, colInfos)
 	// Resolve virtual generated column.
 	mockSchema := NewSchema(columns...)
 
@@ -1136,7 +1172,9 @@ func ColumnInfos2ColumnsAndNames(ctx BuildContext, dbName, tblName ast.CIStr, co
 			if err != nil {
 				return nil, nil, errors.Trace(err)
 			}
-			e, err := BuildSimpleExpr(ctx, expr, WithInputSchemaAndNames(mockSchema, names, tblInfo), WithAllowCastArray(true))
+			e, err := BuildSimpleExpr(ctx, expr,
+				WithInputSchemaAndNames(mockSchema, names, tblInfo),
+				WithAllowCastArray(true))
 			if err != nil {
 				return nil, nil, errors.Trace(err)
 			}

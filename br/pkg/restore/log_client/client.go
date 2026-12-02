@@ -18,7 +18,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -28,12 +27,12 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
-	"github.com/fatih/color"
 	"github.com/opentracing/opentracing-go"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/kvproto/pkg/encryptionpb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/br/pkg/checkpoint"
 	"github.com/pingcap/tidb/br/pkg/checksum"
@@ -45,7 +44,9 @@ import (
 	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/br/pkg/metautil"
+	"github.com/pingcap/tidb/br/pkg/operation"
 	"github.com/pingcap/tidb/br/pkg/restore"
+	"github.com/pingcap/tidb/br/pkg/restore/indexrepair"
 	"github.com/pingcap/tidb/br/pkg/restore/ingestrec"
 	importclient "github.com/pingcap/tidb/br/pkg/restore/internal/import_client"
 	"github.com/pingcap/tidb/br/pkg/restore/internal/rawkv"
@@ -61,9 +62,11 @@ import (
 	"github.com/pingcap/tidb/br/pkg/version"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/objstore"
@@ -83,13 +86,11 @@ import (
 
 const MetaKVBatchSize = 64 * 1024 * 1024
 const maxSplitKeysOnce = 10240
+const maxReadMetaKVFilesConcurrency uint = 128
+const defaultTiKVMaxReplicas uint = 3
 
 // rawKVBatchCount specifies the count of entries that the rawkv client puts into TiKV.
 const rawKVBatchCount = 64
-
-// session count for repairing ingest indexes. Currently only one TiDB node executes adding index jobs
-// at the same time and the add-index job concurrency is about min(10, `TiDB CPUs / 4`).
-const defaultRepairIndexSessionCount uint = 10
 
 // LogRestoreManager is a comprehensive wrapper that encapsulates all logic related to log restoration,
 // including concurrency management, checkpoint handling, and file importing for efficient log processing.
@@ -140,7 +141,8 @@ func (l *LogRestoreManager) Close(ctx context.Context) {
 // including concurrency management, checkpoint handling, and file importing(splitting) for efficient log processing.
 type SstRestoreManager struct {
 	restorer         restore.SstRestorer
-	workerPool       *tidbutil.WorkerPool
+	storeCount       uint
+	replicaCount     uint
 	checkpointRunner *checkpoint.CheckpointRunner[checkpoint.RestoreKeyType, checkpoint.RestoreValueType]
 }
 
@@ -153,41 +155,6 @@ func (s *SstRestoreManager) Close(ctx context.Context) {
 	if s.checkpointRunner != nil {
 		s.checkpointRunner.WaitForFinish(ctx, true)
 	}
-}
-
-func NewSstRestoreManager(
-	ctx context.Context,
-	metaClient split.SplitClient,
-	snapFileImporter *snapclient.SnapFileImporter,
-	concurrencyPerStore uint,
-	storeCount uint,
-	sstCheckpointMetaManager checkpoint.SnapshotMetaManagerT,
-) (*SstRestoreManager, error) {
-	var checkpointRunner *checkpoint.CheckpointRunner[checkpoint.RestoreKeyType, checkpoint.RestoreValueType]
-	// This poolSize is similar to full restore, as both workflows are comparable.
-	// The poolSize should be greater than concurrencyPerStore multiplied by the number of stores.
-	poolSize := concurrencyPerStore * 32 * storeCount
-	log.Info("sst restore worker pool", zap.Uint("size", poolSize))
-	sstWorkerPool := tidbutil.NewWorkerPool(poolSize, "sst file")
-
-	s := &SstRestoreManager{
-		workerPool: tidbutil.NewWorkerPool(poolSize, "log manager worker pool"),
-	}
-	if sstCheckpointMetaManager != nil {
-		var err error
-		checkpointRunner, err = checkpoint.StartCheckpointRunnerForRestore(ctx, sstCheckpointMetaManager)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-	}
-	if snapFileImporter.GetMergeSst() {
-		log.Info("create batch sst restorer to restore SST files")
-		s.restorer = restore.NewBatchSstRestorer(ctx, snapFileImporter, metaClient, sstWorkerPool, checkpointRunner)
-	} else {
-		log.Info("create simple sst restorer to restore SST files")
-		s.restorer = restore.NewSimpleSstRestorer(ctx, snapFileImporter, sstWorkerPool, checkpointRunner)
-	}
-	return s, nil
 }
 
 type LogClient struct {
@@ -203,6 +170,7 @@ type LogClient struct {
 	dom           *domain.Domain
 	tlsConf       *tls.Config
 	keepaliveConf keepalive.ClientParameters
+	rateLimit     uint64
 	// regionScanConcurrency controls max in-flight region scan requests to PD.
 	regionScanConcurrency uint
 
@@ -219,6 +187,7 @@ type LogClient struct {
 
 	upstreamClusterID uint64
 	restoreID         uint64
+	operationContext  operation.Context
 	checkRequirements bool
 
 	// the query to insert rows into table `gc_delete_range`, lack of ts.
@@ -235,6 +204,23 @@ type LogClient struct {
 
 func (rc *LogClient) SetRestoreID(restoreID uint64) {
 	rc.restoreID = restoreID
+	rc.setOperationContextRestoreID(restoreID)
+}
+
+// SetOperationContext sets command-scoped metadata used for storage locks.
+func (rc *LogClient) SetOperationContext(operationContext operation.Context) {
+	rc.operationContext = operationContext
+	rc.setOperationContextRestoreID(rc.restoreID)
+}
+
+const operationHintRestoreID = "restore_id"
+
+func (rc *LogClient) setOperationContextRestoreID(restoreID uint64) {
+	if restoreID == 0 {
+		rc.operationContext.SetHintField(operationHintRestoreID, "")
+		return
+	}
+	rc.operationContext.SetHintField(operationHintRestoreID, strconv.FormatUint(restoreID, 10))
 }
 
 func (rc *LogClient) SetCheckRequirements(checkRequirements bool) {
@@ -326,22 +312,20 @@ func (rc *LogClient) rewriteRulesFor(sst SSTs, rules *restoreutils.RewriteRules)
 	return rules, nil
 }
 
-func (rc *LogClient) RestoreSSTFiles(
+// CollectSSTFileSets collects all items from the iterator in advance to avoid blocking during restoration.
+// This approach ensures that we have all necessary data ready for processing,
+// preventing any potential delays caused by waiting for the iterator to yield more items.
+func (rc *LogClient) CollectSSTFileSets(
 	ctx context.Context,
 	compactionsIter iter.TryNextor[SSTs],
 	rules map[int64]*restoreutils.RewriteRules,
-	importModeSwitcher *restore.ImportModeSwitcher,
-	onProgress func(int64),
-) error {
-	begin := time.Now()
-	backupFileSets := make([]restore.BackupFileSet, 0, 8)
-	// Collect all items from the iterator in advance to avoid blocking during restoration.
-	// This approach ensures that we have all necessary data ready for processing,
-	// preventing any potential delays caused by waiting for the iterator to yield more items.
+) (restore.BatchBackupFileSet, int64, error) {
+	backupFileSets := make(restore.BatchBackupFileSet, 0, 8)
+	totalKVs := int64(0)
 	start := time.Now()
 	for r := compactionsIter.TryNext(ctx); !r.Finished; r = compactionsIter.TryNext(ctx) {
 		if r.Err != nil {
-			return r.Err
+			return nil, 0, r.Err
 		}
 		i := r.Item
 
@@ -356,36 +340,68 @@ func (rc *LogClient) RestoreSSTFiles(
 		}
 		newRules, err := rc.rewriteRulesFor(i, rewriteRules)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 
+		sstFiles := i.GetSSTs()
+		for _, f := range sstFiles {
+			totalKVs += int64(f.TotalKvs)
+		}
 		set := restore.BackupFileSet{
 			TableID:      i.TableID(),
-			SSTFiles:     i.GetSSTs(),
+			SSTFiles:     sstFiles,
 			RewriteRules: newRules,
 		}
 		backupFileSets = append(backupFileSets, set)
 	}
+	log.Info("[Compacted SST Restore] Collected SST files",
+		zap.Int("sst-file-count", len(backupFileSets)),
+		zap.Int64("total-kvs", totalKVs),
+		zap.Duration("iterate-take", time.Since(start)))
+	return backupFileSets, totalKVs, nil
+}
+
+// RestoreSSTFileSets restores pre-collected SST file sets.
+func (rc *LogClient) RestoreSSTFileSets(
+	ctx context.Context,
+	backupFileSets restore.BatchBackupFileSet,
+	importModeSwitcher *restore.ImportModeSwitcher,
+	online bool,
+	snapshotRestoreDataSize uint64,
+	checkpointCompactedSSTSize uint64,
+	onProgress func(int64),
+) error {
+	begin := time.Now()
 	if len(backupFileSets) == 0 {
 		log.Info("[Compacted SST Restore] No SST files found for restoration.")
 		return nil
 	}
-	err := importModeSwitcher.GoSwitchToImportMode(ctx)
-	if err != nil {
+	if err := rc.adjustTiKVFlowControlForCompactedSSTRestore(
+		ctx,
+		backupFileSets,
+		snapshotRestoreDataSize,
+		checkpointCompactedSSTSize,
+	); err != nil {
 		return errors.Trace(err)
 	}
-	defer func() {
-		switchErr := importModeSwitcher.SwitchToNormalMode(ctx)
-		if switchErr != nil {
-			log.Warn("[Compacted SST Restore] Failed to switch back to normal mode after restoration.", zap.Error(switchErr))
+
+	if !online {
+		err := importModeSwitcher.GoSwitchToImportMode(ctx)
+		if err != nil {
+			return errors.Trace(err)
 		}
-	}()
+		defer func() {
+			switchErr := importModeSwitcher.SwitchToNormalMode(ctx)
+			if switchErr != nil {
+				log.Warn("[Compacted SST Restore] Failed to switch back to normal mode after restoration.", zap.Error(switchErr))
+			}
+		}()
+	}
 
 	log.Info("[Compacted SST Restore] Start to restore SST files",
-		zap.Int("sst-file-count", len(backupFileSets)), zap.Duration("iterate-take", time.Since(start)))
-	start = time.Now()
+		zap.Int("sst-file-count", len(backupFileSets)))
 	defer func() {
-		log.Info("[Compacted SST Restore] Restore SST files finished", zap.Duration("restore-take", time.Since(start)))
+		log.Info("[Compacted SST Restore] Restore SST files finished", zap.Duration("restore-take", time.Since(begin)))
 	}()
 
 	// To optimize performance and minimize cross-region downloads,
@@ -394,21 +410,24 @@ func (rc *LogClient) RestoreSSTFiles(
 	// where batch processing may lead to increased complexity and potential inefficiencies.
 	// TODO: Future enhancements may explore the feasibility of reintroducing batch restoration
 	// while maintaining optimal performance and resource utilization.
-	err = rc.sstRestoreManager.restorer.GoRestore(onProgress, backupFileSets)
-	if err != nil {
+	if err := rc.sstRestoreManager.restorer.GoRestore(onProgress, backupFileSets); err != nil {
 		return errors.Trace(err)
 	}
-	err = rc.sstRestoreManager.restorer.WaitUntilFinish()
+	err := rc.sstRestoreManager.restorer.WaitUntilFinish()
 
+	var totalKvs, totalBytes, totalSize uint64
 	for _, files := range backupFileSets {
 		for _, f := range files.SSTFiles {
-			log.Info("Collected file.", zap.Uint64("total_kv", f.TotalKvs), zap.Uint64("total_bytes", f.TotalBytes), zap.Uint64("size", f.Size_))
+			totalKvs += f.TotalKvs
+			totalBytes += f.TotalBytes
+			totalSize += f.Size_
 			atomic.AddUint64(&rc.restoreStat.restoreSSTKVCount, f.TotalKvs)
 			atomic.AddUint64(&rc.restoreStat.restoreSSTKVSize, f.TotalBytes)
 			atomic.AddUint64(&rc.restoreStat.restoreSSTPhySize, f.Size_)
 		}
 	}
 	atomic.AddUint64(&rc.restoreStat.restoreSSTTakes, uint64(time.Since(begin)))
+	log.Info("Collected files", zap.Uint64("total_kv", totalKvs), zap.Uint64("total_bytes", totalBytes), zap.Uint64("total_size", totalSize))
 	return err
 }
 
@@ -436,6 +455,10 @@ func (rc *LogClient) SetRawKVBatchClient(
 
 	rc.rawKVClient = rawkv.NewRawKVBatchClient(rawkvClient, rawKVBatchCount)
 	return nil
+}
+
+func (rc *LogClient) SetRateLimit(rateLimit uint64) {
+	rc.rateLimit = rateLimit
 }
 
 func (rc *LogClient) SetCrypter(crypter *backuppb.CipherInfo) {
@@ -553,11 +576,14 @@ func (rc *LogClient) InitClients(
 	sstCheckpointMetaManager checkpoint.SnapshotMetaManagerT,
 	concurrency uint,
 	concurrencyPerStore uint,
+	retainLatestMVCCVersion bool,
 ) error {
 	stores, err := conn.GetAllTiKVStoresWithRetry(ctx, rc.pdClient, util.SkipTiFlash)
 	if err != nil {
 		log.Fatal("failed to get stores", zap.Error(err))
 	}
+	liveStoreCount := liveTiKVStoreCount(stores)
+	replicaCount := rc.getMaxReplica(ctx)
 
 	metaClient := split.NewClient(rc.pdClient, rc.pdHTTPClient, rc.tlsConf, maxSplitKeysOnce, len(stores)+1)
 	importCli := importclient.NewImportClient(metaClient, rc.tlsConf, rc.keepaliveConf)
@@ -571,6 +597,13 @@ func (rc *LogClient) InitClients(
 	if err != nil {
 		return errors.Trace(err)
 	}
+	// Keep the global SST restore pool large enough to avoid starving stores when
+	// queued file sets temporarily point to other TiKVs.
+	const sstRestoreWorkerPoolSizePerStore uint = 7186
+	poolSize := sstRestoreWorkerPoolSizePerStore * uint(len(stores))
+	log.Info("sst restore worker pool", zap.Uint("size", poolSize))
+	sstWorkerPool := tidbutil.NewWorkerPool(poolSize, "sst file")
+
 	var createCallBacks []func(*snapclient.SnapFileImporter) error
 	var closeCallBacks []func(*snapclient.SnapFileImporter) error
 	createCallBacks = append(createCallBacks, func(importer *snapclient.SnapFileImporter) error {
@@ -579,25 +612,97 @@ func (rc *LogClient) InitClients(
 	createCallBacks = append(createCallBacks, func(importer *snapclient.SnapFileImporter) error {
 		return importer.CheckBatchDownloadSupport(ctx, stores)
 	})
+	if retainLatestMVCCVersion {
+		createCallBacks = append(createCallBacks, func(importer *snapclient.SnapFileImporter) error {
+			return importer.CheckBatchDownloadLatestMVCCSupport(ctx, stores)
+		})
+	} else {
+		createCallBacks = append(createCallBacks, func(importer *snapclient.SnapFileImporter) error {
+			return importer.CheckPeerDownloadRetrySupport(ctx, stores)
+		})
+	}
+	if rc.rateLimit != 0 {
+		createCallBack, closeCallBack := snapclient.SetSpeedLimitCallbacks(ctx, rc.pdClient, sstWorkerPool, rc.rateLimit)
+		createCallBacks = append(createCallBacks, createCallBack)
+		closeCallBacks = append(closeCallBacks, closeCallBack)
+	}
 
 	opt := snapclient.NewSnapFileImporterOptions(
 		rc.cipher, metaClient, importCli, backend,
-		snapclient.RewriteModeKeyspace, stores, concurrencyPerStore, rc.regionScanConcurrency, createCallBacks, closeCallBacks,
+		snapclient.RewriteModeKeyspace, stores, concurrencyPerStore, rc.regionScanConcurrency,
+		retainLatestMVCCVersion, createCallBacks, closeCallBacks,
 	)
 	snapFileImporter, err := snapclient.NewSnapFileImporter(
 		ctx, rc.dom.Store().GetCodec().GetAPIVersion(), snapclient.TiDBCompacted, opt)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	rc.sstRestoreManager, err = NewSstRestoreManager(
-		ctx,
-		metaClient,
-		snapFileImporter,
-		concurrencyPerStore,
-		uint(len(stores)),
-		sstCheckpointMetaManager,
-	)
-	return errors.Trace(err)
+	sstRestoreManager := &SstRestoreManager{storeCount: liveStoreCount, replicaCount: replicaCount}
+	if sstCheckpointMetaManager != nil {
+		var err error
+		sstRestoreManager.checkpointRunner, err = checkpoint.StartCheckpointRunnerForRestore(ctx, sstCheckpointMetaManager)
+		if err != nil {
+			return errors.Trace(err)
+		}
+	}
+	if snapFileImporter.GetMergeSst() {
+		log.Info("create batch sst restorer to restore SST files")
+		sstRestoreManager.restorer = restore.NewBatchSstRestorer(ctx, snapFileImporter, metaClient, sstWorkerPool, sstRestoreManager.checkpointRunner)
+	} else {
+		log.Info("create simple sst restorer to restore SST files")
+		sstRestoreManager.restorer = restore.NewSimpleSstRestorer(ctx, snapFileImporter, sstWorkerPool, sstRestoreManager.checkpointRunner)
+	}
+	rc.sstRestoreManager = sstRestoreManager
+	return nil
+}
+
+func liveTiKVStoreCount(stores []*metapb.Store) uint {
+	var count uint
+	for _, store := range stores {
+		if store.GetState() == metapb.StoreState_Up {
+			count++
+		}
+	}
+	return count
+}
+
+func (rc *LogClient) getMaxReplica(ctx context.Context) uint {
+	if rc.pdHTTPClient == nil {
+		return maxReplicaFromReplicateConfig(nil, errors.New("PD HTTP client is not initialized"))
+	}
+	var resp map[string]any
+	var err error
+	err = utils.WithRetry(ctx, func() error {
+		resp, err = rc.pdHTTPClient.GetReplicateConfig(ctx)
+		return err
+	}, utils.NewAggressivePDBackoffStrategy())
+	return maxReplicaFromReplicateConfig(resp, err)
+}
+
+func maxReplicaFromReplicateConfig(resp map[string]any, err error) uint {
+	if err != nil {
+		log.Warn("failed to get max replicas from PD replicate config, use default value",
+			zap.Uint("default-max-replicas", defaultTiKVMaxReplicas),
+			logutil.ShortError(err))
+		return defaultTiKVMaxReplicas
+	}
+
+	const key = "max-replicas"
+	val, ok := resp[key]
+	if !ok {
+		log.Warn("max replicas not found in PD replicate config, use default value",
+			zap.Uint("default-max-replicas", defaultTiKVMaxReplicas),
+			zap.Any("replicate-config", resp))
+		return defaultTiKVMaxReplicas
+	}
+	replicaCount, ok := val.(float64)
+	if !ok || replicaCount <= 0 {
+		log.Warn("invalid max replicas in PD replicate config, use default value",
+			zap.Uint("default-max-replicas", defaultTiKVMaxReplicas),
+			zap.Any("replicate-config", resp))
+		return defaultTiKVMaxReplicas
+	}
+	return uint(replicaCount)
 }
 
 func (rc *LogClient) InitCheckpointMetadataForCompactedSstRestore(
@@ -633,28 +738,40 @@ func (rc *LogClient) LoadOrCreateCheckpointMetadataForLogRestore(
 	ctx context.Context,
 	restoreStartTS, startTS, restoredTS uint64,
 	gcRatio string,
+	rocksDBMaxBackgroundJobs string,
 	tiflashRecorder *tiflashrec.TiFlashRecorder,
 	logCheckpointMetaManager checkpoint.LogMetaManagerT,
-) (string, error) {
+	snapshotRestoreDataSize uint64,
+	routeFingerprint string,
+) (string, string, uint64, error) {
 	rc.useCheckpoint = true
 
 	// if the checkpoint metadata exists in the external storage, the restore is not
 	// for the first time.
 	exists, err := logCheckpointMetaManager.ExistsCheckpointMetadata(ctx)
 	if err != nil {
-		return "", errors.Trace(err)
+		return "", "", 0, errors.Trace(err)
 	}
 	if exists {
 		// load the checkpoint since this is not the first time to restore
 		log.Info("loading existing log restore checkpoint")
 		meta, err := logCheckpointMetaManager.LoadCheckpointMetadata(ctx)
 		if err != nil {
-			return "", errors.Trace(err)
+			return "", "", 0, errors.Trace(err)
+		}
+		if meta.RouteFingerprint != routeFingerprint {
+			return "", "", 0, errors.Errorf(
+				"restore rename rules do not match the log restore checkpoint: checkpoint fingerprint %q, current fingerprint %q",
+				meta.RouteFingerprint, routeFingerprint)
 		}
 
-		log.Info("reuse gc ratio from checkpoint metadata", zap.String("old-gc-ratio", gcRatio),
-			zap.String("checkpoint-gc-ratio", meta.GcRatio))
-		return meta.GcRatio, nil
+		if meta.RocksDBMaxBackgroundJobs != "" {
+			rocksDBMaxBackgroundJobs = meta.RocksDBMaxBackgroundJobs
+		}
+		log.Info("reuse TiKV config from checkpoint metadata",
+			zap.String("gc-ratio", meta.GcRatio),
+			zap.String("rocksdb-max-background-jobs", rocksDBMaxBackgroundJobs))
+		return meta.GcRatio, rocksDBMaxBackgroundJobs, meta.SnapshotRestoreDataSize, nil
 	}
 
 	// initialize the checkpoint metadata since it is the first time to restore.
@@ -662,22 +779,26 @@ func (rc *LogClient) LoadOrCreateCheckpointMetadataForLogRestore(
 	if tiflashRecorder != nil {
 		items = tiflashRecorder.GetItems()
 	}
-	log.Info("save gc ratio into checkpoint metadata",
+	log.Info("save TiKV config into checkpoint metadata",
 		zap.Uint64("start-ts", startTS), zap.Uint64("restored-ts", restoredTS), zap.Uint64("rewrite-ts", rc.currentTS),
-		zap.String("gc-ratio", gcRatio), zap.Int("tiflash-item-count", len(items)))
+		zap.String("gc-ratio", gcRatio), zap.String("rocksdb-max-background-jobs", rocksDBMaxBackgroundJobs),
+		zap.Int("tiflash-item-count", len(items)))
 	if err := logCheckpointMetaManager.SaveCheckpointMetadata(ctx, &checkpoint.CheckpointMetadataForLogRestore{
-		UpstreamClusterID: rc.upstreamClusterID,
-		RestoreStartTS:    restoreStartTS,
-		RestoredTS:        restoredTS,
-		StartTS:           startTS,
-		RewriteTS:         rc.currentTS,
-		GcRatio:           gcRatio,
-		TiFlashItems:      items,
+		UpstreamClusterID:        rc.upstreamClusterID,
+		RestoreStartTS:           restoreStartTS,
+		RestoredTS:               restoredTS,
+		StartTS:                  startTS,
+		RewriteTS:                rc.currentTS,
+		GcRatio:                  gcRatio,
+		RocksDBMaxBackgroundJobs: rocksDBMaxBackgroundJobs,
+		SnapshotRestoreDataSize:  snapshotRestoreDataSize,
+		RouteFingerprint:         routeFingerprint,
+		TiFlashItems:             items,
 	}); err != nil {
-		return gcRatio, errors.Trace(err)
+		return gcRatio, rocksDBMaxBackgroundJobs, snapshotRestoreDataSize, errors.Trace(err)
 	}
 
-	return gcRatio, nil
+	return gcRatio, rocksDBMaxBackgroundJobs, snapshotRestoreDataSize, nil
 }
 
 type LockedMigrations struct {
@@ -686,7 +807,7 @@ type LockedMigrations struct {
 }
 
 func (rc *LogClient) GetLockedMigrations(ctx context.Context) (ret *LockedMigrations, retErr error) {
-	ext := stream.MigrationExtension(rc.storage)
+	ext := stream.MigrationExtension(rc.storage).WithOperationContext(rc.operationContext)
 	readLock, err := ext.GetReadLock(ctx, "restore stream")
 	if err != nil {
 		return nil, err
@@ -1041,29 +1162,48 @@ func (rc *LogClient) GetBaseIDMapAndMerge(
 	loadSavedIDMap bool,
 	logCheckpointMetaManager checkpoint.LogMetaManagerT,
 	tableMappingManager *stream.TableMappingManager,
+	currentRouteFingerprint string,
 ) error {
 	var (
 		err        error
-		dbMaps     []*backuppb.PitrDBMap
+		backupMeta *backuppb.BackupMeta
 		dbReplaces map[stream.UpstreamID]*stream.DBReplace
 	)
+	validateRouteFingerprint := func(meta *backuppb.BackupMeta) error {
+		if meta == nil || meta.GetPitrIdMapRouteFingerprint() == currentRouteFingerprint {
+			return nil
+		}
+		return errors.Errorf(
+			"restore rename rules do not match the previous PiTR ID map: persisted fingerprint %q, current fingerprint %q",
+			meta.GetPitrIdMapRouteFingerprint(), currentRouteFingerprint)
+	}
 
 	// this is a retry, id map saved last time, load it from external storage
 	if loadSavedIDMap {
 		log.Info("try to load previously saved pitr id maps")
-		dbMaps, err = rc.loadSchemasMap(ctx, rc.restoreTS, logCheckpointMetaManager)
+		backupMeta, err = rc.loadSchemasMap(ctx, rc.restoreTS, logCheckpointMetaManager, false)
 		if err != nil {
 			return errors.Trace(err)
+		}
+		if backupMeta == nil {
+			return errors.Errorf("saved PiTR ID map is missing for restore ID %d at restored TS %d; cannot resume with a predecessor map",
+				rc.restoreID, rc.restoreTS)
+		}
+		if err := validateRouteFingerprint(backupMeta); err != nil {
+			return err
 		}
 	}
 
 	// a new task, but without full snapshot restore, tries to load
 	// schemas map whose `restore-ts`` is the task's `start-ts`.
-	if len(dbMaps) <= 0 && !hasFullBackupStorageConfig {
+	if !loadSavedIDMap && len(backupMeta.GetDbMaps()) <= 0 && !hasFullBackupStorageConfig {
 		log.Info("try to load pitr id maps of the previous task", zap.Uint64("start-ts", rc.startTS))
-		dbMaps, err = rc.loadSchemasMap(ctx, rc.startTS, logCheckpointMetaManager)
+		backupMeta, err = rc.loadSchemasMap(ctx, rc.startTS, logCheckpointMetaManager, true)
 		if err != nil {
 			return errors.Trace(err)
+		}
+		if err := validateRouteFingerprint(backupMeta); err != nil {
+			return err
 		}
 		err := rc.validateNoTiFlashReplica()
 		if err != nil {
@@ -1071,7 +1211,8 @@ func (rc *LogClient) GetBaseIDMapAndMerge(
 		}
 	}
 
-	if len(dbMaps) <= 0 && !hasFullBackupStorageConfig {
+	dbMaps := backupMeta.GetDbMaps()
+	if len(dbMaps) <= 0 && !hasFullBackupStorageConfig && !loadSavedIDMap {
 		log.Error("no id maps found")
 		return errors.New("no base id map found from saved id or last restored PiTR")
 	}
@@ -1081,6 +1222,11 @@ func (rc *LogClient) GetBaseIDMapAndMerge(
 	if len(dbReplaces) != 0 {
 		tableMappingManager.SetFromPiTRIDMap()
 		tableMappingManager.MergeBaseDBReplace(dbReplaces)
+		if loadSavedIDMap {
+			// A routed resume may rescan lifetimes. Do not replace saved filters
+			// and allocated identities with the fresh scan's temporary mappings.
+			tableMappingManager.DBReplaceMap = dbReplaces
+		}
 	}
 	return nil
 }
@@ -1123,15 +1269,15 @@ func SeparateAndSortFilesByCF(files []*backuppb.DataFileInfo) ([]*backuppb.DataF
 	// The error of transactions of meta could happen if restore write CF events successfully,
 	// but failed to restore default CF events.
 	for _, f := range files {
+		if !shouldReadMetaKVFile(f) {
+			if f.Type == backuppb.FileType_Delete {
+				log.Warn("internal error: detected delete file of meta key, skip it", zap.Any("file", f))
+			}
+			continue
+		}
 		if f.Cf == consts.WriteCF {
 			filesInWriteCF = append(filesInWriteCF, f)
-			continue
-		}
-		if f.Type == backuppb.FileType_Delete {
-			log.Warn("internal error: detected delete file of meta key, skip it", zap.Any("file", f))
-			continue
-		}
-		if f.Cf == consts.DefaultCF {
+		} else {
 			filesInDefaultCF = append(filesInDefaultCF, f)
 		}
 	}
@@ -1140,6 +1286,26 @@ func SeparateAndSortFilesByCF(files []*backuppb.DataFileInfo) ([]*backuppb.DataF
 	filesInWriteCF = SortMetaKVFiles(filesInWriteCF)
 
 	return filesInDefaultCF, filesInWriteCF
+}
+
+func shouldReadMetaKVFile(file *backuppb.DataFileInfo) bool {
+	if file.Cf == consts.WriteCF {
+		return true
+	}
+	if file.Type == backuppb.FileType_Delete {
+		return false
+	}
+	return file.Cf == consts.DefaultCF
+}
+
+func countReadableMetaKVFiles(files []*backuppb.DataFileInfo) int {
+	count := 0
+	for _, file := range files {
+		if shouldReadMetaKVFile(file) {
+			count++
+		}
+	}
+	return count
 }
 
 // LoadAndProcessMetaKVFilesInBatch restores meta kv files to TiKV in strict TS order. It does so in batch and after
@@ -1292,14 +1458,28 @@ func (rc *LogClient) filterAndSortKvEntriesFromFiles(
 	}
 
 	// read all entries from files.
-	for _, f := range files {
-		es, filteredOutEs, err := rc.ReadFilteredEntriesFromFiles(ctx, f, filterTS)
-		if err != nil {
+	if len(files) > 0 {
+		eg, egCtx := errgroup.WithContext(ctx)
+		workerPool := tidbutil.NewWorkerPool(min(uint(len(files)), maxReadMetaKVFilesConcurrency), "read meta kv files")
+		var entriesLock sync.Mutex
+		for _, f := range files {
+			file := f
+			workerPool.ApplyOnErrorGroup(eg, func() error {
+				es, filteredOutEs, err := rc.ReadFilteredEntriesFromFiles(egCtx, file, filterTS)
+				if err != nil {
+					return errors.Trace(err)
+				}
+
+				entriesLock.Lock()
+				curKvEntries = append(curKvEntries, es...)
+				filteredOutKvEntries = append(filteredOutKvEntries, filteredOutEs...)
+				entriesLock.Unlock()
+				return nil
+			})
+		}
+		if err := eg.Wait(); err != nil {
 			return nil, nil, errors.Trace(err)
 		}
-
-		curKvEntries = append(curKvEntries, es...)
-		filteredOutKvEntries = append(filteredOutKvEntries, filteredOutEs...)
 	}
 
 	// sort these entries.
@@ -1324,7 +1504,7 @@ func (rc *LogClient) restoreAndRewriteMetaKvEntries(
 
 	for _, entry := range entries {
 		log.Debug("before rewriting entry", zap.Uint64("key-ts", entry.Ts), zap.Int("key-len", len(entry.E.Key)),
-			zap.Int("value-len", len(entry.E.Value)), zap.ByteString("key", entry.E.Key))
+			zap.Int("value-len", len(entry.E.Value)), logutil.Key("key", entry.E.Key))
 
 		newEntry, err := sr.RewriteMetaKvEntry(&entry.E, columnFamily)
 		if err != nil {
@@ -1340,7 +1520,7 @@ func (rc *LogClient) restoreAndRewriteMetaKvEntries(
 			return 0, 0, errors.Trace(err)
 		}
 		log.Debug("after rewrite entry", zap.Int("new-key-len", len(newEntry.Key)),
-			zap.Int("new-value-len", len(entry.E.Value)), zap.ByteString("new-key", newEntry.Key))
+			zap.Int("new-value-len", len(entry.E.Value)), logutil.Key("new-key", newEntry.Key))
 
 		failpoint.Inject("failed-to-restore-metakv", func(_ failpoint.Value) {
 			failpoint.Return(0, 0, errors.Errorf("failpoint: failed to restore metakv"))
@@ -1444,24 +1624,26 @@ func (rc *LogClient) SetTableModeToNormal(ctx context.Context, schemaReplace *st
 			continue
 		}
 
-		// verify schema exists in info schema
-		_, exists := infoSchema.SchemaByID(dbReplace.DbID)
-		if !exists {
-			log.Info("schema doesn't exist in info schema, skipping",
-				zap.Int64("schemaID", dbReplace.DbID), zap.String("schemaName", dbReplace.Name))
-			continue
-		}
-
 		for _, tableReplace := range dbReplace.TableMap {
 			if tableReplace.FilteredOut {
+				continue
+			}
+			dbID := tableReplace.EffectiveDBID(dbReplace)
+			dbName := tableReplace.EffectiveDBName(dbReplace)
+
+			// A cross-schema table route can target a schema different from the
+			// DBReplace that owns the upstream table ID.
+			if _, exists := infoSchema.SchemaByID(dbID); !exists {
+				log.Info("schema doesn't exist in info schema, skipping",
+					zap.Int64("schemaID", dbID), zap.String("schemaName", dbName))
 				continue
 			}
 
 			// verify table exists in info schema and is in restore mode
 			tbl, exist := infoSchema.TableByID(ctx, tableReplace.TableID)
-			if !exist || tbl.Meta().DBID != dbReplace.DbID {
+			if !exist || tbl.Meta().DBID != dbID {
 				log.Info("table doesn't exist in info schema, skipping",
-					zap.Int64("schemaID", dbReplace.DbID),
+					zap.Int64("schemaID", dbID),
 					zap.Int64("tableID", tableReplace.TableID),
 					zap.String("tableName", tableReplace.Name))
 				continue
@@ -1470,14 +1652,13 @@ func (rc *LogClient) SetTableModeToNormal(ctx context.Context, schemaReplace *st
 			// only set back tables that are in restore mode
 			if tbl.Meta().Mode != model.TableModeRestore {
 				log.Warn("table not in restore mode, skipping",
-					zap.Int64("schemaID", dbReplace.DbID),
+					zap.Int64("schemaID", dbID),
 					zap.Int64("tableID", tableReplace.TableID),
 					zap.String("tableName", tableReplace.Name),
 					zap.Any("tableMode", tbl.Meta().Mode))
 				continue
 			}
 
-			dbID := dbReplace.DbID
 			tableID := tableReplace.TableID
 			// TODO, use batch when available in DDL
 			log.Info("altering table mode", zap.Int64("schemaID", dbID), zap.Any("table id", tableID))
@@ -1487,6 +1668,84 @@ func (rc *LogClient) SetTableModeToNormal(ctx context.Context, schemaReplace *st
 			}
 		}
 	}
+	return nil
+}
+
+// RebaseAutoIncrementIDForSepAutoIncTables syncs the autoid service's in-memory
+// allocator to the persisted TiKV value for every restored AUTO_ID_CACHE=1 table.
+//
+// Tables with AUTO_ID_CACHE=1 (TableInfo.SepAutoInc()) have their auto-increment
+// counter served by the centralized autoid service. PiTR log replay restores the
+// persisted counter via raw KV writes but never notifies the autoid service, so
+// its cached in-memory base can remain stale and hand out already-restored IDs,
+// producing duplicate-key errors on the first insert after restore. Reading the
+// persisted value and force-rebasing the allocator repairs the stale cache.
+// See https://github.com/pingcap/tidb/issues/69485.
+func (rc *LogClient) RebaseAutoIncrementIDForSepAutoIncTables(ctx context.Context, schemaReplace *stream.SchemasReplace) error {
+	infoSchema := rc.dom.InfoSchema()
+	store := rc.dom.Store()
+	for _, dbReplace := range schemaReplace.DbReplaceMap {
+		if dbReplace.FilteredOut {
+			continue
+		}
+		for _, tableReplace := range dbReplace.TableMap {
+			if tableReplace.FilteredOut {
+				continue
+			}
+			dbID := tableReplace.EffectiveDBID(dbReplace)
+			if err := rc.rebaseAutoIncrementIDForTable(ctx, store, infoSchema, dbID, tableReplace.TableID); err != nil {
+				// A stale allocator can reuse restored IDs. Do not report restore
+				// success unless every required allocator repair has succeeded.
+				return errors.Annotatef(err,
+					"failed to rebase auto-increment allocator after PiTR log replay (schema ID %d, table ID %d, table %q)",
+					dbID, tableReplace.TableID, tableReplace.Name)
+			}
+		}
+	}
+	return nil
+}
+
+// rebaseAutoIncrementIDForTable force-rebases the autoid service for a single
+// AUTO_ID_CACHE=1 table to the auto-increment counter currently persisted in
+// TiKV. It is a no-op for tables that do not use a separated auto-increment
+// allocator or that no longer exist in the info schema.
+func (rc *LogClient) rebaseAutoIncrementIDForTable(ctx context.Context, store kv.Storage, infoSchema infoschema.InfoSchema, dbID, tableID int64) error {
+	tbl, ok := infoSchema.TableByID(ctx, tableID)
+	if !ok {
+		return nil
+	}
+	tblInfo := tbl.Meta()
+	if !tblInfo.SepAutoInc() {
+		return nil
+	}
+	alloc := tbl.Allocators(nil).Get(autoid.AutoIncrementType)
+	if alloc == nil {
+		return nil
+	}
+	// Read the persisted auto-increment counter directly from TiKV, bypassing the
+	// autoid service cache which is exactly the stale state we want to repair.
+	var persisted int64
+	if err := kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+		var err error
+		persisted, err = meta.NewMutator(txn).GetAutoIDAccessors(dbID, tableID).IncrementID(model.TableInfoVersion5).Get()
+		return err
+	}); err != nil {
+		return errors.Trace(err)
+	}
+	if persisted <= 0 {
+		return nil
+	}
+	// The persisted value is the last allocated ID, so ForceRebase makes the next
+	// allocation persisted+1. It is idempotent when the service already sits at
+	// this value: the persisted counter is untouched and only the in-memory base
+	// is refreshed.
+	if err := alloc.ForceRebase(persisted); err != nil {
+		return errors.Trace(err)
+	}
+	log.Info("rebased auto-increment allocator after PiTR log replay",
+		zap.Int64("schemaID", dbID),
+		zap.Int64("tableID", tableID),
+		zap.Int64("persistedBase", persisted))
 	return nil
 }
 
@@ -1691,328 +1950,18 @@ func (rc *LogClient) ResetTiflashReplicas(ctx context.Context, sqls []string, g 
 	return eg.Wait()
 }
 
-func colsToStr(cols []ast.CIStr) string {
-	var str strings.Builder
-	for i, col := range cols {
-		if i != 0 {
-			str.WriteString(",")
-		}
-		str.WriteString(col.O)
-	}
-	return str.String()
-}
-
-const (
-	alterTableDropIndexSQL         = "ALTER TABLE %n.%n DROP INDEX %n"
-	alterTableAddIndexFormat       = "ALTER TABLE %%n.%%n ADD INDEX %%n(%s)"
-	alterTableAddUniqueIndexFormat = "ALTER TABLE %%n.%%n ADD UNIQUE KEY %%n(%s)"
-	alterTableAddPrimaryFormat     = "ALTER TABLE %%n.%%n ADD PRIMARY KEY (%s) NONCLUSTERED"
-	alterTableAddForeignKeyFormat  = "ALTER TABLE %%n.%%n ADD CONSTRAINT %%n FOREIGN KEY (%s) REFERENCES %%n.%%n (%s)"
-	alterTableDropForeignKeyFormat = "ALTER TABLE %n.%n DROP FOREIGN KEY %n"
-)
-
-func (rc *LogClient) generateRepairIngestIndexSQLs(
-	ctx context.Context,
-	ingestRecorder *ingestrec.IngestRecorder,
-	logCheckpointMetaManager checkpoint.LogMetaManagerT,
-) ([]checkpoint.CheckpointIngestIndexRepairSQL, []checkpoint.CheckpointForeignKeyUpdateSQL, bool, error) {
-	var sqls []checkpoint.CheckpointIngestIndexRepairSQL
-	var fkSqls []checkpoint.CheckpointForeignKeyUpdateSQL
-	if rc.useCheckpoint {
-		exists, err := logCheckpointMetaManager.ExistsCheckpointIngestIndexRepairSQLs(ctx)
-		if err != nil {
-			return sqls, fkSqls, false, errors.Trace(err)
-		}
-		if exists {
-			checkpointSQLs, err := logCheckpointMetaManager.LoadCheckpointIngestIndexRepairSQLs(ctx)
-			if err != nil {
-				return sqls, fkSqls, false, errors.Trace(err)
-			}
-			sqls = checkpointSQLs.SQLs
-			fkSqls = checkpointSQLs.FKSQLs
-			log.Info("load ingest index repair sqls from checkpoint", zap.String("category", "ingest"), zap.Reflect("sqls", sqls))
-			return sqls, fkSqls, true, nil
-		}
-	}
-
-	if err := ingestRecorder.UpdateIndexInfo(ctx, rc.dom.InfoSchema()); err != nil {
-		return sqls, fkSqls, false, errors.Trace(err)
-	}
-	if err := ingestRecorder.IterateForeignKeys(func(fkRecord *ingestrec.ForeignKeyRecord) error {
-		var (
-			addSQL  strings.Builder
-			addArgs []any = make([]any, 0, 7+len(fkRecord.Cols)+len(fkRecord.RefCols))
-		)
-		childCols := colsToStr(fkRecord.Cols)
-		parentCols := colsToStr(fkRecord.RefCols)
-		fmt.Fprintf(&addSQL, alterTableAddForeignKeyFormat, childCols, parentCols)
-		addArgs = append(addArgs,
-			fkRecord.ChildSchemaNameO, fkRecord.ChildTableNameO, fkRecord.Name.O, fkRecord.RefSchema.O, fkRecord.RefTable.O,
-		)
-		if onDelete := ast.ReferOptionType(fkRecord.OnDelete); onDelete != ast.ReferOptionNoOption {
-			fmt.Fprintf(&addSQL, " ON DELETE %s", onDelete.String())
-		}
-		if onUpdate := ast.ReferOptionType(fkRecord.OnUpdate); onUpdate != ast.ReferOptionNoOption {
-			fmt.Fprintf(&addSQL, " ON UPDATE %s", onUpdate.String())
-		}
-		fkSqls = append(fkSqls, checkpoint.CheckpointForeignKeyUpdateSQL{
-			FKID:       fkRecord.ID,
-			SchemaName: fkRecord.ChildSchemaNameO,
-			TableName:  fkRecord.ChildTableNameO,
-			FKName:     fkRecord.Name.O,
-			AddSQL:     addSQL.String(),
-			AddArgs:    addArgs,
-		})
-		return nil
-	}); err != nil {
-		return sqls, fkSqls, false, errors.Trace(err)
-	}
-	if err := ingestRecorder.Iterate(func(_, indexID int64, info *ingestrec.IngestIndexInfo) error {
-		var (
-			addSQL  strings.Builder
-			addArgs []any = make([]any, 0, 5+len(info.ColumnArgs))
-		)
-		if info.IsPrimary {
-			fmt.Fprintf(&addSQL, alterTableAddPrimaryFormat, info.ColumnList)
-			addArgs = append(addArgs, info.SchemaName.O, info.TableName.O)
-			addArgs = append(addArgs, info.ColumnArgs...)
-		} else if info.IndexInfo.Unique {
-			fmt.Fprintf(&addSQL, alterTableAddUniqueIndexFormat, info.ColumnList)
-			addArgs = append(addArgs, info.SchemaName.O, info.TableName.O, info.IndexInfo.Name.O)
-			addArgs = append(addArgs, info.ColumnArgs...)
-		} else {
-			fmt.Fprintf(&addSQL, alterTableAddIndexFormat, info.ColumnList)
-			addArgs = append(addArgs, info.SchemaName.O, info.TableName.O, info.IndexInfo.Name.O)
-			addArgs = append(addArgs, info.ColumnArgs...)
-		}
-		// WHERE CONDITION
-		if len(info.IndexInfo.ConditionExprString) > 0 {
-			addSQL.WriteString(" WHERE ")
-			addSQL.WriteString(info.IndexInfo.ConditionExprString)
-		}
-		// USING BTREE/HASH/RTREE
-		indexTypeStr := info.IndexInfo.Tp.String()
-		if len(indexTypeStr) > 0 {
-			addSQL.WriteString(" USING ")
-			addSQL.WriteString(indexTypeStr)
-		}
-		// WITH PARSER [...]
-		if info.IndexInfo.FullTextInfo != nil {
-			addSQL.WriteString(" WITH PARSER ")
-			addSQL.WriteString(info.IndexInfo.FullTextInfo.ParserType.SQLName())
-		}
-		// COMMENT [...]
-		if len(info.IndexInfo.Comment) > 0 {
-			addSQL.WriteString(" COMMENT %?")
-			addArgs = append(addArgs, info.IndexInfo.Comment)
-		}
-
-		if info.IndexInfo.Invisible {
-			addSQL.WriteString(" INVISIBLE")
-		} else {
-			addSQL.WriteString(" VISIBLE")
-		}
-
-		if info.IndexInfo.Global {
-			addSQL.WriteString(" GLOBAL")
-		} else {
-			addSQL.WriteString(" LOCAL")
-		}
-
-		sqls = append(sqls, checkpoint.CheckpointIngestIndexRepairSQL{
-			IndexID:    indexID,
-			SchemaName: info.SchemaName,
-			TableName:  info.TableName,
-			IndexName:  info.IndexInfo.Name.O,
-			AddSQL:     addSQL.String(),
-			AddArgs:    addArgs,
-		})
-
-		return nil
-	}); err != nil {
-		return sqls, fkSqls, false, errors.Trace(err)
-	}
-
-	if rc.useCheckpoint && len(sqls) > 0 {
-		if err := logCheckpointMetaManager.SaveCheckpointIngestIndexRepairSQLs(ctx, &checkpoint.CheckpointIngestIndexRepairSQLs{
-			SQLs:   sqls,
-			FKSQLs: fkSqls,
-		}); err != nil {
-			return sqls, fkSqls, false, errors.Trace(err)
-		}
-	}
-	return sqls, fkSqls, false, nil
-}
-
-// RepairIngestIndex drops the indexes from IngestRecorder and re-add them.
+// RepairIngestIndex repairs indexes recorded during log restore using the shared DDL repair.
 func (rc *LogClient) RepairIngestIndex(
 	ctx context.Context,
 	ingestRecorder *ingestrec.IngestRecorder,
-	logCheckpointMetaManager checkpoint.LogMetaManagerT,
+	logCheckpointMetaManager checkpoint.IndexRepairMetaManager,
 	g glue.Glue,
+	addIndexSQLStorage storeapi.Storage,
 ) error {
-	sqls, fkSqls, fromCheckpoint, err := rc.generateRepairIngestIndexSQLs(ctx, ingestRecorder, logCheckpointMetaManager)
-	if err != nil {
-		return errors.Trace(err)
+	if !rc.useCheckpoint {
+		logCheckpointMetaManager = nil
 	}
-
-	info := rc.dom.InfoSchema()
-	console := glue.GetConsole(g)
-	for i, sql := range sqls {
-		tableInfo, err := info.TableByName(ctx, sql.SchemaName, sql.TableName)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		sqls[i].OldIndexIDFound = false
-		sqls[i].IndexRepaired = false
-		if fromCheckpoint {
-			for _, idx := range tableInfo.Indices() {
-				indexInfo := idx.Meta()
-				if indexInfo.ID == sql.IndexID {
-					// the original index id is not dropped
-					sqls[i].OldIndexIDFound = true
-					break
-				}
-				// what if index's state is not public?
-				if indexInfo.Name.O == sql.IndexName {
-					progressTitle := fmt.Sprintf("repair ingest index %s for table %s.%s", sql.IndexName, sql.SchemaName, sql.TableName)
-					// find the same name index, but not the same index id,
-					// which means the repaired index id is created
-					if _, err := fmt.Fprintf(console.Out(), "%s ... %s\n", progressTitle, color.HiGreenString("SKIPPED DUE TO CHECKPOINT MODE")); err != nil {
-						return errors.Trace(err)
-					}
-					sqls[i].IndexRepaired = true
-					break
-				}
-			}
-		}
-	}
-	for i, sql := range fkSqls {
-		tableInfo, err := info.TableByName(ctx, ast.NewCIStr(sql.SchemaName), ast.NewCIStr(sql.TableName))
-		if err != nil {
-			return errors.Trace(err)
-		}
-		fkSqls[i].OldForeignKeyFound = false
-		fkSqls[i].ForeignKeyUpdated = false
-		if fromCheckpoint {
-			for _, fk := range tableInfo.Meta().ForeignKeys {
-				if fk.ID == sql.FKID {
-					// the original foreign key id is not dropped
-					fkSqls[i].OldForeignKeyFound = true
-					break
-				}
-				if fk.Name.O == sql.FKName {
-					// find the same name foreign key, but not the same foreign key id,
-					// which means the foreign key is updated and all the indexes are recreated
-					fkSqls[i].ForeignKeyUpdated = true
-					break
-				}
-			}
-		}
-	}
-
-	sessionCount := defaultRepairIndexSessionCount
-	indexSessions, err := createSessions(ctx, g, rc.dom.Store(), sessionCount)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	defer func() {
-		closeSessions(indexSessions)
-	}()
-	workerpool := tidbutil.NewWorkerPool(sessionCount, "repair ingest index")
-	eg, ectx := errgroup.WithContext(ctx)
-	for _, fk := range fkSqls {
-		if fk.ForeignKeyUpdated {
-			continue
-		}
-		if fromCheckpoint && !fk.OldForeignKeyFound {
-			continue
-		}
-		workerpool.ApplyWithIDInErrorGroup(eg, func(id uint64) error {
-			indexSession := indexSessions[id%uint64(len(indexSessions))]
-			if err := indexSession.ExecuteInternal(ectx, alterTableDropForeignKeyFormat, fk.SchemaName, fk.TableName, fk.FKName); err != nil {
-				return errors.Trace(err)
-			}
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
-		return errors.Trace(err)
-	}
-	failpoint.Inject("failed-before-repair-ingest-index", func(v failpoint.Value) {
-		if v != nil && v.(bool) {
-			failpoint.Return(errors.New("failed before repair ingest index"))
-		}
-	})
-	eg, ectx = errgroup.WithContext(ctx)
-	mp := console.StartMultiProgress()
-	for _, sql := range sqls {
-		if sql.IndexRepaired {
-			continue
-		}
-		if ectx.Err() != nil {
-			break
-		}
-		progressTitle := fmt.Sprintf("repair ingest index %s for table %s.%s", sql.IndexName, sql.SchemaName, sql.TableName)
-		w := mp.AddTextBar(progressTitle, 1)
-		workerpool.ApplyWithIDInErrorGroup(eg, func(id uint64) error {
-			defer w.Done()
-
-			indexSession := indexSessions[id%uint64(len(indexSessions))]
-			// TODO: When the TiDB supports the DROP and CREATE the same name index in one SQL,
-			//   the checkpoint for ingest recorder can be removed and directly use the SQL:
-			//      ALTER TABLE db.tbl DROP INDEX `i_1`, ADD IDNEX `i_1` ...
-			//
-			// This SQL is compatible with checkpoint: If one ingest index has been recreated by
-			// the SQL, the index's id would be another one. In the next retry execution, BR can
-			// not find the ingest index's dropped id so that BR regards it as a dropped index by
-			// restored metakv and then skips repairing it.
-
-			// only when first execution or old index id is not dropped
-			if !fromCheckpoint || sql.OldIndexIDFound {
-				if err := indexSession.ExecuteInternal(ectx, alterTableDropIndexSQL, sql.SchemaName.O, sql.TableName.O, sql.IndexName); err != nil {
-					return errors.Trace(err)
-				}
-			}
-			failpoint.Inject("failed-before-create-ingest-index", func(v failpoint.Value) {
-				if v != nil && v.(bool) {
-					failpoint.Return(errors.New("failed before create ingest index"))
-				}
-			})
-			// create the repaired index when first execution or not found it
-			if err := indexSession.ExecuteInternal(ectx, sql.AddSQL, sql.AddArgs...); err != nil {
-				return errors.Trace(err)
-			}
-			w.Increment()
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
-		return errors.Trace(err)
-	}
-	eg, ectx = errgroup.WithContext(ctx)
-	for _, fk := range fkSqls {
-		if fk.ForeignKeyUpdated {
-			continue
-		}
-		workerpool.ApplyWithIDInErrorGroup(eg, func(id uint64) error {
-			indexSession := indexSessions[id%uint64(len(indexSessions))]
-			if err := indexSession.ExecuteInternal(ectx, fk.AddSQL, fk.AddArgs...); err != nil {
-				return errors.Trace(err)
-			}
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
-		return errors.Trace(err)
-	}
-	failpoint.Inject("failed-after-repair-ingest-index", func(v failpoint.Value) {
-		if v != nil && v.(bool) {
-			failpoint.Return(errors.New("failed after repair ingest index"))
-		}
-	})
-
-	return nil
+	return indexrepair.RepairIndexes(ctx, rc.dom, ingestRecorder, logCheckpointMetaManager, g, addIndexSQLStorage)
 }
 
 func (rc *LogClient) RecordDeleteRange(sql *stream.PreDelRangeQuery) {
@@ -2059,6 +2008,7 @@ func (rc *LogClient) InsertGCRows(ctx context.Context) error {
 				}
 				jobIDMap[params.JobID] = newJobID
 			}
+			// These table/index prefixes contain only internal IDs, so keep them visible for diagnostics.
 			log.Info("insert into the delete range",
 				zap.Int64("jobID", newJobID),
 				zap.Int64("elemID", params.ElemID),
@@ -2091,12 +2041,17 @@ func (rc *LogClient) SaveIdMapWithFailPoints(
 	ctx context.Context,
 	manager *stream.TableMappingManager,
 	logCheckpointMetaManager checkpoint.LogMetaManagerT,
+	routeFingerprint string,
 ) error {
+	if err := rc.EnsureTableRouteTargetDatabases(ctx, manager); err != nil {
+		return errors.Trace(err)
+	}
+
 	failpoint.Inject("failed-before-id-maps-saved", func(_ failpoint.Value) {
 		failpoint.Return(errors.New("failpoint: failed before id maps saved"))
 	})
 
-	if err := rc.saveIDMap(ctx, manager, logCheckpointMetaManager); err != nil {
+	if err := rc.saveIDMap(ctx, manager, logCheckpointMetaManager, routeFingerprint); err != nil {
 		return errors.Trace(err)
 	}
 
@@ -2104,6 +2059,154 @@ func (rc *LogClient) SaveIdMapWithFailPoints(
 		failpoint.Return(errors.New("failpoint: failed after id maps saved"))
 	})
 	return nil
+}
+
+// EnsureTableRouteTargetDatabases creates the target schemas needed only by
+// table-level cross-schema routes. These schemas are deliberately created
+// outside DBInfo replay, so their lifetime is not owned by any source database.
+func (rc *LogClient) EnsureTableRouteTargetDatabases(
+	ctx context.Context,
+	manager *stream.TableMappingManager,
+) error {
+	return rc.ensureTableRouteTargetDatabases(ctx, manager, true)
+}
+
+// ValidateTableRouteTargetDatabases verifies that every target schema from a
+// persisted ID map still exists with the persisted ID. A resume must not create
+// a replacement schema because that would invalidate the saved mapping.
+func (rc *LogClient) ValidateTableRouteTargetDatabases(
+	ctx context.Context,
+	manager *stream.TableMappingManager,
+) error {
+	return rc.ensureTableRouteTargetDatabases(ctx, manager, false)
+}
+
+// ValidateTargetTableExistence rejects target tables owned by unrelated objects.
+// Snapshot restore and previous PiTR runs establish ownership by downstream IDs.
+// Their current names can differ from the scanned final names until log replay
+// applies upstream RENAMEs, including moves between historical schema locations.
+func (rc *LogClient) ValidateTargetTableExistence(
+	ctx context.Context,
+	manager *stream.TableMappingManager,
+) error {
+	infoSchema := rc.dom.InfoSchema()
+
+	type tableIdentity struct {
+		dbID    int64
+		tableID int64
+	}
+	// Ownership is independent of the final name, but is scoped to mapped
+	// schema locations. An ID mapped only in another schema cannot authorize
+	// overwriting a table at an unrelated location. Temporary IDs prove no
+	// ownership until the table has actually been restored.
+	ownedIDs := make(map[tableIdentity]struct{})
+	for _, dbReplace := range manager.DBReplaceMap {
+		if dbReplace.FilteredOut {
+			continue
+		}
+		for _, tableReplace := range dbReplace.TableMap {
+			if tableReplace.FilteredOut {
+				continue
+			}
+			dbID := tableReplace.EffectiveDBID(dbReplace)
+			if dbID > 0 && tableReplace.TableID > 0 {
+				ownedIDs[tableIdentity{dbID: dbID, tableID: tableReplace.TableID}] = struct{}{}
+			}
+		}
+	}
+
+	for _, dbReplace := range manager.DBReplaceMap {
+		if dbReplace.FilteredOut {
+			continue
+		}
+		for _, tableReplace := range dbReplace.TableMap {
+			if tableReplace.FilteredOut {
+				continue
+			}
+			dbName := tableReplace.EffectiveDBName(dbReplace)
+			dbInfo, ok := infoSchema.SchemaByName(ast.NewCIStr(dbName))
+			if !ok {
+				continue
+			}
+			tbl, err := infoSchema.TableByName(ctx, ast.NewCIStr(dbName), ast.NewCIStr(tableReplace.Name))
+			if err != nil {
+				if infoschema.ErrTableNotExists.Equal(err) {
+					continue
+				}
+				return errors.Trace(err)
+			}
+			if _, owned := ownedIDs[tableIdentity{dbID: dbInfo.ID, tableID: tbl.Meta().ID}]; owned {
+				continue
+			}
+			return errors.Annotatef(berrors.ErrInvalidArgument,
+				"target table %s.%s already exists with table ID %d, but this restore maps it to table ID %d",
+				dbName, tableReplace.Name, tbl.Meta().ID, tableReplace.TableID)
+		}
+	}
+	return nil
+}
+
+func (rc *LogClient) ensureTableRouteTargetDatabases(
+	ctx context.Context,
+	manager *stream.TableMappingManager,
+	allowCreate bool,
+) error {
+	targets, err := manager.TableRouteTargetDatabases()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	// Validate all creation metadata before any DDL. Otherwise a later
+	// target lacking settings can leave earlier schemas created with IDs
+	// which were never saved in the restore map.
+	if allowCreate {
+		for _, target := range targets {
+			if _, exists := rc.dom.InfoSchema().SchemaByName(ast.NewCIStr(target.Name)); !exists && target.SourceDBInfo == nil {
+				return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
+					"cannot create table-route target database %s: source database settings are unavailable; refusing to use DDL defaults", target.Name)
+			}
+		}
+	}
+	for _, target := range targets {
+		if dbInfo, exists := rc.dom.InfoSchema().SchemaByName(ast.NewCIStr(target.Name)); exists {
+			if dbInfo.ID != target.ID {
+				return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
+					"target database %s has downstream ID %d, expected %d", target.Name, dbInfo.ID, target.ID)
+			}
+			continue
+		}
+		if !allowCreate {
+			return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
+				"persisted table-route target database %s is missing; refusing to create a new schema during PiTR resume",
+				target.Name)
+		}
+		if rc.unsafeSession == nil {
+			return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
+				"cannot create target database %s without a restore session", target.Name)
+		}
+		targetInfo := targetInfoForCreate(target)
+		if err := rc.unsafeSession.CreateDatabaseOnExistError(ctx, targetInfo); err != nil {
+			return errors.Annotatef(err, "failed to create table-route target database %s", target.Name)
+		}
+		dbInfo, exists := rc.dom.InfoSchema().SchemaByName(ast.NewCIStr(target.Name))
+		if !exists {
+			return errors.Annotatef(berrors.ErrRestoreInvalidRewrite,
+				"created target database %s is not visible in the information schema", target.Name)
+		}
+		if err := manager.RebindTableRouteTargetDatabaseID(target.Name, target.ID, dbInfo.ID); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
+}
+
+// targetInfoForCreate builds the DBInfo used to create a table-route target
+// schema after its source metadata has been validated. Charset, collation
+// and placement are preserved instead of falling back to DDL defaults.
+func targetInfoForCreate(target stream.TargetDatabase) *model.DBInfo {
+	targetInfo := target.SourceDBInfo.Clone()
+	targetInfo.ID = target.ID
+	targetInfo.Name = ast.NewCIStr(target.Name)
+	return targetInfo
 }
 
 // called by failpoint, only used for test
@@ -2255,23 +2358,25 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 				if !ok {
 					return errors.Errorf("the deleted table(upstream ID: %d) has no record in replace map", upstreamTableID)
 				}
+				targetDBID := tableReplace.EffectiveDBID(dbReplace)
+				targetDBName := tableReplace.EffectiveDBName(dbReplace)
 
 				args := &model.RefreshMetaArgs{
-					SchemaID:      dbReplace.DbID,
+					SchemaID:      targetDBID,
 					TableID:       tableReplace.TableID,
-					InvolvedDB:    dbReplace.Name,
+					InvolvedDB:    targetDBName,
 					InvolvedTable: tableReplace.Name,
 				}
 
 				log.Info("refreshing deleted table meta",
-					zap.Int64("schemaID", dbReplace.DbID),
-					zap.String("dbName", dbReplace.Name),
+					zap.Int64("schemaID", targetDBID),
+					zap.String("dbName", targetDBName),
 					zap.Any("tableID", tableReplace.TableID),
 					zap.String("tableName", tableReplace.Name))
 				if err := rc.unsafeSession.RefreshMeta(ctx, args); err != nil {
 					return errors.Annotatef(err,
 						"failed to refresh meta for deleted table with schemaID=%d, tableID=%d, dbName=%s, tableName=%s",
-						dbReplace.DbID, tableReplace.TableID, dbReplace.Name, tableReplace.Name)
+						targetDBID, tableReplace.TableID, targetDBName, tableReplace.Name)
 				}
 				deletedTableCount++
 			}
@@ -2284,6 +2389,12 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 		dbReplace, ok := schemasReplace.DbReplaceMap[upstreamDBID]
 		if !ok {
 			return errors.Errorf("the deleted database(upstream ID: %d) has no record in replace map", upstreamDBID)
+		}
+		// A source schema whose selected tables are all routed elsewhere is not
+		// restored, so a deleted table under it must not trigger a DB-level
+		// refresh of the source schema. This mirrors the add/update branch.
+		if !dbReplace.RestoresDatabaseMetadata() {
+			continue
 		}
 		args := &model.RefreshMetaArgs{
 			SchemaID:      dbReplace.DbID,
@@ -2309,7 +2420,7 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 
 	// First, handle database-only operations
 	for upstreamDBID, dbReplace := range schemasReplace.DbReplaceMap {
-		if dbReplace.FilteredOut {
+		if !dbReplace.RestoresDatabaseMetadata() {
 			continue
 		}
 
@@ -2351,21 +2462,23 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 						continue
 					}
 				}
+				targetDBID := tableReplace.EffectiveDBID(dbReplace)
+				targetDBName := tableReplace.EffectiveDBName(dbReplace)
 
 				args := &model.RefreshMetaArgs{
-					SchemaID:      dbReplace.DbID,
+					SchemaID:      targetDBID,
 					TableID:       tableReplace.TableID,
-					InvolvedDB:    dbReplace.Name,
+					InvolvedDB:    targetDBName,
 					InvolvedTable: tableReplace.Name,
 				}
 				log.Info("refreshing regular table meta",
-					zap.Int64("schemaID", dbReplace.DbID),
-					zap.String("dbName", dbReplace.Name),
+					zap.Int64("schemaID", targetDBID),
+					zap.String("dbName", targetDBName),
 					zap.Any("tableID", tableReplace.TableID),
 					zap.String("tableName", tableReplace.Name))
 				if err := rc.unsafeSession.RefreshMeta(ctx, args); err != nil {
 					return errors.Annotatef(err, "failed to refresh meta for table with schemaID=%d, tableID=%d, dbName=%s, tableName=%s",
-						dbReplace.DbID, tableReplace.TableID, dbReplace.Name, tableReplace.Name)
+						targetDBID, tableReplace.TableID, targetDBName, tableReplace.Name)
 				}
 				regularCount++
 			}

@@ -17,77 +17,80 @@ package autoanalyze
 import (
 	"context"
 	"fmt"
-	"math/rand"
 	"net"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
-	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/meta/metadef"
-	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
-	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
+	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/priorityqueue"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/refresher"
-	"github.com/pingcap/tidb/pkg/statistics/handle/lockstats"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"go.uber.org/zap"
 )
 
-// statsAnalyze implements util.StatsAnalyze.
-// statsAnalyze is used to handle auto-analyze and manage analyze jobs.
-type statsAnalyze struct {
-	statsHandle statstypes.StatsHandle
-	// sysProcTracker is used to track sys process like analyze
-	sysProcTracker sysproctrack.Tracker
+// analyzeJobRecorder implements statstypes.AnalyzeJobRecorder in the sessions of a pool.
+type analyzeJobRecorder struct {
+	pool statsutil.SessionPool
+}
+
+// newAnalyzeJobRecorder creates a statstypes.AnalyzeJobRecorder that records the jobs in the
+// sessions of pool. It needs no stats cache.
+func newAnalyzeJobRecorder(pool statsutil.SessionPool) *analyzeJobRecorder {
+	return &analyzeJobRecorder{pool: pool}
+}
+
+// Analyzer analyzes the outdated tables in the background, and manages the analyze jobs.
+type Analyzer struct {
+	*analyzeJobRecorder
+
+	pool statsutil.SessionPool
 	// refresher is used to refresh the analyze job queue and analyze the highest priority tables.
-	// It is only used when auto-analyze priority queue is enabled.
 	refresher *refresher.Refresher
 }
 
-// NewStatsAnalyze creates a new StatsAnalyze.
-func NewStatsAnalyze(
+// NewAnalyzer creates an Analyzer that analyzes the outdated tables in the sessions
+// of pool. It finds them from the stats in statsCache and tableStats.
+func NewAnalyzer(
 	ctx context.Context,
-	statsHandle statstypes.StatsHandle,
+	pool statsutil.SessionPool,
+	procIDs statsutil.AutoAnalyzeProcIDGenerator,
+	tables statsutil.TableInfoGetter,
+	statsCache priorityqueue.StatsCache,
+	tableStats statstypes.NonPseudoPhysicalTableStatsGetter,
 	sysProcTracker sysproctrack.Tracker,
 	ddlNotifier *notifier.DDLNotifier,
-) statstypes.StatsAnalyze {
-	// Usually, we should only create the refresher when auto-analyze priority queue is enabled.
-	// But to allow users to enable auto-analyze priority queue on the fly, we need to create the refresher here.
-	r := refresher.NewRefresher(ctx, statsHandle, sysProcTracker, ddlNotifier)
-	return &statsAnalyze{
-		statsHandle:    statsHandle,
-		sysProcTracker: sysProcTracker,
-		refresher:      r,
+) *Analyzer {
+	r := refresher.NewRefresher(ctx, pool, procIDs, tables, statsCache, tableStats, sysProcTracker, ddlNotifier)
+	return &Analyzer{
+		analyzeJobRecorder: newAnalyzeJobRecorder(pool),
+		pool:               pool,
+		refresher:          r,
 	}
 }
 
 // InsertAnalyzeJob inserts the analyze job to the storage.
-func (sa *statsAnalyze) InsertAnalyzeJob(job *statistics.AnalyzeJob, instance string, procID uint64) error {
-	return statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+func (r *analyzeJobRecorder) InsertAnalyzeJob(job *statistics.AnalyzeJob, instance string, procID uint64) error {
+	return statsutil.CallWithSCtx(r.pool.SPool(), func(sctx sessionctx.Context) error {
 		return insertAnalyzeJob(sctx, job, instance, procID)
 	})
 }
 
-func (sa *statsAnalyze) StartAnalyzeJob(job *statistics.AnalyzeJob) {
-	err := statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+func (r *analyzeJobRecorder) StartAnalyzeJob(job *statistics.AnalyzeJob) {
+	err := statsutil.CallWithSCtx(r.pool.SPool(), func(sctx sessionctx.Context) error {
 		startAnalyzeJob(sctx, job)
 		return nil
 	})
@@ -96,8 +99,8 @@ func (sa *statsAnalyze) StartAnalyzeJob(job *statistics.AnalyzeJob) {
 	}
 }
 
-func (sa *statsAnalyze) UpdateAnalyzeJobProgress(job *statistics.AnalyzeJob, rowCount int64) {
-	err := statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+func (r *analyzeJobRecorder) UpdateAnalyzeJobProgress(job *statistics.AnalyzeJob, rowCount int64) {
+	err := statsutil.CallWithSCtx(r.pool.SPool(), func(sctx sessionctx.Context) error {
 		updateAnalyzeJobProgress(sctx, job, rowCount)
 		return nil
 	})
@@ -106,8 +109,8 @@ func (sa *statsAnalyze) UpdateAnalyzeJobProgress(job *statistics.AnalyzeJob, row
 	}
 }
 
-func (sa *statsAnalyze) FinishAnalyzeJob(job *statistics.AnalyzeJob, failReason error, analyzeType statistics.JobType) {
-	err := statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+func (r *analyzeJobRecorder) FinishAnalyzeJob(job *statistics.AnalyzeJob, failReason error, analyzeType statistics.JobType) {
+	err := statsutil.CallWithSCtx(r.pool.SPool(), func(sctx sessionctx.Context) error {
 		finishAnalyzeJob(sctx, job, failReason, analyzeType)
 		return nil
 	})
@@ -117,8 +120,8 @@ func (sa *statsAnalyze) FinishAnalyzeJob(job *statistics.AnalyzeJob, failReason 
 }
 
 // DeleteAnalyzeJobs deletes the analyze jobs whose update time is earlier than updateTime.
-func (sa *statsAnalyze) DeleteAnalyzeJobs(updateTime time.Time) error {
-	return statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+func (sa *Analyzer) DeleteAnalyzeJobs(updateTime time.Time) error {
+	return statsutil.CallWithSCtx(sa.pool.SPool(), func(sctx sessionctx.Context) error {
 		_, _, err := statsutil.ExecRows(sctx, "DELETE FROM mysql.analyze_jobs WHERE update_time < CONVERT_TZ(%?, '+00:00', @@TIME_ZONE)", updateTime.UTC().Format(types.TimeFormat))
 		return err
 	})
@@ -126,16 +129,19 @@ func (sa *statsAnalyze) DeleteAnalyzeJobs(updateTime time.Time) error {
 
 // CleanupCorruptedAnalyzeJobsOnCurrentInstance cleans up the potentially corrupted analyze job.
 // It only cleans up the jobs that are associated with the current instance.
-func (sa *statsAnalyze) CleanupCorruptedAnalyzeJobsOnCurrentInstance(currentRunningProcessIDs map[uint64]struct{}) error {
-	return statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+// A corrupted analyze job is one that is in a 'pending' or 'running' state,
+// but is associated with a TiDB instance that is either not currently running or has been restarted.
+// We use current running analyze jobs to check whether the analyze job is corrupted.
+func (sa *Analyzer) CleanupCorruptedAnalyzeJobsOnCurrentInstance(currentRunningProcessIDs map[uint64]struct{}) error {
+	return statsutil.CallWithSCtx(sa.pool.SPool(), func(sctx sessionctx.Context) error {
 		return CleanupCorruptedAnalyzeJobsOnCurrentInstance(sctx, currentRunningProcessIDs)
 	}, statsutil.FlagWrapTxn)
 }
 
 // CleanupCorruptedAnalyzeJobsOnDeadInstances removes analyze jobs that may have been corrupted.
 // Specifically, it removes jobs associated with instances that no longer exist in the cluster.
-func (sa *statsAnalyze) CleanupCorruptedAnalyzeJobsOnDeadInstances() error {
-	return statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+func (sa *Analyzer) CleanupCorruptedAnalyzeJobsOnDeadInstances() error {
+	return statsutil.CallWithSCtx(sa.pool.SPool(), func(sctx sessionctx.Context) error {
 		return CleanupCorruptedAnalyzeJobsOnDeadInstances(sctx)
 	}, statsutil.FlagWrapTxn)
 }
@@ -283,8 +289,8 @@ func CleanupCorruptedAnalyzeJobsOnDeadInstances(
 
 // HandleAutoAnalyze analyzes the outdated tables. (The change percent of the table exceeds the threshold)
 // It also analyzes newly created tables and newly added indexes.
-func (sa *statsAnalyze) HandleAutoAnalyze() (analyzed bool) {
-	if err := statsutil.CallWithSCtx(sa.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+func (sa *Analyzer) HandleAutoAnalyze() (analyzed bool) {
+	if err := statsutil.CallWithSCtx(sa.pool.SPool(), func(sctx sessionctx.Context) error {
 		analyzed = sa.handleAutoAnalyze(sctx)
 		return nil
 	}); err != nil {
@@ -293,40 +299,18 @@ func (sa *statsAnalyze) HandleAutoAnalyze() (analyzed bool) {
 	return
 }
 
-// AnalyzeVersionMatchesForTable reports whether the table already matches the requested
-// session version. For partitioned tables it checks the global stats and every partition;
-// for non-partitioned tables it checks the table stats alone.
-func (sa *statsAnalyze) AnalyzeVersionMatchesForTable(tblInfo *model.TableInfo, requestedVersion int) bool {
-	globalStats := sa.statsHandle.GetPhysicalTableStats(tblInfo.ID, tblInfo)
-	if !statistics.AnalyzeVersionMatchesForTableStats(globalStats, requestedVersion) {
-		return false
-	}
-
-	pi := tblInfo.GetPartitionInfo()
-	if pi == nil {
-		return true
-	}
-	for _, def := range pi.Definitions {
-		partitionStats := sa.statsHandle.GetPhysicalTableStats(def.ID, tblInfo)
-		if !statistics.AnalyzeVersionMatchesForTableStats(partitionStats, requestedVersion) {
-			return false
-		}
-	}
-	return true
-}
-
 // GetPriorityQueueSnapshot returns the stats priority queue snapshot.
-func (sa *statsAnalyze) GetPriorityQueueSnapshot() (statstypes.PriorityQueueSnapshot, error) {
+func (sa *Analyzer) GetPriorityQueueSnapshot() (statstypes.PriorityQueueSnapshot, error) {
 	return sa.refresher.GetPriorityQueueSnapshot()
 }
 
 // ClosePriorityQueue closes the stats priority queue if initialized.
 // NOTE: This does NOT stop the analyze worker. Only the priority queue is closed.
-func (sa *statsAnalyze) ClosePriorityQueue() {
+func (sa *Analyzer) ClosePriorityQueue() {
 	sa.refresher.ClosePriorityQueue()
 }
 
-func (sa *statsAnalyze) handleAutoAnalyze(sctx sessionctx.Context) bool {
+func (sa *Analyzer) handleAutoAnalyze(sctx sessionctx.Context) bool {
 	defer func() {
 		if r := recover(); r != nil {
 			statslogutil.StatsLogger().Error(
@@ -336,446 +320,41 @@ func (sa *statsAnalyze) handleAutoAnalyze(sctx sessionctx.Context) bool {
 			)
 		}
 	}()
-	if vardef.EnableAutoAnalyzePriorityQueue.Load() {
-		// During the test, we need to fetch all DML changes before analyzing the highest priority tables.
-		if intest.InTest {
-			sa.refresher.ProcessDMLChangesForTest()
-			sa.refresher.RequeueMustRetryJobsForTest()
-		}
-		analyzed := sa.refresher.AnalyzeHighestPriorityTables(sctx)
-		// During the test, we need to wait for the auto analyze job to be finished.
-		if intest.InTest {
-			sa.refresher.WaitAutoAnalyzeFinishedForTest()
-		}
-		return analyzed
+	// During the test, we need to fetch all DML changes before analyzing the highest priority tables.
+	if intest.InTest {
+		sa.refresher.ProcessDMLChangesForTest()
+		sa.refresher.RequeueMustRetryJobsForTest()
 	}
-
-	parameters := exec.GetAutoAnalyzeParameters(sctx)
-	autoAnalyzeRatio := exec.ParseAutoAnalyzeRatio(parameters[vardef.TiDBAutoAnalyzeRatio])
-	start, end, ok := checkAutoAnalyzeWindow(parameters)
-	if !ok {
-		return false
+	analyzed := sa.refresher.AnalyzeHighestPriorityTables(sctx)
+	// During the test, we need to wait for the auto analyze job to be finished.
+	if intest.InTest {
+		sa.refresher.WaitAutoAnalyzeFinishedForTest()
 	}
-
-	pruneMode := variable.PartitionPruneMode(sctx.GetSessionVars().PartitionPruneMode.Load())
-
-	return RandomPickOneTableAndTryAutoAnalyze(
-		sctx,
-		sa.statsHandle,
-		sa.sysProcTracker,
-		autoAnalyzeRatio,
-		pruneMode,
-		start,
-		end,
-	)
+	return analyzed
 }
 
 // Close closes the auto-analyze worker.
-func (sa *statsAnalyze) Close() {
+func (sa *Analyzer) Close() {
 	sa.refresher.Close()
 }
 
 // CheckAutoAnalyzeWindow determine the time window for auto-analysis and verify if the current time falls within this range.
 func CheckAutoAnalyzeWindow(sctx sessionctx.Context) (startStr, endStr string, ok bool) {
 	parameters := exec.GetAutoAnalyzeParameters(sctx)
-	start, end, ok := checkAutoAnalyzeWindow(parameters)
-	startStr = start.Format("15:04")
-	endStr = end.Format("15:04")
-	return
-}
-
-func checkAutoAnalyzeWindow(parameters map[string]string) (_, _ time.Time, _ bool) {
 	start, end, err := exec.ParseAutoAnalysisWindow(
 		parameters[vardef.TiDBAutoAnalyzeStartTime],
 		parameters[vardef.TiDBAutoAnalyzeEndTime],
 	)
+	startStr = start.Format("15:04")
+	endStr = end.Format("15:04")
 	if err != nil {
 		statslogutil.StatsLogger().Error(
 			"parse auto analyze period failed",
 			zap.Error(err),
 		)
-		return start, end, false
+		return startStr, endStr, false
 	}
-	if !timeutil.WithinDayTimePeriod(start, end, time.Now()) {
-		return start, end, false
-	}
-	return start, end, true
-}
-
-// RandomPickOneTableAndTryAutoAnalyze randomly picks one table and tries to analyze it.
-// 1. If the table is not analyzed, analyze it.
-// 2. If the table is analyzed, analyze it when "tbl.ModifyCount/tbl.Count > autoAnalyzeRatio".
-// 3. If the table is analyzed, analyze its indices when the index is not analyzed.
-// 4. If the table is locked, skip it.
-// Exposed solely for testing.
-func RandomPickOneTableAndTryAutoAnalyze(
-	sctx sessionctx.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
-	autoAnalyzeRatio float64,
-	pruneMode variable.PartitionPruneMode,
-	start, end time.Time,
-) bool {
-	is := sctx.GetLatestInfoSchema().(infoschema.InfoSchema)
-	dbs := infoschema.AllSchemaNames(is)
-	// Shuffle the database and table slice to randomize the order of analyzing tables.
-	rd := rand.New(rand.NewSource(time.Now().UnixNano())) // #nosec G404
-	rd.Shuffle(len(dbs), func(i, j int) {
-		dbs[i], dbs[j] = dbs[j], dbs[i]
-	})
-	// Query locked tables once to minimize overhead.
-	// Outdated lock info is acceptable as we verify table lock status pre-analysis.
-	lockedTables, err := lockstats.QueryLockedTables(statsutil.StatsCtx, sctx)
-	if err != nil {
-		statslogutil.StatsLogger().Warn(
-			"check table lock failed",
-			zap.Error(err),
-		)
-		return false
-	}
-
-	for _, db := range dbs {
-		// Ignore the memory and system database.
-		if metadef.IsMemOrSysDB(strings.ToLower(db)) {
-			continue
-		}
-
-		tbls, err := is.SchemaTableInfos(context.Background(), ast.NewCIStr(db))
-		terror.Log(err)
-		// We shuffle dbs and tbls so that the order of iterating tables is random. If the order is fixed and the auto
-		// analyze job of one table fails for some reason, it may always analyze the same table and fail again and again
-		// when the HandleAutoAnalyze is triggered. Randomizing the order can avoid the problem.
-		// TODO: Design a priority queue to place the table which needs analyze most in the front.
-		rd.Shuffle(len(tbls), func(i, j int) {
-			tbls[i], tbls[j] = tbls[j], tbls[i]
-		})
-
-		// We need to check every partition of every table to see if it needs to be analyzed.
-		for _, tblInfo := range tbls {
-			// Sometimes the tables are too many. Auto-analyze will take too much time on it.
-			// so we need to check the available time.
-			if !timeutil.WithinDayTimePeriod(start, end, time.Now()) {
-				return false
-			}
-			// If table locked, skip analyze all partitions of the table.
-			// FIXME: This check is not accurate, because other nodes may change the table lock status at any time.
-			if _, ok := lockedTables[tblInfo.ID]; ok {
-				continue
-			}
-
-			if tblInfo.IsView() {
-				continue
-			}
-
-			pi := tblInfo.GetPartitionInfo()
-			// No partitions, analyze the whole table.
-			if pi == nil {
-				statsTbl, found := statsHandle.GetNonPseudoPhysicalTableStats(tblInfo.ID)
-				if !found {
-					continue
-				}
-
-				sql := "analyze table %n.%n"
-				analyzed := tryAutoAnalyzeTable(sctx, statsHandle, sysProcTracker, tblInfo, statsTbl, autoAnalyzeRatio, sql, db, tblInfo.Name.O)
-				if analyzed {
-					// analyze one table at a time to let it get the freshest parameters.
-					// others will be analyzed next round which is just 3s later.
-					return true
-				}
-				continue
-			}
-			// Only analyze the partition that has not been locked.
-			partitionDefs := make([]model.PartitionDefinition, 0, len(pi.Definitions))
-			for _, def := range pi.Definitions {
-				if _, ok := lockedTables[def.ID]; !ok {
-					partitionDefs = append(partitionDefs, def)
-				}
-			}
-			partitionStats := getPartitionStats(statsHandle, partitionDefs)
-			if pruneMode == variable.Dynamic {
-				analyzed := tryAutoAnalyzePartitionTableInDynamicMode(
-					sctx,
-					statsHandle,
-					sysProcTracker,
-					tblInfo,
-					partitionDefs,
-					partitionStats,
-					db,
-					autoAnalyzeRatio,
-				)
-				if analyzed {
-					return true
-				}
-				continue
-			}
-			for _, def := range partitionDefs {
-				sql := "analyze table %n.%n partition %n"
-				statsTbl := partitionStats[def.ID]
-				analyzed := tryAutoAnalyzeTable(sctx, statsHandle, sysProcTracker, tblInfo, statsTbl, autoAnalyzeRatio, sql, db, tblInfo.Name.O, def.Name.O)
-				if analyzed {
-					return true
-				}
-			}
-		}
-	}
-
-	return false
-}
-
-func getPartitionStats(
-	statsHandle statstypes.StatsHandle,
-	defs []model.PartitionDefinition,
-) map[int64]*statistics.Table {
-	partitionStats := make(map[int64]*statistics.Table, len(defs))
-
-	for _, def := range defs {
-		stats, found := statsHandle.GetNonPseudoPhysicalTableStats(def.ID)
-		if found {
-			partitionStats[def.ID] = stats
-		}
-	}
-
-	return partitionStats
-}
-
-// Determine whether the table and index require analysis.
-func tryAutoAnalyzeTable(
-	sctx sessionctx.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
-	tblInfo *model.TableInfo,
-	statsTbl *statistics.Table,
-	ratio float64,
-	sql string,
-	params ...any,
-) bool {
-	// 1. If the statistics are either not loaded or are classified as pseudo, there is no need for analyze
-	//    Pseudo statistics can be created by the optimizer, so we need to double check it.
-	// 2. If the table is too small, we don't want to waste time to analyze it.
-	//    Leave the opportunity to other bigger tables.
-	if statsTbl == nil || statsTbl.Pseudo || statsTbl.RealtimeCount < statistics.AutoAnalyzeMinCnt {
-		return false
-	}
-	requestedVersion := sctx.GetSessionVars().AnalyzeVersion
-	versionMatches := analyzeVersionMatches(requestedVersion, statsTbl)
-
-	// Check if the table needs to analyze.
-	if needAnalyze, reason := NeedAnalyzeTable(
-		statsTbl,
-		ratio,
-	); needAnalyze {
-		escaped, err := sqlescape.EscapeSQL(sql, params...)
-		if err != nil {
-			return false
-		}
-		statslogutil.StatsLogger().Info(
-			"auto analyze triggered",
-			zap.String("sql", escaped),
-			zap.String("reason", reason),
-		)
-
-		exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, requestedVersion, !versionMatches, sql, params...)
-
-		return true
-	}
-
-	// Whether the table needs to analyze or not, we need to check the indices of the table.
-	for _, idx := range tblInfo.Indices {
-		if idxStats := statsTbl.GetIdx(idx.ID); idxStats == nil && !statsTbl.ColAndIdxExistenceMap.HasAnalyzed(idx.ID, true) && idx.State == model.StatePublic {
-			// Columnar index doesn't need stats yet.
-			if idx.IsColumnarIndex() {
-				continue
-			}
-			sqlWithIdx := sql + " index %n"
-			paramsWithIdx := append(params, idx.Name.O)
-			escaped, err := sqlescape.EscapeSQL(sqlWithIdx, paramsWithIdx...)
-			if err != nil {
-				return false
-			}
-
-			statslogutil.StatsLogger().Info(
-				"auto analyze for unanalyzed indexes",
-				zap.String("sql", escaped),
-			)
-			exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, requestedVersion, !versionMatches, sqlWithIdx, paramsWithIdx...)
-			return true
-		}
-	}
-	return false
-}
-
-// NeedAnalyzeTable checks if we need to analyze the table:
-//  1. If the table has never been analyzed, we need to analyze it.
-//  2. If the table had been analyzed before, we need to analyze it when
-//     "tbl.ModifyCount/tbl.Count > autoAnalyzeRatio" and the current time is
-//     between `start` and `end`.
-//
-// Exposed for test.
-func NeedAnalyzeTable(tbl *statistics.Table, autoAnalyzeRatio float64) (bool, string) {
-	analyzed := tbl.IsAnalyzed()
-	if !analyzed {
-		return true, "table unanalyzed"
-	}
-	// Auto analyze is disabled.
-	if autoAnalyzeRatio == 0 {
-		return false, ""
-	}
-	// No need to analyze it.
-	tblCnt := float64(tbl.RealtimeCount)
-	if histCnt := tbl.GetAnalyzeRowCount(); histCnt > 0 {
-		tblCnt = histCnt
-	}
-	if float64(tbl.ModifyCount)/tblCnt <= autoAnalyzeRatio {
-		return false, ""
-	}
-	return true, fmt.Sprintf("too many modifications(%v/%v>%v)", tbl.ModifyCount, tblCnt, autoAnalyzeRatio)
-}
-
-// It is very similar to tryAutoAnalyzeTable, but it commits the analyze job in batch for partitions.
-func tryAutoAnalyzePartitionTableInDynamicMode(
-	sctx sessionctx.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
-	tblInfo *model.TableInfo,
-	partitionDefs []model.PartitionDefinition,
-	partitionStats map[int64]*statistics.Table,
-	db string,
-	ratio float64,
-) bool {
-	requestedVersion := sctx.GetSessionVars().AnalyzeVersion
-	versionMatches := analyzeVersionMatchesForPartitions(
-		requestedVersion,
-		partitionDefs,
-		partitionStats,
-	)
-	analyzePartitionBatchSize := int(vardef.AutoAnalyzePartitionBatchSize.Load())
-	needAnalyzePartitionNames := make([]any, 0, len(partitionDefs))
-
-	for _, def := range partitionDefs {
-		partitionStats := partitionStats[def.ID]
-		// 1. If the statistics are either not loaded or are classified as pseudo, there is no need for analyze.
-		//	  Pseudo statistics can be created by the optimizer, so we need to double check it.
-		// 2. If the table is too small, we don't want to waste time to analyze it.
-		//    Leave the opportunity to other bigger tables.
-		if partitionStats == nil || partitionStats.Pseudo || partitionStats.RealtimeCount < statistics.AutoAnalyzeMinCnt {
-			continue
-		}
-		if needAnalyze, reason := NeedAnalyzeTable(
-			partitionStats,
-			ratio,
-		); needAnalyze {
-			needAnalyzePartitionNames = append(needAnalyzePartitionNames, def.Name.O)
-			statslogutil.StatsLogger().Info(
-				"need to auto analyze",
-				zap.String("database", db),
-				zap.String("table", tblInfo.Name.String()),
-				zap.String("partition", def.Name.O),
-				zap.String("reason", reason),
-			)
-		}
-	}
-
-	getSQL := func(prefix, suffix string, numPartitions int) string {
-		var sqlBuilder strings.Builder
-		sqlBuilder.WriteString(prefix)
-		for i := range numPartitions {
-			if i != 0 {
-				sqlBuilder.WriteString(",")
-			}
-			sqlBuilder.WriteString(" %n")
-		}
-		sqlBuilder.WriteString(suffix)
-		return sqlBuilder.String()
-	}
-
-	if len(needAnalyzePartitionNames) > 0 {
-		statslogutil.StatsLogger().Info("start to auto analyze",
-			zap.String("database", db),
-			zap.String("table", tblInfo.Name.String()),
-			zap.Any("partitions", needAnalyzePartitionNames),
-			zap.Int("analyze partition batch size", analyzePartitionBatchSize),
-		)
-
-		for i := 0; i < len(needAnalyzePartitionNames); i += analyzePartitionBatchSize {
-			start := i
-			end := min(start+analyzePartitionBatchSize, len(needAnalyzePartitionNames))
-
-			// Do batch analyze for partitions.
-			sql := getSQL("analyze table %n.%n partition", "", end-start)
-			params := append([]any{db, tblInfo.Name.O}, needAnalyzePartitionNames[start:end]...)
-
-			statslogutil.StatsLogger().Info(
-				"auto analyze triggered",
-				zap.String("database", db),
-				zap.String("table", tblInfo.Name.String()),
-				zap.Any("partitions", needAnalyzePartitionNames[start:end]),
-			)
-			exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, requestedVersion, !versionMatches, sql, params...)
-		}
-
-		return true
-	}
-	// Check if any index of the table needs to analyze.
-	for _, idx := range tblInfo.Indices {
-		if idx.State != model.StatePublic || statsutil.IsSpecialGlobalIndex(idx, tblInfo) {
-			continue
-		}
-		// Columnar index doesn't need stats yet.
-		if idx.IsColumnarIndex() {
-			continue
-		}
-		// Collect all the partition names that need to analyze.
-		for _, def := range partitionDefs {
-			partitionStats := partitionStats[def.ID]
-			// 1. If the statistics are either not loaded or are classified as pseudo, there is no need for analyze.
-			//    Pseudo statistics can be created by the optimizer, so we need to double check it.
-			if partitionStats == nil || partitionStats.Pseudo {
-				continue
-			}
-			// 2. If the index is not analyzed, we need to analyze it.
-			if !partitionStats.ColAndIdxExistenceMap.HasAnalyzed(idx.ID, true) {
-				needAnalyzePartitionNames = append(needAnalyzePartitionNames, def.Name.O)
-			}
-		}
-		if len(needAnalyzePartitionNames) > 0 {
-			for i := 0; i < len(needAnalyzePartitionNames); i += analyzePartitionBatchSize {
-				start := i
-				end := min(start+analyzePartitionBatchSize, len(needAnalyzePartitionNames))
-
-				sql := getSQL("analyze table %n.%n partition", " index %n", end-start)
-				params := append([]any{db, tblInfo.Name.O}, needAnalyzePartitionNames[start:end]...)
-				params = append(params, idx.Name.O)
-				statslogutil.StatsLogger().Info("auto analyze for unanalyzed",
-					zap.String("database", db),
-					zap.String("table", tblInfo.Name.String()),
-					zap.String("index", idx.Name.String()),
-					zap.Any("partitions", needAnalyzePartitionNames[start:end]),
-				)
-				exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, requestedVersion, !versionMatches, sql, params...)
-			}
-
-			return true
-		}
-	}
-
-	return false
-}
-
-func analyzeVersionMatches(requestedVersion int, tblStats *statistics.Table) bool {
-	return statistics.AnalyzeVersionMatchesForTableStats(tblStats, requestedVersion)
-}
-
-func analyzeVersionMatchesForPartitions(
-	requestedVersion int,
-	partitionDefs []model.PartitionDefinition,
-	partitionStats map[int64]*statistics.Table,
-) bool {
-	for _, def := range partitionDefs {
-		if !statistics.AnalyzeVersionMatchesForTableStats(partitionStats[def.ID], requestedVersion) {
-			return false
-		}
-	}
-	return true
+	return startStr, endStr, timeutil.WithinDayTimePeriod(start, end, time.Now())
 }
 
 // insertAnalyzeJob inserts analyze job into mysql.analyze_jobs and gets job ID for further updating job.
