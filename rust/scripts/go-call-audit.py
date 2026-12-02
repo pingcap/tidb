@@ -3,7 +3,7 @@
 the Go functions it calls.
 
     python3 -I rust/scripts/go-call-audit.py <go-master-tree> [--client-go DIR]
-        [--limit K] [--grep TEXT] [--check | --update]
+        [--limit K] [--grep TEXT] [--check | --update | --changed BASE]
 
 Each non-test Rust fn whose doc comment opens with "Go `X`", "Source `X`"
 or "client-go `X`" ports the Go function X (`Name`, `Type.Method`,
@@ -20,6 +20,11 @@ package the file imports as `p`, and `x.M(...)` is the one method named M
 in the scanned trees (ambiguous method names are skipped). A Rust citation
 resolves by its name, narrowed by a qualifier that is a receiver type or a
 package name. Unresolved edges are skipped, never reported.
+
+--changed BASE lists only ports in Rust files changed since BASE (git diff
+against the working tree): the review of a commit's ports, whose rows
+the author answers -- a call to add, a counterpart to cite or name by Go,
+or Rust structure doing the job.
 
 The client-go tree defaults to the module the Go tree's go.mod pins.
 --check fails when the count exceeds go-call-audit.baseline; --update
@@ -75,6 +80,7 @@ RUST_FN = re.compile(
     r"^\s*(?:pub(?:\([\w:]+\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)"
 )
 WORD = re.compile(r"\b[A-Za-z_]\w*\b")
+IMPL_DROP = re.compile(r"^\s*impl(?:<[^>]*>)?\s+(?:std::ops::)?Drop\s+for\s+(\w+)")
 # A module's Go home: the first Go file, else package, its `//!` docs name
 # (client-go paths have no `pkg/` prefix).
 GO_HOME_FILE = re.compile(r"`((?:pkg/|txnkv/|tikv/|internal/|config/|oracle/|util/|kv/|rawkv/|tikvrpc/|metrics/|error/)[\w/.-]*?\.go)")
@@ -389,7 +395,17 @@ def rust_fns():
                 last = stripped.count("\n", 0, j)
                 raw_body = "\n".join(lines[idx : last + 1])
                 literals = frozenset(l for l in RUST_STR.findall(raw_body) if len(l) >= 8)
-                out.append((rel, idx + 1, name, claim, words, home, checks, literals))
+                out.append((rel, idx + 1, name, claim, words, home, checks, literals, last + 1))
+                # Go `defer f()` is often a Rust `Drop`: a port that names the
+                # type reaches its `drop` body.
+                if name == "drop":
+                    for back in range(idx - 1, max(idx - 40, -1), -1):
+                        im = IMPL_DROP.match(lines[back])
+                        if im:
+                            out.append((rel, idx + 1, im.group(1), None, words, None, False, literals, last + 1))
+                            break
+                        if lines[back].startswith("impl"):
+                            break
     return out
 
 
@@ -438,7 +454,7 @@ def main():
     fns = rust_fns()
     bodies = collections.defaultdict(list)  # rust fn name -> [words]
     lits = collections.defaultdict(set)  # rust fn name -> literals
-    for _, _, name, _, words, _, _, literals in fns:
+    for _, _, name, _, words, _, _, literals, _ in fns:
         bodies[name].append(words)
         lits[name] |= literals
     hop1 = {}
@@ -458,7 +474,9 @@ def main():
     idiom_rows = []
     resolved = []
     by_convention = 0
-    for rel, line, name, claim, words, home, checks, _ in fns:
+    spans = {}  # (rel, first line) -> last line
+    for rel, line, name, claim, words, home, checks, _, last in fns:
+        spans[(rel, line)] = last
         gid = resolve_claim(claim, go) if claim else None
         if gid is None and home is not None:
             # The Go-name convention: a fn of a module whose Go home is a
@@ -562,6 +580,37 @@ def main():
             if grep is None or grep in row:
                 rows.append(row)
 
+    if "--changed" in args:
+        import subprocess
+        base = args[args.index("--changed") + 1]
+        changed = subprocess.run(
+            ["git", "diff", "--name-only", base, "--", "."],
+            cwd=RUST, capture_output=True, text=True, check=True,
+        ).stdout.split()
+        changed = {c[len("rust/"):] if c.startswith("rust/") else c for c in changed}
+        diff = subprocess.run(
+            ["git", "diff", "-U0", base, "--", "."],
+            cwd=RUST, capture_output=True, text=True, check=True,
+        ).stdout
+        touched = collections.defaultdict(list)  # rel -> [(start, end)]
+        current = None
+        for line in diff.splitlines():
+            if line.startswith("+++ "):
+                path = line[4:].removeprefix("b/")
+                current = path[len("rust/"):] if path.startswith("rust/") else path
+            elif line.startswith("@@") and current:
+                m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                start, length = int(m.group(1)), int(m.group(2) or 1)
+                touched[current].append((start, start + max(length, 1) - 1))
+        def hit(row):
+            rel, line = row[2:].split(" ", 1)[0].rsplit(":", 1)
+            first = int(line)
+            last = spans.get((rel, first), first)
+            return any(a <= last and first <= b for a, b in touched.get(rel, ()))
+        mine = [r for r in rows if r[2:].split(":", 1)[0] in changed and hit(r)]
+        print(f"## Ports in files changed since {base} missing a Go call edge ({len(mine)})\n")
+        print("\n".join(mine))
+        return
     count = len(rows)
     counts = {"ports_missing_edges": count, "invented_finished_checks": len(idiom_rows)}
     if "--update" in args:

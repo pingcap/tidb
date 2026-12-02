@@ -967,6 +967,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   rebindDroppedResourceGroup's `SetTxnResourceGroup`, getAutoIncrementID's
   `TableIsCached`, and two documented narrowings (TableFromMeta,
   aggDefaultValueMap).
+- [x] R-dup (2026-12-03) one port per Go function: kv.BackOff and
+  IsEQCondFromIn merged into their Go homes (the clock-drawn BackOff never
+  jittered at [0,2)/[0,4) ms); 19 delegating adapters and 42 snapshot /
+  table-source accessors no longer claim the Go function in their first
+  doc line; the census takes go-call-audit's citation rule. Census
+  duplicates 244 -> 87; the rest are trait families (`Plan.ID` per plan
+  layer), interface ports (`kv.Storage`), type adapters
+  (`oracle.GetTimeFromTS` into four Rust time types) and two default
+  stores for `variable.SetSysVar` (tidb-domain, tidb-variable: structural).
+- [x] T-review (2026-12-03) `go-call-audit.py --changed BASE`: the ports a
+  change touches (hunks inside the fn) that miss a Go call edge; the
+  author answers each row (add the call, cite or Go-name the counterpart,
+  or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
+  names a type reaches its `drop` body.
 - [x] T-recover (2026-12-03) `tidb_goruntime::recovered::sprint` is Go's
   `fmt.Sprint(recover())`; nine local copies with invented fallbacks gone;
   index join workers use `get_recover_error` (Go `util.GetRecoverError`).
