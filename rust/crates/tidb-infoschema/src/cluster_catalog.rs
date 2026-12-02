@@ -353,6 +353,10 @@ fn fetch_all_schemas_with_tables<S: MetaSnapshot + ?Sized>(
     keep: &mut dyn FnMut(&GoShared<DBInfo>, &GoShared<TableInfo>) -> bool,
     use_v2: bool,
 ) -> tidb_meta::Result<Vec<GoShared<DBInfo>>> {
+    // Go `fetchSchemasWithTables`.
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/failed-fetch-schemas-with-tables").is_some() {
+        return Err(tidb_meta::MetaError::Helper("failpoint: failed to fetch schemas with tables".to_owned()));
+    }
     let mut databases = Vec::new();
     for mut info in reader.databases()? {
         let tables = if use_v2 && !crate::infoschema_v2::is_special_db(info.name.lowercase()) {

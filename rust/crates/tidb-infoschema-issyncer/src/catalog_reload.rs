@@ -261,6 +261,12 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
         }
     };
 
+    // Go `loadInfoSchema`: "add failpoint to simulate long-running schema
+    // loading scenario".
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/mock-load-schema-long-time").is_some_and(|val| val.bool()) {
+        tidb_log::error("sleep before doing a full load", &[]);
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
     let mut catalog = if cross_ks {
         crate::cross_ks::load_info_schema(snapshot)?
     } else {

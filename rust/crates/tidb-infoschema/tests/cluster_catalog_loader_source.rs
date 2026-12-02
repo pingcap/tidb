@@ -306,6 +306,19 @@ fn loads_databases_tables_and_schema_version_from_stored_bytes() {
     assert_eq!(tables[1].id, 78);
 }
 
+/// Go `TestFetchAllSchemasWithTablesWithFailpoint`'s failpoint half: the
+/// load fails with `fetchSchemasWithTables`' error.
+#[test]
+fn failed_fetch_schemas_with_tables_fails_the_load() {
+    let mut snapshot = recorded_cluster();
+    let _failed = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/issyncer/failed-fetch-schemas-with-tables",
+        "return()",
+    );
+    let error = load_info_schema(&mut snapshot).map(drop).unwrap_err().to_string();
+    assert!(error.ends_with("failpoint: failed to fetch schemas with tables"), "{error}");
+}
+
 #[test]
 fn absent_schema_version_reads_as_go_zero() {
     let mut snapshot = RecordedSnapshot::default();
