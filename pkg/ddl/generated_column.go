@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
+	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 )
@@ -70,27 +71,54 @@ func normalizeGeneratedColumnWeekMode(ctx exprctx.EvalContext, expr ast.ExprNode
 		return nil, errors.Trace(err)
 	}
 	visitor.mode = &mode
-	ast.Walk(normalized, visitor)
+	if !ast.Walk(normalized, visitor) || visitor.nextLiteral != len(visitor.literals) {
+		return nil, errors.New("generated expression literal count changed during WEEK normalization")
+	}
 	return normalized, nil
 }
 
 type generatedColumnWeekModeVisitor struct {
 	// A nil mode scans without modifying the caller's tree.
-	mode  *int
-	found bool
+	mode        *int
+	found       bool
+	literals    []*driver.ValueExpr
+	nextLiteral int
 }
 
 func (v *generatedColumnWeekModeVisitor) Enter(n ast.Node) bool {
+	if literal, ok := n.(*driver.ValueExpr); ok {
+		if v.mode == nil {
+			v.literals = append(v.literals, literal)
+		} else {
+			v.nextLiteral++
+			if v.nextLiteral > len(v.literals) {
+				return true
+			}
+			// Restore/reparse preserves literal AST order, but loses per-literal
+			// collations and can replace TRIM's omitted NULL with a space. Copy
+			// each original value and type without sharing mutable datum storage.
+			original := v.literals[v.nextLiteral-1]
+			original.Datum.Copy(&literal.Datum)
+			literal.SetType(original.GetType().Clone())
+		}
+	}
 	if fn, ok := n.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Week && len(fn.Args) == 1 {
 		v.found = true
-		if v.mode != nil {
-			fn.Args = append(fn.Args, ast.NewValueExpr(int64(*v.mode), "", ""))
-		}
 	}
 	return false
 }
 
-func (*generatedColumnWeekModeVisitor) Leave(ast.Node) bool {
+func (v *generatedColumnWeekModeVisitor) Leave(n ast.Node) bool {
+	if v.mode != nil {
+		if v.nextLiteral > len(v.literals) {
+			return false
+		}
+		// Append after visiting the original arguments so the new mode is not
+		// mistaken for another literal from the caller's tree.
+		if fn, ok := n.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Week && len(fn.Args) == 1 {
+			fn.Args = append(fn.Args, ast.NewValueExpr(int64(*v.mode), "", ""))
+		}
+	}
 	return true
 }
 

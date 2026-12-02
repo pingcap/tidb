@@ -2082,6 +2082,25 @@ func TestExpressionIndexWeekMode(t *testing.T) {
 			session.MustExec("admin check table t_expr")
 		}
 	}
+
+	t.Run("LiteralCollation", func(t *testing.T) {
+		for _, weekExpr := range []string{"week(d,3)", "week(d)"} {
+			t.Run(weekExpr, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set names utf8mb4 collate utf8mb4_general_ci")
+				tk.MustExec("set default_week_format=3")
+				tk.MustExec("drop table if exists t_expr_collation")
+				tk.MustExec(fmt.Sprintf("create table t_expr_collation(id int primary key, d date, unique key uk((concat(%s, if(id=1, 'A', 'a')))))", weekExpr))
+				tk.MustExec("insert into t_expr_collation values (1,'2023-01-01')")
+				tk.MustGetErrCode("insert into t_expr_collation values (2,'2023-01-01')", errno.ErrDupEntry)
+				tbl := external.GetTableByName(t, tk, "test", "t_expr_collation")
+				require.Equal(t, "utf8mb4_general_ci", tbl.Meta().Columns[2].GetCollate())
+				tk.MustQuery("select id from t_expr_collation").Check(testkit.Rows("1"))
+				tk.MustExec("admin check table t_expr_collation")
+			})
+		}
+	})
 }
 
 func TestSchemaNameAndTableNameInGeneratedExpr(t *testing.T) {

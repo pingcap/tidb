@@ -820,6 +820,44 @@ func TestNormalizeGeneratedColumnWeekMode(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, normalized)
 	})
+
+	t.Run("LiteralTypes", func(t *testing.T) {
+		stmt, err := parser.New().ParseOneStmt("select concat('A', week(d), _latin1'B', 'c')", "utf8mb4", "utf8mb4_general_ci")
+		require.NoError(t, err)
+		expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+		originalArgs := expr.(*ast.FuncCallExpr).Args
+		ctx := exprstatic.NewEvalContext(exprstatic.WithDefaultWeekFormatMode("3"))
+		normalized, err := normalizeGeneratedColumnWeekMode(ctx, expr)
+		require.NoError(t, err)
+		normalizedArgs := normalized.(*ast.FuncCallExpr).Args
+		for _, i := range []int{0, 2, 3} {
+			require.NotSame(t, originalArgs[i], normalizedArgs[i])
+			require.Equal(t, originalArgs[i].GetType(), normalizedArgs[i].GetType())
+			normalizedArgs[i].GetType().SetCollate("binary")
+			require.NotEqual(t, "binary", originalArgs[i].GetType().GetCollate())
+		}
+		require.Len(t, originalArgs[1].(*ast.FuncCallExpr).Args, 1)
+	})
+
+	t.Run("LiteralValues", func(t *testing.T) {
+		expr := parseExpr(t, "concat(week(d), trim(leading null from 'x'), 1.25, x'41')")
+		originalArgs := expr.(*ast.FuncCallExpr).Args
+		ctx := exprstatic.NewEvalContext(exprstatic.WithDefaultWeekFormatMode("3"))
+		normalized, err := normalizeGeneratedColumnWeekMode(ctx, expr)
+		require.NoError(t, err)
+		normalizedArgs := normalized.(*ast.FuncCallExpr).Args
+		// Restore omits this NULL, and parsing reconstructs it as an implicit space.
+		trimArgs := normalizedArgs[1].(*ast.FuncCallExpr).Args
+		require.Nil(t, trimArgs[1].(ast.ValueExpr).GetValue())
+		require.Nil(t, originalArgs[1].(*ast.FuncCallExpr).Args[1].(ast.ValueExpr).GetValue())
+		for _, i := range []int{2, 3} {
+			require.Equal(t, originalArgs[i].GetType(), normalizedArgs[i].GetType())
+			require.Equal(t, originalArgs[i].(ast.ValueExpr).GetValue(), normalizedArgs[i].(ast.ValueExpr).GetValue())
+		}
+		require.NotSame(t, originalArgs[2].(ast.ValueExpr).GetValue(), normalizedArgs[2].(ast.ValueExpr).GetValue())
+		normalizedArgs[3].(ast.ValueExpr).GetValue().(types.BinaryLiteral)[0] = 'B'
+		require.Equal(t, byte('A'), originalArgs[3].(ast.ValueExpr).GetValue().(types.BinaryLiteral)[0])
+	})
 }
 
 func TestFieldCase(t *testing.T) {
