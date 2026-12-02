@@ -237,6 +237,12 @@ func TestJobSubmitterGetGroupKey(t *testing.T) {
 
 	submitter := importinto.NewJobSubmitter(mockSDK, cfg, groupKey, logger)
 	require.Equal(t, groupKey, submitter.GetGroupKey())
+	first := submitter.StartBatch()
+	require.Regexp(t, `^lightning-[0-9a-f-]{36}$`, first)
+	require.Equal(t, first, submitter.GetGroupKey())
+	second := submitter.StartBatch()
+	require.NotEqual(t, first, second)
+	require.Equal(t, second, submitter.GetGroupKey())
 }
 
 func TestJobSubmitterSubmitTableLogRedaction(t *testing.T) {

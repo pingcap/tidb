@@ -62,6 +62,7 @@ func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.Tabl
 	require.NoError(t, cpMgr.Initialize(ctx))
 	ctrl := gomock.NewController(t)
 	submitter := mockimport.NewMockJobSubmitter(ctrl)
+	submitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	monitor := mockimport.NewMockJobMonitor(ctrl)
 	submitter.EXPECT().SubmitTable(gomock.Any(), table).Return(&importinto.ImportJob{
 		JobID: 1, TableMeta: table, GroupKey: "group1",
@@ -78,6 +79,32 @@ func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.Tabl
 }
 
 func TestJobOrchestratorSubmitAndWait(t *testing.T) {
+	t.Run("canceled before submission has no group discovery authority", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		submitter := mockimport.NewMockJobSubmitter(ctrl)
+		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+		submitter.EXPECT().StartBatch().Return("unused-fresh-group")
+		cpMgr.EXPECT().Get(gomock.Any(), "`db`.`t1`").Return(nil, nil)
+		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+			Submitter: submitter, CheckpointMgr: cpMgr, Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, orchestrator.SubmitAndWait(ctx, []*importsdk.TableMeta{{Database: "db", Table: "t1", TotalSize: 1, DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}}}), context.Canceled)
+		require.NoError(t, orchestrator.Cancel(context.Background()))
+	})
+	t.Run("no data skips checkpoint lookup", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+			Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: mockimport.NewMockCheckpointManager(ctrl),
+			Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
+		})
+		require.NoError(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{
+			{Database: "db", Table: "schema_only", TotalSize: 100},
+			{Database: "db", Table: "empty", DataFiles: []importsdk.DataFileMeta{{Path: "empty"}}},
+		}))
+		require.NoError(t, orchestrator.Cancel(context.Background()))
+	})
 	fixture := submittedCheckpoint(t, nil, &importsdk.TableMeta{
 		Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}, TotalSize: 100,
 	})
@@ -88,6 +115,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 		require.NoError(t, cpMgr.Initialize(ctx))
 		ctrl := gomock.NewController(t)
 		submitter := mockimport.NewMockJobSubmitter(ctrl)
+		submitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 		monitor := mockimport.NewMockJobMonitor(ctrl)
 		sdk := sdkmock.NewMockSDK(ctrl)
 		table := &importsdk.TableMeta{
@@ -218,6 +246,9 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, "checkpoint import identity")
 				require.Contains(t, err.Error(), "new checkpoint location")
+				if tc.name == "legacy checkpoint" {
+					require.NotContains(t, err.Error(), "original input")
+				}
 				require.NotContains(t, err.Error(), "checkpoint-secret")
 			}
 			after, err := os.ReadFile(path)
@@ -292,6 +323,8 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			name: "one table, successful submission",
 			tables: []*importsdk.TableMeta{
 				{Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}, TotalSize: 100},
+				{Database: "db", Table: "schema_only", TotalSize: 100},
+				{Database: "db", Table: "zero_size", DataFiles: []importsdk.DataFileMeta{{Path: "empty"}}},
 			},
 			setup: func(mockSubmitter *mockimport.MockJobSubmitter, mockCpMgr *mockimport.MockCheckpointManager, mockMonitor *mockimport.MockJobMonitor, mockSDK *sdkmock.MockSDK) {
 				mockCpMgr.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, nil)
@@ -313,6 +346,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 				mockCpMgr.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&importinto.TableCheckpoint{
 					Status:         importinto.CheckpointStatusFinished,
 					ImportIdentity: fixture.ImportIdentity,
+					GroupKey:       fixture.GroupKey,
 				}, nil)
 			},
 		},
@@ -326,8 +360,9 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 					JobID:          1,
 					Status:         importinto.CheckpointStatusRunning,
 					ImportIdentity: fixture.ImportIdentity,
+					GroupKey:       fixture.GroupKey,
 				}, nil)
-				mockSubmitter.EXPECT().GetGroupKey().Return("group1")
+
 				mockMonitor.EXPECT().WaitForJobs(gomock.Any(), gomock.Any()).Return(nil)
 			},
 		},
@@ -341,6 +376,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 					JobID:          1,
 					Status:         importinto.CheckpointStatusFailed,
 					ImportIdentity: fixture.ImportIdentity,
+					GroupKey:       fixture.GroupKey,
 				}, nil)
 				mockSubmitter.EXPECT().SubmitTable(gomock.Any(), gomock.Any()).Return(&importinto.ImportJob{
 					JobID:     2,
@@ -359,7 +395,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			setup: func(mockSubmitter *mockimport.MockJobSubmitter, mockCpMgr *mockimport.MockCheckpointManager, mockMonitor *mockimport.MockJobMonitor, mockSDK *sdkmock.MockSDK) {
 				mockCpMgr.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, nil)
 				mockSubmitter.EXPECT().SubmitTable(gomock.Any(), gomock.Any()).Return(nil, errors.New("submit error"))
-				mockSubmitter.EXPECT().GetGroupKey().Return("group1")
+
 				mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "group1").Return([]*importsdk.JobStatus{}, nil)
 			},
 			wantErr: true,
@@ -400,6 +436,7 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+			mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 			mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 			mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 			mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -430,6 +467,7 @@ func TestJobOrchestratorSubmissionErrorStillRecordsSubmittedJobs(t *testing.T) {
 	defer ctrl.Finish()
 
 	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 	mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -508,6 +546,7 @@ func TestJobOrchestratorSubmissionErrorStillCancelsRunningCheckpointJobs(t *test
 	defer ctrl.Finish()
 
 	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter.EXPECT().StartBatch().Return("fresh-group")
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 	mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -535,9 +574,14 @@ func TestJobOrchestratorSubmissionErrorStillCancelsRunningCheckpointJobs(t *test
 			require.Equal(t, "t2", tableMeta.Table)
 			return nil, errors.New("submit error")
 		}),
-		mockSubmitter.EXPECT().GetGroupKey().Return("group1"),
+
+		mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "fresh-group").Return([]*importsdk.JobStatus{
+			{JobID: 2, Status: "running"},
+		}, nil),
+		mockSDK.EXPECT().CancelJob(gomock.Any(), int64(2)).Return(nil),
 		mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "group1").Return([]*importsdk.JobStatus{
 			{JobID: 1, Status: "running"},
+			{JobID: 99, Status: "running"},
 		}, nil),
 		mockSDK.EXPECT().CancelJob(gomock.Any(), int64(1)).Return(nil),
 		mockCpMgr.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, cp *importinto.TableCheckpoint) error {
@@ -563,6 +607,7 @@ func TestJobOrchestratorSubmitGraceStartsAfterContextCancel(t *testing.T) {
 	})
 
 	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 	mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -646,6 +691,7 @@ func TestJobOrchestratorRecordSubmissionGetsFreshGraceTimeout(t *testing.T) {
 	})
 
 	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 	mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -741,6 +787,7 @@ func TestJobOrchestratorCancel(t *testing.T) {
 	defer ctrl.Finish()
 
 	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 	mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -844,14 +891,6 @@ func TestJobOrchestratorCancelWithoutActiveJobs(t *testing.T) {
 	mockCpMgr.EXPECT().Get(gomock.Any(), cp.TableName).Return(cp, nil)
 	require.NoError(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{table}))
 
-	mockSubmitter.EXPECT().GetGroupKey().Return("group1")
-	mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "group1").Return([]*importsdk.JobStatus{
-		{JobID: 1, Status: "running"},
-		{JobID: 2, Status: "pending"},
-	}, nil)
-	mockSDK.EXPECT().CancelJob(gomock.Any(), int64(1)).Return(nil)
-	mockSDK.EXPECT().CancelJob(gomock.Any(), int64(2)).Return(nil)
-
 	require.NoError(t, orchestrator.Cancel(context.Background()))
 
 	// A subsequent failed preflight revokes the earlier batch's eligibility.
@@ -866,6 +905,7 @@ func TestJobOrchestratorCancelRetriesOnTaskNotFound(t *testing.T) {
 	defer ctrl.Finish()
 
 	mockSubmitter := mockimport.NewMockJobSubmitter(ctrl)
+	mockSubmitter.EXPECT().StartBatch().Return("group1").AnyTimes()
 	mockCpMgr := mockimport.NewMockCheckpointManager(ctrl)
 	mockMonitor := mockimport.NewMockJobMonitor(ctrl)
 	mockSDK := sdkmock.NewMockSDK(ctrl)
@@ -885,11 +925,11 @@ func TestJobOrchestratorCancelRetriesOnTaskNotFound(t *testing.T) {
 	require.NoError(t, orchestrator.Cancel(context.Background()))
 	table := &importsdk.TableMeta{Database: "db", Table: "t1", DataFiles: []importsdk.DataFileMeta{{Path: "f1"}}, TotalSize: 100}
 	cp := submittedCheckpoint(t, nil, table)
-	cp.Status = importinto.CheckpointStatusFinished
+	cp.Status = importinto.CheckpointStatusRunning
 	mockCpMgr.EXPECT().Get(gomock.Any(), cp.TableName).Return(cp, nil)
-	require.NoError(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{table}))
+	mockMonitor.EXPECT().WaitForJobs(gomock.Any(), gomock.Any()).Return(context.Canceled)
+	require.ErrorIs(t, orchestrator.SubmitAndWait(context.Background(), []*importsdk.TableMeta{table}), context.Canceled)
 
-	mockSubmitter.EXPECT().GetGroupKey().Return("group1")
 	mockSDK.EXPECT().GetJobsByGroup(gomock.Any(), "group1").Return([]*importsdk.JobStatus{
 		{JobID: 1, Status: "running"},
 	}, nil)
@@ -900,5 +940,88 @@ func TestJobOrchestratorCancelRetriesOnTaskNotFound(t *testing.T) {
 		mockSDK.EXPECT().CancelJob(gomock.Any(), int64(1)).Return(nil),
 	)
 
+	mockCpMgr.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, updated *importinto.TableCheckpoint) error {
+		require.Equal(t, cp.GroupKey, updated.GroupKey)
+		require.Equal(t, cp.ImportIdentity, updated.ImportIdentity)
+		require.Equal(t, importinto.CheckpointStatusFailed, updated.Status)
+		return nil
+	})
 	require.NoError(t, orchestrator.Cancel(context.Background()))
+}
+
+func TestJobOrchestratorGroupOwnership(t *testing.T) {
+	for _, lookupFails := range []bool{false, true} {
+		t.Run(map[bool]string{false: "all groups", true: "one group lookup fails"}[lookupFails], func(t *testing.T) {
+			ctx := context.Background()
+			cpMgr := importinto.NewFileCheckpointManager(filepath.Join(t.TempDir(), "cp.json"))
+			require.NoError(t, cpMgr.Initialize(ctx))
+			groups := []string{"old-a", "old-b", "", "new-group"}
+			tables := make([]*importsdk.TableMeta, 4)
+			identities := make(map[int64]string)
+			for i, name := range []string{"a", "b", "ungrouped", "new"} {
+				tables[i] = &importsdk.TableMeta{Database: "db", Table: name, TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: name + ".csv"}}}
+				if i < 3 {
+					cp := submittedCheckpoint(t, nil, tables[i])
+					cp.JobID, cp.GroupKey = int64(i+1), groups[i]
+					identities[cp.JobID] = cp.ImportIdentity
+					require.NoError(t, cpMgr.Update(ctx, cp))
+				}
+			}
+			ctrl := gomock.NewController(t)
+			submitter := mockimport.NewMockJobSubmitter(ctrl)
+			monitor := mockimport.NewMockJobMonitor(ctrl)
+			sdk := sdkmock.NewMockSDK(ctrl)
+			submitter.EXPECT().StartBatch().Return("new-group")
+			submitter.EXPECT().SubmitTable(gomock.Any(), tables[3]).Return(&importinto.ImportJob{JobID: 4, TableMeta: tables[3], GroupKey: "new-group"}, nil)
+			monitor.EXPECT().WaitForJobs(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, jobs []*importinto.ImportJob) error {
+				require.Len(t, jobs, 4)
+				for _, job := range jobs {
+					require.Equal(t, groups[job.JobID-1], job.GroupKey)
+					if job.JobID < 4 {
+						require.Equal(t, identities[job.JobID], job.ImportIdentity)
+					} else {
+						identities[job.JobID] = job.ImportIdentity
+					}
+				}
+				return nil
+			})
+			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{Submitter: submitter, CheckpointMgr: cpMgr, Monitor: monitor, SDK: sdk, Logger: log.L()})
+			require.NoError(t, orchestrator.SubmitAndWait(ctx, tables))
+			sdk.EXPECT().GetJobStatus(gomock.Any(), int64(3)).Return(&importsdk.JobStatus{JobID: 3, Status: "running"}, nil)
+			sdk.EXPECT().GetJobsByGroup(gomock.Any(), "new-group").Return([]*importsdk.JobStatus{{JobID: 4, Status: "running"}, {JobID: 5, Status: "running"}}, nil)
+			if lookupFails {
+				sdk.EXPECT().GetJobsByGroup(gomock.Any(), "old-a").Return(nil, errors.New("group lookup failed"))
+			} else {
+				sdk.EXPECT().GetJobsByGroup(gomock.Any(), "old-a").Return([]*importsdk.JobStatus{{JobID: 1, Status: "running"}, {JobID: 99, Status: "running"}}, nil)
+				sdk.EXPECT().CancelJob(gomock.Any(), int64(1)).Return(nil)
+			}
+			sdk.EXPECT().GetJobsByGroup(gomock.Any(), "old-b").Return([]*importsdk.JobStatus{{JobID: 2, Status: "finished"}, {JobID: 98, Status: "running"}}, nil)
+			for _, id := range []int64{3, 4, 5} {
+				sdk.EXPECT().CancelJob(gomock.Any(), id).Return(nil)
+			}
+			err := orchestrator.Cancel(ctx)
+			if lookupFails {
+				require.ErrorContains(t, err, "group lookup failed")
+			} else {
+				require.NoError(t, err)
+			}
+			for i, table := range tables {
+				cp, err := cpMgr.Get(ctx, common.UniqueTable(table.Database, table.Table))
+				require.NoError(t, err)
+				require.Equal(t, groups[i], cp.GroupKey)
+				require.Equal(t, identities[int64(i+1)], cp.ImportIdentity)
+				want := importinto.CheckpointStatusFailed
+				if i == 1 {
+					want = importinto.CheckpointStatusFinished
+				}
+				if i == 0 && lookupFails {
+					want = importinto.CheckpointStatusRunning
+				}
+				require.Equal(t, want, cp.Status)
+			}
+			// A later finished-only batch loses all authority over the previous groups.
+			require.NoError(t, orchestrator.SubmitAndWait(ctx, tables[1:2]))
+			require.NoError(t, orchestrator.Cancel(ctx))
+		})
+	}
 }

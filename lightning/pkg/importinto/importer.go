@@ -17,10 +17,8 @@ package importinto
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/lightning/common"
@@ -94,7 +92,6 @@ type Importer struct {
 	logger                        log.Logger
 	cpMgr                         CheckpointManager
 	orchestrator                  JobOrchestrator
-	groupKey                      string
 	progressUpdater               ProgressUpdater
 	stripS3ExternalIDForImportSQL bool
 }
@@ -149,10 +146,6 @@ func NewImporter(
 		return nil, err
 	}
 
-	if err := imp.initGroupKey(ctx); err != nil {
-		return nil, err
-	}
-
 	if imp.orchestrator == nil {
 		imp.orchestrator = imp.buildOrchestrator()
 	}
@@ -165,7 +158,7 @@ func (i *Importer) buildOrchestrator() JobOrchestrator {
 	if i.stripS3ExternalIDForImportSQL {
 		jobSubmitterOpts = append(jobSubmitterOpts, WithJobSubmitterStripS3ExternalIDForImportSQL(true))
 	}
-	submitter := NewJobSubmitter(i.sdk, i.cfg, i.groupKey, i.logger.With(zap.String("component", "submitter")), jobSubmitterOpts...)
+	submitter := NewJobSubmitter(i.sdk, i.cfg, "", i.logger.With(zap.String("component", "submitter")), jobSubmitterOpts...)
 
 	return NewJobOrchestrator(OrchestratorConfig{
 		Config:            i.cfg,
@@ -182,8 +175,12 @@ func (i *Importer) buildOrchestrator() JobOrchestrator {
 
 // Run starts the import process.
 func (i *Importer) Run(ctx context.Context) error {
-	err := i.runOnce(ctx)
+	started, err := i.runOnce(ctx)
 	if common.IsContextCanceledError(err) {
+		if !started {
+			i.logger.Info("skipping job cancellation before orchestration started")
+			return err
+		}
 		if errors.Cause(context.Cause(ctx)) == ErrFailoverCancel {
 			i.logger.Info("context canceled by failover, skipping job cancellation")
 			return err
@@ -195,27 +192,25 @@ func (i *Importer) Run(ctx context.Context) error {
 
 		if cancelErr := i.orchestrator.Cancel(cancelCtx); cancelErr != nil {
 			i.logger.Warn("failed to cancel import jobs", zap.Error(cancelErr))
-		} else {
-			i.logger.Info("import jobs cancelled successfully")
 		}
 	}
 	return err
 }
 
-func (i *Importer) runOnce(ctx context.Context) error {
+func (i *Importer) runOnce(ctx context.Context) (started bool, err error) {
 	if err := i.sdk.CreateSchemasAndTables(ctx); err != nil {
-		return err
+		return false, err
 	}
 
 	tables, err := i.sdk.GetTableMetas(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Run prechecks if enabled
 	if i.cfg.App.CheckRequirements {
 		if err := i.runPrechecks(ctx); err != nil {
-			return err
+			return false, err
 		}
 	} else {
 		i.logger.Info("skipping prechecks as CheckRequirements is disabled")
@@ -223,7 +218,7 @@ func (i *Importer) runOnce(ctx context.Context) error {
 
 	// Use orchestrator to handle submission and monitoring
 	if err := i.orchestrator.SubmitAndWait(ctx, tables); err != nil {
-		return err
+		return true, err
 	}
 
 	if i.cfg.Checkpoint.Enable && i.cfg.Checkpoint.KeepAfterSuccess == config.CheckpointRemove {
@@ -233,7 +228,7 @@ func (i *Importer) runOnce(ctx context.Context) error {
 		}
 	}
 
-	return nil
+	return true, nil
 }
 
 // Pause cancels the current import process.
@@ -265,28 +260,6 @@ func (i *Importer) runPrechecks(ctx context.Context) error {
 	}
 
 	i.logger.Info("all prechecks passed")
-	return nil
-}
-
-func (i *Importer) initGroupKey(ctx context.Context) error {
-	// 1. Try to load from existing checkpoints
-	cps, err := i.cpMgr.GetCheckpoints(ctx)
-	if err != nil {
-		return err
-	}
-
-	for _, cp := range cps {
-		if cp.GroupKey != "" {
-			i.groupKey = cp.GroupKey
-			i.logger.Info("restored group key from checkpoint", zap.String("groupKey", i.groupKey))
-			return nil
-		}
-	}
-
-	// 2. Generate new group key
-	i.groupKey = fmt.Sprintf("lightning-%s", uuid.New().String())
-	i.logger.Info("generated new group key", zap.String("groupKey", i.groupKey))
-
 	return nil
 }
 

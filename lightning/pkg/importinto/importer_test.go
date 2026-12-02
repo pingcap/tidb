@@ -17,6 +17,7 @@ package importinto_test
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -26,21 +27,80 @@ import (
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/importsdk/mock"
 	"github.com/pingcap/tidb/pkg/lightning/config"
+	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestImporterRun(t *testing.T) {
+	t.Run("submission attempts own fresh groups across runs", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		sdk := mock.NewMockSDK(ctrl)
+		cpMgr := importinto.NewFileCheckpointManager(filepath.Join(t.TempDir(), "cp.json"))
+		require.NoError(t, cpMgr.Initialize(context.Background()))
+		require.NoError(t, cpMgr.Update(context.Background(), &importinto.TableCheckpoint{TableName: "`db`.`unrelated`", JobID: 99, Status: importinto.CheckpointStatusRunning, GroupKey: "unrelated-old-group", ImportIdentity: "unrelated-identity"}))
+		cfg := config.NewConfig()
+		cfg.App.CheckRequirements = false
+
+		importer, err := importinto.NewImporter(context.Background(), cfg, nil, importinto.WithBackendSDK(sdk), importinto.WithCheckpointManager(cpMgr))
+		require.NoError(t, err)
+		var previousGroup string
+		for id := int64(1); id <= 2; id++ {
+			sdk.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
+			sdk.EXPECT().GetTableMetas(gomock.Any()).Return([]*importsdk.TableMeta{{Database: "db", Table: "new_table", TotalSize: 100, DataFiles: []importsdk.DataFileMeta{{Path: "new.csv"}}}}, nil)
+			var group string
+			sdk.EXPECT().GenerateImportSQL(gomock.Any(), gomock.Any()).DoAndReturn(func(_ *importsdk.TableMeta, opts *importsdk.ImportOptions) (string, error) {
+				group = opts.GroupKey
+				return "IMPORT INTO ...", nil
+			})
+			sdk.EXPECT().SubmitJob(gomock.Any(), "IMPORT INTO ...").Return(int64(0), errors.New("lost response"))
+			sdk.EXPECT().GetJobsByGroup(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, key string) ([]*importsdk.JobStatus, error) {
+				require.Equal(t, group, key)
+				return []*importsdk.JobStatus{{JobID: id, Status: "running"}}, nil
+			})
+			sdk.EXPECT().CancelJob(gomock.Any(), id).Return(nil)
+			require.ErrorContains(t, importer.Run(context.Background()), "lost response")
+			require.NotEqual(t, "unrelated-old-group", group)
+			require.NotEqual(t, previousGroup, group)
+			require.Contains(t, group, "lightning-")
+			previousGroup = group
+		}
+		old, err := cpMgr.Get(context.Background(), "`db`.`unrelated`")
+		require.NoError(t, err)
+		require.Equal(t, importinto.CheckpointStatusRunning, old.Status)
+		require.Equal(t, "unrelated-old-group", old.GroupKey)
+	})
+	t.Run("reused importer does not cancel before entering orchestration", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		sdk := mock.NewMockSDK(ctrl)
+		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+		orchestrator := mockimport.NewMockJobOrchestrator(ctrl)
+		cfg := config.NewConfig()
+		cfg.App.CheckRequirements = false
+		cfg.Checkpoint.Enable = false
+		cpMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
+		importer, err := importinto.NewImporter(context.Background(), cfg, nil, importinto.WithBackendSDK(sdk), importinto.WithCheckpointManager(cpMgr), importinto.WithOrchestrator(orchestrator))
+		require.NoError(t, err)
+		sdk.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
+		sdk.EXPECT().GetTableMetas(gomock.Any()).Return(nil, nil)
+		orchestrator.EXPECT().SubmitAndWait(gomock.Any(), gomock.Any()).Return(nil)
+		require.NoError(t, importer.Run(context.Background()))
+		sdk.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(context.Canceled)
+		require.ErrorIs(t, importer.Run(context.Background()), context.Canceled)
+	})
 	t.Run("cancellation during identity preflight leaves old jobs untouched", func(t *testing.T) {
+		oldLogger := log.L().Logger
+		core, observed := observer.New(zap.InfoLevel)
+		log.SetAppLogger(zap.New(core))
+		t.Cleanup(func() { log.SetAppLogger(oldLogger) })
 		ctrl := gomock.NewController(t)
 		sdk := mock.NewMockSDK(ctrl)
 		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
 		cfg := config.NewConfig()
 		cfg.App.CheckRequirements = false
 		cpMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-		cpMgr.EXPECT().GetCheckpoints(gomock.Any()).Return([]*importinto.TableCheckpoint{{
-			TableName: "`db`.`t1`", JobID: 1, Status: importinto.CheckpointStatusRunning, GroupKey: "old-group",
-		}}, nil)
 		importer, err := importinto.NewImporter(context.Background(), cfg, nil,
 			importinto.WithBackendSDK(sdk), importinto.WithCheckpointManager(cpMgr))
 		require.NoError(t, err)
@@ -57,6 +117,8 @@ func TestImporterRun(t *testing.T) {
 		// The real Importer calls the real orchestrator's Cancel after receiving
 		// context.Canceled; no SDK lookup or cancellation may happen before identity validation.
 		require.ErrorIs(t, importer.Run(ctx), context.Canceled)
+		require.Zero(t, observed.FilterMessage("import jobs cancelled successfully").Len())
+		require.Equal(t, 1, observed.FilterMessage("skipping job cancellation: no validated active jobs or submission attempts").Len())
 	})
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -92,8 +154,6 @@ func TestImporterRun(t *testing.T) {
 			setup: func() {
 				// NewImporter initialization
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				// initGroupKey
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 
 				mockSDK.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
 				mockSDK.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
@@ -110,7 +170,6 @@ func TestImporterRun(t *testing.T) {
 			name: "create schemas error",
 			setup: func() {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 
 				mockSDK.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(errors.New("create schemas failed"))
 			},
@@ -121,7 +180,6 @@ func TestImporterRun(t *testing.T) {
 			name: "get table metas error",
 			setup: func() {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 
 				mockSDK.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
 				mockSDK.EXPECT().GetTableMetas(gomock.Any()).Return(nil, errors.New("get metas failed"))
@@ -133,7 +191,6 @@ func TestImporterRun(t *testing.T) {
 			name: "precheck error",
 			setup: func() {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 
 				mockSDK.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
 				mockSDK.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
@@ -147,7 +204,6 @@ func TestImporterRun(t *testing.T) {
 			name: "orchestrator error",
 			setup: func() {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 
 				mockSDK.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
 				mockSDK.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
@@ -163,7 +219,6 @@ func TestImporterRun(t *testing.T) {
 			name: "cancel by user",
 			setup: func() {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 
 				mockSDK.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
 				mockSDK.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
@@ -181,7 +236,6 @@ func TestImporterRun(t *testing.T) {
 			name: "cancel by failover",
 			setup: func() {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 
 				mockSDK.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
 				mockSDK.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
@@ -226,13 +280,10 @@ func TestImporterNewImporter(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "restored group key",
+			name: "does not restore unrelated group keys",
 			setup: func(cfg *config.Config, mockSDK *mock.MockSDK, mockCPMgr *mockimport.MockCheckpointManager) {
 				cfg.Checkpoint.Enable = true
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return([]*importinto.TableCheckpoint{
-					{GroupKey: "restored-group-key"},
-				}, nil)
 			},
 		},
 		{
@@ -240,7 +291,6 @@ func TestImporterNewImporter(t *testing.T) {
 			setup: func(cfg *config.Config, mockSDK *mock.MockSDK, mockCPMgr *mockimport.MockCheckpointManager) {
 				cfg.Checkpoint.Enable = true
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 			},
 		},
 		{
@@ -298,7 +348,6 @@ func TestImporterClose(t *testing.T) {
 			name: "normal close",
 			setup: func(mockSDK *mock.MockSDK, mockCPMgr *mockimport.MockCheckpointManager) *sql.DB {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 				mockSDK.EXPECT().Close().Return(nil)
 				mockCPMgr.EXPECT().Close().Return(nil)
 				return nil
@@ -308,7 +357,6 @@ func TestImporterClose(t *testing.T) {
 			name: "close with db",
 			setup: func(mockSDK *mock.MockSDK, mockCPMgr *mockimport.MockCheckpointManager) *sql.DB {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 				db, mock, err := sqlmock.New()
 				require.NoError(t, err)
 				mock.ExpectClose()
@@ -321,7 +369,6 @@ func TestImporterClose(t *testing.T) {
 			name: "close with error",
 			setup: func(mockSDK *mock.MockSDK, mockCPMgr *mockimport.MockCheckpointManager) *sql.DB {
 				mockCPMgr.EXPECT().Initialize(gomock.Any()).Return(nil)
-				mockCPMgr.EXPECT().GetCheckpoints(gomock.Any()).Return(nil, nil)
 				mockSDK.EXPECT().Close().Return(errors.New("sdk close error"))
 				mockCPMgr.EXPECT().Close().Return(errors.New("cp close error"))
 				return nil

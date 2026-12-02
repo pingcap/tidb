@@ -51,7 +51,7 @@ go_test(
     ],
     embed = [":importinto"],
     flaky = True,
-    shard_count = 24,
+    shard_count = 26,
     deps = [
         "//lightning/pkg/importinto/mock",
         "//lightning/pkg/precheck",
@@ -69,5 +69,7 @@ go_test(
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_mock//gomock",
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zaptest/observer",
     ],
 )

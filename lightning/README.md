@@ -10,6 +10,20 @@
 
 [Import Into Statement](https://docs.pingcap.com/tidbcloud/sql-statement-import-into) is used to import data files or result from select statement into an empty table in TiDB via the Physical Import Mode of TiDB Lightning.
 
+## Upgrading IMPORT INTO checkpoints
+
+Existing MySQL checkpoint tables require `ALTER` privilege for the automatic
+`import_identity` migration. Alternatively, before upgrading, a DBA can run:
+
+```sql
+ALTER TABLE `<checkpoint-schema>`.`import_into_checkpoints`
+  ADD COLUMN import_identity VARCHAR(80) NOT NULL DEFAULT '';
+```
+
+Replace `<checkpoint-schema>` with the configured checkpoint schema. Historical
+rows keep an empty identity after migration and cannot be safely resumed. Verify
+existing jobs and target data before using a new checkpoint location.
+
 ## Building
 
 To build binary:

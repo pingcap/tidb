@@ -86,7 +86,15 @@ func (m *DefaultJobMonitor) WaitForJobs(ctx context.Context, jobs []*ImportJob) 
 		}
 	}
 
-	groupKey := jobs[0].GroupKey
+	groups := make(map[string]struct{})
+	var ungrouped []int64
+	for _, job := range jobs {
+		if job.GroupKey == "" {
+			ungrouped = append(ungrouped, job.JobID)
+		} else {
+			groups[job.GroupKey] = struct{}{}
+		}
+	}
 	finishedJobs := make(map[int64]struct{})
 	stats := &groupStats{}
 	progressEstimator := newJobProgressEstimator(m.logger)
@@ -97,7 +105,7 @@ func (m *DefaultJobMonitor) WaitForJobs(ctx context.Context, jobs []*ImportJob) 
 	logTicker := time.NewTicker(m.logInterval)
 	defer logTicker.Stop()
 
-	m.logger.Info("waiting for all jobs to complete", zap.Int("totalJobs", len(jobs)), zap.String("groupKey", groupKey))
+	m.logger.Info("waiting for all jobs to complete", zap.Int("totalJobs", len(jobs)), zap.Int("groupCount", len(groups)))
 
 	for {
 		select {
@@ -107,10 +115,24 @@ func (m *DefaultJobMonitor) WaitForJobs(ctx context.Context, jobs []*ImportJob) 
 			m.logProgress(len(jobs), stats)
 		case <-ticker.C:
 			failpoint.Inject("SlowDownPolling", nil)
-			// Get detailed status for each job
-			statuses, err := m.sdk.GetJobsByGroup(ctx, groupKey)
-			if err != nil {
-				m.logger.Warn("failed to get group jobs status", zap.Error(err))
+			var statuses []*importsdk.JobStatus
+			for group := range groups {
+				groupStatuses, err := m.sdk.GetJobsByGroup(ctx, group)
+				if err != nil {
+					m.logger.Warn("failed to get group jobs status", zap.String("groupKey", group), zap.Error(err))
+					continue
+				}
+				statuses = append(statuses, groupStatuses...)
+			}
+			for _, id := range ungrouped {
+				status, err := m.sdk.GetJobStatus(ctx, id)
+				if err != nil {
+					m.logger.Warn("failed to get job status", zap.Int64("jobID", id), zap.Error(err))
+					continue
+				}
+				statuses = append(statuses, status)
+			}
+			if len(statuses) == 0 {
 				continue
 			}
 
@@ -120,7 +142,7 @@ func (m *DefaultJobMonitor) WaitForJobs(ctx context.Context, jobs []*ImportJob) 
 			// Fast-fail: return error immediately if any job failed.
 			if stats.failedCnt > 0 {
 				if err == nil {
-					err = errors.Errorf("job group %s has %d failed jobs", groupKey, stats.failedCnt)
+					err = errors.Errorf("import has %d failed jobs", stats.failedCnt)
 				}
 				return err
 			}

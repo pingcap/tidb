@@ -353,3 +353,49 @@ func TestJobMonitorVersionedTerminalStates(t *testing.T) {
 		})
 	}
 }
+
+func TestJobMonitorMultipleGroups(t *testing.T) {
+	for _, failedJob := range []bool{false, true} {
+		t.Run(map[bool]string{false: "transient lookup error", true: "terminal failure despite another lookup error"}[failedJob], func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sdk := sdkmock.NewMockSDK(ctrl)
+			cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+			jobs := []*importinto.ImportJob{
+				{JobID: 1, GroupKey: "old-a", ImportIdentity: "identity-a", TableMeta: &importsdk.TableMeta{Database: "db", Table: "a"}},
+				{JobID: 2, GroupKey: "old-b", ImportIdentity: "identity-b", TableMeta: &importsdk.TableMeta{Database: "db", Table: "b"}},
+				{JobID: 3, ImportIdentity: "identity-c", TableMeta: &importsdk.TableMeta{Database: "db", Table: "c"}},
+				{JobID: 4, GroupKey: "new-group", ImportIdentity: "identity-d", TableMeta: &importsdk.TableMeta{Database: "db", Table: "d"}},
+			}
+			completed := make(map[int64]bool)
+			cpMgr.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, cp *importinto.TableCheckpoint) error {
+				require.Equal(t, jobs[cp.JobID-1].GroupKey, cp.GroupKey)
+				require.Equal(t, jobs[cp.JobID-1].ImportIdentity, cp.ImportIdentity)
+				completed[cp.JobID] = true
+				return nil
+			}).Times(map[bool]int{false: 4, true: 3}[failedJob])
+			status := "finished"
+			if failedJob {
+				status = "failed"
+			}
+			sdk.EXPECT().GetJobsByGroup(gomock.Any(), "old-a").Return([]*importsdk.JobStatus{{JobID: 1, Status: status, ResultMessage: "terminal failure"}, {JobID: 99, Status: "failed"}}, nil).AnyTimes()
+			first := sdk.EXPECT().GetJobsByGroup(gomock.Any(), "old-b").Return(nil, errors.New("lookup error"))
+			if !failedJob {
+				sdk.EXPECT().GetJobsByGroup(gomock.Any(), "old-b").After(first).DoAndReturn(func(_ context.Context, _ string) ([]*importsdk.JobStatus, error) {
+					require.True(t, completed[1] && completed[3] && completed[4])
+					return []*importsdk.JobStatus{{JobID: 2, Status: "finished"}}, nil
+				})
+			}
+			sdk.EXPECT().GetJobsByGroup(gomock.Any(), "new-group").Return([]*importsdk.JobStatus{{JobID: 4, Status: "finished"}}, nil).AnyTimes()
+			sdk.EXPECT().GetJobStatus(gomock.Any(), int64(3)).Return(&importsdk.JobStatus{JobID: 3, Status: "finished"}, nil).AnyTimes()
+			monitor := importinto.NewJobMonitor(sdk, cpMgr, time.Millisecond, time.Minute, log.L(), nil)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := monitor.WaitForJobs(ctx, jobs)
+			if failedJob {
+				require.ErrorContains(t, err, "terminal failure")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

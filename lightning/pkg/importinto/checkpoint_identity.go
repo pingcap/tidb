@@ -36,6 +36,9 @@ type preparedTable struct {
 func (o *DefaultJobOrchestrator) prepareTables(ctx context.Context, tables []*importsdk.TableMeta) ([]preparedTable, error) {
 	prepared := make([]preparedTable, 0, len(tables))
 	for _, table := range tables {
+		if len(table.DataFiles) == 0 || table.TotalSize == 0 {
+			continue
+		}
 		tableName := common.UniqueTable(table.Database, table.Table)
 		cp, err := o.cpMgr.Get(ctx, tableName)
 		if err != nil {
@@ -45,8 +48,11 @@ func (o *DefaultJobOrchestrator) prepareTables(ctx context.Context, tables []*im
 		if err != nil {
 			return nil, err
 		}
+		if cp != nil && cp.ImportIdentity == "" {
+			return nil, errors.Errorf("checkpoint import identity is missing for %s; this legacy checkpoint cannot be safely resumed; use a new checkpoint location after verifying existing jobs and target data", tableName)
+		}
 		if cp != nil && cp.ImportIdentity != identity {
-			return nil, errors.Errorf("checkpoint import identity is missing or does not match the current source, import options, or target for %s; use the original input and configuration to resume, or use a new checkpoint location after verifying existing jobs and target data", tableName)
+			return nil, errors.Errorf("checkpoint import identity does not match the current source, import options, or target for %s; use the original input and configuration to resume, or use a new checkpoint location after verifying existing jobs and target data", tableName)
 		}
 		prepared = append(prepared, preparedTable{table: table, checkpoint: cp, identity: identity})
 	}

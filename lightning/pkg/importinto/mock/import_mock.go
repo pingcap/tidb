@@ -246,6 +246,20 @@ func (mr *MockJobSubmitterMockRecorder) GetGroupKey() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGroupKey", reflect.TypeOf((*MockJobSubmitter)(nil).GetGroupKey))
 }
 
+// StartBatch mocks base method.
+func (m *MockJobSubmitter) StartBatch() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StartBatch")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// StartBatch indicates an expected call of StartBatch.
+func (mr *MockJobSubmitterMockRecorder) StartBatch() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBatch", reflect.TypeOf((*MockJobSubmitter)(nil).StartBatch))
+}
+
 // SubmitTable mocks base method.
 func (m *MockJobSubmitter) SubmitTable(arg0 context.Context, arg1 *importsdk.TableMeta) (*importinto.ImportJob, error) {
 	m.ctrl.T.Helper()

@@ -16,8 +16,10 @@ package importinto
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -69,6 +71,8 @@ type DefaultJobOrchestrator struct {
 
 	activeJobs           []*ImportJob
 	checkpointsValidated bool
+	ownedGroup           string
+	submissionAttempted  atomic.Bool
 }
 
 const cancelledByUserMessage = "cancelled by user"
@@ -129,6 +133,8 @@ func NewJobOrchestrator(cfg OrchestratorConfig) JobOrchestrator {
 func (o *DefaultJobOrchestrator) SubmitAndWait(ctx context.Context, tables []*importsdk.TableMeta) error {
 	o.checkpointsValidated = false
 	o.activeJobs = nil
+	o.ownedGroup = ""
+	o.submissionAttempted.Store(false)
 	// Validate the entire batch before starting work. In particular, an unrelated
 	// checkpoint must not enter submission-error cleanup and cancel its old group.
 	prepared, err := o.prepareTables(ctx, tables)
@@ -136,6 +142,13 @@ func (o *DefaultJobOrchestrator) SubmitAndWait(ctx context.Context, tables []*im
 		return err
 	}
 	o.checkpointsValidated = len(prepared) > 0
+	for _, table := range prepared {
+		cp := table.checkpoint
+		if cp == nil || (cp.Status != CheckpointStatusFinished && (cp.Status != CheckpointStatusRunning || cp.JobID <= 0)) {
+			o.ownedGroup = o.submitter.StartBatch()
+			break
+		}
+	}
 
 	// Phase 1: Submit all jobs
 	jobs, err := o.submitAllJobs(ctx, prepared)
@@ -179,71 +192,92 @@ func (o *DefaultJobOrchestrator) SubmitAndWait(ctx context.Context, tables []*im
 	return err
 }
 
-// Cancel cancels jobs only after their checkpoint identities have been validated.
+// Cancel cleans up validated jobs and any jobs created by this submission batch.
 func (o *DefaultJobOrchestrator) Cancel(ctx context.Context) error {
-	// Importer.Run also calls Cancel on context cancellation before or during
-	// preflight. The submitter's restored group must remain untouched until the
-	// entire batch has passed identity validation.
-	if !o.checkpointsValidated {
-		return nil
-	}
-	groupKey := o.getGroupKey()
-	if groupKey == "" {
-		o.logger.Warn("no group key found, skip cancelling jobs")
+	if !o.checkpointsValidated || (len(o.activeJobs) == 0 && !o.submissionAttempted.Load()) {
+		o.logger.Info("skipping job cancellation: no validated active jobs or submission attempts")
 		return nil
 	}
 
-	o.logger.Info("cancelling import jobs", zap.String("groupKey", groupKey))
-	statusByID, cancelledJobs, err := o.cancelJobsInGroup(ctx, groupKey)
-
-	updateErr := o.updateCheckpointsAfterCancel(ctx, groupKey, statusByID, cancelledJobs)
-	if updateErr != nil {
-		if err != nil {
-			o.logger.Warn("failed to update checkpoints after cancelling jobs", zap.String("groupKey", groupKey), zap.NamedError("cancelErr", err), zap.NamedError("updateErr", updateErr))
-		} else {
-			o.logger.Warn("failed to update checkpoints after cancelling jobs", zap.String("groupKey", groupKey), zap.Error(updateErr))
+	statusByID, cancelledJobs, err := o.cancelJobs(ctx)
+	if updateErr := o.updateCheckpointsAfterCancel(ctx, statusByID, cancelledJobs); updateErr != nil {
+		o.logger.Warn("failed to update checkpoints after cancelling jobs", zap.Error(updateErr))
+		if err == nil {
+			err = updateErr
 		}
 	}
-	if err == nil {
-		err = updateErr
+	if err == nil && len(cancelledJobs) > 0 {
+		o.logger.Info("import jobs cancelled successfully", zap.Int("count", len(cancelledJobs)))
 	}
 	return err
 }
 
-func (o *DefaultJobOrchestrator) getGroupKey() string {
-	if len(o.activeJobs) > 0 {
-		return o.activeJobs[0].GroupKey
-	}
-	if o.submitter != nil {
-		return o.submitter.GetGroupKey()
-	}
-	return ""
-}
-
-func (o *DefaultJobOrchestrator) cancelJobsInGroup(ctx context.Context, groupKey string) (map[int64]*importsdk.JobStatus, map[int64]struct{}, error) {
+func (o *DefaultJobOrchestrator) cancelJobs(ctx context.Context) (map[int64]*importsdk.JobStatus, map[int64]struct{}, error) {
 	var firstErr error
 	statusByID := make(map[int64]*importsdk.JobStatus)
 	cancelledJobs := make(map[int64]struct{})
-
-	statuses, err := o.sdk.GetJobsByGroup(ctx, groupKey)
-	if err != nil {
-		o.logger.Warn("failed to get group jobs status", zap.Error(err), zap.String("groupKey", groupKey))
-		return statusByID, cancelledJobs, err
+	groups := make(map[string]map[int64]struct{})
+	for _, job := range o.activeJobs {
+		if groups[job.GroupKey] == nil {
+			groups[job.GroupKey] = make(map[int64]struct{})
+		}
+		groups[job.GroupKey][job.JobID] = struct{}{}
 	}
-
-	for _, st := range statuses {
+	if o.submissionAttempted.Load() {
+		if groups[o.ownedGroup] == nil {
+			groups[o.ownedGroup] = make(map[int64]struct{})
+		}
+	}
+	groupKeys := make([]string, 0, len(groups))
+	for group := range groups {
+		groupKeys = append(groupKeys, group)
+	}
+	slices.Sort(groupKeys)
+	cancelStatus := func(st *importsdk.JobStatus) {
 		statusByID[st.JobID] = st
 		if st.IsCompleted() {
-			continue
+			return
 		}
 		if err := o.cancelJobWithRetry(ctx, st.JobID); err != nil {
 			o.logger.Warn("failed to cancel job", zap.Int64("jobID", st.JobID), zap.Error(err))
 			if firstErr == nil {
 				firstErr = err
 			}
-			continue
+			return
 		}
 		cancelledJobs[st.JobID] = struct{}{}
+	}
+	for _, group := range groupKeys {
+		if group == "" {
+			for id := range groups[group] {
+				st, err := o.sdk.GetJobStatus(ctx, id)
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				cancelStatus(st)
+			}
+			continue
+		}
+		statuses, err := o.sdk.GetJobsByGroup(ctx, group)
+		if err != nil {
+			o.logger.Warn("failed to get group jobs status", zap.Error(err), zap.String("groupKey", group))
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, st := range statuses {
+			_, known := groups[group][st.JobID]
+			// Only the fresh group can contain jobs owned by this batch whose
+			// submission response was lost. Restored groups may contain unrelated jobs.
+			if !known && !(group == o.ownedGroup && o.submissionAttempted.Load()) {
+				continue
+			}
+			cancelStatus(st)
+		}
 	}
 	return statusByID, cancelledJobs, firstErr
 }
@@ -293,7 +327,6 @@ func shouldRetryCancelJobErr(err error) bool {
 
 func (o *DefaultJobOrchestrator) updateCheckpointsAfterCancel(
 	ctx context.Context,
-	groupKey string,
 	statusByID map[int64]*importsdk.JobStatus,
 	cancelledJobs map[int64]struct{},
 ) error {
@@ -332,7 +365,7 @@ func (o *DefaultJobOrchestrator) updateCheckpointsAfterCancel(
 			JobID:          job.JobID,
 			Status:         cpStatus,
 			Message:        cpMessage,
-			GroupKey:       groupKey,
+			GroupKey:       job.GroupKey,
 			ImportIdentity: job.ImportIdentity,
 		}); err != nil {
 			o.logger.Warn("failed to update checkpoint", zap.String("table", tableName), zap.Int64("jobID", job.JobID), zap.Error(err))
@@ -362,10 +395,6 @@ func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []pre
 	// so it is safe to capture directly in the goroutine below.
 	for _, prepared := range tables {
 		table, cp := prepared.table, prepared.checkpoint
-		if len(table.DataFiles) == 0 || table.TotalSize == 0 {
-			o.logger.Info("skipping table with no data", zap.String("database", table.Database), zap.String("table", table.Table))
-			continue
-		}
 		eg.Go(func() error {
 			logger := o.logger.With(zap.String("database", table.Database), zap.String("table", table.Table))
 
@@ -380,7 +409,7 @@ func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []pre
 				appendJob(&ImportJob{
 					JobID:          cp.JobID,
 					TableMeta:      table,
-					GroupKey:       o.submitter.GetGroupKey(),
+					GroupKey:       cp.GroupKey,
 					ImportIdentity: prepared.identity,
 				})
 				return nil
@@ -404,11 +433,13 @@ func (o *DefaultJobOrchestrator) submitAllJobs(ctx context.Context, tables []pre
 			submitCtx, cancel := newStartedSubmitContext(ctx)
 			defer cancel()
 
+			o.submissionAttempted.Store(true)
 			job, err := o.submitter.SubmitTable(submitCtx, table)
 			if err != nil {
 				return errors.Annotatef(err, "submit table %s.%s", table.Database, table.Table)
 			}
 
+			job.GroupKey = o.ownedGroup
 			job.ImportIdentity = prepared.identity
 			appendJob(job)
 			recordCtx, cancelRecord := newSubmissionRecordContext(ctx)

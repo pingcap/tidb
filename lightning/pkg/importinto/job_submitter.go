@@ -18,6 +18,7 @@ import (
 	"context"
 	"net/url"
 
+	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/lightning/config"
@@ -38,6 +39,9 @@ type ImportJob struct {
 
 // JobSubmitter is responsible for submitting import jobs to TiDB.
 type JobSubmitter interface {
+	// StartBatch creates a fresh group before any concurrent submissions begin.
+	// The returned group remains unchanged until the batch finishes.
+	StartBatch() string
 	SubmitTable(ctx context.Context, tableMeta *importsdk.TableMeta) (*ImportJob, error)
 	GetGroupKey() string
 }
@@ -112,6 +116,12 @@ func (s *DefaultJobSubmitter) SubmitTable(ctx context.Context, tableMeta *import
 		TableMeta: tableMeta,
 		GroupKey:  s.groupKey,
 	}, nil
+}
+
+// StartBatch creates a group owned exclusively by the next submission batch.
+func (s *DefaultJobSubmitter) StartBatch() string {
+	s.groupKey = "lightning-" + uuid.New().String()
+	return s.groupKey
 }
 
 // GetGroupKey returns the group key.
