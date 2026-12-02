@@ -67,6 +67,8 @@ func newBackendForDiskPressureTest(t *testing.T) *litBackendCtx {
 		MaxOpenFiles:      128,
 		CheckpointEnabled: true,
 	}
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(globalCfg *config.Config) { globalCfg.TempDir = cfg.LocalStoreDir })
 	be, err := local.NewBackendForTest(ctx, *cfg, nil)
 	require.NoError(t, err)
 	t.Cleanup(be.CloseEngineMgr)

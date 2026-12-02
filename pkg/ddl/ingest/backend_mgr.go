@@ -150,6 +150,7 @@ func CreateLocalBackend(ctx context.Context, store kv.Storage, job *model.Job, h
 		// The backend may open the duplicate-check database during construction.
 		// Check before that open as well as before opening individual engines.
 		if err := LitDiskRoot.PreCheckUsage(); err != nil {
+			logDiskUsageDiagnostics(ctx, job.ID, "create-backend")
 			return nil, nil, err
 		}
 	}

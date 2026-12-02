@@ -68,6 +68,8 @@ func (bc *litBackendCtx) Register(indexIDs []int64, uniques []bool, tbl table.Ta
 		err := LitDiskRoot.PreCheckUsage()
 		if err == nil {
 			openedEngine, err = mgr.OpenEngine(bc.ctx, cfg, tbl.Meta().Name.L, int32(indexID))
+		} else {
+			logDiskUsageDiagnostics(bc.ctx, bc.jobID, "open-engine", zap.Int64("indexID", indexID))
 		}
 		if err != nil {
 			logutil.Logger(bc.ctx).Warn(LitErrCreateEngineFail,

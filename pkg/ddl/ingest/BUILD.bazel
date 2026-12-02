@@ -8,6 +8,7 @@ go_library(
         "checkpoint.go",
         "collector.go",
         "config.go",
+        "disk_diagnostics.go",
         "disk_root.go",
         "engine.go",
         "engine_mgr.go",
@@ -20,6 +21,7 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/ddl/ingest",
     visibility = ["//visibility:public"],
     deps = [
+        "//br/pkg/storage",
         "//pkg/config",
         "//pkg/ddl/logutil",
         "//pkg/ddl/session",
@@ -71,6 +73,7 @@ go_test(
     srcs = [
         "backend_test.go",
         "checkpoint_test.go",
+        "disk_diagnostics_test.go",
         "disk_root_test.go",
         "env_test.go",
         "integration_test.go",
@@ -80,7 +83,7 @@ go_test(
     embed = [":ingest"],
     flaky = True,
     race = "on",
-    shard_count = 38,
+    shard_count = 43,
     deps = [
         "//pkg/config",
         "//pkg/ddl/ingest/testutil",
@@ -95,6 +98,7 @@ go_test(
         "//pkg/testkit",
         "//pkg/testkit/testfailpoint",
         "//pkg/util/dbterror",
+        "//pkg/util/logutil",
         "//pkg/util/size",
         "@com_github_ngaut_pools//:pools",
         "@com_github_pingcap_failpoint//:failpoint",
@@ -103,5 +107,7 @@ go_test(
         "@com_github_tikv_client_go_v2//oracle",
         "@com_github_tikv_pd_client//:client",
         "@org_uber_go_goleak//:goleak",
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zaptest/observer",
     ],
 )
