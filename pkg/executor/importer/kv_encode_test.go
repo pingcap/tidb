@@ -173,14 +173,18 @@ func TestKVEncoderCastEnumErrorMessage(t *testing.T) {
 	require.Contains(t, err.Error(), "Data truncated")
 }
 
-func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.SQLMode, configure ...func(*importer.LoadDataController)) (importer.KVEncoder, autoid.Allocators) {
+func newTestKVEncoder[E importer.KVEncoder](
+	t testing.TB, tbl table.Table, build func(*encode.EncodingConfig, *importer.LoadDataController) (E, error),
+	mode mysql.SQLMode, configure ...func(*importer.LoadDataController),
+) (E, autoid.Allocators) {
 	t.Helper()
 	// TableImporter builds the worker table from the controller's TableInfo.
 	allocs := lightningkv.NewPanickingAllocators(false)
 	worker, err := tables.TableFromMetaWithCollate(tbl.UseNewCollate(), allocs, tbl.Meta())
 	require.NoError(t, err)
+	sysVars := map[string]string{"tidb_row_format_version": "2"}
 	ctrl := &importer.LoadDataController{
-		Plan:    &importer.Plan{InImportInto: true, Format: format, DataSourceType: importer.DataSourceTypeFile},
+		Plan:    &importer.Plan{InImportInto: true, Format: importer.DataFormatCSV, DataSourceType: importer.DataSourceTypeFile, ImportantSysVars: sysVars},
 		ASTArgs: &importer.ASTArgs{}, Table: tbl, InsertColumns: tbl.VisibleCols(),
 	}
 	for _, col := range ctrl.InsertColumns {
@@ -193,18 +197,16 @@ func newCSVTestEncoder(t testing.TB, tbl table.Table, format string, mode mysql.
 		Table: worker, Logger: log.L(),
 		SessionOptions: encode.SessionOptions{
 			Timestamp: 1234567890, SQLMode: mode,
-			SysVars: map[string]string{
-				"tidb_row_format_version": "2",
-			},
+			SysVars: sysVars,
 		},
 	}
-	en, err := importer.NewKVEncoder(cfg, ctrl)
+	en, err := build(cfg, ctrl)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, en.Close()) })
 	return en, allocs
 }
 
-func TestCSVEncoder(t *testing.T) {
+func TestDirectKVEncoder(t *testing.T) {
 	tbl := newKVEncoderTestTable(t, `create table t (
   id bigint primary key clustered, a varchar(32) collate utf8mb4_general_ci,
   b decimal(12,3), d datetime, n int not null default 7,
@@ -220,12 +222,10 @@ func TestCSVEncoder(t *testing.T) {
 			t.Run(fmt.Sprintf("checksum=%t/mode=%s", checksum, modeName), func(t *testing.T) {
 				mode, err := mysql.GetSQLMode(modeName)
 				require.NoError(t, err)
-				fast, _ := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mode)
-				ref, _ := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mode)
+				fast, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mode)
+				ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mode)
 				require.IsNotType(t, (*importer.TableKVEncoder)(nil), fast)
-				generic, ok := ref.(*importer.TableKVEncoder)
-				require.True(t, ok)
-				require.Equal(t, checksum, generic.SessionCtx.GetTableCtx().GetRowEncodingConfig().IsRowLevelChecksumEnabled)
+				require.Equal(t, checksum, ref.SessionCtx.GetTableCtx().GetRowEncodingConfig().IsRowLevelChecksumEnabled)
 				var first *lightningkv.Pairs
 				var firstExpected *lightningkv.Pairs
 				for i, row := range [][]types.Datum{
@@ -262,7 +262,7 @@ func TestCSVEncoder(t *testing.T) {
 	}
 }
 
-func TestCSVEncoderRowPreparation(t *testing.T) {
+func TestDirectKVEncoderRowPreparation(t *testing.T) {
 	tests := []struct {
 		name, schema string
 		rows         [][]types.Datum
@@ -288,10 +288,9 @@ func TestCSVEncoderRowPreparation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tbl := newKVEncoderTestTable(t, "create table t("+tc.schema+") charset=utf8mb4 collate=utf8mb4_general_ci")
-			fast, fastAllocs := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables)
-			ref, refAllocs := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mysql.ModeStrictAllTables)
+			fast, fastAllocs := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
+			ref, refAllocs := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
 			require.IsNotType(t, (*importer.TableKVEncoder)(nil), fast)
-			require.IsType(t, (*importer.TableKVEncoder)(nil), ref)
 			for i, row := range tc.rows {
 				rowID := int64(100 + i)
 				want, err := ref.Encode(row, rowID)
@@ -315,7 +314,7 @@ func TestCSVEncoderRowPreparation(t *testing.T) {
 }
 
 // The post-import allocator uses the worker's maximum ID for later SQL inserts.
-func TestCSVEncoderAutoIncrementAfterRebase(t *testing.T) {
+func TestDirectKVEncoderAutoIncrementAfterRebase(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -328,8 +327,8 @@ func TestCSVEncoderAutoIncrementAfterRebase(t *testing.T) {
 	tbl, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr("t"))
 	require.NoError(t, err)
 	mode := mysql.ModeStrictAllTables | mysql.ModeNoAutoValueOnZero
-	en, alloc := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mode)
-	ref, _ := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mode)
+	en, alloc := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mode)
+	ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mode)
 	require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
 	for i, id := range []any{nil, "0", "9000000"} {
 		row := types.MakeDatums(id, "1.5")
@@ -348,7 +347,7 @@ func TestCSVEncoderAutoIncrementAfterRebase(t *testing.T) {
 	tk.MustQuery("select id from t").Check(testkit.Rows("9000001"))
 }
 
-func TestCSVEncoderMappedFields(t *testing.T) {
+func TestDirectKVEncoderMappedFields(t *testing.T) {
 	tbl := newKVEncoderTestTable(t, "create table t(id bigint primary key clustered, n int default 17, s varchar(32), key(n,s))")
 	stmt, err := parser.New().ParseOneStmt("import into t(s,@v) set id=@v+1 from 'file.csv'", "", "")
 	require.NoError(t, err)
@@ -359,8 +358,8 @@ func TestCSVEncoderMappedFields(t *testing.T) {
 		c.ColumnAssignments = imp.ColumnAssignments
 		c.InsertColumns = []*table.Column{cols[2], cols[0]}
 	}
-	fast, _ := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables, configure)
-	ref, _ := newCSVTestEncoder(t, tbl, importer.DataFormatSQL, mysql.ModeStrictAllTables, configure)
+	fast, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables, configure)
+	ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables, configure)
 	require.IsNotType(t, (*importer.TableKVEncoder)(nil), fast)
 	for _, row := range [][]types.Datum{types.MakeDatums("xyz", "41"), types.MakeDatums(nil, "12")} {
 		want, err := ref.Encode(row, 1)
@@ -371,50 +370,107 @@ func TestCSVEncoderMappedFields(t *testing.T) {
 	}
 }
 
-func TestCSVEncoderFallback(t *testing.T) {
+func TestDirectKVEncoderFallback(t *testing.T) {
 	oldCheckConstraint := vardef.EnableCheckConstraint.Swap(true)
 	t.Cleanup(func() { vardef.EnableCheckConstraint.Store(oldCheckConstraint) })
 	for _, schema := range []string{
+		"id bigint primary key clustered, a int",
 		"id varchar(32) primary key clustered, a int, key(a)",
-		"id bigint primary key clustered, a int, check (a>0), key(a)",
 	} {
 		tbl := newKVEncoderTestTable(t, "create table t("+schema+")")
-		en, _ := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables)
+		en, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
 		require.IsType(t, (*importer.TableKVEncoder)(nil), en, schema)
 	}
 
-	tbl := newKVEncoderTestTable(t, "create table t(id bigint primary key clustered, a int, key(a))")
 	for _, tc := range []struct {
-		name      string
-		configure func(*importer.LoadDataController)
+		name       string
+		constraint string
+		enforced   bool
 	}{
-		{"query", func(c *importer.LoadDataController) { c.DataSourceType = importer.DataSourceTypeQuery }},
-		{"load data", func(c *importer.LoadDataController) { c.InImportInto = false }},
-		{"no plan", func(c *importer.LoadDataController) { c.Plan = nil }},
+		{"foreign key", "foreign key (a) references parent(id)", false},
+		{"unenforced check", "constraint positive check (a > 0) not enforced", false},
+		{"enforced check", "constraint positive check (a > 0)", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			en, _ := newCSVTestEncoder(t, tbl, importer.DataFormatCSV, mysql.ModeStrictAllTables, tc.configure)
-			require.IsType(t, (*importer.TableKVEncoder)(nil), en)
+			tbl := newKVEncoderTestTable(t, "create table t(id bigint primary key clustered, a int, key(a), "+tc.constraint+")")
+			if tc.name == "foreign key" {
+				require.NotEmpty(t, tbl.Meta().ForeignKeys)
+			} else {
+				require.NotEmpty(t, tbl.Meta().Constraints)
+			}
+			en, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
+			ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
+			row := types.MakeDatums(1, -1)
+			want, refErr := ref.Encode(row, 1)
+			got, err := en.Encode(row, 1)
+			if tc.enforced {
+				require.IsType(t, (*importer.TableKVEncoder)(nil), en)
+				require.ErrorContains(t, refErr, "positive")
+				require.EqualError(t, err, refErr.Error())
+				return
+			}
+			require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
+			require.NoError(t, refErr)
+			require.NoError(t, err)
+			require.Equal(t, want.Pairs, got.Pairs)
 		})
 	}
 }
 
-// BenchmarkCSVEncoder compares the same parsed fields and overlapping indexes through both encoders.
-func BenchmarkCSVEncoder(b *testing.B) {
-	tbl := newKVEncoderTestTable(b, `create table t(id bigint primary key clustered,
-  a varchar(64), b varchar(64), c bigint, key(a,b),key(b,c),key(a,c)) charset=utf8mb4 collate=utf8mb4_general_ci`)
-	row := types.MakeDatums("42", "杭州-region-001", "customer-004", "12345")
-	for _, format := range []string{importer.DataFormatSQL, importer.DataFormatCSV} {
-		b.Run(format, func(b *testing.B) {
-			en, _ := newCSVTestEncoder(b, tbl, format, mysql.ModeStrictAllTables)
-			b.ReportAllocs()
-			for b.Loop() {
-				pairs, err := en.Encode(row, 42)
-				if err != nil {
-					b.Fatal(err)
-				}
-				pairs.Clear()
+func TestDirectKVEncoderInputSource(t *testing.T) {
+	tbl := newKVEncoderTestTable(t, "create table t(id bigint unsigned primary key clustered, a double, b varbinary(32), key(a,b))")
+	for _, tc := range []struct {
+		name      string
+		configure func(*importer.LoadDataController)
+	}{
+		{"sql", func(c *importer.LoadDataController) { c.Format = importer.DataFormatSQL }},
+		{"parquet", func(c *importer.LoadDataController) { c.Format = importer.DataFormatParquet }},
+		{"auto", func(c *importer.LoadDataController) { c.Format = importer.DataFormatAuto }},
+		{"row format v1", func(c *importer.LoadDataController) { c.ImportantSysVars["tidb_row_format_version"] = "1" }},
+		{"query", func(c *importer.LoadDataController) { c.DataSourceType = importer.DataSourceTypeQuery }},
+		{"load data controller", func(c *importer.LoadDataController) { c.InImportInto = false }},
+		{"no plan", func(c *importer.LoadDataController) { c.Plan = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			en, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables, tc.configure)
+			ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables, tc.configure)
+			require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
+			for i, row := range [][]types.Datum{
+				types.MakeDatums(int64(1), 2.5, []byte{0, 255}),
+				types.MakeDatums(^uint64(0), nil, []byte{}),
+			} {
+				rowID := int64(i + 1)
+				want, err := ref.Encode(row, rowID)
+				require.NoError(t, err)
+				got, err := en.Encode(row, rowID)
+				require.NoError(t, err)
+				require.Equal(t, want.Pairs, got.Pairs)
 			}
 		})
 	}
+}
+
+// BenchmarkDirectKVEncoder compares the same parsed fields and overlapping indexes through both encoders.
+func BenchmarkDirectKVEncoder(b *testing.B) {
+	tbl := newKVEncoderTestTable(b, `create table t(id bigint primary key clustered,
+  a varchar(64), b varchar(64), c bigint, key(a,b),key(b,c),key(a,c)) charset=utf8mb4 collate=utf8mb4_general_ci`)
+	row := types.MakeDatums("42", "杭州-region-001", "customer-004", "12345")
+	run := func(b *testing.B, en importer.KVEncoder) {
+		b.ReportAllocs()
+		for b.Loop() {
+			pairs, err := en.Encode(row, 42)
+			if err != nil {
+				b.Fatal(err)
+			}
+			pairs.Clear()
+		}
+	}
+	b.Run("table", func(b *testing.B) {
+		en, _ := newTestKVEncoder(b, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
+		run(b, en)
+	})
+	b.Run("direct", func(b *testing.B) {
+		en, _ := newTestKVEncoder(b, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
+		run(b, en)
+	})
 }

@@ -61,10 +61,8 @@ func NewKVEncoder(config *encode.EncodingConfig, ctrl *LoadDataController) (KVEn
 	if err != nil {
 		return nil, err
 	}
-	if ctrl.Plan != nil && ctrl.InImportInto && ctrl.Format == DataFormatCSV && ctrl.DataSourceType != DataSourceTypeQuery {
-		if csv := newCSVEncoder(tableEncoder, config.Table); csv != nil {
-			return csv, nil
-		}
+	if canUseDirectKVEncoder(tableEncoder, config.Table) {
+		return newDirectKVEncoder(tableEncoder, config.Table), nil
 	}
 	return tableEncoder, nil
 }

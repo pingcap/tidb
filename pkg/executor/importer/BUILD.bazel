@@ -4,7 +4,7 @@ go_library(
     name = "importer",
     srcs = [
         "chunk_process.go",
-        "csv_encoder.go",
+        "direct_kv_encoder.go",
         "engine_process.go",
         "import.go",
         "input.go",
