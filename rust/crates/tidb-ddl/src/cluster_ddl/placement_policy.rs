@@ -318,7 +318,7 @@ fn policy_args(
 }
 
 /// Go `checkPlacementPolicyExistAndCancelNonExistJob`.
-fn stored_policy<S: MetaSnapshot>(
+pub(super) fn check_placement_policy_exist_and_cancel_non_exist_job<S: MetaSnapshot>(
     snapshot: &mut S,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     policy_id: i64,
@@ -337,6 +337,20 @@ fn stored_policy<S: MetaSnapshot>(
             ),
         )
     })
+}
+
+/// Go `checkPlacementPolicyRefValidAndCanNonValidJob`: the policy a job
+/// references, looked up by id, must still exist.
+pub(super) fn check_placement_policy_ref_valid_and_can_non_valid_job<S: MetaSnapshot>(
+    snapshot: &mut S,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    reference: &Option<GoShared<tidb_model::PolicyRefInfo>>,
+) -> Result<Option<tidb_model::PolicyInfo>, DdlPlanError> {
+    let Some(reference) = reference else {
+        return Ok(None);
+    };
+    let id = reference.read().id;
+    check_placement_policy_exist_and_cancel_non_exist_job(snapshot, active, id).map(Some)
 }
 
 /// One step publishing a policy change under a new version (Go
@@ -479,7 +493,7 @@ pub(super) fn on_alter_placement_policy(
             .unwrap_or_default();
         (args.policy_id, settings)
     };
-    let mut policy = stored_policy(txn, active, policy_id)?;
+    let mut policy = check_placement_policy_exist_and_cancel_non_exist_job(txn, active, policy_id)?;
     // Go returns the validation error without cancelling: it is retried.
     check_policy_validation(&settings)?;
     policy.placement_settings = Some(GoShared::new(settings));
@@ -502,7 +516,7 @@ pub(super) fn on_drop_placement_policy(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let policy_id = policy_args(active)?.read().policy_id;
-    let mut policy = stored_policy(txn, active, policy_id)?;
+    let mut policy = check_placement_policy_exist_and_cancel_non_exist_job(txn, active, policy_id)?;
     // Go `checkPlacementPolicyNotInUse`: the schema, then the ranges.
     check_policy_not_in_use(catalog, &policy.name)
         .and_then(|()| check_placement_policy_not_in_use_from_range(&policy.name))

@@ -620,11 +620,11 @@ pub(super) fn on_reorganize_partition(
                 partition.dropping_definitions = dropping.into();
             }
             for definition in &adding {
-                alter_table::check_placement_policy_ref_valid_and_can_non_valid_job(
+                placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
                     txn,
+                    active,
                     &definition.placement_policy_ref,
-                )
-                .map_err(|error| cancel_ddl_job(active, error))?;
+                )?;
             }
             // Every global index, and every index the new scheme makes
             // global, is recreated under a new id: both partition id sets

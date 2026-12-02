@@ -190,7 +190,7 @@ pub fn modify_schema_default_placement<S: MetaSnapshot>(
         if let Some(ignored) = check_ignore_placement_ddl(job_context) {
             return Ok(Some(ignored));
         }
-        let reference = check_and_normalize_placement_policy(snapshot, placement_policy)?;
+        let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(placement_policy))?;
         let policy = reference
             .as_ref()
             .map(|reference| reference.read().name.lowercase().to_owned());
@@ -275,13 +275,8 @@ pub(super) fn on_modify_schema_charset_and_collate(
         unchanged
     } else {
         let reference = args.read().policy_ref.get();
-        // Go `checkPlacementPolicyRefValidAndCanNonValidJob`: the policy
-        // must still exist.
-        if let Some(reference) = &reference {
-            let name = reference.read().name.original().to_owned();
-            check_and_normalize_placement_policy(txn, &name)
-                .map_err(|error| cancel_ddl_job(active, error))?;
-        }
+        // Double check the policy still exists while the job runs.
+        placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
         let wanted = reference.as_ref().map(|reference| reference.read().clone());
         let current = info
             .placement_policy_ref

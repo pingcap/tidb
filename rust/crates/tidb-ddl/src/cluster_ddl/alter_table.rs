@@ -775,7 +775,7 @@ pub(crate) fn alter_table_placement<S: MetaSnapshot>(
                 "`placement` is unsupported on temporary tables.".to_owned(),
             ));
         }
-        let reference = check_and_normalize_placement_policy(snapshot, policy)?;
+        let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(policy))?;
         shared_policy = reference
             .as_ref()
             .map(|reference| reference.read().name.lowercase().to_owned());
@@ -824,7 +824,7 @@ pub(crate) fn alter_table_partition_placement<S: MetaSnapshot>(
         if let Some(ignored) = check_ignore_placement_ddl(job_context) {
             return Ok(Some(ignored));
         }
-        let reference = check_and_normalize_placement_policy(snapshot, policy)?;
+        let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(policy))?;
         shared_policy = reference
             .as_ref()
             .map(|reference| reference.read().name.lowercase().to_owned());
@@ -1414,25 +1414,6 @@ fn find_partition_id(table: &TableInfo, partition: &str) -> Result<i64, DdlPlanE
     })
 }
 
-/// Go `checkPlacementPolicyRefValidAndCanNonValidJob`: the policy a job
-/// names must still exist.
-pub(super) fn check_placement_policy_ref_valid_and_can_non_valid_job<S: MetaSnapshot>(
-    snapshot: &mut S,
-    reference: &Option<GoShared<tidb_model::PolicyRefInfo>>,
-) -> Result<(), DdlPlanError> {
-    let Some(reference) = reference else {
-        return Ok(());
-    };
-    let id = reference.read().id;
-    if snapshot.get(&key::policy_kv_key(id))?.is_none() {
-        return Err(coded_refusal(
-            &tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS,
-            format!("Unknown placement policy '(Policy ID {id})'"),
-        ));
-    }
-    Ok(())
-}
-
 /// Go's "Can't reset AUTO_INCREMENT" message.
 fn cant_reset_auto_increment(requested: i64, adjusted: i64) -> String {
     format!(
@@ -1983,8 +1964,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 .map_err(|error| args_error(active, error))?
                 .ok_or_else(|| nil_args(active))?;
             let reference = args.read().placement_policy_ref.clone();
-            check_placement_policy_ref_valid_and_can_non_valid_job(txn, &reference)
-                .map_err(|error| cancel_ddl_job(active, error))?;
+            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
             let old_enables_placement = info.placement_policy_ref.is_some();
             info.placement_policy_ref = reference;
             let policies = load_policies(txn)?;
@@ -2025,8 +2005,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 definition = Some(def.clone());
             });
             let definition = definition.expect("the partition was found above");
-            check_placement_policy_ref_valid_and_can_non_valid_job(txn, &reference)
-                .map_err(|error| cancel_ddl_job(active, error))?;
+            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
             let policies = load_policies(txn)?;
             match tidb_placement::new_partition_bundle(&policies, &definition)
                 .map_err(|error| cancel_ddl_job(active, placement_error(error)))?

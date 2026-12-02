@@ -732,11 +732,11 @@ pub(super) fn on_add_table_partition(
             check_table_info_valid(&info)?;
             let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             for definition in &adding {
-                alter_table::check_placement_policy_ref_valid_and_can_non_valid_job(
+                placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
                     txn,
+                    active,
                     &definition.placement_policy_ref,
-                )
-                .map_err(|error| cancel_ddl_job(active, error))?;
+                )?;
             }
             // Go: the new partitions' TiFlash PD rules must be set; a
             // refusal fails the step.

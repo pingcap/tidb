@@ -409,46 +409,42 @@ fn load_policies<S: MetaSnapshot>(snapshot: &mut S) -> Result<SnapshotPolicies, 
     Ok(SnapshotPolicies { policies })
 }
 
-/// The stored policy a name refers to, folded as Go folds it.
+/// Go `checkAndNormalizePlacementPolicy`: `default` removes the placement,
+/// any other name must be a policy, whose id the reference takes.
 ///
 /// Go reads policies out of the infoschema; this reads them from the same
 /// snapshot the rest of the statement plans against, so a policy created by
 /// a concurrent DDL is either visible to the whole statement or to none of
 /// it.
-/// Go `checkAndNormalizePlacementPolicy` against the stored policies:
-/// `default` removes the placement, any other name must be a policy.
 fn check_and_normalize_placement_policy<S: MetaSnapshot>(
     snapshot: &mut S,
-    name: &str,
+    placement_policy_ref: Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>>,
 ) -> Result<Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>>, DdlPlanError> {
-    if name.go_lower_eq("default") {
+    let Some(placement_policy_ref) = placement_policy_ref else {
+        return Ok(None);
+    };
+    let name = placement_policy_ref.read().name.clone();
+    if name.lowercase() == "default" {
+        // When policy name is 'default', it means to remove the placement settings.
         return Ok(None);
     }
-    let Some(policy) = find_policy(snapshot, name)? else {
+    let Some(policy) = find_policy(snapshot, name.original())? else {
         return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS
-                .gen_with_stack_by_args(&[name.into()]),
+                .gen_with_stack_by_args(&[name.original().into()]),
         )));
     };
-    Ok(Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
-        id: policy.id,
-        name: CiString::new(name),
-    })))
+    placement_policy_ref.write().id = policy.id;
+    Ok(Some(placement_policy_ref))
 }
 
-/// Go `checkAndNormalizePlacementPolicy` over a reference: resolved by its
-/// name, `default` meaning none.
-fn normalize_placement_policy_ref<S: MetaSnapshot>(
-    snapshot: &mut S,
-    reference: Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>>,
-) -> Result<Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>>, DdlPlanError> {
-    match reference {
-        Some(reference) => {
-            let name = reference.read().name.original().to_owned();
-            check_and_normalize_placement_policy(snapshot, &name)
-        }
-        None => Ok(None),
-    }
+/// The statement's `PLACEMENT POLICY = name` option as Go's
+/// `&model.PolicyRefInfo{Name: ast.NewCIStr(name)}`.
+fn policy_ref_named(name: &str) -> Option<tidb_model::GoShared<tidb_model::PolicyRefInfo>> {
+    Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
+        id: 0,
+        name: CiString::new(name),
+    }))
 }
 
 /// Go `handleTablePlacement`: the table's and its partitions' references
@@ -466,12 +462,12 @@ pub(super) fn handle_table_placement<S: MetaSnapshot>(
         return Ok(());
     }
     info.placement_policy_ref =
-        normalize_placement_policy_ref(snapshot, info.placement_policy_ref.take())?;
+        check_and_normalize_placement_policy(snapshot, info.placement_policy_ref.take())?;
     if let Some(partition) = info.partition.as_ref() {
         let definitions = partition.read().definitions.snapshot();
         for (index, definition) in definitions.iter().enumerate() {
             let resolved =
-                normalize_placement_policy_ref(snapshot, definition.placement_policy_ref.clone())?;
+                check_and_normalize_placement_policy(snapshot, definition.placement_policy_ref.clone())?;
             partition.read().definitions.update(index, |definition| {
                 definition.placement_policy_ref = resolved;
             });
@@ -497,7 +493,7 @@ pub(super) fn handle_database_placement<S: MetaSnapshot>(
         return Ok(());
     }
     info.placement_policy_ref =
-        normalize_placement_policy_ref(snapshot, info.placement_policy_ref.take())?;
+        check_and_normalize_placement_policy(snapshot, info.placement_policy_ref.take())?;
     Ok(())
 }
 
@@ -4014,16 +4010,6 @@ fn plan_persisted_check_constraint_job_step(
     })
 }
 
-/// Plans one execution step of a persisted `ACTION_CREATE_SCHEMA` job.
-///
-/// Pinned Go `onCreateSchema` (`pkg/ddl/schema.go`): the submitter already
-/// packed the full `DBInfo` (name, charset, collate, placement) into the
-/// job's raw args and allocated `job.SchemaID`; the owner re-stamps the ID,
-/// refuses the job when either the name or the ID is already taken (Go
-/// `checkSchemaNotExists` -- that path cancels the job), bumps the schema
-/// version with a `CREATE SCHEMA` diff, publishes the database `PUBLIC` in
-/// one meta write, and persists DONE for the shared synchronization lifecycle.
-/// CREATE DATABASE has no reorg states or backfill.
 /// Go `updateSchemaVersion`: the job's next schema version from meta's
 /// counter (`setSchemaVersion` -> `GenSchemaVersion`), stamped on `diff`
 /// and stored (`SetSchemaDiff`).
@@ -4047,7 +4033,17 @@ pub(super) fn update_schema_version(
     Ok((schema_version, diff))
 }
 
-/// Go `onCreateSchema`.
+/// Go `onCreateSchema`: plans one execution step of a persisted
+/// `ACTION_CREATE_SCHEMA` job.
+///
+/// Pinned Go `onCreateSchema` (`pkg/ddl/schema.go`): the submitter already
+/// packed the full `DBInfo` (name, charset, collate, placement) into the
+/// job's raw args and allocated `job.SchemaID`; the owner re-stamps the ID,
+/// refuses the job when either the name or the ID is already taken (Go
+/// `checkSchemaNotExists` -- that path cancels the job), bumps the schema
+/// version with a `CREATE SCHEMA` diff, publishes the database `PUBLIC` in
+/// one meta write, and persists DONE for the shared synchronization lifecycle.
+/// CREATE DATABASE has no reorg states or backfill.
 fn plan_persisted_create_schema_job_step(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,

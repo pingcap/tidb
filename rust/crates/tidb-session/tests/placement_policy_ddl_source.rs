@@ -672,3 +672,35 @@ fn alter_database_runs_go_jobs_in_order() {
     tk.must_query("show create database d3")
         .check(["d3 CREATE DATABASE `d3` /*!40100 DEFAULT CHARACTER SET latin1 */"]);
 }
+
+/// Go `onModifySchemaDefaultPlacement` double checks the job's policy while
+/// the job runs with `checkPlacementPolicyRefValidAndCanNonValidJob`, which
+/// looks the policy up by the reference's ID, not its name: a reference whose
+/// id no longer exists cancels the job with 8239 `(Policy ID n)` even when a
+/// policy of that name exists (a drop and re-create between submit and run).
+#[test]
+fn modify_schema_default_placement_checks_the_policy_by_id_while_running() {
+    use tidb_model::ActionType;
+    let mut tk = TestKit::new();
+    tk.must_exec("create placement policy p1 followers=1");
+    let stale_id = policy_id(&tk, "p1") + 1_000_000;
+    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
+        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ != ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT {
+            return;
+        }
+        let args = tidb_model::get_modify_schema_args(job).unwrap().unwrap();
+        let reference = args.read().policy_ref.get();
+        if let Some(reference) = reference {
+            reference.write().id = stale_id;
+        }
+    });
+    let error = tk.must_get_err_code("alter database test placement policy p1", 8239);
+    assert_eq!(
+        error.message,
+        format!("Unknown placement policy '(Policy ID {stale_id})'")
+    );
+    drop(_hook);
+    tk.must_query("select tidb_placement_policy_name from information_schema.schemata where schema_name = 'test'")
+        .check(["<nil>"]);
+}
