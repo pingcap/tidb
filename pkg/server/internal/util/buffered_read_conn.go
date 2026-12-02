@@ -34,15 +34,14 @@ const DefaultReaderSize = 16 * 1024
 type BufferedReadConn struct {
 	net.Conn
 	rb          *bufio.Reader
-	done        chan struct{}
-	readErr     error     // Only the reader accesses this retained terminal error.
-	deadline    time.Time // Protected by mu.
+	done        chan struct{} // Closed under mu; also records that Close has begun.
+	readErr     error         // Only the reader accesses this retained terminal error.
+	deadline    time.Time     // Protected by mu.
 	readLoopWG  tidbutil.WaitGroupWrapper
 	mu          sync.Mutex // Serializes startup, Close, deadlines, and permanent interruption.
 	alive       atomic.Int32
 	interrupted atomic.Bool
 	started     bool // Protected by mu.
-	closed      bool // Protected by mu.
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
@@ -103,7 +102,7 @@ func (conn *BufferedReadConn) retryReadTimeout(err error) bool {
 	}
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	return !conn.closed && !conn.interrupted.Load() &&
+	return conn.readStopped() == nil &&
 		(conn.deadline.IsZero() || time.Now().Before(conn.deadline))
 }
 
@@ -121,11 +120,18 @@ func (conn *BufferedReadConn) readStopped() error {
 	if conn.interrupted.Load() {
 		return os.ErrDeadlineExceeded
 	}
+	if conn.isClosed() {
+		return net.ErrClosed
+	}
+	return nil
+}
+
+func (conn *BufferedReadConn) isClosed() bool {
 	select {
 	case <-conn.done:
-		return net.ErrClosed
+		return true
 	default:
-		return nil
+		return false
 	}
 }
 
@@ -147,7 +153,7 @@ func (conn *BufferedReadConn) observeReadError(err error) {
 func (conn *BufferedReadConn) StartReadLoop(readLoop func()) bool {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	if conn.closed || conn.started {
+	if conn.isClosed() || conn.started {
 		return false
 	}
 	conn.started = true
@@ -166,11 +172,8 @@ func (conn *BufferedReadConn) Done() <-chan struct{} {
 func (conn *BufferedReadConn) SetReadDeadline(deadline time.Time) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	if conn.interrupted.Load() {
-		return os.ErrDeadlineExceeded
-	}
-	if conn.closed {
-		return net.ErrClosed
+	if err := conn.readStopped(); err != nil {
+		return err
 	}
 	if err := conn.Conn.SetReadDeadline(deadline); err != nil {
 		return err
@@ -184,7 +187,7 @@ func (conn *BufferedReadConn) SetReadDeadline(deadline time.Time) error {
 func (conn *BufferedReadConn) InterruptRead() {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	if conn.interrupted.Swap(true) || conn.closed {
+	if conn.interrupted.Swap(true) || conn.isClosed() {
 		return
 	}
 	_ = conn.Conn.SetReadDeadline(time.Now())
@@ -201,8 +204,7 @@ func (conn *BufferedReadConn) SetDeadline(deadline time.Time) error {
 // Close unblocks transport reads and packet waiters, then joins the reader.
 func (conn *BufferedReadConn) Close() error {
 	conn.mu.Lock()
-	if !conn.closed {
-		conn.closed = true
+	if !conn.isClosed() {
 		conn.alive.Store(0)
 		close(conn.done)
 	}

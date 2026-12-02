@@ -335,7 +335,7 @@ func (c *blockedReadConn) Read(b []byte) (int, error) {
 
 func (c *blockedReadConn) Close() error {
 	err := c.Conn.Close()
-	close(c.closeReturned)
+	c.closeReturned <- struct{}{}
 	return err
 }
 
@@ -346,7 +346,7 @@ func TestBufferedReadConnCloseWaitsForReadLoop(t *testing.T) {
 		Conn:          server,
 		readStarted:   make(chan struct{}),
 		releaseRead:   make(chan struct{}),
-		closeReturned: make(chan struct{}),
+		closeReturned: make(chan struct{}, 2),
 	}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(underlying.releaseRead) }) }
@@ -358,12 +358,16 @@ func TestBufferedReadConnCloseWaitsForReadLoop(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("network reader did not start")
 	}
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- conn.Close() }()
-	select {
-	case <-underlying.closeReturned:
-	case <-time.After(time.Second):
-		t.Fatal("underlying connection was not closed")
+	closeDone := make(chan error, 2)
+	for range 2 {
+		go func() { closeDone <- conn.Close() }()
+	}
+	for range 2 {
+		select {
+		case <-underlying.closeReturned:
+		case <-time.After(time.Second):
+			t.Fatal("underlying connection was not closed")
+		}
 	}
 	select {
 	case <-conn.Done():
@@ -376,11 +380,13 @@ func TestBufferedReadConnCloseWaitsForReadLoop(t *testing.T) {
 	default:
 	}
 	release()
-	select {
-	case err := <-closeDone:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("Close did not wait for the network reader to exit")
+	for range 2 {
+		select {
+		case err := <-closeDone:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("Close did not wait for the network reader to exit")
+		}
 	}
 	require.Equal(t, 0, conn.IsAlive())
 }
@@ -393,4 +399,48 @@ func TestBufferedReadConnStartReadLoopAfterClose(t *testing.T) {
 	require.Equal(t, 0, conn.IsAlive())
 	_, err := conn.Peek(1)
 	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func TestBufferedReadConnConcurrentStartAndClose(t *testing.T) {
+	for range 100 {
+		client, server := net.Pipe()
+		conn := NewBufferedReadConn(server)
+		start := make(chan struct{})
+		started := make(chan bool, 1)
+		exited := make(chan struct{})
+		closed := make(chan error, 1)
+		go func() {
+			<-start
+			started <- conn.StartReadLoop(func() {
+				<-conn.Done()
+				close(exited)
+			})
+		}()
+		go func() {
+			<-start
+			closed <- conn.Close()
+		}()
+		close(start)
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("Close did not finish while racing with startup")
+		}
+		select {
+		case ok := <-started:
+			if ok {
+				select {
+				case <-exited:
+				default:
+					t.Fatal("Close did not join the concurrently started reader")
+				}
+			}
+		case <-time.After(time.Second):
+			t.Fatal("startup did not finish while racing with Close")
+		}
+		require.Equal(t, 0, conn.IsAlive())
+		require.False(t, conn.StartReadLoop(func() { t.Error("closed connection started a reader") }))
+		require.NoError(t, client.Close())
+	}
 }
