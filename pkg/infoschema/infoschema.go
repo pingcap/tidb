@@ -990,6 +990,33 @@ func (ts *SessionExtendedInfoSchema) sessionTableByName(ctx stdctx.Context, sche
 	return nil, false
 }
 
+// SchemaTableInfos implements MetaOnlyInfoSchema. Persistent tables pinned by
+// MDL override the snapshot by name, just as they do for TableByName. Local
+// temporary tables remain excluded from schema enumeration.
+func (ts *SessionExtendedInfoSchema) SchemaTableInfos(ctx stdctx.Context, schema ast.CIStr) ([]*model.TableInfo, error) {
+	tables, err := ts.InfoSchema.SchemaTableInfos(ctx, schema)
+	if err != nil || ts.MdlTables == nil {
+		return tables, err
+	}
+	mdlTables := ts.MdlTables.schemaTables(schema)
+	if mdlTables == nil {
+		return tables, nil
+	}
+	seen := make(map[string]struct{}, len(mdlTables.tables))
+	for i, tbl := range tables {
+		if mdlTable, ok := mdlTables.tables[tbl.Name.L]; ok {
+			tables[i] = mdlTable.Meta()
+			seen[tbl.Name.L] = struct{}{}
+		}
+	}
+	for name, tbl := range mdlTables.tables {
+		if _, ok := seen[name]; !ok {
+			tables = append(tables, tbl.Meta())
+		}
+	}
+	return tables, nil
+}
+
 // TableInfoByName implements InfoSchema.TableInfoByName
 func (ts *SessionExtendedInfoSchema) TableInfoByName(schema, table ast.CIStr) (*model.TableInfo, error) {
 	tbl, err := ts.TableByName(stdctx.Background(), schema, table)
