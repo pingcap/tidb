@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/util/gcutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -137,34 +136,33 @@ func (d *queryGCBarrierDaemon) keepTask(ctx context.Context, taskID int64) error
 	}
 	ctx, cancel := context.WithTimeout(ctx, queryGCBarrierTaskTimeout)
 	defer cancel()
-	ksID, err := d.resolveKeyspaceID(ctx, task.Keyspace)
-	if err != nil {
-		return err
-	}
-	return gcutil.SetGCBarrierForKeyspace(ctx, d.param.Store, ksID, queryGCBarrierID(readTS), readTS, queryGCBarrierTTL)
+	return d.setGCBarrier(ctx, task.Keyspace, readTS)
 }
 
-func (d *queryGCBarrierDaemon) resolveKeyspaceID(ctx context.Context, keyspaceName string) (uint32, error) {
-	if keyspaceName == "" || keyspaceName == d.param.Store.GetKeyspace() {
-		return uint32(d.param.Store.GetCodec().GetKeyspaceID()), nil
-	}
-	if id, ok := d.ksIDs[keyspaceName]; ok {
-		return id, nil
-	}
+func (d *queryGCBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string, readTS uint64) error {
 	s, ok := d.param.Store.(kv.StorageWithPD)
-	if !ok {
-		return 0, errors.New("GC barrier requires a storage with PD")
+	if !ok || s.GetPDClient() == nil {
+		return errors.New("GC barrier requires a storage with PD")
 	}
-	meta, err := s.GetPDClient().LoadKeyspace(ctx, keyspaceName)
-	if err != nil {
-		return 0, errors.Trace(err)
+	pdCli := s.GetPDClient()
+	var ksID uint32
+	if keyspaceName == "" || keyspaceName == d.param.Store.GetKeyspace() {
+		ksID = uint32(d.param.Store.GetCodec().GetKeyspaceID())
+	} else if cached, ok := d.ksIDs[keyspaceName]; ok {
+		ksID = cached
+	} else {
+		meta, err := pdCli.LoadKeyspace(ctx, keyspaceName)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		ksID = meta.GetId()
+		if d.ksIDs == nil {
+			d.ksIDs = make(map[string]uint32)
+		}
+		d.ksIDs[keyspaceName] = ksID
 	}
-	id := meta.GetId()
-	if d.ksIDs == nil {
-		d.ksIDs = make(map[string]uint32)
-	}
-	d.ksIDs[keyspaceName] = id
-	return id, nil
+	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, queryGCBarrierID(readTS), readTS, queryGCBarrierTTL)
+	return errors.Trace(err)
 }
 
 func newQueryGCBarrierDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemon {

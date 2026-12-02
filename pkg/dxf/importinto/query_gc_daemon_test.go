@@ -31,6 +31,10 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+type nonPDStorage struct {
+	kv.Storage
+}
+
 func TestQueryGCDaemonFilter(t *testing.T) {
 	daemon := newQueryGCBarrierDaemon(scheduler.OwnerDaemonParam{})
 	if kerneltype.IsNextGen() {
@@ -84,7 +88,10 @@ func TestQueryGCBarrierDaemonSetsBarrier(t *testing.T) {
 	defer func() { require.NoError(t, store.Close()) }()
 
 	ctx := context.Background()
-	gcStates := store.(kv.StorageWithPD).GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID()))
+	ksID := uint32(store.GetCodec().GetKeyspaceID())
+	pdCli := store.(kv.StorageWithPD).GetPDClient()
+	gcStates := pdCli.GetGCStatesClient(ksID)
+	ctl := pdCli.GetGCInternalController(ksID)
 	barriers := func() []string {
 		state, err := gcStates.GetGCState(ctx, pdgc.ExcludeGCBarriers(false))
 		require.NoError(t, err)
@@ -130,4 +137,10 @@ func TestQueryGCBarrierDaemonSetsBarrier(t *testing.T) {
 
 	runForQuery(&importer.QuerySource{ReadTS: ver.Ver}, proto.ImportStepQuery)
 	require.Equal(t, []string{queryGCBarrierID(ver.Ver)}, barriers())
+	res, err := ctl.AdvanceTxnSafePoint(ctx, ver.Ver+100)
+	require.NoError(t, err)
+	require.Equal(t, ver.Ver, res.NewTxnSafePoint)
+
+	d := &queryGCBarrierDaemon{param: scheduler.OwnerDaemonParam{Store: nonPDStorage{}}}
+	require.ErrorContains(t, d.setGCBarrier(ctx, "", ver.Ver), "GC barrier requires a storage with PD")
 }
