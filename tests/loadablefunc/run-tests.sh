@@ -96,10 +96,12 @@ function build_mysql_tester() {
 
   local pkg="github.com/pingcap/mysql-tester/src@95f51dcb0494e877ed16bfceb4a82ec0c241c84b"
   if ! GOBIN=$PWD go install "${pkg}"; then
-    echo "go install mysql-tester failed with current GOPROXY=$(go env GOPROXY); retry with https://proxy.golang.org,direct"
-    if ! GOPROXY="https://proxy.golang.org,direct" GOBIN=$PWD go install "${pkg}"; then
-      echo "go install mysql-tester failed again; retry with GOSUMDB=off"
-      GOPROXY="https://proxy.golang.org,direct" GOSUMDB="off" GOBIN=$PWD go install "${pkg}"
+    echo "go install mysql-tester failed; retrying in 5s with unchanged Go settings"
+    sleep 5
+    if ! GOBIN=$PWD go install "${pkg}"; then
+      echo "go install mysql-tester failed again; retrying in 5s with unchanged Go settings"
+      sleep 5
+      GOBIN=$PWD go install "${pkg}"
     fi
   fi
 
