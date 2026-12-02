@@ -784,11 +784,10 @@ func (w *worker) transitOneJobStep(
 			switch job.Type {
 			case model.ActionMViewRefreshOutOfPlaceCutover:
 				w.cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx, job)
-			case model.ActionTruncateTable:
-				cleanupTruncateTableAffinityGroupsAfterCommit(jobCtx, job)
 			case model.ActionAlterTableAffinity:
 				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
 			}
+			cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 			job.State = model.JobStateSynced
 		}
 		// Inject the failpoint to prevent the progress of index creation.
