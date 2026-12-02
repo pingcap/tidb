@@ -124,7 +124,7 @@ func (o *DefaultJobOrchestrator) importIdentity(table *importsdk.TableMeta) (str
 	manifest := struct {
 		Files                                   []importsdk.DataFileMeta
 		Source, Wildcard, Schema, SchemaCharset string
-		Host, Keyspace, Database, Table         string
+		Host, User, Keyspace, Database, Table   string
 		Port                                    int
 		SQLMode                                 uint64
 		SessionVars                             map[string]string
@@ -132,7 +132,8 @@ func (o *DefaultJobOrchestrator) importIdentity(table *importsdk.TableMeta) (str
 	}{
 		Files: files, Source: cfg.Mydumper.SourceDir, Wildcard: table.WildcardPath,
 		Schema: table.SchemaFile, SchemaCharset: cfg.Mydumper.CharacterSet,
-		Host: cfg.TiDB.Host, Port: cfg.TiDB.Port, Keyspace: cfg.TikvImporter.KeyspaceName,
+		// Shared SQL endpoints can route keyspace-qualified users to different targets.
+		Host: cfg.TiDB.Host, Port: cfg.TiDB.Port, User: cfg.TiDB.User, Keyspace: cfg.TikvImporter.KeyspaceName,
 		Database: table.Database, Table: table.Table, SQLMode: uint64(cfg.TiDB.SQLMode),
 		SessionVars: cfg.TiDB.Vars, Options: options,
 	}

@@ -270,6 +270,10 @@ func TestJobOrchestratorSubmitAndWait(t *testing.T) {
 			cfg.TiDB.Host = "another-host"
 		}},
 		{name: "target port", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) { cfg.TiDB.Port++ }},
+		{name: "target user", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
+			// A shared SQL endpoint can route keyspace-qualified logins to different targets.
+			cfg.TiDB.User = "another-keyspace.root"
+		}},
 		{name: "target keyspace", mutate: func(cfg *config.Config, _ *importsdk.TableMeta, _ *importinto.TableCheckpoint) {
 			cfg.TikvImporter.KeyspaceName = "another-keyspace"
 		}},
