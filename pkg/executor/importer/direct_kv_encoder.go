@@ -51,14 +51,14 @@ type directColumn struct {
 }
 
 type directIndex struct {
-	index table.Index
-	// Empty for indexes that need GenIndexKVIter for truncation, predicates or multi-value expansion.
-	offsets      []int
-	prefix       kv.Key
-	unique       bool
-	valueEncoder tablecodec.IndexValueEncoderV0
-	values       []types.Datum
-	entries      []kv.Entry
+	index            table.Index
+	offsets          []int
+	prefix           kv.Key
+	unique           bool
+	useIndexIterator bool
+	valueEncoder     tablecodec.IndexValueEncoderV0
+	values           []types.Datum
+	entries          []kv.Entry
 }
 
 func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
@@ -127,8 +127,12 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 			}
 			continue
 		}
-		plan := directIndex{index: index, values: make([]types.Datum, len(idx.Columns))}
-		if !idx.HasPrefixIndex() && !idx.HasCondition() && !idx.MVIndex {
+		plan := directIndex{
+			index:            index,
+			useIndexIterator: idx.HasPrefixIndex() || idx.HasCondition() || idx.MVIndex,
+			values:           make([]types.Datum, len(idx.Columns)),
+		}
+		if !plan.useIndexIterator {
 			plan.unique = idx.Unique
 			plan.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
 			if !t.IsCommonHandle {
@@ -227,7 +231,7 @@ func (p *directKVEncoder) rowHandle(loc *time.Location, row []types.Datum) (kv.H
 }
 
 func (idx *directIndex) encode(ec errctx.Context, loc *time.Location, row []types.Datum, columns []directColumn, handle kv.Handle, restored []types.Datum) error {
-	if idx.offsets == nil {
+	if idx.useIndexIterator {
 		return idx.encodeGeneral(ec, loc, row, handle, restored)
 	}
 	entry := &idx.entries[0]
