@@ -804,16 +804,22 @@ timezone.*
 
 ## Internal user admin APIs (mTLS only)
 
-These APIs manage database accounts through the status port. They are always
-registered, but every request is rejected with HTTP 403 unless both
-`security.cluster-ssl-ca` and `security.cluster-verify-cn` are configured. With
-that configuration, the status port only accepts connections that present a
-client certificate signed by the cluster CA whose Common Name is listed in
-`cluster-verify-cn`.
+These APIs manage database accounts through the status port. They are
+registered whenever the normal status server is running; they are not available
+in diagnostic mode.
+
+The APIs only work when both `security.cluster-ssl-ca` and
+`security.cluster-verify-cn` are configured. With that configuration, the status
+port only accepts TLS connections that present a client certificate signed by
+the cluster CA whose Common Name is listed in `cluster-verify-cn`; a connection
+without a valid certificate fails during the TLS handshake, before any HTTP
+handling, so it gets no HTTP response and produces no audit event. If either
+option is not configured, requests reach the handler and are rejected with
+HTTP 403.
 
 All APIs operate only on the account `'<username>'@'%'`; accounts of the same
-user name with other hosts are not touched. Each request, including rejected
-ones, emits an audit event to the registered extension statement-event
+user name with other hosts are not touched. Each request that reaches the
+handler, including rejected ones, emits an audit event to the registered extension statement-event
 listeners, with session alias `status-api`, the client certificate Common Name
 as the user, and the SQL text with the password replaced by `******`.
 
@@ -865,8 +871,13 @@ methods return HTTP 405.
 
     `POST /internal/v1/users/{username}/roles` with body `{"roles": [...]}` or
     `{"role": "..."}`. A role is `name` (host `%`) or `name@host`. Returns HTTP
-    200, HTTP 400 if no valid role is given, or HTTP 404 if the user does not
-    exist.
+    200, HTTP 400 if the role list is empty or a role is malformed, or HTTP 404
+    if the user does not exist.
+
+    Roles are granted one by one, and each grant emits its own audit event. The
+    request is not atomic: if a grant fails (for example, the role does not
+    exist), the API returns HTTP 500 and the roles granted before it remain
+    granted.
 
     ```shell
     curl --cacert ca.pem --cert client.pem --key client-key.pem \
@@ -884,8 +895,9 @@ methods return HTTP 405.
 1. Delete a user
 
     `DELETE /internal/v1/users/{username}`. Returns HTTP 204, also when the user
-    does not exist. Returns HTTP 409 if the user is the last account that is not
-    locked, or if another delete request holds the delete lock.
+    does not exist. Returns HTTP 409 if the whole cluster has at most one account
+    that is not locked (this check applies even when the account being deleted
+    is itself locked), or if another delete request holds the delete lock.
 
     ```shell
     curl --cacert ca.pem --cert client.pem --key client-key.pem \
