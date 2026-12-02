@@ -35,7 +35,7 @@ import (
 func logDiskUsageDiagnostics(ctx context.Context, jobID int64, stage string, fields ...zap.Field) {
 	const maxEntries = 1000
 	const readBatchSize = 64
-	const timeout = 2 * time.Second
+	const timeout = 15 * time.Second
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	root := config.GetGlobalConfig().TempDir
