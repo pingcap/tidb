@@ -751,11 +751,7 @@ impl StatementLifecycle<'_> {
         resource_group: &str,
     ) -> Result<ReadStatement, SqlQueryError> {
         self.on_provider_stmt_event(false)?;
-        if let Some(transaction) = self.txn.explicit() {
-            transaction
-                .set_resource_group_name(resource_group)
-                .map_err(SqlQueryError::unknown)?;
-        }
+        self.set_explicit_txn_resource_group(resource_group)?;
         // An optimistic transaction's locking read runs as a read; its lock
         // operator publishes the keys, which `end_read_statement` flags.
         if shape == StatementReadShape::LockingRead
@@ -875,7 +871,38 @@ impl StatementLifecycle<'_> {
 
     /// Ends the explicit transaction by publishing its buffer at its own start
     /// timestamp; see [`TxnManager::commit`].
+    /// Go's resource group of an explicit transaction: a transaction not
+    /// yet activated starts in the statement's group (`session/txn.go`); an
+    /// active one moves only on the statement's hint or the rebind of a
+    /// dropped group (`optimize.go`, `rebindDroppedResourceGroup`).
+    fn set_explicit_txn_resource_group(&mut self, resource_group: &str) -> Result<(), SqlQueryError> {
+        // The open transaction moves to Go's `StmtCtx.ResourceGroupName`:
+        // the hinted group, or the session's after an unknown hint or a
+        // rebind.
+        // Before the statement compiles, an accepted hint shows as a group
+        // other than the session's.
+        let retarget = if self.session.statement_retargets_txn_resource_group() {
+            Some(self.session.active_resource_group().to_owned())
+        } else {
+            (resource_group != self.session.current_resource_group()).then(|| resource_group.to_owned())
+        };
+        if let Some(transaction) = self.txn.explicit() {
+            transaction
+                .set_activation_resource_group(resource_group)
+                .map_err(SqlQueryError::unknown)?;
+            if let Some(group) = retarget {
+                transaction
+                    .set_resource_group_name(&group)
+                    .map_err(SqlQueryError::unknown)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit_explicit(&mut self) -> Result<(), SqlQueryError> {
+        // Go rebinds a dropped group for COMMIT too, before it runs.
+        let group = self.session.active_resource_group().to_owned();
+        self.set_explicit_txn_resource_group(&group)?;
         self.finish_snapshot()?;
         self.txn.commit(self.session, self.hooks.as_ref())
     }
@@ -1026,10 +1053,8 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn set_explicit_txn_statement_options(&mut self, resource_group: &str) -> Result<(), SqlQueryError> {
+        self.set_explicit_txn_resource_group(resource_group)?;
         if let Some(transaction) = self.txn.explicit() {
-            transaction
-                .set_resource_group_name(resource_group)
-                .map_err(SqlQueryError::unknown)?;
             transaction
                 .set_statement_assertion_level(
                     tidb_domain_core::session_transaction::set_options_on_txn_active(self.session.vars()).assertion_level,

@@ -90,6 +90,10 @@ impl<S: PdClient> tidb_kv::new_txn::TxnResourceGroup for TikvTxn<S> {
         self.snapshot_read_options = None;
         self.snapshot.state().rpc_interceptor = None;
     }
+
+    fn add_rpc_interceptor(&mut self, interceptor: tikv_client::RpcInterceptorHandle) {
+        TikvTxn::add_rpc_interceptor(self, interceptor);
+    }
 }
 impl<S: PdClient> TikvTxn<S> {
     /// Go `tikvStore.Begin` at `start_ts`: the store's own transaction, with

@@ -405,6 +405,14 @@ impl OpenClusterTransaction for LazyClusterTransaction {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn set_activation_resource_group(&self, name: &str) -> Result<(), String> {
+        let mut state = self.shared.state();
+        if state.open.is_none() {
+            state.resource_group = Some(name.to_owned());
+        }
+        Ok(())
+    }
+
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
         let mut state = self.shared.state();
         match state.open.as_ref() {

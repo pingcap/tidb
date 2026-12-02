@@ -222,10 +222,21 @@ impl Session {
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
         if stmt_hints.has_resource_group && self.resource_group_hint_rejection().is_none() {
-            Cow::Owned(stmt_hints.resource_group)
-        } else {
-            Cow::Borrowed(&self.vars.resource_group)
+            // Go `ExecuteStmt`: a hinted group that does not exist falls back
+            // to the session's own group before the statement runs.
+            let hinted = stmt_hints.resource_group.go_to_lower();
+            if self.resource_group_exists(&hinted) {
+                return Cow::Owned(hinted);
+            }
         }
+        Cow::Borrowed(&self.vars.resource_group)
+    }
+
+    fn resource_group_exists(&self, name: &str) -> bool {
+        name == self.vars.resource_group
+            || self
+                .lock_catalog()
+                .is_ok_and(|catalog| catalog.resource_group(name).is_some())
     }
 
     fn resource_group_hint_rejection(&self) -> Option<ResourceGroupHintRejection> {
@@ -241,11 +252,24 @@ impl Session {
         .then_some(ResourceGroupHintRejection::AccessDenied)
     }
 
+    /// Whether this statement moves an open transaction to its group: see
+    /// the field of the same name.
+    pub(crate) fn statement_retargets_txn_resource_group(&self) -> bool {
+        self.statement_retargets_txn_resource_group
+    }
+
+    /// A statement boundary: the previous statement's hint or rebind no
+    /// longer moves the transaction.
+    pub(crate) fn reset_statement_retargets_txn_resource_group(&mut self) {
+        self.statement_retargets_txn_resource_group = false;
+    }
+
     /// Resets Go `StmtCtx.ResourceGroupName` for one statement before its
     /// snapshot, transaction, planner, or executor is opened, and publishes
     /// it as the process list's `RESOURCE_GROUP` (Go `SetProcessInfo` reads
     /// the statement's group, hint included).
     pub(crate) fn activate_statement_resource_group(&mut self, stmt: &Stmt) {
+        self.statement_retargets_txn_resource_group = false;
         // Go `executeStmtImpl` rebinds a dropped group after
         // `ResetContextOfStmt`, before the statement compiles.
         self.rebind_dropped_resource_group();
@@ -296,14 +320,13 @@ impl Session {
             None => {}
         }
 
+        // Go `optimize.go` moves an open transaction to the hinted group, and
+        // `ExecuteStmt` back to the session's when the group is unknown.
+        self.statement_retargets_txn_resource_group = true;
         let hinted = stmt_hints.resource_group.go_to_lower();
         // Go `ExecuteStmt`: a hinted group that does not exist falls back
         // to the session's own group (Go only logs it).
-        let exists = hinted == self.vars.resource_group
-            || self
-                .lock_catalog()
-                .is_ok_and(|catalog| catalog.resource_group(&hinted).is_some());
-        if exists {
+        if self.resource_group_exists(&hinted) {
             self.active_resource_group = hinted;
         }
     }

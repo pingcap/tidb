@@ -3709,8 +3709,8 @@ fn autocommit_off_transaction_is_pending_until_a_statement_activates_it() {
 /// case (#72794): a group dropped while a session's transaction is open is
 /// gone from the LATEST schema (`infoCache.GetLatest()`), so the next
 /// statement of that transaction moves the session to `default`, warns, and
-/// the transaction commits. The commit-group assertion drives Go's
-/// `TxnResourceGroupChecker` failpoint, which has no Rust site.
+/// the transaction commits: its lock, prewrite and commit carry `default`
+/// (Go's `TxnResourceGroupChecker`, attached when the transaction starts).
 #[test]
 fn a_transaction_moves_off_a_dropped_resource_group_as_go() {
     let (stack, _users) = cop_backed_stack();
@@ -3721,8 +3721,11 @@ fn a_transaction_moves_off_a_dropped_resource_group_as_go() {
     rows(&mut root, "create resource group rg3 ru_per_sec=1000");
     rows(&mut tk, "use test");
     rows(&mut tk, "set resource group rg3");
+    let checker =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker", r#"return("default")"#);
     rows(&mut tk, "begin pessimistic");
     assert!(rows(&mut tk, "select * from t").is_empty());
+    drop(checker);
     rows(&mut root, "drop resource group rg3");
     rows(&mut tk, "insert into t values (1)");
     assert_eq!(
@@ -3732,6 +3735,76 @@ fn a_transaction_moves_off_a_dropped_resource_group_as_go() {
     assert_eq!(displayed(rows(&mut tk, "select current_resource_group()")), [["default"]]);
     rows(&mut tk, "commit");
     assert_eq!(displayed(rows(&mut root, "select id from t")), [["1"]]);
+}
+
+/// Go `TestResourceGroupHintInTxn`: a statement's `RESOURCE_GROUP` hint moves
+/// the transaction's requests to the hinted group (an unknown one to the
+/// session's); a statement without a hint leaves the transaction's group
+/// as it is. `TxnResourceGroupChecker` asserts the group of each lock,
+/// prewrite and commit request of the transactions started while it is on.
+#[test]
+fn test_resource_group_hint_in_txn() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(1019)).unwrap();
+    rows(&mut tk, "create resource group rg1 ru_per_sec=1000");
+    rows(&mut tk, "create resource group rg2 ru_per_sec=1000");
+    rows(&mut tk, "use test;");
+    rows(&mut tk, "create table t (id int primary key, val int)");
+    let checker = |name: &str| {
+        tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker",
+            &format!("return(\"{name}\")"),
+        )
+    };
+
+    let fp = checker("default");
+    rows(&mut tk, "insert into t values (1, 1);");
+    drop(fp);
+    let fp = checker("rg1");
+    rows(&mut tk, "insert /*+ RESOURCE_GROUP(rg1) */ into t values (2, 2);");
+    rows(&mut tk, "BEGIN;");
+    // for pessimistic lock the resource group should be rg1
+    rows(&mut tk, "insert /*+ RESOURCE_GROUP(rg1) */ into t values (3, 3);");
+    drop(fp);
+    let fp = checker("rg2");
+    // for final prewrite/commit the resource group should be rg2
+    rows(&mut tk, "update /*+ RESOURCE_GROUP(rg2) */ t set val = val + 1 where id = 3;");
+    rows(&mut tk, "COMMIT;");
+    drop(fp);
+
+    rows(&mut tk, "SET @@autocommit=1;");
+    let fp = checker("default");
+    rows(&mut tk, "insert /*+ RESOURCE_GROUP(not_exist_group) */ into t values (4, 4);");
+    rows(&mut tk, "BEGIN;");
+    rows(&mut tk, "insert /*+ RESOURCE_GROUP(unknown_1) */ into t values (5, 5);");
+    rows(&mut tk, "update /*+ RESOURCE_GROUP(unknown_2) */ t set val = val + 1 where id = 5;");
+    rows(&mut tk, "COMMIT;");
+    drop(fp);
+
+    let _fp = checker("rg1");
+    rows(&mut tk, "insert /*+ RESOURCE_GROUP(RG1) */ into t values (6, 6);");
+    rows(&mut tk, "select /*+ RESOURCE_GROUP(RG1) */ * from t;");
+}
+
+/// Go: a transaction keeps the group it started with; a statement without
+/// a `RESOURCE_GROUP` hint, even after the session's group changed, does not
+/// move it (`session/txn.go` sets it at activation only).
+#[test]
+fn a_transaction_keeps_its_hinted_resource_group_without_a_hint() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(1020)).unwrap();
+    rows(&mut tk, "create resource group rg1 ru_per_sec=1000");
+    rows(&mut tk, "use test;");
+    rows(&mut tk, "create table t (id int primary key, val int)");
+    rows(&mut tk, "insert into t values (1, 1)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker",
+        r#"return("rg1")"#,
+    );
+    rows(&mut tk, "BEGIN;");
+    rows(&mut tk, "update /*+ RESOURCE_GROUP(rg1) */ t set val = val + 1 where id = 1;");
+    rows(&mut tk, "update t set val = val + 1 where id = 1;");
+    rows(&mut tk, "COMMIT;");
 }
 
 /// Go's `SET GLOBAL` writes `mysql.global_variables` through an internal

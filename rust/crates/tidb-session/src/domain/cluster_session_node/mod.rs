@@ -837,6 +837,7 @@ impl<'s> ClusterServerSession<'s> {
         resource_group: &str,
         read_only: bool,
     ) -> Result<(), SqlQueryError> {
+        self.session.reset_statement_retargets_txn_resource_group();
         // Go `executeStmtImpl`: `PrepareTxnCtx`, then
         // `loadCommonGlobalVariablesIfNeeded` (a no-op once the statement's
         // parse took the copy).

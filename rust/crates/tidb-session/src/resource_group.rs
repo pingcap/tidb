@@ -273,6 +273,10 @@ impl Session {
             ],
         );
         self.vars.resource_group.clone_from(&target);
+        // Go: "An open transaction keeps the group it started with. Update
+        // it so that its commit and the requests it sends from now on use
+        // the new group."
+        self.statement_retargets_txn_resource_group = true;
         self.append_warning(
             tidb_context::WarningLevel::Warning,
             1105,

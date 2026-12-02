@@ -578,6 +578,13 @@ pub struct Session {
     /// [`Self::resource_group`] at every statement boundary and may be
     /// replaced by that statement's last `RESOURCE_GROUP` hint.
     active_resource_group: String,
+    /// Go: the statement's accepted `RESOURCE_GROUP` hint (`optimize.go`)
+    /// or the rebind of a dropped session group
+    /// (`rebindDroppedResourceGroup`), the statement events that move an
+    /// open transaction's requests to the statement's group
+    /// (`kv.SetTxnResourceGroup`). Otherwise a transaction keeps the group
+    /// it was activated with.
+    statement_retargets_txn_resource_group: bool,
     /// The warnings the last statement produced, which Go keeps in
     /// `StmtCtx.warnings` and `SHOW WARNINGS` reads.
     warnings: Vec<SqlWarn>,
@@ -1133,6 +1140,7 @@ impl Session {
             exec_stmt: None,
             pessimistic_retry: false,
             active_resource_group: "default".to_owned(),
+            statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
             deferred_multi_statement_warning: false,
             pending_plan_cache_refusal: None,

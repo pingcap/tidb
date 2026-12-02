@@ -400,6 +400,14 @@ pub trait OpenClusterTransaction: Send {
     /// group while retaining the transaction and its timestamp.
     fn set_resource_group_name(&self, name: &str) -> Result<(), String>;
 
+    /// Go `kv.SetTxnResourceGroup(txn, StmtCtx.ResourceGroupName)` at
+    /// activation (`session/txn.go`): the group a transaction not yet
+    /// activated starts with. An active transaction keeps its own.
+    fn set_activation_resource_group(&self, name: &str) -> Result<(), String> {
+        let _ = name;
+        Ok(())
+    }
+
     /// Go `KVTxn.SetOption(kv.RequestSource...)` after `Begin`.
     fn set_request_source(&self, _source: &tidb_kv::RequestSource) {}
 

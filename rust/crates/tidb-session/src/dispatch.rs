@@ -931,6 +931,7 @@ impl Session {
         let plan_digest = execution.plan_digest_cell();
         self.set_statement_arbitration_key(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
+        self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
         self.begin_cached_prepared_query_boundary();
         for warning in execution.take_planning_warnings() {
@@ -2248,6 +2249,7 @@ impl Session {
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
         // after binding selection, below).
         self.active_resource_group.clone_from(&self.vars.resource_group);
+        self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
         // Go `ResetContextOfStmt` sets the `In*Stmt` bits before any
         // statement-specific door -- an EXPLAIN by its target -- so a

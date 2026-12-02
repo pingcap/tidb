@@ -39,6 +39,13 @@ pub enum TxnOptionValue {
 pub trait TxnResourceGroup {
     /// Sets the resource group inherited by this transaction's write RPCs.
     fn set_resource_group_name(&mut self, name: &str);
+
+    /// Go `txn.SetOption(kv.RPCInterceptor, ...)`: `interceptor` wraps every
+    /// request the transaction sends. A transaction sending no KV request
+    /// of its own keeps none.
+    fn add_rpc_interceptor(&mut self, interceptor: tikv_client::RpcInterceptorHandle) {
+        let _ = interceptor;
+    }
 }
 
 /// Transaction operations needed by `RunInNewTxn`.
@@ -233,13 +240,51 @@ fn set_request_source<T: NewTxnTransaction>(context: &RunInNewTxnContext, transa
     }
 }
 
-/// Updates the transaction's resource-group name.
-///
-/// The Go failpoint validates the eventual RPC context after this option is
-/// consumed. Rust keeps the package boundary exact here; the transaction
-/// transport owns the corresponding RPC-context assertion.
+/// Go `kv.SetTxnResourceGroup`.
 pub fn set_txn_resource_group<T: TxnResourceGroup>(transaction: &mut T, name: &str) {
     transaction.set_resource_group_name(name);
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker", |value| {
+        transaction.add_rpc_interceptor(std::sync::Arc::new(ResourceGroupChecker(value.string())));
+    });
+}
+
+/// Go `TxnResourceGroupChecker`'s `test-validate-rg-name` interceptor: a
+/// prewrite, commit or pessimistic lock request carrying another resource
+/// group panics.
+struct ResourceGroupChecker(String);
+
+impl tikv_client::RpcInterceptor for ResourceGroupChecker {
+    fn name(&self) -> &str {
+        "test-validate-rg-name"
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        target: &'a str,
+        request: &'a dyn tikv_client::tikv::Request,
+        next: tikv_client::RpcNext<'a>,
+    ) -> futures::future::BoxFuture<'a, tikv_client::RpcDispatchResult> {
+        use tikv_client::proto::kvrpcpb;
+        let _ = target;
+        let any = request.as_any();
+        let context = any
+            .downcast_ref::<kvrpcpb::PrewriteRequest>()
+            .map(|r| r.context.as_ref())
+            .or_else(|| any.downcast_ref::<kvrpcpb::CommitRequest>().map(|r| r.context.as_ref()))
+            .or_else(|| any.downcast_ref::<kvrpcpb::PessimisticLockRequest>().map(|r| r.context.as_ref()));
+        if let Some(context) = context {
+            let actual = context
+                .and_then(|context| context.resource_control_context.as_ref())
+                .map_or("", |control| control.resource_group_name.as_str());
+            assert!(
+                actual == self.0,
+                "resource group name not match, expected: {}, actual: {}",
+                self.0,
+                actual
+            );
+        }
+        next()
+    }
 }
 
 /// Samples Go's full-jitter delay for one commit retry.
