@@ -268,6 +268,36 @@ fn test_set_and_get_owner_op_value() {
         OpType::SYNC_UPGRADING_STATE
     );
     assert_eq!(owner.get_owner_id(&Context::background()).unwrap(), "one");
+
+    // test del owner key when SetOwnerOpValue
+    {
+        let _del = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey",
+            r#"return("delOwnerKeyAndNotOwner")"#,
+        );
+        let error = owner.set_owner_op_value(&Context::background(), OpType::NONE).unwrap_err();
+        assert!(error.contains("put owner key failed, cmp is false"), "{error}");
+        let error = get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap_err();
+        assert_eq!(error, "election: no leader");
+    }
+
+    // Let ddl run for the owner again.
+    owner.campaign_owner(&[2]).unwrap();
+    wait_until(|| owner.is_owner());
+    // Mock the manager become not owner because the owner is deleted(like TTL is timeout).
+    // And then the manager campaigns the owner again, and become the owner.
+    {
+        let _del =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey", r#"return("onlyDelOwnerKey")"#);
+        let error = owner.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap_err();
+        assert!(error.contains("put owner key failed, cmp is false"), "{error}");
+        // The re-elected owner puts its key back (Go reads after `checkOwner`).
+        wait_until(|| owner.is_owner() && get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").is_ok());
+        assert_eq!(
+            get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap(),
+            OpType::NONE
+        );
+    }
     owner.close();
 }
 

@@ -946,6 +946,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-54 (2026-12-02) `SetOwnerOpValue`'s `MockDelOwnerKey` (`mockDelOwnerKey`);
+  the rest of `TestSetAndGetOwnerOpValue`.
 - [x] R5-53 (2026-12-02) `GetStoreServerInfo`'s `mockStoreTombstone`.
 - [x] R5-52 (2026-12-02) `SyncNormalRunning`'s `mockResumeAllJobsFailed`.
   Deferred (no Rust call point): `assertTxnManagerForUpdateTSEqual` (the

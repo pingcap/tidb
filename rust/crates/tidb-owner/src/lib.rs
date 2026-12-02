@@ -515,6 +515,9 @@ impl Manager for OwnerManager {
             return Err("owner session is not initialized".to_owned());
         };
         let value = join_owner_values(owner_id, op);
+        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey") {
+            mock_del_owner_key(&val.string(), &owner.key, self)?;
+        }
         if self.inner.store.compare_and_put_with_lease(
             &owner.key,
             owner.mod_revision,
@@ -799,6 +802,43 @@ pub fn get_owner_key_info(
 }
 
 /// Deletes the campaign key whose owner ID matches `id`.
+/// Go `mockDelOwnerKey` (`MockDelOwnerKey`): the owner key goes, after the
+/// campaign is cancelled (`delOwnerKeyAndNotOwner`) or with the manager left
+/// to win the next campaign (`onlyDelOwnerKey`).
+fn mock_del_owner_key(mock_cal: &str, owner_key: &[u8], m: &OwnerManager) -> Result<(), String> {
+    let check_is_owner = |check_true: bool| {
+        // 5s
+        for _ in 0..100 {
+            if Manager::is_owner(m) == check_true {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if Manager::is_owner(m) == check_true {
+            Ok(())
+        } else {
+            Err(format!("expect manager state:{check_true}"))
+        }
+    };
+    let mut need_check_owner = false;
+    match mock_cal {
+        "delOwnerKeyAndNotOwner" => {
+            m.campaign_cancel();
+            // Make sure the manager is not owner. And it will exit campaignLoop.
+            check_is_owner(false)?;
+        }
+        "onlyDelOwnerKey" => need_check_owner = true,
+        _ => {}
+    }
+    m.inner.store.delete(owner_key)?;
+    if need_check_owner {
+        // Mock the manager become not owner because the owner is deleted(like TTL is timeout).
+        // And then the manager campaigns the owner again, and become the owner.
+        check_is_owner(true)?;
+    }
+    Ok(())
+}
+
 pub fn delete_owner_key_by_id(
     context: &Context,
     store: &dyn OwnerStore,
