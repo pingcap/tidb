@@ -37,6 +37,7 @@ type Manager interface {
 	CreateReplacementAffinityGroupsIfNotExists(ctx context.Context, groups map[string][]pdhttp.AffinityGroupKeyRange, inheritPolicyFrom map[string]string) error
 	DeleteAffinityGroups(ctx context.Context, ids []string) error
 	GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error)
+	GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error)
 	GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error)
 	// UpdateAffinityGroupPolicies sets the balance policy of the affinity groups.
 	// It returns ErrGroupNotFound if a group does not exist, and
@@ -124,7 +125,7 @@ func (m *pdManager) DeleteAffinityGroups(ctx context.Context, ids []string) erro
 		err := m.Client.BatchDeleteAffinityGroups(ctx, ids[i:end], true)
 		// PD ignores missing group IDs for a forced batch delete. Older PD
 		// versions without the affinity endpoint return unsupported status codes.
-		if isUnsupportedError(err) {
+		if IsUnsupportedError(err) {
 			return nil
 		}
 		if err != nil && !isPDGroupNotFound(err) {
@@ -187,10 +188,15 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 	return result, nil
 }
 
+// GetAllAffinityGroups gets all affinity groups from PD.
+func (m *pdManager) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+	return m.Client.GetAllAffinityGroups(ctx)
+}
+
 // GetAffinityGroupsByPrefix gets the affinity groups whose IDs start with prefix from PD.
 func (m *pdManager) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	groups, err := m.Client.GetAffinityGroupsByPrefix(ctx, prefix)
-	if isUnsupportedError(err) {
+	if IsUnsupportedError(err) {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return groups, err
@@ -351,6 +357,10 @@ func (m *mockManager) GetAffinityGroups(_ context.Context, ids []string) (map[st
 		}
 	}
 	return result, nil
+}
+
+func (m *mockManager) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+	return m.GetAffinityGroupsByPrefix(ctx, "")
 }
 
 func (m *mockManager) GetAffinityGroupsByPrefix(_ context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {

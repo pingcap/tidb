@@ -116,7 +116,8 @@ Affinity groups follow two rules:
   error count limit.
   PD deletion is best effort and uses a 10-second timeout from the DDL owner's
   context. If deletion fails or times out, the worker logs the failure and
-  continues cancellation, so unused groups may remain in PD.
+  continues cancellation; any leftover orphan groups in PD are later reclaimed
+  by the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
 
 ## Schema version + diff and cluster-wide synchronization
 

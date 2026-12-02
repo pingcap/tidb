@@ -42,6 +42,42 @@ import (
 
 const affinityCleanupTimeout = 10 * time.Second
 
+// affinityPDGate serializes PD affinity group mutations on the DDL owner
+// between affinity-changing DDL execution and the background affinityReconciler.
+type affinityPDGate struct {
+	sem chan struct{}
+}
+
+func newAffinityPDGate() *affinityPDGate {
+	return &affinityPDGate{sem: make(chan struct{}, 1)}
+}
+
+func (g *affinityPDGate) lock(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if ctx == nil {
+		g.sem <- struct{}{}
+		return nil
+	}
+	select {
+	case g.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *affinityPDGate) unlock() {
+	if g == nil {
+		return
+	}
+	<-g.sem
+}
+
 // GetTableAffinityGroupID returns the affinity group ID for a table, including
 // the keyspace ID when the table uses a NextGen keyspace codec.
 // Classic format: _tidb_t_{tableID}.
@@ -203,6 +239,12 @@ func createReplacementAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.Tabl
 		return nil
 	}
 
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.lock(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	defer jobCtx.affinityPDGate.unlock()
+
 	logutil.DDLLogger().Info("creating affinity groups in PD",
 		zap.Int64("tableID", tblInfo.ID),
 		zap.Strings("groupIDs", collectAffinityGroupIDs(groups)),
@@ -315,6 +357,11 @@ func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.Tab
 	// Rollback and post-commit cleanup can run after the step context is canceled.
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.lock(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	defer jobCtx.affinityPDGate.unlock()
 	groups, err := buildAffinityGroupDefinitions(jobCtx.store.GetCodec(), tblInfo, partitionDefs)
 	if err != nil {
 		return errors.Trace(err)
@@ -559,6 +606,13 @@ func cleanupRetiredAffinityGroupsWithCheck(
 	}
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.lock(ctx); err != nil {
+		logutil.DDLLogger().Warn("failed to acquire affinity PD gate during rolling upgrade",
+			zap.Int64("jobID", job.ID), zap.Error(err))
+		return
+	}
+	defer jobCtx.affinityPDGate.unlock()
 	if len(droppedSchemaIDs) > 0 {
 		// Scope post-commit DROP DATABASE cleanup strictly to physical IDs retired
 		// by this drop so earlier truncated partitions still inside the GC window

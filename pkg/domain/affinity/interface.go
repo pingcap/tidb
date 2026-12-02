@@ -193,6 +193,14 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 	return manager.GetAffinityGroups(ctx, ids)
 }
 
+// GetAllGroups gets all affinity groups currently stored in PD.
+func GetAllGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+	if manager == nil {
+		return make(map[string]*pdhttp.AffinityGroupState), nil
+	}
+	return manager.GetAllAffinityGroups(ctx)
+}
+
 // GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.
 // PD versions without prefix filtering return all groups, so callers must
 // still filter the result.
@@ -203,12 +211,12 @@ func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.A
 	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
 }
 
-// isUnsupportedError reports whether err carries a PD HTTP response status
+// IsUnsupportedError reports whether err carries a PD HTTP response status
 // showing that PD does not support the affinity group HTTP API (404/405/501 on
 // an older PD). Errors without a response status, such as network, timeout, or
 // proxy CONNECT failures, return false because PD may not have received the
 // request. Transient 5xx errors also return false.
-func isUnsupportedError(err error) bool {
+func IsUnsupportedError(err error) bool {
 	if isPDGroupNotFound(err) {
 		return false
 	}

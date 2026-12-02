@@ -21,8 +21,6 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/errno"
-	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/stretchr/testify/require"
 	pdhttp "github.com/tikv/pd/client/http"
 )
@@ -137,35 +135,35 @@ func TestAffinityReplacementRetry(t *testing.T) {
 }
 
 func TestIsUnsupportedError(t *testing.T) {
-	require.False(t, isUnsupportedError(nil))
+	require.False(t, IsUnsupportedError(nil))
 	for _, statusCode := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
-		require.True(t, isUnsupportedError(pdStatusErr(statusCode)))
-		require.True(t, isUnsupportedError(&statusCodeErr{error: errors.New("test"), statusCode: statusCode}))
-		require.True(t, isUnsupportedError(errors.Trace(&statusCodeErr{error: errors.New("test"), statusCode: statusCode})))
+		require.True(t, IsUnsupportedError(pdStatusErr(statusCode)))
+		require.True(t, IsUnsupportedError(&statusCodeErr{error: errors.New("test"), statusCode: statusCode}))
+		require.True(t, IsUnsupportedError(errors.Trace(&statusCodeErr{error: errors.New("test"), statusCode: statusCode})))
 	}
 	for _, statusCode := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
-		require.False(t, isUnsupportedError(&statusCodeErr{error: errors.New("Not Implemented"), statusCode: statusCode}))
+		require.False(t, IsUnsupportedError(&statusCodeErr{error: errors.New("Not Implemented"), statusCode: statusCode}))
 	}
-	require.False(t, isUnsupportedError(pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)))
+	require.False(t, IsUnsupportedError(pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)))
 
 	// Without a PD response status, the error may come from the transport, for
 	// example a proxy rejecting CONNECT, so PD may still support the API.
-	require.False(t, isUnsupportedError(errors.New(`Post "https://pd:2379/pd/api/v2/affinity-groups": Method Not Allowed`)))
-	require.False(t, isUnsupportedError(errors.New("proxyconnect tcp: 405 Method Not Allowed")))
-	require.False(t, isUnsupportedError(errors.New("proxyconnect tcp: 501 Not Implemented")))
-	require.False(t, isUnsupportedError(errors.New("404 page not found")))
-	require.False(t, isUnsupportedError(pdHTTPServiceErr("404 page not found")))
+	require.False(t, IsUnsupportedError(errors.New(`Post "https://pd:2379/pd/api/v2/affinity-groups": Method Not Allowed`)))
+	require.False(t, IsUnsupportedError(errors.New("proxyconnect tcp: 405 Method Not Allowed")))
+	require.False(t, IsUnsupportedError(errors.New("proxyconnect tcp: 501 Not Implemented")))
+	require.False(t, IsUnsupportedError(errors.New("404 page not found")))
+	require.False(t, IsUnsupportedError(pdHTTPServiceErr("404 page not found")))
 
-	require.False(t, isUnsupportedError(pdStatusErr(http.StatusInternalServerError)))
-	require.False(t, isUnsupportedError(pdStatusErr(http.StatusServiceUnavailable)))
-	require.False(t, isUnsupportedError(pdStatusErr(http.StatusBadRequest)))
-	require.False(t, isUnsupportedError(fmt.Errorf("request pd http api failed with status: '500 Internal Server Error', body: 'unsupported internal state'")))
-	require.False(t, isUnsupportedError(fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'unsupported temporarily'")))
-	require.False(t, isUnsupportedError(pdHTTPServiceErr("affinity api unsupported")))
-	require.False(t, isUnsupportedError(errors.New("unsupported codec error")))
-	require.False(t, isUnsupportedError(context.DeadlineExceeded))
-	require.False(t, isUnsupportedError(errors.New("dial tcp 127.0.0.1:2379: connect: connection refused")))
-	require.False(t, isUnsupportedError(pdHTTPServiceErr("mock service error")))
+	require.False(t, IsUnsupportedError(pdStatusErr(http.StatusInternalServerError)))
+	require.False(t, IsUnsupportedError(pdStatusErr(http.StatusServiceUnavailable)))
+	require.False(t, IsUnsupportedError(pdStatusErr(http.StatusBadRequest)))
+	require.False(t, IsUnsupportedError(fmt.Errorf("request pd http api failed with status: '500 Internal Server Error', body: 'unsupported internal state'")))
+	require.False(t, IsUnsupportedError(fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'unsupported temporarily'")))
+	require.False(t, IsUnsupportedError(pdHTTPServiceErr("affinity api unsupported")))
+	require.False(t, IsUnsupportedError(errors.New("unsupported codec error")))
+	require.False(t, IsUnsupportedError(context.DeadlineExceeded))
+	require.False(t, IsUnsupportedError(errors.New("dial tcp 127.0.0.1:2379: connect: connection refused")))
+	require.False(t, IsUnsupportedError(pdHTTPServiceErr("mock service error")))
 }
 
 // statusCodeErr carries a PD response status like the InfoSyncer PD HTTP
@@ -176,7 +174,3 @@ type statusCodeErr struct {
 }
 
 func (err *statusCodeErr) HTTPStatusCode() int { return err.statusCode }
-
-func pdHTTPServiceErr(msg string) error {
-	return terror.ClassDomain.Synthesize(terror.ErrCode(errno.ErrHTTPServiceError), fmt.Sprintf("HTTP request failed with status %s", msg))
-}

@@ -25,6 +25,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -570,4 +572,8 @@ func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
 	require.Len(t, gotAgain, 2)
 	require.Equal(t, 1, gotAgain["g1"].RangeCount)
 	require.Contains(t, gotAgain, "g2")
+}
+
+func pdHTTPServiceErr(msg string) error {
+	return terror.ClassDomain.Synthesize(terror.ErrCode(errno.ErrHTTPServiceError), fmt.Sprintf("HTTP request failed with status %s", msg))
 }
