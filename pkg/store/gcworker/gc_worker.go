@@ -1093,11 +1093,6 @@ func (w *GCWorker) doUnsafeDestroyRangeRequest(
 		return errors.Trace(err)
 	}
 
-	req := tikvrpc.NewRequest(tikvrpc.CmdUnsafeDestroyRange, &kvrpcpb.UnsafeDestroyRangeRequest{
-		StartKey: startKey,
-		EndKey:   endKey,
-	}, kvrpcpb.Context{DiskFullOpt: kvrpcpb.DiskFullOpt_AllowedOnAlmostFull})
-
 	var wg sync.WaitGroup
 	errChan := make(chan error, len(stores))
 
@@ -1108,6 +1103,10 @@ func (w *GCWorker) doUnsafeDestroyRangeRequest(
 		go func() {
 			defer wg.Done()
 
+			req := tikvrpc.NewRequest(tikvrpc.CmdUnsafeDestroyRange, &kvrpcpb.UnsafeDestroyRangeRequest{
+				StartKey: startKey,
+				EndKey:   endKey,
+			}, kvrpcpb.Context{DiskFullOpt: kvrpcpb.DiskFullOpt_AllowedOnAlmostFull})
 			resp, err1 := w.tikvStore.GetTiKVClient().SendRequest(ctx, address, req, unsafeDestroyRangeTimeout)
 			if err1 == nil {
 				if resp == nil || resp.Resp == nil {
