@@ -215,7 +215,7 @@ SELECT * FROM information_schema.CHECK_CONSTRAINTS where CONSTRAINT_NAME = 't2_c
 --sorted_result
 SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3';
 CREATE TABLE t4 (a INT, CONSTRAINT Chk_Mixed CHECK (a > 0));
-SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'infoschema__tables' AND CONSTRAINT_NAME = 'chk_mixed';
+SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'infoschema__tables' AND CONSTRAINT_NAME = 'Chk_Mixed';
 drop user if exists 'chk_priv'@'localhost';
 CREATE USER 'chk_priv'@'localhost';
 connect (conn1,localhost,chk_priv,,);
