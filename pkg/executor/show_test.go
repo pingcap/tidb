@@ -188,6 +188,27 @@ func TestShow(t *testing.T) {
 	tk.MustQuery("show global variables like 'tidb_redact_log'").Check(testkit.Rows("tidb_redact_log OFF"))
 }
 
+func TestShowStatusLikeIsCaseInsensitive(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	// Status variable names are stored in mixed case, e.g. `Ssl_cipher`, but `LIKE` matching
+	// is case-insensitive in MySQL, the same as `SHOW VARIABLES LIKE`.
+	for _, scope := range []string{"", "session ", "global "} {
+		for _, c := range []struct{ exact, other string }{
+			{"Ssl_cipher", "ssl_cipher"},
+			{"Ssl_cipher", "SSL_CIPHER"},
+			{"Ssl_cipher%", "ssl_CIPH%"},
+			{"%_cipher", "%_CIPHER"},
+		} {
+			expected := tk.MustQuery("show " + scope + "status like '" + c.exact + "'").Rows()
+			require.NotEmpty(t, expected, "scope:%q pattern:%s", scope, c.exact)
+			tk.MustQuery("show " + scope + "status like '" + c.other + "'").Check(expected)
+		}
+	}
+	tk.MustQuery("show status like 'no_such_status'").Check(testkit.Rows())
+}
+
 func TestAdminShowSlowIARemoteReadStats(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)

@@ -85,7 +85,7 @@ func (e *ShowBaseExtractor) Extract() bool {
 func (e *ShowBaseExtractor) ExplainInfo() string {
 	key := ""
 	switch e.ShowStmt.Tp {
-	case ast.ShowVariables, ast.ShowColumns:
+	case ast.ShowVariables, ast.ShowStatus, ast.ShowColumns:
 		key = fieldKey
 	case ast.ShowTables, ast.ShowMaterializedViews, ast.ShowMaterializedViewLogs, ast.ShowTableStatus:
 		key = tableKey
