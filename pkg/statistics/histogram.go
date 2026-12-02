@@ -906,7 +906,6 @@ func (hg *Histogram) OutOfRangeRowCount(
 	lDatum, rDatum *types.Datum,
 	realtimeRowCount, modifyCount, histNDV int64,
 ) (result float64) {
-
 	if hg.Len() == 0 {
 		return 0
 	}

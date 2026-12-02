@@ -142,7 +142,6 @@ func (la *LogicalApply) PruneColumns(parentUsedCols []*expression.Column) (base.
 	// For LATERAL joins (IsLateral=true), the subquery may return multiple rows per left row, so eliminating
 	// the Apply would change result multiplicity (wrong COUNT(*), aggregate results, etc.).
 	if allowEliminateApply && !la.IsLateral && rightCols == nil && la.JoinType == LeftOuterJoin {
-
 		resultPlan := la.Children()[0]
 		// reEnter the new child's column pruning, returning child[0] as a new child here.
 		return resultPlan.PruneColumns(parentUsedCols)

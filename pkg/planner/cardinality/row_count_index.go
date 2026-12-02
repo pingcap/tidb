@@ -44,7 +44,6 @@ import (
 // When exp-backoff cannot estimate a virtual column, prefer the composite-index estimate as a fallback.
 // This may improve estimation but remains subject to encoded index histogram interpolation accuracy.
 func GetRowCountByIndexRanges(sctx planctx.PlanContext, coll *statistics.HistColl, idxID int64, indexRanges []*ranger.Range, idxCols []*expression.Column) (result float64, err error) {
-
 	sc := sctx.GetSessionVars().StmtCtx
 	idx := coll.GetIdx(idxID)
 	recordUsedItemStatsStatus(sctx, idx, coll.PhysicalID, idxID)
@@ -66,7 +65,6 @@ func GetRowCountByIndexRanges(sctx planctx.PlanContext, coll *statistics.HistCol
 		var ok bool
 		result, ok, err = getRowCountByColumnStatsForIndex(sctx, coll, indexRanges, idxCols, colsLen)
 		if err != nil || ok {
-
 			return result, errors.Trace(err)
 		}
 		result, err = getPseudoRowCountByIndexRanges(sc.TypeCtx(), indexRanges, float64(coll.RealtimeCount), colsLen)
@@ -424,7 +422,6 @@ func estimateRowCountWithUniformDistribution(
 
 // equalRowCountOnIndex estimates the row count by a slice of Range and a Datum.
 func equalRowCountOnIndex(sctx planctx.PlanContext, idx *statistics.Index, b []byte, realtimeRowCount, modifyCount int64) (result float64) {
-
 	if len(idx.Info.Columns) == 1 {
 		if bytes.Equal(b, nullKeyBytes) {
 			return float64(idx.Histogram.NullCount)
@@ -542,7 +539,6 @@ func expBackoffEstimation(sctx planctx.PlanContext, idx *statistics.Index, coll 
 // number of index columns, and idxHasStats indicates whether the index itself has a histogram or TopN.
 func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.HistColl, colsIDs []int64, idxNDV int64, numIdxCols int, idxHasStats bool,
 	indexRange *ranger.Range, idxCols []*expression.Column) (sel float64, success bool, err error) {
-
 	tmpRan := []*ranger.Range{
 		{
 			LowVal:    make([]types.Datum, 1),

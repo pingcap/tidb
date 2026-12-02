@@ -985,7 +985,6 @@ func isLogicalRuleDisabled(r base.LogicalOptRule) bool {
 }
 
 func physicalOptimize(logic base.LogicalPlan, planCounter *base.PlanCounterTp) (plan base.PhysicalPlan, cost float64, err error) {
-
 	if _, err := logic.RecursiveDeriveStats(nil); err != nil {
 		return nil, 0, err
 	}

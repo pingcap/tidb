@@ -106,7 +106,6 @@ func (p *LogicalSelection) PredicatePushDown(predicates []expression.Expression)
 		// Return table dual when filter is constant false or null.
 		dual := Conds2TableDual(p, p.Conditions)
 		if dual != nil {
-
 			return nil, dual
 		}
 		return nil, p

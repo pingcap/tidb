@@ -228,7 +228,6 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 		predicates = p.joinPropConst(predicates)
 		dual := Conds2TableDual(p, predicates)
 		if dual != nil {
-
 			return ret, dual
 		}
 		// Handle where conditions
@@ -247,7 +246,6 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 		predicates = p.joinPropConst(predicates)
 		dual := Conds2TableDual(p, predicates)
 		if dual != nil {
-
 			return ret, dual
 		}
 		// Handle where conditions
@@ -275,7 +273,6 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 		// Return table dual when filter is constant false or null.
 		dual := Conds2TableDual(p, tempCond)
 		if dual != nil {
-
 			return ret, dual
 		}
 		equalCond, leftPushCond, rightPushCond, otherCond = p.extractOnCondition(tempCond, true, true)
@@ -291,7 +288,6 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 		// Return table dual when filter is constant false or null.
 		dual := Conds2TableDual(p, predicates)
 		if dual != nil {
-
 			return ret, dual
 		}
 		// `predicates` should only contain left conditions or constant filters.

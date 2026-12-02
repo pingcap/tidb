@@ -35,7 +35,6 @@ func init() {
 
 // GetRowCountByColumnRanges estimates the row count by a slice of Range.
 func GetRowCountByColumnRanges(sctx planctx.PlanContext, coll *statistics.HistColl, colUniqueID int64, colRanges []*ranger.Range) (result float64, err error) {
-
 	sc := sctx.GetSessionVars().StmtCtx
 	c := coll.GetCol(colUniqueID)
 	colInfoID := colUniqueID
@@ -55,7 +54,6 @@ func GetRowCountByColumnRanges(sctx planctx.PlanContext, coll *statistics.HistCo
 
 // GetRowCountByIntColumnRanges estimates the row count by a slice of IntColumnRange.
 func GetRowCountByIntColumnRanges(sctx planctx.PlanContext, coll *statistics.HistColl, colUniqueID int64, intRanges []*ranger.Range) (result float64, err error) {
-
 	c := coll.GetCol(colUniqueID)
 	colInfoID := colUniqueID
 	if len(coll.UniqueID2colInfoID) > 0 {
@@ -81,7 +79,6 @@ func GetRowCountByIntColumnRanges(sctx planctx.PlanContext, coll *statistics.His
 
 // equalRowCountOnColumn estimates the row count by a slice of Range and a Datum.
 func equalRowCountOnColumn(sctx planctx.PlanContext, c *statistics.Column, val types.Datum, encodedVal []byte, realtimeRowCount, modifyCount int64) (result float64, err error) {
-
 	if val.IsNull() {
 		return float64(c.NullCount), nil
 	}
@@ -180,7 +177,6 @@ func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []
 				// If the current table row count has changed, we should scale the row count accordingly.
 				cnt *= c.GetIncreaseFactor(realtimeRowCount)
 				rowCount += cnt
-
 			}
 			continue
 		}
