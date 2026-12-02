@@ -184,11 +184,16 @@ type ModifySchemaArgs struct {
 	// used for modify schema placement policy.
 	// might be nil, means set it to default.
 	PolicyRef *PolicyRefInfo `json:"policy_ref,omitempty"`
+	// used for modify schema read only state.
+	ReadOnly   bool   `json:"read_only,omitempty"`
+	DDLStartTS uint64 `json:"ddl_start_ts,omitempty"`
 }
 
 func (a *ModifySchemaArgs) getArgsV1(job *Job) []any {
 	if job.Type == ActionModifySchemaCharsetAndCollate {
 		return []any{a.ToCharset, a.ToCollate}
+	} else if job.Type == ActionModifySchemaReadOnly {
+		return []any{a.ReadOnly, a.DDLStartTS}
 	}
 	return []any{a.PolicyRef}
 }
@@ -196,6 +201,8 @@ func (a *ModifySchemaArgs) getArgsV1(job *Job) []any {
 func (a *ModifySchemaArgs) decodeV1(job *Job) error {
 	if job.Type == ActionModifySchemaCharsetAndCollate {
 		return errors.Trace(job.decodeArgs(&a.ToCharset, &a.ToCollate))
+	} else if job.Type == ActionModifySchemaReadOnly {
+		return errors.Trace(job.decodeArgs(&a.ReadOnly, &a.DDLStartTS))
 	}
 	return errors.Trace(job.decodeArgs(&a.PolicyRef))
 }
@@ -378,6 +385,9 @@ type TruncateTableArgs struct {
 	NewTableID      int64   `json:"new_table_id,omitempty"`
 	NewPartitionIDs []int64 `json:"new_partition_ids,omitempty"`
 	OldPartitionIDs []int64 `json:"old_partition_ids,omitempty"`
+	// AffinityGroupsPrepared records that TRUNCATE PARTITION already created
+	// the replacement affinity groups in PD before publishing their IDs.
+	AffinityGroupsPrepared bool `json:"affinity_groups_prepared,omitempty"`
 
 	// context vars
 	NewPartIDsWithPolicy           []int64 `json:"-"`
@@ -393,6 +403,9 @@ func (a *TruncateTableArgs) getArgsV1(job *Job) []any {
 		// number of new IDs to generate.
 		return []any{a.NewTableID, a.FKCheck, a.NewPartitionIDs, len(a.OldPartitionIDs)}
 	}
+	if a.AffinityGroupsPrepared {
+		return []any{a.OldPartitionIDs, a.NewPartitionIDs, a.AffinityGroupsPrepared}
+	}
 	return []any{a.OldPartitionIDs, a.NewPartitionIDs}
 }
 
@@ -400,7 +413,7 @@ func (a *TruncateTableArgs) decodeV1(job *Job) error {
 	if job.Type == ActionTruncateTable {
 		return errors.Trace(job.decodeArgs(&a.NewTableID, &a.FKCheck, &a.NewPartitionIDs))
 	}
-	return errors.Trace(job.decodeArgs(&a.OldPartitionIDs, &a.NewPartitionIDs))
+	return errors.Trace(job.decodeArgs(&a.OldPartitionIDs, &a.NewPartitionIDs, &a.AffinityGroupsPrepared))
 }
 
 func (a *TruncateTableArgs) getFinishedArgsV1(job *Job) []any {
@@ -804,18 +817,20 @@ type RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs struct {
 	ExpectedLastSuccessReadTSONull     bool                 `json:"expected_last_success_read_tso_null,omitempty"`
 	NextRefreshUnixSeconds             *int64               `json:"next_refresh_unix_seconds,omitempty"`
 	ShouldUpdateNextRefreshUnixSeconds bool                 `json:"should_update_next_refresh_unix_seconds,omitempty"`
+	// OldMViewHasAffinity is recorded at cutover for post-commit cleanup.
+	OldMViewHasAffinity bool `json:"old_mview_has_affinity,omitempty"`
 }
 
 func (a *RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs) getArgsV1(*Job) []any {
 	return []any{a.OldMViewID, a.ShadowTableID, a.BuildReadTSO, a.ExpectedLastSuccessReadTSO,
 		a.ExpectedLastSuccessReadTSONull, a.NextRefreshUnixSeconds, a.ShouldUpdateNextRefreshUnixSeconds,
-		a.ExpectedOldMViewRevision, a.BuildSources, a.OldMLogID, a.NewMLogID}
+		a.ExpectedOldMViewRevision, a.BuildSources, a.OldMLogID, a.NewMLogID, a.OldMViewHasAffinity}
 }
 
 func (a *RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs) decodeV1(job *Job) error {
 	return errors.Trace(job.decodeArgs(&a.OldMViewID, &a.ShadowTableID, &a.BuildReadTSO,
 		&a.ExpectedLastSuccessReadTSO, &a.ExpectedLastSuccessReadTSONull, &a.NextRefreshUnixSeconds,
-		&a.ShouldUpdateNextRefreshUnixSeconds, &a.ExpectedOldMViewRevision, &a.BuildSources, &a.OldMLogID, &a.NewMLogID))
+		&a.ShouldUpdateNextRefreshUnixSeconds, &a.ExpectedOldMViewRevision, &a.BuildSources, &a.OldMLogID, &a.NewMLogID, &a.OldMViewHasAffinity))
 }
 
 // GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs gets cutover args.
@@ -1382,9 +1397,10 @@ func GetPlacementPolicyArgs(job *Job) (*PlacementPolicyArgs, error) {
 
 // MaskingPolicyArgs is the argument for create/alter/drop masking policy
 type MaskingPolicyArgs struct {
-	Policy         *MaskingPolicyInfo `json:"policy,omitempty"`
-	ReplaceOnExist bool               `json:"replace_on_exist,omitempty"`
-	PolicyName     ast.CIStr          `json:"policy_name,omitempty"`
+	Policy         *MaskingPolicyInfo       `json:"policy,omitempty"`
+	ReplaceOnExist bool                     `json:"replace_on_exist,omitempty"`
+	PolicyName     ast.CIStr                `json:"policy_name,omitempty"`
+	AlterAction    MaskingPolicyAlterAction `json:"alter_action,omitempty"`
 
 	// it's set for alter/drop policy in v2
 	PolicyID int64 `json:"policy_id"`
@@ -1394,7 +1410,7 @@ func (a *MaskingPolicyArgs) getArgsV1(job *Job) []any {
 	if job.Type == ActionCreateMaskingPolicy {
 		return []any{a.Policy, a.ReplaceOnExist}
 	} else if job.Type == ActionAlterMaskingPolicy {
-		return []any{a.Policy}
+		return []any{a.Policy, a.AlterAction}
 	}
 	return []any{a.PolicyName}
 }
@@ -1405,7 +1421,7 @@ func (a *MaskingPolicyArgs) decodeV1(job *Job) error {
 	if job.Type == ActionCreateMaskingPolicy {
 		return errors.Trace(job.decodeArgs(&a.Policy, &a.ReplaceOnExist))
 	} else if job.Type == ActionAlterMaskingPolicy {
-		return errors.Trace(job.decodeArgs(&a.Policy))
+		return errors.Trace(job.decodeArgs(&a.Policy, &a.AlterAction))
 	}
 	return errors.Trace(job.decodeArgs(&a.PolicyName))
 }
@@ -1924,7 +1940,7 @@ type ModifyColumnArgs struct {
 	OldColumnID      int64               `json:"old_column_id,omitempty"`
 	OldColumnName    ast.CIStr           `json:"old_column_name,omitempty"`
 	Position         *ast.ColumnPosition `json:"position,omitempty"`
-	ModifyColumnType byte                `json:"modify_column_type,omitempty"`
+	ModifyColumnType ModifyColumnType    `json:"modify_column_type,omitempty"`
 	NewShardBits     uint64              `json:"new_shard_bits,omitempty"`
 	// ChangingColumn is the temporary column derived from OldColumn
 	ChangingColumn *ColumnInfo `json:"changing_column,omitempty"`
@@ -2034,6 +2050,10 @@ func GetModifyTableEngineAttributeArgs(job *Job) (*ModifyTableEngineAttributeArg
 // AlterTableAffinityArgs is the argument for AlterTableAffinity
 type AlterTableAffinityArgs struct {
 	Affinity *TableAffinityInfo `json:"affinity,omitempty"`
+	// OldAffinity is the affinity the table had before the job. It is set when
+	// the job finishes, so the groups of the old level can be deleted after the
+	// job commits.
+	OldAffinity *TableAffinityInfo `json:"old_affinity,omitempty"`
 }
 
 func (a *AlterTableAffinityArgs) getArgsV1(*Job) []any {
@@ -2047,6 +2067,30 @@ func (a *AlterTableAffinityArgs) decodeV1(job *Job) error {
 // GetAlterTableAffinityArgs get the alter table affinity argument.
 func GetAlterTableAffinityArgs(job *Job) (*AlterTableAffinityArgs, error) {
 	return getOrDecodeArgs[*AlterTableAffinityArgs](&AlterTableAffinityArgs{}, job)
+}
+
+// AlterTableAffinityPolicyArgs is the argument for ActionAlterTableAffinityPolicy.
+type AlterTableAffinityPolicyArgs struct {
+	// Policy is the balance policy to set, auto or fixed.
+	Policy string `json:"policy"`
+	// PartitionNames names the partitions whose affinity groups take the policy.
+	// It is empty for all the groups of the table. The names are resolved to
+	// partition IDs when the job runs, after the jobs queued before it, such as
+	// a TRUNCATE PARTITION that gives a partition a new ID.
+	PartitionNames []ast.CIStr `json:"partition_names,omitempty"`
+}
+
+func (a *AlterTableAffinityPolicyArgs) getArgsV1(*Job) []any {
+	return []any{a}
+}
+
+func (a *AlterTableAffinityPolicyArgs) decodeV1(job *Job) error {
+	return errors.Trace(job.decodeArgs(a))
+}
+
+// GetAlterTableAffinityPolicyArgs gets the args for ActionAlterTableAffinityPolicy.
+func GetAlterTableAffinityPolicyArgs(job *Job) (*AlterTableAffinityPolicyArgs, error) {
+	return getOrDecodeArgs[*AlterTableAffinityPolicyArgs](&AlterTableAffinityPolicyArgs{}, job)
 }
 
 // AlterTableSetRegionSplitPolicyArgs is the arguments for ActionAlterTableSetRegionSplitPolicy

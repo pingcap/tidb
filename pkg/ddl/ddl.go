@@ -21,6 +21,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -670,7 +671,7 @@ func (d *ddl) IsTiFlashPollEnabled() bool {
 func (d *ddl) RegisterStatsHandle(h *handle.Handle) {
 	d.ddlCtx.statsHandle = h
 	d.executor.statsHandle = h
-	d.ddlEventCh = h.DDLEventCh()
+	d.ddlEventCh = h.DDL().DDLEventCh()
 }
 
 const noSubJob int64 = -1 // noSubJob indicates the event is not a merged ddl.
@@ -715,6 +716,9 @@ func asyncNotifyEvent(jobCtx *jobContext, e *notifier.SchemaChangeEvent, job *mo
 	if subJobID == noSubJob && job.MultiSchemaInfo != nil {
 		subJobID = int64(job.MultiSchemaInfo.Seq)
 	}
+	if sctx != nil {
+		jobCtx.mustRollbackTxnOnError = true
+	}
 	err := notifier.PubSchemeChangeToStore(
 		jobCtx.stepCtx,
 		sctx,
@@ -723,6 +727,7 @@ func asyncNotifyEvent(jobCtx *jobContext, e *notifier.SchemaChangeEvent, job *mo
 		e,
 		jobCtx.eventPublishStore,
 	)
+	failpoint.InjectCall("afterAsyncNotifyEvent", job, &err)
 	if err != nil {
 		logutil.DDLLogger().Error("Error publish schema change event",
 			zap.Int64("jobID", job.ID),
@@ -1368,10 +1373,11 @@ func GetRecoverSnapshotTS(job *model.Job) uint64 {
 	return job.StartTS
 }
 
-// GetDropOrTruncateTableInfoFromJobsByStore implements GetDropOrTruncateTableInfoFromJobs
-func GetDropOrTruncateTableInfoFromJobsByStore(jobs []*model.Job, gcSafePoint uint64, getTable func(uint64, int64, int64) (*model.TableInfo, error), fn func(*model.Job, *model.TableInfo) (bool, error)) (bool, error) {
+// GetDropOrTruncateTableInfoFromJobsByStore implements GetDropOrTruncateTableInfoFromJobs.
+// extraJobTypes lets callers inspect additional candidates to explicitly reject unsupported objects.
+func GetDropOrTruncateTableInfoFromJobsByStore(jobs []*model.Job, gcSafePoint uint64, getTable func(uint64, int64, int64) (*model.TableInfo, error), fn func(*model.Job, *model.TableInfo) (bool, error), extraJobTypes ...model.ActionType) (bool, error) {
 	for _, job := range jobs {
-		if job.Type != model.ActionDropTable && job.Type != model.ActionTruncateTable {
+		if job.Type != model.ActionDropTable && job.Type != model.ActionTruncateTable && !slices.Contains(extraJobTypes, job.Type) {
 			continue
 		}
 

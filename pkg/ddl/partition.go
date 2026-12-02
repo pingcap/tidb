@@ -2727,7 +2727,11 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 	}
 
 	if job.IsRollingback() {
-		return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, dbterror.ErrCancelledDDLJob, tblInfo)
+		rollbackErr := error(dbterror.ErrCancelledDDLJob)
+		if job.Error != nil {
+			rollbackErr = job.Error
+		}
+		return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, rollbackErr, tblInfo)
 	}
 
 	failpoint.Inject("truncatePartCancel1", func(val failpoint.Value) {
@@ -2738,15 +2742,26 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		}
 	})
 
-	var oldDefinitions []model.PartitionDefinition
-	var newDefinitions []model.PartitionDefinition
-
 	switch job.SchemaState {
 	case model.StatePublic:
-		// This work as a flag to ignore Global Index entries from the new partitions!
-		// Used in IDsInDDLToIgnore() for filtering new partitions from
-		// the global index
-		pi.NewPartitionIDs = newIDs[:]
+		// A queued job can still reference partitions a previous DDL has replaced.
+		postDefs := slices.Clone(pi.Definitions)
+		_, replacements := replaceTruncatePartitions(postDefs, oldIDs, newIDs)
+		// Prepare the full post-truncate affinity group set while cancellation is
+		// still safe. Publishing new partition IDs before this succeeds can lose
+		// data if a later PD failure cancels the job instead of finishing the
+		// truncate, and passing postDefs also backfills missing groups for
+		// untouched partitions (e.g. tables created before PD supported affinity).
+		if tblInfo.Affinity != nil {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom, postDefs...); err != nil {
+				return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, err, tblInfo)
+			}
+			args.AffinityGroupsPrepared = true
+			job.FillArgs(args)
+		}
+		// IDsInDDLToIgnore uses these IDs to filter global index entries.
+		pi.NewPartitionIDs = getPartitionIDsFromDefinitions(replacements)
 		pi.DDLAction = model.ActionTruncateTablePartition
 
 		job.SchemaState = model.StateWriteOnly
@@ -2754,21 +2769,37 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	case model.StateWriteOnly:
 		// We can still rollback here, since we have not yet started to write to the new partitions!
-		oldDefinitions, newDefinitions = replaceTruncatePartitions(pi.Definitions, oldIDs, newIDs)
-		if err = clearTruncatePartitionTiflashStatus(tblInfo, newDefinitions, oldIDs); err != nil {
-			return ver, errors.Trace(err)
+		// During a rolling upgrade, an older DDL owner can advance a job to
+		// StateWriteOnly without preparing affinity groups. Prepare them here
+		// before publishing new partition IDs so PD errors can still roll back
+		// cleanly instead of retrying indefinitely in StateDeleteReorganization.
+		if tblInfo.Affinity != nil && !args.AffinityGroupsPrepared {
+			postDefs := slices.Clone(pi.Definitions)
+			replaceTruncatePartitions(postDefs, oldIDs, newIDs)
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom, postDefs...); err != nil {
+				return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, err, tblInfo)
+			}
+			args.AffinityGroupsPrepared = true
+			job.FillArgs(args)
 		}
-		if err = publishTruncatePartitionPlacementBundles(jobCtx.metaMut, tblInfo, oldDefinitions, newDefinitions); err != nil {
-			return ver, errors.Trace(err)
+		oldDefinitions, newDefinitions := replaceTruncatePartitions(pi.Definitions, oldIDs, newIDs)
+		if len(newDefinitions) > 0 {
+			if err = clearTruncatePartitionTiflashStatus(tblInfo, newDefinitions, getPartitionIDsFromDefinitions(oldDefinitions)); err != nil {
+				return ver, errors.Trace(err)
+			}
+			if err = publishTruncatePartitionPlacementBundles(jobCtx.metaMut, tblInfo, oldDefinitions, newDefinitions); err != nil {
+				return ver, errors.Trace(err)
+			}
+			if err = updateTruncatePartitionLabelRules(jobCtx, job, newDefinitions, tblInfo); err != nil {
+				return ver, errors.Trace(err)
+			}
+			var scatterScope string
+			if val, ok := job.GetSystemVars(vardef.TiDBScatterRegion); ok {
+				scatterScope = val
+			}
+			preSplitAndScatter(w.sess.Context, jobCtx.store, tblInfo, newDefinitions, scatterScope)
 		}
-		if err = updateTruncatePartitionLabelRules(jobCtx, job, newDefinitions, tblInfo); err != nil {
-			return ver, errors.Trace(err)
-		}
-		var scatterScope string
-		if val, ok := job.GetSystemVars(vardef.TiDBScatterRegion); ok {
-			scatterScope = val
-		}
-		preSplitAndScatter(w.sess.Context, jobCtx.store, tblInfo, newDefinitions, scatterScope)
 		failpoint.Inject("truncatePartFail1", func(val failpoint.Value) {
 			if val.(bool) {
 				job.ErrorCount += vardef.GetDDLErrorCountLimit() / 2
@@ -2797,11 +2828,13 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		// Now the old partitions are no longer accessible, but they are still referenced in
 		// the global indexes (although allowed to be overwritten).
 		// So time to clear them.
-
-		var done bool
-		done, err = w.cleanGlobalIndexEntriesFromDroppedPartitions(jobCtx, job, tblInfo, oldIDs)
-		if err != nil || !done {
-			return ver, errors.Trace(err)
+		oldDefinitions := pi.DroppingDefinitions
+		droppedIDs := getPartitionIDsFromDefinitions(oldDefinitions)
+		if len(droppedIDs) > 0 {
+			done, err := w.cleanGlobalIndexEntriesFromDroppedPartitions(jobCtx, job, tblInfo, droppedIDs)
+			if err != nil || !done {
+				return ver, errors.Trace(err)
+			}
 		}
 		failpoint.Inject("truncatePartFail2", func(val failpoint.Value) {
 			if val.(bool) {
@@ -2810,13 +2843,16 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 				failpoint.Return(ver, err)
 			}
 		})
-		// For the truncatePartitionEvent
-		oldDefinitions = pi.DroppingDefinitions
-		newDefinitions = make([]model.PartitionDefinition, 0, len(oldIDs))
+		// DroppingDefinitions contains only the partitions replaced in StateWriteOnly.
+		// Recover their replacements by old ID because queued IDs can be stale.
+		newIDByOldID := make(map[int64]int64, len(oldIDs))
+		for i, oldID := range oldIDs {
+			newIDByOldID[oldID] = newIDs[i]
+		}
+		newDefinitions := make([]model.PartitionDefinition, len(oldDefinitions))
 		for i, def := range oldDefinitions {
-			newDef := def.Clone()
-			newDef.ID = newIDs[i]
-			newDefinitions = append(newDefinitions, newDef)
+			newDefinitions[i] = def.Clone()
+			newDefinitions[i].ID = newIDByOldID[def.ID]
 		}
 
 		pi.DroppingDefinitions = nil
@@ -2824,16 +2860,18 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		pi.DDLState = model.StateNone
 		pi.DDLAction = model.ActionNone
 
-		// Create new affinity groups first (critical operation - must succeed)
-		if tblInfo.Affinity != nil {
-			if err = createTableAffinityGroupsInPD(jobCtx, tblInfo); err != nil {
-				job.State = model.JobStateCancelled
+		// Backfill groups for all current partitions if an older owner already
+		// published the replacement without preparing affinity groups.
+		// Retry on failure because the replacement is already visible.
+		if tblInfo.Affinity != nil && !args.AffinityGroupsPrepared {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom); err != nil {
 				return ver, errors.Trace(err)
 			}
 		}
 
 		// Delete old affinity groups (best-effort cleanup - ignore errors)
-		if tblInfo.Affinity != nil {
+		if tblInfo.Affinity != nil && len(oldDefinitions) > 0 {
 			if err := deleteTableAffinityGroupsInPD(jobCtx, tblInfo, oldDefinitions); err != nil {
 				logutil.DDLLogger().Error("failed to delete old partition affinity groups from PD", zap.Error(err), zap.Int64("tableID", tblInfo.ID))
 			}
@@ -2846,8 +2884,12 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 				failpoint.Return(ver, err)
 			}
 		})
-		// used by ApplyDiff in updateSchemaVersion
-		args.ShouldUpdateAffectedPartitions = true
+		// Use the matched pairs for the schema diff, keeping the queued arguments for retries.
+		jobCtx.jobArgs = &model.TruncateTableArgs{
+			OldPartitionIDs:                droppedIDs,
+			NewPartitionIDs:                getPartitionIDsFromDefinitions(newDefinitions),
+			ShouldUpdateAffectedPartitions: true,
+		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		accountPendingReorgRU(jobCtx, job, err)
 		if err != nil {
@@ -2866,7 +2908,7 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
 		// A delete-range task will be enqueued when this DDL job finishes.
 		job.FillFinishedArgs(&model.TruncateTableArgs{
-			OldPartitionIDs: oldIDs,
+			OldPartitionIDs: droppedIDs,
 		})
 	default:
 		return ver, dbterror.ErrInvalidDDLState.GenWithStackByArgs("partition", job.SchemaState)
@@ -3112,6 +3154,9 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 	originalPartitionDef := partDef.Clone()
 	originalNt := nt.Clone()
 	partDef.ID, nt.ID = nt.ID, partDef.ID
+	if err := w.updateMaskingPolicyTableID(jobCtx, originalNt.ID, nt.ID); err != nil {
+		return ver, errors.Trace(err)
+	}
 	pt.Partition.DDLState = model.StateNone
 	pt.Partition.DDLAction = model.ActionNone
 
@@ -3503,6 +3548,16 @@ func applyReorganizePartitionExternalEffects(jobCtx *jobContext, job *model.Job,
 // validateReorganizePartition rechecks the current schema and normalizes the
 // requested definitions. The caller cancels validation failures.
 func (w *worker) validateReorganizePartition(job *model.Job, tblInfo *model.TableInfo, partNames []string, partInfo *model.PartitionInfo) error {
+	if job.Type == model.ActionAlterTablePartitioning {
+		for _, fk := range tblInfo.ForeignKeys {
+			if fk.Version >= model.FKVersion1 {
+				return infoschema.ErrForeignKeyOnPartitioned
+			}
+		}
+		if len(w.infoCache.GetLatest().GetTableReferredForeignKeys(job.SchemaName, tblInfo.Name.L)) > 0 {
+			return infoschema.ErrForeignKeyOnPartitioned
+		}
+	}
 	if tblInfo.Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")
 	}
@@ -3817,6 +3872,9 @@ func (w *worker) finishReorganizePartition(jobCtx *jobContext, job *model.Job, t
 		oldTblID = tblInfo.ID
 		physicalTableIDs, err = recreateTableForPartitioningChange(metaMut, job, tblInfo, partInfo.NewTableID, physicalTableIDs)
 		if err != nil {
+			return ver, err
+		}
+		if err := w.updateMaskingPolicyTableID(jobCtx, oldTblID, tblInfo.ID); err != nil {
 			return ver, err
 		}
 	}

@@ -1613,6 +1613,13 @@ func applyModifySchemaDefaultPlacement(b *Builder, m meta.Reader, diff *model.Sc
 	return b.applyModifySchemaDefaultPlacement(m, diff)
 }
 
+func applyModifySchemaReadOnly(b *Builder, m meta.Reader, diff *model.SchemaDiff) error {
+	if b.enableV2 {
+		return b.applyModifySchemaReadOnlyV2(m, diff)
+	}
+	return b.applyModifySchemaReadOnly(m, diff)
+}
+
 func applyDropTable(b *Builder, diff *model.SchemaDiff, dbInfo *model.DBInfo, tableID int64, affected []int64) []int64 {
 	if b.enableV2 {
 		return b.applyDropTableV2(diff, dbInfo, tableID, affected)
@@ -1684,6 +1691,11 @@ func (b *Builder) applyTableUpdateV2(m meta.Reader, diff *model.SchemaDiff) ([]i
 		var err error
 		tblIDs, err = applyCreateTable(b, m, oldDBInfo, newTableID, allocs, diff.Type, tblIDs, diff.Version)
 		if err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
+	if needRefreshMaskingPoliciesForTableDiff(diff) {
+		if err := refreshMaskingPoliciesForTableIDs(b, oldTableID, newTableID); err != nil {
 			return nil, errors.Trace(err)
 		}
 	}
@@ -1802,6 +1814,28 @@ func (b *Builder) applyModifySchemaDefaultPlacementV2(m meta.Reader, diff *model
 	return nil
 }
 
+func (b *Builder) applyModifySchemaReadOnlyV2(m meta.Reader, diff *model.SchemaDiff) error {
+	di, err := m.GetDatabase(diff.SchemaID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if di == nil {
+		// This should never happen.
+		return ErrDatabaseNotExists.GenWithStackByArgs(
+			fmt.Sprintf("(Schema ID %d)", diff.SchemaID),
+		)
+	}
+	oldDBInfo, ok := b.infoschemaV2.SchemaByID(diff.SchemaID)
+	if !ok || oldDBInfo == nil {
+		return ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("(Schema ID %d)", diff.SchemaID))
+	}
+	newDBInfo := oldDBInfo.Clone()
+	newDBInfo.ReadOnly = di.ReadOnly
+	b.infoschemaV2.deleteDB(di, diff.Version)
+	b.infoschemaV2.addDB(diff.Version, newDBInfo)
+	return nil
+}
+
 func (b *bundleInfoBuilder) updateInfoSchemaBundlesV2(is *infoschemaV2) {
 	if b.deltaUpdate {
 		b.completeUpdateTablesV2(is)
@@ -1841,44 +1875,30 @@ func (b *bundleInfoBuilder) completeUpdateTablesV2(is *infoschemaV2) {
 
 func (is *infoschemaV2) ListTablesWithSpecialAttribute(filter infoschemacontext.SpecialAttributeFilter) []infoschemacontext.TableInfoResult {
 	ret := make([]infoschemacontext.TableInfoResult, 0, 10)
-	var currDB string
+	var lastDB string
 	var lastTableID int64
-	var res infoschemacontext.TableInfoResult
 	is.Data.tableInfoResident.Load().Descend(func(item tableInfoItem) bool {
 		if item.schemaVersion > is.infoSchema.schemaMetaVersion {
-			// Skip the versions that we are not looking for.
 			return true
 		}
-		// Dedup the same record of different versions.
-		if lastTableID != 0 && lastTableID == item.tableID {
+		// The old database's tombstone after a cross-database rename
+		// only hides earlier versions in that database.
+		if lastTableID == item.tableID && lastDB == item.dbName.L {
 			return true
 		}
-		lastTableID = item.tableID
+		lastDB, lastTableID = item.dbName.L, item.tableID
 
-		if item.tomb {
-			return true
-		}
-
-		if !filter(item.tableInfo) {
+		if item.tomb || !filter(item.tableInfo) {
 			return true
 		}
 
-		if currDB == "" {
-			currDB = item.dbName.L
-			res = infoschemacontext.TableInfoResult{DBName: item.dbName}
-			res.TableInfos = append(res.TableInfos, item.tableInfo)
-		} else if currDB == item.dbName.L {
-			res.TableInfos = append(res.TableInfos, item.tableInfo)
-		} else {
-			ret = append(ret, res)
-			res = infoschemacontext.TableInfoResult{DBName: item.dbName}
-			res.TableInfos = append(res.TableInfos, item.tableInfo)
+		if len(ret) == 0 || ret[len(ret)-1].DBName.L != item.dbName.L {
+			ret = append(ret, infoschemacontext.TableInfoResult{DBName: item.dbName})
 		}
+		result := &ret[len(ret)-1]
+		result.TableInfos = append(result.TableInfos, item.tableInfo)
 		return true
 	})
-	if len(res.TableInfos) > 0 {
-		ret = append(ret, res)
-	}
 	return ret
 }
 

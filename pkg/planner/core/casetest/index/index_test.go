@@ -164,6 +164,26 @@ func TestRowFunctionMatchTheIndexRangeScan(t *testing.T) {
 }
 
 func TestRangeIntersection(t *testing.T) {
+	t.Run("issue73063", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table r (a int, b varchar(20), c int, key idx(a,b(1)))")
+		tk.MustExec("insert into r values (1,'xa',1),(1,'xz',1),(1,'ya',1),(2,'zz',1),(3,'aa',1),(1,'xz',0)")
+		for _, fixControl := range []string{"54337:OFF,44389:OFF", "", "54337:OFF,44389:ON"} {
+			t.Run("fixControl="+fixControl, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec(fmt.Sprintf("set tidb_opt_fix_control='%s'", fixControl))
+				// The prefix range includes 'xa', so the OR must remain a filter.
+				// Conversely, b > 'xx' must not filter the a > 2 branch.
+				for _, indexHint := range []string{"force index(idx)", "ignore index(idx)"} {
+					tk.MustQuery("select * from r " + indexHint + " where ((a=1 and b>'xx') or a>2) and c=1 order by a,b,c").Check(testkit.Rows("1 xz 1", "1 ya 1", "3 aa 1"))
+				}
+			})
+		}
+	})
+
 	t.Run("issue72780", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")
@@ -482,6 +502,28 @@ func TestPartialIndexWithPlanCache(t *testing.T) {
 			tk.MustQuery("execute stmt using @a").Check(testkit.Rows())
 			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 		}
+
+		tk.MustExec("drop table if exists pi_pc_outer, pi_pc_inner")
+		tk.MustExec("create table pi_pc_outer(a int, b int)")
+		tk.MustExec("create table pi_pc_inner(a int, b int, index idx_a(a) where a is not null)")
+		tk.MustExec("insert into pi_pc_outer values (1, 10), (2, 20), (null, 30), (3, 40)")
+		tk.MustExec("insert into pi_pc_inner values (1, 100), (2, 200), (null, 999), (3, 300)")
+		tk.MustExec(`prepare stmt from 'select /* issue:69524 */ /*+ INL_JOIN(pi_pc_inner) */ pi_pc_outer.a, pi_pc_inner.b
+			from pi_pc_outer join pi_pc_inner on pi_pc_outer.a = pi_pc_inner.a
+			where pi_pc_inner.a = ?
+			order by pi_pc_outer.b'`)
+		tk.MustExec("set @a = 1")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 100"))
+		tk.MustExec("set @a = 2")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("2 200"))
+		tkProcess = tk.Session().ShowProcess()
+		ps[0] = tkProcess
+		tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: ps})
+		tk.MustQuery(fmt.Sprintf("explain format = 'brief' for connection %d", tkProcess.ID)).
+			MultiCheckContain([]string{"IndexJoin", "idx_a"})
+		tk.MustExec("set @a = 3")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("3 300"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 	})
 }
 

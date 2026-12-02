@@ -640,6 +640,35 @@ func TestImmutableTableInfo(t *testing.T) {
 	require.Equal(t, "utf8mb4_general_ci", tblInfo.Collate)
 	require.Equal(t, "utf8mb4", tblInfo.Columns[0].GetCharset())
 	require.Equal(t, "utf8mb4_general_ci", tblInfo.Columns[0].GetCollate())
+
+	t.Run("affinity", func(t *testing.T) {
+		execCreate(t, tracker, "CREATE TABLE test.affinity_test (id BIGINT PRIMARY KEY)")
+		original := mustTableByName(t, tracker, "test", "affinity_test")
+		require.Nil(t, original.Affinity)
+
+		execAlter(t, tracker, "ALTER TABLE test.affinity_test AFFINITY = 'TABLE'")
+		assigned := mustTableByName(t, tracker, "test", "affinity_test")
+		want := &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+		require.Equal(t, want, assigned.Affinity)
+		require.Nil(t, original.Affinity)
+
+		beforeRejected := assigned.Clone()
+		stmt, err := parser.New().ParseOneStmt(
+			"ALTER TABLE test.affinity_test ADD COLUMN discarded INT, AFFINITY = 'none', AFFINITY = 'TaBlE-ish'", "", "",
+		)
+		require.NoError(t, err)
+		err = tracker.AlterTable(context.Background(), mock.NewContext(), stmt.(*ast.AlterTableStmt))
+		require.ErrorIs(t, err, dbterror.ErrInvalidTableAffinity)
+		require.Equal(t, beforeRejected, mustTableByName(t, tracker, "test", "affinity_test"))
+		require.Equal(t, beforeRejected, assigned)
+		require.ErrorContains(t, err, "Invalid AFFINITY 'TaBlE-ish'")
+
+		execAlter(t, tracker, "ALTER TABLE test.affinity_test AFFINITY = 'none'")
+		cleared := mustTableByName(t, tracker, "test", "affinity_test")
+		require.Nil(t, cleared.Affinity)
+		require.Equal(t, want, assigned.Affinity)
+		require.Nil(t, original.Affinity)
+	})
 }
 
 var _ sqlexec.RestrictedSQLExecutor = (*mockRestrictedSQLExecutor)(nil)
@@ -705,6 +734,20 @@ PARTITION pCentral VALUES IN (16, 17, 18, 19, 20)
 
 	sql = "ALTER TABLE test.employees11 DROP PARTITION pEast;"
 	execAlter(t, tracker, sql)
+}
+
+// TestAffinityPolicyKeepsTableInfo checks that AFFINITY_POLICY, which PD
+// stores, does not change the table info that the tracker keeps.
+func TestAffinityPolicyKeepsTableInfo(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+	execCreate(t, tracker, "create table test.t (a int) affinity = 'partition' partition by hash(a) partitions 2")
+	before := mustTableByName(t, tracker, "test", "t").Clone()
+
+	execAlter(t, tracker, "alter table test.t affinity_policy = 'fixed'")
+	require.Equal(t, before, mustTableByName(t, tracker, "test", "t").Clone())
+	execAlter(t, tracker, "alter table test.t partition p0 affinity_policy = 'auto'")
+	require.Equal(t, before, mustTableByName(t, tracker, "test", "t").Clone())
 }
 
 func TestCreateMaterializedViewLogScheduleExprTypeCheck(t *testing.T) {
