@@ -253,7 +253,7 @@ func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int6
 	return record, nil
 }
 
-// Close releases the worker session.
+// Close the TableKVEncoder.
 func (en *TableKVEncoder) Close() error {
 	en.SessionCtx.Close()
 	return nil
