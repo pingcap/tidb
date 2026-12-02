@@ -484,10 +484,13 @@ func TestAlterMaterializedViewLogAddColumnPausedRefresh(t *testing.T) {
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {
 					shadowCreated.Store(true)
 				})
-				submitted := make(chan struct{}, 1)
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+				shadowRunnable := make(chan bool, 1)
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckJobRunnable", func(job *model.Job, runnable bool) {
+					if job.Type != model.ActionCreateMaterializedViewShadow || job.SchemaID != mv.Meta().DBID {
+						return
+					}
 					select {
-					case submitted <- struct{}{}:
+					case shadowRunnable <- runnable:
 					default:
 					}
 				})
@@ -508,15 +511,17 @@ func TestAlterMaterializedViewLogAddColumnPausedRefresh(t *testing.T) {
 						}
 					}
 				}()
+				// Submission alone does not prove that the scheduler checked the dependency.
 				select {
-				case <-submitted:
+				case runnable := <-shadowRunnable:
+					require.False(t, runnable, "shadow DDL must be blocked by the paused ADD COLUMN")
 				case err := <-refreshDone:
 					refreshFinished = true
 					t.Fatalf("OOP must queue behind paused ADD COLUMN, got %v", err)
 				case <-time.After(15 * time.Second):
-					t.Fatal("timeout waiting for OOP shadow DDL submission")
+					t.Fatal("timeout waiting for OOP shadow DDL dependency check")
 				}
-				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckJobRunnable")
 				require.False(t, shadowCreated.Load(), "shadow DDL must wait for the paused ADD COLUMN")
 				if tc.rollback {
 					errs, err := ddl.CancelJobs(context.Background(), tkCtl.Session(), []int64{jobID.Load()})
