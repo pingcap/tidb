@@ -32,27 +32,27 @@ import (
 )
 
 const (
-	// queryGCBarrierTTL covers several renewal rounds and a DXF owner switch.
-	queryGCBarrierTTL = 5 * time.Minute
-	// queryGCBarrierInterval is the cadence for renewing active query snapshot barriers.
-	queryGCBarrierInterval = time.Minute
-	// queryGCBarrierTaskTimeout bounds per-task PD RPCs so a slow task cannot
-	// delay subsequent tasks past queryGCBarrierTTL.
-	queryGCBarrierTaskTimeout = 15 * time.Second
+	// gcBarrierTTL covers several renewal rounds and a DXF owner switch.
+	gcBarrierTTL = 5 * time.Minute
+	// gcBarrierInterval is the cadence for renewing active query snapshot barriers.
+	gcBarrierInterval = time.Minute
+	// gcBarrierTaskTimeout bounds per-task PD RPCs so a slow task cannot
+	// delay subsequent tasks past gcBarrierTTL.
+	gcBarrierTaskTimeout = 15 * time.Second
 )
 
-// queryGCBarrierDaemon keeps the ReadTS of IMPORT INTO ... FROM SELECT tasks
+// gcBarrierDaemon keeps the ReadTS of IMPORT INTO ... FROM SELECT tasks
 // from GC until their query step finishes, including while tasks wait for
 // resources or are paused. Barriers are not deleted; they expire within
-// queryGCBarrierTTL once renewal stops.
-type queryGCBarrierDaemon struct {
+// gcBarrierTTL once renewal stops.
+type gcBarrierDaemon struct {
 	param scheduler.OwnerDaemonParam
 	// ksIDs caches keyspace name -> keyspace ID for this ownership term.
 	// Only accessed from Run's goroutine.
 	ksIDs map[string]uint32
 }
 
-func (d *queryGCBarrierDaemon) logger() *zap.Logger {
+func (d *gcBarrierDaemon) logger() *zap.Logger {
 	if d.param.Logger != nil {
 		return d.param.Logger
 	}
@@ -60,7 +60,7 @@ func (d *queryGCBarrierDaemon) logger() *zap.Logger {
 }
 
 // needKeep selects the steps that still read at ReadTS.
-func (*queryGCBarrierDaemon) needKeep(task *proto.TaskBase) bool {
+func (*gcBarrierDaemon) needKeep(task *proto.TaskBase) bool {
 	return task.Step == proto.StepInit || task.Step == proto.StepPrepared || task.Step == proto.ImportStepQuery
 }
 
@@ -79,21 +79,21 @@ func taskNeedKeepGC(task *proto.Task) (uint64, bool, error) {
 	return query.ReadTS, true, nil
 }
 
-// queryGCBarrierID returns the GC barrier ID that protects readTS.
-func queryGCBarrierID(readTS uint64) string {
+// gcBarrierID returns the GC barrier ID that protects readTS.
+func gcBarrierID(readTS uint64) string {
 	return fmt.Sprintf("import-into-query-%d", readTS)
 }
 
 // Run implements scheduler.OwnerDaemon.
-func (d *queryGCBarrierDaemon) Run(ctx context.Context) {
-	scheduler.RunPeriodic(ctx, queryGCBarrierInterval, d.runOnce)
+func (d *gcBarrierDaemon) Run(ctx context.Context) {
+	scheduler.RunPeriodic(ctx, gcBarrierInterval, d.runOnce)
 }
 
-func (d *queryGCBarrierDaemon) runOnce(ctx context.Context) {
+func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 	tasks, err := d.param.TaskManager.GetAllTasks(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			d.logger().Warn("get tasks for query gc barrier daemon failed", zap.Error(err))
+			d.logger().Warn("get tasks for gc barrier daemon failed", zap.Error(err))
 		}
 		return
 	}
@@ -110,7 +110,7 @@ func (d *queryGCBarrierDaemon) runOnce(ctx context.Context) {
 	}
 }
 
-func (d *queryGCBarrierDaemon) keepTask(ctx context.Context, taskID int64) error {
+func (d *gcBarrierDaemon) keepTask(ctx context.Context, taskID int64) error {
 	task, err := d.param.TaskManager.GetTaskByID(ctx, taskID)
 	if errors.ErrorEqual(err, storage.ErrTaskNotFound) {
 		return nil
@@ -125,12 +125,12 @@ func (d *queryGCBarrierDaemon) keepTask(ctx context.Context, taskID int64) error
 	if err != nil || !need {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, queryGCBarrierTaskTimeout)
+	ctx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
 	defer cancel()
 	return d.setGCBarrier(ctx, task.Keyspace, readTS)
 }
 
-func (d *queryGCBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string, readTS uint64) error {
+func (d *gcBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string, readTS uint64) error {
 	s, ok := d.param.Store.(kv.StorageWithPD)
 	if !ok || s.GetPDClient() == nil {
 		return errors.New("GC barrier requires a storage with PD")
@@ -152,20 +152,20 @@ func (d *queryGCBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName st
 		}
 		d.ksIDs[keyspaceName] = ksID
 	}
-	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, queryGCBarrierID(readTS), readTS, queryGCBarrierTTL)
+	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, gcBarrierID(readTS), readTS, gcBarrierTTL)
 	return errors.Trace(err)
 }
 
-func newQueryGCBarrierDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemon {
+func newGCBarrierDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemon {
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
-	return &queryGCBarrierDaemon{
+	return &gcBarrierDaemon{
 		param: param,
 		ksIDs: make(map[string]uint32),
 	}
 }
 
 func init() {
-	scheduler.RegisterOwnerDaemon("query-gc-keeper", newQueryGCBarrierDaemon)
+	scheduler.RegisterOwnerDaemon("import-gc-barrier", newGCBarrierDaemon)
 }

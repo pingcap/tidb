@@ -35,8 +35,8 @@ type nonPDStorage struct {
 	kv.Storage
 }
 
-func TestQueryGCDaemonFilter(t *testing.T) {
-	daemon := newQueryGCBarrierDaemon(scheduler.OwnerDaemonParam{})
+func TestGCBarrierDaemonFilter(t *testing.T) {
+	daemon := newGCBarrierDaemon(scheduler.OwnerDaemonParam{})
 	if kerneltype.IsNextGen() {
 		require.NotNil(t, daemon)
 	} else {
@@ -76,13 +76,13 @@ func TestQueryGCDaemonFilter(t *testing.T) {
 					taskMgr.EXPECT().GetTaskByID(gomock.Any(), int64(1)).Return(&proto.Task{TaskBase: fresh, Meta: []byte("{}")}, nil)
 				}
 			}
-			d := &queryGCBarrierDaemon{param: scheduler.OwnerDaemonParam{TaskManager: taskMgr}}
+			d := &gcBarrierDaemon{param: scheduler.OwnerDaemonParam{TaskManager: taskMgr}}
 			d.runOnce(context.Background())
 		})
 	}
 }
 
-func TestQueryGCBarrierDaemonSetsBarrier(t *testing.T) {
+func TestGCBarrierDaemonSetsBarrier(t *testing.T) {
 	store, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()
@@ -121,7 +121,7 @@ func TestQueryGCBarrierDaemonSetsBarrier(t *testing.T) {
 		}
 		taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return([]*proto.TaskBase{&basic}, nil)
 		taskMgr.EXPECT().GetTaskByID(gomock.Any(), int64(1)).Return(&proto.Task{TaskBase: basic, Meta: bs}, nil)
-		d := &queryGCBarrierDaemon{
+		d := &gcBarrierDaemon{
 			param: scheduler.OwnerDaemonParam{
 				Store:       store,
 				TaskManager: taskMgr,
@@ -136,11 +136,11 @@ func TestQueryGCBarrierDaemonSetsBarrier(t *testing.T) {
 	require.Empty(t, barriers())
 
 	runForQuery(&importer.QuerySource{ReadTS: ver.Ver}, proto.ImportStepQuery)
-	require.Equal(t, []string{queryGCBarrierID(ver.Ver)}, barriers())
+	require.Equal(t, []string{gcBarrierID(ver.Ver)}, barriers())
 	res, err := ctl.AdvanceTxnSafePoint(ctx, ver.Ver+100)
 	require.NoError(t, err)
 	require.Equal(t, ver.Ver, res.NewTxnSafePoint)
 
-	d := &queryGCBarrierDaemon{param: scheduler.OwnerDaemonParam{Store: nonPDStorage{}}}
+	d := &gcBarrierDaemon{param: scheduler.OwnerDaemonParam{Store: nonPDStorage{}}}
 	require.ErrorContains(t, d.setGCBarrier(ctx, "", ver.Ver), "GC barrier requires a storage with PD")
 }
