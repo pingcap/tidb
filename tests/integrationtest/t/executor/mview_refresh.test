@@ -351,3 +351,71 @@ select count(*) from mv_bit;
 drop materialized view mv_bit;
 drop materialized view log on t_mv_bit;
 drop table t_mv_bit;
+
+# String MIN/MAX must retain current bytes and publish them to nested views.
+create table t_mv_string (
+  g int not null, h int not null,
+  v varchar(10) collate utf8mb4_general_ci not null,
+  padded varchar(10) collate utf8mb4_bin not null, key(g, h)
+);
+insert into t_mv_string values (1, 1, 'a', 'a');
+create materialized view log on t_mv_string (g, h, v, padded);
+create materialized view mv_string_parent (g, h, cnt, mn, mx, pad_mn, pad_mx) as
+select g, h, count(*), min(v), max(v), min(padded), max(padded) from t_mv_string group by g, h;
+create materialized view log on mv_string_parent (g, h, cnt, mn, mx, pad_mn, pad_mx);
+create materialized view mv_string_fast (g, cnt, mn, mx, pad_mn, pad_mx) as
+select g, count(*), min(mn), max(mx), min(pad_mn), max(pad_mx) from mv_string_parent group by g;
+create materialized view log on mv_string_fast (g, cnt, mn, mx, pad_mn, pad_mx);
+create materialized view mv_string_complete (g, cnt, mn, mx, pad_mn, pad_mx) as
+select g, count(*), min(mn), max(mx), min(pad_mn), max(pad_mx) from mv_string_parent group by g;
+create materialized view log on mv_string_complete (g, cnt, mn, mx, pad_mn, pad_mx);
+create materialized view mv_string_fast_leaf (g, cnt) as
+select g, count(*) from mv_string_fast where hex(mn) = '61' group by g;
+create materialized view mv_string_complete_leaf (g, cnt) as
+select g, count(*) from mv_string_complete where hex(mn) = '61' group by g;
+
+# UPDATE alone can remove the stored representative, including a PAD SPACE _bin value.
+update t_mv_string set v = 'A', padded = 'a ';
+refresh materialized view mv_string_parent fast;
+select g, h, cnt, hex(mn), hex(mx), hex(pad_mn), hex(pad_mx) from mv_string_parent;
+refresh materialized view mv_string_fast fast;
+refresh materialized view mv_string_complete complete delta apply;
+select g, cnt, hex(mn), hex(mx), hex(pad_mn), hex(pad_mx) from mv_string_fast;
+select g, cnt, hex(mn), hex(mx), hex(pad_mn), hex(pad_mx) from mv_string_complete;
+select hex(mn), hex(mx), hex(pad_mn), hex(pad_mx), `_MLOG$_OLD_NEW`
+from `$mlog$mv_string_fast` order by `_MLOG$_OLD_NEW`;
+select hex(mn), hex(mx), hex(pad_mn), hex(pad_mx), `_MLOG$_OLD_NEW`
+from `$mlog$mv_string_complete` order by `_MLOG$_OLD_NEW`;
+refresh materialized view mv_string_fast_leaf fast;
+refresh materialized view mv_string_complete_leaf fast;
+select count(*) from mv_string_fast_leaf;
+select count(*) from mv_string_complete_leaf;
+
+# Separate parent refreshes still form one delta batch for each child.
+delete from t_mv_string;
+refresh materialized view mv_string_parent fast;
+insert into t_mv_string values (1, 1, 'a', 'a');
+refresh materialized view mv_string_parent fast;
+refresh materialized view mv_string_fast fast;
+refresh materialized view mv_string_complete complete delta apply;
+refresh materialized view mv_string_fast_leaf fast;
+refresh materialized view mv_string_complete_leaf fast;
+select g, cnt, hex(mn), hex(mx), hex(pad_mn), hex(pad_mx) from mv_string_fast;
+select g, cnt, hex(mn), hex(mx), hex(pad_mn), hex(pad_mx) from mv_string_complete;
+select * from mv_string_fast_leaf;
+select * from mv_string_complete_leaf;
+refresh materialized view mv_string_fast fast;
+refresh materialized view mv_string_complete complete delta apply;
+select count(*) from `$mlog$mv_string_fast`;
+select count(*) from `$mlog$mv_string_complete`;
+
+drop materialized view mv_string_fast_leaf;
+drop materialized view mv_string_complete_leaf;
+drop materialized view log on mv_string_fast;
+drop materialized view log on mv_string_complete;
+drop materialized view mv_string_fast;
+drop materialized view mv_string_complete;
+drop materialized view log on mv_string_parent;
+drop materialized view mv_string_parent;
+drop materialized view log on t_mv_string;
+drop table t_mv_string;

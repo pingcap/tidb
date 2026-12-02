@@ -2184,6 +2184,99 @@ func TestMViewDeltaMergeAggRuntimeStatsMerge(t *testing.T) {
 	require.Equal(t, execdetails.TpMViewDeltaMergeAggRuntimeStats, left.Tp())
 }
 
+func TestMinMaxStringCollation(t *testing.T) {
+	for _, field := range []struct {
+		collation   string
+		replacement string
+	}{
+		{collation: "utf8mb4_general_ci", replacement: "A"},
+		{collation: "utf8mb4_bin", replacement: "a "},
+		{collation: "utf8mb4_0900_bin", replacement: "a"},
+		{collation: "binary", replacement: "a"},
+	} {
+		t.Run(field.collation, func(t *testing.T) {
+			for _, aggName := range []string{ast.AggFuncMin, ast.AggFuncMax} {
+				t.Run(aggName, func(t *testing.T) {
+					sctx := mock.NewContext()
+					ft := types.NewFieldType(mysql.TypeVarString)
+					ft.SetCharset("utf8mb4")
+					ft.SetCollate(field.collation)
+					if field.collation == "binary" {
+						ft.SetCharset("binary")
+					}
+					ftInt := types.NewFieldType(mysql.TypeLonglong)
+					fts := []*types.FieldType{ft, ftInt, ft, ftInt, ft, ftInt}
+					better, worse := "0", "z"
+					if aggName == ast.AggFuncMax {
+						better, worse = worse, better
+					}
+					rows := []struct {
+						old, added, removed         string
+						addedCnt, removedCnt, count int64
+						want                        string
+						recompute                   bool
+						binaryFast                  bool
+					}{
+						// Equal and add-dominant counts cannot prove the old bytes still exist.
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: "a", recompute: true, binaryFast: true},
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 2, removedCnt: 1, count: 2, want: "a", recompute: true, binaryFast: true},
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 2, count: 1, recompute: true},
+						// A strictly better surviving addition can still take the fast path.
+						{old: "a", added: better, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: better},
+						// The better candidate was also deleted, so it cannot replace the old value.
+						{old: "a", added: better, removed: better, addedCnt: 1, removedCnt: 1, count: 1, recompute: true},
+						{old: "a", added: worse, removed: worse, addedCnt: 1, removedCnt: 1, count: 1, want: "a"},
+						{old: "a", added: field.replacement, addedCnt: 1, count: 2, want: "a"},
+						{old: "a", removed: "a", removedCnt: 1}, // The group was deleted.
+						{count: 1},                              // The group contains only NULL values.
+						{added: field.replacement, addedCnt: 1, count: 1, want: field.replacement},
+					}
+					input := chunk.NewChunkWithCapacity(fts, len(rows))
+					var recomputeRows []int
+					for rowIdx, row := range rows {
+						for i, value := range []string{row.added, row.removed, row.old} {
+							if value == "" {
+								input.AppendNull(2 * i)
+							} else {
+								input.AppendString(2*i, value)
+							}
+						}
+						input.AppendInt64(1, row.addedCnt)
+						input.AppendInt64(3, row.removedCnt)
+						input.AppendInt64(5, row.count)
+						if row.recompute && !(field.collation == "binary" && row.binaryFast) {
+							recomputeRows = append(recomputeRows, rowIdx)
+						}
+					}
+					desc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), aggName,
+						[]expression.Expression{&expression.Column{Index: 0, RetType: ft}}, false)
+					require.NoError(t, err)
+					e := &Exec{
+						BaseExecutor:     exec.NewBaseExecutor(sctx, nil, 0),
+						AggMappings:      []Mapping{{ColID: []int{5}}},
+						DeltaAggColCount: 4,
+					}
+					merger, err := e.buildMinMaxMerger(0, Mapping{
+						AggFunc: desc, ColID: []int{4}, DependencyColID: []int{0, 1, 2, 3},
+					}, map[int]int{5: 0}, fts)
+					require.NoError(t, err)
+					workerData := &mergeWorkerData{minMaxMappingIdxToRows: make([][]int, 1)}
+					output := make([]*chunk.Column, 1)
+					require.NoError(t, merger.mergeChunk(input, []*chunk.Column{input.Column(5)}, output, workerData))
+					require.Equal(t, recomputeRows, workerData.minMaxMappingIdxToRows[0])
+					for rowIdx, row := range rows {
+						if output[0].IsNull(rowIdx) {
+							require.True(t, row.want == "" || (row.recompute && field.collation != "binary"), "row %d", rowIdx)
+						} else {
+							require.Equal(t, row.want, output[0].GetString(rowIdx), "row %d", rowIdx)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestMinMaxBitMerge(t *testing.T) {
 	for _, field := range []struct {
 		name      string
