@@ -1235,6 +1235,14 @@ func (e *IndexLookUpExecutor) buildTableReader(ctx context.Context, task *lookup
 
 // Close implements Exec Close interface.
 func (e *IndexLookUpExecutor) Close() error {
+	defer func() {
+		if e.corColInAccess {
+			// Rebuilt bounds can alias the outer row. Release them only after
+			// both workers exit, including when no workers were started.
+			e.ranges = nil
+			e.groupedRanges = nil
+		}
+	}()
 	if e.stats != nil {
 		defer func() {
 			if e.reportAdaptiveLimitStats && e.adaptiveLimitController != nil {

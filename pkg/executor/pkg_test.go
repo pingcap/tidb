@@ -412,6 +412,133 @@ func TestIndexReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 	runtime.KeepAlive(scan)
 }
 
+func TestIndexLookUpCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
+	for _, mode := range []string{"workers started", "workers not started", "dummy"} {
+		t.Run(mode, func(t *testing.T) {
+			sctx := mock.NewContext()
+			keyType := types.NewFieldType(mysql.TypeVarString)
+			keyType.SetCharset("binary")
+			keyType.SetCollate("binary")
+			idxCol := &expression.Column{Index: 0, RetType: keyType}
+			corCol := &expression.CorrelatedColumn{Column: *idxCol, Data: new(types.Datum)}
+			scan := &physicalop.PhysicalIndexScan{
+				AccessCondition: []expression.Expression{
+					expression.NewFunctionInternal(sctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), idxCol, corCol),
+				},
+				GroupByColIdxs: []int{0},
+			}
+			reader, outerBuffer := func() (*IndexLookUpExecutor, weak.Pointer[byte]) {
+				outer := chunk.New([]*types.FieldType{keyType}, 1, 1)
+				outer.AppendBytes(0, []byte(strings.Repeat("x", 4096)))
+				buffer := weak.Make(&outer.Column(0).GetBytes(0)[0])
+				*corCol.Data = outer.GetRow(0).GetDatum(0, keyType)
+				ranges, err := rebuildIndexRanges(sctx.GetExprCtx(), sctx.GetRangerCtx(), scan,
+					[]*expression.Column{idxCol}, []int{types.UnspecifiedLength})
+				require.NoError(t, err)
+				require.Len(t, ranges, 1)
+				require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
+				groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs)
+				require.NoError(t, err)
+				return &IndexLookUpExecutor{
+					BaseExecutorV2: exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 0),
+					corColInAccess: true,
+					ranges:         ranges,
+					groupedRanges:  groupedRanges,
+					dummy:          mode == "dummy",
+				}, buffer
+			}()
+			workerRangesAlive := make(chan bool, 2)
+			if mode == "workers started" {
+				reader.workerStarted = true
+				reader.finished = make(chan struct{})
+				reader.resultCh = make(chan *lookupTableTask)
+				close(reader.resultCh)
+				reader.idxWorkerWg = &sync.WaitGroup{}
+				reader.tblWorkerWg = &sync.WaitGroup{}
+				for _, wg := range []*sync.WaitGroup{reader.idxWorkerWg, reader.tblWorkerWg} {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-reader.finished
+						workerRangesAlive <- len(reader.ranges) == 1 && len(reader.groupedRanges) == 1
+					}()
+				}
+			}
+			require.NoError(t, reader.Close())
+			if mode == "workers started" {
+				for range 2 {
+					require.True(t, <-workerRangesAlive, "ranges must remain available until both workers exit")
+				}
+			}
+			*corCol.Data = types.Datum{}
+			runtime.GC()
+			require.Nil(t, outerBuffer.Value(), "closed correlated lookup must release the outer buffer")
+			require.Nil(t, reader.ranges)
+			require.Nil(t, reader.groupedRanges)
+			require.NoError(t, reader.Close())
+			runtime.KeepAlive(reader)
+			runtime.KeepAlive(scan)
+		})
+	}
+}
+
+func TestTableReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
+	sctx := mock.NewContext()
+	keyType := types.NewFieldType(mysql.TypeVarString)
+	keyType.SetCharset("binary")
+	keyType.SetCollate("binary")
+	col := &expression.Column{ID: 1, UniqueID: 1, Index: 0, RetType: keyType}
+	corCol := &expression.CorrelatedColumn{Column: *col, Data: new(types.Datum)}
+	colInfo := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("k"), FieldType: *keyType}
+	scan := physicalop.PhysicalTableScan{
+		Table: &model.TableInfo{
+			IsCommonHandle: true,
+			Columns:        []*model.ColumnInfo{colInfo},
+			Indices: []*model.IndexInfo{{
+				Primary: true,
+				Columns: []*model.IndexColumn{{Name: colInfo.Name, Length: types.UnspecifiedLength}},
+			}},
+		},
+		Columns: []*model.ColumnInfo{colInfo},
+		AccessCondition: []expression.Expression{
+			expression.NewFunctionInternal(sctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), col, corCol),
+		},
+	}.Init(sctx.GetPlanCtx(), 0)
+	scan.SetSchema(expression.NewSchema(col))
+
+	reader, outerBuffer := func() (*TableReaderExecutor, weak.Pointer[byte]) {
+		outer := chunk.New([]*types.FieldType{keyType}, 1, 1)
+		outer.AppendBytes(0, []byte(strings.Repeat("x", 4096)))
+		buffer := weak.Make(&outer.Column(0).GetBytes(0)[0])
+		*corCol.Data = outer.GetRow(0).GetDatum(0, keyType)
+		ranges, err := scan.ResolveCorrelatedColumns()
+		require.NoError(t, err)
+		require.Len(t, ranges, 1)
+		require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
+		require.Same(t, ranges[0], scan.Ranges[0])
+		groupedRanges, err := plannercore.GroupRangesByCols(ranges, []int{0})
+		require.NoError(t, err)
+		return &TableReaderExecutor{
+			BaseExecutorV2: exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 0),
+			corColInAccess: true,
+			ranges:         ranges,
+			groupedRanges:  groupedRanges,
+			plans:          []base.PhysicalPlan{scan},
+		}, buffer
+	}()
+
+	require.NoError(t, reader.Close())
+	*corCol.Data = types.Datum{}
+	runtime.GC()
+	require.Nil(t, outerBuffer.Value(), "closed table reader and its plan must release the outer buffer")
+	require.Nil(t, reader.ranges)
+	require.Nil(t, reader.groupedRanges)
+	require.Nil(t, scan.Ranges)
+	require.NoError(t, reader.Close())
+	runtime.KeepAlive(reader)
+	runtime.KeepAlive(scan)
+}
+
 func TestAdaptiveLimitEligibility(t *testing.T) {
 	require.Equal(t, uint64(7), adaptiveLimitInitialWindow(7, 1024))
 	require.Equal(t, uint64(1024), adaptiveLimitInitialWindow(100001, 1024))
