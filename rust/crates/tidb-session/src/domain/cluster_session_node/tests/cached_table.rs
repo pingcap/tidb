@@ -396,3 +396,52 @@ fn test_issue_32422_cached_table_refuses_commit_ts() {
         assert!(error.message.contains("'_tidb_commit_ts' is unsupported on cache tables."), "{sql}: {}", error.message);
     }
 }
+
+/// Go `TestRenewLeaseABAFailPoint`: a read-lease renewal parked
+/// (`mockRenewLeaseABA1` forces it, `mockRenewLeaseABA2` delays it) while a
+/// write takes the lock and another instance takes a new read lock does not
+/// renew the stale copy, and the next read reads the table.
+#[test]
+fn test_renew_lease_aba_fail_point() {
+    let (stack, _users) = cop_backed_stack();
+    let open = |id| stack.factory.open_session(session_context(id)).expect("session opens");
+    let mut tk = open(171);
+    rows(&mut tk, "use test");
+    rows(&mut tk, "drop table if exists t_lease");
+    rows(&mut tk, "create table t_lease(a int, b int)");
+    rows(&mut tk, "insert into t_lease values (1, 1)");
+    rows(&mut tk, "alter table t_lease cache");
+    let (mut tk1, mut tk2) = (open(172), open(173));
+    rows(&mut tk1, "use test");
+    rows(&mut tk2, "use test");
+
+    // Load the cache data by this query.
+    read_until_cached(&mut tk, "select * from t_lease", &[vec![1, 1]]);
+
+    // Renew lease by this query, mock the operation is delayed.
+    let aba1 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA1", "return");
+    let aba2 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2", "return");
+    assert_eq!(int_rows(&mut tk, "select * from t_lease"), [vec![1, 1]]);
+
+    // Make the cache data stale after writing: read lock-> write lock
+    rows(&mut tk1, "update t_lease set b = 2 where a = 1");
+
+    // Mock reading from another TiDB instance: write lock -> read lock
+    let tid = int_rows(
+        &mut tk2,
+        "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't_lease'",
+    )[0][0];
+    let lease = ts_after(now_ts(), Duration::from_secs(20)); // A big enough future time
+    rows(&mut tk2, &format!("update mysql.table_cache_meta set lock_type = 'READ', lease = {lease} where tid = {tid}"));
+
+    // Then the stagnant renew lease operation finally arrive.
+    tidb_table::tables::cache::TEST_MOCK_RENEW_LEASE_ABA2.send();
+    tidb_table::tables::cache::TEST_MOCK_RENEW_LEASE_ABA2.recv();
+    drop(aba1);
+    drop(aba2);
+
+    // The renew lease operation should not success,
+    // And the session should not read from a staled cache data.
+    assert_eq!(int_rows(&mut tk, "select * from t_lease"), [vec![1, 2]]);
+    assert!(!tk.read_from_table_cache());
+}
