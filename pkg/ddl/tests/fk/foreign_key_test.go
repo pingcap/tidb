@@ -1905,6 +1905,38 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	require.True(t, hasParentMDL)
 	tkStale.MustExec("rollback")
 
+	// Verify a transaction that snapshotted parent_1 in Import mode refreshes it once
+	// parent_1 returns to Normal, while still rejecting while parent_1 remains in Import mode.
+	parent1Info = getTableInfo(t, domain, "test", "parent_1")
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
+	tkObsolete := testkit.NewTestKit(t, store)
+	tkObsolete.MustExec("use test")
+	tkObsolete.MustExec("begin pessimistic")
+	tkObsolete.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tkObsolete.MustGetErrCode("insert into child_delete_cascade values(993, 1)", errno.ErrProtectedTableMode)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+	tkObsolete.MustExec("insert into child_delete_cascade values(993, 1)")
+	tkObsolete.MustExec("rollback")
+
+	// Verify a stale referral in a transaction snapshot does not cascade when a same-name
+	// FK on the child table has been repointed to a different parent table.
+	tk.MustExec("create table p_repoint_1(id int primary key)")
+	tk.MustExec("create table p_repoint_2(id int primary key)")
+	tk.MustExec("create table c_repoint(id int primary key, pid int, constraint fk_repoint foreign key (pid) references p_repoint_1(id))")
+	tk.MustExec("insert into p_repoint_1 values(1)")
+	tk.MustExec("insert into p_repoint_2 values(1)")
+	tk.MustExec("insert into c_repoint values(10, 1)")
+	tkRef := testkit.NewTestKit(t, store)
+	tkRef.MustExec("use test")
+	tkRef.MustExec("begin pessimistic")
+	tkRef.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tk.MustExec("alter table c_repoint drop foreign key fk_repoint")
+	tk.MustExec("alter table c_repoint add constraint fk_repoint foreign key (pid) references p_repoint_2(id) on delete cascade")
+	tkRef.MustExec("delete from p_repoint_1 where id = 1")
+	tkRef.MustExec("commit")
+	tk.MustQuery("select * from c_repoint").Check(testkit.Rows("10 1"))
+	tk.MustExec("drop table c_repoint, p_repoint_1, p_repoint_2")
+
 	// Verify warm session-cached prepared child INSERT plans reject a protected parent
 	// both with metadata lock enabled and disabled.
 	tkCache := testkit.NewTestKit(t, store)
