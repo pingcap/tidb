@@ -224,7 +224,7 @@ type chunkEncoder struct {
 	collector execute.Collector
 
 	chunkName        string
-	encoder          *TableKVEncoder
+	encoder          KVEncoder
 	keyspace         []byte
 	minDeliverBytes  uint64
 	minDeliverRowCnt int
@@ -242,7 +242,7 @@ func newChunkEncoder(
 	offset int64,
 	sendFn func(ctx context.Context, batch *encodedKVGroupBatch) error,
 	collector execute.Collector,
-	encoder *TableKVEncoder,
+	encoder KVEncoder,
 	keyspace []byte,
 ) *chunkEncoder {
 	return &chunkEncoder{
@@ -431,7 +431,7 @@ func (p *baseChunkProcessor) Process(ctx context.Context) (err error) {
 // exported for test.
 func NewFileChunkProcessor(
 	parser mydump.Parser,
-	encoder *TableKVEncoder,
+	encoder KVEncoder,
 	keyspace []byte,
 	chunk *Chunk,
 	logger *zap.Logger,
@@ -579,7 +579,7 @@ type QueryChunk struct {
 
 func newQueryChunkProcessor(
 	chunkCh chan QueryChunk,
-	encoder *TableKVEncoder,
+	encoder KVEncoder,
 	keyspace []byte,
 	logger *zap.Logger,
 	diskQuotaLock *syncutil.RWMutex,
