@@ -119,25 +119,25 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 			}
 			continue
 		}
-		plan := directIndex{
+		indexEncoder := directIndex{
 			index:            index,
 			useIndexIterator: idx.HasPrefixIndex() || idx.HasCondition() || idx.MVIndex,
 			values:           make([]types.Datum, len(idx.Columns)),
 		}
-		if !plan.useIndexIterator {
-			plan.unique = idx.Unique
-			plan.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
+		if !indexEncoder.useIndexIterator {
+			indexEncoder.unique = idx.Unique
+			indexEncoder.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
 			if !t.IsCommonHandle {
 				restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
-				plan.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
+				indexEncoder.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
 			}
-			plan.entries = make([]kv.Entry, 1)
+			indexEncoder.entries = make([]kv.Entry, 1)
 			for _, col := range idx.Columns {
-				plan.offsets = append(plan.offsets, col.Offset)
+				indexEncoder.offsets = append(indexEncoder.offsets, col.Offset)
 				p.columns[col.Offset].indexed = true
 			}
 		}
-		p.indexes = append(p.indexes, plan)
+		p.indexes = append(p.indexes, indexEncoder)
 	}
 	return p
 }
