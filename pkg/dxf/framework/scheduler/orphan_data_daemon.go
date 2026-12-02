@@ -16,7 +16,6 @@ package scheduler
 
 import (
 	"context"
-	"time"
 
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
@@ -54,17 +53,7 @@ func (d *orphanDataDaemon) Run(ctx context.Context) {
 	})
 	// Stop publishing this owner's last measurement when ownership ends.
 	defer cleaner.Reset()
-	cleaner.Trigger(ctx)
-	ticker := time.NewTicker(DefaultCleanUpInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cleaner.Trigger(ctx)
-		}
-	}
+	RunPeriodic(ctx, DefaultCleanUpInterval, cleaner.Trigger)
 }
 
 func newOrphanDataDaemon(param OwnerDaemonParam) OwnerDaemon {

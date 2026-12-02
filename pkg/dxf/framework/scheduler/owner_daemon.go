@@ -17,6 +17,7 @@ package scheduler
 import (
 	"context"
 	"maps"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
@@ -57,4 +58,19 @@ func getOwnerDaemonFactories() map[string]OwnerDaemonFactory {
 	ownerDaemonFactories.RLock()
 	defer ownerDaemonFactories.RUnlock()
 	return maps.Clone(ownerDaemonFactories.factories)
+}
+
+// RunPeriodic invokes fn immediately and then on every interval tick until ctx is cancelled.
+func RunPeriodic(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+	fn(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fn(ctx)
+		}
+	}
 }

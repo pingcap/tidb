@@ -40,17 +40,7 @@ func (d *expiredFileDaemon) logger() *zap.Logger {
 }
 
 func (d *expiredFileDaemon) Run(ctx context.Context) {
-	d.clean(ctx)
-	ticker := time.NewTicker(expiredFileCleanInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			d.clean(ctx)
-		}
-	}
+	scheduler.RunPeriodic(ctx, expiredFileCleanInterval, d.clean)
 }
 
 func (d *expiredFileDaemon) clean(ctx context.Context) {

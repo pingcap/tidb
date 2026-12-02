@@ -58,19 +58,12 @@ func TestOwnerDaemons(t *testing.T) {
 		require.NotNil(t, param.Logger)
 		created.Add(1)
 		return ownerDaemonFunc(func(ctx context.Context) {
-			ticker := time.NewTicker(10 * time.Millisecond)
-			defer ticker.Stop()
-			for {
+			RunPeriodic(ctx, 10*time.Millisecond, func(context.Context) {
 				select {
 				case ticks <- struct{}{}:
 				default:
 				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
+			})
 		})
 	})
 	RegisterOwnerDaemon("disabled", func(OwnerDaemonParam) OwnerDaemon { return nil })

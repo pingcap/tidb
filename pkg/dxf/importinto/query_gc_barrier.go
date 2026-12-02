@@ -86,17 +86,7 @@ func queryGCBarrierID(readTS uint64) string {
 
 // Run implements scheduler.OwnerDaemon.
 func (d *queryGCBarrierDaemon) Run(ctx context.Context) {
-	d.runOnce(ctx)
-	ticker := time.NewTicker(queryGCBarrierInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			d.runOnce(ctx)
-		}
-	}
+	scheduler.RunPeriodic(ctx, queryGCBarrierInterval, d.runOnce)
 }
 
 func (d *queryGCBarrierDaemon) runOnce(ctx context.Context) {
