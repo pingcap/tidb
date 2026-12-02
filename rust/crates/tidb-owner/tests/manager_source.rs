@@ -254,6 +254,28 @@ fn test_single() {
     owner.close();
 }
 
+/// Go `TestSingle`'s "retry on lease revoked before election"
+/// (`beforeElectionCampaign`).
+#[test]
+fn test_single_retry_on_lease_revoked_before_election() {
+    let store = Arc::new(FakeStore::default());
+    let owner = manager(Arc::clone(&store), "1", "/owner/key");
+    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let (revoker, seen) = (Arc::clone(&store), Arc::clone(&counter));
+    let _campaign = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/owner/beforeElectionCampaign",
+        move |lease| {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 <= 2 {
+                revoker.revoke(*lease.downcast_mut::<i64>().expect("the session lease"));
+            }
+        },
+    );
+    owner.campaign_owner(&[]).unwrap();
+    wait_until(|| owner.is_owner());
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 3);
+    owner.close();
+}
+
 #[test]
 fn test_set_and_get_owner_op_value() {
     let store = Arc::new(FakeStore::default());

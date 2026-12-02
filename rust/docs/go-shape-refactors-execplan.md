@@ -946,6 +946,9 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-55 (2026-12-02) `campaignAndWatch`'s `beforeElectionCampaign`; found the
+  campaign loop never refreshed its session on a lease-not-found campaign (Go's
+  `leaseNotFoundCh`), retrying the revoked lease until keepalive noticed.
 - [x] R5-54 (2026-12-02) `SetOwnerOpValue`'s `MockDelOwnerKey` (`mockDelOwnerKey`);
   the rest of `TestSetAndGetOwnerOpValue`.
 - [x] R5-53 (2026-12-02) `GetStoreServerInfo`'s `mockStoreTombstone`.

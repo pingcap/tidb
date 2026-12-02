@@ -662,10 +662,22 @@ fn campaign_loop(manager: &OwnerManager, ttl: i64, stop: &AtomicBool) {
             },
         };
         let key = campaign_key(&manager.inner.key, lease);
+        // Go `campaignAndWatch`, with the session's lease for `m.etcdSes`.
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/owner/beforeElectionCampaign", &mut { lease });
         if manager
             .inner
             .store
             .create_with_lease(key.as_bytes(), manager.inner.id.as_bytes(), lease)
+            .map_err(|error| {
+                // Go `campaignLoop`: a campaign failing with
+                // `rpctypes.ErrLeaseNotFound` closes `leaseNotFoundCh`, and
+                // the next round refreshes the session.
+                if error.contains("lease not found") {
+                    if let Some(session) = lock(&manager.inner.session).as_ref() {
+                        session.failed.store(true, Ordering::Release);
+                    }
+                }
+            })
             .is_err()
         {
             std::thread::sleep(CAMPAIGN_POLL_INTERVAL);
