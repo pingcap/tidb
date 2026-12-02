@@ -1,0 +1,8 @@
+[tikv-importer]
+backend = "tidb"
+
+[checkpoint]
+enable = true
+driver = "mysql"
+schema = "tidb_lightning_checkpoint_cpdt_tidb"
+keep-after-success = "origin"

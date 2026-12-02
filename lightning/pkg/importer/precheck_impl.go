@@ -719,11 +719,20 @@ func (ci *checkpointCheckItem) checkpointIsValid(ctx context.Context, tableInfo 
 		return msgs, nil
 	}
 
+	if tableCheckPoint.TableID <= 0 {
+		msgs = append(msgs, fmt.Sprintf("TiDB Lightning checkpoint lacks a valid table ID for %s. "+
+			"Lightning cannot verify the target table identity. To prevent data loss, this run will stop now. "+
+			"Verify the target data before removing the checkpoint with "+
+			"\"./tidb-lightning-ctl --checkpoint-remove='%s' --config=...\" and restarting the import.",
+			uniqueName, uniqueName))
+		return msgs, nil
+	}
+
 	dbInfo, ok := dbInfos[tableInfo.DB]
 	if ok {
 		t, ok := dbInfo.Tables[tableInfo.Name]
 		if ok {
-			if tableCheckPoint.TableID > 0 && tableCheckPoint.TableID != t.ID {
+			if tableCheckPoint.TableID != t.ID {
 				msgs = append(msgs, fmt.Sprintf("TiDB Lightning has detected tables with illegal checkpoints. To prevent data loss, this run will stop now,"+
 					"please run command \"./tidb-lightning-ctl --checkpoint-remove='%s' --config=...\""+
 					"You may also run `./tidb-lightning-ctl --checkpoint-error-destroy=all --config=...` to start from scratch,"+

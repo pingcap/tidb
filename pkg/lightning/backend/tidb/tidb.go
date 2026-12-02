@@ -207,11 +207,24 @@ func (b *targetInfoGetter) FetchRemoteTableModels(
 					}
 					//nolint:gosec
 					rows, err := tx.Query(`
-						SELECT table_name, column_name, column_type, generation_expression, extra
-						FROM information_schema.columns
-						WHERE table_schema = ? AND table_name IN (?`+strings.Repeat(",?", end-start-1)+`)
-						ORDER BY table_name, ordinal_position;
+						SELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id
+						FROM information_schema.columns AS c
+						JOIN information_schema.tables AS t
+						  ON c.table_schema = t.table_schema AND c.table_name = t.table_name
+						WHERE c.table_schema = ? AND c.table_name IN (?`+strings.Repeat(",?", end-start-1)+`)
+						ORDER BY c.table_name, c.ordinal_position;
 					`, args...)
+					if mysqlErr, ok := errors.Cause(err).(*gmysql.MySQLError); ok && mysqlErr.Number == mysql.ErrBadField {
+						// Older targets and MySQL may not expose TiDB table IDs. Keep discovery
+						// compatible, but checkpoint validation must reject an unknown identity.
+						//nolint:gosec
+						rows, err = tx.Query(`
+							SELECT table_name, column_name, column_type, generation_expression, extra, 0 AS tidb_table_id
+							FROM information_schema.columns
+							WHERE table_schema = ? AND table_name IN (?`+strings.Repeat(",?", end-start-1)+`)
+							ORDER BY table_name, ordinal_position;
+						`, args...)
+					}
 					if err != nil {
 						return err
 					}
@@ -225,12 +238,14 @@ func (b *targetInfoGetter) FetchRemoteTableModels(
 					)
 					for rows.Next() {
 						var tableName, columnName, columnType, generationExpr, columnExtra string
-						if err2 := rows.Scan(&tableName, &columnName, &columnType, &generationExpr, &columnExtra); err2 != nil {
+						var tableID int64
+						if err2 := rows.Scan(&tableName, &columnName, &columnType, &generationExpr, &columnExtra, &tableID); err2 != nil {
 							return err2
 						}
 						if tableName != curTableName {
 							tableIdx++
 							curTable = &model.TableInfo{
+								ID:         tableID,
 								Name:       ast.NewCIStr(tableName),
 								State:      model.StatePublic,
 								PKIsHandle: true,

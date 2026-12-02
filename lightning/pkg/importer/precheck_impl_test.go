@@ -17,6 +17,7 @@ package importer
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -28,7 +29,9 @@ import (
 	"github.com/pingcap/tidb/lightning/pkg/precheck"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/lightning/config"
+	"github.com/pingcap/tidb/pkg/lightning/importdef"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -438,6 +441,111 @@ func (s *precheckImplSuite) TestCheckpointCheckBasic() {
 	s.Require().Equal(precheck.Critical, result.Severity)
 	s.T().Logf("check result message: %s", result.Message)
 	s.Require().True(result.Passed)
+}
+
+func (s *precheckImplSuite) TestCheckpointCheckTableIdentity() {
+	const tableName = "`db1`.`tbl1`"
+	const createSQL = "CREATE TABLE db1.tbl1 (id INTEGER PRIMARY KEY)"
+	ctx := context.Background()
+	testCases := []struct {
+		name      string
+		absent    bool
+		savedID   int64
+		currentID int64
+		status    checkpoints.CheckpointStatus
+		partial   bool
+		message   string
+	}{
+		{name: "absent", absent: true, currentID: 42},
+		{name: "missing", currentID: 42, status: checkpoints.CheckpointStatusMissing},
+		{name: "same loaded", savedID: 42, currentID: 42, status: checkpoints.CheckpointStatusLoaded},
+		{name: "same completed", savedID: 42, currentID: 42, status: checkpoints.CheckpointStatusAnalyzeSkipped},
+		{name: "different loaded", savedID: 41, currentID: 42, status: checkpoints.CheckpointStatusLoaded, message: "illegal checkpoints"},
+		{name: "different completed", savedID: 41, currentID: 42, status: checkpoints.CheckpointStatusAnalyzeSkipped, message: "illegal checkpoints"},
+		{name: "unknown loaded", currentID: 42, status: checkpoints.CheckpointStatusLoaded, message: "checkpoint lacks a valid table ID"},
+		{name: "unknown partial", currentID: 42, status: checkpoints.CheckpointStatusLoaded, partial: true, message: "checkpoint lacks a valid table ID"},
+		{name: "unknown completed", currentID: 42, status: checkpoints.CheckpointStatusAnalyzeSkipped, message: "checkpoint lacks a valid table ID"},
+		{name: "unknown analyzed", currentID: 42, status: checkpoints.CheckpointStatusAnalyzed, message: "checkpoint lacks a valid table ID"},
+		{name: "negative loaded", savedID: -1, currentID: 42, status: checkpoints.CheckpointStatusLoaded, message: "checkpoint lacks a valid table ID"},
+		{name: "current unknown", savedID: 42, status: checkpoints.CheckpointStatusLoaded, message: "illegal checkpoints"},
+		{name: "invalid status", currentID: 42, status: checkpoints.CheckpointStatusAllWritten / 10, message: "TiDB Lightning has failed last time"},
+	}
+	for _, backend := range []string{config.BackendTiDB, config.BackendLocal} {
+		for _, tc := range testCases {
+			s.Run(backend+"/"+tc.name, func() {
+				s.cfg = config.NewConfig()
+				s.cfg.Checkpoint.Enable = true
+				s.cfg.TikvImporter.Backend = backend
+				s.cfg.Mydumper.SourceDir = s.T().TempDir()
+				s.mockTarget = mock.NewTargetInfo()
+				targetModel, err := newTableInfo(createSQL, tc.currentID)
+				s.Require().NoError(err)
+				s.mockTarget.SetTableInfo("db1", "tbl1", &mock.TableInfo{TableModel: targetModel})
+				s.Require().NoError(s.setMockImportData(s.generateMockData(1, 1, 1,
+					func(_, _ string) string { return createSQL },
+					func(_, _, _ int) ([]byte, int, string) { return nil, 20, "csv" },
+				)))
+
+				checkpointPath := filepath.Join(s.T().TempDir(), "cp.pb")
+				cpdb, err := checkpoints.NewFileCheckpointsDB(ctx, checkpointPath)
+				s.Require().NoError(err)
+				if !tc.absent {
+					s.Require().NoError(cpdb.Initialize(ctx, s.cfg, map[string]*importdef.DBInfo{
+						"db1": {Name: "db1", Tables: map[string]*importdef.TableInfo{
+							"tbl1": {Name: "tbl1", ID: tc.savedID},
+						}},
+					}))
+					diff := checkpoints.NewTableCheckpointDiff()
+					(&checkpoints.StatusCheckpointMerger{EngineID: checkpoints.WholeTableEngineID, Status: tc.status}).MergeInto(diff)
+					s.Require().NoError(cpdb.Update(ctx, map[string]*checkpoints.TableCheckpointDiff{tableName: diff}))
+					if tc.partial {
+						dataPath := filepath.Join(s.cfg.Mydumper.SourceDir, "data.csv")
+						s.Require().NoError(cpdb.InsertEngineCheckpoints(ctx, tableName, map[int32]*checkpoints.EngineCheckpoint{
+							0: {Status: checkpoints.CheckpointStatusLoaded, Chunks: []*checkpoints.ChunkCheckpoint{{
+								Key:      checkpoints.ChunkCheckpointKey{Path: dataPath},
+								FileMeta: mydump.SourceFileMeta{Path: dataPath, FileSize: 20},
+								Chunk:    mydump.Chunk{Offset: 10, EndOffset: 20},
+							}}},
+						}))
+					}
+				}
+				s.Require().NoError(cpdb.Close())
+				cpdb, err = checkpoints.NewFileCheckpointsDB(ctx, checkpointPath)
+				s.Require().NoError(err)
+				s.T().Cleanup(func() { s.Require().NoError(cpdb.Close()) })
+
+				checker := NewCheckpointCheckItem(s.cfg, s.preInfoGetter, s.mockSrc.GetAllDBFileMetas(), cpdb)
+				result, err := checker.Check(ctx)
+				s.Require().NoError(err)
+				s.Require().NotNil(result)
+				s.Equal(precheck.Critical, result.Severity)
+				s.Equal(tc.message == "", result.Passed, result.Message)
+				if tc.message != "" {
+					s.Contains(result.Message, tc.message)
+					s.Contains(result.Message, tableName)
+					if tc.status > checkpoints.CheckpointStatusMaxInvalid {
+						s.Contains(result.Message, "--checkpoint-remove='"+tableName+"'")
+					}
+				}
+				if !tc.absent {
+					s.Require().NoError(cpdb.Close())
+					cpdb, err = checkpoints.NewFileCheckpointsDB(ctx, checkpointPath)
+					s.Require().NoError(err)
+					saved, err := cpdb.Get(ctx, tableName)
+					s.Require().NoError(err)
+					s.Equal(tc.savedID, saved.TableID)
+					s.Equal(tc.status, saved.Status)
+					if tc.partial {
+						s.Equal(int64(10), saved.Engines[0].Chunks[0].Chunk.Offset)
+					}
+				}
+				s.cfg.Checkpoint.Enable = false
+				result, err = checker.Check(ctx)
+				s.Require().NoError(err)
+				s.Nil(result)
+			})
+		}
+	}
 }
 
 func (s *precheckImplSuite) TestSchemaCheckBasic() {

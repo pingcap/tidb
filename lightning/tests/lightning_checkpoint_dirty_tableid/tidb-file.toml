@@ -1,0 +1,7 @@
+[tikv-importer]
+backend = "tidb"
+
+[checkpoint]
+enable = true
+driver = "file"
+keep-after-success = "origin"

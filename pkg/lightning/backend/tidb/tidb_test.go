@@ -338,10 +338,10 @@ func TestFetchRemoteTableModels_4_0(t *testing.T) {
 	s := createMysqlSuite(t)
 	defer s.TearDownTest(t)
 	s.mockDB.ExpectBegin()
-	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?) ORDER BY table_name, ordinal_position;\\E").
+	s.mockDB.ExpectQuery("\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?) ORDER BY c.table_name, c.ordinal_position;\\E").
 		WithArgs("test", "t").
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"}).
-			AddRow("t", "id", "bigint(20) unsigned", "", "auto_increment"))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+			AddRow("t", "id", "bigint(20) unsigned", "", "auto_increment", 42))
 	s.mockDB.ExpectQuery("SHOW TABLE `test`.`t` NEXT_ROW_ID").
 		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID"}).
 			AddRow("test", "t", "id", "10942694589135710585"))
@@ -354,6 +354,7 @@ func TestFetchRemoteTableModels_4_0(t *testing.T) {
 	ft.SetFlag(mysql.AutoIncrementFlag | mysql.UnsignedFlag)
 	require.Equal(t, map[string]*model.TableInfo{
 		"t": {
+			ID:         42,
 			Name:       ast.NewCIStr("t"),
 			State:      model.StatePublic,
 			PKIsHandle: true,
@@ -373,10 +374,10 @@ func TestFetchRemoteTableModels_4_x_auto_increment(t *testing.T) {
 	s := createMysqlSuite(t)
 	defer s.TearDownTest(t)
 	s.mockDB.ExpectBegin()
-	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?) ORDER BY table_name, ordinal_position;\\E").
+	s.mockDB.ExpectQuery("\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?) ORDER BY c.table_name, c.ordinal_position;\\E").
 		WithArgs("test", "t").
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"}).
-			AddRow("t", "id", "bigint(20)", "", ""))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+			AddRow("t", "id", "bigint(20)", "", "", 42))
 	s.mockDB.ExpectQuery("SHOW TABLE `test`.`t` NEXT_ROW_ID").
 		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
 			AddRow("test", "t", "id", int64(1), "AUTO_INCREMENT"))
@@ -389,6 +390,7 @@ func TestFetchRemoteTableModels_4_x_auto_increment(t *testing.T) {
 	ft.SetFlag(mysql.AutoIncrementFlag)
 	require.Equal(t, map[string]*model.TableInfo{
 		"t": {
+			ID:         42,
 			Name:       ast.NewCIStr("t"),
 			State:      model.StatePublic,
 			PKIsHandle: true,
@@ -408,10 +410,10 @@ func TestFetchRemoteTableModels_4_x_auto_random(t *testing.T) {
 	s := createMysqlSuite(t)
 	defer s.TearDownTest(t)
 	s.mockDB.ExpectBegin()
-	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?) ORDER BY table_name, ordinal_position;\\E").
+	s.mockDB.ExpectQuery("\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?) ORDER BY c.table_name, c.ordinal_position;\\E").
 		WithArgs("test", "t").
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"}).
-			AddRow("t", "id", "bigint(20)", "1 + 2", ""))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+			AddRow("t", "id", "bigint(20)", "1 + 2", "", 42))
 	s.mockDB.ExpectQuery("SHOW TABLE `test`.`t` NEXT_ROW_ID").
 		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
 			AddRow("test", "t", "id", int64(1), "AUTO_RANDOM"))
@@ -424,6 +426,7 @@ func TestFetchRemoteTableModels_4_x_auto_random(t *testing.T) {
 	ft.SetFlag(mysql.PriKeyFlag)
 	require.Equal(t, map[string]*model.TableInfo{
 		"t": {
+			ID:             42,
 			Name:           ast.NewCIStr("t"),
 			State:          model.StatePublic,
 			PKIsHandle:     true,
@@ -445,13 +448,13 @@ func TestFetchRemoteTableModelsDropTableHalfway(t *testing.T) {
 	s := createMysqlSuite(t)
 	defer s.TearDownTest(t)
 	s.mockDB.ExpectBegin()
-	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?,?) ORDER BY table_name, ordinal_position;\\E").
+	s.mockDB.ExpectQuery("\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?,?) ORDER BY c.table_name, c.ordinal_position;\\E").
 		WithArgs("test", "tbl01", "tbl02").
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"}).
-			AddRow("tbl01", "id", "bigint(20)", "", "auto_increment").
-			AddRow("tbl01", "val", "varchar(255)", "", "").
-			AddRow("tbl02", "id", "bigint(20)", "", "auto_increment").
-			AddRow("tbl02", "val", "varchar(255)", "", ""))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+			AddRow("tbl01", "id", "bigint(20)", "", "auto_increment", 101).
+			AddRow("tbl01", "val", "varchar(255)", "", "", 101).
+			AddRow("tbl02", "id", "bigint(20)", "", "auto_increment", 102).
+			AddRow("tbl02", "val", "varchar(255)", "", "", 102))
 	s.mockDB.ExpectQuery("SHOW TABLE `test`.`tbl01` NEXT_ROW_ID").
 		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
 			AddRow("test", "tbl01", "id", int64(1), "_TIDB_ROWID").
@@ -471,6 +474,7 @@ func TestFetchRemoteTableModelsDropTableHalfway(t *testing.T) {
 	ft.SetFlag(mysql.AutoIncrementFlag)
 	require.Equal(t, map[string]*model.TableInfo{
 		"tbl01": {
+			ID:         101,
 			Name:       ast.NewCIStr("tbl01"),
 			State:      model.StatePublic,
 			PKIsHandle: true,
@@ -506,11 +510,11 @@ func TestFetchRemoteTableModelsConcurrency(t *testing.T) {
 	s.mockDB.MatchExpectationsInOrder(false)
 
 	s.mockDB.ExpectBegin()
-	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?,?,?) ORDER BY table_name, ordinal_position;\\E").
+	s.mockDB.ExpectQuery("\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?,?,?) ORDER BY c.table_name, c.ordinal_position;\\E").
 		WithArgs("test", "t1", "t2", "t3").
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"}).
-			AddRow("t1", "id", "bigint(20)", "", "").
-			AddRow("t2", "id", "bigint(20)", "", ""))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+			AddRow("t1", "id", "bigint(20)", "", "", 101).
+			AddRow("t2", "id", "bigint(20)", "", "", 102))
 	s.mockDB.ExpectQuery("SHOW TABLE `test`.`t1` NEXT_ROW_ID").
 		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
 			AddRow("test", "t1", "id", int64(1), "_TIDB_ROWID"))
@@ -520,11 +524,11 @@ func TestFetchRemoteTableModelsConcurrency(t *testing.T) {
 	s.mockDB.ExpectCommit()
 
 	s.mockDB.ExpectBegin()
-	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?,?,?) ORDER BY table_name, ordinal_position;\\E").
+	s.mockDB.ExpectQuery("\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?,?,?) ORDER BY c.table_name, c.ordinal_position;\\E").
 		WithArgs("test", "t4", "t5", "t6").
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"}).
-			AddRow("t4", "id", "bigint(20)", "", "").
-			AddRow("t6", "id", "bigint(20)", "", ""))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+			AddRow("t4", "id", "bigint(20)", "", "", 104).
+			AddRow("t6", "id", "bigint(20)", "", "", 106))
 	s.mockDB.ExpectQuery("SHOW TABLE `test`.`t4` NEXT_ROW_ID").
 		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
 			AddRow("test", "t4", "id", int64(1), "_TIDB_ROWID"))
@@ -534,11 +538,11 @@ func TestFetchRemoteTableModelsConcurrency(t *testing.T) {
 	s.mockDB.ExpectCommit()
 
 	s.mockDB.ExpectBegin()
-	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?,?,?) ORDER BY table_name, ordinal_position;\\E").
+	s.mockDB.ExpectQuery("\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?,?,?) ORDER BY c.table_name, c.ordinal_position;\\E").
 		WithArgs("test", "t7", "t8", "t9").
-		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"}).
-			AddRow("t8", "id", "bigint(20)", "", "").
-			AddRow("t9", "id", "bigint(20)", "", ""))
+		WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+			AddRow("t8", "id", "bigint(20)", "", "", 108).
+			AddRow("t9", "id", "bigint(20)", "", "", 109))
 	s.mockDB.ExpectQuery("SHOW TABLE `test`.`t8` NEXT_ROW_ID").
 		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
 			AddRow("test", "t8", "id", int64(1), "_TIDB_ROWID"))
@@ -555,12 +559,71 @@ func TestFetchRemoteTableModelsConcurrency(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, tableInfos, 6)
-	require.Contains(t, tableInfos, "t1")
-	require.Contains(t, tableInfos, "t2")
-	require.Contains(t, tableInfos, "t4")
-	require.Contains(t, tableInfos, "t6")
-	require.Contains(t, tableInfos, "t8")
-	require.Contains(t, tableInfos, "t9")
+	require.Equal(t, int64(101), tableInfos["t1"].ID)
+	require.Equal(t, int64(102), tableInfos["t2"].ID)
+	require.Equal(t, int64(104), tableInfos["t4"].ID)
+	require.Equal(t, int64(106), tableInfos["t6"].ID)
+	require.Equal(t, int64(108), tableInfos["t8"].ID)
+	require.Equal(t, int64(109), tableInfos["t9"].ID)
+}
+
+func TestFetchRemoteTableModelsTableIDFallback(t *testing.T) {
+	const primaryQuery = "\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?) ORDER BY c.table_name, c.ordinal_position;\\E"
+	const fallbackQuery = "\\QSELECT table_name, column_name, column_type, generation_expression, extra, 0 AS tidb_table_id FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?) ORDER BY table_name, ordinal_position;\\E"
+	for _, testCase := range []struct {
+		name          string
+		queryError    error
+		fallbackError error
+		badID         bool
+		wantError     string
+	}{
+		{name: "unsupported table ID", queryError: &gmysql.MySQLError{Number: mysql.ErrBadField, Message: "Unknown column tidb_table_id"}},
+		{name: "permission denied", queryError: &gmysql.MySQLError{Number: mysql.ErrAccessDenied, Message: "Access denied"}, wantError: "Access denied"},
+		{name: "fallback error", queryError: &gmysql.MySQLError{Number: mysql.ErrBadField}, fallbackError: sql.ErrNoRows, wantError: "no rows"},
+		{name: "invalid table ID", badID: true, wantError: "converting driver.Value type string"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			s := createMysqlSuite(t)
+			defer s.TearDownTest(t)
+			s.mockDB.ExpectBegin()
+			query := s.mockDB.ExpectQuery(primaryQuery).WithArgs("test", "t")
+			if testCase.badID {
+				query.WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+					AddRow("t", "id", "bigint(20)", "", "", "not an ID"))
+			} else {
+				query.WillReturnError(testCase.queryError)
+				if testCase.queryError.(*gmysql.MySQLError).Number == mysql.ErrBadField {
+					fallback := s.mockDB.ExpectQuery(fallbackQuery).WithArgs("test", "t")
+					if testCase.fallbackError != nil {
+						fallback.WillReturnError(testCase.fallbackError)
+					} else {
+						fallback.WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
+							AddRow("t", "id", "bigint(20)", "", "", 0))
+					}
+				}
+			}
+			if testCase.wantError == "" {
+				s.mockDB.ExpectQuery("SHOW TABLE `test`.`t` NEXT_ROW_ID").
+					WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
+						AddRow("test", "t", "id", int64(1), "AUTO_INCREMENT"))
+				s.mockDB.ExpectCommit()
+			} else {
+				s.mockDB.ExpectRollback()
+			}
+			tableInfos, err := tidb.NewTargetInfoGetter(s.dbHandle).FetchRemoteTableModels(context.Background(), "test", []string{"t"})
+			if testCase.wantError != "" {
+				require.ErrorContains(t, err, testCase.wantError)
+				require.Nil(t, tableInfos)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, tableInfos, 1)
+				require.Zero(t, tableInfos["t"].ID)
+				require.Len(t, tableInfos["t"].Columns, 1)
+				require.Equal(t, "id", tableInfos["t"].Columns[0].Name.O)
+				require.True(t, mysql.HasAutoIncrementFlag(tableInfos["t"].Columns[0].GetFlag()))
+			}
+		})
+	}
 }
 
 func TestWriteRowsErrorNoRetry(t *testing.T) {
