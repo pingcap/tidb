@@ -10062,6 +10062,10 @@ fn a_global_index_lookups_task_spans_partitions_like_go() {
 /// one table reader (`SetPartitionsAndHandles`).
 #[test]
 fn a_global_index_lookup_cuts_its_tasks_at_response_chunks_like_go() {
+    // The oracle is a Go tidb-server, whose `split-table` gives each
+    // partition its own Region (`setGlobalVars` sets
+    // `ddl.EnableSplitTableRegion`).
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a) NONCLUSTERED, UNIQUE KEY ub (b) GLOBAL) PARTITION BY HASH(a) PARTITIONS 2")
@@ -10165,6 +10169,10 @@ fn a_narrowed_global_index_lookup_filters_its_entries_in_the_store_like_go() {
 /// 8 sent in 4 store-batched RPCs), and the rows come back in index order.
 #[test]
 fn a_keep_order_global_index_lookup_reads_its_index_remotely_like_go() {
+    // The oracle is a Go tidb-server, whose `split-table` gives each
+    // partition its own Region (`setGlobalVars` sets
+    // `ddl.EnableSplitTableRegion`).
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     for (lookup_size, tasks, loops, table_side) in [
         (None, "num: 1,", "loops:3,", ["cop_task: {num: 2,", "max_distsql_concurrency: 2}", "num_rpc:2,"]),
         (Some(2), "num: 4,", "loops:5,", ["cop_task: {num: 8,", "store_batch_num: 4}", "num_rpc:4,"]),

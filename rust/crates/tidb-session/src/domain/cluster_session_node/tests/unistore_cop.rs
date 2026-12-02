@@ -4447,6 +4447,8 @@ fn account_rows_follow_go() {
 /// `handleTablePlacement` does. Captured from the oracle.
 #[test]
 fn placement_policies_reach_the_cluster_catalog() {
+    // Go's `split-table` on: `setGlobalVars` sets `ddl.EnableSplitTableRegion`.
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1143)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
