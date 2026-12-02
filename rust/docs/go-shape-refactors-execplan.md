@@ -946,6 +946,17 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] PR takeover (2026-12-02, ngaut/tidb #83-#88), reviewed against Go
+  727915525b9. Landed #86 (Go `workerPool`: the index worker is the first
+  pool task, table workers spawn by `needSpawn`) and #88 (prepared BEGIN/
+  COMMIT/SAVEPOINT keep their PREPARE-time node; gorun-master confirms the
+  ANSI_QUOTES savepoint case). Deviation kept on purpose: Go master
+  deadlocks at `tidb_index_lookup_concurrency = 1` once table tasks exceed
+  the 50-slot `resultCh` (1500 rows return, 1800 hang); the Rust index
+  worker runs one queued table task when the channel is full. Rejected #83
+  (count-only detacher API; Go composes), #84/#85 (env-var experiments with
+  no Go counterpart). #87 is replaced by a port of client-go
+  `getTimestampWithRetry` (Go retries with `BoPDRPC`; no Rust site did).
 - [x] R5-68 (2026-12-02) `ConsumeRandomPanic` in projection (five sites; no Go
   test enables `pkg/executor`'s) and the copr iterator's `checkRespOOM`;
   `TestRandomPanicConsume`. Found: a coprocessor worker's panic reached the

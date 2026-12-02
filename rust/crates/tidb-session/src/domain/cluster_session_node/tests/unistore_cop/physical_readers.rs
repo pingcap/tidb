@@ -331,6 +331,13 @@ fn on_before_send_req_ctx_sees_every_coprocessor_request() {
     assert!(!seen.is_empty(), "no coprocessor request reached the hook");
 }
 
+/// Go's `workerPool` with `tidb_index_lookup_concurrency = 1` never starts a
+/// table worker beside the running index worker (`needSpawn` wants
+/// `workers < 1`), so once the 50-slot result channel fills, the index worker
+/// waits on a reader that waits on a queued table task. Go master 727915525b9
+/// hangs on this statement (1500 rows: 47 table tasks, returns; 1800 rows:
+/// hangs). The index worker runs a queued table task itself when the channel
+/// is full.
 #[test]
 fn one_lookup_worker_drains_more_table_tasks_than_the_result_channel_holds() {
     let (stack, _users) = cop_backed_stack();
@@ -343,13 +350,26 @@ fn one_lookup_worker_drains_more_table_tasks_than_the_result_channel_holds() {
     assert!(plan_lines(&mut tk, query).iter().any(|line| line.contains("IndexLookUp")));
     assert!(q(&mut tk, query).is_empty());
 
-    // The result channel holds 50 tasks. A single worker must service its
-    // table queue while it is still publishing later index results.
-    let values = (1..=64)
+    let values = (1..=2000)
         .map(|i| format!("({i},{i},{i})"))
         .collect::<Vec<_>>()
         .join(",");
     rows(&mut tk, &format!("INSERT INTO lookup_tasks VALUES {values}"));
-    let expected: Vec<_> = (1..=64).map(|i| vec![i.to_string()]).collect();
+    let expected: Vec<_> = (1..=2000).map(|i| vec![i.to_string()]).collect();
     assert_eq!(q(&mut tk, query), expected);
+    // More table tasks than the result channel's 50 slots.
+    let analyzed = q(&mut tk, &format!("EXPLAIN ANALYZE {query}"));
+    let lookup = analyzed
+        .iter()
+        .find(|row| row[0].contains("IndexLookUp"))
+        .unwrap_or_else(|| panic!("no IndexLookUp: {analyzed:?}"));
+    let info = lookup.iter().find(|cell| cell.contains("table_task:")).expect("table_task stats");
+    let num: usize = info
+        .split("table_task: {")
+        .nth(1)
+        .and_then(|rest| rest.split("num: ").nth(1))
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("table_task num in {info}"));
+    assert!(num > 51, "{info}");
 }
