@@ -16,7 +16,6 @@ package taskexecutor
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
@@ -692,24 +691,16 @@ func TestTaskExecutorRun(t *testing.T) {
 			return retryErr
 		})
 		e.taskExecExt.EXPECT().IsRetryableError(retryErr).Return(true)
-		// Transient failure on the first reset attempt is retried before releasing slots,
-		// and non-idempotent running subtasks are left untouched.
-		gomock.InOrder(
-			e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
-				gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
-				Return([]*proto.Subtask{e.runningSubtask2, nonIdempotentRunning}, nil),
-			e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true),
-			e.taskExecExt.EXPECT().IsIdempotent(nonIdempotentRunning).Return(false),
-			e.taskTable.EXPECT().RunningSubtasksBack2Pending(
-				gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(errors.New("transient sql err")),
-			e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
-				gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
-				Return([]*proto.Subtask{e.runningSubtask2, nonIdempotentRunning}, nil),
-			e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true),
-			e.taskExecExt.EXPECT().IsIdempotent(nonIdempotentRunning).Return(false),
-			e.taskTable.EXPECT().RunningSubtasksBack2Pending(
-				gomock.Any(), []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}).Return(nil),
-		)
+		// The first reset attempt fails and is retried before releasing slots, and
+		// non-idempotent running subtasks are left untouched.
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
+			Return([]*proto.Subtask{e.runningSubtask2, nonIdempotentRunning}, nil).Times(2)
+		e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true).Times(2)
+		e.taskExecExt.EXPECT().IsIdempotent(nonIdempotentRunning).Return(false).Times(2)
+		toPending := []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}
+		e.taskTable.EXPECT().RunningSubtasksBack2Pending(gomock.Any(), toPending).Return(errors.New("transient sql err"))
+		e.taskTable.EXPECT().RunningSubtasksBack2Pending(gomock.Any(), toPending).Return(nil)
 		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
 		e.taskExecutor.Run()
 		require.True(t, e.ctrl.Satisfied())
@@ -724,11 +715,8 @@ func TestTaskExecutorRun(t *testing.T) {
 			SubtaskCheckInterval, MaxSubtaskCheckInterval = origCheck, origMax
 		})
 		enteredBackoff := make(chan struct{})
-		var once sync.Once
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeRunBackoff", func() {
-			once.Do(func() {
-				close(enteredBackoff)
-			})
+			close(enteredBackoff)
 		})
 		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
 			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)

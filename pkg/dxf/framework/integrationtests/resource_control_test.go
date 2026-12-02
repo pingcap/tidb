@@ -347,13 +347,13 @@ func TestResourceControl(t *testing.T) {
 			1: {proto.StepOne: 1, proto.StepTwo: 2},
 			2: {proto.StepOne: 2},
 		})
-		drained := make(chan struct{})
-		var drainOnce sync.Once
+		drained := make(chan struct{}, 1)
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterDrainTaskExecutor", func(taskID int64) {
 			if taskID == 2 {
-				drainOnce.Do(func() {
-					close(drained)
-				})
+				select {
+				case drained <- struct{}{}:
+				default:
+				}
 			}
 		})
 		// Start Task 1 first so it occupies one node in StepOne before Task 2 (maxNodeCnt=1)

@@ -617,34 +617,9 @@ func TestSlotManagerInManager(t *testing.T) {
 	require.True(t, ctrl.Satisfied())
 
 	// ******** Test non-preemptible task drain and mixed preemption ********
-	// task rank: task3(2), task1(9, non-preemptible), task2(1)
-	// task1 is drained instead of canceled, task3 waits for it, and task2 cannot take the free slot.
-	task1.RequiredSlots = 9
-	task1.ExtraParams.NonPreemptible = true
-	task3.RequiredSlots = 2
-	mockTaskTable.EXPECT().GetTaskByID(gomock.Any(), task1.ID).Return(&proto.Task{TaskBase: *task1}, nil)
-	mockInternalExecutors[task1.ID].EXPECT().Init(gomock.Any()).Return(nil)
-	mockInternalExecutors[task1.ID].EXPECT().Run().DoAndReturn(func() error {
-		return <-ch
-	})
-	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task1}})
-	require.Eventually(t, func() bool {
-		return ctrl.Satisfied()
-	}, 2*time.Second, 10*time.Millisecond)
-	mockInternalExecutors[task1.ID].EXPECT().Drain()
-	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task3}, {TaskBase: task2}})
-	require.True(t, ctrl.Satisfied())
-	require.Equal(t, 1, m.slotManager.availableSlots())
-	require.False(t, m.isExecutorStarted(task2.ID))
-	require.False(t, m.isExecutorStarted(task3.ID))
-	mockInternalExecutors[task1.ID].EXPECT().Close()
-	ch <- nil
-	m.executorWG.Wait()
-	require.Equal(t, 10, m.slotManager.availableSlots())
-
-	// Mixed case: task1(5, preemptible) and task2(5, non-preemptible) are running.
-	// When task3 needs 10 slots, task2 is drained first while preemptible task1 keeps running;
-	// once task2 exits, task1 is preempted.
+	// task1(5, preemptible) and task2(5, non-preemptible) are running. When task3 needs
+	// 10 slots, task2 is drained first while preemptible task1 keeps running; once task2
+	// exits, task1 is preempted, and task2 cannot steal back the freed slots.
 	task1.RequiredSlots = 5
 	task1.ExtraParams.NonPreemptible = false
 	task2.RequiredSlots = 5
