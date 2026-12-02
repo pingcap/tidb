@@ -2423,7 +2423,7 @@ fn job_sql_exec<'t, 's>(
 ) -> impl FnMut(&str, &[tidb_sqlescape::SqlArg<'_>]) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> + use<'t, 's> {
     move |sql, args| {
         let se = txn.sess()?;
-        tidb_sqlexec::execute_sql(&tidb_sqlexec::BackgroundContext, se.session().get_sql_executor(), sql, args)
+        tidb_sqlexec::exec_sql(&tidb_sqlexec::BackgroundContext, se.session().get_sql_executor(), sql, args)
             .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
     }
 }

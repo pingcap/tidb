@@ -214,7 +214,7 @@ impl NodeGcSession<'_> {
 
     /// Go `ExecuteInternal` of a read: every row.
     fn query(&mut self, sql: &str) -> GcResult<Vec<Vec<tidb_datatype::Datum>>> {
-        tidb_sqlexec::execute_sql(&gc_context(), self.sql_executor()?, sql, &[])
+        tidb_sqlexec::exec_sql(&gc_context(), self.sql_executor()?, sql, &[])
             .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
             .map_err(mysql_error)
     }

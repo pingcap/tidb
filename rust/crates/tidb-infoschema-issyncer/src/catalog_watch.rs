@@ -235,7 +235,7 @@ impl InfoCache {
         }
     }
 
-    /// Go `InfoCache.InsertEmptySchemaVersion`.
+    /// An adapter over the historical cache's `insert_empty_schema_version`.
     pub fn insert_empty_schema_version(&self, version: i64) {
         self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_empty_schema_version(version);
     }
@@ -447,7 +447,7 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row_ids);
     }
 
-    /// Go `InfoCache.GetLatest` as the loader's diff base: a worker can
+    /// The historical cache's `get_latest` as the loader's diff base: a worker can
     /// cache a newer image before the domain publishes it to sessions.
     fn latest_cached(&self) -> Arc<SessionExtendedInfoSchema> {
         let latest = self
@@ -572,7 +572,7 @@ impl InfoCache {
         Ok(reloaded)
     }
 
-    /// Go `InfoCache.Upsert(is, schemaTS)`: the cache holds `schema` alone and
+    /// The historical cache's `upsert(is, schemaTS)`, then publication: the cache holds `schema` alone and
     /// `GetLatest` answers it, older than what was published or not. ([`Self::upsert`]
     /// is Go's `Insert` followed by the syncer's publication.)
     pub fn upsert_replacing(&self, schema: Arc<SessionExtendedInfoSchema>, schema_ts: u64) {
@@ -588,7 +588,7 @@ impl InfoCache {
         self.published.store(schema);
     }
 
-    /// Go `InfoCache.Upsert`: admits `catalog` and publishes it unless a newer
+    /// The historical cache's `upsert`, then publication: admits `catalog` and publishes it unless a newer
     /// schema version is already published; returns whether it was published.
     ///
     /// Go's cache keeps schemas ordered by version and

@@ -481,7 +481,7 @@ pub struct Session {
     /// It is computed only while the arbitrator is enabled.
     current_sql_digest_key: String,
     /// The running statement's normalized text, computed once at statement
-    /// start with its digest (Go `StmtCtx.SQLDigest`) and consumed by the
+    /// start with its digest (Go `StatementContext.SQLDigest`) and consumed by the
     /// memory arbitration key; `None` when arbitration is off.
     statement_normalized_sql: Option<String>,
     statement_observation: Option<tidb_executor::exec_stmt_observation::StatementObservation>,
@@ -618,7 +618,7 @@ pub struct Session {
     /// Go's `StatementContext.LastMessage`, retained until the next statement
     /// so the MySQL OK/EOF writer can publish UPDATE's summary text.
     statement_message: String,
-    /// Go `StmtCtx.AffectedRows()` for a statement that answers rows -- the
+    /// Go `StatementContext.AffectedRows()` for a statement that answers rows -- the
     /// write under `EXPLAIN ANALYZE` -- which the result set's terminal OK
     /// packet carries. A write's own OK packet takes its count directly.
     statement_affected_rows: u64,
@@ -635,7 +635,7 @@ pub struct Session {
     /// Go refuses a LOCAL load without the capability BEFORE the statement
     /// context resets.
     local_infile_accepted: bool,
-    /// Go `StmtCtx.AddSetVarHintRestore`: the session overrides a `SET_VAR`
+    /// Go `StatementContext.AddSetVarHintRestore`: the session overrides a `SET_VAR`
     /// hint overwrote for the duration of ONE statement, put back when that
     /// statement finishes whether it succeeded or failed.
     set_var_hint_restore: Vec<(String, Option<String>)>,
@@ -1583,7 +1583,7 @@ impl Session {
     }
 
     /// Where the cluster tier publishes the open pessimistic transaction's
-    /// for-update timestamp (Go `TxnCtx.SetForUpdateTS`).
+    /// for-update timestamp (Go `TransactionContext.SetForUpdateTS`).
     pub fn current_for_update_ts(&self) -> tidb_exprctx::CurrentTso {
         self.current_for_update_ts.clone()
     }
@@ -2371,7 +2371,7 @@ impl Session {
 
     /// Clears the statement info for command paths that do not enter the
     /// normal executor lifecycle (for example `SET` and routed DDL).
-    /// Go `StmtCtx.SetMessage`: the OK packet's info for this statement.
+    /// Go `StatementContext.SetMessage`: the OK packet's info for this statement.
     pub(crate) fn set_statement_message(&mut self, message: String) {
         self.statement_message = message;
     }

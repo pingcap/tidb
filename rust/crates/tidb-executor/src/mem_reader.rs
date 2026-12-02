@@ -648,7 +648,8 @@ impl MemTableDecoder {
         tidb_codec::encode_value_in_timezone(&self.zone, &[datum]).map_err(|error| format!("{error:?}"))
     }
 
-    /// Go `tablecodec.DecodeRowKey`.
+    /// An adapter over `decode_row_key`: the row key's handle as a table
+    /// handle.
     fn record_handle(key: &[u8]) -> Result<TableHandle, MemReaderError> {
         match tidb_tablecodec::table_key::decode_row_key(key)
             .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?

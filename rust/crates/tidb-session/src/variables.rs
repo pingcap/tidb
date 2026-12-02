@@ -810,7 +810,7 @@ impl Session {
             let original_value = value.clone();
             match self.vars.set_system(&name, value) {
                 Ok(_) => {
-                    // Go `StmtCtx.AddSetVarHintRestore` stores the value that
+                    // Go `StatementContext.AddSetVarHintRestore` stores the value that
                     // preceded the FIRST overlay for a name. This matters when
                     // the query and its matched binding both carry SET_VAR for
                     // the same variable: restoring the binding-time snapshot

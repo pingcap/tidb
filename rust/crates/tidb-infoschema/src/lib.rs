@@ -688,7 +688,8 @@ impl SessionExtendedInfoSchema {
     pub fn schema_commit_ts(&self) -> u64 { self.schema.schema_commit_ts }
     /// Go `tryLoadSchemaDiffs`: versions whose schema diff is absent.
     pub fn empty_schema_versions(&self) -> &[i64] { &self.schema.empty_schema_versions }
-    /// Go `InfoCache.InsertEmptySchemaVersion`, recorded for publication.
+    /// Records a version for the cache's `insert_empty_schema_version` at
+    /// publication.
     pub fn record_empty_schema_version(&mut self, version: i64) { self.schema_mut().empty_schema_versions.push(version); }
 
 

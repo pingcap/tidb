@@ -981,6 +981,22 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
+- [x] R-name (2026-12-03) named-class renames and citation fixes:
+  `tidb_sqlexec::exec_sql` (Go `ExecSQL`); 104 `StmtCtx.X`/`TxnCtx.X`
+  citations name the Go type (`StatementContext.X`/`TransactionContext.X`);
+  adapters stop claiming the Go function they delegate to. The audit no
+  longer resolves `Type.Name` to a same-named method of another package
+  when `Type` has no such method (a field, or a type Go does not declare):
+  1678 -> 1595 missing edges. Two mismatches the pass found:
+  the ranger's ENUM IN member used ASCII case folding instead of Go
+  `types.ParseEnumName`'s collator (pad space, Unicode folding: rows lost
+  through an index), and the ALTER DATABASE placement job checked its
+  policy by name where Go checks the reference's id
+  (`checkPlacementPolicyRefValidAndCanNonValidJob`); both double ports
+  folded into the Go-named one. Scoping untyped `x.M()` calls to imported
+  packages was tried and rejected: it dropped true interface edges
+  (`StmtCommit`, `CheckTableLocked`) whose implementation lives in a
+  package the caller does not import.
 - [x] T-recover (2026-12-03) `tidb_goruntime::recovered::sprint` is Go's
   `fmt.Sprint(recover())`; nine local copies with invented fallbacks gone;
   index join workers use `get_recover_error` (Go `util.GetRecoverError`).

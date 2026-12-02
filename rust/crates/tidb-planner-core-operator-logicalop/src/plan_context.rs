@@ -161,9 +161,9 @@ pub struct RuleContext<'a> {
     pub outer_join_reorder: bool,
     /// Go `SessionVars.EnableAdvancedJoinHint`.
     pub advanced_join_hint: bool,
-    /// Go `StmtCtx.SetHintWarning`.
+    /// Go `StatementContext.SetHintWarning`.
     pub hint_warning_sink: Option<&'a dyn HintWarningSink>,
-    /// Go `StmtCtx.GetUsedStatsInfo(true)`'s `RecordUsedItemStatus`, reached
+    /// Go `StatementContext.GetUsedStatsInfo(true)`'s `RecordUsedItemStatus`, reached
     /// from the statistics derivation (`recordUsedItemStatsStatus`).
     pub used_stats_recorder: Option<&'a dyn UsedStatsRecorder>,
     /// Go `SessionVars.RUV2Metrics`, which the statistics derivation counts
@@ -277,10 +277,10 @@ pub trait CteOptimizer {
 
 /// The optimizer-hint warning side effect exposed by Go's statement context.
 pub trait HintWarningSink {
-    /// Go `StmtCtx.SetHintWarning`: a planner `ErrInternal` (1815).
+    /// Go `StatementContext.SetHintWarning`: a planner `ErrInternal` (1815).
     fn set_hint_warning(&self, message: &str);
 
-    /// Go `StmtCtx.SetHintWarningFromError` / `AppendWarning` of an error the
+    /// Go `StatementContext.SetHintWarningFromError` / `AppendWarning` of an error the
     /// caller built: the warning carries that error's code, ErrUnknown (1105)
     /// for a plain `fmt.Errorf` / `errors.NewNoStackError`.
     fn set_hint_warning_from_error(&self, code: u16, message: &str);
@@ -303,7 +303,7 @@ pub trait UsedStatsRecorder {
         is_index: bool,
     );
 
-    /// Go `StmtCtx.GetUsedStatsInfo(false).GetUsedInfo(physicalTableID)`:
+    /// Go `StatementContext.GetUsedStatsInfo(false).GetUsedInfo(physicalTableID)`:
     /// the statement's entry itself, which a scan keeps as its
     /// `UsedStatsInfo`.
     fn used_info(&self, _physical_table_id: i64) -> Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo> {
@@ -504,11 +504,11 @@ pub trait StatisticsLoadRequester {
 
 /// The statement-context writes of Go `deriveStats4DataSource`.
 pub trait DeriveStatsSink: PushDownWarningSink {
-    /// `derivePathStatsAndTryHeuristics`' note: Go `StmtCtx.AppendNote` under
+    /// `derivePathStatsAndTryHeuristics`' note: Go `StatementContext.AppendNote` under
     /// `InVerboseExplain`, `AppendExtraNote` otherwise.
     fn append_planner_note(&self, message: &str);
 
-    /// Go `StmtCtx.SetIndexForce`, from `getGeneralAttributesFromPaths`.
+    /// Go `StatementContext.SetIndexForce`, from `getGeneralAttributesFromPaths`.
     fn set_index_force(&self);
 }
 

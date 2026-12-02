@@ -436,5 +436,5 @@ pub fn exec_sql(
     sql: &str,
     arguments: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>> {
-    tidb_sqlexec::execute_sql(context, se.sql_executor().as_ref(), sql, arguments).map_err(StorageError::from)
+    tidb_sqlexec::exec_sql(context, se.sql_executor().as_ref(), sql, arguments).map_err(StorageError::from)
 }

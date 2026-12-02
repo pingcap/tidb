@@ -195,9 +195,10 @@ impl ReloadedCatalog {
     }
 }
 
-/// Reads the newest schema version whose diff is actually stored.
+/// An adapter over `Mutator::get_schema_version_with_non_empty_diff` on a
+/// snapshot: reads the newest schema version whose diff is actually stored.
 ///
-/// Go `Mutator.GetSchemaVersionWithNonEmptyDiff`: the version counter is bumped
+/// The version counter is bumped
 /// by one transaction and the diff written by another, so a reader can observe
 /// a version whose diff does not exist yet. Adopting that version would let a
 /// later read of the same version see more, which is the inconsistency the

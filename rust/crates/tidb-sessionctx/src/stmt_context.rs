@@ -540,7 +540,7 @@ pub type RunawayDeriver =
 /// row.
 #[derive(Default)]
 pub struct StatementRunaway {
-    /// Go `StmtCtx.SQLDigest`'s digest.
+    /// Go `StatementContext.SQLDigest`'s digest.
     sql_digest: String,
     /// Go `StmtCtx.planDigest` as `ExecStmt.Exec` sets it: `GetPlanDigest`
     /// runs there only for the checker.
@@ -1422,7 +1422,7 @@ pub struct StmtContextData {
     mdl_related_table: Option<MdlRelatedTableRecorder>,
     /// See [`StmtContextSessionState::related_table_ids`].
     related_table_ids: Option<MdlRelatedTableRecorder>,
-    /// Go `StmtCtx.GetOrStoreStmtCache(StmtSafeTSCacheKey, ...)`: the min
+    /// Go `StatementContext.GetOrStoreStmtCache(StmtSafeTSCacheKey, ...)`: the min
     /// SafeTS the statement's first `GetStmtMinSafeTime` read.
     stmt_safe_ts: Arc<std::sync::OnceLock<u64>>,
     /// See [`StmtContextSessionState::locked_tables`].
@@ -1640,13 +1640,13 @@ pub struct StmtContextData {
     /// Go `StmtCtx.InHandleForeignKeyTrigger`: a foreign-key cascade
     /// statement is running.
     in_handle_foreign_key_trigger: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.UpdatedRows`: the rows the statement's updates changed,
+    /// Go `StatementContext.UpdatedRows`: the rows the statement's updates changed,
     /// the foreign-key cascade statements it ran included.
     updated_rows: Arc<std::sync::atomic::AtomicU64>,
     /// Whether a foreign-key cascade statement is being planned, after the
     /// statement's own writes (see [`Self::plans_fk_cascade`]).
     plans_fk_cascade: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.AddAffectedRows` for a write whose statement answers rows
+    /// Go `StatementContext.AddAffectedRows` for a write whose statement answers rows
     /// (`EXPLAIN ANALYZE` of an INSERT/UPDATE/DELETE), which the result
     /// set's terminal OK packet reports.
     affected_rows: Arc<std::sync::atomic::AtomicU64>,
@@ -5161,7 +5161,7 @@ impl StmtContext {
         }
     }
 
-    /// Go `StmtCtx.ResetAlternativeLogicalPlanSignals`, with the plan
+    /// Go `StatementContext.ResetAlternativeLogicalPlanSignals`, with the plan
     /// builder's marks a fresh round starts without.
     pub fn reset_alternative_logical_plan_signals(&self) {
         let signals = &self.alternative_logical_plan_signals;
@@ -5928,7 +5928,7 @@ impl StmtContext {
         self.in_execute
     }
 
-    /// Go `StmtCtx.GetPlan()` unwrapped to its physical plan, once the
+    /// Go `StatementContext.GetPlan()` unwrapped to its physical plan, once the
     /// statement published it.
     #[must_use]
     pub fn stmt_plan(&self) -> Option<tidb_stmtctx::StoredPlan> {
@@ -6519,13 +6519,13 @@ impl StmtContext {
         self.runaway.checker.get().cloned().flatten()
     }
 
-    /// Go `StmtCtx.SQLDigest`'s digest, in hex.
+    /// Go `StatementContext.SQLDigest`'s digest, in hex.
     #[must_use]
     pub fn sql_digest(&self) -> &str {
         &self.runaway.sql_digest
     }
 
-    /// Go `StmtCtx.GetPlanDigest`'s digest, in hex: empty until something
+    /// Go `StatementContext.GetPlanDigest`'s digest, in hex: empty until something
     /// set it, which before the executors run is `ExecStmt.Exec`'s runaway
     /// step or the plan cache (`SetPlanDigest` of the cached plan's).
     #[must_use]
@@ -6995,7 +6995,7 @@ impl StmtContext {
         self.append_warning(code, message);
     }
 
-    /// Records a driver-rendered note, Go `StmtCtx.AppendNote`.
+    /// Records a driver-rendered note, Go `StatementContext.AppendNote`.
     pub fn append_note_parts(&self, code: u16, message: &str) {
         self.append_leveled(WarningLevel::Note, code, message);
     }
@@ -7438,19 +7438,19 @@ impl StmtContext {
         self.plans_fk_cascade.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Go `StmtCtx.AddUpdatedRows`.
+    /// Go `StatementContext.AddUpdatedRows`.
     pub fn add_updated_rows(&self, rows: u64) {
         self.updated_rows
             .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Go `StmtCtx.UpdatedRows`.
+    /// Go `StatementContext.UpdatedRows`.
     #[must_use]
     pub fn updated_rows(&self) -> u64 {
         self.updated_rows.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Go `StmtCtx.AddAffectedRows`: the rows a foreign-key trigger writes
+    /// Go `StatementContext.AddAffectedRows`: the rows a foreign-key trigger writes
     /// (`InHandleForeignKeyTrigger`) do not count, for MySQL compatibility.
     pub fn add_affected_rows(&self, rows: u64) {
         if self
@@ -7463,7 +7463,7 @@ impl StmtContext {
             .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Go `StmtCtx.AffectedRows`: the rows [`Self::add_affected_rows`]
+    /// Go `StatementContext.AffectedRows`: the rows [`Self::add_affected_rows`]
     /// recorded.
     #[must_use]
     pub fn affected_rows(&self) -> u64 {
@@ -7550,7 +7550,7 @@ impl StmtContext {
         CopEvalGuard { context: self }
     }
 
-    /// Go `StmtCtx.AppendNote`: the level an `IF EXISTS` / `IF NOT EXISTS`
+    /// Go `StatementContext.AppendNote`: the level an `IF EXISTS` / `IF NOT EXISTS`
     /// files the error it swallowed under.
     ///
     /// The note carries the SUPPRESSED error's own code and text rather than
@@ -7561,13 +7561,13 @@ impl StmtContext {
         self.append_mysql_error(WarningLevel::Note, error);
     }
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of the error
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of the error
     /// `error`, which keeps its identity.
     pub fn append_mysql_error(&self, level: WarningLevel, error: &tidb_terror::MysqlError) {
         self.push_warning(sql_warn_of(level, error));
     }
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of `err`.
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of `err`.
     pub fn append_warn_err(&self, level: WarningLevel, err: tidb_context::WarnErr) {
         self.push_warning(SqlWarn::new(level, err));
     }
@@ -7865,13 +7865,13 @@ impl tidb_metabuild::EvalContext for StmtContext {
         self.ddl_default_conversion_flags()
     }
 
-    /// Go `StmtCtx.AppendWarning`; `SHOW WARNINGS` renders the error through
+    /// Go `StatementContext.AppendWarning`; `SHOW WARNINGS` renders the error through
     /// `terror.ToSQLError`, and a plain error as `ErrUnknown`.
     fn append_warning(&self, err: tidb_context::WarnErr) {
         self.append_warn_err(WarningLevel::Warning, err);
     }
 
-    /// Go `StmtCtx.AppendNote`.
+    /// Go `StatementContext.AppendNote`.
     fn append_note(&self, note: tidb_context::WarnErr) {
         self.append_warn_err(WarningLevel::Note, note);
     }
@@ -8304,7 +8304,7 @@ mod tests {
         };
         let ctx = context(Ok("rg2".to_owned()));
         assert_eq!(ctx.resource_group_name(), "rg1");
-        // Go `StmtCtx.GetPlanDigest` before `ExecStmt.Exec` computed it.
+        // Go `StatementContext.GetPlanDigest` before `ExecStmt.Exec` computed it.
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", ""));
         ctx.check_runaway_before_executor("pd").unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", "pd"));

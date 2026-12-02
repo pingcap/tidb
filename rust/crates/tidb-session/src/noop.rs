@@ -76,7 +76,7 @@ impl Session {
                 Err(error)
             }
             NoopFuncsMode::Warn => {
-                // Go `StmtCtx.AppendWarning(expression.ErrFunctionsNoopImpl...)`.
+                // Go `StatementContext.AppendWarning(expression.ErrFunctionsNoopImpl...)`.
                 self.append_driver_error(
                     WarningLevel::Warning,
                     &DriverError::from(

@@ -94,7 +94,7 @@ pub trait QuerySession {
     /// statement parked a client-local file request
     /// ([`Self::take_local_infile_request`]), which the connection serves
     /// first. A failed statement's error is already in the warning buffer
-    /// (Go `StmtCtx.AppendError`).
+    /// (Go `StatementContext.AppendError`).
     fn execute_stmt<'a>(
         &'a mut self,
         sql: &str,
@@ -161,7 +161,7 @@ pub trait QuerySession {
     /// the Error level, behind the statement's own once it has run.
     fn reopen_statement_boundary(&mut self, _fallback_error: Option<&SqlQueryError>) {}
 
-    /// Go `StmtCtx.AppendError(prevErr)` after the binary protocol's TiFlash
+    /// Go `StatementContext.AppendError(prevErr)` after the binary protocol's TiFlash
     /// fallback re-run.
     fn append_statement_error(&mut self, _error: &SqlQueryError) {}
 

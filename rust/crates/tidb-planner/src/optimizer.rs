@@ -139,7 +139,7 @@ pub trait OptimizeContext:
     fn enable_outer_join_reorder(&self) -> bool;
     /// Go `SessionVars.EnableAdvancedJoinHint`.
     fn enable_advanced_join_hint(&self) -> bool;
-    /// Go `StmtCtx.GetIndexForce()`.
+    /// Go `StatementContext.GetIndexForce()`.
     fn get_index_force(&self) -> bool;
     /// Go `SessionVars.EnableSkewDistinctAgg`.
     fn enable_skew_distinct_agg(&self) -> bool;
@@ -185,7 +185,7 @@ pub trait OptimizeContext:
     fn set_alloc(&self, valid: bool);
     /// Go `SessionVars.MaxChunkSize`.
     fn max_chunk_size(&self) -> usize;
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` for a task warning.
+    /// Go `StatementContext.AppendWarning` / `AppendNote` for a task warning.
     fn append_task_warning(&self, note: bool, code: u16, message: &str);
     /// Go `DurationOptimizer.LogicalOpt`.
     fn set_logical_opt(&self, duration: Duration);

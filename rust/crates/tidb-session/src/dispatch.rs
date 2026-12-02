@@ -2241,7 +2241,7 @@ impl Session {
         dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
     ) -> Result<PendingExecution, DriverError> {
         // Where the statement's warnings begin: what a pessimistic retry
-        // truncates back to (Go `StmtCtx.ResetForRetry`), the parser's
+        // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
         // warnings before it staying.
         let warnings_start = self.warnings.len();
         self.set_statement_arbitration_key(sql);

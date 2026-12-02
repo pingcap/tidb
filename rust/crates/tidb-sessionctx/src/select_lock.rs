@@ -77,11 +77,11 @@ pub struct TakenLocks {
     /// Locking reads' keys with their wait policy, in EOF order. Empty when
     /// the operators locked inside execution.
     pub reads: Vec<(LockWaitTime, Vec<Vec<u8>>)>,
-    /// Go `TxnCtx.CollectUnchangedKeysForXLock`: matched rows an UPDATE left
+    /// Go `TransactionContext.CollectUnchangedKeysForXLock`: matched rows an UPDATE left
     /// as they were, which Go's `handlePessimisticDML` locks together with
     /// the keys the statement wrote.
     pub unchanged: Vec<Vec<u8>>,
-    /// Go `TxnCtx.CollectUnchangedKeysForSLock`: a foreign-key check's keys,
+    /// Go `TransactionContext.CollectUnchangedKeysForSLock`: a foreign-key check's keys,
     /// locked in share mode under `tidb_foreign_key_check_in_shared_lock`.
     pub unchanged_shared: Vec<Vec<u8>>,
 }

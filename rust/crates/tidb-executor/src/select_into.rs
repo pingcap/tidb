@@ -35,7 +35,7 @@ pub struct SelectIntoExec {
     escape_buf: Vec<u8>,
     enclosed: bool,
     writer: Option<std::io::BufWriter<std::fs::File>>,
-    /// Go `StmtCtx.AddAffectedRows`: the rows written.
+    /// Go `StatementContext.AddAffectedRows`: the rows written.
     affected_rows: u64,
 }
 

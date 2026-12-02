@@ -158,7 +158,7 @@ pub fn exec<R: InternalSqlRunner + ?Sized>(
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<u64, DriverError> {
-    tidb_sqlexec::execute_sql(&bind_info_ctx(), sctx.get_sql_executor(), sql, args)
+    tidb_sqlexec::exec_sql(&bind_info_ctx(), sctx.get_sql_executor(), sql, args)
         .map_err(sql_exec_error)?;
     Ok(sctx.affected_rows())
 }

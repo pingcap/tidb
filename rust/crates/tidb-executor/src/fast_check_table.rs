@@ -43,7 +43,7 @@ fn query_to_row(
     se: &dyn SqlExecutor,
     sql: &str,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    tidb_sqlexec::execute_sql(ctx, se, sql, &[])
+    tidb_sqlexec::exec_sql(ctx, se, sql, &[])
         .map_err(tidb_driver_error::sql_exec_driver_error)
 }
 

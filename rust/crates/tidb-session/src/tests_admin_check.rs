@@ -1215,7 +1215,7 @@ fn test_fast_admin_check_propagate_session_vars_to_sys_session() {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
     let recorder = std::sync::Arc::clone(&seen);
     let f: std::sync::Arc<tidb_executor::fast_check_table::AfterInitSessCtxFn> = std::sync::Arc::new(move |se, _| {
-        let rows = tidb_sqlexec::execute_sql(
+        let rows = tidb_sqlexec::exec_sql(
             &tikv_client::trace::TraceContext::new(),
             se,
             "select cast(@@tidb_mem_quota_query as char), cast(@@tidb_distsql_scan_concurrency as char), \

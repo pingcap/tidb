@@ -360,7 +360,7 @@ pub trait PlanReplayerLoadSession {
     fn load_session_vars(&self) -> &tidb_variable::SessionVars;
     /// Go `sctx.GetSessionVars()`, changed.
     fn load_session_vars_mut(&mut self) -> &mut tidb_variable::SessionVars;
-    /// Go `StmtCtx.AppendWarning(errors.New(message))`.
+    /// Go `StatementContext.AppendWarning(errors.New(message))`.
     fn append_load_warning(&mut self, message: String);
     /// Go `GlobalVarsAccessor.SetGlobalSysVar`.
     ///

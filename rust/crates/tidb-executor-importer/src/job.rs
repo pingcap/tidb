@@ -163,7 +163,7 @@ fn exec(
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    tidb_sqlexec::execute_sql(ctx, conn, sql, args).map_err(sql_exec_driver_error)
+    tidb_sqlexec::exec_sql(ctx, conn, sql, args).map_err(sql_exec_driver_error)
 }
 
 fn row_int(row: &[Datum], i: usize) -> i64 {

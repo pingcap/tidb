@@ -523,13 +523,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         )
     }
 
-    /// Go `timeutil.ParseTimeZone`: `SYSTEM` is the host zone, a named zone
-    /// comes from the zone database, and a `+HH:MM`/`-HH:MM` string is a
-    /// fixed offset bounded to `[-12:59, +14:00]`.
-    ///
-    /// Runtime `SET` validates the value before it reaches this resolver.
-    /// An unparseable value can therefore only come from a foreign persisted
-    /// global-variable row; in that case the host zone is the safe fallback.
+    /// The statement's snapshot of the session time zone, which
+    /// `resolve_session_time_zone_value` parsed with
+    /// `tidb_timeutil::parse_time_zone` when `time_zone` was set.
     fn session_time_zone(&self) -> crate::SessionTimeZone {
         self.statement_var_snapshot().time_zone.clone()
     }
@@ -2751,7 +2747,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn related_table_ids_recorder(&self) -> Option<crate::MdlRelatedTableRecorder> {
         None
     }
-    /// Go `StmtCtx.GetStaleTSO` as `getStmtTimestamp` reads it before
+    /// Go `StatementContext.GetStaleTSO` as `getStmtTimestamp` reads it before
     /// `@@timestamp`: the statement's stale-read TSO, in seconds, once an
     /// `AS OF` expression installed its provider.
     fn stale_tso_timestamp(&self) -> Option<f64> {

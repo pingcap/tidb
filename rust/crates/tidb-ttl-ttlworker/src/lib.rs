@@ -138,7 +138,7 @@ impl Row {
 /// `// boundary:` Go `*variable.SessionVars`, restricted to the fields
 /// `pkg/ttl/ttlworker` reads or writes.
 pub trait SessionVars: Send + Sync {
-    /// Go `StmtCtx.AffectedRows()` of the last statement.
+    /// Go `StatementContext.AffectedRows()` of the last statement.
     fn affected_rows(&self) -> u64;
     /// Go `Location()`.
     fn location(&self) -> TimeZone;

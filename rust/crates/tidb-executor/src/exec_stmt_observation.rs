@@ -209,7 +209,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn txn_start_and_for_update_ts(&self) -> (u64, u64);
     /// The statement's warnings as the slow log prints them.
     fn slow_log_warnings(&self) -> Vec<tidb_variable::slow_log::JSONSQLWarnForSlowLog>;
-    /// Go `StmtCtx.WarningCount()`.
+    /// Go `StatementContext.WarningCount()`.
     fn statement_warning_count(&self) -> usize;
     /// Go `SQLCPUUsages.GetCPUUsages().TikvCPUTime` of the point readers.
     fn sql_tikv_cpu_time(&self) -> i64;

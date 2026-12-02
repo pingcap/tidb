@@ -978,7 +978,7 @@ fn storage_driver_err(e: tidb_dxf_storage::StorageError) -> tidb_driver_error::D
 
 impl table_import::ChecksumSession for SessionChecksum<'_> {
     fn exec_sql(&self, sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
-        tidb_sqlexec::execute_sql(self.ctx, self.se.sql_executor().as_ref(), sql, &[])
+        tidb_sqlexec::exec_sql(self.ctx, self.se.sql_executor().as_ref(), sql, &[])
             .map_err(tidb_driver_error::sql_exec_driver_error)
     }
     fn set_system_var(&self, name: &str, value: &str) -> Result<(), tidb_driver_error::DriverError> {

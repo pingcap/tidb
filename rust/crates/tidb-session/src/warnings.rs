@@ -294,7 +294,7 @@ impl Session {
         self.statement_boundary_open = true;
     }
 
-    /// Go `StmtCtx.AppendError(prevErr)`: the binary protocol's TiFlash
+    /// Go `StatementContext.AppendError(prevErr)`: the binary protocol's TiFlash
     /// fallback files the timeout after its re-run.
     pub fn append_statement_error(&mut self, error: &tidb_store_driver_error::sql_query_error::SqlQueryError) {
         self.append_sql_warning(SqlWarn::from_error(

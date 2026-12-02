@@ -48,7 +48,7 @@ impl StatementCopStats {
         }
     }
 
-    /// Go `StmtCtx.GetExecDetails`.
+    /// Go `StatementContext.GetExecDetails`.
     #[must_use]
     pub fn exec_details(&self) -> ExecDetails {
         self.exec_details.exec_details()

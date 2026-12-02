@@ -600,7 +600,7 @@ impl StatementLifecycle<'_> {
 
                     .bind_read_view(read_snapshot);
             }
-            // Go `TxnCtx.SetForUpdateTS`: the statement's for-update
+            // Go `TransactionContext.SetForUpdateTS`: the statement's for-update
             // timestamp, which `tidb_last_query_info` reports.
             self.session
                 .current_for_update_ts()
@@ -1070,7 +1070,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
                 self.session.record_started_txn_info(start_ts);
             }
         }
-        // Go `TxnCtx.GetForUpdateTS` as the statement left it: a deferred
+        // Go `TransactionContext.GetForUpdateTS` as the statement left it: a deferred
         // handle advances the for-update timestamp at its first read, after
         // the open published the transaction's earlier one.
         if let Some(transaction) = self.txn.explicit() {

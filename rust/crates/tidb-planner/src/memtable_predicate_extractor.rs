@@ -55,7 +55,7 @@ const METRIC_TABLE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// The session facts Go's `ExplainInfo` bodies read off `p.SCtx()`.
 pub trait MemTableExplainEnv {
-    /// Go `StmtCtx.TimeZone()`.
+    /// Go `StatementContext.TimeZone()`.
     fn time_zone(&self) -> SessionTimeZone;
     /// Go `SessionVars.SlowQueryFile`.
     fn slow_query_file(&self) -> String;

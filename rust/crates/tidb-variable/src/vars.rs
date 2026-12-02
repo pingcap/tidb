@@ -272,7 +272,7 @@ impl LastTxnInfo {
 #[derive(Clone, Debug)]
 pub struct SessionVars {
     systems: HashMap<String, String>,
-    /// Go `StmtCtx.AppendWarning` as the sysvar hooks reach it: what a SET's
+    /// Go `StatementContext.AppendWarning` as the sysvar hooks reach it: what a SET's
     /// `Validation` / `SetSession` / `SetGlobal` hooks appended, which the
     /// session moves onto the statement (see `crate::set_hooks`).
     pub(crate) stmt_warnings: Vec<tidb_context::SqlWarn>,

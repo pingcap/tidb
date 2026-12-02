@@ -1005,7 +1005,7 @@ fn run_insert_rows(
     // Go `InsertValues.ruv2RecordedRowsColMultiply`.
     let mut ruv2_recorded_rows_col_multiply = 0i64;
     let mut records = 0u64;
-    // Go `StmtCtx.CopiedRows`/`UpdatedRows`/`TouchedRows`, which the
+    // Go `StatementContext.CopiedRows`/`UpdatedRows`/`TouchedRows`, which the
     // `Records: ...` message reads.
     let mut copied: u64 = 0;
     let mut duplicates_touched: u64 = 0;

@@ -93,7 +93,7 @@ pub struct PBPlanBuilder<'a> {
 
 impl<'a> PBPlanBuilder<'a> {
     /// Go `NewPBPlanBuilder(sctx, is, ranges)`; `ctx` carries the request's
-    /// time zone (Go `StmtCtx.TimeZone()`).
+    /// time zone (Go `StatementContext.TimeZone()`).
     #[must_use]
     pub fn new(ctx: &'a tidb_sessionctx::StmtContext, ranges: &'a [coprocessor::KeyRange]) -> Self {
         Self {

@@ -276,7 +276,7 @@ impl std::fmt::Debug for SnapshotRuntimeStatsHandle {
     }
 }
 
-/// Go `StmtCtx.GetResourceGroupTagger`: builds the tag builder from the
+/// Go `StatementContext.GetResourceGroupTagger`: builds the tag builder from the
 /// statement's keyspace, plan digest and SQL digest when it is called.
 pub type StatementResourceGroupTagger =
     std::sync::Arc<dyn Fn() -> crate::ResourceGroupTagBuilder + Send + Sync>;
@@ -304,7 +304,7 @@ pub struct StatementKvContext {
     pub killed: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     /// Go `newLockCtx`: transaction lifetime expiration shared with the session.
     pub lock_expired: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
-    /// Go `StmtCtx.GetLockWaitStartTime`, retained through statement retries.
+    /// Go `StatementContext.GetLockWaitStartTime`, retained through statement retries.
     pub lock_wait_start: Option<std::time::SystemTime>,
     /// Go `newLockCtx.MaxExecutionDeadline`, for SELECT statements only.
     pub max_execution_deadline: Option<std::time::SystemTime>,
@@ -317,7 +317,7 @@ pub struct StatementKvContext {
     /// requests (`CopClient.Send`, `sendBatch`, `ConstructMPPTasks`): every
     /// Backoffer made under it reports the read's start ts.
     pub txn_start_ts: Option<u64>,
-    /// Go `StmtCtx.GetResourceGroupTagger`.
+    /// Go `StatementContext.GetResourceGroupTagger`.
     pub resource_group_tagger: Option<StatementResourceGroupTagger>,
     /// Go `lockCtx.ResourceGroupTagger`.
     pub pessimistic_lock_resource_group_tagger: Option<PessimisticLockResourceGroupTagger>,

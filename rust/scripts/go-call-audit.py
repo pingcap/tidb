@@ -41,6 +41,8 @@ RUST = Path(__file__).resolve().parents[1]
 BASELINE = RUST / "scripts/go-call-audit.baseline"
 
 GO_FUNC = re.compile(r"^func\s+(?:\(\s*(\w*)\s*\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\(([^)]*)")
+# A type declaration, alone or inside a `type ( ... )` block.
+GO_TYPE = re.compile(r"^(?:type\s+(\w+)|\t(\w+)\s+(?:struct|interface)\s*\{)")
 GO_PARAM = re.compile(r"(\w+)\s+\*?(?:\[\])?(?:\w+\.)?(\w+)")
 GO_CALL = re.compile(r"(?:\b([A-Za-z_]\w*)\s*\.\s*)?\b([A-Za-z_]\w*)\s*\(")
 GO_IMPORT = re.compile(r'^\s*(?:import\s+)?(?:(\w+|\.|_)\s+)?"([^"]+)"')
@@ -107,6 +109,7 @@ class Go:
         self.finished = {}  # id -> whether the body checks a finished flag
         self.literals = {}  # id -> string literals (8+ chars) of the body
         self.by_home = collections.defaultdict(list)  # (file-or-pkg suffix, snake) -> [id]
+        self.type_pkgs = collections.defaultdict(set)  # type name -> {pkgdir}
 
     def parse(self, root: Path, label: str, module: str):
         for path in root.rglob("*.go"):
@@ -139,6 +142,10 @@ class Go:
                         if alias.startswith("v") and alias[1:].isdigit():
                             alias = imp.split("/")[-2]
                         imports[alias] = imp
+            for line in lines:
+                tm = GO_TYPE.match(line)
+                if tm:
+                    self.type_pkgs[tm.group(1) or tm.group(2)].add(pkgdir)
             i = 0
             while i < len(lines):
                 m = GO_FUNC.match(lines[i])
@@ -422,6 +429,14 @@ def resolve_claim(claim: str, go: Go):
         ]
         if narrowed:
             cands = narrowed
+        elif qual[:1].isupper():
+            # A Go type with no such method: a field, or a method promoted
+            # from an embedded type of the same package. Only the latter
+            # resolves; `SessionVars.TimeZone` is a field, not
+            # `StatementContext.TimeZone`, and a type Go does not declare
+            # resolves nothing (cite `StatementContext.X`, not `StmtCtx.X`).
+            pkgs = go.type_pkgs.get(qual, ())
+            cands = [f for f in cands if go.funcs[f][0] in pkgs]
     return cands[0] if len(set(cands)) == 1 else None
 
 

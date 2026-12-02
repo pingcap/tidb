@@ -78,7 +78,7 @@ impl std::error::Error for TransactionError {
     }
 }
 
-/// Formats an encoded write key as source-shaped table/index/record/meta data.
+/// Go `prettyWriteKey`: an encoded write key as table/index/record/meta data.
 ///
 /// The first string is the table prefix and the second string completes the
 /// diagnostic, matching the pieces consumed by write-conflict formatting.
@@ -117,7 +117,7 @@ pub fn pretty_write_key(key: &[u8]) -> (String, String) {
     (String::new(), format!("[]byte{{{values}}}"))
 }
 
-/// Go `prettyWriteKey` over a `kvrpcpb.WriteConflict` key field. An empty
+/// `pretty_write_key` over a `kvrpcpb.WriteConflict` key field. An empty
 /// field is Go's nil slice -- proto3 never encodes an empty `bytes` field, and
 /// client-go's early prewrite conflict (`NewErrWriteConflictWithArgs`) leaves
 /// `Primary` unset -- so its `%#v` fallback prints `[]byte(nil)`, not the

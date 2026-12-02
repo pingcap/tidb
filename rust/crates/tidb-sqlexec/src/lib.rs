@@ -357,7 +357,7 @@ pub fn drain_record_set_and_close(
 }
 
 /// Go `ExecSQL`.
-pub fn execute_sql(
+pub fn exec_sql(
     context: &dyn ExecutionContext,
     executor: &dyn SqlExecutor,
     sql: &str,

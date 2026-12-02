@@ -80,16 +80,16 @@ pub trait TxnControlSession<TxnOps: ?Sized> {
     /// Whether the open transaction is pessimistic and checks constraints
     /// lazily (Go's `TxnCtx.IsPessimistic && !ConstraintCheckInPlacePessimistic`).
     fn pessimistic_without_constraint_check_in_place(&self) -> bool;
-    /// Go `TxnCtx.AddSavepoint` over the store's checkpoint.
+    /// Go `TransactionContext.AddSavepoint` over the store's checkpoint.
     ///
     /// # Errors
     ///
     /// The checkpoint's failure.
     fn add_savepoint(&mut self, name: &str, txn: &mut TxnOps) -> Result<(), DriverError>;
-    /// Go `TxnCtx.RollbackToSavepoint` and `RollbackMemDBToCheckpoint`:
+    /// Go `TransactionContext.RollbackToSavepoint` and `RollbackMemDBToCheckpoint`:
     /// whether the savepoint exists.
     fn rollback_to_savepoint(&mut self, name: &str, txn: &mut TxnOps) -> bool;
-    /// Go `TxnCtx.ReleaseSavepoint`: whether the savepoint existed.
+    /// Go `TransactionContext.ReleaseSavepoint`: whether the savepoint existed.
     fn release_savepoint(&mut self, name: &str) -> bool;
     /// The statement's error, also in the warning buffer.
     fn append_driver_error(&mut self, level: WarningLevel, error: &DriverError);

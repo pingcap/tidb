@@ -552,11 +552,11 @@ impl Session {
         digest: &tidb_parser::Digest,
         plan: Option<Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
     ) {
-        // Go `StmtCtx.SQLDigest`: a statement with no normalized text tags
+        // Go `StatementContext.SQLDigest`: a statement with no normalized text tags
         // no SQL digest.
         let sql_digest = (!normalized.is_empty()).then(|| digest.as_bytes().to_vec());
         let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
-        // Go `StmtCtx.GetPlanDigest`: empty until the plan is published.
+        // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
         let plan = plan.as_ref().map(Arc::downgrade);

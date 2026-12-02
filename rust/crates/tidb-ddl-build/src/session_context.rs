@@ -85,11 +85,11 @@ pub trait DdlSessionContext: Send + Sync {
     fn like_default_escape(&self) -> u8;
     /// `default_collation_for_utf8mb4`.
     fn default_collation_for_utf8mb4(&self) -> &str;
-    /// Go `StmtCtx.AppendWarning`.
+    /// Go `StatementContext.AppendWarning`.
     fn append_warning_parts(&self, code: u16, message: &str);
-    /// Go `StmtCtx.AppendError`.
+    /// Go `StatementContext.AppendError`.
     fn append_error_parts(&self, code: u16, message: &str);
-    /// Go `StmtCtx.AppendNote`.
+    /// Go `StatementContext.AppendNote`.
     fn append_note_parts(&self, code: u16, message: &str);
     /// Go `SessionVars.PlacementMode == PlacementModeIgnore`.
     fn placement_mode_ignore(&self) -> bool;
@@ -118,7 +118,7 @@ pub trait DdlSessionContext: Send + Sync {
     /// The statement's warnings, taken.
     fn take_warnings(&self) -> Vec<tidb_context::SqlWarn>;
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of a
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of a
     /// warning kept with its error.
     fn append_sql_warn(&self, warning: tidb_context::SqlWarn);
     /// The same session with a warning buffer of its own.

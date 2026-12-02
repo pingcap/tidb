@@ -115,10 +115,10 @@ pub struct ProcessPlanInfo {
     /// (Go `SetProcessInfo` while `currentPlan` is nil).
     pub plan_retained: bool,
 
-    /// Go `StmtCtx.GetPlanDigest` normalized text: the select plan with
+    /// Go `StatementContext.GetPlanDigest` normalized text: the select plan with
     /// constants and statistics removed (empty without a physical select plan).
     pub normalized_plan: String,
-    /// Go `StmtCtx.GetPlanDigest` digest: the sha256 of [`Self::normalized_plan`]
+    /// Go `StatementContext.GetPlanDigest` digest: the sha256 of [`Self::normalized_plan`]
     /// in lowercase hex, empty when there is no normalized plan.
     pub plan_digest: String,
     /// Go `GenHintsFromFlatPlan` over the retained plan: the hints that
@@ -145,7 +145,7 @@ pub struct ProcessPlanInfo {
     pub execution_started: Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)>,
     /// Go `ProcessInfo.Plan`: the plan, for `EXPLAIN FOR CONNECTION`.
     pub plan: Option<StoredPlan>,
-    /// Go `StmtCtx.GetPlan()` unwrapped to its physical plan
+    /// Go `StatementContext.GetPlan()` unwrapped to its physical plan
     /// (`getActualPhysicalPlan`): the plan this statement runs, whichever
     /// protocol it arrived by.
     pub stmt_plan: Option<StoredPlan>,
@@ -167,7 +167,7 @@ pub struct ProcessPlanInfo {
     pub explain_marker: bool,
     /// [`Self::explain_marker`] of the previous statement.
     pub previous_explain: bool,
-    /// Go `StmtCtx.GetUsedStatsInfo(false)`: the statistics planning used,
+    /// Go `StatementContext.GetUsedStatsInfo(false)`: the statistics planning used,
     /// keyed by physical table id, for the slow log's `Stats`.
     pub used_stats: BTreeMap<i64, crate::used_stats::UsedStatsInfoForTable>,
     /// Go `StmtCtx.IsSyncStatsFailed`.

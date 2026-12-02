@@ -30,7 +30,7 @@ use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, Ra
 
 use crate::table_partition::self;
 
-/// Go `StmtCtx.AppendNote(err)` for a refusal `IF [NOT] EXISTS` turns into a
+/// Go `StatementContext.AppendNote(err)` for a refusal `IF [NOT] EXISTS` turns into a
 /// note.
 fn note(ctx: &tidb_metabuild::Context, proto: &tidb_terror::TerrorError, message: impl Into<String>) {
     ctx.append_note(tidb_context::WarnErr::Terror(proto.generate(message)));

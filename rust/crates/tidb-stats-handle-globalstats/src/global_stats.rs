@@ -87,7 +87,7 @@ fn new_global_stats(hist_count: usize) -> GlobalStats {
 pub struct MergeSession<'a, TZ> {
     /// Go `SessionVars.SkipMissingPartitionStats`.
     pub skip_missing_partition_stats: bool,
-    /// Go `StmtCtx.TimeZone()`.
+    /// Go `StatementContext.TimeZone()`.
     pub timezone: Option<&'a TZ>,
     /// Go `&sctx.GetSessionVars().SQLKiller`, the caller's.
     pub killer: &'a SqlKiller,

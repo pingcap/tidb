@@ -494,7 +494,7 @@ fn get_flashback_key_ranges(
     Ok(key_ranges)
 }
 
-/// Go `updateSchemaVersion` with `SetSchemaDiffForFlashbackCluster`.
+/// Go `updateSchemaVersion`'s flashback form, with `SetSchemaDiffForFlashbackCluster`.
 fn flashback_schema_version_step(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,

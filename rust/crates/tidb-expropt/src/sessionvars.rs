@@ -108,7 +108,7 @@ pub trait SessionVars: Any + Send + Sync {
         let _ = sequence_id;
         None
     }
-    /// Go `StmtCtx.GetOrStoreStmtCache(StmtSafeTSCacheKey, minSafeTS)`: the
+    /// Go `StatementContext.GetOrStoreStmtCache(StmtSafeTSCacheKey, minSafeTS)`: the
     /// min SafeTS the statement stored first, storing `min_safe_ts` when it
     /// stored none.
     fn get_or_store_stmt_safe_ts(&self, min_safe_ts: u64) -> u64 {

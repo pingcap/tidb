@@ -475,7 +475,7 @@ fn others_ctx() -> tikv_client::trace::TraceContext {
 /// Go `exec.ExecuteInternal(ctx, sql, params...)` on the session's
 /// `GetSQLExecutor()`, its record set drained and closed.
 fn execute_internal(session: &dyn SqlSession, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
-    tidb_sqlexec::execute_sql(&others_ctx(), session.get_sql_executor().as_ref(), sql, args)
+    tidb_sqlexec::exec_sql(&others_ctx(), session.get_sql_executor().as_ref(), sql, args)
         .map_err(|error| error.to_string())
 }
 

@@ -214,7 +214,7 @@ impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
 }
 
 impl SessionVars for TtlClusterSessionContext {
-    /// Go `StmtCtx.AffectedRows()` of the session's last statement.
+    /// Go `StatementContext.AffectedRows()` of the session's last statement.
     fn affected_rows(&self) -> u64 {
         self.state
             .with_session(|session| Ok(session.node.ok_packet.affected_rows))

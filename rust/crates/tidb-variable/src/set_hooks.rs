@@ -46,7 +46,7 @@ pub enum NoopFuncsMode {
 }
 
 impl SessionVars {
-    /// Go `StmtCtx.AppendWarning(proto.GenWithStackByArgs(...))` for a
+    /// Go `StatementContext.AppendWarning(proto.GenWithStackByArgs(...))` for a
     /// sysvar hook.
     pub fn append_stmt_warning(
         &mut self,
@@ -58,7 +58,7 @@ impl SessionVars {
             .push(tidb_context::SqlWarn::of(level, proto, message));
     }
 
-    /// Go `StmtCtx.AppendWarning(errors.New(message))` for a sysvar hook.
+    /// Go `StatementContext.AppendWarning(errors.New(message))` for a sysvar hook.
     pub fn append_stmt_plain_warning(&mut self, level: WarningLevel, message: String) {
         self.stmt_warnings.push(tidb_context::SqlWarn::new(
             level,

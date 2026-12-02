@@ -1055,7 +1055,7 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn use_plan_baselines(&self) -> bool;
     /// Go `matchSQLBindingCore`'s deferred `DurationOptimizer.BindingMatch`.
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration);
-    /// Go `StmtCtx.AppendWarning` of a 1105 warning.
+    /// Go `StatementContext.AppendWarning` of a 1105 warning.
     fn append_binding_warning(&mut self, message: String);
     /// Go `SessionVars.FoundInBinding = true`.
     fn set_found_in_binding(&mut self);

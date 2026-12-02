@@ -632,7 +632,7 @@ fn execute_internal(
     sql: &str,
     args: &[tidb_sqlescape::SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-    tidb_sqlexec::execute_sql(ctx, sctx, sql, args)
+    tidb_sqlexec::exec_sql(ctx, sctx, sql, args)
         .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
 }
 

@@ -34,27 +34,27 @@ use tidb_executor::table_privilege::TablePrivilegeRequest;
 use crate::Session;
 
 impl Session {
-    /// Go `session.AddTableLock`.
+    /// An adapter over `locked_tables.add_table_lock` (Go `session.AddTableLock`'s state).
     pub(crate) fn add_table_lock(&mut self, locks: &[TableLockTpInfo]) {
         self.locked_tables.add_table_lock(locks);
     }
 
-    /// Go `session.ReleaseTableLockByTableIDs`.
+    /// An adapter over `locked_tables.release_table_lock_by_table_ids` (Go `session.ReleaseTableLockByTableIDs`'s state).
     pub(crate) fn release_table_lock_by_table_ids(&mut self, table_ids: &[i64]) {
         self.locked_tables.release_table_lock_by_table_ids(table_ids);
     }
 
-    /// Go `session.CheckTableLocked`.
+    /// An adapter over `locked_tables.check_table_locked` (Go `session.CheckTableLocked`'s state).
     pub(crate) fn check_table_locked(&self, table_id: i64) -> (bool, TableLockType) {
         self.locked_tables.check_table_locked(table_id)
     }
 
-    /// Go `session.GetAllTableLocks`.
+    /// An adapter over `locked_tables.get_all_table_locks` (Go `session.GetAllTableLocks`'s state).
     pub(crate) fn get_all_table_locks(&self) -> Vec<TableLockTpInfo> {
         self.locked_tables.get_all_table_locks()
     }
 
-    /// Go `session.HasLockedTables`.
+    /// An adapter over `locked_tables.has_locked_tables` (Go `session.HasLockedTables`'s state).
     pub(crate) fn has_locked_tables(&self) -> bool {
         self.locked_tables.has_locked_tables()
     }

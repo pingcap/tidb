@@ -1048,7 +1048,7 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
 }
 
 impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext {
-    /// Go `StmtCtx.AffectedRows()`: the last statement's OK-packet count.
+    /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
     fn affected_rows(&self) -> u64 {
         self.with_session(|session| Ok(session.node.ok_packet.affected_rows))
             .unwrap_or(0)

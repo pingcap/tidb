@@ -6783,7 +6783,7 @@ fn force_inlined_ctes_keep_their_aliases_and_merge_warns_off_the_cte_body() {
     );
 }
 
-/// Go `StmtCtx.SetHintWarning` from the expression rewriter: subquery hint
+/// Go `StatementContext.SetHintWarning` from the expression rewriter: subquery hint
 /// warnings reach the statement (`NO_DECORRELATE()` with
 /// `SEMI_JOIN_REWRITE()`, or with no correlated columns).
 #[test]

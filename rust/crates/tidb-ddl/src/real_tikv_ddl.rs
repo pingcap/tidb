@@ -335,7 +335,7 @@ impl From<tidb_kv::Error> for ClusterDdlError {
 /// leaves `Note | 1051 | Unknown table 'x.nosuch'`.
 use tidb_context::WarningLevel;
 
-/// Go `StmtCtx.AppendNote(proto.GenWithStackByArgs(...))`: the note an
+/// Go `StatementContext.AppendNote(proto.GenWithStackByArgs(...))`: the note an
 /// `IF [NOT] EXISTS` files, carrying the Go error `proto` it suppressed.
 #[must_use]
 pub fn ddl_note(error: tidb_terror::TerrorError) -> tidb_context::SqlWarn {

@@ -740,7 +740,7 @@ pub trait Columns {
         let _ = (code, message);
     }
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of a whole
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of a whole
     /// warning; a context that keeps only codes records its level, code and
     /// message.
     fn append_sql_warn(&self, warning: tidb_context::SqlWarn) {
@@ -752,7 +752,7 @@ pub trait Columns {
         }
     }
 
-    /// Go `StmtCtx.AppendWarning(err)` of the Go error `error` itself, which
+    /// Go `StatementContext.AppendWarning(err)` of the Go error `error` itself, which
     /// a context that keeps warnings keeps with it; one that keeps only
     /// codes records [`Self::append_warning`].
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
@@ -765,7 +765,7 @@ pub trait Columns {
         self.append_error_warning(&proto.generate(message.to_owned()).to_sql_error());
     }
 
-    /// Go `StmtCtx.AppendNote(err)` of the Go error `error` itself (see
+    /// Go `StatementContext.AppendNote(err)` of the Go error `error` itself (see
     /// [`Self::append_error_warning`]).
     fn append_error_note(&self, error: &tidb_mysql::errors::SqlError) {
         self.append_note(error.code, &error.message);
@@ -777,7 +777,7 @@ pub trait Columns {
         self.append_error_note(&proto.generate(message.to_owned()).to_sql_error());
     }
 
-    /// Records a statement note, preserving Go `StmtCtx.AppendNote`'s level.
+    /// Records a statement note, preserving Go `StatementContext.AppendNote`'s level.
     fn append_note(&self, code: u16, message: &str) {
         let _ = (code, message);
     }

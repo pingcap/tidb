@@ -90,9 +90,9 @@ pub trait StatsSessionContext: SessionContext {
     fn set_time_zone(&self, value: &str) -> Result<(), SqlExecError>;
     /// Go `SessionVars.Location` after setting `time_zone`.
     fn location(&self) -> String;
-    /// Go `StmtCtx.SetTimeZone`.
+    /// Go `StatementContext.SetTimeZone`.
     fn set_statement_time_zone(&self, value: &str);
-    /// Go `StmtCtx.TimeZone()`.
+    /// Go `StatementContext.TimeZone()`.
     fn statement_time_zone(&self) -> String;
     /// Go `SessionVars.GetSystemVar`: the session's value of `name`, `None`
     /// when the session has not loaded it.
@@ -115,7 +115,7 @@ pub trait StatsSessionContext: SessionContext {
     fn transaction_start_ts(&self, active: bool) -> Result<u64, SqlExecError>;
     /// Go `GetStore().GetOracle().GetTimestamp`: a fresh timestamp.
     fn current_ts(&self) -> Result<u64, SqlExecError>;
-    /// Go `StmtCtx.AffectedRows()`: the rows the last statement changed.
+    /// Go `StatementContext.AffectedRows()`: the rows the last statement changed.
     fn affected_rows(&self) -> u64;
     /// Go `sctx.GetLatestInfoSchema().TableByID(tableID)`'s `Meta()`; `None`
     /// when the latest schema has no such table.

@@ -231,7 +231,7 @@ pub trait ImportIntoSession {
     fn drain_eval_warnings(&mut self, ctx: &tidb_sessionctx::StmtContext);
     /// Go `sctx.(StatsCollector)`.
     fn import_stats_collector(&self) -> Option<&std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>;
-    /// Go `StmtCtx.SetMessage`.
+    /// Go `StatementContext.SetMessage`.
     fn set_statement_message(&mut self, message: String);
     /// Go `sctx.GetSessionVars().SQLKiller`.
     fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller>;

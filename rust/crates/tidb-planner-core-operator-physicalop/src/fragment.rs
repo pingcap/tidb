@@ -411,7 +411,7 @@ pub trait MppTaskGeneratorContext {
     fn session_alias(&self) -> String;
     /// Go `AllocMPPTaskID`: the statement's next MPP task id.
     fn alloc_mpp_task_id(&self) -> i64;
-    /// Go `StmtCtx.UseDynamicPartitionPrune()`.
+    /// Go `StatementContext.UseDynamicPartitionPrune()`.
     fn use_dynamic_partition_prune(&self) -> bool;
     /// Go `distsql.TableHandleRangesToKVRanges(ctx, []int64{tid},
     /// isCommonHandle, ranges).FirstPartitionRange()`.

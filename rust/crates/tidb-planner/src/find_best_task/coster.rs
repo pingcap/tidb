@@ -85,7 +85,7 @@ pub struct Ver2Coster {
     session: CostSessionOpts,
     /// Go `SessionVars.GetAllowPreferRangeScan()`, read by `getTableScanPenalty`.
     allow_prefer_range_scan: bool,
-    /// Go `StmtCtx.GetIndexForce()`, read by `getTableScanPenalty`.
+    /// Go `StatementContext.GetIndexForce()`, read by `getTableScanPenalty`.
     index_force: bool,
     cost_option: Option<tidb_planner_costusage::PlanCostOption>,
     /// Go `getPlanCost`'s version switch (see [`CostEnv::ver1`]).

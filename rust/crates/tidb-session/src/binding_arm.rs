@@ -184,7 +184,7 @@ impl Session {
             .flatten()
     }
 
-    /// Go `StmtCtx.GetExecDetails().ScanDetail.ProcessedKeys` of the last
+    /// Go `StatementContext.GetExecDetails().ScanDetail.ProcessedKeys` of the last
     /// statement.
     pub(crate) fn statement_processed_keys(&self) -> u64 {
         self.statement_keys_read.load(std::sync::atomic::Ordering::Relaxed)

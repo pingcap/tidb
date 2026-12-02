@@ -68,7 +68,7 @@ pub fn driver_message(error: &DriverError) -> String {
     }
 }
 
-/// Go `StmtCtx.AppendWarning(err)` as `SHOW WARNINGS` reads it: the cause's
+/// Go `StatementContext.AppendWarning(err)` as `SHOW WARNINGS` reads it: the cause's
 /// code and message (`errors.Cause`).
 pub fn append_cause_warning<S: MvSession>(session: &mut S, error: &DriverError) {
     let cause = error.clone().to_mysql_error();
@@ -1742,7 +1742,7 @@ pub trait MviewRefreshExec: MvSession {
             let mut in_place = || {
                 let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];
                 self.observe_mv_refresh_step("DATA_CHANGE_COMPLETE_DELETE", || sys_sql(refresh, "DELETE FROM %n.%n", &view_args))?;
-                // Go `StmtCtx.AffectedRows()` of each statement.
+                // Go `StatementContext.AffectedRows()` of each statement.
                 let delete_rows = i64::try_from(refresh.affected_rows()).unwrap_or(i64::MAX);
                 self.emit_mv_refresh_step_plan_rows("DATA_CHANGE_COMPLETE_DELETE", refresh);
                 let prefix = tidb_sqlescape::escape_sql_text("INSERT INTO %n.%n ", &view_args)

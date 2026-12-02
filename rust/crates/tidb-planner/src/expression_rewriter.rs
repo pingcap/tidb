@@ -739,7 +739,7 @@ impl CompareOp {
 }
 
 impl<C: Columns> Drop for ExpressionRewriter<'_, C> {
-    /// Go `StmtCtx.SetHintWarning`: each hint warning the rewrite raised --
+    /// Go `StatementContext.SetHintWarning`: each hint warning the rewrite raised --
     /// `NO_DECORRELATE()` inapplicable or in conflict with
     /// `SEMI_JOIN_REWRITE()` -- is a statement warning (1815).
     fn drop(&mut self) {
