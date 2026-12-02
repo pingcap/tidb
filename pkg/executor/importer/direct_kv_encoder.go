@@ -56,13 +56,15 @@ type directColumn struct {
 
 type indexEncoder struct {
 	table.Index
-	values           []types.Datum
-	offsets          []int
-	prefix           kv.Key
-	unique           bool
 	useIndexIterator bool
-	valueEncoder     tablecodec.IndexValueEncoderV0
+	values           []types.Datum
 	entries          []kv.Entry
+
+	// Direct-path fields (used only when useIndexIterator is false).
+	offsets      []int
+	prefix       kv.Key
+	unique       bool
+	valueEncoder tablecodec.IndexValueEncoderV0
 }
 
 func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
@@ -115,42 +117,54 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 			continue
 		}
 		if idx.Primary && t.IsCommonHandle {
-			e.commonHandlePK = idx
-			for _, pk := range idx.Columns {
-				col := t.Columns[pk.Offset]
-				full := pk.Length == types.UnspecifiedLength
-				// A full primary key column can be read from the handle unless
-				// its collation key loses information about the original value.
-				c := &e.columns[pk.Offset]
-				c.storeInRecord = !full || types.NeedRestoredDataWithCollate(&col.FieldType, tbl.UseNewCollate())
-				if full {
-					c.preencodeKey = true
-				}
-			}
+			e.initCommonHandlePK(tbl, idx)
 			continue
 		}
-		enc := indexEncoder{
-			Index:            index,
-			useIndexIterator: idx.HasPrefixIndex() || idx.HasCondition() || idx.MVIndex,
-			values:           make([]types.Datum, len(idx.Columns)),
-		}
-		if !enc.useIndexIterator {
-			enc.unique = idx.Unique
-			enc.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
-			if !t.IsCommonHandle {
-				restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
-				enc.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
-			}
-			enc.entries = make([]kv.Entry, 1)
-			enc.offsets = make([]int, len(idx.Columns))
-			for i, col := range idx.Columns {
-				enc.offsets[i] = col.Offset
-				e.columns[col.Offset].preencodeKey = true
-			}
-		}
-		e.indexes = append(e.indexes, enc)
+		e.indexes = append(e.indexes, e.newIndexEncoder(tbl, index))
 	}
 	return e
+}
+
+func (e *directKVEncoder) initCommonHandlePK(tbl table.Table, idx *model.IndexInfo) {
+	t := tbl.Meta()
+	e.commonHandlePK = idx
+	for _, pk := range idx.Columns {
+		col := t.Columns[pk.Offset]
+		full := pk.Length == types.UnspecifiedLength
+		// A full primary key column can be read from the handle unless
+		// its collation key loses information about the original value.
+		c := &e.columns[pk.Offset]
+		c.storeInRecord = !full || types.NeedRestoredDataWithCollate(&col.FieldType, tbl.UseNewCollate())
+		if full {
+			c.preencodeKey = true
+		}
+	}
+}
+
+func (e *directKVEncoder) newIndexEncoder(tbl table.Table, index table.Index) indexEncoder {
+	t := tbl.Meta()
+	idx := index.Meta()
+	enc := indexEncoder{
+		Index:            index,
+		useIndexIterator: idx.HasPrefixIndex() || idx.HasCondition() || idx.MVIndex,
+		values:           make([]types.Datum, len(idx.Columns)),
+	}
+	if enc.useIndexIterator {
+		return enc
+	}
+	enc.unique = idx.Unique
+	enc.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
+	if !t.IsCommonHandle {
+		restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
+		enc.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
+	}
+	enc.entries = make([]kv.Entry, 1)
+	enc.offsets = make([]int, len(idx.Columns))
+	for i, col := range idx.Columns {
+		enc.offsets[i] = col.Offset
+		e.columns[col.Offset].preencodeKey = true
+	}
+	return enc
 }
 
 func (e *directKVEncoder) Encode(source []types.Datum, rowID int64) (*lightningkv.Pairs, error) {
@@ -159,30 +173,33 @@ func (e *directKVEncoder) Encode(source []types.Datum, rowID int64) (*lightningk
 	if err != nil {
 		return nil, err
 	}
-	ctx := e.SessionCtx.GetExprCtx().GetEvalCtx()
-	loc := ctx.Location()
-	tableCtx := e.SessionCtx.GetTableCtx()
-	record := tableCtx.GetMutateBuffers().GetEncodeRowBufferWithCap(len(e.columns))
+	evalCtx := e.SessionCtx.GetExprCtx().GetEvalCtx()
+	ec, loc := evalCtx.ErrCtx(), evalCtx.Location()
 
-	// Encode record columns, row handle, and all index entries into scratch
-	// buffers before mutating the membuffer. Any error falls back to Record2KV
-	// with the already-prepared row so SET expressions, defaults, and generated
-	// IDs are not re-evaluated.
+	// Encode handle and all index entries into scratch buffers before mutating
+	// the membuffer. Any error falls back to Record2KV with the already-prepared
+	// row so SET expressions, defaults, and generated IDs are not re-evaluated.
+	handle, err := e.encodeHandleAndIndexes(ec, loc, row)
+	if err != nil {
+		return e.Record2KV(row, source, rowID)
+	}
+	return e.writeMemBuffer(ec, loc, row, handle, rowID)
+}
+
+func (e *directKVEncoder) encodeHandleAndIndexes(ec errctx.Context, loc *time.Location, row []types.Datum) (kv.Handle, error) {
+	var err error
 	for i := range e.columns {
 		c := &e.columns[i]
-		if c.storeInRecord && !(c.omitNull && row[i].IsNull()) {
-			record.AddColVal(c.id, row[i])
-		}
 		if c.preencodeKey {
 			c.encodedKey, err = e.keyCodec.EncodeKey(loc, c.encodedKey[:0], row[i])
 			if err != nil {
-				return e.Record2KV(row, source, rowID)
+				return nil, err
 			}
 		}
 	}
 	handle, err := e.rowHandle(loc, row)
 	if err != nil {
-		return e.Record2KV(row, source, rowID)
+		return nil, err
 	}
 	for i := range e.indexes {
 		idx := &e.indexes[i]
@@ -190,14 +207,25 @@ func (e *directKVEncoder) Encode(source []types.Datum, rowID int64) (*lightningk
 		if e.commonHandlePK != nil {
 			restored = tables.TryGetHandleRestoredDataWrapper(e.table, row, nil, idx.Meta())
 		}
-		if err := idx.encode(ctx.ErrCtx(), loc, row, e.columns, handle, restored); err != nil {
-			return e.Record2KV(row, source, rowID)
+		if err := idx.encode(ec, loc, row, e.columns, handle, restored); err != nil {
+			return nil, err
 		}
 	}
+	return handle, nil
+}
 
+func (e *directKVEncoder) writeMemBuffer(ec errctx.Context, loc *time.Location, row []types.Datum, handle kv.Handle, rowID int64) (*lightningkv.Pairs, error) {
+	tableCtx := e.SessionCtx.GetTableCtx()
+	record := tableCtx.GetMutateBuffers().GetEncodeRowBufferWithCap(len(e.columns))
+	for i := range e.columns {
+		c := &e.columns[i]
+		if c.storeInRecord && !(c.omitNull && row[i].IsNull()) {
+			record.AddColVal(c.id, row[i])
+		}
+	}
 	buf := e.SessionCtx.Txn().GetMemBuffer()
 	key := tablecodec.EncodeRecordKey(e.recordPrefix, handle)
-	if err := record.WriteMemBufferEncoded(tableCtx.GetRowEncodingConfig(), loc, ctx.ErrCtx(), buf, key, handle); err != nil {
+	if err := record.WriteMemBufferEncoded(tableCtx.GetRowEncodingConfig(), loc, ec, buf, key, handle); err != nil {
 		return nil, err
 	}
 	for i := range e.indexes {
@@ -242,6 +270,10 @@ func (idx *indexEncoder) encode(ec errctx.Context, loc *time.Location, row []typ
 	if idx.useIndexIterator {
 		return idx.encodeWithIterator(ec, loc, row, handle, restored)
 	}
+	return idx.encodeDirect(ec, loc, row, columns, handle, restored)
+}
+
+func (idx *indexEncoder) encodeDirect(ec errctx.Context, loc *time.Location, row []types.Datum, columns []directColumn, handle kv.Handle, restored []types.Datum) error {
 	entry := &idx.entries[0]
 	entry.Key = append(entry.Key[:0], idx.prefix...)
 	distinct := idx.unique
