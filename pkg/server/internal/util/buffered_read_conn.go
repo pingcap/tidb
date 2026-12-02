@@ -47,7 +47,9 @@ type connReadLoop struct {
 	chunks         chan []byte
 	done           chan struct{}
 	reusableChunks chan []byte
-	pending        []byte // Only the packet handler reads from the loop.
+	deadlineTimer  *time.Timer // Only the packet handler accesses this timer.
+	beforeReadWait func()      // Test hook, set only before packet reads start.
+	pending        []byte      // Only the packet handler reads from the loop.
 	pendingOffset  int
 	closeOnce      sync.Once
 	alive          atomic.Bool
@@ -86,21 +88,19 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 		}
 		return n, nil
 	}
-	var timer *time.Timer
 	var timeout <-chan time.Time
 	if !loop.deadline.IsZero() {
 		remaining := time.Until(loop.deadline)
 		if remaining <= 0 {
 			return 0, os.ErrDeadlineExceeded
 		}
-		timer = time.NewTimer(remaining)
-		timeout = timer.C
+		timeout = loop.deadlineTimer.C
+	}
+	if loop.beforeReadWait != nil {
+		loop.beforeReadWait()
 	}
 	select {
 	case chunk, ok := <-loop.chunks:
-		if timer != nil {
-			timer.Stop()
-		}
 		if !ok {
 			err = loop.err
 			if err == nil {
@@ -119,14 +119,8 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 	case <-timeout:
 		return 0, os.ErrDeadlineExceeded
 	case <-loop.done:
-		if timer != nil {
-			timer.Stop()
-		}
 		return 0, net.ErrClosed
 	case <-conn.readInterruptCh:
-		if timer != nil {
-			timer.Stop()
-		}
 		return 0, os.ErrDeadlineExceeded
 	}
 }
@@ -135,6 +129,8 @@ func (conn *BufferedReadConn) Read(b []byte) (n int, err error) {
 // caller continues to decode packets from Read while the reader observes EOF,
 // including TLS close_notify, during statement execution. The channel bounds
 // read-ahead so a client cannot force unbounded buffering during a long query.
+// When all chunk buffers are full, EOF detection waits for a packet read to
+// return a buffer to the reader.
 func (conn *BufferedReadConn) StartReadLoop() {
 	conn.readLoopMu.Lock()
 	defer conn.readLoopMu.Unlock()
@@ -152,18 +148,18 @@ func (conn *BufferedReadConn) StartReadLoop() {
 		defer close(loop.chunks)
 		allocatedChunks := 0
 		for {
-			// Peek waits for data without allocating a second 16 KiB buffer
-			// for every idle connection. This goroutine alone accesses rb.
-			if _, err := conn.rb.Peek(1); err != nil {
-				loop.err = err
-				loop.alive.Store(false)
-				return
-			}
 			var buf []byte
 			select {
 			case buf = <-loop.reusableChunks:
 			default:
 				if allocatedChunks < cap(loop.reusableChunks) {
+					// Wait for data before allocating a chunk so idle
+					// connections keep only the bufio.Reader buffer.
+					if _, err := conn.rb.Peek(1); err != nil {
+						loop.err = err
+						loop.alive.Store(false)
+						return
+					}
 					buf = make([]byte, DefaultReaderSize)
 					allocatedChunks++
 				} else {
@@ -202,6 +198,15 @@ func (conn *BufferedReadConn) StartReadLoop() {
 func (conn *BufferedReadConn) SetReadDeadline(t time.Time) error {
 	if loop := conn.readLoop.Load(); loop != nil {
 		loop.deadline = t
+		if t.IsZero() {
+			if loop.deadlineTimer != nil {
+				loop.deadlineTimer.Stop()
+			}
+		} else if loop.deadlineTimer == nil {
+			loop.deadlineTimer = time.NewTimer(time.Until(t))
+		} else {
+			loop.deadlineTimer.Reset(time.Until(t))
+		}
 		return nil
 	}
 	return conn.Conn.SetReadDeadline(t)
@@ -242,8 +247,10 @@ func (conn *BufferedReadConn) Close() error {
 // return value = 0, means not alive
 // return value = 1, means still alive
 //
-// Once StartReadLoop has started, the reader reports EOF independently of the
-// packet handler. Before that, liveness is unknown.
+// Once StartReadLoop has started, liveness reflects the last state observed by
+// the network reader. It can observe EOF while the packet handler is idle, but
+// a full read-ahead buffer delays EOF detection until packet reads resume.
+// Before StartReadLoop, liveness is unknown.
 func (conn *BufferedReadConn) IsAlive() int {
 	if loop := conn.readLoop.Load(); loop != nil {
 		if loop.alive.Load() {

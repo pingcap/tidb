@@ -57,12 +57,12 @@ func newTCPConnPair(t *testing.T) (client, server net.Conn) {
 
 func TestBufferedReadConnFieldAlignment(t *testing.T) {
 	// Keep each connection in the 80-byte allocation class and stop scanning
-	// connReadLoop for pointers after its first 72 bytes.
+	// connReadLoop for pointers after its first 88 bytes.
 	t.Run("connection size", func(t *testing.T) {
 		require.Equal(t, uintptr(80), unsafe.Sizeof(BufferedReadConn{}))
 	})
 	t.Run("read loop pointer data", func(t *testing.T) {
-		require.Equal(t, uintptr(72), unsafe.Offsetof(connReadLoop{}.pending)+unsafe.Sizeof(uintptr(0)))
+		require.Equal(t, uintptr(88), unsafe.Offsetof(connReadLoop{}.pending)+unsafe.Sizeof(uintptr(0)))
 	})
 }
 
@@ -88,6 +88,30 @@ func TestBufferedReadConnIsAlive(t *testing.T) {
 	require.NoError(t, client.Close())
 	require.Eventually(t, func() bool { return c.IsAlive() == 0 }, 2*time.Second, 10*time.Millisecond,
 		"a closed peer must be reported as not alive")
+
+	t.Run("full read ahead", func(t *testing.T) {
+		client, server := net.Pipe()
+		conn := NewBufferedReadConn(server)
+		conn.StartReadLoop()
+		defer client.Close()
+		defer conn.Close()
+
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := client.Write(make([]byte, 4*DefaultReaderSize))
+			writeDone <- err
+		}()
+		loop := conn.readLoop.Load()
+		require.Eventually(t, func() bool { return len(loop.chunks) == cap(loop.chunks) }, time.Second, time.Millisecond)
+		require.NoError(t, <-writeDone)
+		require.NoError(t, client.Close())
+		require.Equal(t, 1, conn.IsAlive(), "a full read-ahead buffer delays EOF detection")
+
+		buf := make([]byte, DefaultReaderSize)
+		_, err := io.ReadFull(conn, buf)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond)
+	})
 }
 
 func TestBufferedReadConnIsAliveAfterTLSClose(t *testing.T) {
@@ -176,13 +200,20 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 	require.True(t, netErr.Timeout())
 	require.Equal(t, 1, conn.IsAlive(), "a combined deadline must not stop the network reader")
 
-	// An interrupt must let a packet read return without waiting for peer data.
+	// An interrupt must let a pending packet read return without waiting for peer data.
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Hour)))
+	readWaiting := make(chan struct{})
+	conn.readLoop.Load().beforeReadWait = func() { close(readWaiting) }
 	readDone := make(chan error, 1)
 	go func() {
 		_, readErr := conn.Read(got)
 		readDone <- readErr
 	}()
+	select {
+	case <-readWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("packet read did not reach the blocking wait")
+	}
 	conn.InterruptRead()
 	select {
 	case err = <-readDone:
@@ -332,7 +363,46 @@ func TestBufferedReadConnStartReadLoopAfterClose(t *testing.T) {
 	}
 }
 
+type readDestinationConn struct {
+	net.Conn
+	readDestinations chan *byte
+}
+
+func (c *readDestinationConn) Read(b []byte) (int, error) {
+	c.readDestinations <- &b[0]
+	return c.Conn.Read(b)
+}
+
 func TestBufferedReadConnBulkReadReusesBuffers(t *testing.T) {
+	t.Run("reused chunk reads directly", func(t *testing.T) {
+		client, server := net.Pipe()
+		underlying := &readDestinationConn{Conn: server, readDestinations: make(chan *byte, 8)}
+		conn := NewBufferedReadConn(underlying)
+		conn.StartReadLoop()
+		defer client.Close()
+		defer conn.Close()
+
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := client.Write(make([]byte, 4*DefaultReaderSize))
+			writeDone <- err
+		}()
+		loop := conn.readLoop.Load()
+		require.Eventually(t, func() bool { return len(loop.chunks) == cap(loop.chunks) }, time.Second, time.Millisecond)
+		require.NoError(t, <-writeDone)
+		for range cap(loop.chunks) {
+			<-underlying.readDestinations
+		}
+		chunk := <-loop.chunks
+		loop.reusableChunks <- chunk[:cap(chunk)]
+		select {
+		case destination := <-underlying.readDestinations:
+			require.True(t, destination == &chunk[0], "the reused chunk should bypass bufio.Reader's internal buffer")
+		case <-time.After(time.Second):
+			t.Fatal("the reader did not reuse the returned chunk")
+		}
+	})
+
 	const uploadSize = 4 << 20
 	payload := make([]byte, uploadSize)
 	for i := range payload {
@@ -345,6 +415,7 @@ func TestBufferedReadConnBulkReadReusesBuffers(t *testing.T) {
 		conn.StartReadLoop()
 		defer client.Close()
 		defer conn.Close()
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Minute)))
 
 		writeDone := make(chan error, 1)
 		go func() {
@@ -383,6 +454,9 @@ func BenchmarkBufferedReadConnBulkUpload(b *testing.B) {
 				conn := NewBufferedReadConn(server)
 				if startReadLoop {
 					conn.StartReadLoop()
+				}
+				if err := conn.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+					b.Fatal(err)
 				}
 				writeDone := make(chan error, 1)
 				go func() {
