@@ -280,8 +280,6 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 
 	case model.StateWriteReorganization:
 		if w.getReorgCtx(job.ID) == nil && w.usesMViewDistTask() && args.ImportJobID == 0 {
-			// CreateJob runs several statements. A failure after the insert must
-			// not commit an import job whose ID is never saved in the DDL job.
 			jobCtx.mustRollbackTxnOnError = true
 			importJobID, err := importer.CreateJob(jobCtx.stepCtx, w.sess.GetSQLExecutor(),
 				ast.NewCIStr(job.SchemaName).L, mviewTableInfo.Name.L, mviewTableInfo.ID,
@@ -290,7 +288,6 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 				return ver, errors.Trace(err)
 			}
 			failpoint.Inject("mockCreateMViewBuildImportJobErr", func() {
-				// Simulate a failure after the import job row has been written.
 				failpoint.Return(ver, errors.New("mock create materialized view import job error"))
 			})
 			args.ImportJobID = importJobID
