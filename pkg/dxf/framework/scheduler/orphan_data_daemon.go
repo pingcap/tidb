@@ -37,7 +37,7 @@ func (c orphanDataActiveProducerChecker) HasActiveProducers(ctx context.Context)
 }
 
 type orphanDataDaemon struct {
-	param OwnerDaemonParam
+	param DaemonParam
 }
 
 func (d *orphanDataDaemon) Run(ctx context.Context) {
@@ -56,7 +56,7 @@ func (d *orphanDataDaemon) Run(ctx context.Context) {
 	RunPeriodic(ctx, DefaultCleanUpInterval, cleaner.Trigger)
 }
 
-func newOrphanDataDaemon(param OwnerDaemonParam) OwnerDaemon {
+func newOrphanDataDaemon(param DaemonParam) Daemon {
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
@@ -64,5 +64,5 @@ func newOrphanDataDaemon(param OwnerDaemonParam) OwnerDaemon {
 }
 
 func init() {
-	RegisterOwnerDaemon("orphan-data-cleaner", newOrphanDataDaemon)
+	RegisterDaemon("orphan-data-cleaner", newOrphanDataDaemon)
 }

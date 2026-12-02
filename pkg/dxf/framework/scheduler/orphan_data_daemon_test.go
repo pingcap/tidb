@@ -31,14 +31,14 @@ import (
 )
 
 func TestOrphanDataDaemon(t *testing.T) {
-	daemon := newOrphanDataDaemon(OwnerDaemonParam{})
+	daemon := newOrphanDataDaemon(DaemonParam{})
 	if kerneltype.IsNextGen() {
 		require.NotNil(t, daemon)
 	} else {
 		require.Nil(t, daemon)
 	}
 
-	isolateOwnerDaemons(t)
+	isolateDaemons(t)
 	originalURI := vardef.CloudStorageURI.Load()
 	vardef.CloudStorageURI.Store("s3://bucket")
 	t.Cleanup(func() { vardef.CloudStorageURI.Store(originalURI) })
@@ -50,14 +50,14 @@ func TestOrphanDataDaemon(t *testing.T) {
 		// Tasks awaiting normal cleanup must prevent orphan deletion too.
 		return &storage.ActiveTaskSummary{Total: 1}, nil
 	})
-	RegisterOwnerDaemon("orphan-data-cleaner", func(param OwnerDaemonParam) OwnerDaemon {
+	RegisterDaemon("orphan-data-cleaner", func(param DaemonParam) Daemon {
 		return &orphanDataDaemon{param: param}
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 	mgr := NewManager(ctx, nil, taskMgr, "1", proto.NodeResourceForTest)
 	metrics.GlobalSortOrphanDataSize.WithLabelValues().Set(42)
-	mgr.startOwnerDaemons()
+	mgr.startDaemons()
 	select {
 	case <-started:
 	case <-ctx.Done():

@@ -24,40 +24,40 @@ import (
 	"go.uber.org/zap"
 )
 
-// OwnerDaemon runs background maintenance during one DXF ownership term.
+// Daemon runs background maintenance during one DXF ownership term.
 // Run must keep running until ctx is cancelled and return promptly afterward.
 // Implementations must tolerate overlap with the previous owner's in-flight work.
-type OwnerDaemon interface {
+type Daemon interface {
 	Run(ctx context.Context)
 }
 
-// OwnerDaemonParam supplies dependencies without exposing the scheduler manager.
-type OwnerDaemonParam struct {
+// DaemonParam supplies dependencies without exposing the scheduler manager.
+type DaemonParam struct {
 	Store       kv.Storage
 	TaskManager TaskManager
 	Logger      *zap.Logger
 }
 
-// OwnerDaemonFactory creates a new daemon for each ownership term.
+// DaemonFactory creates a new daemon for each ownership term.
 // A nil result disables the daemon for this deployment.
-type OwnerDaemonFactory func(OwnerDaemonParam) OwnerDaemon
+type DaemonFactory func(DaemonParam) Daemon
 
-var ownerDaemonFactories = struct {
+var daemonFactories = struct {
 	syncutil.RWMutex
-	factories map[string]OwnerDaemonFactory
-}{factories: make(map[string]OwnerDaemonFactory)}
+	factories map[string]DaemonFactory
+}{factories: make(map[string]DaemonFactory)}
 
-// RegisterOwnerDaemon registers owner-side background maintenance at startup.
-func RegisterOwnerDaemon(name string, factory OwnerDaemonFactory) {
-	ownerDaemonFactories.Lock()
-	defer ownerDaemonFactories.Unlock()
-	ownerDaemonFactories.factories[name] = factory
+// RegisterDaemon registers scheduler-side background maintenance at startup.
+func RegisterDaemon(name string, factory DaemonFactory) {
+	daemonFactories.Lock()
+	defer daemonFactories.Unlock()
+	daemonFactories.factories[name] = factory
 }
 
-func getOwnerDaemonFactories() map[string]OwnerDaemonFactory {
-	ownerDaemonFactories.RLock()
-	defer ownerDaemonFactories.RUnlock()
-	return maps.Clone(ownerDaemonFactories.factories)
+func getDaemonFactories() map[string]DaemonFactory {
+	daemonFactories.RLock()
+	defer daemonFactories.RUnlock()
+	return maps.Clone(daemonFactories.factories)
 }
 
 // RunPeriodic invokes fn immediately and then on every interval tick until ctx is cancelled.

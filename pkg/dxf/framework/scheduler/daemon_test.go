@@ -24,40 +24,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type ownerDaemonFunc func(context.Context)
+type daemonFunc func(context.Context)
 
-func (f ownerDaemonFunc) Run(ctx context.Context) { f(ctx) }
+func (f daemonFunc) Run(ctx context.Context) { f(ctx) }
 
-func isolateOwnerDaemons(t *testing.T) {
+func isolateDaemons(t *testing.T) {
 	t.Helper()
-	ownerDaemonFactories.Lock()
-	previous := ownerDaemonFactories.factories
-	ownerDaemonFactories.factories = make(map[string]OwnerDaemonFactory)
-	ownerDaemonFactories.Unlock()
+	daemonFactories.Lock()
+	previous := daemonFactories.factories
+	daemonFactories.factories = make(map[string]DaemonFactory)
+	daemonFactories.Unlock()
 	t.Cleanup(func() {
-		ownerDaemonFactories.Lock()
-		ownerDaemonFactories.factories = previous
-		ownerDaemonFactories.Unlock()
+		daemonFactories.Lock()
+		daemonFactories.factories = previous
+		daemonFactories.Unlock()
 	})
 }
 
-func TestOwnerDaemons(t *testing.T) {
-	isolateOwnerDaemons(t)
+func TestDaemons(t *testing.T) {
+	isolateDaemons(t)
 	slowStarted := make(chan struct{}, 1)
 	ticks := make(chan struct{}, 4)
 	var created atomic.Int32
-	RegisterOwnerDaemon("slow", func(param OwnerDaemonParam) OwnerDaemon {
+	RegisterDaemon("slow", func(param DaemonParam) Daemon {
 		require.NotNil(t, param.Logger)
 		created.Add(1)
-		return ownerDaemonFunc(func(ctx context.Context) {
+		return daemonFunc(func(ctx context.Context) {
 			slowStarted <- struct{}{}
 			<-ctx.Done()
 		})
 	})
-	RegisterOwnerDaemon("periodic", func(param OwnerDaemonParam) OwnerDaemon {
+	RegisterDaemon("periodic", func(param DaemonParam) Daemon {
 		require.NotNil(t, param.Logger)
 		created.Add(1)
-		return ownerDaemonFunc(func(ctx context.Context) {
+		return daemonFunc(func(ctx context.Context) {
 			RunPeriodic(ctx, 10*time.Millisecond, func(context.Context) {
 				select {
 				case ticks <- struct{}{}:
@@ -66,12 +66,12 @@ func TestOwnerDaemons(t *testing.T) {
 			})
 		})
 	})
-	RegisterOwnerDaemon("disabled", func(OwnerDaemonParam) OwnerDaemon { return nil })
+	RegisterDaemon("disabled", func(DaemonParam) Daemon { return nil })
 	for range 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		t.Cleanup(cancel)
 		mgr := NewManager(ctx, nil, nil, "1", proto.NodeResourceForTest)
-		mgr.startOwnerDaemons()
+		mgr.startDaemons()
 		select {
 		case <-slowStarted:
 		case <-ctx.Done():

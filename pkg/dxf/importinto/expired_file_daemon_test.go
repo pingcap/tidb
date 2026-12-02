@@ -29,7 +29,7 @@ import (
 func TestExpiredFileDaemon(t *testing.T) {
 	original := vardef.CloudStorageURI.Load()
 	t.Cleanup(func() { vardef.CloudStorageURI.Store(original) })
-	daemon := newExpiredFileDaemon(scheduler.OwnerDaemonParam{})
+	daemon := newExpiredFileDaemon(scheduler.DaemonParam{})
 	if kerneltype.IsNextGen() {
 		require.NotNil(t, daemon)
 	} else {

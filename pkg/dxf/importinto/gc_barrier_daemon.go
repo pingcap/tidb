@@ -15,9 +15,11 @@
 package importinto
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/kv"
+	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -37,8 +40,8 @@ const (
 	gcBarrierTTL = 5 * time.Minute
 	// gcBarrierInterval is the cadence for renewing active query snapshot barriers.
 	gcBarrierInterval = time.Minute
-	// gcBarrierTaskTimeout bounds per-keyspace PD RPCs so a slow call cannot
-	// block a renewal worker indefinitely.
+	// gcBarrierTaskTimeout bounds each metadata lookup and PD RPC so one stalled
+	// call cannot block a renewal worker indefinitely.
 	gcBarrierTaskTimeout = 15 * time.Second
 	// gcBarrierConcurrency bounds concurrent metadata fetches and per-keyspace
 	// PD renewals within a round so slow calls do not starve later tasks past gcBarrierTTL.
@@ -56,9 +59,10 @@ type querySnapshotTarget struct {
 // resources or are paused. Barriers are not deleted; they expire within
 // gcBarrierTTL once renewal stops.
 type gcBarrierDaemon struct {
-	param scheduler.OwnerDaemonParam
-	// barrierTTL overrides gcBarrierTTL in tests when non-zero.
-	barrierTTL time.Duration
+	param scheduler.DaemonParam
+	// barrierTTL and taskTimeout override the defaults in tests when non-zero.
+	barrierTTL  time.Duration
+	taskTimeout time.Duration
 
 	mu sync.Mutex
 	// ksIDs caches keyspace name -> keyspace ID for this ownership term.
@@ -77,6 +81,13 @@ func (d *gcBarrierDaemon) ttl() time.Duration {
 		return d.barrierTTL
 	}
 	return gcBarrierTTL
+}
+
+func (d *gcBarrierDaemon) timeout() time.Duration {
+	if d.taskTimeout > 0 {
+		return d.taskTimeout
+	}
+	return gcBarrierTaskTimeout
 }
 
 // needKeep selects the steps that still read at ReadTS.
@@ -104,7 +115,7 @@ func gcBarrierID(readTS uint64) string {
 	return fmt.Sprintf("import-into-query-%d", readTS)
 }
 
-// Run implements scheduler.OwnerDaemon.
+// Run implements scheduler.Daemon.
 func (d *gcBarrierDaemon) Run(ctx context.Context) {
 	scheduler.RunPeriodic(ctx, gcBarrierInterval, d.runOnce)
 }
@@ -128,16 +139,18 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 		return
 	}
 
-	// Collect the oldest ReadTS per keyspace so one PD barrier renewal protects
-	// all queued, paused, and running query tasks in that keyspace. Using the
-	// ReadTS in the barrier ID ensures a partial fetch failure never overwrites
-	// an older task's existing barrier.
+	// Group distinct ReadTS targets per keyspace. We try each keyspace's targets
+	// in ascending ReadTS order and stop at the first successful renewal: in the
+	// common case one PD RPC protects every newer task in that keyspace, while an
+	// already-GCed minimum cannot starve newer valid snapshots.
 	var (
-		mu      sync.Mutex
-		minByKS = make(map[string]querySnapshotTarget)
+		mu   sync.Mutex
+		byKS = make(map[string]map[uint64]querySnapshotTarget)
 	)
 	runBounded(ctx, eligible, func(taskID int64) {
-		target, need, err := d.readTaskSnapshot(ctx, taskID)
+		callCtx, cancel := context.WithTimeout(ctx, d.timeout())
+		defer cancel()
+		target, need, err := d.readTaskSnapshot(callCtx, taskID)
 		if err != nil {
 			if ctx.Err() == nil {
 				d.logger().Warn("read query snapshot metadata failed", zap.Int64("task-id", taskID), zap.Error(err))
@@ -148,28 +161,50 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 			return
 		}
 		mu.Lock()
-		if cur, ok := minByKS[target.keyspace]; !ok || target.readTS < cur.readTS {
-			minByKS[target.keyspace] = target
+		tsMap := byKS[target.keyspace]
+		if tsMap == nil {
+			tsMap = make(map[uint64]querySnapshotTarget)
+			byKS[target.keyspace] = tsMap
+		}
+		if _, exists := tsMap[target.readTS]; !exists {
+			tsMap[target.readTS] = target
 		}
 		mu.Unlock()
 	})
-	if len(minByKS) == 0 || ctx.Err() != nil {
+	if len(byKS) == 0 || ctx.Err() != nil {
 		return
 	}
 
-	targets := make([]querySnapshotTarget, 0, len(minByKS))
-	for _, target := range minByKS {
-		targets = append(targets, target)
+	ksGroups := make([][]querySnapshotTarget, 0, len(byKS))
+	for _, tsMap := range byKS {
+		group := make([]querySnapshotTarget, 0, len(tsMap))
+		for _, target := range tsMap {
+			group = append(group, target)
+		}
+		slices.SortFunc(group, func(a, b querySnapshotTarget) int {
+			return cmp.Compare(a.readTS, b.readTS)
+		})
+		ksGroups = append(ksGroups, group)
 	}
-	runBounded(ctx, targets, func(target querySnapshotTarget) {
-		callCtx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
-		defer cancel()
-		if err := d.setGCBarrier(callCtx, target.keyspace, target.readTS); err != nil && ctx.Err() == nil {
-			d.logger().Warn("keep query snapshot failed",
-				zap.String("keyspace", target.keyspace),
-				zap.Int64("task-id", target.taskID),
-				zap.Uint64("read-ts", target.readTS),
-				zap.Error(err))
+
+	runBounded(ctx, ksGroups, func(group []querySnapshotTarget) {
+		for _, target := range group {
+			if ctx.Err() != nil {
+				return
+			}
+			callCtx, cancel := context.WithTimeout(ctx, d.timeout())
+			err := d.setGCBarrier(callCtx, target.keyspace, target.readTS)
+			cancel()
+			if err == nil {
+				return
+			}
+			if ctx.Err() == nil {
+				d.logger().Warn("keep query snapshot failed",
+					zap.String("keyspace", target.keyspace),
+					zap.Int64("task-id", target.taskID),
+					zap.Uint64("read-ts", target.readTS),
+					zap.Error(err))
+			}
 		}
 	})
 }
@@ -181,18 +216,16 @@ func runBounded[T any](ctx context.Context, items []T, fn func(T)) {
 	}
 	close(ch)
 
-	var wg sync.WaitGroup
+	var wg tidbutil.WaitGroupWrapper
 	for range min(gcBarrierConcurrency, len(items)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Run(func() {
 			for item := range ch {
 				if ctx.Err() != nil {
 					return
 				}
 				fn(item)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -252,7 +285,7 @@ func (d *gcBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string,
 	return errors.Trace(err)
 }
 
-func newGCBarrierDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemon {
+func newGCBarrierDaemon(param scheduler.DaemonParam) scheduler.Daemon {
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
@@ -263,5 +296,5 @@ func newGCBarrierDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemon 
 }
 
 func init() {
-	scheduler.RegisterOwnerDaemon("import-gc-barrier", newGCBarrierDaemon)
+	scheduler.RegisterDaemon("import-gc-barrier", newGCBarrierDaemon)
 }

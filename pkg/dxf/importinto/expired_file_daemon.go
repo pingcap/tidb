@@ -30,7 +30,7 @@ import (
 var DefaultExpiredFileCleanInterval = 3 * time.Hour
 
 type expiredFileDaemon struct {
-	param scheduler.OwnerDaemonParam
+	param scheduler.DaemonParam
 }
 
 func (d *expiredFileDaemon) logger() *zap.Logger {
@@ -62,7 +62,7 @@ func (d *expiredFileDaemon) runOnce(ctx context.Context) error {
 	return err
 }
 
-func newExpiredFileDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemon {
+func newExpiredFileDaemon(param scheduler.DaemonParam) scheduler.Daemon {
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
@@ -70,5 +70,5 @@ func newExpiredFileDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemo
 }
 
 func init() {
-	scheduler.RegisterOwnerDaemon("expired-file-cleaner", newExpiredFileDaemon)
+	scheduler.RegisterDaemon("expired-file-cleaner", newExpiredFileDaemon)
 }
