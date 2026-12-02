@@ -3052,9 +3052,9 @@ func (cli *TestServerClient) getNewDB(t *testing.T, overrider configOverrider) *
 }
 
 func MustExec(ctx context.Context, t *testing.T, conn *sql.Conn, sql string) {
-	rows, err := conn.QueryContext(ctx, sql)
+	t.Helper()
+	_, err := conn.ExecContext(ctx, sql)
 	require.NoError(t, err)
-	require.NoError(t, rows.Close())
 }
 
 func MustQuery(ctx context.Context, t *testing.T, cli *TestServerClient, conn *sql.Conn, sql string) {
