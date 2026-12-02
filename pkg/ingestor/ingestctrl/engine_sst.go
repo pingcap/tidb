@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -224,7 +225,10 @@ type sstIngester interface {
 }
 
 type dbSSTIngester struct {
-	e *Engine
+	// Borrow the live DB slot because resetEngine replaces its database.
+	db              *atomic.Pointer[pebble.DB]
+	logger          log.Logger
+	pendingFileSize *atomic.Int64
 }
 
 func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
@@ -310,7 +314,7 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 	lastKey := make([]byte, 0)
 	for {
 		if bytes.Equal(lastKey, key) {
-			i.e.logger.Warn("duplicated key found, skipped", zap.Binary("key", lastKey))
+			i.logger.Warn("duplicated key found, skipped", zap.Binary("key", lastKey))
 			newMeta.totalCount--
 			newMeta.totalSize -= int64(len(key) + len(val))
 
@@ -343,7 +347,7 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 	newMeta.fileSize = int64(meta.Size)
 
 	dur := time.Since(start)
-	i.e.logger.Info("compact sst", zap.Int("fileCount", len(metas)), zap.Int64("size", newMeta.totalSize),
+	i.logger.Info("compact sst", zap.Int("fileCount", len(metas)), zap.Int64("size", newMeta.totalSize),
 		zap.Int64("count", newMeta.totalCount), zap.Duration("cost", dur), zap.String("file", name))
 
 	// async clean raw SSTs.
@@ -352,11 +356,11 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 		for _, m := range metas {
 			totalSize += m.fileSize
 			if err := os.Remove(m.path); err != nil {
-				i.e.logger.Warn("async cleanup sst file failed", zap.Error(err))
+				i.logger.Warn("async cleanup sst file failed", zap.Error(err))
 			}
 		}
 		// decrease the pending size after clean up
-		i.e.pendingFileSize.Sub(totalSize)
+		i.pendingFileSize.Sub(totalSize)
 	}()
 
 	return newMeta, err
@@ -370,7 +374,7 @@ func (i dbSSTIngester) ingest(metas []*sstMeta) error {
 	for _, m := range metas {
 		paths = append(paths, m.path)
 	}
-	db := i.e.getDB()
+	db := i.db.Load()
 	if db == nil {
 		return errorEngineClosed
 	}

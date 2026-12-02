@@ -16,29 +16,20 @@ package ingestctrl
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	sst "github.com/pingcap/kvproto/pkg/import_sstpb"
-	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/br/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
-	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
-	"github.com/pingcap/tidb/pkg/metrics"
-	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
-	rcmgrutil "github.com/pingcap/tidb/pkg/resourcemanager/util"
 	"github.com/pingcap/tidb/pkg/tablecodec"
-	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/codec"
-	"github.com/pingcap/tidb/pkg/util/engine"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
@@ -51,116 +42,6 @@ var (
 	// It is exported for testing.
 	ForcePartitionRegionThreshold = 100
 )
-
-// forceTableSplitRange turns on force_partition_range for importing.
-// See https://github.com/tikv/tikv/pull/18866 for detail.
-// It returns a resetter to turn off.
-func (local *Ingestor) forceTableSplitRange(ctx context.Context,
-	startKey, endKey kv.Key, stores []*metapb.Store) (resetter func()) {
-	subctx, cancel := context.WithCancel(ctx)
-	var wg util.WaitGroupWrapper
-	clients := make([]sst.ImportSSTClient, 0, len(stores))
-	storeAddrs := make([]string, 0, len(stores))
-	const ttlSecond = uint64(3600) // default 1 hour
-	addReq := &sst.AddPartitionRangeRequest{
-		Range: &sst.Range{
-			Start: startKey,
-			End:   endKey,
-		},
-		TtlSeconds: ttlSecond,
-	}
-	removeReq := &sst.RemovePartitionRangeRequest{
-		Range: &sst.Range{
-			Start: startKey,
-			End:   endKey,
-		},
-	}
-
-	for _, store := range stores {
-		if store.StatusAddress == "" || engine.IsTiFlash(store) {
-			continue
-		}
-		importCli, err := local.importClientFactory.create(subctx, store.Id)
-		if err != nil {
-			tidblogutil.Logger(subctx).Warn("create import client failed", zap.Error(err), zap.String("store", store.StatusAddress))
-			continue
-		}
-		clients = append(clients, importCli)
-		storeAddrs = append(storeAddrs, store.StatusAddress)
-	}
-
-	callOnStores := func(ctx context.Context, message string, call func(context.Context, sst.ImportSSTClient) error) {
-		var (
-			firstErr      error
-			mu            sync.Mutex
-			successStores = make([]string, 0, len(clients))
-			failedStores  = make([]string, 0, len(clients))
-		)
-		concurrency := int(local.WorkerConcurrency.Load())
-		if concurrency <= 0 {
-			concurrency = 1
-		}
-		eg, _ := util.NewErrorGroupWithRecoverWithCtx(ctx)
-		eg.SetLimit(concurrency)
-		for i, c := range clients {
-			client, addr := c, storeAddrs[i]
-			eg.Go(func() error {
-				err := call(ctx, client)
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					successStores = append(successStores, addr)
-				} else {
-					failedStores = append(failedStores, addr)
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
-				return nil
-			})
-		}
-		_ = eg.Wait()
-		tidblogutil.Logger(ctx).Info(message,
-			zap.Strings("success stores", successStores),
-			zap.Strings("failed stores", failedStores),
-			zap.Error(firstErr),
-		)
-	}
-	addTableSplitRange := func() {
-		callOnStores(subctx, "call AddForcePartitionRange", func(ctx context.Context, client sst.ImportSSTClient) error {
-			failpoint.InjectCall("AddPartitionRangeForTable")
-			_, err := client.AddForcePartitionRange(ctx, addReq)
-			return err
-		})
-	}
-
-	addTableSplitRange()
-	wg.Run(func() {
-		timeout := time.Duration(ttlSecond) * time.Second / 5 // 12min
-		ticker := time.NewTicker(timeout)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-subctx.Done():
-				return
-			case <-ticker.C:
-				addTableSplitRange()
-			}
-		}
-	})
-
-	resetter = func() {
-		cancel()
-		wg.Wait()
-
-		callOnStores(ctx, "call RemoveForcePartitionRange", func(ctx context.Context, client sst.ImportSSTClient) error {
-			failpoint.InjectCall("RemovePartitionRangeRequest")
-			_, err := client.RemoveForcePartitionRange(ctx, removeReq)
-			return err
-		})
-	}
-	return resetter
-}
 
 func getRegionSplitKeys(
 	ctx context.Context,
@@ -190,160 +71,6 @@ func getRegionSplitKeys(
 		logutil.Key("startKey", startKey), logutil.Key("endKey", endKey),
 		zap.Int("len(keys)", len(keys)), zap.Error(err))
 	return keys, err
-}
-
-// prepareAndSendJob will read the engine to get estimated key range, then split
-// and scatter regions for these range and send region jobs to jobToWorkerCh.
-func (local *Ingestor) prepareAndSendJob(
-	ctx context.Context,
-	engine engineapi.Engine,
-	regionSplitKeys [][]byte,
-	regionSplitSize, regionSplitKeyCnt int64,
-	jobToWorkerCh chan<- *regionJob,
-	jobWg *sync.WaitGroup,
-) error {
-	lfTotalSize, lfLength := engine.KVStatistics()
-	splitRangesBatch := GetMaxBatchSplitRanges()
-	maxRangesPerSec := GetMaxSplitRangePerSec()
-
-	tidblogutil.Logger(ctx).Info("import engine ranges",
-		zap.Int("len(regionSplitKeys)", len(regionSplitKeys)),
-		zap.Int("splitRangesBatch", splitRangesBatch),
-		zap.Float64("splitRangePerSec", maxRangesPerSec),
-	)
-
-	// if all the kv can fit in one region, skip split regions. TiDB will split one region for
-	// the table when table is created.
-	needSplit := len(regionSplitKeys) > 2 || lfTotalSize > regionSplitSize || lfLength > regionSplitKeyCnt
-	// split region by given ranges
-	failpoint.Inject("forceSplitRegion", func(_ failpoint.Value) {
-		needSplit = true
-	})
-	if needSplit {
-		var err error
-		logger := log.Wrap(tidblogutil.Logger(ctx)).With(zap.String("uuid", engine.ID())).Begin(zap.InfoLevel, "split and scatter ranges")
-		backOffTime := 10 * time.Second
-		maxbackoffTime := 120 * time.Second
-		for i := range maxRetryTimes {
-			failpoint.Inject("skipSplitAndScatter", func() {
-				failpoint.Break()
-			})
-
-			err = local.splitAndScatterRegionInBatches(ctx, regionSplitKeys, splitRangesBatch, maxRangesPerSec)
-			if err == nil || common.IsContextCanceledError(err) {
-				break
-			}
-
-			tidblogutil.Logger(ctx).Warn("split and scatter failed in retry", zap.String("engine ID", engine.ID()),
-				log.ShortError(err), zap.Int("retry", i))
-			select {
-			case <-time.After(backOffTime):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			backOffTime *= 2
-			if backOffTime > maxbackoffTime {
-				backOffTime = maxbackoffTime
-			}
-		}
-		logger.End(zap.ErrorLevel, err)
-		if err != nil {
-			return err
-		}
-	}
-
-	return local.generateAndSendJob(
-		ctx,
-		engine,
-		regionSplitSize,
-		regionSplitKeyCnt,
-		jobToWorkerCh,
-		jobWg,
-	)
-}
-
-// generateAndSendJob scans the region in ranges and send region jobs to jobToWorkerCh.
-func (local *Ingestor) generateAndSendJob(
-	ctx context.Context,
-	engine engineapi.Engine,
-	regionSplitSize, regionSplitKeys int64,
-	jobToWorkerCh chan<- *regionJob,
-	jobWg *sync.WaitGroup,
-) error {
-	eg, egCtx := util.NewErrorGroupWithRecoverWithCtx(ctx)
-
-	generator := regionJobGenerator{splitCli: local.splitCli, metrics: local.metrics}
-	dataAndRangeCh := make(chan engineapi.DataAndRanges)
-	conn := int(local.WorkerConcurrency.Load())
-	if _, ok := engine.(*globalsort.Engine); ok {
-		// currently external engine will generate a large IngestData, se we lower the
-		// concurrency to pass backpressure to the LoadIngestData goroutine to avoid OOM
-		conn = 1
-	}
-	for range conn {
-		eg.Go(func() error {
-			for {
-				select {
-				case <-egCtx.Done():
-					return nil
-				case p, ok := <-dataAndRangeCh:
-					if !ok {
-						return nil
-					}
-
-					failpoint.Inject("beforeGenerateJob", nil)
-					failpoint.Inject("sendDummyJob", func(_ failpoint.Value) {
-						// this is used to trigger worker failure, used together
-						// with WriteToTiKVNotEnoughDiskSpace
-						jobToWorkerCh <- &regionJob{}
-						time.Sleep(5 * time.Second)
-					})
-					jobs, err := generator.generate(egCtx, p.Data, p.SortedRanges, regionSplitSize, regionSplitKeys)
-					if err != nil {
-						if common.IsContextCanceledError(err) {
-							return nil
-						}
-						return err
-					}
-					if err := sendRegionJobs(egCtx, jobs, jobToWorkerCh, jobWg); err != nil {
-						// The surrounding import workflow reports cancellation or worker errors.
-						return nil
-					}
-				}
-			}
-		})
-	}
-
-	eg.Go(func() error {
-		err := engine.LoadIngestData(egCtx, dataAndRangeCh)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		close(dataAndRangeCh)
-		return nil
-	})
-
-	return eg.Wait()
-}
-
-// sendRegionJobs acquires all references before publishing any job, so an early
-// completion cannot release data still needed by later jobs. Ownership of each
-// sent reference passes to the receiver; cancellation releases every unsent one.
-func sendRegionJobs(ctx context.Context, jobs []*regionJob, out chan<- *regionJob, jobWg *sync.WaitGroup) error {
-	for _, job := range jobs {
-		job.ref(jobWg)
-	}
-	for i, job := range jobs {
-		select {
-		case <-ctx.Done():
-			for _, unsentJob := range jobs[i:] {
-				unsentJob.done(jobWg)
-			}
-			return ctx.Err()
-		case out <- job:
-		}
-	}
-	return nil
 }
 
 // verifyImportedStatistics compares the imported KV count with the external
@@ -427,8 +154,9 @@ func (local *Ingestor) ingestEngine(
 		if err != nil {
 			return err
 		}
-		removeTableSplitRange := local.forceTableSplitRange(ctx, startKey, endKey, stores)
-		defer removeTableSplitRange()
+		lease := startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency,
+			&sst.Range{Start: startKey, End: endKey}, stores)
+		defer lease.close(ctx)
 	}
 
 	if local.PausePDSchedulerScope == config.PausePDSchedulerScopeTable {
@@ -493,172 +221,25 @@ func (local *Ingestor) ingestEngine(
 	return err
 }
 
-// expose these variables to unit test.
-var (
-	testJobToWorkerCh = make(chan *regionJob)
-	testJobWg         *sync.WaitGroup
-)
-
-func (local *Ingestor) doImport(
-	ctx context.Context,
-	engine engineapi.Engine,
-	regionSplitKeys [][]byte,
-	regionSplitSize, regionSplitKeyCnt int64,
-) error {
-	/*
-	 ┌─────────────────┐                   ┌─────────────┐   ┌────────────┐
-	 │prepareAndSendJob├───jobToWorkerCh──→│storeBalancer├──→│ workerpool │
-	 └─────────────────┘         ↑         └─────────────┘   └─────┬──────┘
-	                             │            (optional)           ↓
-	                             │                          jobFromWorkerCh
-	                             │                                 │
-	                             │                                 ↓
-	                    ┌────────┴─────────┐                ┌──────┴────────┐
-	                    │ regionJobRetryer │←───────────────┤  dispatcher   │──→done
-	                    └──────────────────┘                └───────────────┘
-	*/
-
-	// jobWg counts job references acquired by job.ref and released by job.done.
-	// Each component must transfer its jobs to the next component or release
-	// them on cancellation, so data stays alive until its last job finishes.
-	//
-	// Normal shutdown follows this order:
-	// 1. Job generation finishes and jobWg.Wait observes that all jobs are done.
-	//    It cancels wctx to stop the worker pool.
-	// 2. The pool supervisor calls Release to join workers and close their result
-	//    channel. Only after checking both OperatorErr and workerCtx.Err does it
-	//    notify the dispatcher through markAllJobsSucceeded.
-	// 3. The dispatcher waits for that success notification before closing the
-	//    retryer. The retryer closes jobToWorkerCh, which also stops the balancer
-	//    when present. workGroup.Wait joins all pipeline components.
-	//
-	// Closing the result channel alone does not imply success: Release also closes
-	// it after worker errors. A worker error cancels wctx and is returned by the
-	// supervisor to workGroup, canceling workerCtx and all other components.
-	// Errors from other components cancel workerCtx directly, which also cancels
-	// wctx. In either case the supervisor still joins workers, while components
-	// release any jobs they have not handed off. Parent cancellation is reported
-	// by the retryer goroutine even if no component returns a business error.
-
-	var (
-		// workGroup is used to run all components in the workflow.
-		workGroup, workerCtx = util.NewErrorGroupWithRecoverWithCtx(ctx)
-		// jobToWorkerCh and jobFromWorkerCh are unbuffered so jobs will not be
-		// owned by them.
-		jobToWorkerCh   = make(chan *regionJob)
-		jobFromWorkerCh = make(chan *regionJob)
-		jobWg           sync.WaitGroup
-		balancer        *storeBalancer
-	)
-
-	// storeBalancer does not have backpressure, it should not be used with external
-	// engine to avoid OOM.
-	if _, ok := engine.(*Engine); ok {
-		balancer = newStoreBalancer(jobToWorkerCh, &jobWg)
-		workGroup.Go(func() error {
-			return balancer.run(workerCtx)
-		})
+func (local *Ingestor) newRegionJobProducer() *regionJobProducer {
+	return &regionJobProducer{
+		generator:   regionJobGenerator{splitCli: local.splitCli, metrics: local.metrics},
+		concurrency: local.GetWorkerConcurrency(),
 	}
+}
 
-	failpoint.Inject("injectVariables", func() {
-		jobToWorkerCh = testJobToWorkerCh
-		testJobWg = &jobWg
-	})
-
-	retryer := newRegionJobRetryer(workerCtx, jobToWorkerCh, &jobWg)
-	workGroup.Go(func() error {
-		retryer.run()
-		// below worker pool and job generation routine returns wctx.OperatorErr
-		// which reports only business errors. Its context is also canceled on
-		// normal exit, so reporting parent-context cancellation there would require
-		// distinguishing cancellation sources. the dispatcher doesn't always
-		// notify parent context error. to make sure the error group can return
-		// context error when parent context canceled, we return it here.
-		return ctx.Err()
-	})
-
-	// dispatcher sends done jobs to retryer or marks them done.
-	dispatcher := newDispatcher(workerCtx, jobFromWorkerCh, &jobWg, retryer)
-	workGroup.Go(func() error {
-		return dispatcher.run()
-	})
-
+func (local *Ingestor) doImport(ctx context.Context, engine engineapi.Engine,
+	regionSplitKeys [][]byte, regionSplitSize, regionSplitKeyCnt int64) error {
 	var clusterID uint64
 	if local.pdCli != nil {
 		clusterID = local.pdCli.GetClusterID(ctx)
 	}
-
-	// Workers must use wctx so OnError cancels their in-flight work before
-	// Release waits for them to exit.
-	wctx := workerpool.NewContext(workerCtx)
-	pool := getRegionJobWorkerPool(
-		wctx, &jobWg,
-		local, balancer,
-		jobToWorkerCh, jobFromWorkerCh,
-		clusterID,
-	)
-
-	if e, ok := engine.(*globalsort.Engine); ok {
-		e.SetWorkerPool(pool)
+	pipeline := regionJobPipeline{
+		producer:    local.newRegionJobProducer(),
+		workers:     local.newRegionJobWorkerFactory(clusterID),
+		concurrency: local.GetWorkerConcurrency(),
 	}
-
-	failpoint.Inject("skipStartWorker", func() {
-		failpoint.Goto("afterStartWorker")
-	})
-
-	pool.Start(wctx)
-
-	failpoint.Label("afterStartWorker")
-
-	workGroup.Go(func() error {
-		<-wctx.Done()
-		failpoint.InjectCall("beforeReleaseRegionJobWorkerPool")
-		pool.Release()
-		operatorErr := wctx.OperatorErr()
-		if operatorErr == nil && workerCtx.Err() == nil {
-			dispatcher.markAllJobsSucceeded()
-		}
-		return operatorErr
-	})
-
-	workGroup.Go(func() error {
-		err := local.prepareAndSendJob(
-			workerCtx,
-			engine,
-			regionSplitKeys,
-			regionSplitSize,
-			regionSplitKeyCnt,
-			jobToWorkerCh,
-			&jobWg,
-		)
-		if err != nil {
-			return err
-		}
-
-		jobWg.Wait()
-		if balancer != nil {
-			intest.AssertFunc(func() bool {
-				allZero := true
-				balancer.storeLoadMap.Range(func(_, value any) bool {
-					if value.(int) != 0 {
-						allZero = false
-						return false
-					}
-					return true
-				})
-				return allZero
-			})
-		}
-
-		wctx.Cancel()
-		return wctx.OperatorErr()
-	})
-
-	err := workGroup.Wait()
-	if err != nil && !common.IsContextCanceledError(err) {
-		tidblogutil.Logger(ctx).Error("do import meets error", zap.Error(err))
-	}
-	return err
+	return pipeline.run(ctx, engine, regionSplitKeys, regionSplitSize, regionSplitKeyCnt)
 }
 
 // switchModeBySplitKeys keeps the range in import mode until ctx is canceled.
@@ -733,34 +314,4 @@ func nextKey(key []byte) []byte {
 	res = append(res, key...)
 	res = append(res, 0)
 	return res
-}
-
-func getRegionJobWorkerPool(
-	workerCtx context.Context,
-	jobWg *sync.WaitGroup,
-	local *Ingestor,
-	balancer *storeBalancer,
-	jobToWorkerCh, jobFromWorkerCh chan *regionJob,
-	clusterID uint64,
-) *workerpool.WorkerPool[*regionJob, *regionJob] {
-	sourceChannel := jobToWorkerCh
-
-	if balancer != nil {
-		sourceChannel = balancer.innerJobToWorkerCh
-	}
-
-	metrics.GlobalSortIngestWorkerCnt.WithLabelValues("execute job").Set(0)
-
-	pool := workerpool.NewWorkerPool(
-		"regionJobWorkerPool",
-		rcmgrutil.DistTask,
-		local.GetWorkerConcurrency(),
-		func() workerpool.Worker[*regionJob, *regionJob] {
-			return local.newRegionJobWorker(workerCtx, clusterID, jobFromWorkerCh, jobWg, balancer)
-		},
-	)
-
-	pool.SetResultSender(jobFromWorkerCh)
-	pool.SetTaskReceiver(sourceChannel)
-	return pool
 }

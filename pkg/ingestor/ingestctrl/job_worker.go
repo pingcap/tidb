@@ -34,9 +34,22 @@ func toAtomic(v int) atomic.Int32 {
 	return *atomic.NewInt32(int32(v))
 }
 
-func (local *Ingestor) newRegionJobWorker(
+// regionJobWorkerFactory shares storage clients across workers; backends keep
+// mutable write/ingest progress on the job rather than on the worker.
+type regionJobWorkerFactory struct {
+	backend   regionJobBackend
+	generator regionJobGenerator
+}
+
+func (local *Ingestor) newRegionJobWorkerFactory(clusterID uint64) *regionJobWorkerFactory {
+	return &regionJobWorkerFactory{
+		backend:   local.newRegionJobBackend(clusterID),
+		generator: regionJobGenerator{splitCli: local.splitCli, metrics: local.metrics},
+	}
+}
+
+func (f *regionJobWorkerFactory) newWorker(
 	ctx context.Context,
-	clusterID uint64,
 	jobFromWorkerCh chan<- *regionJob,
 	jobWg *sync.WaitGroup,
 	balancer *storeBalancer,
@@ -45,8 +58,8 @@ func (local *Ingestor) newRegionJobWorker(
 		ctx:       ctx,
 		jobOutCh:  jobFromWorkerCh,
 		jobWg:     jobWg,
-		executor:  regionJobExecutor{backend: local.newRegionJobBackend(clusterID)},
-		generator: regionJobGenerator{splitCli: local.splitCli, metrics: local.metrics},
+		executor:  regionJobExecutor{backend: f.backend},
+		generator: f.generator,
 		balancer:  balancer,
 	}
 }

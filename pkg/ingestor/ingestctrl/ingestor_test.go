@@ -64,7 +64,7 @@ func TestIngestorWithoutLocalStorage(t *testing.T) {
 	require.Equal(t, 123, ingestor.GetWriteSpeedLimit())
 	require.Same(t, codecPDClient.GetCodec(), ingestor.GetTiKVCodec())
 	var jobWg sync.WaitGroup
-	worker := ingestor.newRegionJobWorker(ctx, 1, nil, &jobWg, nil)
+	worker := ingestor.newRegionJobWorkerFactory(1).newWorker(ctx, nil, &jobWg, nil)
 	require.NoError(t, worker.Close())
 	if worker, ok := worker.executor.backend.(*objStoreBackend); ok {
 		require.Same(t, ingestor.bufferPool, worker.bufPool)

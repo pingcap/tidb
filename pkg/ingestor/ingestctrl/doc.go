@@ -29,7 +29,11 @@
 //
 // Ingestor's resources and lifecycle live in ingestor.go; local.go adds the
 // Backend facade. The job pipeline and its shutdown ordering are documented
-// beside doImport in ingest_pipeline.go. region_job.go defines job state and
+// beside regionJobPipeline.run in region_job_pipeline.go. The pipeline owns
+// shared channel closure after its producers stop; job_producer.go prepares
+// regions and holds each data batch until jobs acquire references.
+// partition_range.go owns forced-partition range renewal and cleanup.
+// region_job.go defines job state and
 // reference ownership, job_scheduler.go dispatches and schedules retries, and
 // job_worker.go owns worker handoffs and rescan references. job_executor.go
 // drives write and ingest stages through standalone storage backends in
@@ -38,7 +42,9 @@
 //
 // Local storage is organized around its owners: engine_mgr.go manages engines,
 // engine.go defines an Engine's lifecycle and data access, engine_ingest.go
-// ingests queued SSTs into Pebble, and engine_writer.go buffers and submits input.
+// ingests queued SSTs into Pebble; its completion tracker publishes only the
+// contiguous completed prefix and owns flush barriers. engine_writer.go buffers
+// and submits input.
 // engine_sst.go handles SST files, while engine_properties.go encodes and reads
 // their range-size properties. duplicate.go coordinates per-table detection;
 // duplicate_stream.go reads duplicate KVs and duplicate_controller.go exposes

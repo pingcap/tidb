@@ -106,7 +106,8 @@ type Engine struct {
 	seqLock sync.Mutex
 	// seq number for incoming sst meta
 	nextSeq int32
-	// max seq of sst metas ingested into pebble
+	// Highest raw SST sequence in the contiguous prefix of ingested batches.
+	// Published only by sstCompletionTracker while holding its mutex.
 	finishedMetaSeq atomic.Int32
 
 	config    backend.LocalEngineConfig

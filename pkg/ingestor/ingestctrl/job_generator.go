@@ -32,7 +32,8 @@ import (
 const scanRegionLimit = 128
 
 // regionJobGenerator scans current regions and creates unreferenced jobs.
-// Callers acquire references before publishing the jobs.
+// Callers keep data referenced while generating and acquire job references before
+// publishing the jobs.
 type regionJobGenerator struct {
 	splitCli split.SplitClient
 	metrics  *metric.Common
@@ -73,16 +74,14 @@ func (g *regionJobGenerator) generate(
 		return nil, err
 	}
 	if pairStart == nil {
-		logFn := tidblogutil.Logger(ctx).Info
+		level := zap.InfoLevel
 		if _, ok := data.(*globalsort.MemoryIngestData); ok {
-			logFn = tidblogutil.Logger(ctx).Warn
+			level = zap.WarnLevel
 		}
-		logFn("There is no pairs in range",
-			logutil.Key("startOfAllRanges", startOfAllRanges),
-			logutil.Key("endOfAllRanges", endOfAllRanges))
-		// trigger cleanup
-		data.IncRef()
-		data.DecRef()
+		if entry := tidblogutil.Logger(ctx).Check(level, "There is no pairs in range"); entry != nil {
+			entry.Write(logutil.Key("startOfAllRanges", startOfAllRanges),
+				logutil.Key("endOfAllRanges", endOfAllRanges))
+		}
 		return nil, nil
 	}
 

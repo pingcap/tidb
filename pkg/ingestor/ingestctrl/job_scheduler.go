@@ -88,7 +88,7 @@ func (d *dispatcher) run() error {
 				return d.workerCtx.Err()
 			case <-d.allJobsSucceeded:
 			}
-			d.retryer.close()
+			d.retryer.stopAfterDrain()
 			return nil
 		}
 		switch job.stage {
@@ -236,7 +236,7 @@ func (q *regionJobRetryer) run() {
 				q.protectedQueue.mu.Unlock()
 
 				// hold the lock of toPutBack to make sending to putBackCh and
-				// resetting toPutBack atomic w.r.t. regionJobRetryer.close
+				// resetting toPutBack atomic w.r.t. regionJobRetryer.stopAfterDrain
 				select {
 				case <-q.ctx.Done():
 					q.protectedToPutBack.mu.Unlock()
@@ -257,11 +257,10 @@ func (q *regionJobRetryer) run() {
 	}
 }
 
-// close stops the retryer. It should only be used in the happy path where all
-// jobs are finished.
-func (q *regionJobRetryer) close() {
+// stopAfterDrain stops the retry loop after all jobs finish. The pipeline owns
+// putBackCh and closes it only after every producer has stopped.
+func (q *regionJobRetryer) stopAfterDrain() {
 	q.cancel()
-	close(q.putBackCh)
 	intest.AssertFunc(func() bool {
 		q.protectedToPutBack.mu.Lock()
 		defer q.protectedToPutBack.mu.Unlock()

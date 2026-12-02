@@ -414,7 +414,7 @@ func testLocalWriter(t *testing.T, needSort bool, partitialSort bool) {
 	}
 	f.TS = oracle.GoTimeToTS(time.Now())
 	f.db.Store(db)
-	f.sstIngester = dbSSTIngester{e: f}
+	f.sstIngester = dbSSTIngester{db: &f.db, logger: f.logger, pendingFileSize: &f.pendingFileSize}
 	f.wg.Add(1)
 	go f.ingestSSTLoop()
 	sorted := needSort && !partitialSort
@@ -665,7 +665,7 @@ func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
 		metas = append(metas, w.sstMeta)
 	}
 
-	i := dbSSTIngester{e: f}
+	i := dbSSTIngester{db: &f.db, logger: f.logger, pendingFileSize: &f.pendingFileSize}
 	newMeta, err := i.mergeSSTs(metas, tmpPath, 16*1024)
 	require.NoError(t, err)
 
@@ -947,7 +947,7 @@ func TestForceTableSplitRange(t *testing.T) {
 	}}
 	wantRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
 	// Zero concurrency must fall back to one and still attempt both stores.
-	reset := local.forceTableSplitRange(ctx, wantRange.Start, wantRange.End, stores)
+	lease := startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency, wantRange, stores)
 	require.Equal(t, []uint64{1, 5}, createdStores)
 	require.Len(t, addCalls, 2)
 	addContexts := make([]context.Context, 0, 2)
@@ -960,7 +960,7 @@ func TestForceTableSplitRange(t *testing.T) {
 	}
 	// Removal must reload concurrency: both calls meet at the barrier above.
 	local.WorkerConcurrency.Store(2)
-	reset()
+	lease.close(ctx)
 	require.NoError(t, ctx.Err())
 	for _, addCtx := range addContexts {
 		require.ErrorIs(t, addCtx.Err(), context.Canceled)
@@ -1523,7 +1523,7 @@ func TestCheckPeersBusy(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	retryJob := &regionJob{
 		keyRange: engineapi.Range{Start: []byte("a"), End: []byte("b")},
@@ -1649,7 +1649,7 @@ func TestNotLeaderErrorNeedUpdatePeers(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	data := mockIngestData{{[]byte("a"), []byte("a")}}
 
@@ -1748,7 +1748,7 @@ func TestPartialWriteIngestErrorWontPanic(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	partialWriteJob := &regionJob{
 		keyRange: engineapi.Range{Start: []byte("a"), End: []byte("c")},
@@ -1862,7 +1862,7 @@ func TestPartialWriteIngestBusy(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	partialWriteJob := &regionJob{
 		keyRange: engineapi.Range{Start: []byte("a"), End: []byte("c")},
@@ -2006,7 +2006,7 @@ func TestSplitRangeAgain4BigRegion(t *testing.T) {
 
 	jobCh := make(chan *regionJob, 10)
 	jobWg := sync.WaitGroup{}
-	err := local.generateAndSendJob(
+	err := local.newRegionJobProducer().generateAndSend(
 		ctx,
 		f,
 		10*units.GB,
@@ -2078,7 +2078,7 @@ func TestSplitRangeAgain4BigRegionExternalEngine(t *testing.T) {
 
 	jobCh := make(chan *regionJob, 9)
 	jobWg := sync.WaitGroup{}
-	err = local.generateAndSendJob(
+	err = local.newRegionJobProducer().generateAndSend(
 		ctx,
 		extEngine,
 		10*units.GB,
@@ -3516,7 +3516,7 @@ func TestRefAllJobsBeforeSending(t *testing.T) {
 
 	// Generate and send jobs
 	// The fix ensures all jobs are ref'd before sending to jobToWorkerCh
-	err := local.generateAndSendJob(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
+	err := local.newRegionJobProducer().generateAndSend(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
 	require.NoError(t, err)
 
 	// Wait for all jobs to be processed
@@ -3585,7 +3585,7 @@ func TestGenerateAndSendJobDoneAllRefedJobsOnCancel(t *testing.T) {
 		close(firstJobDone)
 	}()
 
-	err := local.generateAndSendJob(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
+	err := local.newRegionJobProducer().generateAndSend(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
 	require.NoError(t, err)
 	<-firstJobDone
 

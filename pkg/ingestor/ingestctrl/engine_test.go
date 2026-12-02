@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
+	"go.uber.org/atomic"
 )
 
 func makePebbleDB(t *testing.T, opt *pebble.Options) (*pebble.DB, string) {
@@ -240,7 +241,7 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 	}
 	f.TS = oracle.GoTimeToTS(time.Now())
 	f.db.Store(db)
-	f.sstIngester = dbSSTIngester{e: f}
+	f.sstIngester = dbSSTIngester{db: &f.db, logger: f.logger, pendingFileSize: &f.pendingFileSize}
 	sstPath := path.Join(tmpPath, uuid.New().String()+".sst")
 	file, err := vfs.Default.Create(sstPath)
 	require.NoError(t, err)
@@ -282,6 +283,45 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 	}), errorEngineClosed)
 	require.EqualValues(t, 10, f.Length.Load())
 	require.EqualValues(t, 40, f.TotalSize.Load())
+}
+
+func TestDBSSTIngesterUsesCurrentDB(t *testing.T) {
+	firstDB, sstDir := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, firstDB.Close()) })
+	secondDB, _ := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, secondDB.Close()) })
+
+	var db atomic.Pointer[pebble.DB]
+	var pendingFileSize atomic.Int64
+	ingester := dbSSTIngester{db: &db, logger: log.L(), pendingFileSize: &pendingFileSize}
+	writeSST := func(key string) *sstMeta {
+		sstPath := filepath.Join(sstDir, key+".sst")
+		writer, err := newSSTWriter(sstPath, 0)
+		require.NoError(t, err)
+		sw := &sstWriter{sstMeta: &sstMeta{path: sstPath}, writer: writer, logger: log.L()}
+		require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte(key), Val: []byte("value")}}))
+		meta, err := sw.close()
+		require.NoError(t, err)
+		return meta
+	}
+
+	db.Store(firstDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("first")}))
+	db.Store(secondDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("second")}))
+
+	_, closer, err := firstDB.Get([]byte("second"))
+	if closer != nil {
+		require.NoError(t, closer.Close())
+	}
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+	value, closer, err := secondDB.Get([]byte("second"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+	require.NoError(t, closer.Close())
+
+	db.Store(nil)
+	require.ErrorIs(t, ingester.ingest([]*sstMeta{writeSST("closed")}), errorEngineClosed)
 }
 
 func TestGetFirstAndLastKey(t *testing.T) {
