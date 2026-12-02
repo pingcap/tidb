@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -91,17 +92,32 @@ func setWatchOption(ctx context.Context,
 			case ast.WatchNone:
 				return errors.Errorf("watch type must be specified")
 			case ast.WatchExact:
+				stmt := stmts[0]
+				if explain, ok := stmt.(*ast.ExplainStmt); ok {
+					stmt = explain.Stmt
+				}
+				switch stmt.(type) {
+				case *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt:
+					return errors.New("EXACT query watches are not supported for INSERT, REPLACE, UPDATE, or DELETE")
+				}
 				record.WatchText = sql
 			case ast.WatchSimilar:
 				_, digest := parser.NormalizeDigest(sql)
 				record.WatchText = digest.String()
 			case ast.WatchPlan:
 				sqlExecutor := newSctx.GetSQLExecutor()
-				if _, err := sqlExecutor.ExecuteInternal(ctx, fmt.Sprintf("explain %s", stmts[0].Text())); err != nil {
+				ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)
+				rs, err := sqlExecutor.ExecuteInternal(ctx, fmt.Sprintf("explain %s", sql))
+				if err != nil {
 					return err
 				}
+				if rs != nil {
+					if err := rs.Close(); err != nil {
+						return err
+					}
+				}
 				_, digest := newSctx.GetSessionVars().StmtCtx.GetPlanDigest()
-				if digest == nil {
+				if digest == nil || digest.String() == "" {
 					return errors.Errorf("no plan digest")
 				}
 				record.WatchText = digest.String()

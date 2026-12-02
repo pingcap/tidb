@@ -1134,3 +1134,26 @@ func TestIssue62775(t *testing.T) {
 		testkit.Rows("10", "20"),
 	)
 }
+
+func TestAutocommitWriteRunawayLockCleanup(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.PessimisticTxn.PessimisticAutoCommit.Store(true)
+	})
+	store := realtikvtest.CreateMockStoreAndSetup(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table runaway_lock (id int primary key, v mediumblob, k int, key(k))")
+	defer tk.MustExec("drop table runaway_lock")
+	tk.MustExec("insert into runaway_lock values (1,'old',1)")
+	tk.MustExec("create resource group runaway_lock_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)")
+	defer tk.MustExec("drop resource group runaway_lock_rg")
+	tk.MustExec("set resource group runaway_lock_rg")
+	defer tk.MustExec("set resource group default")
+	tk.MustGetErrCode("update runaway_lock set v=repeat('x',1000000), k=2 where id=1", errno.ErrResourceGroupQueryRunawayInterrupted)
+	other := testkit.NewTestKit(t, store)
+	other.MustExec("begin pessimistic")
+	other.MustQuery("select k,v from test.runaway_lock where id=1 for update nowait").Check(testkit.Rows("1 old"))
+	other.MustQuery("select count(*) from test.runaway_lock use index(k) where k=2").Check(testkit.Rows("0"))
+	other.MustExec("rollback")
+}
