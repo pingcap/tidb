@@ -69,7 +69,7 @@ func createTable(jobCtx *jobContext, job *model.Job, r autoid.Requirement, args 
 		return tbInfo, errors.Trace(err)
 	}
 
-	if err = checkNgramBloomReplicaOnCreateTable(tbInfo); err != nil {
+	if err = checkNgramBloomIndexesOnCreateTable(tbInfo); err != nil {
 		job.State = model.JobStateCancelled
 		return tbInfo, err
 	}
@@ -599,10 +599,23 @@ func checkGeneratedColumn(ctx *metabuild.Context, schemaName pmodel.CIStr, table
 	return nil
 }
 
-func checkNgramBloomReplicaOnCreateTable(tblInfo *model.TableInfo) error {
-	for _, index := range tblInfo.Indices {
-		if index.IsNgramBloomIndex() {
-			return checkNgramBloomReplica(tblInfo)
+func checkNgramBloomIndexesOnCreateTable(tblInfo *model.TableInfo) error {
+	for i, index := range tblInfo.Indices {
+		if !index.IsNgramBloomIndex() {
+			continue
+		}
+		if len(index.Columns) != 1 || index.Columns[0] == nil {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires one text column")
+		}
+		col := index.Columns[0]
+		if col.Offset < 0 || col.Offset >= len(tblInfo.Columns) || tblInfo.Columns[col.Offset].Name.L != col.Name.L {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("invalid NGRAM_BLOOM index column")
+		}
+		if err := checkNgramBloomGramSize(tblInfo.Indices[:i], col.Offset, index.NgramGramSize); err != nil {
+			return err
+		}
+		if err := checkNgramBloomReplica(tblInfo); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -678,7 +691,7 @@ func checkTableInfoValidExtra(ec errctx.Context, store kv.Storage, dbName pmodel
 		return errors.Trace(err)
 	}
 	// Check the final replica configuration, including one inherited through CREATE TABLE LIKE.
-	if err := checkNgramBloomReplicaOnCreateTable(tbInfo); err != nil {
+	if err := checkNgramBloomIndexesOnCreateTable(tbInfo); err != nil {
 		return err
 	}
 

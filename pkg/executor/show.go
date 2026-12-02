@@ -1283,10 +1283,7 @@ func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIS
 			fmt.Fprintf(buf, "(%s)", strings.Join(cols, ","))
 		}
 		if idxInfo.IsNgramBloomIndex() {
-			fmt.Fprintf(buf, " USING %s", idxInfo.Tp)
-			if idxInfo.NgramGramSize != 0 {
-				fmt.Fprintf(buf, " GRAM_SIZE %d", idxInfo.NgramGramSize)
-			}
+			fmt.Fprintf(buf, " USING %s GRAM_SIZE %d", idxInfo.Tp, idxInfo.NgramGramSize)
 		}
 		if idxInfo.ConditionExprString != "" {
 			fmt.Fprintf(buf, " WHERE %s", idxInfo.ConditionExprString)

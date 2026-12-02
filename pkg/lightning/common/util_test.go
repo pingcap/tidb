@@ -306,6 +306,7 @@ CREATE TABLE multi_indexes (
 	info, err := dbutiltest.GetTableInfoBySQL("CREATE TABLE assets (label VARCHAR(200), INDEX n(label) COMMENT 'asset labels', INDEX b(label))", p)
 	require.NoError(t, err)
 	info.Indices[0].Tp = pmodel.IndexTypeNgramBloom
+	info.Indices[0].NgramGramSize = 3
 	keep, drop := common.GetDropIndexInfos(info)
 	require.Len(t, keep, 1)
 	require.Equal(t, "n", keep[0].Name.L)
@@ -315,7 +316,7 @@ CREATE TABLE multi_indexes (
 	cur := info.Clone()
 	cur.Indices = drop
 	single, multi := common.BuildAddIndexSQL("`test`.`assets`", cur, info)
-	require.Equal(t, "ALTER TABLE `test`.`assets` ADD KEY `n`(`label`) USING NGRAM_BLOOM COMMENT 'asset labels'", single)
+	require.Equal(t, "ALTER TABLE `test`.`assets` ADD KEY `n`(`label`) USING NGRAM_BLOOM GRAM_SIZE 3 COMMENT 'asset labels'", single)
 	require.Equal(t, []string{single}, multi)
 	info.Indices[0].NgramGramSize = 2
 	single, multi = common.BuildAddIndexSQL("`test`.`assets`", cur, info)

@@ -146,7 +146,7 @@ func TestNgramBloomGramSize(t *testing.T) {
 
 	tk.MustQuery("show create table grams").MultiCheckContain([]string{
 		"KEY `n2` (`a`) USING NGRAM_BLOOM GRAM_SIZE 2 COMMENT 'bigrams'",
-		"KEY `n_default` (`b`) USING NGRAM_BLOOM,",
+		"KEY `n_default` (`b`) USING NGRAM_BLOOM GRAM_SIZE 3,",
 		"KEY `n3` (`b`) USING NGRAM_BLOOM GRAM_SIZE 3",
 	})
 	tk.MustQuery("show index from grams where Key_name = 'n2'").CheckContain("NGRAM_BLOOM")
@@ -155,23 +155,28 @@ func TestNgramBloomGramSize(t *testing.T) {
 
 	tbl, err := dom.InfoSchema().TableByName(context.Background(), pmodel.NewCIStr("test"), pmodel.NewCIStr("grams"))
 	require.NoError(t, err)
-	for name, rawSize := range map[string]uint64{"n_default": 0, "n2": 2, "n3": 3} {
+	for name, size := range map[string]uint64{"n_default": 3, "n2": 2, "n3": 3} {
 		idx := tbl.Meta().FindIndexByName(name)
 		require.NotNil(t, idx)
 		encoded, err := json.Marshal(idx)
 		require.NoError(t, err)
 		var fields map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(encoded, &fields))
-		if rawSize == 0 {
-			require.NotContains(t, fields, "ngram_gram_size")
-			require.EqualValues(t, 3, idx.EffectiveNgramGramSize())
-		} else {
-			var wireSize uint64
-			require.NoError(t, json.Unmarshal(fields["ngram_gram_size"], &wireSize))
-			require.Equal(t, rawSize, wireSize)
-			require.Equal(t, rawSize, idx.EffectiveNgramGramSize())
-		}
+		var wireSize uint64
+		require.NoError(t, json.Unmarshal(fields["ngram_gram_size"], &wireSize))
+		require.Equal(t, size, wireSize)
+		require.Equal(t, size, idx.NgramGramSize)
 	}
+	// Metadata-based table creation also validates gram sizes, including later indexes.
+	invalid := tbl.Meta().Clone()
+	invalid.Name = pmodel.NewCIStr("invalid_grams")
+	invalid.FindIndexByName("n3").NgramGramSize = 0
+	err = dom.DDLExecutor().CreateTableWithInfo(tk.Session(), pmodel.NewCIStr("test"), invalid, nil)
+	require.ErrorContains(t, err, "GRAM_SIZE must be 2 or 3")
+	invalid.FindIndexByName("n3").NgramGramSize = 2 // The other index on column b uses 3.
+	err = dom.DDLExecutor().CreateTableWithInfo(tk.Session(), pmodel.NewCIStr("test"), invalid, nil)
+	require.ErrorContains(t, err, "same GRAM_SIZE")
+
 	tk.MustExec("alter table grams drop index n2, drop index n2_again")
 	tk.MustContainErrMsg("alter table grams add index one(a) using ngram_bloom gram_size 2, add index two(a) using ngram_bloom", "same GRAM_SIZE")
 	tk.MustQuery("show create table grams").CheckNotContain("KEY `one`")

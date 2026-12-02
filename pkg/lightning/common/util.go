@@ -595,10 +595,7 @@ loop:
 		}
 		fmt.Fprintf(&buf, "(%s)", strings.Join(colStrs, ","))
 		if desiredIdxInfo.IsNgramBloomIndex() {
-			fmt.Fprintf(&buf, " USING %s", desiredIdxInfo.Tp)
-			if desiredIdxInfo.NgramGramSize != 0 {
-				fmt.Fprintf(&buf, " GRAM_SIZE %d", desiredIdxInfo.NgramGramSize)
-			}
+			fmt.Fprintf(&buf, " USING %s GRAM_SIZE %d", desiredIdxInfo.Tp, desiredIdxInfo.NgramGramSize)
 		}
 
 		if desiredIdxInfo.Invisible {

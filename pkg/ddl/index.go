@@ -460,6 +460,20 @@ func checkNgramBloomReplica(tbl *model.TableInfo) error {
 	return nil
 }
 
+func checkNgramBloomGramSize(existingIndexes []*model.IndexInfo, columnOffset int, gramSize uint64) error {
+	if gramSize != 2 && gramSize != 3 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM GRAM_SIZE must be 2 or 3")
+	}
+	// TiFlash stores one Bloom filter per column in a DMFile pack.
+	for _, idx := range existingIndexes {
+		if idx.IsNgramBloomIndex() && len(idx.Columns) == 1 && idx.Columns[0] != nil &&
+			idx.Columns[0].Offset == columnOffset && idx.NgramGramSize != gramSize {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM indexes on the same column must use the same GRAM_SIZE")
+		}
+	}
+	return nil
+}
+
 func checkNgramBloomTable(tbl *model.TableInfo) error {
 	if tbl.TempTableType != model.TempTableNone {
 		return dbterror.ErrOptOnTemporaryTable.FastGenByArgs("NGRAM_BLOOM index")
@@ -496,27 +510,21 @@ func buildNgramBloomIndexInfo(
 	if !types.IsString(col.GetType()) || col.IsGenerated() || col.Hidden {
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires a non-generated text column")
 	}
-	idx := &model.IndexInfo{
-		Name:    name,
-		Tp:      pmodel.IndexTypeNgramBloom,
-		State:   state,
-		Comment: option.Comment,
-		Columns: []*model.IndexColumn{{Name: col.Name, Offset: col.Offset, Length: types.UnspecifiedLength}},
-	}
+	gramSize := uint64(3)
 	if option.NgramGramSize != nil {
-		idx.NgramGramSize = *option.NgramGramSize
-		if idx.NgramGramSize != 2 && idx.NgramGramSize != 3 {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM GRAM_SIZE must be 2 or 3")
-		}
+		gramSize = *option.NgramGramSize
 	}
-	// TiFlash stores one Bloom filter per column in a DMFile pack.
-	for _, existing := range tbl.Indices {
-		if existing.IsNgramBloomIndex() && existing.FindColumnByName(col.Name.L) != nil &&
-			existing.EffectiveNgramGramSize() != idx.EffectiveNgramGramSize() {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM indexes on the same column must use the same GRAM_SIZE")
-		}
+	if err := checkNgramBloomGramSize(tbl.Indices, col.Offset, gramSize); err != nil {
+		return nil, err
 	}
-	return idx, nil
+	return &model.IndexInfo{
+		Name:          name,
+		Tp:            pmodel.IndexTypeNgramBloom,
+		NgramGramSize: gramSize,
+		State:         state,
+		Comment:       option.Comment,
+		Columns:       []*model.IndexColumn{{Name: col.Name, Offset: col.Offset, Length: types.UnspecifiedLength}},
+	}, nil
 }
 
 func buildMetadataOnlyIndexInfo(
