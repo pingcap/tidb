@@ -248,9 +248,36 @@ func rewriteBitFunc(ctx expression.BuildContext, funcType string, arg expression
 // wrapCastFunction will wrap a cast if the targetTp is not equal to the arg's.
 func wrapCastFunction(ctx expression.BuildContext, arg expression.Expression, targetTp *types.FieldType) expression.Expression {
 	if arg.GetType(ctx.GetEvalCtx()).Equal(targetTp) {
+		// For DECIMAL, an equal declared type does not guarantee that the runtime
+		// MyDecimal is already normalized to the declared scale: computed values
+		// such as division or multiplication can carry extra fractional digits.
+		// FIRST_ROW/MIN/MAX round the selected value to the declared scale when
+		// they produce the final result, so keep the same rounding here to make
+		// the eliminated plan agree with the aggregate plan. ROUND is used instead
+		// of CAST because it rounds silently, matching the aggregate output that
+		// does not raise a truncation warning.
+		if targetTp.GetType() == mysql.TypeNewDecimal {
+			return roundDecimalToScale(ctx, arg, targetTp)
+		}
 		return arg
 	}
 	return expression.BuildCastFunction(ctx, arg, targetTp)
+}
+
+// roundDecimalToScale rounds a DECIMAL expression to the declared scale of tp,
+// mirroring the rounding that FIRST_ROW/MIN/MAX apply to their output. It is a
+// no-op when tp does not pin a scale, since a MyDecimal cannot hold more frac
+// digits than mysql.MaxDecimalScale anyway.
+func roundDecimalToScale(ctx expression.BuildContext, arg expression.Expression, tp *types.FieldType) expression.Expression {
+	scale := tp.GetDecimal()
+	if scale == types.UnspecifiedLength {
+		return arg
+	}
+	frac := &expression.Constant{
+		Value:   types.NewIntDatum(int64(scale)),
+		RetType: types.NewFieldType(mysql.TypeLonglong),
+	}
+	return expression.NewFunctionInternal(ctx, ast.Round, tp, arg, frac)
 }
 
 // Optimize implements the base.LogicalOptRule.<0th> interface.
