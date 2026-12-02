@@ -326,6 +326,7 @@ mod prefix_show_nop_odku_source;
 mod processlist_self_source;
 mod quote_ord_source;
 mod range_intersection_source;
+mod ranger_points_source;
 mod regexp_family_source;
 mod rename_check_dependent_column_source;
 mod rename_column_partitioned_show_source;

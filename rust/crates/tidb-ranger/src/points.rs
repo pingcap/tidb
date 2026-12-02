@@ -1035,14 +1035,16 @@ impl<'a> Builder<'a> {
                         // "Can't use ConvertTo directly": a numerical string
                         // must not become an enum ORDINAL in a select.
                         let text = match &dt {
-                            Datum::String(s) => String::from_utf8_lossy(s.bytes()).into_owned(),
-                            Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                            Datum::BinaryLiteral(b) => {
-                                String::from_utf8_lossy(&b.clone().into_bytes()).into_owned()
-                            }
+                            Datum::String(s) => s.bytes().to_vec(),
+                            Datum::Bytes(b) => b.to_vec(),
+                            Datum::BinaryLiteral(b) => b.as_bytes().to_vec(),
                             _ => unreachable!("the arm matched string kinds"),
                         };
-                        parse_enum_from_elements(&ft, &text)
+                        ft.with_elems_visible(|elems| {
+                            tidb_datatype::parse_enum_name(elems, text.as_slice(), ft.collation())
+                        })
+                        .ok()
+                        .map(|member| Datum::Enum(member, ft.collation()))
                     }
                     _ => convert(&dt),
                 };
@@ -1547,26 +1549,6 @@ fn handle_enum_from_bin_op(ft: &FieldType, val: &Datum, op: &str) -> Vec<Point> 
             }
         }
         res
-    })
-}
-
-/// Go `types.ParseEnumName` over the field type's members: exact name
-/// match under the column's collation, never ordinal parsing.
-fn parse_enum_from_elements(ft: &FieldType, text: &str) -> Option<Datum> {
-    ft.with_elems_visible(|elems| {
-        for (i, name) in elems.iter().enumerate() {
-            let equal = match ft.collation() {
-                Collation::Binary => name.as_bytes() == text.as_bytes(),
-                _ => name.as_bytes().eq_ignore_ascii_case(text.as_bytes()),
-            };
-            if equal {
-                return Some(Datum::Enum(
-                    tidb_datatype::MysqlEnum::new(name.clone(), (i + 1) as u64),
-                    ft.collation(),
-                ));
-            }
-        }
-        None
     })
 }
 
