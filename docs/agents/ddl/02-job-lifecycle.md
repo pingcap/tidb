@@ -69,10 +69,10 @@ rollback, preserving the sub-job states that record those decisions. For a retry
 after full transaction rollback or `sess.Reset()` statement rollback, the worker
 also restores the multi-schema sub-jobs and keeps the previous raw arguments.
 Error accounting and durable `ReorgMeta` choices survive restoration.
-When a multi-schema rollback step panics, the worker discards its writes and
-retries the sub-job from its persisted state. If the parent's error count would
-exceed the DDL error limit, the worker cancels that sub-job and continues with
-the remaining rollback work.
+When a multi-schema rollback or non-revertible step panics, the worker discards
+its partial writes and keeps retrying from the persisted state even past the DDL
+error limit, so pending rollback cleanup and irreversible roll-forward work are
+never abandoned with residual non-public metadata.
 
 `ALTER SCHEMA ... READ ONLY` retains its schema state after a failed step.
 The rollback handler uses `StatePendingReadOnly` to distinguish a job that

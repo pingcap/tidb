@@ -109,7 +109,7 @@ func captureStepSavepoint(se *sess.Session, txn kv.Transaction, jobW *model.JobW
 		startTS = txn.StartTS()
 		// MemDB.Update can overwrite pre-savepoint same-length keys in place;
 		// only use in-place MemDB rollback when the transaction buffer starts empty.
-		if !txn.IsPipelined() && txn.Len() == 0 {
+		if txn.Len() == 0 {
 			memCP = txn.GetMemDBCheckpoint()
 		}
 	}
@@ -129,14 +129,10 @@ func (sp *stepSavepoint) canRollbackInSameTxn() (kv.Transaction, bool) {
 		return nil, false
 	}
 	curTxn, err := sp.se.Session().Txn(false)
-	if err != nil || curTxn == nil || !curTxn.Valid() || curTxn.IsPipelined() {
+	if err != nil || curTxn == nil || !curTxn.Valid() {
 		return nil, false
 	}
-	curTxnCtx := sp.se.GetSessionVars().TxnCtx
-	if curTxnCtx != sp.origTxnCtx || curTxnCtx.IsPessimistic {
-		return nil, false
-	}
-	if curTxn.StartTS() != sp.origTxnStartTS {
+	if sp.se.GetSessionVars().TxnCtx != sp.origTxnCtx || curTxn.StartTS() != sp.origTxnStartTS {
 		return nil, false
 	}
 	return curTxn, true

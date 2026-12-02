@@ -953,13 +953,13 @@ func (w *worker) commitActiveJobStep(
 	}
 	jobCtx.addUnSynced(job.ID)
 
-	// If error is non-retryable, we can ignore the sleep unless the job is in a
-	// non-rollbackable state and must keep retrying to roll forward.
+	// If error is non-retryable, we can ignore the sleep unless the job is
+	// rolling back or in a non-rollbackable state and must keep retrying.
 	retryableErr := runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount)
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	if retryableErr || (runJobErr != nil && job.State == model.JobStateRunning && !job.IsRollbackable()) {
+	if retryableErr || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
 		jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
 			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr))
 		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
@@ -1120,8 +1120,6 @@ func (w *worker) runOneJobStep(
 			res.panicked = true
 			if !jobCtx.inInnerRunOneJobStep {
 				w.countForPanic(jobCtx, job)
-			} else if err1 := w.loadGlobalVars(vardef.TiDBDDLErrorCountLimit); err1 != nil {
-				jobCtx.logger.Warn("load DDL global variable failed", zap.Error(err1))
 			}
 		}, false)
 

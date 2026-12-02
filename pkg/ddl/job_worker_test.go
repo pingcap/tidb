@@ -947,18 +947,26 @@ func TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes(t *testing.T) {
 		Check(testkit.Rows("id 1"))
 }
 
-func TestMultiSchemaPanicErrorLimitTerminates(t *testing.T) {
+func TestMultiSchemaPanicRecoveryAndCancellation(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("USE test")
 
-	t.Run("cancelling rollback sub-job deterministic panic terminates at error count limit", func(t *testing.T) {
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
+	t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
+
+	t.Run("cancelling rollback sub-job panics past error count limit still completes cleanup", func(t *testing.T) {
 		tk.MustExec("CREATE TABLE t2 (id INT, c1 INT)")
 		tk.MustExec("INSERT INTO t2 VALUES (1, 1), (2, 1)")
 		withDDLErrorCountLimit(t, tk, 2)
 
-		armOnRunStep, cancellingPanics := armDDLStepPanic(t, "injected deterministic cancelling panic")
-		var jobID atomic.Int64
+		armOnRunStep, cancellingPanics := armDDLStepPanic(t, "injected cancelling panic past limit")
+		var (
+			jobID        atomic.Int64
+			armedPanics  atomic.Int64
+			sawOverLimit atomic.Bool
+		)
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 			if job.Type != model.ActionMultiSchemaChange {
 				return
@@ -966,14 +974,37 @@ func TestMultiSchemaPanicErrorLimitTerminates(t *testing.T) {
 			jobID.Store(job.ID)
 			if job.IsRollingback() && job.MultiSchemaInfo != nil && len(job.MultiSchemaInfo.SubJobs) == 2 {
 				if job.MultiSchemaInfo.SubJobs[1].IsFinished() && job.MultiSchemaInfo.SubJobs[0].State == model.JobStateCancelling {
-					armOnRunStep.Store(true)
+					if job.ErrorCount > 2 {
+						sawOverLimit.Store(true)
+					}
+					if armedPanics.Add(1) <= 3 {
+						armOnRunStep.Store(true)
+					}
 				}
 			}
 		})
 
 		err := tk.ExecToErr("ALTER TABLE t2 ADD COLUMN c2 INT, ADD UNIQUE INDEX idx(c1)")
 		require.Error(t, err)
-		require.Equal(t, int64(2), cancellingPanics.Load())
+		require.Equal(t, int64(3), cancellingPanics.Load())
+		require.True(t, sawOverLimit.Load(), "pending Cancelling sub-job must stay retryable past error count limit")
+
+		is := domain.GetDomain(tk.Session()).InfoSchema()
+		dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		tbl, tblErr := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t2"))
+		require.NoError(t, tblErr)
+		require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+			durableTbl, getErr := meta.NewMutator(txn).GetTable(dbInfo.ID, tbl.Meta().ID)
+			require.NoError(t, getErr)
+			require.NotNil(t, durableTbl)
+			for _, col := range durableTbl.Columns {
+				require.NotEqual(t, "c2", col.Name.L, "unexpected column %s in state %s", col.Name.O, col.State)
+			}
+			require.Len(t, durableTbl.Columns, 2)
+			require.Empty(t, durableTbl.Indices)
+			return nil
+		}))
 
 		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
 		require.NoError(t, histErr)
@@ -981,72 +1012,63 @@ func TestMultiSchemaPanicErrorLimitTerminates(t *testing.T) {
 		require.Equal(t, model.JobStateRollbackDone, historyJob.State)
 		require.NotNil(t, historyJob.Error)
 		require.Greater(t, historyJob.ErrorCount, int64(2))
-		require.Equal(t, model.JobStateCancelled, historyJob.MultiSchemaInfo.SubJobs[0].State)
-		tk.MustExec("ALTER TABLE t2 ADD COLUMN c3 INT")
+		require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[0].State)
+		require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[1].State)
+		tk.MustExec("ADMIN CHECK TABLE t2")
 	})
 
-	t.Run("non-revertible sub-job transient panic recovers and finishes", func(t *testing.T) {
-		tk.MustExec("CREATE TABLE t3 (id INT, c1 INT)")
+	t.Run("non-revertible sub-job panics past error count limit still rolls forward", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t4 (id INT PRIMARY KEY, c1 INT, INDEX idx_c1(c1))")
+		tk.MustExec("INSERT INTO t4 VALUES (1, 10), (2, 20)")
 		withDDLErrorCountLimit(t, tk, 2)
 
-		armOnRunStep, _ := armDDLStepPanic(t, "injected transient non-revertible panic")
+		armOnRunStep, panicHits := armDDLStepPanic(t, "injected non-revertible panic past limit")
 		var (
 			jobID        atomic.Int64
-			injectedOnce atomic.Bool
+			armedPanics  atomic.Int64
+			sawOverLimit atomic.Bool
 		)
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 			if job.Type != model.ActionMultiSchemaChange {
 				return
 			}
 			jobID.Store(job.ID)
-			if job.MultiSchemaInfo != nil && !job.MultiSchemaInfo.Revertible && !injectedOnce.Swap(true) {
-				armOnRunStep.Store(true)
+			if job.MultiSchemaInfo != nil && !job.MultiSchemaInfo.Revertible {
+				if job.ErrorCount > 2 {
+					sawOverLimit.Store(true)
+				}
+				if armedPanics.Add(1) <= 3 {
+					armOnRunStep.Store(true)
+				}
 			}
 		})
 
-		tk.MustExec("ALTER TABLE t3 DROP COLUMN c1, COMMENT = 'done'")
-		require.True(t, injectedOnce.Load())
+		tk.MustExec("ALTER TABLE t4 DROP COLUMN c1, COMMENT = 'done'")
+		require.Equal(t, int64(3), panicHits.Load())
+		require.True(t, sawOverLimit.Load(), "non-revertible job must stay retryable past error count limit")
+
+		is := domain.GetDomain(tk.Session()).InfoSchema()
+		dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		tbl, tblErr := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t4"))
+		require.NoError(t, tblErr)
+		require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+			durableTbl, getErr := meta.NewMutator(txn).GetTable(dbInfo.ID, tbl.Meta().ID)
+			require.NoError(t, getErr)
+			require.NotNil(t, durableTbl)
+			require.Len(t, durableTbl.Columns, 1)
+			require.Equal(t, "id", durableTbl.Columns[0].Name.L)
+			require.Empty(t, durableTbl.Indices)
+			require.Equal(t, "done", durableTbl.Comment)
+			return nil
+		}))
 
 		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
 		require.NoError(t, histErr)
 		require.NotNil(t, historyJob)
 		require.Equal(t, model.JobStateSynced, historyJob.State)
-		require.Equal(t, int64(1), historyJob.ErrorCount)
-
-		tbl, tblErr := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
-			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t3"))
-		require.NoError(t, tblErr)
-		require.Len(t, tbl.Meta().Columns, 1)
-		require.Equal(t, "done", tbl.Meta().Comment)
-	})
-
-	t.Run("non-revertible sub-job deterministic panic terminates at error count limit", func(t *testing.T) {
-		tk.MustExec("CREATE TABLE t4 (id INT, c1 INT)")
-		withDDLErrorCountLimit(t, tk, 2)
-
-		armOnRunStep, panicHits := armDDLStepPanic(t, "injected deterministic non-revertible panic")
-		var jobID atomic.Int64
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionMultiSchemaChange {
-				return
-			}
-			jobID.Store(job.ID)
-			if job.MultiSchemaInfo != nil && !job.MultiSchemaInfo.Revertible {
-				armOnRunStep.Store(true)
-			}
-		})
-
-		err := tk.ExecToErr("ALTER TABLE t4 DROP COLUMN c1, COMMENT = 'fail'")
-		require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 2, cancelled")
-		require.Equal(t, int64(3), panicHits.Load())
-
-		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
-		require.NoError(t, histErr)
-		require.NotNil(t, historyJob)
-		require.Equal(t, model.JobStateCancelled, historyJob.State)
 		require.Equal(t, int64(3), historyJob.ErrorCount)
-		require.NotNil(t, historyJob.Error)
-		tk.MustExec("ALTER TABLE t4 ADD COLUMN c3 INT")
+		tk.MustExec("ADMIN CHECK TABLE t4")
 	})
 
 	t.Run("cancelled engine attribute job retains RawArgs in history", func(t *testing.T) {

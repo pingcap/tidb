@@ -16,7 +16,6 @@ package ddl
 
 import (
 	"context"
-	"fmt"
 	"maps"
 
 	"github.com/pingcap/errors"
@@ -50,7 +49,7 @@ func updateParentJobFromProxy(parentJob, proxyJob *model.Job) {
 	}
 }
 
-func resolvePanickedSubJobErr(runErr error, fallbackErrs ...*terror.Error) error {
+func resolvePanickedSubJobErr(runErr, defaultErr error, fallbackErrs ...*terror.Error) error {
 	if runErr != nil {
 		return runErr
 	}
@@ -59,13 +58,7 @@ func resolvePanickedSubJobErr(runErr error, fallbackErrs ...*terror.Error) error
 			return fallbackErr
 		}
 	}
-	return dbterror.ErrCancelledDDLJob
-}
-
-func panicErrorLimitExceeded(nextErrorCount int64) (int64, bool) {
-	// runOneJobStep's panic recovery refreshes TiDBDDLErrorCountLimit via loadGlobalVars.
-	errorCountLimit := vardef.GetDDLErrorCountLimit()
-	return errorCountLimit, nextErrorCount > errorCountLimit
+	return defaultErr
 }
 
 func preserveRetryableSubJobProgress(
@@ -99,25 +92,6 @@ func preserveRetryableSubJobProgress(
 	}
 }
 
-func handleMultiSchemaRollbackPanic(
-	jobCtx *jobContext,
-	job *model.Job,
-	subIdx int,
-	proxyJob *model.Job,
-	runErr error,
-) error {
-	err := resolvePanickedSubJobErr(runErr, proxyJob.Error, job.Error)
-	_, exceeded := panicErrorLimitExceeded(job.ErrorCount + 1)
-	jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
-		// Retry from the restored state while the parent has error budget.
-		// Skipping a rollback step can leave a non-public index or column.
-		if exceeded && restored.MultiSchemaInfo != nil && subIdx < len(restored.MultiSchemaInfo.SubJobs) {
-			restored.MultiSchemaInfo.SubJobs[subIdx].State = model.JobStateCancelled
-		}
-	})
-	return err
-}
-
 func discardRevertibleSubJobFailure(
 	jobCtx *jobContext,
 	job *model.Job,
@@ -129,7 +103,7 @@ func discardRevertibleSubJobFailure(
 ) (int64, error) {
 	err := res.err
 	if res.panicked {
-		err = resolvePanickedSubJobErr(err, proxyJob.Error)
+		err = resolvePanickedSubJobErr(err, dbterror.ErrCancelledDDLJob, proxyJob.Error)
 		// A panic in a revertible sub-job transitions the parent to rollback.
 		sub.State = model.JobStateCancelling
 	} else if err == nil {
@@ -150,18 +124,6 @@ func discardRevertibleSubJobFailure(
 		}
 	})
 	return 0, err
-}
-
-func handleMultiSchemaNonRevertiblePanic(jobCtx *jobContext, job, proxyJob *model.Job, runErr error) error {
-	err := resolvePanickedSubJobErr(runErr, proxyJob.Error)
-	if errorCountLimit, exceeded := panicErrorLimitExceeded(job.ErrorCount + 1); exceeded {
-		msg := fmt.Sprintf("panic in handling DDL logic and error count beyond the limitation %d, cancelled", errorCountLimit)
-		jobCtx.logger.Warn(msg)
-		err = errors.New(msg)
-		job.State = model.JobStateCancelled
-	}
-	jobCtx.stepOutcome = discardStepOutcome(err, nil)
-	return err
 }
 
 func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
@@ -191,7 +153,11 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				err = res.err
 				updateParentJobFromProxy(job, &proxyJob)
 				if res.panicked {
-					return 0, handleMultiSchemaRollbackPanic(jobCtx, job, i, &proxyJob, err)
+					// Keep pending rollback/cancelling work intact even past the error limit
+					// so durable non-public schema changes are never abandoned.
+					err = resolvePanickedSubJobErr(err, dbterror.ErrCancelledDDLJob, proxyJob.Error, job.Error)
+					jobCtx.stepOutcome = discardStepOutcome(err, nil)
+					return 0, err
 				}
 				err = handleRollbackException(err, proxyJob.Error)
 				if err != nil {
@@ -357,7 +323,11 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		sub.FromProxyJob(&proxyJob, ver)
 		job.ResumeReason = proxyJob.ResumeReason
 		if res.panicked {
-			return 0, handleMultiSchemaNonRevertiblePanic(jobCtx, job, &proxyJob, err)
+			// Keep irreversible roll-forward work intact even past the error limit
+			// so already-committed non-public metadata is never left behind.
+			err = resolvePanickedSubJobErr(err, errors.New("panic in handling DDL logic"), proxyJob.Error)
+			jobCtx.stepOutcome = discardStepOutcome(err, nil)
+			return 0, err
 		}
 		if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
 			jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
