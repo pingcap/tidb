@@ -136,7 +136,6 @@ func TestGCBarrierDaemonSetsBarrier(t *testing.T) {
 				TaskManager: taskMgr,
 				Logger:      zap.NewNop(),
 			},
-			ksIDs: make(map[string]uint32),
 		}
 		d.runOnce(ctx)
 	}
@@ -288,7 +287,6 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 
 		d := &gcBarrierDaemon{
 			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-			ksIDs: make(map[string]uint32),
 		}
 		d.runOnce(context.Background())
 
@@ -322,7 +320,6 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 
 		d := &gcBarrierDaemon{
 			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-			ksIDs: make(map[string]uint32),
 		}
 		d.runOnce(context.Background())
 
@@ -370,7 +367,6 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		})
 		d := &gcBarrierDaemon{
 			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-			ksIDs: make(map[string]uint32),
 		}
 		start := time.Now()
 		d.runOnce(context.Background())
@@ -443,7 +439,6 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		t.Cleanup(func() { gcBarrierTTL = origTTL })
 		d := &gcBarrierDaemon{
 			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-			ksIDs: make(map[string]uint32),
 		}
 		d.runOnce(context.Background())
 		// Second round verifies keyspace ID cache hits (no extra LoadKeyspace calls).
