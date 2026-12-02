@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/label"
@@ -49,7 +50,7 @@ const (
 	// maxDropSchemaEventSize is the size in bytes of the encoded tables and partitions above
 	// which a drop schema event is split, to keep the events small since each one is stored
 	// as a single row. An event with a single table can still be larger.
-	maxDropSchemaEventSize = 2 * 1024 * 1024
+	maxDropSchemaEventSize = 2 * units.MiB
 )
 
 type dropSchemaTTLTableInfo struct {

@@ -25,6 +25,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/keyspace"
@@ -400,7 +401,11 @@ PARTITION BY RANGE (c) (
 	tk.MustExec(`alter table t1 attributes="merge_option=allow";`)
 	tk.MustExec(`alter table t1 partition p0 attributes="merge_option=deny";`)
 	tk.MustExec(`alter table t3 attributes="merge_option=deny";`)
-	expectedRuleIDs := []string{"schema/drop_db/t1", "schema/drop_db/t1/p0", "schema/drop_db/t3"}
+	// The IDs of the rules in PD depend on the keyspace of the store.
+	ruleID := func(tbl, partition string) string {
+		return label.NewRuleID(store.GetCodec(), "drop_db", tbl, partition)
+	}
+	expectedRuleIDs := []string{ruleID("t1", ""), ruleID("t1", "p0"), ruleID("t3", "")}
 	// The existing rules are looked up in batches of 10000 tables and partitions, so use
 	// enough partitions for two batches, with rules at the start, on both sides of the
 	// batch boundary and at the end.
@@ -420,11 +425,11 @@ PARTITION BY RANGE (c) (
 	}
 	// A rule of a partitioned table covers all its partitions.
 	tk.MustExec(`alter table big1 attributes="merge_option=allow";`)
-	expectedRuleIDs = append(expectedRuleIDs, "schema/drop_db/big1")
+	expectedRuleIDs = append(expectedRuleIDs, ruleID("big1", ""))
 	for _, partition := range []string{"big1/p0", "big2/p1798", "big2/p1799", "big2/p8191"} {
 		tbl, partitionName, _ := strings.Cut(partition, "/")
 		tk.MustExec(fmt.Sprintf(`alter table %s partition %s attributes="merge_option=deny";`, tbl, partitionName))
-		expectedRuleIDs = append(expectedRuleIDs, "schema/drop_db/"+partition)
+		expectedRuleIDs = append(expectedRuleIDs, ruleID(tbl, partitionName))
 	}
 	// A rule of another schema must be kept.
 	tk.MustExec("create table test.t1 (c int)")
