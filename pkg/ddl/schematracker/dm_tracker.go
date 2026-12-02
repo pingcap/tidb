@@ -1179,6 +1179,17 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 					_ = d.PutTable(ident.Schema, tblInfo)
 
 					handledCharsetOrCollate = true
+				case ast.TableOptionAffinity:
+					affinity, affinityErr := model.NewTableAffinityInfoWithLevel(opt.StrValue)
+					if affinityErr != nil {
+						return dbterror.ErrInvalidTableAffinity.GenWithStackByArgs("'" + opt.StrValue + "'")
+					}
+					tblInfo, err = d.TableClonedByName(ident.Schema, ident.Name)
+					if err != nil {
+						return errors.Trace(err)
+					}
+					tblInfo.Affinity = affinity
+					err = d.PutTable(ident.Schema, tblInfo)
 				case ast.TableOptionPlacementPolicy:
 				case ast.TableOptionEngine:
 				case ast.TableOptionEngineAttribute, ast.TableOptionStorageClass:
@@ -1226,6 +1237,8 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 			ast.AlterTableDropStatistics,
 			ast.AlterTableAttributes,
 			ast.AlterTablePartitionAttributes,
+			ast.AlterTableAffinityPolicy,
+			ast.AlterTablePartitionAffinityPolicy,
 			ast.AlterTableCache,
 			ast.AlterTableNoCache:
 		default:

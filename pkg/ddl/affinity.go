@@ -15,7 +15,10 @@
 package ddl
 
 import (
+	"context"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/label"
@@ -23,11 +26,15 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
+
+const affinityCleanupTimeout = 10 * time.Second
 
 // GetTableAffinityGroupID returns the affinity group ID for a table, including
 // the keyspace ID when the table uses a NextGen keyspace codec.
@@ -110,17 +117,35 @@ func collectAffinityGroupIDs(groups map[string][]pdhttp.AffinityGroupKeyRange) [
 }
 
 // createTableAffinityGroupsInPD creates affinity groups for a table in PD.
-// This is a critical operation. If it fails, the DDL should fail.
-// Used by: CREATE TABLE, ALTER TABLE AFFINITY = 'xxx', TRUNCATE TABLE, TRUNCATE PARTITION.
-func createTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo) error {
+// With no partition definitions, it uses all partitions of the table.
+// Callers that intend to create groups for only selected partitions must skip
+// this call if their selection is empty. Callers must handle creation errors
+// according to whether the DDL can still be rolled back.
+// Used by: CREATE TABLE, ALTER TABLE AFFINITY = 'xxx'.
+func createTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs ...model.PartitionDefinition) error {
+	return createReplacementAffinityGroupsInPD(jobCtx, tblInfo, nil, partitionDefs...)
+}
+
+// createReplacementAffinityGroupsInPD creates the affinity groups of a table in
+// PD as createTableAffinityGroupsInPD does. A new group takes the balance policy
+// of the group that inheritPolicyFrom maps its ID to, so that the groups that
+// TRUNCATE creates keep the policies of the groups they replace.
+// Used by: TRUNCATE TABLE, TRUNCATE PARTITION.
+func createReplacementAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo, inheritPolicyFrom map[string]string, partitionDefs ...model.PartitionDefinition) error {
 	if tblInfo == nil || tblInfo.Affinity == nil {
 		return nil
 	}
 
 	ctx := jobCtx.stepCtx
+	if ctx == nil {
+		ctx = jobCtx.ctx
+	}
 	codec := jobCtx.store.GetCodec()
 
-	groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)
+	if len(partitionDefs) == 0 {
+		partitionDefs = nil
+	}
+	groups, err := buildAffinityGroupDefinitions(codec, tblInfo, partitionDefs)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -131,37 +156,147 @@ func createTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo)
 
 	logutil.DDLLogger().Info("creating affinity groups in PD",
 		zap.Int64("tableID", tblInfo.ID),
-		zap.Strings("groupIDs", collectAffinityGroupIDs(groups)))
-	if err := affinity.CreateGroupsIfNotExists(ctx, groups); err != nil {
+		zap.Strings("groupIDs", collectAffinityGroupIDs(groups)),
+		zap.Int("inheritPolicyCount", len(inheritPolicyFrom)))
+	if err := affinity.CreateReplacementGroupsIfNotExists(ctx, groups, inheritPolicyFrom); err != nil {
 		return errors.Trace(err)
 	}
 
 	return nil
 }
 
-// deleteTableAffinityGroupsInPD deletes affinity groups for a table in PD.
-// This is a best-effort cleanup operation. Failures are logged but the operation continues.
-// Used by: DROP TABLE, ALTER TABLE AFFINITY = ”, TRUNCATE TABLE, TRUNCATE PARTITION.
-// TODO: add gc for unused affinity groups, which is similar to the placement rules.
-func deleteTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
-	if tblInfo == nil || tblInfo.Affinity == nil {
+// affinityPolicySourcesOfTruncateTable maps the affinity groups that TRUNCATE
+// TABLE creates for newTblInfo to the groups of oldTblInfo they replace. The
+// partitions keep their order and get new IDs.
+func affinityPolicySourcesOfTruncateTable(codec tikv.Codec, oldTblInfo, newTblInfo *model.TableInfo) map[string]string {
+	if oldTblInfo.Affinity == nil || newTblInfo.Affinity == nil || oldTblInfo.Affinity.Level != newTblInfo.Affinity.Level {
 		return nil
 	}
+	switch newTblInfo.Affinity.Level {
+	case ast.TableAffinityLevelTable:
+		return map[string]string{
+			GetTableAffinityGroupID(codec, newTblInfo.ID): GetTableAffinityGroupID(codec, oldTblInfo.ID),
+		}
+	case ast.TableAffinityLevelPartition:
+		oldPi, newPi := oldTblInfo.GetPartitionInfo(), newTblInfo.GetPartitionInfo()
+		if oldPi == nil || newPi == nil || len(oldPi.Definitions) != len(newPi.Definitions) {
+			return nil
+		}
+		sources := make(map[string]string, len(newPi.Definitions))
+		for i := range newPi.Definitions {
+			newID := GetPartitionAffinityGroupID(codec, newTblInfo.ID, newPi.Definitions[i].ID)
+			sources[newID] = GetPartitionAffinityGroupID(codec, oldTblInfo.ID, oldPi.Definitions[i].ID)
+		}
+		return sources
+	default:
+		return nil
+	}
+}
 
+// affinityPolicySourcesOfTruncatePartition maps the affinity groups of the
+// partitions that TRUNCATE PARTITION gives the IDs newIDs to the groups of the
+// partitions with the IDs oldIDs.
+func affinityPolicySourcesOfTruncatePartition(codec tikv.Codec, tblInfo *model.TableInfo, oldIDs, newIDs []int64) map[string]string {
+	if tblInfo.Affinity == nil || tblInfo.Affinity.Level != ast.TableAffinityLevelPartition {
+		return nil
+	}
+	sources := make(map[string]string, len(newIDs))
+	for i := range newIDs {
+		sources[GetPartitionAffinityGroupID(codec, tblInfo.ID, newIDs[i])] = GetPartitionAffinityGroupID(codec, tblInfo.ID, oldIDs[i])
+	}
+	return sources
+}
+
+// affinityPolicyGroupIDs returns the IDs of the affinity groups whose balance
+// policy ALTER TABLE ... AFFINITY_POLICY sets: all the groups of the table, or
+// the groups of the named partitions.
+func affinityPolicyGroupIDs(codec tikv.Codec, tblInfo *model.TableInfo, partitionNames []ast.CIStr) ([]string, error) {
+	if tblInfo.Affinity == nil {
+		return nil, dbterror.ErrCannotSetAffinityOnTable.FastGenByArgs("AFFINITY_POLICY", "table without AFFINITY")
+	}
+	if len(partitionNames) == 0 {
+		groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		ids := collectAffinityGroupIDs(groups)
+		slices.Sort(ids)
+		return ids, nil
+	}
+	if tblInfo.Affinity.Level != ast.TableAffinityLevelPartition {
+		return nil, dbterror.ErrCannotSetAffinityOnTable.FastGenByArgs(
+			"AFFINITY_POLICY", fmt.Sprintf("partition of a table with AFFINITY='%s'", tblInfo.Affinity.Level))
+	}
+	ids := make([]string, 0, len(partitionNames))
+	for _, name := range partitionNames {
+		partitionID, err := tables.FindPartitionByName(tblInfo, name.L)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		ids = append(ids, GetPartitionAffinityGroupID(codec, tblInfo.ID, partitionID))
+	}
+	return ids, nil
+}
+
+// setAffinityPolicyInPD sets the balance policy of the affinity groups of a
+// table in PD, which stores the policy only there.
+func setAffinityPolicyInPD(jobCtx *jobContext, tblInfo *model.TableInfo, groupIDs []string, policy string) error {
 	ctx := jobCtx.stepCtx
-	codec := jobCtx.store.GetCodec()
+	if ctx == nil {
+		ctx = jobCtx.ctx
+	}
+	logutil.DDLLogger().Info("setting the balance policy of affinity groups in PD",
+		zap.Int64("tableID", tblInfo.ID),
+		zap.String("policy", policy),
+		zap.Int("groupCount", len(groupIDs)))
+	err := affinity.UpdateGroupPoliciesWithRetry(ctx, groupIDs, policy)
+	switch errors.Cause(err) {
+	case nil:
+		return nil
+	case affinity.ErrGroupNotFound:
+		return errors.Annotatef(err, "an affinity group of table %s does not exist in PD, and ALTER TABLE ... AFFINITY = '%s' creates the missing groups",
+			tblInfo.Name.O, tblInfo.Affinity.Level)
+	case affinity.ErrPolicyNotSupported:
+		return errors.Trace(err)
+	default:
+		return errors.Annotate(err, "failed to set the balance policy of affinity groups in PD")
+	}
+}
 
+// deleteTableAffinityGroupsInPD deletes affinity groups for a table in PD.
+// This is a best-effort cleanup operation. Failures are logged but the operation continues.
+// TODO: add gc for unused affinity groups, which is similar to the placement rules.
+func deleteTableAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
+	ctx := jobCtx.stepCtx
+	if ctx == nil {
+		ctx = jobCtx.ctx
+	}
+	return deleteTableAffinityGroups(ctx, jobCtx.store.GetCodec(), tblInfo, partitionDefs)
+}
+
+func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
+	// Rollback and post-commit cleanup can run after the step context is canceled.
+	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
+	defer cancel()
+	return deleteTableAffinityGroups(ctx, jobCtx.store.GetCodec(), tblInfo, partitionDefs)
+}
+
+func deleteTableAffinityGroups(ctx context.Context, codec tikv.Codec, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
 	groups, err := buildAffinityGroupDefinitions(codec, tblInfo, partitionDefs)
 	if err != nil {
 		return errors.Trace(err)
 	}
+	return affinity.DeleteGroupsWithRetry(ctx, collectAffinityGroupIDs(groups))
+}
 
-	if len(groups) == 0 {
-		return nil
+// partitionDefinitionsFromIDs returns an explicit list even when ids is empty.
+// A nil list would select all of a table's partitions for affinity operations.
+func partitionDefinitionsFromIDs(ids []int64) []model.PartitionDefinition {
+	definitions := make([]model.PartitionDefinition, 0, len(ids))
+	for _, id := range ids {
+		definitions = append(definitions, model.PartitionDefinition{ID: id})
 	}
-
-	ids := collectAffinityGroupIDs(groups)
-	return affinity.DeleteGroupsWithRetry(ctx, ids)
+	return definitions
 }
 
 // collectTableAffinityGroupIDs adds the affinity group IDs of a table to groupIDs.
@@ -189,6 +324,9 @@ func batchDeleteTableAffinityGroups(jobCtx *jobContext, groupIDs map[string]stru
 	}
 
 	ctx := jobCtx.stepCtx
+	if ctx == nil {
+		ctx = jobCtx.ctx
+	}
 	ids := make([]string, 0, len(groupIDs))
 	for id := range groupIDs {
 		ids = append(ids, id)

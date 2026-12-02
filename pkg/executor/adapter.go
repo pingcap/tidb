@@ -185,6 +185,7 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	if a.stmt != nil {
 		if err := a.stmt.Ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			a.stmt.abortStatementRU()
+			a.lastErrs = append(a.lastErrs, err)
 			return err
 		}
 	}
@@ -203,18 +204,20 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	if e == nil {
 		err = exeerrors.ErrQueryInterrupted.GenWithStackByArgs()
 		a.lastErrs = append(a.lastErrs, err)
-		return err
+		return a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
 	}
 
 	err = a.stmt.next(ctx, e, req)
 	if err != nil {
+		// A kill can cancel an in-flight fetch after the SQLKiller check above.
+		err = NormalizeStmtCancellationError(a.stmt.Ctx.GetSessionVars(), err)
 		if errors.Cause(err) == context.DeadlineExceeded {
 			if maxExecErr := checkMaxExecutionTimeExceeded(a.stmt.Ctx); maxExecErr != nil {
 				err = maxExecErr
 			}
 		}
 		a.lastErrs = append(a.lastErrs, err)
-		return err
+		return a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
 	}
 	if numRows := req.NumRows(); numRows != 0 {
 		a.returnedRows += uint64(numRows)
@@ -301,6 +304,9 @@ func (a *recordSet) Finish() error {
 	})
 	if err != nil {
 		a.lastErrs = append(a.lastErrs, err)
+		if a.stmt != nil {
+			err = a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		}
 	}
 	return err
 }

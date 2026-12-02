@@ -1063,7 +1063,9 @@ func skipUnsupportedDDLJob(job *model.Job) bool {
 		model.ActionModifySchemaDefaultPlacement,
 		model.ActionAlterTablePlacement,
 		model.ActionAlterTableAttributes,
-		model.ActionAlterTablePartitionAttributes:
+		model.ActionAlterTablePartitionAttributes,
+		// The balance policy of affinity groups is stored only in PD.
+		model.ActionAlterTableAffinityPolicy:
 		return true
 	default:
 		return false
@@ -1097,13 +1099,17 @@ func WriteBackupDDLJobs(metaWriter *metautil.MetaWriter, g glue.Glue, store kv.S
 			if skipUnsupportedDDLJob(job) {
 				continue
 			}
-			if job.BinlogInfo != nil && job.BinlogInfo.SchemaVersion <= lastSchemaVersion {
+			// Jobs without a schema change cannot mark the scan's lower boundary.
+			if job.BinlogInfo == nil || job.BinlogInfo.SchemaVersion == 0 {
+				continue
+			}
+			if job.BinlogInfo.SchemaVersion <= lastSchemaVersion {
 				// early exits to stop unnecessary scan
 				return appendJobs, true
 			}
 
 			if (job.State == model.JobStateDone || job.State == model.JobStateSynced) &&
-				(job.BinlogInfo != nil && job.BinlogInfo.SchemaVersion > lastSchemaVersion && job.BinlogInfo.SchemaVersion <= backupSchemaVersion) {
+				(job.BinlogInfo.SchemaVersion > lastSchemaVersion && job.BinlogInfo.SchemaVersion <= backupSchemaVersion) {
 				if job.BinlogInfo.DBInfo != nil {
 					// ignore all placement policy info during incremental backup for now.
 					job.BinlogInfo.DBInfo.PlacementPolicyRef = nil

@@ -21,17 +21,18 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl"
-	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/util/collate"
 )
 
 func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
-	do := domain.GetDomain(e.Ctx())
-	is := do.InfoSchema()
 	codec := e.Ctx().GetStore().GetCodec()
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
 
 	var (
 		fieldPatternsLike collate.WildcardPattern
@@ -43,7 +44,7 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 	}
 
 	// Get all tables with affinity attribute from infoschema
-	tableInfoResults := is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute)
+	tableInfoResults := e.is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute)
 
 	// Collect table/partition info with affinity
 	type tablePartitionInfo struct {
@@ -59,6 +60,10 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 
 		for _, tblInfo := range result.TableInfos {
 			if tblInfo.Affinity == nil {
+				continue
+			}
+			// Use mysql.AllPrivMask to stay consistent with SHOW PLACEMENT visibility checks.
+			if checker != nil && !checker.RequestVerification(activeRoles, result.DBName.O, tblInfo.Name.O, "", mysql.AllPrivMask) {
 				continue
 			}
 
@@ -114,6 +119,7 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 			status              any
 			regionCount         any
 			affinityRegionCount any
+			balancePolicy       any
 		)
 
 		if exists && state != nil {
@@ -144,6 +150,11 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 
 			regionCount = state.RegionCount
 			affinityRegionCount = state.AffinityRegionCount
+			policy := state.BalancePolicy
+			if policy == "" {
+				policy = ast.TableAffinityPolicyAuto
+			}
+			balancePolicy = policy
 		}
 		// If group doesn't exist in PD, all fields remain as nil (native NULL)
 		e.appendRow([]any{
@@ -155,6 +166,7 @@ func (e *ShowExec) fetchShowAffinity(ctx context.Context) error {
 			status,
 			regionCount,
 			affinityRegionCount,
+			balancePolicy,
 		})
 	}
 
