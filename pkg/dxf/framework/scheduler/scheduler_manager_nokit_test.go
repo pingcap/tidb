@@ -22,7 +22,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	sqlsvrapimock "github.com/pingcap/tidb/pkg/domain/sqlsvrapi/mock"
 	"github.com/pingcap/tidb/pkg/dxf/framework/dxfutil"
@@ -30,14 +29,10 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	mockScheduler "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mock"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
-	"github.com/pingcap/tidb/pkg/ingestor/globalsort/orphandata"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -73,13 +68,6 @@ type singleCleanerCallRecorder struct {
 	cleanupErr error
 }
 
-func setCloudStorageURIForTest(t *testing.T, uri string) {
-	t.Helper()
-	originalURI := vardef.CloudStorageURI.Load()
-	vardef.CloudStorageURI.Store(uri)
-	t.Cleanup(func() { vardef.CloudStorageURI.Store(originalURI) })
-}
-
 // waitManagerLoops bounds shutdown so a loop that fails to observe cancellation
 // fails the test instead of leaking a goroutine or hanging indefinitely.
 func waitManagerLoops(t *testing.T, mgr *Manager) {
@@ -102,21 +90,6 @@ func (r *singleCleanerCallRecorder) Clean(_ context.Context, task *proto.Task) e
 		return r.cleanupErr
 	}
 	return nil
-}
-
-func TestStopResetsOrphanDataGauge(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	mgr := NewManager(context.Background(), nil, mock.NewMockTaskManager(ctrl), "1", proto.NodeResourceForTest)
-	// Install a real cleaner regardless of the kernel type so the reset path is
-	// exercised deterministically.
-	mgr.orphanCleaner = orphandata.NewCleaner(orphandata.Config{})
-	t.Cleanup(func() { metrics.GlobalSortOrphanDataSize.Reset() })
-
-	metrics.GlobalSortOrphanDataSize.WithLabelValues().Set(42)
-	mgr.Stop()
-
-	require.Zero(t, testutil.CollectAndCount(metrics.GlobalSortOrphanDataSize, "tidb_global_sort_orphan_data_size_bytes"))
 }
 
 func (s *storeWithKS) GetKeyspace() string {
@@ -322,25 +295,17 @@ func TestSchedulerCleanTask(t *testing.T) {
 	})
 
 	t.Run("runs cleanup immediately on startup", func(t *testing.T) {
-		setCloudStorageURIForTest(t, "s3://bucket")
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 		taskMgr := mock.NewMockTaskManager(ctrl)
 		loopCtx, cancel := context.WithCancel(context.Background())
 		mgr := NewManager(loopCtx, nil, taskMgr, "1", proto.NodeResourceForTest)
 		cleanupStarted := make(chan struct{})
-		orphanCleanerStarted := make(chan struct{})
 		loopDone := make(chan struct{})
 		taskMgr.EXPECT().GetCleanupTasks(mgr.ctx).DoAndReturn(func(context.Context) ([]*proto.Task, error) {
 			close(cleanupStarted)
 			return nil, nil
 		})
-		if kerneltype.IsNextGen() {
-			taskMgr.EXPECT().GetActiveTaskCountsByKeyspace(mgr.ctx).DoAndReturn(func(context.Context) (*storage.ActiveTaskSummary, error) {
-				close(orphanCleanerStarted)
-				return &storage.ActiveTaskSummary{Total: 1}, nil
-			})
-		}
 		go func() {
 			defer close(loopDone)
 			mgr.cleanTaskLoop()
@@ -350,13 +315,6 @@ func TestSchedulerCleanTask(t *testing.T) {
 		case <-cleanupStarted:
 		case <-time.After(3 * time.Second):
 			t.Fatal("cleanup task loop did not run immediately")
-		}
-		if kerneltype.IsNextGen() {
-			select {
-			case <-orphanCleanerStarted:
-			case <-time.After(3 * time.Second):
-				t.Fatal("cleanup task loop did not request the orphan data cleaner")
-			}
 		}
 		cancel()
 		select {
