@@ -3368,6 +3368,13 @@ func (er *expressionRewriter) funcCallToExpressionWithPlanCtx(planCtx *exprRewri
 }
 
 func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
+	if v.FnName.L == ast.SetVal && er.planCtx != nil && er.planCtx.builder != nil {
+		// View bodies are expanded after the AST cache check. SETVAL must be
+		// replanned to recheck masking access, even when plan caching is forced.
+		stmtCtx := er.planCtx.builder.ctx.GetSessionVars().StmtCtx
+		stmtCtx.SetForcePlanCache(false)
+		stmtCtx.SetSkipPlanCache("query has 'setval' is un-cacheable")
+	}
 	stackLen := len(er.ctxStack)
 	args := er.ctxStack[stackLen-len(v.Args):]
 	er.err = expression.CheckArgsNotMultiColumnRow(args...)

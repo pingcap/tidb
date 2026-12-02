@@ -17,6 +17,7 @@ package maskingpolicy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/errno"
@@ -24,6 +25,7 @@ import (
 	core "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -705,6 +707,78 @@ func TestMaskingPolicySequenceStateWrite(t *testing.T) {
 		}
 		user.MustExec("set role none")
 		require.ErrorContains(t, user.ExecToErr(sql), "masking policy cannot be preserved through SETVAL")
+	}
+
+	// View definitions are absent from the outer prepared AST. Their SETVAL
+	// calls must still prevent caching, including through another view.
+	root.MustExec("grant seq_unmask to root")
+	root.MustExec("set role all")
+	root.MustExec("create view seq_write_view as select 1 as v from seq_src where setval(mask_seq, n) > 0")
+	root.MustExec("create view seq_write_nested as select * from seq_write_view")
+	root.MustExec("create view seq_plain_view as select 1 as v from seq_src where setval(mask_seq, plain) > 0")
+	root.MustExec("create view seq_const_view as select setval(mask_seq, 100) as v")
+	root.MustExec("create view seq_read_view as select plain from seq_src")
+	for _, view := range []string{"seq_write_view", "seq_write_nested", "seq_plain_view", "seq_const_view", "seq_read_view"} {
+		root.MustExec("grant select on test." + view + " to seq_reader")
+	}
+	user.MustExec("set session tidb_enable_prepared_plan_cache = on")
+	protectedValue := 500000
+	for _, instance := range []bool{false, true} {
+		ctx := context.Background()
+		if instance {
+			ctx = context.WithValue(ctx, core.PlanCacheKeyEnableInstancePlanCache{}, true)
+		}
+		for _, force := range []string{"OFF", "ON"} {
+			user.MustExec(fmt.Sprintf("set session tidb_opt_fix_control = '49736:%s'", force))
+			for _, tc := range []struct {
+				sql    string
+				inView bool
+			}{
+				{"select 1 from seq_src where `setval`('test.mask_seq', n) > 0", false},
+				{"select * from seq_write_view", true},
+				{"select * from seq_write_nested", true},
+			} {
+				protectedValue += 100
+				root.MustExec(fmt.Sprintf("update seq_src set n = %d", protectedValue))
+				user.MustExec("set role all")
+				user.MustExecWithContext(ctx, "prepare seq_view_write from '"+strings.ReplaceAll(tc.sql, "'", "''")+"'")
+				for range 2 {
+					user.MustQueryWithContext(ctx, "execute seq_view_write")
+				}
+				user.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+				root.MustQuery("select nextval(mask_seq)").Check(testkit.Rows(fmt.Sprint(protectedValue + 1)))
+
+				// Change the source value so an unchecked write would advance the
+				// sequence. Rejection must leave it at the preceding NEXTVAL.
+				root.MustExec(fmt.Sprintf("update seq_src set n = %d", protectedValue+10))
+				user.MustExec("set role none")
+				_, err := user.ExecWithContext(ctx, "execute seq_view_write")
+				if tc.inView {
+					require.True(t, plannererrors.ErrViewInvalid.Equal(err), "%v", err)
+				} else {
+					require.ErrorContains(t, err, "masking policy cannot be preserved through SETVAL")
+				}
+				root.MustQuery("select nextval(mask_seq)").Check(testkit.Rows(fmt.Sprint(protectedValue + 2)))
+				user.MustExec("deallocate prepare seq_view_write")
+			}
+
+			// Constants and unprotected values stay usable without caching.
+			// An ordinary view remains a positive control for cache hits.
+			for _, tc := range []struct {
+				view, fromCache string
+			}{
+				{"seq_plain_view", "0"},
+				{"seq_const_view", "0"},
+				{"seq_read_view", "1"},
+			} {
+				user.MustExecWithContext(ctx, "prepare seq_view_read from 'select * from "+tc.view+"'")
+				for range 2 {
+					user.MustQueryWithContext(ctx, "execute seq_view_read")
+				}
+				user.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(tc.fromCache))
+				user.MustExec("deallocate prepare seq_view_read")
+			}
+		}
 	}
 }
 
