@@ -446,7 +446,9 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 			continue
 		}
 
-		if !s.runningJobs.checkRunnable(job.ID, involving) {
+		isRunnable = s.runningJobs.checkRunnable(job.ID, involving)
+		failpoint.InjectCall("afterCheckJobRunnable", &job, isRunnable)
+		if !isRunnable {
 			s.runningJobs.addPending(involving)
 			continue
 		}
