@@ -551,6 +551,19 @@ fn read_staleness_is_clamped_by_the_stores_min_safe_ts() {
     let mut session = Session::new();
     session.run("CREATE TABLE t (a INT PRIMARY KEY, b INT)").unwrap();
     session.run("INSERT INTO t VALUES (1, 10)").unwrap();
+    // "Now" is the statement's wall clock in milliseconds with logical 0
+    // (Go `GoTimeToTS(GetStmtTimestamp)`): a read in the INSERT's commit
+    // millisecond is below its TSO and misses the row, in Go as well. Read
+    // once the clock is past the commit.
+    let commit_ts: u64 = crate::tests_support::row_text(
+        session.run("SELECT json_extract(@@tidb_last_txn_info, '$.commit_ts')"),
+    )[0][0]
+        .parse()
+        .unwrap();
+    let commit_ms = tikv_client::oracle::extract_physical(commit_ts);
+    while (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64) <= commit_ms {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     session.run("SET @@tidb_read_staleness = -1").unwrap();
     session.set_min_safe_ts_provider(std::sync::Arc::new(|_| u64::MAX));
     assert_eq!(
