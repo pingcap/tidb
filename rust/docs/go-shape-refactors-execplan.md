@@ -957,11 +957,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   sampled rows are about half real candidates (`RunInNewTxn` without
   `BackOff`, `VecEvalBool` without `IsEQCondFromIn`, ...), the rest Rust
   restructuring.
-- [ ] T-recover: one `util.GetRecoverError` port (9 `panic_message` copies).
+- [x] T-recover (2026-12-03) `tidb_goruntime::recovered::sprint` is Go's
+  `fmt.Sprint(recover())`; nine local copies with invented fallbacks gone;
+  index join workers use `get_recover_error` (Go `util.GetRecoverError`).
 - [ ] T-bo: client-rust committer paths carry `RetryBackoffer`, not
   `BoSpanSlot`.
-- [ ] T-idiom: audit `AtomicBool` exit checks in worker loops (Go selects
-  on its channel and `ctx.Done()`).
+- [x] T-idiom (2026-12-03) `go-call-audit.py --idiom`: a port that checks
+  `finished` where its Go function (or a callee) does not. On the tree
+  before R5-70 it reports both index join inner workers; now only
+  lightning's duplicate worker (polls `finished` set after every task is
+  done, where Go selects on `taskCh`; same outcome). Baseline 1.
 - [x] R5-70 (2026-12-02) `TestRandomPanicConsume` failed 2 in 16 copies:
   INL_JOIN reported "the index lookup join inner worker stopped without a
   result" instead of the panic's error. Go's `innerWorker.run` (and

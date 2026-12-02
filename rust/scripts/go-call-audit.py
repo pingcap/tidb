@@ -54,6 +54,12 @@ STDLIB_METHODS = {
     "Cancel", "Deadline", "Name", "Type", "Kind", "Elem", "Interface", "Contains", "Delete",
     "Keys", "Values", "Range", "Clone", "Copy", "Fill", "Push", "Pop", "Init", "Fix", "Remove",
 }
+# A shutdown check on the executor's finished flag: Go `<-e.finished` /
+# `e.Finished.Load()`, Rust `finished.load(...)`.
+GO_FINISHED = re.compile(
+    r"(?:<-\s*[\w.]*\b[Ff]inished\b|\b[Ff]inished\s*\.\s*Load\s*\(|atomic\.Load\w*\(\s*&[\w.]*\b[Ff]inished\b)"
+)
+RUST_FINISHED = re.compile(r"\bfinished\s*\.\s*load\s*\(")
 QUIET_PKGS = re.compile(r"/(?:logutil|metrics|tracing|trace|intest|dbterror/plannererrors)(?:/|$)")
 CLAIM = re.compile(r"^\s*///\s*(?:Go|Source|client-go)\s+`([A-Za-z_][\w.]*)")
 RUST_FN = re.compile(
@@ -83,6 +89,7 @@ class Go:
         self.imports = {}  # id -> {alias: pkgdir}
         self.sizes = {}  # id -> non-blank body lines
         self.var_types = {}  # id -> {var: type}
+        self.finished = {}  # id -> whether the body checks a finished flag
         self.by_home = collections.defaultdict(list)  # (file-or-pkg suffix, snake) -> [id]
 
     def parse(self, root: Path, label: str, module: str):
@@ -133,7 +140,10 @@ class Go:
                     if pm:
                         types[pm.group(1)] = pm.group(2)
                 body, j = [], i
-                if not lines[i].rstrip().endswith("}"):
+                if lines[i].rstrip().endswith("}"):
+                    # A one-line function: its body is that line.
+                    body.append(lines[i].split("//", 1)[0])
+                else:
                     j = i + 1
                     while j < len(lines) and lines[j] != "}":
                         body.append(lines[j].split("//", 1)[0])
@@ -145,6 +155,7 @@ class Go:
                         if n not in GO_KEYWORDS:
                             calls.append((q, n))
                 self.funcs[fid] = (pkgdir, recv, name)
+                self.finished[fid] = bool(GO_FINISHED.search("\n".join(body)))
                 self.sizes[fid] = sum(1 for l in body if l.strip())
                 self.raw_calls[fid] = calls
                 self.imports[fid] = (imports, module, label)
@@ -314,7 +325,8 @@ def rust_fns():
                     depth += {"{": 1, "}": -1}.get(stripped[j], 0)
                     j += 1
                 words = frozenset(WORD.findall(stripped[brace:j]))
-                out.append((rel, idx + 1, name, claim, words, home))
+                checks = bool(RUST_FINISHED.search(stripped[brace:j]))
+                out.append((rel, idx + 1, name, claim, words, home, checks))
     return out
 
 
@@ -362,7 +374,7 @@ def main():
 
     fns = rust_fns()
     bodies = collections.defaultdict(list)  # rust fn name -> [words]
-    for _, _, name, _, words, _ in fns:
+    for _, _, name, _, words, _, _ in fns:
         bodies[name].append(words)
     hop1 = {}
 
@@ -378,9 +390,10 @@ def main():
         return got
 
     ports = collections.defaultdict(set)  # go id -> {rust fn name}
+    idiom_rows = []
     resolved = []
     by_convention = 0
-    for rel, line, name, claim, words, home in fns:
+    for rel, line, name, claim, words, home, checks in fns:
         gid = resolve_claim(claim, go) if claim else None
         if gid is None and home is not None:
             # The Go-name convention: a fn of a module whose Go home is a
@@ -395,6 +408,11 @@ def main():
         if gid:
             ports[gid].add(name)
             resolved.append((rel, line, name, claim, gid, words))
+            # A shutdown check the Go function does not make: a worker that
+            # stops on `finished` where Go's stops only on its channel or
+            # ctx.Done drops the work already taken (ExecPlan R5-70).
+            if checks and not (go.finished.get(gid) or any(go.finished.get(c) for c in go.calls.get(gid, ()))):
+                idiom_rows.append(f"- {rel}:{line} `{name}` (Go `{claim}`) checks `finished`; Go's does not")
 
     # Every Rust fn of one crate that cites the same Go function is one port
     # split in parts: together they must reach its callees.
@@ -455,16 +473,23 @@ def main():
                 rows.append(row)
 
     count = len(rows)
+    counts = {"ports_missing_edges": count, "invented_finished_checks": len(idiom_rows)}
     if "--update" in args:
-        BASELINE.write_text(json.dumps({"ports_missing_edges": count}) + "\n")
-        print(f"go-call-audit: baseline {count}")
+        BASELINE.write_text(json.dumps(counts, sort_keys=True) + "\n")
+        print(f"go-call-audit: baseline {counts}")
         return
     if "--check" in args:
-        was = json.loads(BASELINE.read_text())["ports_missing_edges"]
-        if count > was:
-            print(f"go-call-audit: grew {was} -> {count}")
+        was = json.loads(BASELINE.read_text())
+        grown = {k: (was.get(k, 0), v) for k, v in counts.items() if v > was.get(k, 0)}
+        if grown:
+            for k, (a, b) in sorted(grown.items()):
+                print(f"go-call-audit: {k} grew {a} -> {b}")
             sys.exit(1)
-        print(f"go-call-audit: {count} ports miss a Go call edge, none above baseline {was}")
+        print(f"go-call-audit: {counts}, none above baseline")
+        return
+    if "--idiom" in args:
+        print(f"## Ports that check `finished` where Go's function does not ({len(idiom_rows)})\n")
+        print("\n".join(idiom_rows[:limit]))
         return
     print(f"## Ports missing a Go call edge ({count} of {len(resolved)} resolved ports, {by_convention} by name)\n")
     print("\n".join(rows[:limit]))
