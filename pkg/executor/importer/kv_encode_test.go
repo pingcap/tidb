@@ -268,6 +268,12 @@ func TestDirectKVEncoderRowPreparation(t *testing.T) {
 		rows         [][]types.Datum
 		counts       []int
 	}{
+		{"record only, implicit row ID", "a int",
+			[][]types.Datum{types.MakeDatums("42"), types.MakeDatums(nil)}, []int{1, 1}},
+		{"record only, integer primary key", "id bigint primary key clustered",
+			[][]types.Datum{types.MakeDatums("-42"), types.MakeDatums("1")}, []int{1, 1}},
+		{"record only, common handle", "s varchar(32), id bigint, a int, primary key(s(2),id) clustered",
+			[][]types.Datum{types.MakeDatums("杭州É", "-1", nil), types.MakeDatums("Ab  ", "42", "7")}, []int{1, 1}},
 		{"unsigned clustered", "id bigint unsigned primary key clustered, s varchar(32), key(s)",
 			[][]types.Datum{types.MakeDatums("18446744073709551615", "a"), types.MakeDatums("9223372036854775808", "b")}, []int{2, 2}},
 		{"string clustered", "id varchar(32) primary key clustered, n int, key(n,id)",
@@ -409,15 +415,6 @@ func TestDirectKVEncoderMappedFields(t *testing.T) {
 func TestDirectKVEncoderFallback(t *testing.T) {
 	oldCheckConstraint := vardef.EnableCheckConstraint.Swap(true)
 	t.Cleanup(func() { vardef.EnableCheckConstraint.Store(oldCheckConstraint) })
-	for _, schema := range []string{
-		"id bigint primary key clustered, a int",
-		"id varchar(32) primary key clustered, a int",
-	} {
-		tbl := newKVEncoderTestTable(t, "create table t("+schema+")")
-		en, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
-		require.IsType(t, (*importer.TableKVEncoder)(nil), en, schema)
-	}
-
 	for _, tc := range []struct {
 		name       string
 		constraint string

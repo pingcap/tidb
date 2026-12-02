@@ -76,17 +76,12 @@ func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
 			return false
 		}
 	}
-	hasRowIndex := false
 	for _, index := range tbl.Indices() {
-		idx := index.Meta()
-		if idx.State != model.StatePublic {
+		if index.Meta().State != model.StatePublic {
 			return false
 		}
-		if !idx.IsColumnarIndex() && !(idx.Primary && t.IsCommonHandle) {
-			hasRowIndex = true
-		}
 	}
-	return hasRowIndex
+	return true
 }
 
 func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKVEncoder {
