@@ -2682,8 +2682,12 @@ func ProcessModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 			col.AddFlag(mysql.OnUpdateNowFlag)
 			setOnUpdateNow = true
 		case ast.ColumnOptionGenerated:
+			normalizedExpr, err := normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), opt.Expr)
+			if err != nil {
+				return errors.Trace(err)
+			}
 			sb.Reset()
-			err = opt.Expr.Restore(restoreCtx)
+			err = normalizedExpr.Restore(restoreCtx)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -2691,8 +2695,8 @@ func ProcessModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 			col.GeneratedStored = opt.Stored
 			col.Dependences = make(map[string]struct{})
 			// Only used by checkModifyGeneratedColumn, there is no need to set a ctor for it.
-			col.GeneratedExpr = table.NewClonableExprNode(nil, opt.Expr)
-			for _, colName := range FindColumnNamesInExpr(opt.Expr) {
+			col.GeneratedExpr = table.NewClonableExprNode(nil, normalizedExpr)
+			for _, colName := range FindColumnNamesInExpr(normalizedExpr) {
 				col.Dependences[colName.Name.L] = struct{}{}
 			}
 		case ast.ColumnOptionCollate:

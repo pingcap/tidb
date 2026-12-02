@@ -16,18 +16,83 @@ package ddl
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 )
+
+// normalizeGeneratedColumnWeekMode captures the DDL session's default for WEEK
+// calls without an explicit mode, so later evaluation and index maintenance do
+// not depend on the executing session. The caller may reuse expr for another DDL.
+func normalizeGeneratedColumnWeekMode(ctx exprctx.EvalContext, expr ast.ExprNode) (ast.ExprNode, error) {
+	if expr == nil {
+		return nil, nil
+	}
+	visitor := &generatedColumnWeekModeVisitor{}
+	ast.Walk(expr, visitor)
+	if !visitor.found {
+		return expr, nil
+	}
+
+	mode := 0
+	if modeText := ctx.GetDefaultWeekFormatMode(); modeText != "" {
+		var err error
+		mode, err = strconv.Atoi(modeText)
+		if err != nil {
+			return nil, types.ErrInvalidWeekModeFormat.GenWithStackByArgs(modeText)
+		}
+	}
+
+	// Restore and parse a private tree before rewriting. Preserve qualifications
+	// here because the caller's name validation must still see them.
+	var sb strings.Builder
+	flags := format.RestoreStringSingleQuotes | format.RestoreKeyWordLowercase |
+		format.RestoreNameBackQuotes | format.RestoreSpacesAroundBinaryOperation
+	if err := expr.Restore(format.NewRestoreCtx(flags, &sb)); err != nil {
+		return nil, errors.Trace(err)
+	}
+	normalized, err := generatedexpr.ParseExpression(sb.String())
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	visitor.mode = &mode
+	ast.Walk(normalized, visitor)
+	return normalized, nil
+}
+
+type generatedColumnWeekModeVisitor struct {
+	// A nil mode scans without modifying the caller's tree.
+	mode  *int
+	found bool
+}
+
+func (v *generatedColumnWeekModeVisitor) Enter(n ast.Node) bool {
+	if fn, ok := n.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Week && len(fn.Args) == 1 {
+		v.found = true
+		if v.mode != nil {
+			fn.Args = append(fn.Args, ast.NewValueExpr(int64(*v.mode), "", ""))
+		}
+	}
+	return false
+}
+
+func (*generatedColumnWeekModeVisitor) Leave(ast.Node) bool {
+	return true
+}
 
 // columnGenerationInDDL is a struct for validating generated columns in DDL.
 type columnGenerationInDDL struct {
