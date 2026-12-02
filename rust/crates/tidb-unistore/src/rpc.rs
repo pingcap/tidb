@@ -455,6 +455,16 @@ impl tikv_client::tikv::Client for RpcClient {
                 }
             }
         }
+        // Go's `timeout` argument, which the client carries as the request's
+        // `MaxExecutionDurationMs`.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCDeadlineExceeded").is_some_and(|val| val.bool())
+            && req.max_execution_duration_ms() < 1000
+        {
+            return gen_region_error_resp(
+                req,
+                errorpb::Error { message: "Deadline is exceeded".to_owned(), ..errorpb::Error::default() },
+            );
+        }
         if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowByInjestSleep") {
             tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
             return gen_region_error_resp(

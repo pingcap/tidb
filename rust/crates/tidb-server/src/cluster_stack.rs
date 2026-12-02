@@ -524,7 +524,7 @@ fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
 /// Go `EnableSplitTableRegion` (config `split-table`): the bootstrap's tables
 /// get their own regions once their meta is committed.
 fn split_bootstrap_tables(process: &NodeProcess<'_>, splits: &tidb_ddl::pre_split::BootstrapSplits) {
-    if tidb_config::config_tree::config::get_global_config().split_table {
+    if tidb_ddl::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         tidb_ddl::pre_split::split_bootstrap_tables(process.region_store.as_ref(), splits);
     }
 }

@@ -103,6 +103,9 @@ pub fn set_global_vars(config: &NodeConfig, globals: &GlobalSysvars) {
         globals.set_sys_var(tidb_vardef::tidb_vars::TIDB_SERVICE_SCOPE, scope);
     }
     let source = &config.global_config;
+    if source.split_table {
+        tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let on_off = |enabled: bool| if enabled { "ON" } else { "OFF" }.to_owned();
     // Go `vardef.ForcePriority = int32(priority)`, then
     // `variable.SetSysVar(vardef.TiDBForcePriority,

@@ -4937,6 +4937,8 @@ const LOAD_DATA_CAST_CASES: &[(&str, &str, &[u8], &str, &str)] = &[
 /// peer ids are left out: Go's bootstrap splits race its DDL goroutines.
 #[test]
 fn regions_split_and_show_like_go() {
+    // Go's `split-table` on: `setGlobalVars` sets `ddl.EnableSplitTableRegion`.
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1934)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");

@@ -1855,6 +1855,12 @@ where
                     epoch_not_match: Some(errorpb::EpochNotMatch::default()),
                     ..Default::default()
                 }));
+                // A one-region sender (client-go `SendReqCtx`) answers its
+                // caller with this response; the caller backs off and
+                // rebuilds its request.
+                if !backoff.retries_terminal_region_errors() {
+                    return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
+                }
                 // Nothing was sent, so re-sharding is always safe; source
                 // callers back off `BoRegionMiss` and retry on this answer.
                 return ControlFlow::Break(SendReqOutcome::Resplit {
@@ -1873,6 +1879,18 @@ where
                             return ControlFlow::Break(SendReqOutcome::Done(Err(backoff_error)))
                         }
                     }
+                }
+                // A one-region sender (client-go `SendReqCtx`) answers its
+                // caller with `EpochNotMatch`: the caller backs off and
+                // rebuilds its request (a cop task without its configurable
+                // read timeout, say).
+                if !backoff.retries_terminal_region_errors() {
+                    return ControlFlow::Break(SendReqOutcome::Done(Err(Error::RegionError(Box::new(
+                        errorpb::Error {
+                            epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                            ..Default::default()
+                        },
+                    )))));
                 }
                 // Source `SendReqCtx` with `rpcCtx == nil` after the selector
                 // ran out of replicas: the request was not sent this round,

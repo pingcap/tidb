@@ -242,6 +242,9 @@ impl CopReadTaskResponse {
             callee_address: callee_address.to_owned(),
             scan_detail: Some(scan),
             time_detail: time,
+            // Go `handleCopResponse`: `resp.detail.CoprCacheHit = true` for
+            // a hit the cache restores (an unrestorable one fails the task).
+            copr_cache_hit: self.response.is_cache_hit,
             ..tidb_kv::ResponseRuntimeStats::default()
         }
     }
@@ -1379,6 +1382,9 @@ impl CopReadTaskRuntime {
     ) -> Result<Vec<RegionTaskEnvelope>, CopReadTaskError> {
         let mut metadata = self.metadata.as_ref().clone();
         metadata.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned(ranges)));
+        // Go's retries build with `ignoreTiKVClientReadTimeout`: a retried
+        // task waits the default timeout.
+        metadata.tikv_client_read_timeout_ms = 0;
         build_region_tasks(&metadata, topology).ok_or(CopReadTaskError::InvalidTopology)
     }
 }

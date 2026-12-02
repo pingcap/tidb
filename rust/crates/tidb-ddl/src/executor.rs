@@ -649,7 +649,6 @@ fn after_create_tables<S: StoreClient>(
     let schema_id = database.read().id;
     // Go `jobW.GetSystemVars(vardef.TiDBScatterRegion)`.
     let scatter_scope = context.ddl_reorg_vars().scatter_region.clone();
-    let split = tidb_config::config_tree::config::get_global_config().split_table;
     let regions = executor.scheduler.region_store.get().cloned();
     for name in names {
         let Some((_, table)) = catalog.table_info_by_name(db_name, name) else {
@@ -657,7 +656,7 @@ fn after_create_tables<S: StoreClient>(
         };
         let table = table.read().clone();
         if executor.scheduler.start_mode != crate::StartMode::Br {
-            if let (true, Some(regions)) = (split, regions.as_ref()) {
+            if let Some(regions) = regions.as_ref() {
                 crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope);
             }
         } else {

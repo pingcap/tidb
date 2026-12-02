@@ -75,6 +75,12 @@ pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter
     if table.temp_table_type != tidb_model::TempTableType::NONE {
         return;
     }
+    let has_region_split_config = has_explicit_region_split_config(table);
+    // split-table controls only implicit table-boundary splitting.
+    // PRE_SPLIT_REGIONS takes precedence.
+    if crate::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) == 0 && !has_region_split_config {
+        return;
+    }
     let partitions: Vec<i64> = table
         .get_partition_info()
         .map(|info| {
@@ -96,6 +102,11 @@ pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter
     if !scatter_scope.is_empty() {
         wait_scatter_region_finish(store, &region_ids);
     }
+}
+
+/// Go `hasExplicitRegionSplitConfig` without split policies.
+fn has_explicit_region_split_config(table: &TableInfo) -> bool {
+    sharding_bits(table) > 0 && table.pre_split_regions > 0
 }
 
 /// Go `splitTableRegion` without split policies.

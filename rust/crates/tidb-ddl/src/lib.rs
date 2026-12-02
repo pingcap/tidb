@@ -166,6 +166,11 @@ pub mod backfilling_dist_executor;
 /// Go distributed backfill scheduler.
 pub mod backfilling_dist_scheduler;
 
+/// Go `EnableSplitTableRegion` (`pkg/ddl/ddl.go`): whether a newly created
+/// table gets a Region of its own. Off unless the server's `split-table`
+/// turns it on (`setGlobalVars`), so a test's tables share one Region.
+pub static ENABLE_SPLIT_TABLE_REGION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Go `delayForAsyncCommit` (`pkg/ddl/ddl.go`): without the metadata lock,
 /// a DDL step that must not race an async-commit or 1PC transaction still
 /// using the previous schema sleeps for the async-commit safe window plus

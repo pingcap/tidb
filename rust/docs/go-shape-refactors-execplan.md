@@ -946,6 +946,24 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-66 (2026-12-02) batch: `unistoreRPCDeadlineExceeded`
+  (`TestTiKVClientReadTimeout`), `analyzeColumnsRequestBuilt`
+  (`TestAnalyzeBuildsRequest`), `mockCopCacheInUnistore`
+  (`TestIntegrationCopCache`); `TestTableSplit` without its split-policy
+  tables (`SPLIT BETWEEN ... REGIONS` as a table option is not ported). Found
+  and fixed: every new table got its own
+  Region (Go's `preSplitAndScatter` gates on `ddl.EnableSplitTableRegion`,
+  which only `setGlobalVars` turns on from `split-table`, so a Go test's
+  tables share a Region); the copr sent every attempt with the statement's
+  `tikv_client_read_timeout` (Go applies it per task and rebuilds retries with
+  `ignoreTiKVClientReadTimeout`); client-rust's one-region sender retried a
+  selector-exhausted region itself (client-go `SendReqCtx` answers its caller
+  with `EpochNotMatch`, so copr rebuilds the task); copr made fresh RPC stats
+  per send (Go keeps `worker.kvclient.Stats` across a task's region-error and
+  lock retries); in-process reads had no coprocessor cache (Go's mock store
+  builds one from config) and no read reported `CoprCacheHit`. Open: the
+  realtikv harness (`realtikv_test_stack`) still runs `set_global_vars`, so
+  its tables split where Go's `realtikvtest` harness does not.
 - [x] R5-65 (2026-12-02) batch of eight, stale-read and replica asserts:
   `assertRequestBuilderReplicaOption`, `assertPointReplicaOption`,
   `assertBatchPointReplicaOption` (`TestStaleReadKVRequest`),

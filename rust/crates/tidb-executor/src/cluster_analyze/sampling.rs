@@ -1122,6 +1122,10 @@ where
     let request = builder
         .build_transport_request(cancellation)
         .map_err(|e| error(format!("{e:?}")))?;
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",
+        &mut request.metadata().clone(),
+    );
     let mut runtime = tidb_distsql::InjectedQueryRuntime::new(transport);
     let mut result = runtime
         .analyze(&request, true)

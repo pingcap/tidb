@@ -321,12 +321,9 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             }
             active_attempts.insert(task.task_id, attempt_id);
         }
-        // Go's copIterator over no task answers no data.
-        let timeout = if metadata.tikv_client_read_timeout_ms > 0 {
-            Duration::from_millis(metadata.tikv_client_read_timeout_ms)
-        } else {
-            self.config.default_timeout
-        };
+        // Go `CoprReqTimeout`; a task carrying `tikvClientReadTimeout` waits
+        // that instead (`handleTaskOnce`).
+        let timeout = self.config.default_timeout;
         let bound_at = request.bound_at().map_err(|e| format!("{e:?}"))?;
         let query_deadline = (metadata.max_execution_time_ms > 0)
             .then(|| bound_at + Duration::from_millis(metadata.max_execution_time_ms));
@@ -360,6 +357,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             exceeds_bound: BTreeMap::new(),
             snapshot_locks: Arc::default(),
             build_task_elapsed,
+            kv_client_stats: None,
         };
         // Go's `copIteratorWorker`s run on the query worker runtime.
         tidb_kv::rpc::query_worker_runtime()?;
@@ -429,6 +427,10 @@ pub struct NativeCopResponse<S: ?Sized> {
     snapshot_locks: Arc<std::sync::Mutex<SnapshotLockSet>>,
     /// Go `copIterator.buildTaskElapsed`.
     build_task_elapsed: Duration,
+    /// Go `worker.kvclient.Stats`: made for a send when absent and taken
+    /// only when a response is collected, so a task's region-error and lock
+    /// retries add their RPCs to the stats of the response that answers it.
+    kv_client_stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
 }
 
 impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
@@ -508,6 +510,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             return Err(NativeCopError::Other("mock handleTaskOnce error".to_owned()));
         }
         let task = prepared.task();
+        // Go `handleTaskOnce`: `CoprReqTimeout`, or the task's
+        // `tikvClientReadTimeout`.
+        let timeout = if task.tikv_client_read_timeout_ms > 0 {
+            Duration::from_millis(task.tikv_client_read_timeout_ms)
+        } else {
+            self.timeout
+        };
         let epoch = task
             .region_epoch
             .ok_or_else(|| "prepared task has no region epoch".to_owned())?;
@@ -545,14 +554,17 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let backoffer = self.backoffer(logical_task_id);
         // Go `handleTaskOnce`: `worker.kvclient.Stats` collects the task's
         // physical RPCs and `costTime` is the send's wall time.
-        let req_stats = Arc::new(tikv_client::RegionRequestRuntimeStats::new());
+        let req_stats = Arc::clone(
+            self.kv_client_stats
+                .get_or_insert_with(|| Arc::new(tikv_client::RegionRequestRuntimeStats::new())),
+        );
         let send_started = std::time::Instant::now();
         let sent = self.store.send_prepared(
             &backoffer,
             prepared.request(),
             &context,
             region,
-            self.timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
+            timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
             &self.kv_context,
             Some(Arc::clone(&req_stats)),
         );
@@ -671,6 +683,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             );
         }
         let process_time_nanos = response.process_time_nanos();
+        // Go `collectKVClientRuntimeStats`: `worker.kvclient.Stats = nil`.
+        self.kv_client_stats = None;
         // Go `handleCollectExecutionInfo`: only an iterator built under
         // `EnableCollectExecutionInfo` (`it.stats`) collects.
         let collect_cop_runtime_stats = tidb_config::config_tree::config::get_global_config()
@@ -1199,6 +1213,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                     .collect(),
                 snapshot_locks: Arc::clone(&self.snapshot_locks),
                 build_task_elapsed: self.build_task_elapsed,
+                kv_client_stats: None,
             })
             .collect()
     }
@@ -1510,6 +1525,7 @@ mod lock_hint_tests {
             exceeds_bound: BTreeMap::new(),
             snapshot_locks: Arc::new(std::sync::Mutex::new(locks)),
             build_task_elapsed: Duration::ZERO,
+            kv_client_stats: None,
         }
     }
 

@@ -165,3 +165,73 @@ fn test_tso_fail() {
     let err = tk.must_exec_to_err("select * from t").to_string();
     assert!(err.contains("mock get timestamp fail"), "{err}");
 }
+
+/// Go `TestTiKVClientReadTimeout`: under a 1ms `tikv_client_read_timeout`
+/// unistore answers "Deadline is exceeded" (`unistoreRPCDeadlineExceeded`),
+/// and each read retries once without the timeout.
+#[test]
+fn test_tikv_client_read_timeout() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (a int primary key, b int)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCDeadlineExceeded",
+        "return(true)",
+    );
+
+    let wait_until_read_ts_safe = |tk: &mut TestKit, read_time: &str| {
+        let unix_time: f64 = tk.must_query(&format!("select unix_timestamp({read_time})")).rows()[0][0].parse().unwrap();
+        let expected_physical = (unix_time * 1000.0) as i64 + 1;
+        let expected_ts = tikv_client::oracle::compose_ts(expected_physical, 0);
+        loop {
+            tk.must_exec("begin");
+            let current_ts: u64 = tk.must_query("select @@tidb_current_ts").rows()[0][0].parse().unwrap();
+            tk.must_exec("rollback");
+            if current_ts >= expected_ts {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let explain_row = |tk: &mut TestKit, sql: &str, len: usize| {
+        let result = tk.must_query(sql);
+        let rows = result.rows();
+        assert_eq!(rows.len(), len, "{sql}");
+        rows[0].join(" ")
+    };
+    let check_point = |explain: String| {
+        assert!(explain.contains("Point_Get") && explain.contains(" Get:{num_rpc:2, total_time:"), "{explain}");
+    };
+    let check_batch_point = |explain: String| {
+        assert!(explain.contains("Batch_Point_Get") && explain.contains(" BatchGet:{num_rpc:2, total_time:"), "{explain}");
+    };
+    let check_cop = |explain: String| {
+        assert!(
+            explain.contains("TableReader") && explain.contains("cop_task: {num: 1, ") && explain.contains("num_rpc:2"),
+            "{explain}"
+        );
+    };
+
+    // point_get, batch_point_get and cop requests.
+    check_point(explain_row(&mut tk, "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where a = 1", 1));
+    check_batch_point(explain_row(&mut tk, "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where a in (1,2)", 1));
+    check_cop(explain_row(&mut tk, "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where b > 1", 3));
+
+    // Stale read.
+    tk.must_exec("set @a=now(6);");
+    wait_until_read_ts_safe(&mut tk, "@a");
+    tk.must_exec("set @@tidb_replica_read='closest-replicas';");
+    check_cop(explain_row(&mut tk, "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t as of timestamp(@a) where b > 1", 3));
+
+    // The tikv_client_read_timeout session variable.
+    tk.must_exec("set @@tikv_client_read_timeout=1;");
+    check_point(explain_row(&mut tk, "explain analyze select * from t where a = 1", 1));
+    check_batch_point(explain_row(&mut tk, "explain analyze select * from t where a in (1,2)", 1));
+    check_cop(explain_row(&mut tk, "explain analyze select * from t where b > 1", 3));
+
+    // Stale read.
+    tk.must_exec("set @a=now(6);");
+    wait_until_read_ts_safe(&mut tk, "@a");
+    tk.must_exec("set @@tidb_replica_read='closest-replicas';");
+    check_cop(explain_row(&mut tk, "explain analyze select * from t as of timestamp(@a) where b > 1", 3));
+}

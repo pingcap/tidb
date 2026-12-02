@@ -58,6 +58,9 @@ pub type InProcessReadTransport =
 /// ownership, no second worker per session.
 pub struct InProcessReadSessionFactory {
     tikv_store: Arc<TikvStore<tidb_unistore::mock::StorePdClient>>,
+    /// Go `KVStore`'s coprocessor cache (`copr.NewCopClient` builds it from
+    /// `tikv-client.copr-cache` for a mock store too).
+    copr_cache: Option<tidb_copr::copr_cache::CoprCache>,
 }
 
 impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
@@ -68,6 +71,7 @@ impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
             Arc::clone(&self.tikv_store),
             CopRuntimeConfig {
                 default_timeout: IN_PROCESS_TIMEOUT,
+                shared_cache: self.copr_cache.clone(),
                 ..CopRuntimeConfig::default()
             },
         ))
@@ -637,7 +641,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     };
     // Go `EnableSplitTableRegion` (config `split-table`): the bootstrap cut
     // every system table's region on the fresh store.
-    if tidb_config::config_tree::config::get_global_config().split_table {
+    if tidb_ddl::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         tidb_ddl::pre_split::split_bootstrap_tables(region_store.as_ref(), &bootstrap_splits);
     }
 
@@ -695,7 +699,17 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             move || catalog.get_latest().schema_meta_version(),
         ))
     };
-    let transport_factory = Arc::new(InProcessReadSessionFactory { tikv_store });
+    let copr_cache = {
+        let config = &tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache;
+        tidb_copr::copr_cache::CoprCache::from_config(&tidb_copr::copr_cache::CoprCacheConfig {
+            capacity_mb: config.capacity_mb,
+            admission_max_ranges: config.admission_max_ranges,
+            admission_max_result_mb: config.admission_max_result_mb,
+            admission_min_process_ms: config.admission_min_process_ms,
+        })
+        .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?
+    };
+    let transport_factory = Arc::new(InProcessReadSessionFactory { tikv_store, copr_cache });
     // This node's own server-info record: the id Go mints with `uuid.New()`
     // for its DDL owner, and the address/ports/labels a peer would read.
     // With no etcd client the syncer publishes nothing and answers reads

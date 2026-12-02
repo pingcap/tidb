@@ -855,3 +855,74 @@ fn test_auto_analyze_aware_global_variable_change() {
     tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
     rows(&mut tk, &format!("set global tidb_auto_analyze_ratio = {original_ratio}"));
 }
+
+/// Go `pkg/executor/analyze_test.go` `TestAnalyzeBuildsRequest`: the
+/// full-sampling request (`analyzeColumnsRequestBuilt`) is one unordered
+/// request at `tidb_analyze_distsql_scan_concurrency`, batched by
+/// `tidb_analyze_store_batch_size` (not `tidb_store_batch_size`), and covers
+/// both halves of an unsigned handle.
+#[test]
+fn test_analyze_builds_request() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let (_stack, _users, mut session) = stack_and_session(409);
+    assert_eq!(displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")), [["4"]]);
+    rows(&mut session, "set @@tidb_analyze_store_batch_size = 9");
+    assert_eq!(displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")), [["8"]]);
+    rows(&mut session, "set @@tidb_analyze_store_batch_size = 4");
+
+    let request_count = Arc::new(AtomicI64::new(0));
+    let last_request = Arc::new(std::sync::Mutex::new(None::<tidb_kv::KvRequestMetadata>));
+    let (count, last) = (Arc::clone(&request_count), Arc::clone(&last_request));
+    let _built = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",
+        move |arg| {
+            let request = arg.downcast_mut::<tidb_kv::KvRequestMetadata>().expect("the built request");
+            *last.lock().unwrap() = Some(request.clone());
+            count.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+
+    rows(&mut session, "set @@tidb_analyze_distsql_scan_concurrency = 6");
+    rows(&mut session, "set @@tidb_store_batch_size = 8");
+    rows(&mut session, "create table tu(a bigint unsigned primary key)");
+    rows(&mut session, "insert into tu values (9223372036854775807), (9223372036854775808)");
+    rows(&mut session, "analyze table tu with 1 samplerate, 0 topn, 2 buckets");
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    {
+        let request = last_request.lock().unwrap();
+        let request = request.as_ref().expect("a request");
+        assert!(!request.keep_order);
+        assert!(request.allow_batch_task_data_merge);
+        assert!(request.execute_batch_tasks_serially);
+        assert_eq!(request.concurrency, 6);
+        assert_eq!(request.store_batch_size, 4);
+    }
+    let bounds: std::collections::HashSet<String> = displayed(rows(
+        &mut session,
+        "show stats_buckets where db_name = 'test' and table_name = 'tu' and column_name = 'a' and is_index = 0",
+    ))
+    .into_iter()
+    .flat_map(|row| [row[8].clone(), row[9].clone()])
+    .collect();
+    assert!(bounds.contains("9223372036854775807"), "{bounds:?}");
+    assert!(bounds.contains("9223372036854775808"), "{bounds:?}");
+
+    // An empty unsigned half must not stop the request before its signed
+    // range. Zero disables Analyze store batching without changing the
+    // generic setting.
+    rows(&mut session, "set @@tidb_analyze_store_batch_size = 0");
+    rows(&mut session, "truncate table tu");
+    rows(&mut session, "insert into tu values (1)");
+    rows(&mut session, "analyze table tu with 1 samplerate, 0 topn, 2 buckets");
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    {
+        let request = last_request.lock().unwrap();
+        let request = request.as_ref().expect("a request");
+        assert!(!request.allow_batch_task_data_merge);
+        assert!(!request.execute_batch_tasks_serially);
+        assert_eq!(request.store_batch_size, 0);
+    }
+    let meta = displayed(rows(&mut session, "show stats_meta where db_name = 'test' and table_name = 'tu'"));
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0][5], "1");
+}

@@ -1492,8 +1492,7 @@ impl<'s> ClusterServerSession<'s> {
     /// Go `preSplitAndScatterTable` after CREATE TABLE, on a node whose
     /// `split-table` is on (Go `EnableSplitTableRegion`).
     fn pre_split_created_tables(&mut self, created: &[i64]) {
-        if created.is_empty() || !tidb_config::config_tree::config::get_global_config().split_table
-        {
+        if created.is_empty() {
             return;
         }
         let regions = self.session.region_store();

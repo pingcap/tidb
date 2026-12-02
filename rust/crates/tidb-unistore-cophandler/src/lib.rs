@@ -278,6 +278,45 @@ fn handle_cop_dag_request(
     store: &dyn tidb_unistore_dbreader::DbReader,
     req: &coprocessor::Request,
 ) -> coprocessor::Response {
+    if let Some(cache_version) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler/mockCopCacheInUnistore")
+    {
+        if req.is_cache_enabled {
+            let cache_version = cache_version.int() as u64;
+            if cache_version == req.cache_if_match_version {
+                return coprocessor::Response {
+                    is_cache_hit: true,
+                    cache_last_version: cache_version,
+                    ..coprocessor::Response::default()
+                };
+            }
+            // Go's deferred marking of whatever the request answers.
+            let mut resp = handle_cop_dag_request_uncached(store, req);
+            resp.can_be_cached = true;
+            resp.cache_last_version = cache_version;
+            // Go's `ExecDetailsV2.TimeDetail` is the very `ExecDetails`
+            // object (`genRespWithMPPExec`), so the 500ms reaches both.
+            let aliased = resp.exec_details.as_ref().is_some_and(|details| details.time_detail.is_some());
+            resp.exec_details
+                .get_or_insert_with(Default::default)
+                .time_detail
+                .get_or_insert_with(Default::default)
+                .process_wall_time_ms = 500;
+            if aliased {
+                if let Some(time_detail) = resp.exec_details_v2.as_mut().and_then(|details| details.time_detail.as_mut()) {
+                    time_detail.process_wall_time_ms = 500;
+                }
+            }
+            return resp;
+        }
+    }
+    handle_cop_dag_request_uncached(store, req)
+}
+
+fn handle_cop_dag_request_uncached(
+    store: &dyn tidb_unistore_dbreader::DbReader,
+    req: &coprocessor::Request,
+) -> coprocessor::Response {
     let start_time = std::time::Instant::now();
     let context = match build_dag(req) {
         Ok(context) => context,
