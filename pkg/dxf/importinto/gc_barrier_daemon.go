@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -36,10 +37,19 @@ const (
 	gcBarrierTTL = 5 * time.Minute
 	// gcBarrierInterval is the cadence for renewing active query snapshot barriers.
 	gcBarrierInterval = time.Minute
-	// gcBarrierTaskTimeout bounds per-task PD RPCs so a slow task cannot
-	// delay subsequent tasks past gcBarrierTTL.
+	// gcBarrierTaskTimeout bounds per-keyspace PD RPCs so a slow call cannot
+	// block a renewal worker indefinitely.
 	gcBarrierTaskTimeout = 15 * time.Second
+	// gcBarrierConcurrency bounds concurrent metadata fetches and per-keyspace
+	// PD renewals within a round so slow calls do not starve later tasks past gcBarrierTTL.
+	gcBarrierConcurrency = 8
 )
+
+type querySnapshotTarget struct {
+	keyspace string
+	taskID   int64
+	readTS   uint64
+}
 
 // gcBarrierDaemon keeps the ReadTS of IMPORT INTO ... FROM SELECT tasks
 // from GC until their query step finishes, including while tasks wait for
@@ -47,8 +57,11 @@ const (
 // gcBarrierTTL once renewal stops.
 type gcBarrierDaemon struct {
 	param scheduler.OwnerDaemonParam
+	// barrierTTL overrides gcBarrierTTL in tests when non-zero.
+	barrierTTL time.Duration
+
+	mu sync.Mutex
 	// ksIDs caches keyspace name -> keyspace ID for this ownership term.
-	// Only accessed from Run's goroutine.
 	ksIDs map[string]uint32
 }
 
@@ -57,6 +70,13 @@ func (d *gcBarrierDaemon) logger() *zap.Logger {
 		return d.param.Logger
 	}
 	return logutil.BgLogger()
+}
+
+func (d *gcBarrierDaemon) ttl() time.Duration {
+	if d.barrierTTL > 0 {
+		return d.barrierTTL
+	}
+	return gcBarrierTTL
 }
 
 // needKeep selects the steps that still read at ReadTS.
@@ -97,37 +117,106 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 		}
 		return
 	}
+	var eligible []int64
 	for _, basic := range tasks {
-		if ctx.Err() != nil {
-			return
-		}
 		if basic.Type != proto.ImportInto || basic.IsDone() || !d.needKeep(basic) {
 			continue
 		}
-		if err := d.keepTask(ctx, basic.ID); err != nil && ctx.Err() == nil {
-			d.logger().Warn("keep query snapshot failed", zap.Int64("task-id", basic.ID), zap.Error(err))
-		}
+		eligible = append(eligible, basic.ID)
 	}
+	if len(eligible) == 0 {
+		return
+	}
+
+	// Collect the oldest ReadTS per keyspace so one PD barrier renewal protects
+	// all queued, paused, and running query tasks in that keyspace. Using the
+	// ReadTS in the barrier ID ensures a partial fetch failure never overwrites
+	// an older task's existing barrier.
+	var (
+		mu      sync.Mutex
+		minByKS = make(map[string]querySnapshotTarget)
+	)
+	runBounded(ctx, eligible, func(taskID int64) {
+		target, need, err := d.readTaskSnapshot(ctx, taskID)
+		if err != nil {
+			if ctx.Err() == nil {
+				d.logger().Warn("read query snapshot metadata failed", zap.Int64("task-id", taskID), zap.Error(err))
+			}
+			return
+		}
+		if !need {
+			return
+		}
+		mu.Lock()
+		if cur, ok := minByKS[target.keyspace]; !ok || target.readTS < cur.readTS {
+			minByKS[target.keyspace] = target
+		}
+		mu.Unlock()
+	})
+	if len(minByKS) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	targets := make([]querySnapshotTarget, 0, len(minByKS))
+	for _, target := range minByKS {
+		targets = append(targets, target)
+	}
+	runBounded(ctx, targets, func(target querySnapshotTarget) {
+		callCtx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
+		defer cancel()
+		if err := d.setGCBarrier(callCtx, target.keyspace, target.readTS); err != nil && ctx.Err() == nil {
+			d.logger().Warn("keep query snapshot failed",
+				zap.String("keyspace", target.keyspace),
+				zap.Int64("task-id", target.taskID),
+				zap.Uint64("read-ts", target.readTS),
+				zap.Error(err))
+		}
+	})
 }
 
-func (d *gcBarrierDaemon) keepTask(ctx context.Context, taskID int64) error {
+func runBounded[T any](ctx context.Context, items []T, fn func(T)) {
+	ch := make(chan T, len(items))
+	for _, item := range items {
+		ch <- item
+	}
+	close(ch)
+
+	var wg sync.WaitGroup
+	for range min(gcBarrierConcurrency, len(items)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				fn(item)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (d *gcBarrierDaemon) readTaskSnapshot(ctx context.Context, taskID int64) (querySnapshotTarget, bool, error) {
 	task, err := d.param.TaskManager.GetTaskByID(ctx, taskID)
 	if errors.ErrorEqual(err, storage.ErrTaskNotFound) {
-		return nil
+		return querySnapshotTarget{}, false, nil
 	}
 	if err != nil {
-		return err
+		return querySnapshotTarget{}, false, err
 	}
 	if task.IsDone() || !d.needKeep(&task.TaskBase) {
-		return nil
+		return querySnapshotTarget{}, false, nil
 	}
 	readTS, need, err := taskNeedKeepGC(task)
 	if err != nil || !need {
-		return err
+		return querySnapshotTarget{}, false, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
-	defer cancel()
-	return d.setGCBarrier(ctx, task.Keyspace, readTS)
+	return querySnapshotTarget{
+		keyspace: task.Keyspace,
+		taskID:   task.ID,
+		readTS:   readTS,
+	}, true, nil
 }
 
 func (d *gcBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string, readTS uint64) error {
@@ -139,20 +228,27 @@ func (d *gcBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string,
 	var ksID uint32
 	if keyspaceName == "" || keyspaceName == d.param.Store.GetKeyspace() {
 		ksID = uint32(d.param.Store.GetCodec().GetKeyspaceID())
-	} else if cached, ok := d.ksIDs[keyspaceName]; ok {
-		ksID = cached
 	} else {
-		meta, err := pdCli.LoadKeyspace(ctx, keyspaceName)
-		if err != nil {
-			return errors.Trace(err)
+		d.mu.Lock()
+		cached, ok := d.ksIDs[keyspaceName]
+		d.mu.Unlock()
+		if ok {
+			ksID = cached
+		} else {
+			meta, err := pdCli.LoadKeyspace(ctx, keyspaceName)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			ksID = meta.GetId()
+			d.mu.Lock()
+			if d.ksIDs == nil {
+				d.ksIDs = make(map[string]uint32)
+			}
+			d.ksIDs[keyspaceName] = ksID
+			d.mu.Unlock()
 		}
-		ksID = meta.GetId()
-		if d.ksIDs == nil {
-			d.ksIDs = make(map[string]uint32)
-		}
-		d.ksIDs[keyspaceName] = ksID
 	}
-	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, gcBarrierID(readTS), readTS, gcBarrierTTL)
+	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, gcBarrierID(readTS), readTS, d.ttl())
 	return errors.Trace(err)
 }
 
