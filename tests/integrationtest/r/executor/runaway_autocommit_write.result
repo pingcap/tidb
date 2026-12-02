@@ -38,12 +38,13 @@ DROP TABLE runaway_write;
 DROP RESOURCE GROUP runaway_write_rg;
 CREATE RESOURCE GROUP runaway_temp_rg RU_PER_SEC=10000 QUERY_LIMIT=(EXEC_ELAPSED='5ms' ACTION=KILL);
 CREATE TEMPORARY TABLE runaway_local (i INT);
+INSERT INTO runaway_local VALUES (7);
 SET RESOURCE GROUP runaway_temp_rg;
 INSERT INTO runaway_local VALUES (SLEEP(0.05));
 Error 8253 (HY000): Query execution was interrupted, identified as runaway query [<elapsed-time limit>]
 SET RESOURCE GROUP default;
-SELECT COUNT(*) FROM runaway_local;
-COUNT(*)
-0
+SELECT i FROM runaway_local ORDER BY i;
+i
+7
 DROP TABLE runaway_local;
 DROP RESOURCE GROUP runaway_temp_rg;

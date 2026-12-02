@@ -31,11 +31,12 @@ DROP TABLE runaway_write;
 DROP RESOURCE GROUP runaway_write_rg;
 CREATE RESOURCE GROUP runaway_temp_rg RU_PER_SEC=10000 QUERY_LIMIT=(EXEC_ELAPSED='5ms' ACTION=KILL);
 CREATE TEMPORARY TABLE runaway_local (i INT);
+INSERT INTO runaway_local VALUES (7);
 SET RESOURCE GROUP runaway_temp_rg;
 --replace_regex /(ElapsedTime = |runaway exceed tidb side).*/<elapsed-time limit>]/
 --error 8253
 INSERT INTO runaway_local VALUES (SLEEP(0.05));
 SET RESOURCE GROUP default;
-SELECT COUNT(*) FROM runaway_local;
+SELECT i FROM runaway_local ORDER BY i;
 DROP TABLE runaway_local;
 DROP RESOURCE GROUP runaway_temp_rg;

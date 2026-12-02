@@ -620,7 +620,7 @@ func (s *session) doCommit(ctx context.Context) error {
 		return err
 	}
 
-	err = s.commitTxnWithTemporaryData(tikvutil.SetSessionID(ctx, sessVars.ConnectionID), &s.txn)
+	err = s.commitTxnWithTemporaryData(tikvutil.SetSessionID(ctx, sessVars.ConnectionID), w)
 	if err != nil {
 		err = s.handleAssertionFailure(ctx, err)
 	}
@@ -732,7 +732,18 @@ func (s *session) handleAssertionFailure(ctx context.Context, err error) error {
 	return newErr
 }
 
-func (s *session) commitTxnWithTemporaryData(ctx context.Context, txn kv.Transaction) error {
+func (s *session) commitTxnWithTemporaryData(ctx context.Context, w kv.WriteRunawayPolicy) error {
+	commit := func() error {
+		if err := s.txn.Commit(ctx); err != nil {
+			return err
+		}
+		// With no remote mutations, client-go returns without admission or a commit TS.
+		// Check the local write before publishing any staged temporary-table data.
+		if w != nil && s.txn.lastCommitTS == 0 {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
+		return nil
+	}
 	sessVars := s.sessionVars
 	txnTempTables := sessVars.TxnCtx.TemporaryTables
 	if len(txnTempTables) == 0 {
@@ -740,7 +751,7 @@ func (s *session) commitTxnWithTemporaryData(ctx context.Context, txn kv.Transac
 			ms := v.(int)
 			time.Sleep(time.Millisecond * time.Duration(ms))
 		})
-		return txn.Commit(ctx)
+		return commit()
 	}
 
 	sessionData := sessVars.TemporaryTableData
@@ -811,7 +822,7 @@ func (s *session) commitTxnWithTemporaryData(ctx context.Context, txn kv.Transac
 		}
 	}
 
-	err := txn.Commit(ctx)
+	err := commit()
 	if err != nil {
 		return err
 	}
