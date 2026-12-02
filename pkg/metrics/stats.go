@@ -76,7 +76,7 @@ func InitStatsMetrics() {
 			Namespace: "tidb",
 			Subsystem: "statistics",
 			Name:      "auto_analyze_max_table_failures",
-			Help:      "Largest number of failed auto analyze jobs of a single table in the last 24 hours. Only reported by the stats owner.",
+			Help:      "Largest number of failed auto analyze jobs of a single table or partition in the last 24 hours. Non-owner instances report 0.",
 		})
 
 	AutoAnalyzeTableFailuresUpdateTime = metricscommon.NewGauge(
@@ -84,7 +84,7 @@ func InitStatsMetrics() {
 			Namespace: "tidb",
 			Subsystem: "statistics",
 			Name:      "auto_analyze_max_table_failures_update_timestamp_seconds",
-			Help:      "Unix time of the last successful update of auto_analyze_max_table_failures. Only reported by the stats owner.",
+			Help:      "Unix time of the last successful update of auto_analyze_max_table_failures. Non-owner instances report 0.",
 		})
 
 	StatsInaccuracyRate = metricscommon.NewHistogram(
