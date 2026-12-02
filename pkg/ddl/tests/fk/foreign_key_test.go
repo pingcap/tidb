@@ -1877,13 +1877,25 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustGetErrCode("update parent_4 set id = 44 where id = 4", errno.ErrProtectedTableMode)
 	tk.MustGetErrCode("insert into parent_4 values (4, 'parent_44') on duplicate key update id =44", errno.ErrProtectedTableMode)
 
-	// 3. Parent in Import mode rejects child INSERT / UPDATE that checks the parent FK.
+	// 3. Parent in Import mode rejects child INSERT / UPDATE that checks the parent FK,
+	// including inside an already-open transaction whose snapshot InfoSchema saw the parent as Normal.
 	parent1Info := getTableInfo(t, domain, "test", "parent_1")
 	childCascadeInfo := getTableInfo(t, domain, "test", "child_delete_cascade")
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeNormal)
+	tkStale := testkit.NewTestKit(t, store)
+	tkStale.MustExec("use test")
+	tkStale.MustExec("prepare stmt_fk_ins from 'insert into child_delete_cascade values(?, ?)'")
+	tkStale.MustExec("begin")
+	tkStale.MustQuery("select count(*) from child_delete_cascade").Check(testkit.Rows("1"))
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
 	tk.MustGetErrCode("insert into child_delete_cascade values(999, 1)", errno.ErrProtectedTableMode)
 	tk.MustGetErrCode("update child_delete_cascade set parent_id = 1 where id = 111", errno.ErrProtectedTableMode)
+	tkStale.MustGetErrCode("insert into child_delete_cascade values(999, 1)", errno.ErrProtectedTableMode)
+	tkStale.MustGetErrCode("update child_delete_cascade set parent_id = 1 where id = 111", errno.ErrProtectedTableMode)
+	tkStale.MustExec("set @id = 998, @pid = 1")
+	tkStale.MustGetErrCode("execute stmt_fk_ins using @id, @pid", errno.ErrProtectedTableMode)
+	tkStale.MustExec("rollback")
+	tkStale.MustExec("deallocate prepare stmt_fk_ins")
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeImport)
 

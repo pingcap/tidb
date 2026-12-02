@@ -337,8 +337,8 @@ type PlanBuilder struct {
 	// Retain raw result dependencies for RESTRICT ON checks after masking has
 	// replaced an output expression with a constant.
 	maskingSourcePlans map[int]base.LogicalPlan
-	// viewTables records tables resolved while expanding views so CheckTableMode
-	// can reject queries reading protected tables through views.
+	// viewTables records tables resolved outside ResolveContext (such as expanded
+	// views and out-of-place MV refresh targets) so CheckTableMode can validate them.
 	viewTables []*model.TableInfo
 	// Check whether the current building query is a CTE
 	isCTE bool

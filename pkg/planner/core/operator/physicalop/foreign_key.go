@@ -417,7 +417,7 @@ func buildOnDeleteOrUpdateFKTrigger(ctx base.PlanContext, is infoschema.InfoSche
 	if fk == nil || fk.Version < 1 {
 		return nil, nil, nil
 	}
-	if err := dbutil.CheckTableModeIsNormal(childTable.Meta().Name, childTable.Meta().Mode); err != nil {
+	if err := checkFKTableModeIsNormal(ctx, referredFK.ChildSchema, childTable.Meta()); err != nil {
 		return nil, nil, err
 	}
 	var fkReferOption ast.ReferOptionType
@@ -463,7 +463,7 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	if err != nil {
 		return nil, nil
 	}
-	if err := dbutil.CheckTableModeIsNormal(referTable.Meta().Name, referTable.Meta().Mode); err != nil {
+	if err := checkFKTableModeIsNormal(ctx, fk.RefSchema, referTable.Meta()); err != nil {
 		return nil, err
 	}
 	fkCheck, err := buildFKCheck(ctx, referTable, fk.RefCols, failedErr)
@@ -473,6 +473,25 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	fkCheck.CheckExist = true
 	fkCheck.FK = fk
 	return fkCheck, nil
+}
+
+func checkFKTableModeIsNormal(ctx base.PlanContext, schemaName ast.CIStr, tblInfo *model.TableInfo) error {
+	if err := dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode); err != nil {
+		return err
+	}
+	if latestIS := ctx.GetLatestISWithoutSessExt(); latestIS != nil {
+		if latestTbl, ok := latestIS.TableInfoByID(tblInfo.ID); ok && latestTbl != nil {
+			if err := dbutil.CheckTableModeIsNormal(latestTbl.Name, latestTbl.Mode); err != nil {
+				return err
+			}
+		}
+		if latestByName, err := latestIS.TableInfoByName(schemaName, tblInfo.Name); err == nil && latestByName != nil && latestByName.ID != tblInfo.ID {
+			if err := dbutil.CheckTableModeIsNormal(latestByName.Name, latestByName.Mode); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func buildFKCheckForReferredFK(ctx base.PlanContext, childTable table.Table, fk *model.FKInfo, referredFK *model.ReferredFKInfo) (*FKCheck, error) {

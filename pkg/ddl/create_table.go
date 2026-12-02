@@ -302,6 +302,10 @@ func (w *worker) onCreateMaterializedViewShadow(jobCtx *jobContext, job *model.J
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrInvalidDDLState.GenWithStackByArgs("table", sourceMViewInfo.State)
 	}
+	if err = checkTableModeIsNormal(sourceMViewInfo); err != nil {
+		job.State = model.JobStateCancelled
+		return ver, err
+	}
 	shadowTblInfo, err = createTable(w, jobCtx, job, &asAutoIDRequirement{store: w.store, autoidCli: w.autoidCli}, args)
 	if err != nil {
 		return ver, errors.Trace(err)

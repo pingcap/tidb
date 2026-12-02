@@ -148,6 +148,46 @@ func TestTableModeBasic(t *testing.T) {
 	} {
 		tk.MustGetErrCode(stmt, errno.ErrProtectedTableMode)
 	}
+
+	// Verify out-of-place materialized view refresh, shadow creation, and cutover
+	// reject a materialized view that is not in TableModeNormal.
+	tk.MustExec("set tidb_mview_enable = on")
+	tk.MustExec("create table t_mv_base(a int not null, b int not null)")
+	tk.MustExec("insert into t_mv_base values(1, 10)")
+	tk.MustExec("create materialized view log on t_mv_base(a, b)")
+	tk.MustExec("create materialized view mv_mode_protected(a, s, cnt) as select a, sum(b), count(1) from t_mv_base group by a")
+	mvTblInfo := getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvTblInfo, model.TableModeImport)
+	tk.MustGetErrCode("refresh materialized view mv_mode_protected complete out of place", errno.ErrProtectedTableMode)
+	shadowBlocked, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: ast.NewCIStr("__mv_shadow_blocked")}, mvTblInfo, &ast.CreateTableStmt{})
+	require.NoError(t, err)
+	shadowBlocked.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mvTblInfo.ID}
+	err = de.CreateMaterializedViewShadowTable(tk.Session(), dbInfo.ID, dbInfo.Name, shadowBlocked)
+	require.ErrorContains(t, err, "is in mode Import")
+
+	// Also verify cutover is rejected if the MV transitions out of Normal after the shadow table exists.
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvTblInfo, model.TableModeNormal)
+	mvTblInfo = getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	shadowForCutoverName := ast.NewCIStr("__mv_shadow_cutover_blocked")
+	shadowForCutover, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowForCutoverName}, mvTblInfo, &ast.CreateTableStmt{})
+	require.NoError(t, err)
+	shadowForCutover.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mvTblInfo.ID}
+	require.NoError(t, de.CreateMaterializedViewShadowTable(tk.Session(), dbInfo.ID, dbInfo.Name, shadowForCutover))
+	shadowCreatedInfo := getClonedTableInfoFromDomain(t, "test", shadowForCutoverName.O, domain)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvTblInfo, model.TableModeImport)
+	mvImportInfo := getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	mvRev := mvImportInfo.Revision
+	err = de.RefreshMaterializedViewCompleteOutOfPlaceCutover(
+		tk.Session(), dbInfo.ID, dbInfo.Name, mvImportInfo.Name, mvImportInfo.ID, shadowCreatedInfo.ID,
+		1, nil, &mvRev, 0, true, nil, false,
+	)
+	require.ErrorContains(t, err, "is in mode Import")
+	testutil.CheckTableMode(t, store, dbInfo, mvImportInfo, model.TableModeImport)
+	require.NoError(t, de.DropMaterializedViewShadowTable(tk.Session(), dbInfo.Name, shadowForCutoverName))
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvImportInfo, model.TableModeNormal)
+	tk.MustExec("drop materialized view mv_mode_protected")
+	tk.MustExec("drop materialized view log on t_mv_base")
+	tk.MustExec("drop table t_mv_base")
 	// special case allow admin checksum table for import into
 	tk.MustExec("admin checksum table t1_restore_import;")
 
