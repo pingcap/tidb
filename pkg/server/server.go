@@ -354,13 +354,9 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 		go func() {
 			for range time.Tick(time.Hour * 24 * 30) { // 30 days
 				logutil.BgLogger().Info("Rotating automatically created TLS Certificates")
-				tlsConfig, _, err = util.LoadTLSCertificates(
-					s.cfg.Security.SSLCA, s.cfg.Security.SSLKey, s.cfg.Security.SSLCert,
-					s.cfg.Security.AutoTLS, s.cfg.Security.RSAKeySize)
-				if err != nil {
+				if err := s.rotateAutoTLSCertificates(); err != nil {
 					logutil.BgLogger().Warn("TLS Certificate rotation failed", zap.Error(err))
 				}
-				atomic.StorePointer(&s.tlsConfig, unsafe.Pointer(tlsConfig))
 			}
 		}()
 	}
@@ -376,6 +372,17 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	}
 	variable.RegisterStatistics(s)
 	return s, nil
+}
+
+func (s *Server) rotateAutoTLSCertificates() error {
+	tlsConfig, _, err := util.LoadTLSCertificates(
+		s.cfg.Security.SSLCA, s.cfg.Security.SSLKey, s.cfg.Security.SSLCert,
+		s.cfg.Security.AutoTLS, s.cfg.Security.RSAKeySize)
+	if err != nil {
+		return err
+	}
+	s.UpdateTLSConfig(tlsConfig)
+	return nil
 }
 
 // InitTiDBListener prepares the MySQL protocol listener before activation succeeds.
