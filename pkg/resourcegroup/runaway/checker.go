@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -81,6 +82,7 @@ func NewChecker(
 		// avoid setting deadline if the threshold is 0
 		if settings.Rule.ExecElapsedTimeMs != 0 {
 			c.deadline = startTime.Add(time.Duration(settings.Rule.ExecElapsedTimeMs) * time.Millisecond)
+			failpoint.InjectCall("mockRunawayDeadline", resourceGroupName, &c.deadline)
 		}
 		c.ruThreshold = settings.Rule.RequestUnit
 		c.processedKeysThreshold = settings.Rule.ProcessedKeys
@@ -90,6 +92,11 @@ func NewChecker(
 
 // DeriveChecker derives a RunawayChecker from the given resource group
 func (rm *Manager) DeriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest string, startTime time.Time) *Checker {
+	// Diagnostic queries must not enforce runaway rules or produce records for
+	// the disabled background flush loop.
+	if diagnosticmode.Enabled() {
+		return nil
+	}
 	group, err := rm.ResourceGroupCtl.GetResourceGroup(resourceGroupName)
 	if err != nil || group == nil {
 		logutil.BgLogger().Warn("cannot setup up runaway checker", zap.Error(err))
@@ -351,6 +358,7 @@ func (r *Checker) CheckThresholds(ruDetail *util.RUDetails, processKeys int64, e
 	if err != nil && strings.HasPrefix(err.Error(), "Coprocessor task terminated due to exceeding the deadline") {
 		checkTime = now
 	}
+	failpoint.InjectCall("mockRunawayCheckTime", r.resourceGroupName, r.deadline, &checkTime)
 	// add the processed keys to the total processed keys.
 	atomic.AddInt64(&r.totalProcessedKeys, processKeys)
 	totalProcessedKeys := atomic.LoadInt64(&r.totalProcessedKeys)

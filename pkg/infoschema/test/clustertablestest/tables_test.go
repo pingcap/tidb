@@ -126,6 +126,8 @@ func TestInfoSchemaFieldValue(t *testing.T) {
 	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 's'").Check(
 		testkit.Rows("s 13"))
 	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 'S'").Check(
+		testkit.Rows())
+	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 'S' collate utf8mb4_general_ci").Check(
 		testkit.Rows("s 13"))
 	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 's2'").Check(
 		testkit.Rows("s2 30"))
@@ -506,6 +508,7 @@ func TestSlowQuery(t *testing.T) {
 			"update t set i = 2;",
 			"null",
 			"select * from t_slim;",
+			"",
 		},
 		{"2021-09-08 14:39:54.506967",
 			"427578666238083075",
@@ -604,6 +607,7 @@ func TestSlowQuery(t *testing.T) {
 			"",
 			"null",
 			"INSERT INTO ...;",
+			"",
 		},
 	}
 
@@ -661,7 +665,7 @@ INSERT INTO ...;
 
 	// check schema
 	tk.MustQuery(`select COUNT(*) from information_schema.columns
-WHERE table_name = 'slow_query' and column_name = '` + columnName + `'`).
+WHERE table_name = 'SLOW_QUERY' and column_name = '` + columnName + `'`).
 		Check(testkit.Rows("1"))
 
 	// check select
@@ -825,22 +829,22 @@ func TestStmtSummaryTable(t *testing.T) {
 		)
 		AND column_name IN (
 			'AVG_IA_REMOTE_READ_SEGMENT_COUNT',
-			'IA_REMOTE_EXEC_COUNT',
+			'IA_EXEC_COUNT',
 			'MAX_IA_REMOTE_READ_SEGMENT_COUNT'
 		)
 		ORDER BY table_name, column_name
 	`).Check(testkit.Rows(
 		"CLUSTER_STATEMENTS_SUMMARY AVG_IA_REMOTE_READ_SEGMENT_COUNT",
-		"CLUSTER_STATEMENTS_SUMMARY IA_REMOTE_EXEC_COUNT",
+		"CLUSTER_STATEMENTS_SUMMARY IA_EXEC_COUNT",
 		"CLUSTER_STATEMENTS_SUMMARY MAX_IA_REMOTE_READ_SEGMENT_COUNT",
 		"CLUSTER_STATEMENTS_SUMMARY_HISTORY AVG_IA_REMOTE_READ_SEGMENT_COUNT",
-		"CLUSTER_STATEMENTS_SUMMARY_HISTORY IA_REMOTE_EXEC_COUNT",
+		"CLUSTER_STATEMENTS_SUMMARY_HISTORY IA_EXEC_COUNT",
 		"CLUSTER_STATEMENTS_SUMMARY_HISTORY MAX_IA_REMOTE_READ_SEGMENT_COUNT",
 		"STATEMENTS_SUMMARY AVG_IA_REMOTE_READ_SEGMENT_COUNT",
-		"STATEMENTS_SUMMARY IA_REMOTE_EXEC_COUNT",
+		"STATEMENTS_SUMMARY IA_EXEC_COUNT",
 		"STATEMENTS_SUMMARY MAX_IA_REMOTE_READ_SEGMENT_COUNT",
 		"STATEMENTS_SUMMARY_HISTORY AVG_IA_REMOTE_READ_SEGMENT_COUNT",
-		"STATEMENTS_SUMMARY_HISTORY IA_REMOTE_EXEC_COUNT",
+		"STATEMENTS_SUMMARY_HISTORY IA_EXEC_COUNT",
 		"STATEMENTS_SUMMARY_HISTORY MAX_IA_REMOTE_READ_SEGMENT_COUNT",
 	))
 	tk.MustQuery(`
@@ -853,6 +857,7 @@ func TestStmtSummaryTable(t *testing.T) {
 			'CLUSTER_STATEMENTS_SUMMARY_HISTORY'
 		)
 		AND column_name IN (
+			'IA_REMOTE_EXEC_COUNT',
 			'AVG_IA_READ_SEGMENT_COUNT',
 			'MAX_IA_READ_SEGMENT_COUNT'
 		)

@@ -87,6 +87,7 @@ const (
 	DatabaseOptionCollate
 	DatabaseOptionEncryption
 	DatabaseSetTiFlashReplica
+	DatabaseOptionReadOnly
 	DatabaseOptionPlacementPolicy = DatabaseOptionType(PlacementOptionPolicy)
 )
 
@@ -133,6 +134,10 @@ func (n *DatabaseOption) Restore(ctx *format.RestoreCtx) error {
 			}
 			ctx.WriteString(v)
 		}
+	case DatabaseOptionReadOnly:
+		ctx.WriteKeyWord("READ ONLY")
+		ctx.WritePlain(" = ")
+		ctx.WritePlain(n.Value)
 	default:
 		return errors.Errorf("invalid DatabaseOptionType: %d", n.Tp)
 	}
@@ -535,6 +540,8 @@ const (
 	// MariaDB period markers for restore only; no engine semantics.
 	ColumnOptionMariaDBRowStart
 	ColumnOptionMariaDBRowEnd
+	// ColumnOptionSRID is the SRID attribute of a geometry column.
+	ColumnOptionSRID
 )
 
 var (
@@ -572,6 +579,8 @@ type ColumnOption struct {
 	ConstraintName      string
 	PrimaryKeyTp        PrimaryKeyType
 	SecondaryEngineAttr string
+	// SRID is only for ColumnOptionSRID.
+	SRID uint32
 }
 
 // Restore implements Node interface.
@@ -698,6 +707,9 @@ func (n *ColumnOption) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord("GENERATED ALWAYS AS ROW START")
 	case ColumnOptionMariaDBRowEnd:
 		ctx.WriteKeyWord("GENERATED ALWAYS AS ROW END")
+	case ColumnOptionSRID:
+		ctx.WriteKeyWord("SRID ")
+		ctx.WritePlainf("%d", n.SRID)
 	default:
 		return errors.New("An error occurred while splicing ColumnOption")
 	}
@@ -965,6 +977,8 @@ const (
 	// It will be rewritten into ConstraintColumnar after preprocessor phase.
 	ConstraintVector
 	ConstraintColumnar
+	// ConstraintSpatial is only used in AST. The preprocessor rejects it.
+	ConstraintSpatial
 )
 
 // Constraint is constraint for table definition.
@@ -1019,6 +1033,8 @@ func (n *Constraint) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord("UNIQUE INDEX")
 	case ConstraintFulltext:
 		ctx.WriteKeyWord("FULLTEXT")
+	case ConstraintSpatial:
+		ctx.WriteKeyWord("SPATIAL")
 	case ConstraintCheck:
 		if n.Name != "" {
 			ctx.WriteKeyWord("CONSTRAINT ")
@@ -1805,18 +1821,22 @@ func (n *MViewRefreshClause) Restore(ctx *format.RestoreCtx) error {
 type CreateMaterializedViewStmt struct {
 	ddlNode
 
-	ViewName   *TableName
-	Cols       []CIStr
-	Comment    string
-	Refresh    *MViewRefreshClause
-	Attributes string
-	Options    []*TableOption
-	Select     ResultSetNode
+	IfNotExists bool
+	ViewName    *TableName
+	Cols        []CIStr
+	Comment     string
+	Refresh     *MViewRefreshClause
+	Attributes  string
+	Options     []*TableOption
+	Select      ResultSetNode
 }
 
 // Restore implements Node interface.
 func (n *CreateMaterializedViewStmt) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW ")
+	if n.IfNotExists {
+		ctx.WriteKeyWord("IF NOT EXISTS ")
+	}
 	if err := n.ViewName.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewStmt.ViewName")
 	}
@@ -1949,6 +1969,7 @@ func (n *MLogAccumulationAlertClause) Restore(ctx *format.RestoreCtx) error {
 type CreateMaterializedViewLogStmt struct {
 	ddlNode
 
+	IfNotExists       bool
 	Table             *TableName
 	Cols              []CIStr
 	Options           []*TableOption
@@ -1958,7 +1979,11 @@ type CreateMaterializedViewLogStmt struct {
 
 // Restore implements Node interface.
 func (n *CreateMaterializedViewLogStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW LOG ON ")
+	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW LOG ")
+	if n.IfNotExists {
+		ctx.WriteKeyWord("IF NOT EXISTS ")
+	}
+	ctx.WriteKeyWord("ON ")
 	if err := n.Table.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewLogStmt.Table")
 	}
@@ -3470,6 +3495,26 @@ func NormalizeTableAffinityLevel(s string) (string, bool) {
 	}
 }
 
+// The values of AFFINITY_POLICY, which PD stores as the balance policy of an affinity group.
+const (
+	// TableAffinityPolicyAuto lets PD balance the affinity groups of the partitions of a table.
+	TableAffinityPolicyAuto = "auto"
+	// TableAffinityPolicyFixed keeps the targets of the affinity groups.
+	TableAffinityPolicyFixed = "fixed"
+)
+
+// NormalizeTableAffinityPolicy lowers the case of an AFFINITY_POLICY value and
+// reports whether it is valid. Unlike AFFINITY, an empty value is invalid.
+func NormalizeTableAffinityPolicy(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	switch lower {
+	case TableAffinityPolicyAuto, TableAffinityPolicyFixed:
+		return lower, true
+	default:
+		return s, false
+	}
+}
+
 // TableOption is used for parsing table option from SQL.
 type TableOption struct {
 	node
@@ -4066,6 +4111,10 @@ const (
 	AlterTableDropMaskingPolicy
 	AlterTableModifyMaskingPolicyExpression
 	AlterTableModifyMaskingPolicyRestrictOn
+	// AlterTableAffinityPolicy sets the balance policy of the affinity groups of a table.
+	AlterTableAffinityPolicy
+	// AlterTablePartitionAffinityPolicy sets the balance policy of the affinity group of a partition.
+	AlterTablePartitionAffinityPolicy
 )
 
 // LockType is the type for AlterTableSpec.
@@ -4172,6 +4221,8 @@ type AlterTableSpec struct {
 	MaskingPolicyState       MaskingPolicyState
 	AttributesSpec           *AttributesSpec
 	StatsOptionsSpec         *StatsOptionsSpec
+	// AffinityPolicy is the value of AFFINITY_POLICY as written in the statement.
+	AffinityPolicy string
 }
 
 type TiFlashReplicaSpec struct {
@@ -4790,6 +4841,20 @@ func (n *AlterTableSpec) Restore(ctx *format.RestoreCtx) error {
 		if err := spec.Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore AlterTableSpec.AttributesSpec")
 		}
+	case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
+		if n.Tp == AlterTablePartitionAffinityPolicy {
+			ctx.WriteKeyWord("PARTITION ")
+			ctx.WriteName(n.PartitionNames[0].O)
+			ctx.WritePlain(" ")
+		}
+		ctx.WriteKeyWord("AFFINITY_POLICY ")
+		ctx.WritePlain("= ")
+		// Round-trip the policy in the source SQL mode unless escaping was requested.
+		valueCtx := *ctx
+		if !n.noBackslashEscapes {
+			valueCtx.Flags |= format.RestoreStringEscapeBackslash
+		}
+		valueCtx.WriteString(n.AffinityPolicy)
 	case AlterTableCache:
 		ctx.WriteKeyWord("CACHE")
 	case AlterTableNoCache:
@@ -4928,6 +4993,29 @@ func (n *AlterTableStmt) HaveOnlyPlacementOptions() bool {
 
 // Restore implements Node interface.
 func (n *AlterTableStmt) Restore(ctx *format.RestoreCtx) error {
+	if ctx.Flags.HasTiDBSpecialCommentFlag() && len(n.Specs) > 0 {
+		switch n.Specs[len(n.Specs)-1].Tp {
+		case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
+			var body strings.Builder
+			bodyCtx := *ctx
+			bodyCtx.In = &body
+			if err := n.restore(&bodyCtx); err != nil {
+				return err
+			}
+			// A server skipping the comment stops at the first closing delimiter.
+			if strings.Contains(body.String(), "*/") {
+				return errors.New("cannot restore ALTER TABLE AFFINITY_POLICY as a TiDB special comment: statement contains a comment terminator")
+			}
+			return ctx.WriteWithSpecialComments(tidb.FeatureIDAffinityPolicy, func() error {
+				ctx.WritePlain(body.String())
+				return nil
+			})
+		}
+	}
+	return n.restore(ctx)
+}
+
+func (n *AlterTableStmt) restore(ctx *format.RestoreCtx) error {
 	if ctx.Flags.HasSkipPlacementRuleForRestoreFlag() && n.HaveOnlyPlacementOptions() {
 		return nil
 	}
@@ -4952,7 +5040,8 @@ func (n *AlterTableStmt) Restore(ctx *format.RestoreCtx) error {
 		specs = append(specs, spec)
 	}
 	for i, spec := range specs {
-		if i == 0 || spec.Tp == AlterTablePartition || spec.Tp == AlterTableRemovePartitioning || spec.Tp == AlterTableImportTablespace || spec.Tp == AlterTableDiscardTablespace {
+		if i == 0 || spec.Tp == AlterTablePartition || spec.Tp == AlterTableRemovePartitioning || spec.Tp == AlterTableImportTablespace || spec.Tp == AlterTableDiscardTablespace ||
+			spec.Tp == AlterTableAffinityPolicy || spec.Tp == AlterTablePartitionAffinityPolicy {
 			ctx.WritePlain(" ")
 		} else {
 			ctx.WritePlain(", ")

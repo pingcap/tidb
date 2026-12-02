@@ -21,6 +21,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -535,6 +536,9 @@ func (s *jobScheduler) deliveryJob(ctx context.Context, wk *worker, pool *worker
 				logutil.DDLLogger().Error("panic in deliveryJob", zap.Any("recover", r), zap.Stack("stack"))
 			}
 			failpoint.InjectCall("afterDeliveryJob", jobW)
+			// Job-scoped advisory locks must outlive individual steps and schema
+			// synchronization, but must not leak into the next job on this worker.
+			wk.sess.ReleaseAllAdvisoryLocks()
 			// Because there is a gap between `allIDs()` and `checkRunnable()`,
 			// we append unfinished job to pending atomically to prevent `getJob()`
 			// choosing another runnable job that involves the same schema object.
@@ -581,6 +585,14 @@ func (s *jobScheduler) deliveryJob(ctx context.Context, wk *worker, pool *worker
 					continue
 				}
 			}
+			if !slices.Equal(jobW.GetInvolvingSchemaInfo(), involvedSchemaInfos) {
+				// The job changed the objects it involves, for example a masking
+				// policy job whose table was renamed. Give it back to the
+				// scheduler to check its dependencies on the new objects.
+				logutil.DDLLogger().Info("job involves other schema objects now, reschedule it",
+					zap.Int64("job_id", jobID))
+				return
+			}
 		}
 	})
 }
@@ -592,15 +604,16 @@ func (s *jobScheduler) getJobRunCtx(trace *traceevent.Trace, jobID int64, traceI
 		newCtx = traceevent.ContextWithTraceID(newCtx, traceInfo.TraceID)
 	}
 	return &jobContext{
-		ctx:                  newCtx,
-		unSyncedJobTracker:   s.unSyncedTracker,
-		schemaVersionManager: s.schemaVerMgr,
-		infoCache:            s.infoCache,
-		autoidCli:            s.autoidCli,
-		store:                s.store,
-		schemaVerSyncer:      s.schemaVerSyncer,
-		eventPublishStore:    s.eventPublishStore,
-		sysTblMgr:            s.sysTblMgr,
+		ctx:                           newCtx,
+		unSyncedJobTracker:            s.unSyncedTracker,
+		schemaVersionManager:          s.schemaVerMgr,
+		infoCache:                     s.infoCache,
+		autoidCli:                     s.autoidCli,
+		store:                         s.store,
+		schemaVerSyncer:               s.schemaVerSyncer,
+		eventPublishStore:             s.eventPublishStore,
+		sysTblMgr:                     s.sysTblMgr,
+		storageClassTransitionManager: s.storageClassTransitionManager,
 
 		notifyCh: ch,
 		logger: tidblogutil.LoggerWithTraceInfo(

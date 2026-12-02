@@ -117,7 +117,7 @@ const (
 	ActionModifyEngineAttribute                 ActionType = 74
 	ActionAlterTableMode                        ActionType = 75
 	ActionRefreshMeta                           ActionType = 76
-	ActionModifySchemaReadOnly                  ActionType = 77 // reserve for database read-only feature
+	ActionModifySchemaReadOnly                  ActionType = 77
 	ActionAlterTableAffinity                    ActionType = 78
 	ActionAlterTableSoftDeleteInfo              ActionType = 79 // reserve for soft-delete feature
 	ActionModifySchemaSoftDeleteAndActiveActive ActionType = 80 // reserve for soft-delete and active-active feature
@@ -132,6 +132,14 @@ const (
 	ActionAlterMaterializedViewRefresh          ActionType = 89
 	ActionAlterMaterializedViewLogPurge         ActionType = 90
 	ActionAlterMaterializedViewAttributes       ActionType = 91
+	ActionMViewRefreshOutOfPlaceCutover         ActionType = 92
+	ActionCreateMaterializedViewShadow          ActionType = 93
+	ActionDropMaterializedViewShadow            ActionType = 94
+	// ActionAlterTableAffinityPolicy sets the balance policy of the affinity
+	// groups of a table in PD. It does not change the table metadata.
+	ActionAlterTableAffinityPolicy ActionType = 95
+	// ActionRecalculateStorageClassInterval is reserved for storage class interval recalculation.
+	ActionRecalculateStorageClassInterval ActionType = 96
 
 	// range [200, 256) is reserved for a downstream fork
 )
@@ -224,6 +232,11 @@ var ActionMap = map[ActionType]string{
 	ActionAlterMaterializedViewRefresh:          "alter materialized view refresh",
 	ActionAlterMaterializedViewLogPurge:         "alter materialized view log purge",
 	ActionAlterMaterializedViewAttributes:       "alter materialized view attributes",
+	ActionMViewRefreshOutOfPlaceCutover:         "refresh materialized view complete out-of-place cutover",
+	ActionCreateMaterializedViewShadow:          "create materialized view shadow table",
+	ActionDropMaterializedViewShadow:            "drop materialized view shadow table",
+	ActionAlterTableAffinityPolicy:              "alter table affinity policy",
+	ActionRecalculateStorageClassInterval:       "recalculate storage class interval",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.
@@ -239,10 +252,12 @@ func (action ActionType) String() string {
 }
 
 // ModifyColumnType is used to indicate what type of modify column job it is.
+type ModifyColumnType byte
+
 // Note: to maintain compatibility, value 6(mysql.TypeNull) should not be used here which may be used by older version of TiDB.
 // https://github.com/pingcap/tidb/blob/cf587d3793d7d147132d90eb1850981d3ec41780/pkg/ddl/modify_column.go#L998-L1004
 const (
-	ModifyTypeNone byte = iota
+	ModifyTypeNone ModifyColumnType = iota
 	// modify column that guarantees no reorganization or check is needed.
 	ModifyTypeNoReorg
 
@@ -260,7 +275,7 @@ const (
 )
 
 // ModifyTypeToString converts ModifyColumnType to string.
-func ModifyTypeToString(tp byte) string {
+func ModifyTypeToString(tp ModifyColumnType) string {
 	switch tp {
 	case ModifyTypeNone:
 		return "none"
@@ -300,6 +315,8 @@ const (
 	StateReplicaOnly
 	// StateGlobalTxnOnly means we can only use global txn for operator on this schema element
 	StateGlobalTxnOnly
+	// StatePendingReadOnly means this database is pending to be read-only.
+	StatePendingReadOnly
 	/*
 	 *  Please add the new state at the end to keep the values consistent across versions.
 	 */
@@ -322,6 +339,8 @@ func (s SchemaState) String() string {
 		return "replica only"
 	case StateGlobalTxnOnly:
 		return "global txn only"
+	case StatePendingReadOnly:
+		return "pending read only"
 	default:
 		return "none"
 	}
@@ -466,6 +485,10 @@ type Job struct {
 	// Only happens when tidb_enable_fast_create_table = on
 	// this field is useless since 8.3
 	LocalMode bool `json:"local_mode"`
+	// CheckSchemaReadOnly requires the owner to recheck writable schemas before
+	// the first step. The submitter's explicit replica-writer bypass clears it.
+	// A multi-schema parent consumes it before creating any sub-job proxies.
+	CheckSchemaReadOnly bool `json:"check_schema_read_only,omitempty"`
 
 	// SQLMode for executing DDL query.
 	SQLMode mysql.SQLMode `json:"sql_mode"`
@@ -906,12 +929,12 @@ func (job *Job) IsRollbackable() bool {
 	case ActionAddTablePartition:
 		return job.SchemaState == StateNone || job.SchemaState == StateReplicaOnly
 	case ActionDropColumn, ActionDropSchema, ActionDropTable, ActionDropSequence,
-		ActionDropMaterializedView, ActionDropMaterializedViewLog,
+		ActionDropMaterializedView, ActionDropMaterializedViewLog, ActionDropMaterializedViewShadow,
 		ActionDropForeignKey, ActionDropTablePartition:
 		return job.SchemaState == StatePublic
 	case ActionTruncateTablePartition:
 		return job.SchemaState == StatePublic || job.SchemaState == StateWriteOnly
-	case ActionRebaseAutoID, ActionShardRowID,
+	case ActionRebaseAutoID, ActionShardRowID, ActionMViewRefreshOutOfPlaceCutover,
 		ActionTruncateTable, ActionAddForeignKey, ActionRenameTable, ActionRenameTables,
 		ActionModifyTableCharsetAndCollate,
 		ActionModifySchemaCharsetAndCollate, ActionRepairTable,

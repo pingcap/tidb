@@ -214,6 +214,10 @@ func (e *Engine) finishWrite(ctx context.Context) error {
 	close(e.sstMetasChan)
 	e.unlock()
 	if err != nil {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		e.wg.Wait()
 		return errors.Trace(err)
 	}
 	e.wg.Wait()
@@ -938,6 +942,9 @@ func (e *Engine) flushLocalWriters(parentCtx context.Context) error {
 }
 
 func (e *Engine) flushEngineWithoutLock(ctx context.Context) error {
+	if e.getDB() == nil {
+		return errorEngineClosed
+	}
 	if err := e.flushLocalWriters(ctx); err != nil {
 		return err
 	}
@@ -1487,6 +1494,9 @@ func (sw *sstWriter) writeKVs(kvs []common.KvPair) error {
 	}
 	sw.totalCount += int64(len(kvs))
 	sw.maxKey = append(sw.maxKey[:0], sw.lastKey...)
+	// Keys may reference Writer.sortedKeyBuf, which is reused across batches.
+	// Keep lastKey in the stable maxKey buffer for the next call.
+	sw.lastKey = sw.maxKey
 	return nil
 }
 

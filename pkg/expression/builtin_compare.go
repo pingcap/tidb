@@ -1234,6 +1234,7 @@ type builtinIntervalIntSig struct {
 func (b *builtinIntervalIntSig) Clone() builtinFunc {
 	newSig := &builtinIntervalIntSig{}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.hasNullable = b.hasNullable
 	return newSig
 }
 
@@ -1720,15 +1721,16 @@ func (c *compareFunctionClass) handleDurationTypeComparisonForNullEq(ctx BuildCo
 // needs to decide to whether to skip the refining or skip plan-cache for safety.
 // For example, `unsigned_int_col > ?(-1)` can be refined to `True`, but the validation of this result
 // can be broken if the parameter changes to 1 after.
-func allowCmpArgsRefining4PlanCache(ctx BuildContext, args []Expression) (allowRefining bool) {
+func allowCmpArgsRefining4PlanCache(ctx BuildContext, args []Expression, op opcode.Op) (allowRefining bool) {
 	if !MaybeOverOptimized4PlanCache(ctx, args...) {
 		return true // plan-cache disabled or no parameter in these args
 	}
 
-	// For these 3 cases below, we apply the refining:
+	// For these cases below, we apply the refining:
 	// 1. year-expr <cmp> const
 	// 2. int-expr <cmp> string/float/double/decimal-const
 	// 3. datetime/timestamp column <cmp> int/float/double/decimal-const
+	// 4. duration-expr <=> non-duration constant
 	for conIdx := range 2 {
 		if _, isCon := args[conIdx].(*Constant); !isCon {
 			continue // not a constant
@@ -1757,6 +1759,12 @@ func allowCmpArgsRefining4PlanCache(ctx BuildContext, args []Expression) (allowR
 		// try refine numeric-const to timestamp const
 		// see https://github.com/pingcap/tidb/issues/38361 for more details
 		_, exprIsCon := args[1-conIdx].(*Constant)
+		// An invalid non-NULL value must not match a NULL duration. This requires
+		// value-dependent refinement, which cannot be skipped for cached plans.
+		if op == opcode.NullEQ && !exprIsCon && exprEvalType == types.ETDuration && conEvalType != types.ETDuration {
+			ctx.SetSkipPlanCache("NULL-safe duration comparison requires value-dependent refinement")
+			return true
+		}
 		if !exprIsCon && matchRefineRule3Pattern(conEvalType, exprType) {
 			ctx.SetSkipPlanCache(fmt.Sprintf("'%v' may be converted to datetime", args[conIdx].StringWithCtx(ctx.GetEvalCtx(), errors.RedactLogDisable)))
 			return true
@@ -1784,8 +1792,13 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	arg1, arg1IsCon := args[1].(*Constant)
 	isExceptional, finalArg0, finalArg1 := false, args[0], args[1]
 	isPositiveInfinite, isNegativeInfinite := false, false
+	// A comparison that is always true or false for a NOT NULL argument is NULL
+	// once that argument is replaced by a nullable expression.
+	keepNotNull := !skipNotNullFolding(ctx)
+	arg0NotNull := keepNotNull && mysql.HasNotNullFlag(arg0Type.GetFlag())
+	arg1NotNull := keepNotNull && mysql.HasNotNullFlag(arg1Type.GetFlag())
 
-	if !allowCmpArgsRefining4PlanCache(ctx, args) {
+	if !allowCmpArgsRefining4PlanCache(ctx, args, c.op) {
 		return args, nil
 	}
 	// We should remove the mutable constant for correctness, because its value may be changed.
@@ -1814,12 +1827,12 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 		// Why check not null flag
 		// eg: int_col > const_val(which is less than min_int32)
 		// If int_col got null, compare result cannot be true
-		if !isExceptional || (isExceptional && mysql.HasNotNullFlag(arg0Type.GetFlag())) {
+		if !isExceptional || (isExceptional && arg0NotNull) {
 			finalArg1 = arg1
 		}
 		// TODO if the plan doesn't care about whether the result of the function is null or false, we don't need
 		// to check the NotNullFlag, then more optimizations can be enabled.
-		isExceptional = isExceptional && mysql.HasNotNullFlag(arg0Type.GetFlag())
+		isExceptional = isExceptional && arg0NotNull
 		if isExceptional && arg1.GetType(ctx.GetEvalCtx()).EvalType() == types.ETInt {
 			// Judge it is inf or -inf
 			// For int:
@@ -1838,12 +1851,12 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	// non-int constant [cmp] int non-constant
 	if arg1IsInt && !arg1IsCon && !arg0IsInt && arg0IsCon {
 		arg0, isExceptional = RefineComparedConstant(ctx, *arg1Type, arg0, symmetricOp[c.op])
-		if !isExceptional || (isExceptional && mysql.HasNotNullFlag(arg1Type.GetFlag())) {
+		if !isExceptional || (isExceptional && arg1NotNull) {
 			finalArg0 = arg0
 		}
 		// TODO if the plan doesn't care about whether the result of the function is null or false, we don't need
 		// to check the NotNullFlag, then more optimizations can be enabled.
-		isExceptional = isExceptional && mysql.HasNotNullFlag(arg1Type.GetFlag())
+		isExceptional = isExceptional && arg1NotNull
 		if isExceptional && arg0.GetType(ctx.GetEvalCtx()).EvalType() == types.ETInt {
 			if arg0.Value.GetInt64()&1 == 1 {
 				isNegativeInfinite = true
@@ -1934,25 +1947,27 @@ func (c *compareFunctionClass) refineArgsByUnsignedFlag(ctx BuildContext, args [
 			colArgs[i] = &x.Column
 		}
 	}
+	keepNotNull := !skipNotNullFolding(ctx)
 	for i := range 2 {
 		if con, col := constArgs[1-i], colArgs[i]; con != nil && col != nil {
 			v, isNull, err := con.EvalInt(ctx.GetEvalCtx(), chunk.Row{})
 			if err != nil || isNull || v > 0 {
 				return args
 			}
+			colNotNull := keepNotNull && mysql.HasNotNullFlag(col.RetType.GetFlag())
 			if mysql.HasUnsignedFlag(con.RetType.GetFlag()) && !mysql.HasUnsignedFlag(col.RetType.GetFlag()) {
 				op := c.op
 				if i == 1 {
 					op = symmetricOp[c.op]
 				}
-				if (op == opcode.EQ && mysql.HasNotNullFlag(col.RetType.GetFlag())) || op == opcode.NullEQ {
+				if (op == opcode.EQ && colNotNull) || op == opcode.NullEQ {
 					if _, err := types.ConvertUintToInt(uint64(v), types.IntegerSignedUpperBound(col.RetType.GetType()), col.RetType.GetType()); err != nil {
 						args[i], args[1-i] = NewOne(), NewZero()
 						return args
 					}
 				}
 			}
-			if mysql.HasUnsignedFlag(col.RetType.GetFlag()) && mysql.HasNotNullFlag(col.RetType.GetFlag()) && !mysql.HasUnsignedFlag(con.RetType.GetFlag()) {
+			if mysql.HasUnsignedFlag(col.RetType.GetFlag()) && colNotNull && !mysql.HasUnsignedFlag(con.RetType.GetFlag()) {
 				op := c.op
 				if i == 1 {
 					op = symmetricOp[c.op]
