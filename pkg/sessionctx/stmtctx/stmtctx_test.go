@@ -643,6 +643,15 @@ func TestRedactMaskingDiagnostics(t *testing.T) {
 		{types.ErrTooBigScale.GenWithStackByArgs(123456789, "c", 30), "1425 Too big scale 123456789 specified for column 'c'. Maximum is 30.",
 			"1425 Too big scale ? specified for column '?'. Maximum is ?."},
 		{types.ErrTooBigPrecision.GenWithStackByArgs(123456789, "now", 6), "1426 Too-big precision ? specified for 'now'. Maximum is 6.", ""},
+		// Object names can be computed from data by sequence functions.
+		{dbterror.ClassSchema.Synthesize(mysql.ErrNoSuchTable, "Table '%s.%s' doesn't exist").GenWithStackByArgs("test", "secret"), "1146 Table 'test.secret' doesn't exist",
+			"1146 Table '?.?' doesn't exist"},
+		{dbterror.ClassExpression.Synthesize(mysql.ErrTableaccessDenied, "%s command denied to user '%s'@'%s' for table '%s'").GenWithStackByArgs("SELECT", "u", "%", "secret"), "1142 SELECT command denied to user 'u'@'%' for table 'secret'",
+			"1142 ? command denied to user '?'@'?' for table '?'"},
+		{dbterror.ClassSchema.Synthesize(mysql.ErrNoSuchTable, "Table 'test.secret' doesn't exist"), "1146 Table 'test.secret' doesn't exist",
+			"1146 Table '?.?' doesn't exist"},
+		{dbterror.ClassExpression.Synthesize(mysql.ErrTableaccessDenied, "SELECT command denied to user 'u'@'%' for table 'secret'"), "1142 SELECT command denied to user 'u'@'%' for table 'secret'",
+			"1142 ? command denied to user '?'@'?' for table '?'"},
 		// A message formatted by the store is rebuilt from the template of its
 		// code unless it is that template.
 		{dbterror.ClassTiKV.Synthesize(mysql.ErrDivisionByZero, "Division by 0"), "1365 Division by 0", ""},
