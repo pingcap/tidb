@@ -507,3 +507,32 @@ drop materialized view log on mv_string_parent;
 drop materialized view mv_string_parent;
 drop materialized view log on t_mv_string;
 drop table t_mv_string;
+create table t_mv_added_string (
+id int primary key, g int not null,
+v varchar(10) collate utf8mb4_general_ci not null,
+padded varchar(10) collate utf8mb4_bin not null, key(g)
+);
+insert into t_mv_added_string values (1, 1, 'z', 'z'), (2, 2, '0', '0');
+create materialized view log on t_mv_added_string (g, v, padded);
+create materialized view mv_added_string (g, cnt, mn, mx, pad_mn, pad_mx) as
+select g, count(*), min(v), max(v), min(padded), max(padded) from t_mv_added_string group by g;
+insert into t_mv_added_string values
+(3, 1, 'a', 'a'), (4, 2, 'a', 'a'), (5, 3, 'a', 'a');
+insert into t_mv_added_string values
+(6, 1, 'A', 'a '), (7, 2, 'A', 'a '), (8, 3, 'A', 'a ');
+delete from t_mv_added_string where id in (3, 4, 5);
+refresh materialized view mv_added_string fast;
+select g, cnt, hex(mn), hex(mx), hex(pad_mn), hex(pad_mx) from mv_added_string order by g;
+g	cnt	hex(mn)	hex(mx)	hex(pad_mn)	hex(pad_mx)
+1	2	41	7A	6120	7A
+2	2	30	41	30	6120
+3	1	41	41	6120	6120
+select g, count(*), hex(min(v)), hex(max(v)), hex(min(padded)), hex(max(padded))
+from t_mv_added_string group by g order by g;
+g	count(*)	hex(min(v))	hex(max(v))	hex(min(padded))	hex(max(padded))
+1	2	41	7A	6120	7A
+2	2	30	41	30	6120
+3	1	41	41	6120	6120
+drop materialized view mv_added_string;
+drop materialized view log on t_mv_added_string;
+drop table t_mv_added_string;

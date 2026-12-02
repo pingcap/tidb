@@ -1580,6 +1580,11 @@ func (m *minMaxStringMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*c
 			m.retTp.GetCollate() != charset.CollationBin && m.collator.Compare(removeVal, oldVal) == 0 {
 			decision = minMaxDecisionRecompute
 		}
+		// Positive net counts also cannot prove the added representative survives.
+		// sameExtremumValue implies that both added and removed values exist.
+		if decision == minMaxDecisionUseAdded && sameExtremumValue && m.retTp.GetCollate() != charset.CollationBin {
+			decision = minMaxDecisionRecompute
+		}
 
 		switch decision {
 		case minMaxDecisionUseOld:

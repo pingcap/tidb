@@ -2221,6 +2221,11 @@ func TestMinMaxStringCollation(t *testing.T) {
 						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: "a", recompute: true, binaryFast: true},
 						{old: "a", added: field.replacement, removed: "a", addedCnt: 2, removedCnt: 1, count: 2, want: "a", recompute: true, binaryFast: true},
 						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 2, count: 1, recompute: true},
+						// Positive net counts also cannot prove the added representative still exists.
+						{old: worse, added: "a", removed: "a", addedCnt: 2, removedCnt: 1, count: 2, want: "a", recompute: true, binaryFast: true},
+						{added: "a", removed: "a", addedCnt: 2, removedCnt: 1, count: 1, want: "a", recompute: true, binaryFast: true},
+						// Without deletions, a better addition remains safe to use directly.
+						{old: worse, added: field.replacement, addedCnt: 1, count: 2, want: field.replacement},
 						// A strictly better surviving addition can still take the fast path.
 						{old: "a", added: better, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: better},
 						// The better candidate was also deleted, so it cannot replace the old value.
