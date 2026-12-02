@@ -426,6 +426,7 @@ func TestDirectKVEncoderInputSource(t *testing.T) {
 		{"sql", func(c *importer.LoadDataController) { c.Format = importer.DataFormatSQL }},
 		{"parquet", func(c *importer.LoadDataController) { c.Format = importer.DataFormatParquet }},
 		{"auto", func(c *importer.LoadDataController) { c.Format = importer.DataFormatAuto }},
+		{"mutation checker", func(c *importer.LoadDataController) { c.ImportantSysVars["tidb_enable_mutation_checker"] = "ON" }},
 		{"row format v1", func(c *importer.LoadDataController) { c.ImportantSysVars["tidb_row_format_version"] = "1" }},
 		{"query", func(c *importer.LoadDataController) { c.DataSourceType = importer.DataSourceTypeQuery }},
 		{"load data controller", func(c *importer.LoadDataController) { c.InImportInto = false }},

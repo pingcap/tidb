@@ -188,25 +188,26 @@ func (en *TableKVEncoder) parserData2TableData(parserData []types.Datum, rowID i
 		row = append(row, d)
 	}
 
-	if err := en.castInputRow(en.rowCache, row); err != nil {
-		return nil, err
-	}
-	return en.fillRow(en.rowCache, hasValue, rowID)
+	return en.getRow(row, hasValue, rowID)
 }
 
-// castInputRow stores each input at its table column offset.
-func (en *TableKVEncoder) castInputRow(row, vals []types.Datum) error {
+// getRow gets the row which from `insert into select from` or `load data`.
+// The input values from these two statements are datums instead of
+// expressions which are used in `insert into set x=y`.
+// copied from InsertValues
+func (en *TableKVEncoder) getRow(vals []types.Datum, hasValue []bool, rowID int64) ([]types.Datum, error) {
+	row := en.rowCache
 	for i := range en.insertColumns {
 		casted, err := table.CastColumnValue(en.SessionCtx.GetExprCtx(), vals[i], en.insertColumns[i].ToInfo(), false, false)
 		if err != nil {
-			return en.LogKVConvertFailed(vals, i, en.insertColumns[i].ToInfo(), err)
+			return nil, en.LogKVConvertFailed(vals, i, en.insertColumns[i].ToInfo(), err)
 		}
 
 		offset := en.insertColumns[i].Offset
 		row[offset] = casted
 	}
 
-	return nil
+	return en.fillRow(row, hasValue, rowID)
 }
 
 func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int64) ([]types.Datum, error) {
@@ -217,7 +218,7 @@ func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int6
 	for i, col := range en.Columns {
 		var theDatum *types.Datum
 		doCast := true
-		if hasValue == nil || hasValue[i] {
+		if hasValue[i] {
 			theDatum = &row[i]
 			doCast = false
 		}

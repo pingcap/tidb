@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	lightningkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -34,13 +33,11 @@ import (
 // share one comparable key fragment per column.
 type directKVEncoder struct {
 	*TableKVEncoder
-	directRow      []types.Datum
-	notNullOffsets []int
-	columns        []directColumn
-	indexes        []directIndex
-	handleOffset   int
-	recordPrefix   kv.Key
-	keyCodec       codec.Encoder
+	columns      []directColumn
+	indexes      []directIndex
+	handleOffset int
+	recordPrefix kv.Key
+	keyCodec     codec.Encoder
 }
 
 type directColumn struct {
@@ -64,12 +61,12 @@ type directIndex struct {
 
 func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
 	t := tbl.Meta()
-	if t.IsCommonHandle || t.Partition != nil || t.State != model.StatePublic || len(tbl.WritableConstraint()) > 0 {
+	if t.IsCommonHandle || t.Partition != nil || len(tbl.WritableConstraint()) > 0 {
 		return false
 	}
 	// The table encoder exposes only public columns. AddRecord also processes
 	// non-public columns during online DDL.
-	if len(t.Columns) != len(tableEncoder.Columns) || tableEncoder.SessionCtx.GetTableCtx().EnableMutationChecker() {
+	if len(t.Columns) != len(tableEncoder.Columns) {
 		return false
 	}
 	for i, c := range tableEncoder.Columns {
@@ -80,7 +77,7 @@ func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
 	hasRowIndex := false
 	for _, index := range tbl.Indices() {
 		idx := index.Meta()
-		if idx.State != model.StatePublic || idx.BackfillState != model.BackfillStateInapplicable {
+		if idx.State != model.StatePublic {
 			return false
 		}
 		if !idx.IsColumnarIndex() {
@@ -130,53 +127,12 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 		}
 		p.indexes = append(p.indexes, plan)
 	}
-	if p.canCastDirectly() {
-		p.directRow = make([]types.Datum, len(tableEncoder.Columns))
-		for i, col := range tableEncoder.Columns {
-			if mysql.HasNotNullFlag(col.GetFlag()) || mysql.HasPreventNullInsertFlag(col.GetFlag()) {
-				p.notNullOffsets = append(p.notNullOffsets, i)
-			}
-		}
-	}
 	return p
-}
-
-// Fully supplied columns in table order need only a cast when the table
-// generates neither IDs nor column values.
-func (p *directKVEncoder) canCastDirectly() bool {
-	t := p.TableMeta()
-	if !t.PKIsHandle || t.ContainsAutoRandomBits() || t.GetAutoIncrementColInfo() != nil ||
-		len(p.GenCols) != 0 || len(p.columnAssignments) != 0 || len(p.fieldMappings) != len(p.columns) || len(p.insertColumns) != len(p.columns) {
-		return false
-	}
-	for i, c := range p.Columns {
-		f := p.fieldMappings[i].Column
-		if f == nil || f.ToInfo() != c.ToInfo() || p.insertColumns[i].ToInfo() != c.ToInfo() {
-			return false
-		}
-	}
-	return true
-}
-
-func (p *directKVEncoder) prepareRow(source []types.Datum, rowID int64) ([]types.Datum, error) {
-	if p.directRow == nil || len(source) != len(p.directRow) {
-		return p.parserData2TableData(source, rowID)
-	}
-	if err := p.castInputRow(p.directRow, source); err != nil {
-		return nil, err
-	}
-	for _, off := range p.notNullOffsets {
-		if p.directRow[off].IsNull() {
-			// All fields were supplied. Let fillRow apply the session's bad-NULL policy.
-			return p.fillRow(p.directRow, nil, rowID)
-		}
-	}
-	return p.directRow, nil
 }
 
 func (p *directKVEncoder) Encode(source []types.Datum, rowID int64) (*lightningkv.Pairs, error) {
 	defer p.TruncateWarns()
-	row, err := p.prepareRow(source, rowID)
+	row, err := p.parserData2TableData(source, rowID)
 	if err != nil {
 		return nil, err
 	}
