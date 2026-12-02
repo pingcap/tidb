@@ -964,6 +964,34 @@ func TestWriterMultiFileStat(t *testing.T) {
 	require.EqualValues(t, "key01", summary.Min)
 	require.EqualValues(t, "key24", summary.Max)
 
+	t.Run("async double buffer flush survives chunk ctx cancel", func(t *testing.T) {
+		oldMin := asyncFlushMinMemSizeLimit
+		t.Cleanup(func() { asyncFlushMinMemSizeLimit = oldMin })
+		asyncFlushMinMemSizeLimit = 104
+
+		asyncStore := objstore.NewMemStorage()
+		var asyncSummary *WriterSummary
+		asyncWriter := NewWriterBuilder().
+			SetPropKeysDistance(2).
+			SetMemorySizeLimit(104).
+			SetBlockSize(52). // halfLimit = 52 -> 2 KV pairs per async flush
+			SetOnCloseFunc(func(s *WriterSummary) { asyncSummary = s }).
+			Build(asyncStore, "/async", "0")
+		require.NotNil(t, asyncWriter.standby)
+
+		for _, pair := range kvs {
+			chunkCtx, cancel := context.WithCancel(ctx)
+			require.NoError(t, asyncWriter.WriteRow(chunkCtx, pair.Key, pair.Val, nil))
+			cancel()
+		}
+		require.NoError(t, asyncWriter.Close(ctx))
+		require.EqualValues(t, 9, asyncSummary.KVFileCount)
+		require.EqualValues(t, 18, asyncSummary.TotalCnt)
+		require.EqualValues(t, "key01", asyncSummary.Min)
+		require.EqualValues(t, "key24", asyncSummary.Max)
+		require.Len(t, asyncSummary.MultipleFilesStats, 3)
+	})
+
 	allDataFiles, _, err := getKVAndStatFilesByScan(ctx, memStore, "test")
 	require.NoError(t, err)
 
@@ -1078,6 +1106,14 @@ func (s *writerFirstCloseFailStorage) Create(
 	return w, nil
 }
 
+func (s *writerFirstCloseFailStorage) WriteFile(ctx context.Context, path string, data []byte) error {
+	if strings.Contains(path, statSuffix) && s.shouldFail {
+		s.shouldFail = false
+		return fmt.Errorf("first close fail")
+	}
+	return s.Storage.WriteFile(ctx, path, data)
+}
+
 type firstCloseFailWriter struct {
 	objectio.Writer
 	shouldFail *bool
@@ -1109,6 +1145,14 @@ func (s *writerFailNCloseStorage) Create(
 		return &failNCloseWriter{Writer: w, failRemaining: &s.failRemaining}, nil
 	}
 	return w, nil
+}
+
+func (s *writerFailNCloseStorage) WriteFile(ctx context.Context, path string, data []byte) error {
+	if strings.Contains(path, statSuffix) && s.failRemaining > 0 {
+		s.failRemaining--
+		return fmt.Errorf("injected close fail")
+	}
+	return s.Storage.WriteFile(ctx, path, data)
 }
 
 type failNCloseWriter struct {
