@@ -210,6 +210,9 @@ func GetAllGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, e
 // proxy CONNECT failures, return false because PD may not have received the
 // request. Transient 5xx errors also return false.
 func IsUnsupportedError(err error) bool {
+	if isPDGroupNotFound(err) {
+		return false
+	}
 	code, ok := extractPDHTTPStatusCode(err)
 	return ok && (code == http.StatusNotFound ||
 		code == http.StatusMethodNotAllowed ||

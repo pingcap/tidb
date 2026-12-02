@@ -84,8 +84,9 @@ type StaticInfo struct {
 	// Older nodes omit it and must prevent activation during a rolling upgrade.
 	SchemaReadOnly bool `json:"schema_read_only,omitempty"`
 	// GCAffinityGroups advertises that this node's GC worker deletes retired PD
-	// affinity groups during delete-range GC. Older nodes omit it, so DDL keeps
-	// post-commit deletion active until every TiDB node advertises support.
+	// affinity groups during delete-range GC. Older nodes omit it, causing DDL to
+	// delete retired groups post-commit while topology shows any serving TiDB
+	// node without support.
 	GCAffinityGroups bool `json:"gc_affinity_groups,omitempty"`
 }
 

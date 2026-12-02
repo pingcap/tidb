@@ -89,11 +89,14 @@ Affinity groups follow two rules:
   flag) query PD for the current keyspace and keep `mysql.gc_delete_range` rows
   pending on transient PD errors so later GC passes retry and delete every
   retired group. During a rolling upgrade, `transitOneJobStep` falls back to
-  post-commit deletion until every TiDB server advertises `gc_affinity_groups`.
-  Leftover groups depend on the still-open reconcile in
+  post-commit deletion only when the server topology shows a serving TiDB
+  server without `gc_affinity_groups`. An unknown topology (a lookup error or
+  no complete eligible server set) keeps the groups for GC so `RECOVER` and
+  `FLASHBACK` retain the groups and their PD balance policies. Leftover groups
+  depend on the still-open reconcile in
   [pingcap/tidb#73928](https://github.com/pingcap/tidb/pull/73928) only when an
   older GC leader consumes `mysql.gc_delete_range` rows first (after handover
-  to an older DDL owner or a timed-out fallback cleanup).
+  to an older DDL owner, an unknown topology, or a timed-out fallback cleanup).
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

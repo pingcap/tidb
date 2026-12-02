@@ -563,7 +563,7 @@ func TestPDWithoutAffinityAPI(t *testing.T) {
 		require.NoError(t, mgr.DeleteAffinityGroups(ctx, []string{"g1"}))
 	}
 
-	// GetAllAffinityGroups preserves 404 so reconciler recognizes unsupported PD and skips.
+	// GetAllAffinityGroups preserves 404 so GC cleanup recognizes unsupported PD and skips.
 	client.On("GetAllAffinityGroups", mock.Anything).Return(nil, notFound).Once()
 	_, err = mgr.GetAllAffinityGroups(ctx)
 	require.Error(t, err)

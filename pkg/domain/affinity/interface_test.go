@@ -146,6 +146,7 @@ func TestIsUnsupportedError(t *testing.T) {
 	for _, statusCode := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
 		require.False(t, IsUnsupportedError(&statusCodeErr{error: errors.New("Not Implemented"), statusCode: statusCode}))
 	}
+	require.False(t, IsUnsupportedError(pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)))
 
 	// Without a PD response status, the error may come from the transport, for
 	// example a proxy rejecting CONNECT, so PD may still support the API.

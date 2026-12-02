@@ -104,21 +104,30 @@ func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 		job.FillFinishedArgs(&model.DropTableArgs{})
 
 		jobCtx := &jobContext{ctx: context.Background(), store: &mockStoreWithCodec{}}
-		cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) bool {
-			_, hasDeadline := ctx.Deadline()
-			require.True(t, hasDeadline)
-			return true
-		})
-		require.Zero(t, cli.calls, "all-supported cluster must skip post-commit PD delete")
+		for _, tc := range []struct {
+			topology gcAffinityTopology
+			err      error
+		}{
+			{gcAffinityTopologyAllSupported, nil},
+			{gcAffinityTopologyUnknown, nil},
+			{gcAffinityTopologyUnknown, context.DeadlineExceeded},
+		} {
+			cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) (gcAffinityTopology, error) {
+				_, hasDeadline := ctx.Deadline()
+				require.True(t, hasDeadline)
+				return tc.topology, tc.err
+			})
+		}
+		require.Zero(t, cli.calls, "all-supported or unknown topology must skip post-commit PD delete")
 
 		var capturedTopoCtx context.Context
 		start := time.Now()
-		cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) bool {
+		cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) (gcAffinityTopology, error) {
 			capturedTopoCtx = ctx
 			_, hasDeadline := ctx.Deadline()
 			require.True(t, hasDeadline)
 			time.Sleep(100 * time.Millisecond)
-			return false
+			return gcAffinityTopologyHasIncompatible, nil
 		})
 		require.ErrorIs(t, capturedTopoCtx.Err(), context.Canceled)
 		require.Equal(t, 1, cli.calls)

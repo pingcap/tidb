@@ -1859,7 +1859,7 @@ func TestAffinityPDInteraction(t *testing.T) {
 	tk.MustExec("alter table t1 affinity = 'table'")
 	checkAffinityGroupsInPD(t, dom, "test", "t1", true)
 
-	// Test 5: Drop table defers affinity group cleanup to GC and records OldAffinityGroupIDs.
+	// Test 5: Drop table defers affinity group cleanup to GC.
 	t1Info, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t1"))
 	require.NoError(t, err)
 	t1ID := t1Info.Meta().ID
@@ -1963,7 +1963,7 @@ func TestAffinityDropDatabase(t *testing.T) {
 	tp1Info, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test_affinity_db"), ast.NewCIStr("tp1"))
 	require.NoError(t, err)
 
-	// Drop database defers affinity group cleanup to GC and records OldAffinityGroupIDs.
+	// Drop database defers affinity group cleanup to GC and records HasAffinityTables.
 	tk.MustExec("drop database test_affinity_db")
 
 	ctx := context.Background()
@@ -2748,14 +2748,37 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	require.Empty(t, groups, "mixed cluster must delete retired MV group post-commit")
 	checkAffinityGroupsInPD(t, s.dom, "test", "mv_mix", true)
 
-	// Empty server info also fails safe to post-commit deletion.
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("{}")`)
-	s.tk.MustExec("create table t_empty_srv(a int) affinity='table'")
-	emptySrvGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_empty_srv").ID)
-	s.tk.MustExec("drop table t_empty_srv")
-	groups, err = affinity.GetGroups(ctx, []string{emptySrvGroup})
-	require.NoError(t, err)
-	require.Empty(t, groups, "unknown server topology must fail safe to post-commit deletion")
+	// A confirmed incompatible server still triggers post-commit deletion even if
+	// another topology entry unmarshals as nil.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+		"return(`{\"corrupt\":null,\"old\":{}}`)")
+	for i := range 8 {
+		tblName := fmt.Sprintf("t_mix_nil_%d", i)
+		s.tk.MustExec(fmt.Sprintf("create table %s(a int) affinity='table'", tblName))
+		nilMixGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, tblName).ID)
+		s.tk.MustExec(fmt.Sprintf("drop table %s", tblName))
+		groups, err = affinity.GetGroups(ctx, []string{nilMixGroup})
+		require.NoError(t, err)
+		require.Empty(t, groups, "confirmed older server must delete post-commit regardless of map iteration order")
+	}
+
+	// Unknown server topology (empty map, only non-GC participants, or corrupt nil
+	// entry without any confirmed older server) keeps retired groups for GC.
+	for i, topoJSON := range []string{
+		`{}`,
+		`{"br":{"disable_rpc":true},"assumed":{"assumed_keyspace":"SYSTEM"}}`,
+		`{"corrupt":null,"n1":{"gc_affinity_groups":true}}`,
+	} {
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+			fmt.Sprintf("return(`%s`)", topoJSON))
+		tblName := fmt.Sprintf("t_unknown_srv_%d", i)
+		s.tk.MustExec(fmt.Sprintf("create table %s(a int) affinity='table'", tblName))
+		unknownSrvGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, tblName).ID)
+		s.tk.MustExec(fmt.Sprintf("drop table %s", tblName))
+		groups, err = affinity.GetGroups(ctx, []string{unknownSrvGroup})
+		require.NoError(t, err)
+		require.Contains(t, groups, unknownSrvGroup, "unknown server topology must defer deletion to GC")
+	}
 
 	// Phase 2: Once every eligible serving TiDB node advertises gc_affinity_groups
 	// (even when standalone BR disable_rpc or cross-keyspace assumed entries omit it),
@@ -2769,4 +2792,40 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	groups, err = affinity.GetGroups(ctx, []string{upgradedGroup})
 	require.NoError(t, err)
 	require.Contains(t, groups, upgradedGroup, "upgraded cluster must defer deletion to GC")
+}
+
+// TestAffinityRecoverKeepsPolicyOnTopologyLookupError verifies that a transient
+// topology lookup failure on an upgraded cluster preserves retired affinity
+// groups in PD so RECOVER TABLE before the GC safe point retains both the
+// groups and their balance policies.
+func TestAffinityRecoverKeepsPolicyOnTopologyLookupError(t *testing.T) {
+	ddlutil.EmulatorGCDisable()
+	t.Cleanup(ddlutil.EmulatorGCEnable)
+
+	s := newAffinityDDLTest(t)
+	safePoint := time.Now().Add(-48 * time.Hour).Format("20060102-15:04:05 -0700 MST")
+	s.tk.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', ?, '') on duplicate key update variable_value = values(variable_value)", safePoint)
+	s.tk.MustExec("insert into mysql.tidb values ('tikv_gc_enable', 'true', '') on duplicate key update variable_value = values(variable_value)")
+
+	s.tk.MustExec("create table t_topo_err(a int) affinity='table'")
+	s.tk.MustExec("alter table t_topo_err affinity_policy = 'fixed'")
+	tblIDs := affinityGroupIDsOf(t, s.dom, "t_topo_err")
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, tblIDs))
+
+	s.tk.MustExec("create table tp_topo_err(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	s.tk.MustExec("alter table tp_topo_err partition p0 affinity_policy = 'fixed'")
+	s.tk.MustExec("alter table tp_topo_err partition p1 affinity_policy = 'auto'")
+	partIDs := affinityGroupIDsOf(t, s.dom, "tp_topo_err")
+	require.Equal(t, []string{"fixed", "auto"}, affinityPolicies(t, partIDs))
+
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("invalid json")`)
+	s.tk.MustExec("drop table t_topo_err")
+	s.tk.MustExec("drop table tp_topo_err")
+
+	s.tk.MustExec("recover table t_topo_err")
+	s.tk.MustExec("recover table tp_topo_err")
+	require.Equal(t, tblIDs, affinityGroupIDsOf(t, s.dom, "t_topo_err"))
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, tblIDs))
+	require.Equal(t, partIDs, affinityGroupIDsOf(t, s.dom, "tp_topo_err"))
+	require.Equal(t, []string{"fixed", "auto"}, affinityPolicies(t, partIDs))
 }

@@ -477,36 +477,63 @@ func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *
 	}
 }
 
-func allServersSupportGCAffinityGroups(ctx context.Context) bool {
+// gcAffinityTopology classifies what the TiDB server topology indicates about
+// GC-based cleanup of retired affinity groups.
+type gcAffinityTopology int
+
+const (
+	// gcAffinityTopologyUnknown means the server topology could not be read or
+	// contains no complete set of eligible serving TiDB entries.
+	gcAffinityTopologyUnknown gcAffinityTopology = iota
+	// gcAffinityTopologyAllSupported means every eligible serving TiDB server
+	// advertises gc_affinity_groups.
+	gcAffinityTopologyAllSupported
+	// gcAffinityTopologyHasIncompatible means at least one eligible serving TiDB
+	// server does not advertise gc_affinity_groups and could hold GC leadership.
+	gcAffinityTopologyHasIncompatible
+)
+
+func checkGCAffinityTopology(ctx context.Context) (gcAffinityTopology, error) {
 	servers, err := infosync.GetAllServerInfo(ctx)
-	if err != nil || len(servers) == 0 {
-		return false
+	if err != nil {
+		return gcAffinityTopologyUnknown, err
 	}
 	hasEligibleServer := false
+	hasNilServer := false
 	for _, server := range servers {
 		if server == nil {
-			return false
+			hasNilServer = true
+			continue
 		}
 		if server.IsAssumed() || server.IsDisableRPC() {
 			continue
 		}
 		hasEligibleServer = true
 		if !server.GCAffinityGroups {
-			return false
+			return gcAffinityTopologyHasIncompatible, nil
 		}
 	}
-	return hasEligibleServer
+	if hasNilServer || !hasEligibleServer {
+		return gcAffinityTopologyUnknown, nil
+	}
+	return gcAffinityTopologyAllSupported, nil
 }
 
 // cleanupRetiredAffinityGroupsForMixedCluster deletes retired affinity groups
-// post-commit when any TiDB server in the cluster has not yet upgraded to
-// support GC-based affinity cleanup, preventing an older GC leader from
-// completing delete-range rows without removing their PD affinity groups.
+// post-commit when the topology confirms a serving TiDB server that has not yet
+// upgraded to support GC-based affinity cleanup, preventing an older GC leader
+// from completing delete-range rows without removing their PD affinity groups.
+// An unknown topology keeps the groups for GC so RECOVER and FLASHBACK retain
+// the groups and their PD balance policies within the GC window.
 func cleanupRetiredAffinityGroupsForMixedCluster(jobCtx *jobContext, job *model.Job) {
-	cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, allServersSupportGCAffinityGroups)
+	cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, checkGCAffinityTopology)
 }
 
-func cleanupRetiredAffinityGroupsWithCheck(jobCtx *jobContext, job *model.Job, allSupportedFn func(context.Context) bool) {
+func cleanupRetiredAffinityGroupsWithCheck(
+	jobCtx *jobContext,
+	job *model.Job,
+	checkTopology func(context.Context) (gcAffinityTopology, error),
+) {
 	mayHave, err := jobMayHaveRetiredAffinityGroups(job)
 	if err != nil {
 		logutil.DDLLogger().Warn("failed to inspect job args for post-commit affinity cleanup",
@@ -517,9 +544,14 @@ func cleanupRetiredAffinityGroupsWithCheck(jobCtx *jobContext, job *model.Job, a
 		return
 	}
 	topoCtx, cancelTopo := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
-	allSupported := allSupportedFn(topoCtx)
+	topology, topoErr := checkTopology(topoCtx)
 	cancelTopo()
-	if allSupported {
+	switch topology {
+	case gcAffinityTopologyAllSupported:
+		return
+	case gcAffinityTopologyUnknown:
+		logutil.DDLLogger().Warn("unknown TiDB topology, keep retired affinity groups for GC after the safe point",
+			zap.Int64("jobID", job.ID), zap.Error(topoErr))
 		return
 	}
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)

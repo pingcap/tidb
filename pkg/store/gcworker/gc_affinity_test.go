@@ -420,7 +420,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 		shadowGroup := ddl.GetTableAffinityGroupID(s.store.GetCodec(), shadowID)
 		oldMLogGroup := ddl.GetTableAffinityGroupID(s.store.GetCodec(), oldMLogID)
 
-		// Case 1: #73720 V1 12-slot job with OldMViewHasAffinity=true and empty OldAffinityGroupIDs.
+		// Case 1: #73720 V1 12-slot job with OldMViewHasAffinity=true.
 		// Transient PD 503 fails and preserves group; next round deletes ONLY oldMVGroup while
 		// preserving shadowGroup and oldMLogGroup (cannot be inferred from OldMViewHasAffinity).
 		cli.seed(oldMVGroup, shadowGroup, oldMLogGroup)
@@ -431,8 +431,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 			State:   model.JobStateDone,
 			TableID: oldMVID,
 		}
-		// Fixed payloads in the #73720 12-slot layout keep this test independent
-		// of the current encoder, which omits slot 12 when it is false.
+		// Fixed payloads in the #73720 12-slot layout exercise raw historical V1 decoding directly.
 		legacyTrue.RawArgs = []byte(fmt.Sprintf(`[%d,%d,1,0,false,null,false,null,null,%d,0,true]`, oldMVID, shadowID, oldMLogID))
 		currentJob = decodeStoredJob(t, legacyTrue)
 
