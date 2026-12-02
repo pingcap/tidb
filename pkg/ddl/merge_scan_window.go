@@ -31,6 +31,12 @@ func (w scanWindow) valid() bool {
 	return w.delta > 0
 }
 
+// defaultTempIndexScanBatchSize caps each TiKV scan page at client-go's default
+// scan batch size so large tidb_ddl_reorg_batch_size values do not overread
+// past the tail on unbounded or fallback scans, while still allowing conflict
+// retries to shrink the page limit.
+const defaultTempIndexScanBatchSize = 256
+
 func (w scanWindow) iterate(
 	reorgCtx *ReorgContext,
 	store kv.Storage,
@@ -42,7 +48,7 @@ func (w scanWindow) iterate(
 	consume recordIterFunc,
 ) error {
 	cur := start
-	scanBatchSize := max(batchCnt, 2)
+	scanBatchSize := min(max(batchCnt, 2), defaultTempIndexScanBatchSize)
 	var err error
 	if w.valid() && cur.Cmp(end) < 0 {
 		mult := uint64(1)

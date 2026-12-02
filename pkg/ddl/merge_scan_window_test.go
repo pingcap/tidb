@@ -157,7 +157,7 @@ func TestMergeTempIndexScanWindow(t *testing.T) {
 		return out
 	}
 
-	for _, batch := range []int{1, 2, 3, 4, 16} {
+	for _, batch := range []int{1, 2, 3, 4, 16, 1024} {
 		baseStore := &mergeWindowFixtureStore{data: data}
 		baseBuf := newTempIdxBuffers(batch)
 		baseRes, err := fetchTempIndexVals(NewReorgContext(), baseStore, mergeWindowStubTable{}, &model.IndexInfo{}, mergeWindowStubTxn{ts: 101}, startKey, endKey, batch, baseBuf)
@@ -177,8 +177,9 @@ func TestMergeTempIndexScanWindow(t *testing.T) {
 				require.Equal(t, uint64(101), v)
 			}
 			require.NotEmpty(t, winStore.scanBatchSizes)
+			wantScanBatchSize := min(max(batch, 2), defaultTempIndexScanBatchSize)
 			for _, sz := range winStore.scanBatchSizes {
-				require.Equal(t, max(batch, 2), sz)
+				require.Equal(t, wantScanBatchSize, sz)
 			}
 			for i := 1; i < len(winStore.bounds); i++ {
 				require.Equal(t, winStore.bounds[i-1][1], winStore.bounds[i][0])
@@ -201,7 +202,7 @@ func TestMergeTempIndexScanWindow(t *testing.T) {
 	var multiData []mergeWindowKVEntry
 	var wantAll []int64
 	for i := int64(1); i <= 40; i++ {
-		stage := byte(tablecodec.TempIndexKeyTypeBackfill)
+		stage := tablecodec.TempIndexKeyTypeBackfill
 		if i%5 == 0 {
 			stage = tablecodec.TempIndexKeyTypeMerge
 		} else {
