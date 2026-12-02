@@ -235,16 +235,27 @@ func TestBufferedReadConnInterruptRead(t *testing.T) {
 
 	t.Run("blocked read", func(t *testing.T) {
 		_, server := testutil.NewTCPConnPair(t)
-		conn := NewBufferedReadConn(server)
-		started := make(chan struct{})
+		underlying := &blockedReadConn{
+			Conn:          server,
+			readStarted:   make(chan struct{}),
+			releaseRead:   make(chan struct{}),
+			closeReturned: make(chan struct{}, 1),
+		}
+		close(underlying.releaseRead)
+		conn := NewBufferedReadConn(underlying)
 		result := make(chan error, 1)
 		require.True(t, conn.StartReadLoop(func() {
-			close(started)
 			_, err := conn.Read(make([]byte, 1))
 			result <- err
 		}))
 		t.Cleanup(func() { _ = conn.Close() })
-		<-started
+		// Read must pass its initial interruption check before KILL, so this
+		// case requires the transport deadline to wake the pending read.
+		select {
+		case <-underlying.readStarted:
+		case <-time.After(time.Second):
+			t.Fatal("network reader did not start")
+		}
 		conn.InterruptRead()
 		select {
 		case err := <-result:
