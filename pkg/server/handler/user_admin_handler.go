@@ -52,11 +52,19 @@ type tlsConnCtxKey struct{}
 // *tls.Conn and req.TLS is always nil. Keep the TLS connection in the request
 // context so that handlers can still get the verified client certificate.
 func StatusConnContext(ctx context.Context, c net.Conn) context.Context {
-	if mc, ok := c.(*cmux.MuxConn); ok {
-		c = mc.Conn
-	}
-	if tc, ok := c.(*tls.Conn); ok {
-		return context.WithValue(ctx, tlsConnCtxKey{}, tc)
+	// Unwrap connection wrappers (cmux and the status listener) until the TLS
+	// connection is found. The depth limit guards against wrapper cycles.
+	for range 8 {
+		switch conn := c.(type) {
+		case *tls.Conn:
+			return context.WithValue(ctx, tlsConnCtxKey{}, conn)
+		case *cmux.MuxConn:
+			c = conn.Conn
+		case interface{ NetConn() net.Conn }:
+			c = conn.NetConn()
+		default:
+			return ctx
+		}
 	}
 	return ctx
 }
