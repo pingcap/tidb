@@ -581,8 +581,8 @@ func TestDB_ExecDDL(t *testing.T) {
 					return nil
 				}
 
-				tk.MustExec("create database ro")
-				tk.MustExec("create database rw")
+				tk.MustExec("create database ro character set utf8mb4 collate utf8mb4_bin")
+				tk.MustExec("create database rw character set utf8mb4 collate utf8mb4_bin")
 				tk.MustExec("create table ro.t(a int)")
 				tk.MustExec("create table rw.t(a int)")
 				tk.MustExec("alter table rw.t add column b int")
@@ -598,8 +598,16 @@ func TestDB_ExecDDL(t *testing.T) {
 				require.Equal(t, query, readOnlyJob.Query)
 				require.Nil(t, readOnlyJob.BinlogInfo.TableInfo)
 				require.Equal(t, readOnly == 1, readOnlyJob.BinlogInfo.DBInfo.ReadOnly)
+				tk.MustExec("use rw")
+				charsetQuery := "alter database default character set latin1 collate latin1_bin"
+				tk.MustExec(charsetQuery)
+				charsetJob := lastJob(model.ActionModifySchemaCharsetAndCollate)
+				require.Equal(t, "rw", charsetJob.SchemaName)
+				require.Equal(t, charsetQuery, charsetJob.Query)
+				require.Nil(t, charsetJob.BinlogInfo.TableInfo)
 
 				// Recreate the pre-incremental state and replay the persisted source jobs.
+				tk.MustExec("alter database rw character set utf8mb4 collate utf8mb4_bin")
 				tk.MustExec("alter table rw.t drop column b")
 				for _, name := range []string{"ro", "rw"} {
 					tk.MustExec(fmt.Sprintf("alter database %s read only = %d", name, 1-readOnly))
@@ -628,6 +636,17 @@ func TestDB_ExecDDL(t *testing.T) {
 				}
 				checkReadOnly("ro", readOnly == 1)
 				checkReadOnly("rw", readOnly == 0)
+				t.Run("ImplicitCharsetTarget", func(t *testing.T) {
+					require.NoError(t, replayDB.ExecDDL(ctx, charsetJob))
+					ro, ok := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("ro"))
+					require.True(t, ok)
+					require.Equal(t, "utf8mb4", ro.Charset)
+					require.Equal(t, "utf8mb4_bin", ro.Collate)
+					rw, ok := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("rw"))
+					require.True(t, ok)
+					require.Equal(t, "latin1", rw.Charset)
+					require.Equal(t, "latin1_bin", rw.Collate)
+				})
 			})
 		}
 	}
