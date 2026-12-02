@@ -2237,6 +2237,14 @@ mod tests {
             }
             other => panic!("expected Go's 1292 error, got {other:?}"),
         }
+        // Test can't obtain physical memory (Go `GetMemTotalError`): a
+        // percentage has no total to resolve against.
+        if tidb_memory::mem_total().is_ok() {
+            assert!(sv.validate("75%").is_ok());
+        }
+        let _no_total =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/memory/GetMemTotalError", "return(true)");
+        assert!(sv.validate("75%").is_err());
     }
 
     /// Transcreated from Go `TestTiDBServerMemoryLimitGCTrigger`: decimal

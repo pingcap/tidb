@@ -12419,6 +12419,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-executor-join-joinversion",
  "tidb-exeerrors",
+ "tidb-failpoint",
  "tidb-fixcontrol",
  "tidb-go-time-layout",
  "tidb-gocontext",

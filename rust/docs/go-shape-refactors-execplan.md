@@ -946,6 +946,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-58 (2026-12-02) `GetMemTotalIgnoreErr` and its `GetMemTotalError`; the
+  memory-limit validation and the MV backpressure probe read it.
 - [x] R5-57 (2026-12-02) issyncer `failed-fetch-schemas-with-tables` and
   `mock-load-schema-long-time`.
 - [x] R5-56 (2026-12-02) gcworker `mockHistoryJobForGC` (every Go variant) and

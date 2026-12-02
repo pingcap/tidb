@@ -446,6 +446,23 @@ pub fn override_mem_total(bytes: Option<u64>) {
     MEM_TOTAL_OVERRIDE.store(bytes.unwrap_or(0), Ordering::Release);
 }
 
+/// Go `GetMemTotalIgnoreErr`: the total amount of RAM on this
+/// system/container, or `0` when it cannot be read.
+#[must_use]
+pub fn get_mem_total_ignore_err() -> u64 {
+    match mem_total() {
+        Ok(mut mem_total) => {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/memory/GetMemTotalError")
+                .is_some_and(|val| val.as_bool() == Some(true))
+            {
+                mem_total = 0;
+            }
+            mem_total
+        }
+        Err(_) => 0,
+    }
+}
+
 /// Go `memory.MemTotal` after the startup cgroup/host hook decision.
 pub fn mem_total() -> std::io::Result<u64> {
     let overridden = MEM_TOTAL_OVERRIDE.load(Ordering::Acquire);

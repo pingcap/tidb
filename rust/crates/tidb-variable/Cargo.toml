@@ -64,4 +64,5 @@ tidb-kv = { path = "../tidb-kv" }
 chrono-tz = { workspace = true }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
