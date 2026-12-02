@@ -84,7 +84,7 @@ impl StatementTrace {
         tidb_tracing::enter_thread_trace(self.root.clone())
     }
 
-    /// Go `logutil.Eventf(ctx, ...)` on the root span.
+    /// An adapter over `log_event`: Go `logutil.Eventf(ctx, ...)` on the root span.
     pub fn event(&self, message: &str) {
         self.root.log_event(message);
     }

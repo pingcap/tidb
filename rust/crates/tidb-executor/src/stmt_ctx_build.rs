@@ -2781,7 +2781,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn observe_parse_duration(&self, seconds: f64, internal: bool);
 }
 
-/// Go `session.UpdateColStatsUsage` over the session's collector: every
+/// An adapter over `update_col_stats_usage`: Go `session.UpdateColStatsUsage` over the session's collector: every
 /// item of one planning pass gets the same timestamp.
 pub(crate) fn col_stats_usage_updater(
     usage: &Option<Arc<tidb_stats_handle_usage::SessionStatsItem>>,

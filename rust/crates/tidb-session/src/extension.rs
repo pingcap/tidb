@@ -117,7 +117,7 @@ impl StmtEventInfo for StatementEventInfo {
     }
 }
 impl Session {
-    /// Go `session.Close` before replacing a connection's session.
+    /// An adapter over `close`: Go `session.Close` before replacing a connection's session.
     pub fn close_for_reset(&mut self) {
         self.node_conn().close();
         self.process.take();

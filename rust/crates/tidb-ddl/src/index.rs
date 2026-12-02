@@ -6,7 +6,7 @@ use tidb_model::GoShared;
 /// after a backfill or global-index cleanup batch, test-only.
 pub static MOCK_DML_EXECUTION: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
 
-/// Go `failpoint.Inject("mockDMLExecution", ...)`: `MockDMLExecution` runs
+/// An adapter over `inject`: Go `failpoint.Inject("mockDMLExecution", ...)`: `MockDMLExecution` runs
 /// when the failpoint answers true.
 pub(crate) fn inject_mock_dml_execution() {
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", |value| {

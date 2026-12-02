@@ -191,7 +191,7 @@ pub fn enable_call_for_test(name: &str, f: impl Fn(&mut dyn std::any::Any) + Sen
     Guard(name.to_owned())
 }
 
-/// Go `failpoint.InjectCall(name, args...)` whose arguments borrow from the
+/// An adapter over `inject_call`: Go `failpoint.InjectCall(name, args...)` whose arguments borrow from the
 /// site (Go passes `e`, `&err` and other pointers that `&mut dyn Any` cannot
 /// carry): while the failpoint is enabled, `call` runs with the function
 /// `enable_call_ref_for_test` registered, which has type `F`.

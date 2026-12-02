@@ -380,7 +380,7 @@ impl NodeConn {
         self.mock_store().stack.rpc.set_send_hook(hook);
     }
 
-    /// Go `mockstore.WithClientHijacker` on the node's embedded store
+    /// An adapter over `set_client_hijacker`: Go `mockstore.WithClientHijacker` on the node's embedded store
     /// (`None` removes it).
     #[cfg(test)]
     pub(crate) fn set_store_client_hijacker(

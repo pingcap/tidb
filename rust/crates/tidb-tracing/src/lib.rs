@@ -1093,7 +1093,7 @@ pub fn thread_region_open(name: &'static str) -> bool {
     OPEN_THREAD_REGIONS.with(|open| open.borrow().iter().any(|region| region.name == name))
 }
 
-/// Go `logutil.Eventf(ctx, ...)` on the thread's span; `event` is formatted
+/// An adapter over `event`: Go `logutil.Eventf(ctx, ...)` on the thread's span; `event` is formatted
 /// only when the thread is traced.
 pub fn thread_event(event: impl FnOnce() -> String) {
     THREAD_SPAN.with(|current| {

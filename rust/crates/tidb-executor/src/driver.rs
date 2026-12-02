@@ -584,7 +584,7 @@ pub fn optimize_refresh_implement(
     }
 }
 
-/// Go `Compiler.Compile` of the SELECT of an import query: its physical
+/// An adapter over `import_query_plan`: Go `Compiler.Compile` of the SELECT of an import query: its physical
 /// plan over this catalog.
 ///
 /// # Errors

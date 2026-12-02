@@ -286,7 +286,7 @@ pub fn check_hashing_password(stored: &str, password: &[u8], plugin: &str) -> bo
         .unwrap_or(false)
 }
 
-/// Go `Extensions.GetAuthPlugins` as read by the privilege manager.
+/// An adapter over `get_auth_plugins`: Go `Extensions.GetAuthPlugins` as read by the privilege manager.
 pub fn extension_auth_plugin(name: &str) -> Option<tidb_extension::AuthPlugin> {
     tidb_extension::get_extensions()
         .expect("extensions setup before account execution")

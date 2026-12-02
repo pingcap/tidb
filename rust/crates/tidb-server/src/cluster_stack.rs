@@ -88,7 +88,7 @@ pub struct ClusterStack {
 }
 
 impl ClusterStack {
-    /// Go `Domain.Close`'s resource-group half: the controller stops before
+    /// An adapter over `stop_resource_groups_controller`: Go `Domain.Close`'s resource-group half: the controller stops before
     /// the authority closes the store it runs on.
     pub fn stop_resource_groups(&mut self) {
         if let Some((store, controller)) = self.resource_groups.take() {

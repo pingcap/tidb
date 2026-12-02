@@ -149,7 +149,7 @@ impl GoTime {
         self.instant
     }
 
-    /// Go `t.Format(time.DateTime)`: `2006-01-02 15:04:05` in the time's own
+    /// An adapter over `format`: Go `t.Format(time.DateTime)`: `2006-01-02 15:04:05` in the time's own
     /// location.
     pub fn format_date_time(&self) -> String {
         self.naive_local().format("%Y-%m-%d %H:%M:%S").to_string()

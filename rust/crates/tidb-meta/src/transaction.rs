@@ -1235,7 +1235,7 @@ impl<T: MetaTransaction> Mutator<T> {
         )
     }
 
-    /// Go `Mutator.ListTables`, filtering non-table fields from the database
+    /// An adapter over `list_tables`: Go `Mutator.ListTables`, filtering non-table fields from the database
     /// hash and preserving encoded field order.
     pub fn tables(&self, database_id: i64) -> Result<Vec<TableInfo>> {
         self.list_tables(database_id, || false)

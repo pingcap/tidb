@@ -99,7 +99,7 @@ impl SessionVars {
         Ok(old)
     }
 
-    /// Go `GlobalVarsAccessor.SetGlobalSysVar` as a `SET GLOBAL` runs it,
+    /// An adapter over `set_node_wide_sys_var`: Go `GlobalVarsAccessor.SetGlobalSysVar` as a `SET GLOBAL` runs it,
     /// up to the store: `Validation` (Go's `require_secure_transport` closure
     /// included) and the GLOBAL table.
     ///

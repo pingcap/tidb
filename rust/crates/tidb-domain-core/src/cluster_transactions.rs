@@ -713,7 +713,7 @@ impl StatementReadTs {
         self
     }
 
-    /// Go `LazyTxn.Wait`'s deferred `DurationWaitTS = time.Since(begin)`:
+    /// An adapter over `set_duration_wait_ts`: Go `LazyTxn.Wait`'s deferred `DurationWaitTS = time.Since(begin)`:
     /// the pending transaction became valid after `waited`.
     /// Go `DurationWaitTS`: the time the statement waited for its timestamp.
     pub fn record_wait_ts(&self, waited: Duration) {

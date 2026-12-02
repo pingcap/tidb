@@ -238,7 +238,7 @@ pub use explain::{brief_binary_plan, calculate_plan_digest, gen_brief_plan, reco
 use tidb_sessionctx::explain_format::ExplainFormat;
 pub use kv_table::{KvTableReader, RowDecodeContextExt};
 
-/// Go `sctx.Txn()`: the store the statement's session reads and writes
+/// An adapter over `txn_store`: Go `sctx.Txn()`: the store the statement's session reads and writes
 /// through. Every statement runs over one -- a session's transaction, or a
 /// test's fixture store.
 ///

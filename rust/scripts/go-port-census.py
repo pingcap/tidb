@@ -36,7 +36,12 @@ CRATES = os.path.join(ROOT, "crates")
 
 GO_FILE = re.compile(r"`((?:pkg|br|lightning|dumpling)/[\w/.-]+?\.go)(?::[\d-]+)?`")
 GO_PKG = re.compile(r"`((?:pkg|br|lightning|dumpling)/[\w/-]+)`")
-CLAIM = re.compile(r"^\s*///\s*(?:Go|Source|client-go)\s+`([A-Za-z_][\w.]*)")
+# A port's citation names the function and stops ("Go `X`.", "Go `X`:",
+# "Go `X` (...)"); "Go `X`'s step" or "Go `X` -> `Y`" names a function the
+# item only takes part in (the same rule as go-call-audit.py).
+CLAIM = re.compile(
+    r"^\s*///\s*(?:Go|Source|client-go)\s+`([A-Za-z_][\w.]*)(?:\(\))?`(?=\s*$|[:.,;)]|\s+\(|\s+--|\s+and\b|\s+with\b|\s+over\b)"
+)
 ITEM = re.compile(
     r"^\s*pub(?:\([\w:]+\))?\s+(?:const\s+fn|async\s+fn|unsafe\s+fn|fn|struct|enum|trait|type|static|const)\s+([A-Za-z_]\w*)"
 )

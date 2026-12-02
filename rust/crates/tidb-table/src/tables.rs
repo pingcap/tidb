@@ -1411,7 +1411,7 @@ impl TableCommon {
         staged.has_dirty_content(self.table_id)
     }
 
-    /// Go `memBufSnap.Get(checkKey)`'s answer for one row handle: does the
+    /// An adapter over `contains`: Go `memBufSnap.Get(checkKey)`'s answer for one row handle: does the
     /// current transaction hold a staged write under this record key? A
     /// staged DELETE stages a tombstone and still answers true, exactly as
     /// Go's probe succeeds on the tombstone value.
