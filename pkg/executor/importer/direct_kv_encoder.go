@@ -34,7 +34,7 @@ import (
 type directKVEncoder struct {
 	*TableKVEncoder
 	columns      []directColumn
-	indexes      []directIndex
+	indexes      []indexEncoder
 	table        table.Table
 	primaryKey   *model.IndexInfo
 	handleBuf    []byte
@@ -50,14 +50,14 @@ type directColumn struct {
 	key             []byte
 }
 
-type directIndex struct {
-	index            table.Index
+type indexEncoder struct {
+	table.Index
+	values           []types.Datum
 	offsets          []int
 	prefix           kv.Key
 	unique           bool
 	useIndexIterator bool
 	valueEncoder     tablecodec.IndexValueEncoderV0
-	values           []types.Datum
 	entries          []kv.Entry
 }
 
@@ -119,25 +119,25 @@ func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKV
 			}
 			continue
 		}
-		indexEncoder := directIndex{
-			index:            index,
+		enc := indexEncoder{
+			Index:            index,
 			useIndexIterator: idx.HasPrefixIndex() || idx.HasCondition() || idx.MVIndex,
 			values:           make([]types.Datum, len(idx.Columns)),
 		}
-		if !indexEncoder.useIndexIterator {
-			indexEncoder.unique = idx.Unique
-			indexEncoder.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
+		if !enc.useIndexIterator {
+			enc.unique = idx.Unique
+			enc.prefix = tablecodec.EncodeTableIndexPrefix(t.ID, idx.ID)
 			if !t.IsCommonHandle {
 				restore := tables.NeedRestoredData(tbl.UseNewCollate(), idx.Columns, t.Columns)
-				indexEncoder.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
+				enc.valueEncoder = tablecodec.NewIndexValueEncoderV0(t, idx, restore, t.ID)
 			}
-			indexEncoder.entries = make([]kv.Entry, 1)
+			enc.entries = make([]kv.Entry, 1)
 			for _, col := range idx.Columns {
-				indexEncoder.offsets = append(indexEncoder.offsets, col.Offset)
+				enc.offsets = append(enc.offsets, col.Offset)
 				p.columns[col.Offset].indexed = true
 			}
 		}
-		p.indexes = append(p.indexes, indexEncoder)
+		p.indexes = append(p.indexes, enc)
 	}
 	return p
 }
@@ -174,7 +174,7 @@ func (p *directKVEncoder) Encode(source []types.Datum, rowID int64) (*lightningk
 		idx := &p.indexes[i]
 		var restored []types.Datum
 		if p.primaryKey != nil {
-			restored = tables.TryGetHandleRestoredDataWrapper(p.table, row, nil, idx.index.Meta())
+			restored = tables.TryGetHandleRestoredDataWrapper(p.table, row, nil, idx.Meta())
 		}
 		if err := idx.encode(ctx.ErrCtx(), loc, row, p.columns, handle, restored); err != nil {
 			return p.Record2KV(row, source, rowID)
@@ -222,7 +222,7 @@ func (p *directKVEncoder) rowHandle(loc *time.Location, row []types.Datum) (kv.H
 	return kv.NewCommonHandle(p.handleBuf)
 }
 
-func (idx *directIndex) encode(ec errctx.Context, loc *time.Location, row []types.Datum, columns []directColumn, handle kv.Handle, restored []types.Datum) error {
+func (idx *indexEncoder) encode(ec errctx.Context, loc *time.Location, row []types.Datum, columns []directColumn, handle kv.Handle, restored []types.Datum) error {
 	if idx.useIndexIterator {
 		return idx.encodeGeneral(ec, loc, row, handle, restored)
 	}
@@ -249,22 +249,22 @@ func (idx *directIndex) encode(ec errctx.Context, loc *time.Location, row []type
 	if handle.IsInt() {
 		entry.Value, err = idx.valueEncoder.Encode(loc, distinct, false, idx.values, handle, entry.Value)
 	} else {
-		entry.Value, err = idx.index.GenIndexValue(ec, loc, distinct, false, idx.values, handle, restored, entry.Value)
+		entry.Value, err = idx.GenIndexValue(ec, loc, distinct, false, idx.values, handle, restored, entry.Value)
 	}
 	return err
 }
 
-func (idx *directIndex) encodeGeneral(ec errctx.Context, loc *time.Location, row []types.Datum, handle kv.Handle, restored []types.Datum) error {
+func (idx *indexEncoder) encodeGeneral(ec errctx.Context, loc *time.Location, row []types.Datum, handle kv.Handle, restored []types.Datum) error {
 	idx.entries = idx.entries[:0]
-	matches, err := idx.index.MeetPartialCondition(row)
+	matches, err := idx.MeetPartialCondition(row)
 	if err != nil || !matches {
 		return err
 	}
-	idx.values, err = idx.index.FetchValues(row, idx.values)
+	idx.values, err = idx.FetchValues(row, idx.values)
 	if err != nil {
 		return err
 	}
-	iter := idx.index.GenIndexKVIter(ec, loc, idx.values, handle, restored)
+	iter := idx.GenIndexKVIter(ec, loc, idx.values, handle, restored)
 	for iter.Valid() {
 		n := len(idx.entries)
 		idx.entries = slices.Grow(idx.entries, 1)[:n+1]
