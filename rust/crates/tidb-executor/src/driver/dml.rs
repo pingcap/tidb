@@ -1437,7 +1437,13 @@ fn run_insert_rows(
             if let Some(auto_offset) = auto_increment_offset {
                 // The allocator lives on the table, so the ids are handed out here
                 // rather than while the rows were being built.
-                for (index, supplied) in &auto_rows {
+                // Go `lazyAdjustAutoIncrementDatum` (a VALUES list): each run of
+                // consecutive rows asking for an id is allocated at once
+                // (`AllocBatchAutoIncrementValue`), after a replay's own ids.
+                let batch_values = insert.source.is_none() && load_restrictive.is_none();
+                let zero_is_explicit = ctx.auto_increment_zero_is_explicit();
+                let mut run: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+                for (position, (index, supplied)) in auto_rows.iter().enumerate() {
                     if *supplied
                         && ctx.auto_increment_zero_is_explicit()
                         && matches!(
@@ -1463,13 +1469,45 @@ fn run_insert_rows(
                     let _alloc = (insert.source.is_some() && load_restrictive.is_none()).then(|| {
                         tidb_tracing::start_thread_region_ex("table.AllocAutoIncrementValue")
                     });
-                    let outcome = match kv.apply_auto_increment_in(
-                        &mut new_rows[*index],
-                        ctx.auto_increment_step(),
-                        || ctx.reuse_auto_increment_id(),
-                        &auto_id_call,
-                        Some(ctx as &dyn tidb_tblctx::MutateContext),
-                    ) {
+                    let mut preallocated = None;
+                    let mut run_error = None;
+                    if batch_values
+                        && !ctx.auto_increment_retry_pending()
+                        && kv.row_takes_auto_increment_id(&new_rows[*index], zero_is_explicit && *supplied)
+                    {
+                        if run.is_empty() {
+                            let count = 1 + auto_rows[position + 1..]
+                                .iter()
+                                .take_while(|(next, next_supplied)| {
+                                    kv.row_takes_auto_increment_id(&new_rows[*next], zero_is_explicit && *next_supplied)
+                                })
+                                .count();
+                            match kv.alloc_batch_auto_increment_value(
+                                count as u64,
+                                ctx.auto_increment_step(),
+                                &auto_id_call,
+                                Some(ctx as &dyn tidb_tblctx::MutateContext),
+                            ) {
+                                Ok((first, increment)) => {
+                                    run.extend((0..count as u64).map(|k| first.wrapping_add(k.wrapping_mul(increment))));
+                                }
+                                Err(error) => run_error = Some(error),
+                            }
+                        }
+                        preallocated = run.pop_front();
+                    }
+                    let applied = match run_error {
+                        Some(error) => Err(error),
+                        None => kv.apply_auto_increment_in(
+                            &mut new_rows[*index],
+                            ctx.auto_increment_step(),
+                            || ctx.reuse_auto_increment_id(),
+                            preallocated,
+                            &auto_id_call,
+                            Some(ctx as &dyn tidb_tblctx::MutateContext),
+                        ),
+                    };
+                    let outcome = match applied {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             if let Err(killed) = ctx.statement_memory().check().map_err(ExecError::from) {

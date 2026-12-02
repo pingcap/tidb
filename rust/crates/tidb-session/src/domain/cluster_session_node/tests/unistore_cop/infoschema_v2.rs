@@ -327,3 +327,49 @@ fn v2_dropped_repartitioned_table_releases_its_placement_policy() {
         .execute_write("DROP PLACEMENT POLICY pp1")
         .unwrap();
 }
+
+/// Go `TestInfoSchemaCachedAutoIncrement` (#57296): under infoschema v2, a
+/// table whose info the cache does not hold reports AUTO_INCREMENT 0
+/// instead of loading the table to read its allocator.
+#[test]
+fn test_info_schema_cached_auto_increment() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(19010)).unwrap();
+    rows(&mut tk, "use test");
+    tidb_autoid::set_step(1);
+    rows(&mut tk, "set @@global.tidb_schema_cache_size = 0;");
+    rows(&mut tk, "create table t (a int primary key auto_increment);");
+    let auto_inc_query =
+        "select auto_increment from information_schema.tables where table_name = 't' and table_schema = 'test';";
+    let auto_inc = |tk: &mut Session| displayed(rows(tk, auto_inc_query));
+
+    assert_eq!(auto_inc(&mut tk), [["0"]]);
+    rows(&mut tk, "insert into t values (),(),();");
+    assert_eq!(auto_inc(&mut tk), [["4"]]);
+
+    rows(&mut tk, "set @@global.tidb_schema_cache_size = 1024 * 1024 * 1024;");
+    rows(&mut tk, "create table t1 (a int);"); // trigger infoschema cache reload
+    assert_eq!(auto_inc(&mut tk), [["0"]]);
+    rows(&mut tk, "insert into t values ();");
+    assert_eq!(auto_inc(&mut tk), [["5"]]);
+    rows(&mut tk, "set @@global.tidb_schema_cache_size = 0;");
+    rows(&mut tk, "drop table t1;"); // trigger infoschema cache reload
+    assert_eq!(auto_inc(&mut tk), [["0"]]);
+}
+
+/// Go `getAutoIncrementID` under infoschema v2: a table evicted from the
+/// cache reports AUTO_INCREMENT 0 although its allocator holds a range, and
+/// reading `information_schema.tables` does not load it to find out.
+#[test]
+fn an_evicted_v2_table_reports_auto_increment_zero() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(19011)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table t (a int primary key auto_increment)");
+    rows(&mut tk, "insert into t values (),(),()");
+    let query = "select auto_increment from information_schema.tables where table_name = 't' and table_schema = 'test'";
+    assert_eq!(displayed(rows(&mut tk, query)), [["4"]]);
+    let latest = stack.factory.catalog.get_latest();
+    latest.v2().expect("infoschema v2").evict_table("test", "t");
+    assert_eq!(displayed(rows(&mut tk, query)), [["0"]]);
+}

@@ -165,6 +165,10 @@ impl RetryIdQueue {
         Some(id)
     }
 
+    fn pending(&self) -> bool {
+        self.taken < self.previous.len()
+    }
+
     fn record(&mut self, id: u64) {
         self.current.push(id);
     }
@@ -200,6 +204,13 @@ impl RetryAutoIds {
     /// attempt before it did.
     pub fn reuse(&mut self) -> Option<u64> {
         self.increment.reuse()
+    }
+
+    /// Whether the previous attempt still has an id for the next row (Go
+    /// `RetryInfo.Retrying` with `GetCurrAutoIncrementID` answering).
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.increment.pending()
     }
 
     /// Go's `AddAutoIncrementID`: records the id a row was actually given.
@@ -7151,6 +7162,14 @@ impl StmtContext {
     /// The id a previous attempt at this statement gave the next
     /// AUTO_INCREMENT row, or `None` if there was no previous attempt or it
     /// did not reach this row. See [`RetryAutoIds::reuse`].
+    /// See [`RetryAutoIds::pending`].
+    pub fn auto_increment_retry_pending(&self) -> bool {
+        self.retry_auto_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending()
+    }
+
     pub fn reuse_auto_increment_id(&self) -> Option<u64> {
         self.retry_auto_ids
             .lock()

@@ -1534,6 +1534,12 @@ fn tables_rows(
             ]);
             continue;
         }
+        // Go `getAutoIncrementID` asks whether the v2 cache holds the table
+        // before anything loads it (this row's own load would).
+        let cached_in_v2 = catalog.v2().is_none_or(|v2| {
+            v2.table_item_by_name(&schema, &table_name)
+                .is_some_and(|item| v2.table_is_cached(item.table_id))
+        });
         let table = match catalog.table_in(&schema, &table_name) {
             Some(TableEntry::Kv(table)) => table,
             Some(TableEntry::View(view)) => {
@@ -1563,8 +1569,18 @@ fn tables_rows(
             Datum::Int(0),
             // Go `getAutoIncrementID`: the allocator's `Base() + 1`, 0 while
             // it has drawn nothing; NULL without an auto-increment column.
+            // Under infoschema v2 a table the cache does not hold reports 0:
+            // "Loading table info from kv storage invalidates the cached
+            // auto_increment id."
             table
                 .allocated_auto_increment(Some(ctx as &dyn tidb_tblctx::MutateContext))
+                .map(|value| {
+                    if cached_in_v2 {
+                        value
+                    } else {
+                        0
+                    }
+                })
                 .map_or(Datum::Null, Datum::Int),
             // Go `table.GetUpdateTime().In(loc)`: the creating job's TSO in
             // the session's zone; NULL where the creating tier recorded none.

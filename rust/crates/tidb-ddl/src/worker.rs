@@ -4298,7 +4298,7 @@ impl DdlTransactionAutoIds {
                 storage: Mutex::new(self.storage.clone()),
                 key: tidb_kv::Key::from_bytes(key),
             }),
-            tidb_autoid::DEFAULT_AUTO_ID_STEP,
+            tidb_autoid::get_step(),
         )
     }
 }

@@ -67,6 +67,30 @@ use std::time::{Duration, Instant};
 ///
 pub const DEFAULT_AUTO_ID_STEP: u64 = 30000;
 
+/// Go `defaultStep`, which tests move with [`set_step`].
+static STEP: AtomicU64 = AtomicU64::new(DEFAULT_AUTO_ID_STEP);
+
+/// Go `GetStep`.
+#[must_use]
+pub fn get_step() -> u64 {
+    STEP.load(Ordering::SeqCst)
+}
+
+/// Go `SetStep` ("only used by tests").
+pub fn set_step(step: u64) {
+    STEP.store(step, Ordering::SeqCst);
+}
+
+/// Go `SeekToFirstAutoIDUnSigned`: the first id of a batch allocated
+/// after `base`, on the `increment` / `offset` grid.
+#[must_use]
+pub fn seek_to_first_auto_id_unsigned(base: u64, increment: u64, offset: u64) -> u64 {
+    let nr = base.wrapping_add(increment).wrapping_sub(offset) / increment;
+    nr.wrapping_mul(increment).wrapping_add(offset)
+}
+
+/// Go `minStep`.
+const MIN_AUTO_ID_STEP: u64 = 30000;
 const MAX_AUTO_ID_STEP: u64 = 2_000_000;
 const DEFAULT_CONSUME_TIME: Duration = Duration::from_secs(10);
 
@@ -77,12 +101,11 @@ pub fn next_step(current_step: u64, consume_duration: Duration) -> u64 {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDCustomize").is_some_and(|val| val.bool()) {
         return 3;
     }
-    // Go `GetStep()`: the default step, which no test of this port moves.
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange").is_some_and(|val| val.bool()) {
-        return DEFAULT_AUTO_ID_STEP;
+        return get_step();
     }
     let consume_rate = DEFAULT_CONSUME_TIME.as_secs_f64() / consume_duration.as_secs_f64();
-    ((current_step as f64 * consume_rate) as u64).clamp(DEFAULT_AUTO_ID_STEP, MAX_AUTO_ID_STEP)
+    ((current_step as f64 * consume_rate) as u64).clamp(MIN_AUTO_ID_STEP, MAX_AUTO_ID_STEP)
 }
 
 /// Where an allocator's counter really lives.
@@ -1124,7 +1147,7 @@ struct AutoIdRange {
 impl CachedAutoIdAllocator {
     /// A fresh in-process allocator, whose first id is 1.
     pub fn new() -> Self {
-        Self::with_store(std::sync::OnceLock::new(), DEFAULT_AUTO_ID_STEP)
+        Self::with_store(std::sync::OnceLock::new(), get_step())
     }
 
     /// An allocator over `store`, reserving `step` ids at a time.
@@ -1146,7 +1169,8 @@ impl CachedAutoIdAllocator {
                 store,
             }),
             initial_step: step,
-            dynamic_step: step == DEFAULT_AUTO_ID_STEP,
+            // Go `customStep` is false for an allocator on `GetStep()`.
+            dynamic_step: step == get_step(),
             unsigned: false,
         }
     }

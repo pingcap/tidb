@@ -79,6 +79,12 @@ pub trait TableAutoIds: std::fmt::Debug + Send + Sync {
     /// `ActionRecoverSchema` diff does the same for each of its tables. The default is the
     /// tier with no reserved ranges.
     fn rebuild_allocators(&self, _table_id: i64, _action: tidb_model::ActionType) {}
+
+    /// Go's full schema load (`InitWithDBInfos`): every table is built
+    /// anew by `TableFromMeta` with new `Allocators`, so no range reserved
+    /// before it survives; the next ID of each table starts a new range.
+    /// The default is the tier with no reserved ranges.
+    fn rebuild_all_allocators(&self) {}
 }
 
 /// Counters that live in this process and start at zero, one per table id.
@@ -111,7 +117,7 @@ fn auto_id_step(table: &TableInfo) -> u64 {
     if table.auto_id_cache > 0 {
         table.auto_id_cache as u64
     } else {
-        tidb_autoid::DEFAULT_AUTO_ID_STEP
+        tidb_autoid::get_step()
     }
 }
 
@@ -147,7 +153,7 @@ fn local_allocator_for(
             return allocator.clone();
         }
         let allocator = allocator.with_step(if kind == AutoIdKind::RowId {
-            tidb_autoid::DEFAULT_AUTO_ID_STEP
+            tidb_autoid::get_step()
         } else {
             auto_id_step(table)
         });
@@ -157,7 +163,7 @@ fn local_allocator_for(
     let allocator = TableAutoId::over(
         Arc::new(tidb_autoid::LocalAutoIdStore::new()),
         if kind == AutoIdKind::RowId {
-            tidb_autoid::DEFAULT_AUTO_ID_STEP
+            tidb_autoid::get_step()
         } else {
             auto_id_step(table)
         },

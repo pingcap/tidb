@@ -267,6 +267,9 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
         tidb_log::error("sleep before doing a full load", &[]);
         std::thread::sleep(std::time::Duration::from_secs(15));
     }
+    if let Some(row_ids) = row_ids {
+        row_ids.rebuild_all_allocators();
+    }
     let mut catalog = if cross_ks {
         crate::cross_ks::load_info_schema(snapshot)?
     } else {

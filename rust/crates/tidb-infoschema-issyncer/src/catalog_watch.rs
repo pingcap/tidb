@@ -516,6 +516,14 @@ impl InfoCache {
             }
         }
         let reloaded = if changed {
+            if let Some(row_ids) = self
+                .row_ids
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref()
+            {
+                row_ids.rebuild_all_allocators();
+            }
             let mut catalog = crate::catalog_reload::load_info_schema_for_mode(snapshot, use_v2)?;
             catalog.set_schema_meta_version(version);
             ReloadedCatalog::Full {
