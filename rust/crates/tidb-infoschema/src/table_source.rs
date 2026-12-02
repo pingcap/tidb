@@ -263,13 +263,13 @@ impl SourceTable {
             .unwrap_or_default()
     }
 
-    /// Go `TableInfo.ID`.
+    /// The source table's Go `TableInfo.ID`.
     #[must_use]
     pub fn table_id(&self) -> i64 {
         self.table_info.as_ref().map_or(0, |info| info.read().id)
     }
 
-    /// Go `TableInfo.Name.O`.
+    /// The source table's Go `TableInfo.Name.O`.
     #[must_use]
     pub fn table_name(&self) -> String {
         self.table_info
@@ -288,19 +288,19 @@ impl SourceTable {
         self.update_table_info(|info| info.name = name);
     }
 
-    /// Go `TableInfo.PKIsHandle`.
+    /// The source table's Go `TableInfo.PKIsHandle`.
     #[must_use]
     pub fn pk_is_handle(&self) -> bool {
         self.table_info.as_ref().is_some_and(|info| info.read().pk_is_handle)
     }
 
-    /// Go `TableInfo.IsCommonHandle`.
+    /// The source table's Go `TableInfo.IsCommonHandle`.
     #[must_use]
     pub fn is_common_handle(&self) -> bool {
         self.table_info.as_ref().is_some_and(|info| info.read().is_common_handle)
     }
 
-    /// Go `TableInfo.CommonHandleVersion`.
+    /// The source table's Go `TableInfo.CommonHandleVersion`.
     #[must_use]
     pub fn common_handle_version(&self) -> u16 {
         self.table_info.as_ref().map_or(0, |info| info.read().common_handle_version)
@@ -443,7 +443,7 @@ impl SourceTable {
             .is_some_and(|replica| replica.available)
     }
 
-    /// Go `TableInfo.TiFlashReplica`. `READ_FROM_STORAGE` is resolved by the
+    /// The source table's Go `TableInfo.TiFlashReplica`. `READ_FROM_STORAGE` is resolved by the
     /// planner from it and the active query-block hints; it is not
     /// pre-resolved by the catalog.
     #[must_use]

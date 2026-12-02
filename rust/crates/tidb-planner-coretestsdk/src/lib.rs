@@ -694,7 +694,7 @@ impl MockContext {
         &self.current_database
     }
 
-    /// Go `SessionVars.DivPrecisionIncrement`.
+    /// The statement's snapshot of Go `SessionVars.DivPrecisionIncrement`.
     #[must_use]
     pub const fn div_precision_increment(&self) -> u32 {
         self.div_precision_increment

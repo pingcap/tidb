@@ -588,7 +588,7 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
-    /// Go `SessionVars.RangeMaxCount` (`tidb_opt_range_max_count`), read by
+    /// Sets the statement's snapshot of Go `SessionVars.RangeMaxCount` (`tidb_opt_range_max_count`), read by
     /// `compareEqOrIn`; zero disables the threshold.
     #[must_use]
     pub const fn with_range_max_count(mut self, count: i64) -> Self {

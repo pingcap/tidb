@@ -269,7 +269,7 @@ impl RowIdShardGenerator {
 
 use tidb_variable::GlobalSysvarAccessor;
 
-/// Go `SessionVars.IndexLookUpPushDownPolicy`.
+/// The statement's snapshot of Go `SessionVars.IndexLookUpPushDownPolicy`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IndexLookUpPushDownPolicy {
     /// Go `IndexLookUpPushDownPolicyHintOnly`.
@@ -2624,7 +2624,7 @@ context_configuration! {
         self.slow_query_file = slow_query_file;
         self
     }
-    /// Go `SessionVars.AllowDeriveTopN`, captured at statement start.
+    /// Sets the statement's snapshot of Go `SessionVars.AllowDeriveTopN`, captured at statement start.
     #[must_use]
     pub fn with_allow_derive_topn(mut self, enabled: bool) -> Self { self.allow_derive_topn = enabled; self }
 
@@ -4582,13 +4582,13 @@ impl StmtContext {
             .clone()
     }
 
-    /// Go `SessionVars.RangeMaxSize`.
+    /// The statement's snapshot of Go `SessionVars.RangeMaxSize`.
     #[must_use]
     pub fn range_max_size(&self) -> i64 {
         self.range_max_size
     }
 
-    /// Go `SessionVars.RangeMaxCount`.
+    /// The statement's snapshot of Go `SessionVars.RangeMaxCount`.
     #[must_use]
     pub fn range_max_count(&self) -> i64 {
         self.range_max_count
@@ -4724,7 +4724,7 @@ impl StmtContext {
         self.enable_pseudo_for_outdated_stats
     }
 
-    /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
+    /// The statement's snapshot of Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
     #[must_use]
     pub fn stats_load_sync_wait_ms(&self) -> u64 {
         self.stats_load_sync_wait_ms
@@ -4736,7 +4736,7 @@ impl StmtContext {
         self.stats_load_pseudo_timeout
     }
 
-    /// Go `SessionVars.OptIndexPruneThreshold`.
+    /// The statement's snapshot of Go `SessionVars.OptIndexPruneThreshold`.
     #[must_use]
     pub fn opt_index_prune_threshold(&self) -> i32 {
         self.opt_index_prune_threshold
@@ -4813,7 +4813,7 @@ impl StmtContext {
         self.enable_no_decorrelate_in_select
     }
 
-    /// Go `SessionVars.EnableRedactLog`.
+    /// The statement's snapshot of Go `SessionVars.EnableRedactLog`.
     #[must_use]
     pub fn enable_redact_log(&self) -> &str {
         &self.enable_redact_log
@@ -5341,7 +5341,7 @@ impl StmtContext {
         (&self.connection_charset, &self.connection_collation)
     }
 
-    /// Go `SessionVars.DefaultCollationForUTF8MB4`.
+    /// The statement's snapshot of Go `SessionVars.DefaultCollationForUTF8MB4`.
     #[must_use]
     pub fn default_collation_for_utf8mb4(&self) -> &str {
         &self.default_collation_for_utf8mb4
@@ -5456,31 +5456,31 @@ impl StmtContext {
         self.cte_max_recursion_depth
     }
 
-    /// Go `SessionVars.IndexJoinMaxScanRowsRatio`.
+    /// The statement's snapshot of Go `SessionVars.IndexJoinMaxScanRowsRatio`.
     #[must_use]
     pub fn index_join_max_scan_rows_ratio(&self) -> f64 {
         self.index_join_max_scan_rows_ratio
     }
 
-    /// Go `SessionVars.OptOrderingIdxSelRatio`.
+    /// The statement's snapshot of Go `SessionVars.OptOrderingIdxSelRatio`.
     #[must_use]
     pub fn opt_ordering_idx_sel_ratio(&self) -> f64 {
         self.ordering_index_selectivity_ratio
     }
 
-    /// Go `SessionVars.OptOrderingIdxSelThresh`.
+    /// The statement's snapshot of Go `SessionVars.OptOrderingIdxSelThresh`.
     #[must_use]
     pub fn opt_ordering_idx_sel_thresh(&self) -> f64 {
         self.ordering_index_selectivity_threshold
     }
 
-    /// Go `SessionVars.AllowProjectionPushDown`.
+    /// The statement's snapshot of Go `SessionVars.AllowProjectionPushDown`.
     #[must_use]
     pub fn allow_projection_push_down(&self) -> bool {
         self.allow_projection_push_down
     }
 
-    /// Go `SessionVars.AllowDistinctAggPushDown`.
+    /// The statement's snapshot of Go `SessionVars.AllowDistinctAggPushDown`.
     #[must_use]
     pub fn allow_distinct_agg_push_down(&self) -> bool {
         self.allow_distinct_agg_push_down
@@ -5504,7 +5504,7 @@ impl StmtContext {
         self.partial_ordered_index_for_topn
     }
 
-    /// Go `SessionVars.EnableINLJoinInnerMultiPattern`.
+    /// The statement's snapshot of Go `SessionVars.EnableINLJoinInnerMultiPattern`.
     #[must_use]
     pub fn enable_inl_join_inner_multi_pattern(&self) -> bool {
         self.enable_inl_join_inner_multi_pattern
@@ -5516,13 +5516,13 @@ impl StmtContext {
         self.enable_hash_join
     }
 
-    /// Go `SessionVars.OptimizerEnableNAAJ`.
+    /// The statement's snapshot of Go `SessionVars.OptimizerEnableNAAJ`.
     #[must_use]
     pub fn optimizer_enable_naaj(&self) -> bool {
         self.enable_null_aware_anti_join
     }
 
-    /// Go `SessionVars.LimitPushDownThreshold`.
+    /// The statement's snapshot of Go `SessionVars.LimitPushDownThreshold`.
     #[must_use]
     pub fn limit_push_down_threshold(&self) -> u64 {
         self.limit_push_down_threshold
@@ -5542,13 +5542,13 @@ impl StmtContext {
         self.index_lookup_push_down_session
     }
 
-    /// Go `SessionVars.HypoIndexes`, when the session defined any.
+    /// The statement's snapshot of Go `SessionVars.HypoIndexes`, when the session defined any.
     #[must_use]
     pub fn hypo_indexes(&self) -> Option<&tidb_variable::hypo_index::HypoIndexes> {
         self.hypo_indexes.as_deref()
     }
 
-    /// Go `SessionVars.HypoTiFlashReplicas`, when the session defined any.
+    /// The statement's snapshot of Go `SessionVars.HypoTiFlashReplicas`, when the session defined any.
     #[must_use]
     pub fn hypo_tiflash_replicas(&self) -> Option<&tidb_variable::hypo_index::HypoTiFlashReplicas> {
         self.hypo_tiflash_replicas.as_deref()
@@ -5643,14 +5643,14 @@ impl StmtContext {
         )
     }
 
-    /// Go `SessionVars.TiDBOptJoinReorderThreshold`. Non-positive -- and `0`
+    /// The statement's snapshot of Go `SessionVars.TiDBOptJoinReorderThreshold`. Non-positive -- and `0`
     /// is the shipped default -- means the DP join-reorder solver never runs.
     #[must_use]
     pub fn tidb_opt_join_reorder_threshold(&self) -> i32 {
         self.join_reorder_threshold
     }
 
-    /// Go `SessionVars.AllowAggPushDown`.
+    /// The statement's snapshot of Go `SessionVars.AllowAggPushDown`.
     #[must_use]
     pub fn allow_agg_push_down(&self) -> bool {
         self.allow_agg_push_down
@@ -5694,13 +5694,13 @@ impl StmtContext {
         self.cartesian_join_order_threshold
     }
 
-    /// Go `SessionVars.EnableAdvancedJoinHint`.
+    /// The statement's snapshot of Go `SessionVars.EnableAdvancedJoinHint`.
     #[must_use]
     pub fn enable_advanced_join_hint(&self) -> bool {
         self.advanced_join_hint
     }
 
-    /// Go `SessionVars.TiDBOptJoinReorderThroughProj`. `OFF` is the shipped
+    /// The statement's snapshot of Go `SessionVars.TiDBOptJoinReorderThroughProj`. `OFF` is the shipped
     /// default, under which a `Projection` over a join is an atomic group
     /// leaf and the relations below it never join the group.
     #[must_use]
@@ -5708,7 +5708,7 @@ impl StmtContext {
         self.join_reorder_through_proj
     }
 
-    /// Go `SessionVars.TiDBOptJoinReorderThroughSel`. `OFF` is the shipped
+    /// The statement's snapshot of Go `SessionVars.TiDBOptJoinReorderThroughSel`. `OFF` is the shipped
     /// default, under which a `LogicalSelection` between two joins is a
     /// barrier `extractJoinGroupImpl` stops at
     /// (`rule_join_reorder.go:67-80`), so the relations below it form their
@@ -5718,7 +5718,7 @@ impl StmtContext {
         self.join_reorder_through_sel
     }
 
-    /// Go `SessionVars.EnableOuterJoinReorder`, whose shipped default is ON
+    /// The statement's snapshot of Go `SessionVars.EnableOuterJoinReorder`, whose shipped default is ON
     /// (`vardef.DefTiDBEnableOuterJoinReorder = true`). OFF puts back the
     /// stop `extractJoinGroupImpl` spells right after its own list: "If the
     /// session var is set to off, we will still reject the outer joins."
@@ -5727,7 +5727,7 @@ impl StmtContext {
         self.outer_join_reorder
     }
 
-    /// Go `SessionVars.AllowWriteRowID`.
+    /// The statement's snapshot of Go `SessionVars.AllowWriteRowID`.
     #[must_use]
     pub fn allow_write_row_id(&self) -> bool {
         self.allow_write_row_id
@@ -6019,7 +6019,7 @@ impl StmtContext {
     pub fn static_partition_prune(&self) -> bool {
         self.static_partition_prune || self.dynamic_prune_disabled.load(Ordering::Acquire)
     }
-    /// Go `SessionVars.SkipMissingPartitionStats`.
+    /// The statement's snapshot of Go `SessionVars.SkipMissingPartitionStats`.
     #[must_use]
     pub fn skip_missing_partition_stats(&self) -> bool {
         self.skip_missing_partition_stats
@@ -6031,7 +6031,7 @@ impl StmtContext {
         self.dynamic_prune_disabled.store(true, Ordering::Release);
     }
 
-    /// Go `SessionVars.SelectLimit`; `u64::MAX` means no session-level cap.
+    /// The statement's snapshot of Go `SessionVars.SelectLimit`; `u64::MAX` means no session-level cap.
     #[must_use]
     pub fn select_limit(&self) -> u64 {
         self.select_limit
@@ -6458,7 +6458,7 @@ impl StmtContext {
         self.store_batch_size
     }
 
-    /// Go `SessionVars.TiFlashReplicaRead`.
+    /// The statement's snapshot of Go `SessionVars.TiFlashReplicaRead`.
     #[must_use]
     pub fn tiflash_replica_read(&self) -> tidb_tiflash::ReplicaRead {
         self.tiflash_replica_read

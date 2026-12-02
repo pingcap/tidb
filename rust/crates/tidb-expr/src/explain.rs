@@ -45,7 +45,7 @@ pub enum ExpressionTextStyle {
 /// Go's `errors.RedactLog*` value as the expression renderers take it.
 pub use tidb_mysql::errors::RedactionMode;
 
-/// Go `SessionVars.EnableRedactLog` (`OFF`, `ON` or `MARKER`) as the
+/// The statement's snapshot of Go `SessionVars.EnableRedactLog` (`OFF`, `ON` or `MARKER`) as the
 /// `redact` argument of `StringWithCtx`: `ON` replaces values with `?`,
 /// `MARKER` wraps them in `‹›`, and anything else renders them.
 #[must_use]
