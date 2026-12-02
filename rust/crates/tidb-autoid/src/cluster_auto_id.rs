@@ -718,12 +718,12 @@ impl ClusterAutoIdStore {
                 // disjoint.
                 Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {
                     conflicts += 1;
+                    // Go `RunInNewTxn`: after `MaxRetryCnt` attempts the last
+                    // error is the answer; before that, `BackOff(i)` and retry.
                     if conflicts >= MAX_RESERVE_RETRIES {
-                        return Err(AutoIdStoreError(format!(
-                            "the auto-increment counter could not be reserved after \
-                             {conflicts} attempts, the last ending {error}"
-                        )));
+                        return Err(store_error("commit", &error));
                     }
+                    std::thread::sleep(tidb_kv::retry_backoff_delay((conflicts - 1) as u32));
                 }
                 Err(error) => return Err(store_error("commit", &error)),
             }
@@ -906,6 +906,22 @@ mod tests {
         let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
         assert!(error.to_string().contains("scripted failure"), "{error}");
         assert_eq!(store.begun(), 1);
+    }
+
+    // Go `RunInNewTxn`: `MaxRetryCnt` attempts, a `BackOff` between them,
+    // then the last commit error itself.
+    #[test]
+    fn run_in_new_txn_answers_the_last_error_after_max_retry_cnt() {
+        use crate::scripted_store::{write_conflict, ScriptedStore};
+        let store = ScriptedStore::new((0..MAX_RESERVE_RETRIES).map(|_| write_conflict()));
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
+        assert_eq!(store.begun(), MAX_RESERVE_RETRIES);
+        assert!(!error.to_string().contains("could not be reserved"), "{error}");
+        assert!(error.to_string().contains("Write conflict, scripted"), "{error}");
+        // 99 sleeps drawn from [0, min(100, 2^i)) ms average about 4.6 s.
+        assert!(started.elapsed() >= Duration::from_millis(500), "{:?}", started.elapsed());
     }
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
