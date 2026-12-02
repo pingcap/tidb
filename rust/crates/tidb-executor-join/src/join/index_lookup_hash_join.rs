@@ -26,7 +26,7 @@
 //! Go builds the outer hash table on its own goroutine while the inner rows
 //! are fetched; here the worker builds it before the fetch.
 
-use super::index_lookup_join::{handle_lookup, panic_message, IndexLookUpJoinParts};
+use super::index_lookup_join::{handle_lookup, IndexLookUpJoinParts};
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -290,7 +290,7 @@ impl<C: Columns> HashJoinOuterWorker<C> {
             Err(panic) => {
                 self.finished.store(true, Ordering::SeqCst);
                 // Go `finishJoinWorkers`: `fmt.Errorf("%v", r)`.
-                ExecError::internal(panic_message(&panic))
+                tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref())
             }
         };
         match result_ch {
@@ -413,7 +413,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
                 .unwrap_or_else(|panic| {
                     self.finished.store(true, Ordering::SeqCst);
                     // Go `finishJoinWorkers`: `fmt.Errorf("%v", r)`.
-                    Err(ExecError::internal(panic_message(&panic)))
+                    Err(tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref()))
                 });
             match outcome {
                 Ok(chk) => join_chk = chk,

@@ -664,7 +664,7 @@ impl RowContainerShared {
                 |prepare| match catch_unwind(AssertUnwindSafe(|| prepare())) {
                     Ok(Ok(())) => None,
                     Ok(Err(message)) => Some(message),
-                    Err(payload) => Some(panic_message(payload.as_ref())),
+                    Err(payload) => Some(tidb_goruntime::recovered::sprint(payload.as_ref())),
                 },
             );
 
@@ -708,7 +708,7 @@ impl RowContainerShared {
         let new_error = match spill {
             Ok(Ok(())) => None,
             Ok(Err(message)) => Some(message),
-            Err(payload) => Some(panic_message(payload.as_ref())),
+            Err(payload) => Some(tidb_goruntime::recovered::sprint(payload.as_ref())),
         };
         if let Some(message) = &new_error {
             records.spill_error = Some(message.clone());
@@ -845,18 +845,6 @@ impl Drop for RowContainerShared {
         }
         records.in_memory.clear();
     }
-}
-
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| {
-            payload
-                .downcast_ref::<&str>()
-                .map(|message| (*message).to_owned())
-        })
-        .unwrap_or_else(|| "spill to disk failed".to_owned())
 }
 
 #[derive(Clone, Copy)]

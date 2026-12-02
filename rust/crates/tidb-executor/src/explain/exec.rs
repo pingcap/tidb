@@ -225,7 +225,7 @@ impl ExplainExec {
                     break;
                 }
                 Err(payload) => {
-                    drain_error = Some(ExplainError::analyze(panic_message(payload)));
+                    drain_error = Some(ExplainError::analyze(tidb_goruntime::recovered::sprint(payload.as_ref())));
                     break;
                 }
             }
@@ -291,7 +291,7 @@ fn open_child(child: &mut dyn AnalyzeExecutor) -> Result<(), ExplainError> {
     match catch_unwind(AssertUnwindSafe(|| child.open())) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(ExplainError::analyze(error)),
-        Err(payload) => Err(ExplainError::analyze(panic_message(payload))),
+        Err(payload) => Err(ExplainError::analyze(tidb_goruntime::recovered::sprint(payload.as_ref()))),
     }
 }
 
@@ -299,18 +299,8 @@ fn close_child(child: &mut dyn AnalyzeExecutor) -> Result<(), ExplainError> {
     match catch_unwind(AssertUnwindSafe(|| child.close())) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(ExplainError::analyze(error)),
-        Err(payload) => Err(ExplainError::analyze(panic_message(payload))),
+        Err(payload) => Err(ExplainError::analyze(tidb_goruntime::recovered::sprint(payload.as_ref()))),
     }
-}
-
-fn panic_message(payload: Box<dyn Any + Send>) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        return (*message).to_owned();
-    }
-    if let Some(message) = payload.downcast_ref::<String>() {
-        return message.clone();
-    }
-    "panic".to_owned()
 }
 
 /// Pure portion of Go's memory-debug scheduler.

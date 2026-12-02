@@ -426,7 +426,7 @@ impl<'a> GlobalStatsMerger<'a> {
             });
             self.load_histogram_and_topn(sctx, is_index, histogram_and_topn)
         }))
-        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(panic_message(&*panic))));
+        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))));
         if result.is_err() {
             io_worker_exit_when_err.store(true, Ordering::SeqCst);
         }
@@ -564,7 +564,7 @@ impl<'a> GlobalStatsMerger<'a> {
             });
             self.deal_histogram_and_topn(session, is_index, &histogram_and_topn)
         }))
-        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(panic_message(&*panic))))
+        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))))
     }
 
     /// Go `dealFMSketch`.
@@ -746,7 +746,7 @@ impl<'a> GlobalStatsMerger<'a> {
             let io_result = io_view.io_worker(sctx, is_index, fm_sender, cms_sender, hist_sender, flag);
             let cpu_result = cpu
                 .join()
-                .unwrap_or_else(|panic| Err(GlobalStatsError::Other(panic_message(&*panic))));
+                .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))));
             (io_result, cpu_result)
         });
         self.skip_partition = io_view.skip_partition;
@@ -776,13 +776,4 @@ fn skip_column_partition(
     hist_id: i64,
 ) -> Result<bool, GlobalStatsError> {
     read::check_skip_column_partiion(sctx, partition_id, is_index, hist_id).map_err(GlobalStatsError::Exec)
-}
-
-/// Go `errors.New(fmt.Sprint(r))` for a recovered panic.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_owned())
 }

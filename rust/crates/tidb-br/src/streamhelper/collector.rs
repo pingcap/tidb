@@ -149,14 +149,6 @@ impl StoreCollector {
     }
 }
 
-/// Go `utils.PanicToErr`'s message.
-fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| p.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_owned())
-}
-
 /// Go `runningStoreCollector`.
 struct RunningStoreCollector {
     input: Option<Sender<RegionWithLeader>>,
@@ -229,7 +221,7 @@ impl ClusterCollector {
         std::thread::spawn(move || {
             let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coll.recv_loop(&ctx, &rx))) {
                 Ok(r) => r,
-                Err(p) => Err(errors::errorf(format!("panicked: {}", panic_message(p.as_ref())))),
+                Err(p) => Err(errors::errorf(format!("panicked: {}", tidb_goruntime::recovered::sprint(p.as_ref())))),
             };
             let r = r.map(|()| StoreCheckpoints {
                 has_checkpoint: coll.checkpoint != 0,

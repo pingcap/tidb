@@ -118,22 +118,13 @@ pub(crate) fn as_dyn<'a>(err: &'a (dyn StdError + Send + Sync + 'static)) -> &'a
     err
 }
 
-/// Go `recover()`'s value as `%v` prints it.
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
-}
-
 /// Go `util.WaitGroupWrapper.RunWithLog`'s body: a panic is logged, not
 /// propagated.
 pub(crate) fn run_with_log(f: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
         tidb_logutil::bg_logger().error(
             "panic in the recoverable goroutine",
-            &[str_field("r", panic_message(panic.as_ref()))],
+            &[str_field("r", tidb_goruntime::recovered::sprint(panic.as_ref()))],
         );
     }
 }
@@ -405,7 +396,7 @@ impl BaseTaskExecutor {
     /// Go `Run`.
     pub fn run(&self) {
         if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| self.run_loop())) {
-            let recovered = panic_message(panic.as_ref());
+            let recovered = tidb_goruntime::recovered::sprint(panic.as_ref());
             self.logger.error("run task panicked, fail the task", &[str_field("recover", recovered.clone())]);
             let task_id = self.get_task().base.id;
             self.fail_one_subtask(&self.ctx, task_id, &plain(recovered));

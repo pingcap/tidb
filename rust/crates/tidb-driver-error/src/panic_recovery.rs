@@ -36,7 +36,7 @@ pub fn recover_executor_panic<T>(
 
 /// Go `util.GetRecoverError`: a panic value that is an `error` is that
 /// error (`errors.Trace(err)`); any other is `errors.Errorf("%v", r)`.
-fn get_recover_error(payload: &(dyn Any + Send)) -> ExecError {
+pub fn get_recover_error(payload: &(dyn Any + Send)) -> ExecError {
     if let Some(error) = payload.downcast_ref::<tidb_terror::TerrorError>() {
         return ExecError::from(error.clone());
     }
@@ -46,7 +46,7 @@ fn get_recover_error(payload: &(dyn Any + Send)) -> ExecError {
     if let Some(error) = payload.downcast_ref::<crate::MysqlError>() {
         return ExecError::Mysql(error.clone());
     }
-    ExecError::internal(panic_message(payload))
+    ExecError::internal(tidb_goruntime::recovered::sprint(payload))
 }
 
 /// Recovers a worker panic before it unwinds through the persistent executor
@@ -56,16 +56,6 @@ pub fn recover_worker_panic<T>(
     operation: impl FnOnce() -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
     recover_executor_panic(operation)
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        return (*message).to_owned();
-    }
-    if let Some(message) = payload.downcast_ref::<String>() {
-        return message.clone();
-    }
-    "non-string panic payload".to_owned()
 }
 
 #[cfg(test)]

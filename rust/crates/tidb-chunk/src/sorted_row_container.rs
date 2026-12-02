@@ -47,18 +47,6 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| {
-            payload
-                .downcast_ref::<&str>()
-                .map(|message| (*message).to_owned())
-        })
-        .unwrap_or_else(|| "sort row container failed".to_owned())
-}
-
 #[derive(Default)]
 struct SortedState {
     row_ptrs: Option<Vec<RowPtr>>,
@@ -135,7 +123,7 @@ impl SortedInner {
         state.comparisons = comparisons;
         match sorted {
             Ok(result) => result,
-            Err(payload) => Err(DiskError::Owned(panic_message(payload.as_ref()))),
+            Err(payload) => Err(DiskError::Owned(tidb_goruntime::recovered::sprint(payload.as_ref()))),
         }
     }
 

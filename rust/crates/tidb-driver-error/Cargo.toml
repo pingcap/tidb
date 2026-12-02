@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB SQL-layer errors: DriverError / ExecError and their MySQL wire rendering (Rust rewrite)."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-variable = { path = "../tidb-variable" }
@@ -31,4 +32,3 @@ workspace = true
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
-tidb-goruntime = { path = "../tidb-goruntime" }

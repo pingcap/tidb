@@ -497,7 +497,7 @@ impl<C: Columns> OuterWorker<C> {
             Err(panic) => {
                 self.finished.store(true, Ordering::SeqCst);
                 // Go `util.GetRecoverError(r)`.
-                ExecError::internal(panic_message(&panic))
+                tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref())
             }
         };
         let (done_tx, done_rx) = sync_channel(1);
@@ -573,7 +573,7 @@ fn inner_worker_run<C: Columns>(
                 // Go `iw.lookup.Finished.Store(true)`.
                 finished.store(true, Ordering::SeqCst);
                 // Go `util.GetRecoverError(r)`.
-                Err(ExecError::internal(panic_message(&panic)))
+                Err(tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref()))
             });
         let _ = done.send(result);
     }
@@ -636,14 +636,6 @@ pub(super) fn handle_lookup<C: Columns>(
     })();
     outer.inner_worker_tracker = None;
     result
-}
-
-pub(super) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    panic
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
-        .unwrap_or_else(|| "unknown panic".to_owned())
 }
 
 impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C> {
