@@ -19,6 +19,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,12 +80,79 @@ func submittedCheckpoint(t *testing.T, cfg *config.Config, table *importsdk.Tabl
 }
 
 func TestJobOrchestratorSubmitAndWait(t *testing.T) {
+	t.Run("preflight reads overlap within the concurrency limit", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+		var tables []*importsdk.TableMeta
+		checkpoints := make(map[string]*importinto.TableCheckpoint)
+		for _, name := range []string{"a", "b", "c", "d"} {
+			table := &importsdk.TableMeta{Database: "db", Table: name, TotalSize: 1, DataFiles: []importsdk.DataFileMeta{{Path: name}}}
+			tables = append(tables, table)
+			cp := submittedCheckpoint(t, nil, table)
+			cp.Status = importinto.CheckpointStatusFinished
+			checkpoints[cp.TableName] = cp
+		}
+		var entered, active, maximum atomic.Int32
+		bothStarted := make(chan struct{})
+		cpMgr.EXPECT().Get(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, name string) (*importinto.TableCheckpoint, error) {
+			concurrent := active.Add(1)
+			defer active.Add(-1)
+			for previous := maximum.Load(); concurrent > previous; previous = maximum.Load() {
+				if maximum.CompareAndSwap(previous, concurrent) {
+					break
+				}
+			}
+			if entered.Add(1) == 2 {
+				close(bothStarted)
+			}
+			select {
+			case <-bothStarted:
+				return checkpoints[name], nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}).AnyTimes()
+		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+			Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+			Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(), SubmitConcurrency: 2,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, orchestrator.SubmitAndWait(ctx, tables))
+		require.Equal(t, int32(len(tables)), entered.Load())
+		require.Equal(t, int32(2), maximum.Load())
+	})
+	for _, tableCount := range []int{1, 2} {
+		t.Run("preflight cancellation after "+map[int]string{1: "last lookup", 2: "first lookup"}[tableCount], func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var tables []*importsdk.TableMeta
+			for _, name := range []string{"a", "b"}[:tableCount] {
+				table := &importsdk.TableMeta{Database: "db", Table: name, TotalSize: 1, DataFiles: []importsdk.DataFileMeta{{Path: name}}}
+				tables = append(tables, table)
+				cp := submittedCheckpoint(t, nil, table)
+				cp.Status = importinto.CheckpointStatusFinished
+				if name == "a" {
+					cpMgr.EXPECT().Get(gomock.Any(), cp.TableName).DoAndReturn(func(context.Context, string) (*importinto.TableCheckpoint, error) {
+						cancel()
+						return cp, nil
+					})
+				}
+			}
+			orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
+				Submitter: mockimport.NewMockJobSubmitter(ctrl), CheckpointMgr: cpMgr,
+				Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(), SubmitConcurrency: 1,
+			})
+			require.ErrorIs(t, orchestrator.SubmitAndWait(ctx, tables), context.Canceled)
+			require.NoError(t, orchestrator.Cancel(context.Background()))
+		})
+	}
 	t.Run("canceled before submission has no group discovery authority", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		submitter := mockimport.NewMockJobSubmitter(ctrl)
 		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
-		submitter.EXPECT().StartBatch().Return("unused-fresh-group")
-		cpMgr.EXPECT().Get(gomock.Any(), "`db`.`t1`").Return(nil, nil)
 		orchestrator := importinto.NewJobOrchestrator(importinto.OrchestratorConfig{
 			Submitter: submitter, CheckpointMgr: cpMgr, Monitor: mockimport.NewMockJobMonitor(ctrl), SDK: sdkmock.NewMockSDK(ctrl), Logger: log.L(),
 		})

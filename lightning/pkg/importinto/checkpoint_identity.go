@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"golang.org/x/sync/errgroup"
 )
 
 type preparedTable struct {
@@ -36,25 +37,55 @@ type preparedTable struct {
 func (o *DefaultJobOrchestrator) prepareTables(ctx context.Context, tables []*importsdk.TableMeta) ([]preparedTable, error) {
 	prepared := make([]preparedTable, 0, len(tables))
 	for _, table := range tables {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Trace(err)
+		}
 		if len(table.DataFiles) == 0 || table.TotalSize == 0 {
 			continue
 		}
-		tableName := common.UniqueTable(table.Database, table.Table)
-		cp, err := o.cpMgr.Get(ctx, tableName)
-		if err != nil {
-			return nil, errors.Annotatef(err, "get checkpoint for %s", tableName)
-		}
-		identity, err := o.importIdentity(table)
-		if err != nil {
-			return nil, err
-		}
-		if cp != nil && cp.ImportIdentity == "" {
-			return nil, errors.Errorf("checkpoint import identity is missing for %s; this legacy checkpoint cannot be safely resumed; use a new checkpoint location after verifying existing jobs and target data", tableName)
-		}
-		if cp != nil && cp.ImportIdentity != identity {
-			return nil, errors.Errorf("checkpoint import identity does not match the current source, import options, or target for %s; use the original input and configuration to resume, or use a new checkpoint location after verifying existing jobs and target data", tableName)
-		}
-		prepared = append(prepared, preparedTable{table: table, checkpoint: cp, identity: identity})
+		prepared = append(prepared, preparedTable{table: table})
+	}
+
+	// Bound checkpoint round trips and manifest hashing while retaining input
+	// order. No caller may use the results until every worker has validated them.
+	eg, egCtx := errgroup.WithContext(ctx)
+	workers := min(o.submitConcurrency, len(prepared))
+	for worker := range workers {
+		eg.Go(func() error {
+			for i := worker; i < len(prepared); i += workers {
+				if err := egCtx.Err(); err != nil {
+					return errors.Trace(err)
+				}
+				table := prepared[i].table
+				tableName := common.UniqueTable(table.Database, table.Table)
+				cp, err := o.cpMgr.Get(egCtx, tableName)
+				if err != nil {
+					return errors.Annotatef(err, "get checkpoint for %s", tableName)
+				}
+				if err := egCtx.Err(); err != nil {
+					return errors.Trace(err)
+				}
+				identity, err := o.importIdentity(table)
+				if err != nil {
+					return err
+				}
+				if cp != nil && cp.ImportIdentity == "" {
+					return errors.Errorf("checkpoint import identity is missing for %s; this legacy checkpoint cannot be safely resumed; use a new checkpoint location after verifying existing jobs and target data", tableName)
+				}
+				if cp != nil && cp.ImportIdentity != identity {
+					return errors.Errorf("checkpoint import identity does not match the current source, import options, or target for %s; use the original input and configuration to resume, or use a new checkpoint location after verifying existing jobs and target data", tableName)
+				}
+				prepared[i].checkpoint = cp
+				prepared[i].identity = identity
+			}
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Trace(err)
 	}
 	return prepared, nil
 }
