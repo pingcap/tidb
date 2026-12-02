@@ -193,12 +193,14 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 	return manager.GetAffinityGroups(ctx, ids)
 }
 
-// GetAllGroups gets all affinity groups currently stored in PD.
-func GetAllGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+// GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.
+// PD versions without prefix filtering return all groups, so callers must
+// still filter the result.
+func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	if manager == nil {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
-	return manager.GetAllAffinityGroups(ctx)
+	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
 }
 
 // isUnsupportedError reports whether err carries a PD HTTP response status

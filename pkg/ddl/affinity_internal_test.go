@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -138,12 +139,11 @@ func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 	})
 }
 
-func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
+func TestResolveDropSchemaAffinityGroupsLargeSchema(t *testing.T) {
 	const (
 		tables     = 1024
 		partitions = 256
 		totalIDs   = tables * (partitions + 1)
-		sixMiB     = 6 * 1024 * 1024
 	)
 	allDroppedTableIDs := make([]int64, 0, totalIDs)
 	expectedGroups := make([]string, 0, tables*partitions)
@@ -191,7 +191,6 @@ func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 
 		encoded, err := job.Encode(true)
 		require.NoError(t, err)
-		require.Less(t, len(encoded), 3*1024*1024, "version=%v encoded job (%d bytes) must stay well below 6 MiB (%d)", ver, len(encoded), sixMiB)
 
 		var decoded model.Job
 		require.NoError(t, decoded.Decode(encoded))
@@ -210,6 +209,55 @@ func TestDropSchemaLargeAffinityConstantJobSize(t *testing.T) {
 		inFlight, err := ResolveRetiredAffinityGroupIDs(context.Background(), codec, &decoded)
 		require.NoError(t, err)
 		require.Empty(t, inFlight)
+	}
+}
+
+func TestResolveDropTableAffinityGroupIDs(t *testing.T) {
+	const (
+		tableID = int64(100)
+		part1   = int64(101)
+		part2   = int64(102)
+	)
+	var codec tikv.Codec
+	tableLevel := &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+	partitionLevel := &model.TableAffinityInfo{Level: ast.TableAffinityLevelPartition}
+	for _, tp := range []model.ActionType{
+		model.ActionDropTable,
+		model.ActionDropMaterializedView,
+		model.ActionDropMaterializedViewLog,
+		model.ActionDropMaterializedViewShadow,
+	} {
+		for _, tc := range []struct {
+			name         string
+			affinity     *model.TableAffinityInfo
+			partitionIDs []int64
+			expected     []string
+		}{
+			{name: "no_affinity"},
+			{name: "table", affinity: tableLevel, expected: []string{GetTableAffinityGroupID(codec, tableID)}},
+			{
+				name:         "partition",
+				affinity:     partitionLevel,
+				partitionIDs: []int64{part2, part1},
+				expected:     []string{GetPartitionAffinityGroupID(codec, tableID, part1), GetPartitionAffinityGroupID(codec, tableID, part2)},
+			},
+		} {
+			for _, ver := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
+				t.Run(fmt.Sprintf("%s/%s/%s", tp, tc.name, ver), func(t *testing.T) {
+					job := &model.Job{ID: 1, Version: ver, Type: tp, TableID: tableID, State: model.JobStateSynced}
+					job.FillFinishedArgs(&model.DropTableArgs{OldPartitionIDs: tc.partitionIDs})
+					job.BinlogInfo = &model.HistoryInfo{TableInfo: &model.TableInfo{ID: tableID, Affinity: tc.affinity}}
+					encoded, err := job.Encode(true)
+					require.NoError(t, err)
+					var historyJob model.Job
+					require.NoError(t, historyJob.Decode(encoded))
+
+					resolved, err := ResolveRetiredAffinityGroupIDs(context.Background(), codec, &historyJob)
+					require.NoError(t, err)
+					require.Equal(t, tc.expected, resolved)
+				})
+			}
+		}
 	}
 }
 

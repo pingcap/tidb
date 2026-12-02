@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -81,7 +82,7 @@ func (c *gcAffinityMockPDClient) BatchDeleteAffinityGroups(_ context.Context, id
 	return nil
 }
 
-func (c *gcAffinityMockPDClient) GetAllAffinityGroups(_ context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+func (c *gcAffinityMockPDClient) GetAffinityGroupsByPrefix(_ context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.getAllCalls++
@@ -90,6 +91,9 @@ func (c *gcAffinityMockPDClient) GetAllAffinityGroups(_ context.Context) (map[st
 	}
 	res := make(map[string]*pdhttp.AffinityGroupState, len(c.groups))
 	for id, st := range c.groups {
+		if !strings.HasPrefix(id, prefix) {
+			continue
+		}
 		copied := *st
 		res[id] = &copied
 	}
@@ -434,7 +438,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 			{name: "v2", baseJob: 130, ver: model.JobVersion2, raw: `{"all_dropped_table_ids":[101,202,203]}`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				// 1. Explicit false (ordinary schema): zero PD GetAllGroups or Delete calls even on 503.
+				// 1. Explicit false (ordinary schema): zero PD GetGroupsByPrefix or Delete calls even on 503.
 				hasFalse := false
 				plainJob := &model.Job{Version: tc.ver, ID: tc.baseJob + 1, Type: model.ActionDropSchema, State: model.JobStateSynced}
 				plainJob.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: droppedIDs, HasAffinityTables: &hasFalse})
@@ -444,11 +448,11 @@ func TestDoGCAffinityGroups(t *testing.T) {
 				deleteBefore := cli.deleteCallCount()
 				var plainCache sync.Map
 				require.NoError(t, s.gcWorker.doGCAffinityGroups(context.Background(), se, util.DelRangeTask{JobID: tc.baseJob + 1, ElementID: 1}, &plainCache))
-				require.Equal(t, getAllBefore, cli.getAllCallCount(), "explicit false must not call GetAllAffinityGroups")
+				require.Equal(t, getAllBefore, cli.getAllCallCount(), "explicit false must not call GetAffinityGroupsByPrefix")
 				require.Equal(t, deleteBefore, cli.deleteCallCount(), "explicit false must not call BatchDeleteAffinityGroups")
 				cli.setGetAllErr(t, nil)
 
-				// 2. Explicit true (affinity schema): GetAllAffinityGroups 503 fails closed so range retries.
+				// 2. Explicit true (affinity schema): GetAffinityGroupsByPrefix 503 fails closed so range retries.
 				// At GC time (after safe point), any orphaned earlier partition group of a dropped table is also removed.
 				hasTrue := true
 				orphanEarlierPartGroup := ddl.GetPartitionAffinityGroupID(codec, partTbl, partID+900)
@@ -471,7 +475,7 @@ func TestDoGCAffinityGroups(t *testing.T) {
 				require.True(t, cli.has(unrelated))
 
 				// 3. Unknown nil (old owner re-encoded DropSchemaArgs without HasAffinityTables):
-				// 503 on GetAllAffinityGroups fails closed (deduplicated per job within the round) so deleteRanges
+				// 503 on GetAffinityGroupsByPrefix fails closed (deduplicated per job within the round) so deleteRanges
 				// keeps the pending row and retries discovery after PD recovers.
 				currentJob = decodeStoredJob(t, &model.Job{
 					Version: tc.ver,

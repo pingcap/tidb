@@ -61,16 +61,21 @@ func GetPartitionAffinityGroupID(codec tikv.Codec, tableID, partitionID int64) s
 	return fmt.Sprintf("_tidb_pt_%d_p%d", tableID, partitionID)
 }
 
+// affinityGroupIDPrefix returns the group ID prefix shared by all affinity
+// groups in the namespace of codec (Classic or the current NextGen keyspace).
+func affinityGroupIDPrefix(codec tikv.Codec) string {
+	if label.UseKeyspaceAwareRules(codec) {
+		return fmt.Sprintf("_tidb_ks%d_", codec.GetKeyspaceID())
+	}
+	return "_tidb_"
+}
+
 // ParseAffinityGroupID strictly parses an affinity group ID belonging to the
 // namespace of codec (Classic or the current NextGen keyspace).
 // It rejects IDs from other keyspaces, Classic IDs under NextGen, NextGen IDs
 // under Classic, non-_tidb_ IDs, non-positive IDs, leading zeros, and trailing data.
 func ParseAffinityGroupID(codec tikv.Codec, groupID string) (tableID, partitionID int64, isPartition, ok bool) {
-	prefix := "_tidb_"
-	if label.UseKeyspaceAwareRules(codec) {
-		prefix = fmt.Sprintf("_tidb_ks%d_", codec.GetKeyspaceID())
-	}
-	rest, hasPrefix := strings.CutPrefix(groupID, prefix)
+	rest, hasPrefix := strings.CutPrefix(groupID, affinityGroupIDPrefix(codec))
 	if !hasPrefix {
 		return 0, 0, false, false
 	}
@@ -437,7 +442,7 @@ func resolveDropSchemaAffinityGroupIDs(
 	allDroppedTableIDs []int64,
 	matchParentTable bool,
 ) ([]string, error) {
-	pdGroups, err := affinity.GetAllGroups(ctx)
+	pdGroups, err := affinity.GetGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

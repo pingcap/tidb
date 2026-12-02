@@ -57,8 +57,8 @@ func (m *mockPDClient) GetAffinityGroups(ctx context.Context, ids []string) (map
 	return args.Get(0).(map[string]*pdhttp.AffinityGroupState), args.Error(1)
 }
 
-func (m *mockPDClient) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
-	args := m.Called(ctx)
+func (m *mockPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	args := m.Called(ctx, prefix)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -516,7 +516,7 @@ func TestCreateReplacementAffinityGroups(t *testing.T) {
 	require.ErrorIs(t, mockManager.UpdateAffinityGroupPolicies(ctx, []string{"g1", "missing"}, "auto"), ErrGroupNotFound)
 }
 
-func TestGetAllAffinityGroupsPDManager(t *testing.T) {
+func TestGetAffinityGroupsByPrefixPDManager(t *testing.T) {
 	ctx := context.Background()
 	client := &mockPDClient{}
 	mgr := &pdManager{Client: client}
@@ -525,37 +525,38 @@ func TestGetAllAffinityGroupsPDManager(t *testing.T) {
 		"g1": affinityGroupState("g1"),
 		"g2": affinityGroupState("g2"),
 	}
-	client.On("GetAllAffinityGroups", mock.Anything).Return(expected, nil).Once()
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(expected, nil).Once()
 
-	got, err := mgr.GetAllAffinityGroups(ctx)
+	got, err := mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
 	require.NoError(t, err)
 	require.Equal(t, expected, got)
 
 	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
-		client.On("GetAllAffinityGroups", mock.Anything).Return(nil, pdStatusErr(code)).Once()
-		got, err = mgr.GetAllAffinityGroups(ctx)
+		client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(nil, pdStatusErr(code)).Once()
+		got, err = mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
 		require.NoError(t, err)
 		require.Empty(t, got)
 	}
 
 	transientErr := pdStatusErr(http.StatusServiceUnavailable)
-	client.On("GetAllAffinityGroups", mock.Anything).Return(nil, transientErr).Once()
-	_, err = mgr.GetAllAffinityGroups(ctx)
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(nil, transientErr).Once()
+	_, err = mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
 	require.ErrorIs(t, err, transientErr)
 
 	client.AssertExpectations(t)
 }
 
-func TestGetAllAffinityGroupsMockManager(t *testing.T) {
+func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
 	ctx := context.Background()
 	mgr := NewMockManager()
 
 	require.NoError(t, mgr.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{
-		"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
-		"g2": {{StartKey: []byte("c"), EndKey: []byte("d")}},
+		"g1":    {{StartKey: []byte("a"), EndKey: []byte("b")}},
+		"g2":    {{StartKey: []byte("c"), EndKey: []byte("d")}},
+		"other": {{StartKey: []byte("e"), EndKey: []byte("f")}},
 	}))
 
-	got, err := mgr.GetAllAffinityGroups(ctx)
+	got, err := mgr.GetAffinityGroupsByPrefix(ctx, "g")
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	require.Equal(t, 1, got["g1"].RangeCount)
@@ -564,7 +565,7 @@ func TestGetAllAffinityGroupsMockManager(t *testing.T) {
 	got["g1"].RangeCount = 99
 	delete(got, "g2")
 
-	gotAgain, err := mgr.GetAllAffinityGroups(ctx)
+	gotAgain, err := mgr.GetAffinityGroupsByPrefix(ctx, "g")
 	require.NoError(t, err)
 	require.Len(t, gotAgain, 2)
 	require.Equal(t, 1, gotAgain["g1"].RangeCount)

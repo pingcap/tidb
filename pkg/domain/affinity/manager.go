@@ -37,7 +37,7 @@ type Manager interface {
 	CreateReplacementAffinityGroupsIfNotExists(ctx context.Context, groups map[string][]pdhttp.AffinityGroupKeyRange, inheritPolicyFrom map[string]string) error
 	DeleteAffinityGroups(ctx context.Context, ids []string) error
 	GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error)
-	GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error)
+	GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error)
 	// UpdateAffinityGroupPolicies sets the balance policy of the affinity groups.
 	// It returns ErrGroupNotFound if a group does not exist, and
 	// ErrPolicyNotSupported if PD has no API to set balance policies.
@@ -187,9 +187,9 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 	return result, nil
 }
 
-// GetAllAffinityGroups gets all affinity groups from PD.
-func (m *pdManager) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
-	groups, err := m.Client.GetAllAffinityGroups(ctx)
+// GetAffinityGroupsByPrefix gets the affinity groups whose IDs start with prefix from PD.
+func (m *pdManager) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	groups, err := m.Client.GetAffinityGroupsByPrefix(ctx, prefix)
 	if isUnsupportedError(err) {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
@@ -353,12 +353,15 @@ func (m *mockManager) GetAffinityGroups(_ context.Context, ids []string) (map[st
 	return result, nil
 }
 
-func (m *mockManager) GetAllAffinityGroups(_ context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+func (m *mockManager) GetAffinityGroupsByPrefix(_ context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	m.RLock()
 	defer m.RUnlock()
 
-	result := make(map[string]*pdhttp.AffinityGroupState, len(m.groups))
+	result := make(map[string]*pdhttp.AffinityGroupState)
 	for id, state := range m.groups {
+		if !strings.HasPrefix(id, prefix) {
+			continue
+		}
 		copied := *state
 		result[id] = &copied
 	}

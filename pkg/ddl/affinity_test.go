@@ -259,12 +259,12 @@ func (c *truncateAffinityPDClient) UpdateAffinityGroupPolicies(ctx context.Conte
 	return c.manager.GetAffinityGroups(ctx, ids)
 }
 
-func (c *truncateAffinityPDClient) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
+func (c *truncateAffinityPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	if err := c.affinityAPIError(); err != nil {
 		c.getAllTimeouts.Add(1)
 		return nil, err
 	}
-	return c.manager.GetAllAffinityGroups(ctx)
+	return c.manager.GetAffinityGroupsByPrefix(ctx, prefix)
 }
 
 type affinityDDLTest struct {
@@ -2617,7 +2617,7 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	s.cli.failAffinityAPI.Store(true)
 	s.tk.MustExec("drop database db_mix_plain")
 	s.cli.failAffinityAPI.Store(false)
-	require.Equal(t, plainTimeoutsBefore, s.cli.getAllTimeouts.Load(), "non-affinity DROP DATABASE must not call GetAllAffinityGroups")
+	require.Equal(t, plainTimeoutsBefore, s.cli.getAllTimeouts.Load(), "non-affinity DROP DATABASE must not call GetAffinityGroupsByPrefix")
 
 	// PD keeps timing out. Cleanup logs the error and the job still reaches
 	// synced with its delete-range rows. After PD recovers, GC deletes the groups.
@@ -2636,7 +2636,7 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	s.cli.failAffinityAPI.Store(true)
 	s.tk.MustExec("drop database db_mix_timeout")
 	s.cli.failAffinityAPI.Store(false)
-	require.Greater(t, s.cli.getAllTimeouts.Load(), timeoutsBefore, "DROP DATABASE must observe the injected GetAllAffinityGroups timeout")
+	require.Greater(t, s.cli.getAllTimeouts.Load(), timeoutsBefore, "DROP DATABASE must observe the injected GetAffinityGroupsByPrefix timeout")
 	timeoutJob := latestHistoryJobByType(t, s.tk, model.ActionDropSchema)
 	require.Equal(t, model.JobStateSynced, timeoutJob.State)
 	s.tk.MustQuery("select count(*) > 0 from mysql.gc_delete_range where job_id = ?", timeoutJob.ID).Check(testkit.Rows("1"))

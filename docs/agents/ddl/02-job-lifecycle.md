@@ -86,8 +86,9 @@ Affinity groups follow two rules:
   `HasAffinityTables` (`*bool`) alongside `AllDroppedTableIDs`: explicitly
   `false` skips PD affinity listing altogether, while `true` and `nil` (for
   example after an older DDL owner re-encodes `DropSchemaArgs` without the
-  flag) list all PD affinity groups via `affinity.GetAllGroups`, filter
-  locally by the current keyspace and `AllDroppedTableIDs`, and keep
+  flag) list the PD affinity groups of the current keyspace via
+  `affinity.GetGroupsByPrefix` (older PD ignores the prefix and returns all
+  groups), filter locally by keyspace and `AllDroppedTableIDs`, and keep
   `mysql.gc_delete_range` rows pending on transient PD errors so later GC
   passes retry and delete every retired group. During a rolling upgrade,
   `transitOneJobStep` falls back to post-commit deletion (scoped strictly to
