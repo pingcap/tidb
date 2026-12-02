@@ -117,7 +117,7 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 		}
 		return
 	}
-	var eligible []int64
+	eligible := make([]int64, 0, len(tasks))
 	for _, basic := range tasks {
 		if basic.Type != proto.ImportInto || basic.IsDone() || !d.needKeep(basic) {
 			continue
