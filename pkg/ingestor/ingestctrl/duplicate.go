@@ -767,6 +767,25 @@ type dupTask struct {
 	indexInfo *model.IndexInfo
 }
 
+func (m *dupeDetector) appendDupTasks(tasks []dupTask, keyRanges *tidbkv.KeyRanges, indexInfo *model.IndexInfo) []dupTask {
+	keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
+		if len(ranges) == 0 {
+			return
+		}
+		// The table ID belongs to the raw key, before keyspace encoding.
+		tid := tablecodec.DecodeTableID(ranges[0].StartKey)
+		for _, r := range ranges {
+			r.StartKey, r.EndKey = m.tikvCodec.EncodeRange(r.StartKey, r.EndKey)
+			tasks = append(tasks, dupTask{
+				KeyRange:  r,
+				tableID:   tid,
+				indexInfo: indexInfo,
+			})
+		}
+	})
+	return tasks
+}
+
 func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 	if m.indexID != 0 {
 		return m.buildIndexDupTasks()
@@ -776,22 +795,7 @@ func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 		return nil, errors.Trace(err)
 	}
 	tasks := make([]dupTask, 0, keyRanges.TotalRangeNum()*(1+len(m.tbl.Meta().Indices)))
-	putToTaskFunc := func(ranges []tidbkv.KeyRange, indexInfo *model.IndexInfo) {
-		if len(ranges) == 0 {
-			return
-		}
-		tid := tablecodec.DecodeTableID(ranges[0].StartKey)
-		for _, r := range ranges {
-			tasks = append(tasks, dupTask{
-				KeyRange:  r,
-				tableID:   tid,
-				indexInfo: indexInfo,
-			})
-		}
-	}
-	keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-		putToTaskFunc(ranges, nil)
-	})
+	tasks = m.appendDupTasks(tasks, keyRanges, nil)
 	for _, indexInfo := range m.tbl.Meta().Indices {
 		if indexInfo.State != model.StatePublic || !indexInfo.Unique {
 			continue
@@ -800,15 +804,9 @@ func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-			putToTaskFunc(ranges, indexInfo)
-		})
+		tasks = m.appendDupTasks(tasks, keyRanges, indexInfo)
 	}
 
-	// Encode all the tasks
-	for i := range tasks {
-		tasks[i].StartKey, tasks[i].EndKey = m.tikvCodec.EncodeRange(tasks[i].StartKey, tasks[i].EndKey)
-	}
 	return tasks, nil
 }
 
@@ -822,23 +820,7 @@ func (m *dupeDetector) buildIndexDupTasks() ([]dupTask, error) {
 			return nil, errors.Trace(err)
 		}
 		tasks := make([]dupTask, 0, keyRanges.TotalRangeNum())
-		keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-			if len(ranges) == 0 {
-				return
-			}
-			tid := tablecodec.DecodeTableID(ranges[0].StartKey)
-			for _, r := range ranges {
-				tasks = append(tasks, dupTask{
-					KeyRange:  r,
-					tableID:   tid,
-					indexInfo: indexInfo,
-				})
-			}
-		})
-		for i := range tasks {
-			tasks[i].StartKey, tasks[i].EndKey = m.tikvCodec.EncodeRange(tasks[i].StartKey, tasks[i].EndKey)
-		}
-		return tasks, nil
+		return m.appendDupTasks(tasks, keyRanges, indexInfo), nil
 	}
 	return nil, nil
 }
@@ -923,22 +905,26 @@ func (m *dupeDetector) CollectDuplicateRowsFromDupDB(ctx context.Context, dupDB 
 	return errors.Trace(g.Wait())
 }
 
+type scannedRegionRange struct {
+	region   *split.RegionInfo
+	keyRange tidbkv.KeyRange
+}
+
 func (m *dupeDetector) splitKeyRangeByRegions(
 	ctx context.Context, keyRange tidbkv.KeyRange,
-) ([]*split.RegionInfo, []tidbkv.KeyRange, error) {
+) ([]scannedRegionRange, error) {
 	allRegions, err := split.PaginateScanRegionWithCodecAware(ctx, m.splitCli, keyRange.StartKey, keyRange.EndKey, 1024)
 	if err != nil {
-		return nil, nil, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
-	regions := make([]*split.RegionInfo, 0, len(allRegions))
-	keyRanges := make([]tidbkv.KeyRange, 0, len(allRegions))
+	ranges := make([]scannedRegionRange, 0, len(allRegions))
 	for _, region := range allRegions {
 		startKey := keyRange.StartKey
 		endKey := keyRange.EndKey
 		if len(region.Region.StartKey) > 0 {
 			_, regionStartKey, err := codec.DecodeBytes(region.Region.StartKey, nil)
 			if err != nil {
-				return nil, nil, errors.Trace(err)
+				return nil, errors.Trace(err)
 			}
 			if bytes.Compare(startKey, regionStartKey) < 0 {
 				startKey = regionStartKey
@@ -947,21 +933,23 @@ func (m *dupeDetector) splitKeyRangeByRegions(
 		if len(region.Region.EndKey) > 0 {
 			_, regionEndKey, err := codec.DecodeBytes(region.Region.EndKey, nil)
 			if err != nil {
-				return nil, nil, errors.Trace(err)
+				return nil, errors.Trace(err)
 			}
 			if bytes.Compare(endKey, regionEndKey) > 0 {
 				endKey = regionEndKey
 			}
 		}
 		if bytes.Compare(startKey, endKey) < 0 {
-			regions = append(regions, region)
-			keyRanges = append(keyRanges, tidbkv.KeyRange{
-				StartKey: startKey,
-				EndKey:   endKey,
+			ranges = append(ranges, scannedRegionRange{
+				region: region,
+				keyRange: tidbkv.KeyRange{
+					StartKey: startKey,
+					EndKey:   endKey,
+				},
 			})
 		}
 	}
-	return regions, keyRanges, nil
+	return ranges, nil
 }
 
 func (m *dupeDetector) processRemoteDupTaskOnce(
@@ -974,29 +962,26 @@ func (m *dupeDetector) processRemoteDupTaskOnce(
 	algorithm config.DuplicateResolutionAlgorithm,
 ) (madeProgress bool, err error) {
 	//nolint: prealloc
-	var regions []*split.RegionInfo
-	//nolint: prealloc
-	var keyRanges []tidbkv.KeyRange
+	var ranges []scannedRegionRange
 
 	for _, kr := range remainKeyRanges.list() {
-		subRegions, subKeyRanges, err := m.splitKeyRangeByRegions(ctx, kr)
+		subRanges, err := m.splitKeyRangeByRegions(ctx, kr)
 		if err != nil {
 			return false, errors.Trace(err)
 		}
-		regions = append(regions, subRegions...)
-		keyRanges = append(keyRanges, subKeyRanges...)
+		ranges = append(ranges, subRanges...)
 	}
 
 	var metErr common.OnceError
 	wg := &sync.WaitGroup{}
 	atomicMadeProgress := atomic.NewBool(false)
-	for i := range regions {
+	for _, r := range ranges {
 		if ctx.Err() != nil {
 			metErr.Set(ctx.Err())
 			break
 		}
-		region := regions[i]
-		kr := keyRanges[i]
+		region := r.region
+		kr := r.keyRange
 		wg.Add(1)
 		regionPool.Apply(func() {
 			defer wg.Done()

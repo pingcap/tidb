@@ -1015,7 +1015,7 @@ func (local *Ingestor) forceTableSplitRange(ctx context.Context,
 		storeAddrs = append(storeAddrs, store.StatusAddress)
 	}
 
-	addTableSplitRange := func() {
+	callOnStores := func(ctx context.Context, message string, call func(context.Context, sst.ImportSSTClient) error) {
 		var (
 			firstErr      error
 			mu            sync.Mutex
@@ -1026,13 +1026,12 @@ func (local *Ingestor) forceTableSplitRange(ctx context.Context,
 		if concurrency <= 0 {
 			concurrency = 1
 		}
-		eg, _ := util.NewErrorGroupWithRecoverWithCtx(subctx)
+		eg, _ := util.NewErrorGroupWithRecoverWithCtx(ctx)
 		eg.SetLimit(concurrency)
 		for i, c := range clients {
 			client, addr := c, storeAddrs[i]
 			eg.Go(func() error {
-				failpoint.InjectCall("AddPartitionRangeForTable")
-				_, err := client.AddForcePartitionRange(subctx, addReq)
+				err := call(ctx, client)
 				mu.Lock()
 				defer mu.Unlock()
 				if err == nil {
@@ -1047,11 +1046,18 @@ func (local *Ingestor) forceTableSplitRange(ctx context.Context,
 			})
 		}
 		_ = eg.Wait()
-		tidblogutil.Logger(subctx).Info("call AddForcePartitionRange",
+		tidblogutil.Logger(ctx).Info(message,
 			zap.Strings("success stores", successStores),
 			zap.Strings("failed stores", failedStores),
 			zap.Error(firstErr),
 		)
+	}
+	addTableSplitRange := func() {
+		callOnStores(subctx, "call AddForcePartitionRange", func(ctx context.Context, client sst.ImportSSTClient) error {
+			failpoint.InjectCall("AddPartitionRangeForTable")
+			_, err := client.AddForcePartitionRange(ctx, addReq)
+			return err
+		})
 	}
 
 	addTableSplitRange()
@@ -1073,42 +1079,11 @@ func (local *Ingestor) forceTableSplitRange(ctx context.Context,
 		cancel()
 		wg.Wait()
 
-		var (
-			firstErr      error
-			mu            sync.Mutex
-			successStores = make([]string, 0, len(clients))
-			failedStores  = make([]string, 0, len(clients))
-		)
-		concurrency := int(local.WorkerConcurrency.Load())
-		if concurrency <= 0 {
-			concurrency = 1
-		}
-		eg, _ := util.NewErrorGroupWithRecoverWithCtx(ctx)
-		eg.SetLimit(concurrency)
-		for i, c := range clients {
-			client, addr := c, storeAddrs[i]
-			eg.Go(func() error {
-				failpoint.InjectCall("RemovePartitionRangeRequest")
-				_, err := client.RemoveForcePartitionRange(ctx, removeReq)
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					successStores = append(successStores, addr)
-				} else {
-					failedStores = append(failedStores, addr)
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
-				return nil
-			})
-		}
-		_ = eg.Wait()
-		tidblogutil.Logger(ctx).Info("call RemoveForcePartitionRange",
-			zap.Strings("success stores", successStores),
-			zap.Strings("failed stores", failedStores),
-			zap.Error(firstErr),
-		)
+		callOnStores(ctx, "call RemoveForcePartitionRange", func(ctx context.Context, client sst.ImportSSTClient) error {
+			failpoint.InjectCall("RemovePartitionRangeRequest")
+			_, err := client.RemoveForcePartitionRange(ctx, removeReq)
+			return err
+		})
 	}
 	return resetter
 }
@@ -1290,24 +1265,9 @@ func (local *Ingestor) generateAndSendJob(
 						}
 						return err
 					}
-					// All jobs must be ref'd before sending any job to jobToWorkerCh.
-					// Jobs run asynchronously after they are sent. If an earlier job finishes
-					// before later jobs increase their refs, the ingest data can be released
-					// when its ref count drops to zero.
-					for _, job := range jobs {
-						job.ref(jobWg)
-					}
-					for i, job := range jobs {
-						select {
-						case <-egCtx.Done():
-							for _, unsentJob := range jobs[i:] {
-								// These jobs are not put into jobToWorkerCh.
-								unsentJob.done(jobWg)
-							}
-							// if the context is canceled, it means worker has error.
-							return nil
-						case jobToWorkerCh <- job:
-						}
+					if err := sendRegionJobs(egCtx, jobs, jobToWorkerCh, jobWg); err != nil {
+						// The surrounding import workflow reports cancellation or worker errors.
+						return nil
 					}
 				}
 			}
@@ -1324,6 +1284,26 @@ func (local *Ingestor) generateAndSendJob(
 	})
 
 	return eg.Wait()
+}
+
+// sendRegionJobs acquires all references before publishing any job, so an early
+// completion cannot release data still needed by later jobs. Ownership of each
+// sent reference passes to the receiver; cancellation releases every unsent one.
+func sendRegionJobs(ctx context.Context, jobs []*regionJob, out chan<- *regionJob, jobWg *sync.WaitGroup) error {
+	for _, job := range jobs {
+		job.ref(jobWg)
+	}
+	for i, job := range jobs {
+		select {
+		case <-ctx.Done():
+			for _, unsentJob := range jobs[i:] {
+				unsentJob.done(jobWg)
+			}
+			return ctx.Err()
+		case out <- job:
+		}
+	}
+	return nil
 }
 
 // fakeRegionJobs is used in test, the injected job can be found by (startKey, endKey).
@@ -1427,21 +1407,14 @@ func checkDiskAvail(ctx context.Context, store *pdhttp.StoreInfo) error {
 	return nil
 }
 
-// verifyImportedStatistics verifies the imported statistics for external engines.
-// It checks if OnDuplicateKeyRecord or OnDuplicateKeyRemove is used (which are not yet implemented),
-// and verifies that the imported KV count matches the expected one.
+// verifyImportedStatistics compares the imported KV count with the external
+// engine's loaded count after deduplication. Local engines are not checked here.
 func verifyImportedStatistics(e engineapi.Engine, importedKVCount int64) error {
-	// Check if OnDuplicateKeyRecord or OnDuplicateKeyRemove is used.
-	// These options are not yet implemented for local backend, so we skip
-	// the statistics verification and return an error to remind future
-	// implementers to add support for this check.
 	if extEngine, ok := e.(*globalsort.Engine); ok {
 		failpoint.Inject("skipOnDuplicateKeyCheck", func(_ failpoint.Value) {
 			failpoint.Return(nil)
 		})
-		// Verify the imported statistics after import.
-		// For external engine, use the total number of KVs loaded in LoadIngestData
-		// (i.e., len(e.memKVsAndBuffers.kvs) across all batches) as the expected count.
+		// LoadIngestData accumulates the expected count across all batches.
 		expectedKVCount := extEngine.GetTotalLoadedKVsCount()
 		if importedKVCount != expectedKVCount {
 			return errors.Errorf("imported length mismatch, expected %d, got %d", expectedKVCount, importedKVCount)
@@ -1542,14 +1515,8 @@ func (local *Ingestor) ingestEngine(
 		subCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
-		var startKey, endKey []byte
-		if len(splitKeys[0]) > 0 {
-			startKey = codec.EncodeBytes(nil, splitKeys[0])
-		}
-		if len(splitKeys[len(splitKeys)-1]) > 0 {
-			endKey = codec.EncodeBytes(nil, splitKeys[len(splitKeys)-1])
-		}
-		done, err := pdutil.PauseSchedulersByKeyRange(subCtx, local.pdHTTPCli, startKey, endKey)
+		keyRange := encodeSplitKeyRange(splitKeys)
+		done, err := pdutil.PauseSchedulersByKeyRange(subCtx, local.pdHTTPCli, keyRange.Start, keyRange.End)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -1566,10 +1533,7 @@ func (local *Ingestor) ingestEngine(
 		subCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
-		done, err := local.switchModeBySplitKeys(subCtx, splitKeys)
-		if err != nil {
-			return errors.Trace(err)
-		}
+		done := local.switchModeBySplitKeys(subCtx, splitKeys)
 		defer func() {
 			cancel()
 			<-done
@@ -1633,50 +1597,27 @@ func (local *Ingestor) doImport(
 	                    └──────────────────┘                └───────────────┘
 	*/
 
-	// Above is the happy path workflow of region jobs. A job is generated by
-	// prepareAndSendJob and terminated to "done" state by dispatchJobGoroutine. We
-	// maintain an invariant that the number of generated jobs (after job.ref())
-	// minus the number of "done" jobs (after job.done()) equals to jobWg. So we can
-	// use jobWg to wait for all jobs to be finished.
+	// jobWg counts job references acquired by job.ref and released by job.done.
+	// Each component must transfer its jobs to the next component or release
+	// them on cancellation, so data stays alive until its last job finishes.
 	//
-	// To handle the error case, we still maintain the invariant, but the workflow
-	// becomes a bit more complex. When an error occurs, the corresponding component
-	// need to convert the job to "done" state, or send all its owned jobs to next
-	// components. The exit order is important because if the next component is
-	// exited before the owner component, deadlock will happen.
+	// Normal shutdown follows this order:
+	// 1. Job generation finishes and jobWg.Wait observes that all jobs are done.
+	//    It cancels wctx to stop the worker pool.
+	// 2. The pool supervisor calls Release to join workers and close their result
+	//    channel. Only after checking both OperatorErr and workerCtx.Err does it
+	//    notify the dispatcher through markAllJobsSucceeded.
+	// 3. The dispatcher waits for that success notification before closing the
+	//    retryer. The retryer closes jobToWorkerCh, which also stops the balancer
+	//    when present. workGroup.Wait joins all pipeline components.
 	//
-	// All components (except worker pool) are spawned by workGroup so the main goroutine
-	// can wait all components to exit. Worker pool uses the subcontext of workerCtx, so it
-	// can perceive the error from other components. Besides, it will also spawn a goroutine
-	// in the workGroup to notify the error from itself.
-	//
-	// The exit order in happy path is:
-	//
-	// 1. prepareAndSendJob is finished, its goroutine will wait all jobs are
-	// finished by jobWg.Wait(). Then the worker pool will be closed, and close
-	// the output channel of this pool while quit the internal goroutine.
-	//
-	// 2. one-by-one, when each component see its input channel is closed, it knows
-	// the workflow is finished. It will exit and close the output channel which is the
-	// input channel of the next component.
-	//
-	// 3. Now all components are exited, the main goroutine can exit after
-	// workGroup.Wait().
-	//
-	// Component exit order in error case is:
-	//
-	// 1. Error occurs in worker pool
-	//      1.1 The subcontext will be canceled and cause its goroutine to exit.
-	//      1.2 The error is then broadcasted to the workGroup.
-	//      1.3 All other components exit due to canceled context. No need to close channels.
-	//
-	// 2. Error occurs in other components (e.g. retryer, dispatcher)
-	//      2.1 The error component exits and causes workGroup's context to be canceled.
-	//      2.2 All other components will exit because of the canceled context. No need to
-	//          close channels.
-	//      2.3 The worker pool will exit due to the canceled context too, we also need to
-	//          wait these workers to exit in the main goroutine.
-	//      2.4 The main goroutine can see the error and exit after workGroup.Wait().
+	// Closing the result channel alone does not imply success: Release also closes
+	// it after worker errors. A worker error cancels wctx and is returned by the
+	// supervisor to workGroup, canceling workerCtx and all other components.
+	// Errors from other components cancel workerCtx directly, which also cancels
+	// wctx. In either case the supervisor still joins workers, while components
+	// release any jobs they have not handed off. Parent cancellation is reported
+	// by the retryer goroutine even if no component returns a business error.
 
 	var (
 		// workGroup is used to run all components in the workflow.
@@ -1802,13 +1743,12 @@ func (local *Ingestor) doImport(
 func (local *Ingestor) newRegionJobWorker(
 	ctx context.Context,
 	clusterID uint64,
-	toCh, jobFromWorkerCh chan *regionJob,
+	jobFromWorkerCh chan *regionJob,
 	jobWg *sync.WaitGroup,
 	afterExecuteJob func([]*metapb.Peer),
 ) regionJobWorker {
 	base := &regionJobBaseWorker{
 		ctx:              ctx,
-		jobInCh:          toCh,
 		jobOutCh:         jobFromWorkerCh,
 		jobWg:            jobWg,
 		afterRunJobFn:    afterExecuteJob,
@@ -1941,24 +1881,17 @@ func (local *Backend) LocalWriter(ctx context.Context, cfg *backend.LocalWriterC
 	return local.engineMgr.localWriter(ctx, cfg, engineUUID)
 }
 
-// switchModeBySplitKeys will switch tikv mode for regions in the specific keys
-// for multirocksdb. This function will spawn a goroutine to keep switch mode
-// periodically until the context is done. The return done channel is used to
-// notify the caller that the background goroutine is exited.
+// switchModeBySplitKeys keeps the range in import mode until ctx is canceled.
+// Mode changes are best effort. The returned channel closes after attempting to
+// restore normal mode with an independent cleanup context.
 func (local *Ingestor) switchModeBySplitKeys(
 	ctx context.Context,
 	splitKeys [][]byte,
-) (<-chan struct{}, error) {
+) <-chan struct{} {
 	switcher := NewTiKVModeSwitcher(local.tls.TLSConfig(), local.pdHTTPCli, tidblogutil.Logger(ctx))
 	done := make(chan struct{})
 
-	keyRange := &sst.Range{}
-	if len(splitKeys[0]) > 0 {
-		keyRange.Start = codec.EncodeBytes(nil, splitKeys[0])
-	}
-	if len(splitKeys[len(splitKeys)-1]) > 0 {
-		keyRange.End = codec.EncodeBytes(nil, splitKeys[len(splitKeys)-1])
-	}
+	keyRange := encodeSplitKeyRange(splitKeys)
 
 	go func() {
 		defer close(done)
@@ -1979,7 +1912,20 @@ func (local *Ingestor) switchModeBySplitKeys(
 		defer cancel()
 		switcher.ToNormalMode(recoverCtx, keyRange)
 	}()
-	return done, nil
+	return done
+}
+
+// encodeSplitKeyRange encodes the outer bounds for PD and TiKV range operations.
+// Empty bounds remain unbounded; splitKeys must contain at least one key.
+func encodeSplitKeyRange(splitKeys [][]byte) *sst.Range {
+	keyRange := &sst.Range{}
+	if start := splitKeys[0]; len(start) > 0 {
+		keyRange.Start = codec.EncodeBytes(nil, start)
+	}
+	if end := splitKeys[len(splitKeys)-1]; len(end) > 0 {
+		keyRange.End = codec.EncodeBytes(nil, end)
+	}
+	return keyRange
 }
 
 func openLocalWriter(cfg *backend.LocalWriterConfig, engine *Engine, tikvCodec tikvclient.Codec, cacheSize int64, kvBuffer *membuf.Buffer) (*Writer, error) {

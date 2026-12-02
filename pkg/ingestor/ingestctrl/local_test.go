@@ -88,6 +88,37 @@ func SetGetSplitConfFromStoreFunc(
 	getSplitConfFromStoreFunc = fn
 }
 
+func TestEncodeSplitKeyRange(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		keys       [][]byte
+		start, end string
+	}{
+		{"bounded", [][]byte{[]byte("a"), []byte("m"), []byte("z")}, "a", "z"},
+		{"unbounded", [][]byte{nil, nil}, "", ""},
+		{"empty bounds", [][]byte{{}, {}}, "", ""},
+		{"lower only", [][]byte{[]byte("012345678"), nil}, "012345678", ""},
+		{"upper only", [][]byte{nil, []byte("z")}, "", "z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyRange := encodeSplitKeyRange(tc.keys)
+			for _, bound := range []struct {
+				encoded []byte
+				raw     string
+			}{{keyRange.Start, tc.start}, {keyRange.End, tc.end}} {
+				if bound.raw == "" {
+					require.Nil(t, bound.encoded)
+					continue
+				}
+				rest, decoded, err := codec.DecodeBytes(bound.encoded, nil)
+				require.NoError(t, err)
+				require.Empty(t, rest)
+				require.Equal(t, bound.raw, string(decoded))
+			}
+		})
+	}
+}
+
 func TestNextKey(t *testing.T) {
 	require.Equal(t, []byte{}, nextKey([]byte{}))
 
@@ -165,6 +196,23 @@ func TestNextKey(t *testing.T) {
 // The first half of this test is same as the test in tikv:
 // https://github.com/tikv/tikv/blob/dbfe7730dd0fddb34cb8c3a7f8a079a1349d2d41/components/engine_rocks/src/properties.rs#L572
 func TestRangeProperties(t *testing.T) {
+	t.Run("encoded format", func(t *testing.T) {
+		props := rangeProperties{
+			{Key: []byte("a"), rangeOffsets: rangeOffsets{Size: 0x0102030405060708, Keys: 9}},
+			{Key: []byte("bc"), rangeOffsets: rangeOffsets{Size: 10, Keys: 11}},
+		}
+		// The persisted format is key length (uint32), key, size and keys (uint64).
+		require.Equal(t, []byte{
+			0, 0, 0, 1, 'a',
+			1, 2, 3, 4, 5, 6, 7, 8,
+			0, 0, 0, 0, 0, 0, 0, 9,
+			0, 0, 0, 2, 'b', 'c',
+			0, 0, 0, 0, 0, 0, 0, 10,
+			0, 0, 0, 0, 0, 0, 0, 11,
+		}, props.Encode())
+		require.Empty(t, rangeProperties(nil).Encode())
+	})
+
 	type testCase struct {
 		key   []byte
 		vLen  int
@@ -832,6 +880,102 @@ func (f *mockImportClientFactory) create(_ context.Context, storeID uint64) (sst
 }
 
 func (f *mockImportClientFactory) close() {}
+
+type mockPartitionRangeClient struct {
+	sst.ImportSSTClient
+	add    func(context.Context, *sst.AddPartitionRangeRequest) error
+	remove func(context.Context, *sst.RemovePartitionRangeRequest) error
+}
+
+func (c *mockPartitionRangeClient) AddForcePartitionRange(ctx context.Context, req *sst.AddPartitionRangeRequest, _ ...grpc.CallOption) (*sst.AddPartitionRangeResponse, error) {
+	return nil, c.add(ctx, req)
+}
+
+func (c *mockPartitionRangeClient) RemoveForcePartitionRange(ctx context.Context, req *sst.RemovePartitionRangeRequest, _ ...grpc.CallOption) (*sst.RemovePartitionRangeResponse, error) {
+	return nil, c.remove(ctx, req)
+}
+
+func TestForceTableSplitRange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stores := []*metapb.Store{
+		{Id: 1, StatusAddress: "tikv-1"},
+		{Id: 2},
+		{Id: 3, StatusAddress: "tiflash", Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tiflash"}}},
+		{Id: 4, StatusAddress: "unavailable"},
+		{Id: 5, StatusAddress: "tikv-5"},
+		{Id: 6, StatusAddress: "tiflash-compute", Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tiflash_compute"}}},
+	}
+	type call struct {
+		storeID  uint64
+		ctx      context.Context
+		keyRange *sst.Range
+		ttl      uint64
+	}
+	addCalls, removeCalls := make(chan call, len(stores)), make(chan call, len(stores))
+	var createdStores []uint64
+	var removeCount atomic.Int32
+	removalsStarted := make(chan struct{})
+	local := &Ingestor{importClientFactory: &mockImportClientFactory{
+		// Store 4 simulates a client creation failure.
+		stores: []*metapb.Store{stores[0], stores[1], stores[2], stores[4], stores[5]},
+		createClientFn: func(store *metapb.Store) sst.ImportSSTClient {
+			createdStores = append(createdStores, store.Id)
+			var rpcErr error
+			if store.Id == 1 {
+				rpcErr = errors.New("partition range RPC failed")
+			}
+			return &mockPartitionRangeClient{
+				add: func(ctx context.Context, req *sst.AddPartitionRangeRequest) error {
+					addCalls <- call{store.Id, ctx, req.Range, req.TtlSeconds}
+					return rpcErr
+				},
+				remove: func(ctx context.Context, req *sst.RemovePartitionRangeRequest) error {
+					removeCalls <- call{store.Id, ctx, req.Range, 0}
+					if removeCount.Add(1) == 2 {
+						close(removalsStarted)
+					}
+					select {
+					case <-removalsStarted:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return rpcErr
+				},
+			}
+		},
+	}}
+	wantRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
+	// Zero concurrency must fall back to one and still attempt both stores.
+	reset := local.forceTableSplitRange(ctx, wantRange.Start, wantRange.End, stores)
+	require.Equal(t, []uint64{1, 5}, createdStores)
+	require.Len(t, addCalls, 2)
+	addContexts := make([]context.Context, 0, 2)
+	for range 2 {
+		call := <-addCalls
+		require.Equal(t, wantRange, call.keyRange)
+		require.Equal(t, uint64(3600), call.ttl)
+		require.NoError(t, call.ctx.Err())
+		addContexts = append(addContexts, call.ctx)
+	}
+	// Removal must reload concurrency: both calls meet at the barrier above.
+	local.WorkerConcurrency.Store(2)
+	reset()
+	require.NoError(t, ctx.Err())
+	for _, addCtx := range addContexts {
+		require.ErrorIs(t, addCtx.Err(), context.Canceled)
+	}
+	require.Len(t, removeCalls, 2)
+	removedStores := make([]uint64, 0, 2)
+	for range 2 {
+		call := <-removeCalls
+		require.Same(t, ctx, call.ctx)
+		require.NoError(t, call.ctx.Err())
+		require.Equal(t, wantRange, call.keyRange)
+		removedStores = append(removedStores, call.storeID)
+	}
+	require.ElementsMatch(t, []uint64{1, 5}, removedStores)
+}
 
 func TestUnsafeImportAndResetTS(t *testing.T) {
 	if kerneltype.IsNextGen() {

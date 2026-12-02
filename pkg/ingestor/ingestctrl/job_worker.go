@@ -39,9 +39,7 @@ import (
 	rcmgrutil "github.com/pingcap/tidb/pkg/resourcemanager/util"
 	putil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/injectfailpoint"
-	"github.com/pingcap/tidb/pkg/util/intest"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/tikv/client-go/v2/oracle"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -61,7 +59,6 @@ type regionJobWorker interface {
 type regionJobBaseWorker struct {
 	ctx context.Context
 
-	jobInCh  chan *regionJob
 	jobOutCh chan *regionJob
 	jobWg    *sync.WaitGroup
 
@@ -165,7 +162,7 @@ func (*regionJobBaseWorker) Close() error {
 	return nil
 }
 
-// doRunJob handles a regionJob and tries to convert it to ingested stage.
+// runJob handles a regionJob and tries to convert it to ingested stage.
 // If non-retryable error occurs, it will return the error.
 // If retryable error occurs, it will return nil and caller should check the stage
 // of the regionJob to determine what to do with it.
@@ -180,78 +177,21 @@ func (w *regionJobBaseWorker) runJob(ctx context.Context, job *regionJob) error 
 	}
 
 	for {
-		// the job might in wrote stage if it comes from retry
+		// A retried job may already be in wrote stage.
 		if job.stage == regionScanned {
-			// writes the data to TiKV and mark this job as wrote stage.
-			// we don't need to do cleanup for the pairs written to TiKV if encounters
-			// an error, TiKV will take the responsibility to do so.
-
-			// if the region has no leader, such as when PD leader fail-over, and
-			// hasn't got the region heartbeat, the scanned regions might not
-			// contain the leader info. it's meaningless to write in this case.
-			// here we check store ID, not the nilness of leader Peer, as PD will
-			// return an empty Peer if no leader instead of nil.
-			// GetStoreId will return 0 if the Peer is nil, so we can handle both
-			// cases here.
-			// Also note, valid store ID > 0.
-			if job.region.Leader.GetStoreId() == 0 {
-				job.lastRetryableErr = errdef.ErrNoLeader.GenWithStackByArgs(job.region.Region.GetId())
-				job.convertStageTo(needRescan)
-				return nil
+			if err := w.runWriteStage(ctx, job); err != nil {
+				return err
 			}
-			res, err := w.writeWithTimeout(ctx, job)
-			err = injectfailpoint.DXFRandomErrorWithOnePercentWrapper(err)
-			if err != nil {
-				if !w.isRetryableImportTiKVError(err) {
-					return err
-				}
-				metrics.RetryableErrorCount.WithLabelValues(err.Error()).Inc()
-				// currently only one case will restart write
-				if strings.Contains(err.Error(), "RequestTooNew") {
-					// TiKV hasn't synced the newest region info with PD, it's ok to
-					// rewrite without rescan.
-					job.convertStageTo(regionScanned)
-				} else {
-					job.convertStageTo(needRescan)
-				}
-				job.lastRetryableErr = err
-				tidblogutil.Logger(ctx).Warn("meet retryable error when writing to TiKV",
-					log.ShortError(err), zap.Stringer("job stage", job.stage))
+			if job.stage != wrote && job.stage != ingested {
 				return nil
-			}
-			if res.emptyJob {
-				job.convertStageTo(ingested)
-			} else {
-				job.writeResult = res
-				job.convertStageTo(wrote)
 			}
 		}
 
 		// if the job is empty, it might go to ingested stage directly.
 		if job.stage == wrote {
-			err := w.ingestFn(ctx, job)
-			err = injectfailpoint.DXFRandomErrorWithOnePercentWrapper(err)
-			if err != nil {
-				if !w.isRetryableImportTiKVError(err) {
-					return err
-				}
-				metrics.RetryableErrorCount.WithLabelValues(err.Error()).Inc()
-
-				newRegion, nextStage := getNextStageOnIngestError(err)
-				job.convertStageTo(nextStage)
-				if newRegion != nil {
-					job.region = newRegion
-				}
-				job.lastRetryableErr = err
-
-				tidblogutil.Logger(ctx).Warn("meet retryable error when ingesting, will handle the job later",
-					log.ShortError(err), zap.Stringer("job stage", job.stage),
-					job.region.ToZapFields(),
-					logutil.Key("start", job.keyRange.Start),
-					logutil.Key("end", job.keyRange.End))
-				return nil
+			if err := w.runIngestStage(ctx, job); err != nil {
+				return err
 			}
-			job.convertStageTo(ingested)
 		}
 		// if the stage is not ingested, it means some error happened, the job should
 		// be sent back to caller to retry later, else we handle remaining data.
@@ -266,6 +206,77 @@ func (w *regionJobBaseWorker) runJob(ctx context.Context, job *regionJob) error 
 		job.keyRange.Start = job.writeResult.remainingStartKey
 		job.convertStageTo(regionScanned)
 	}
+}
+
+// runWriteStage advances the job to wrote (or ingested for an empty job), or
+// leaves it in a retry stage with lastRetryableErr set.
+func (w *regionJobBaseWorker) runWriteStage(ctx context.Context, job *regionJob) error {
+	// TiKV is responsible for cleaning up any pairs written before an error.
+
+	// If PD has not received a region heartbeat, such as after leader failover,
+	// the region may have no leader. Check store ID because PD can return an
+	// empty Peer instead of nil; GetStoreId handles both, and valid IDs are > 0.
+	if job.region.Leader.GetStoreId() == 0 {
+		job.lastRetryableErr = errdef.ErrNoLeader.GenWithStackByArgs(job.region.Region.GetId())
+		job.convertStageTo(needRescan)
+		return nil
+	}
+	res, err := w.writeWithTimeout(ctx, job)
+	err = injectfailpoint.DXFRandomErrorWithOnePercentWrapper(err)
+	if err != nil {
+		if !w.isRetryableImportTiKVError(err) {
+			return err
+		}
+		metrics.RetryableErrorCount.WithLabelValues(err.Error()).Inc()
+		// currently only one case will restart write
+		if strings.Contains(err.Error(), "RequestTooNew") {
+			// TiKV hasn't synced the newest region info with PD, it's ok to
+			// rewrite without rescan.
+			job.convertStageTo(regionScanned)
+		} else {
+			job.convertStageTo(needRescan)
+		}
+		job.lastRetryableErr = err
+		tidblogutil.Logger(ctx).Warn("meet retryable error when writing to TiKV",
+			log.ShortError(err), zap.Stringer("job stage", job.stage))
+		return nil
+	}
+	if res.emptyJob {
+		job.convertStageTo(ingested)
+	} else {
+		job.writeResult = res
+		job.convertStageTo(wrote)
+	}
+	return nil
+}
+
+// runIngestStage advances the job to ingested, or leaves it in a retry stage
+// with lastRetryableErr set. A retry may leave the job in wrote stage.
+func (w *regionJobBaseWorker) runIngestStage(ctx context.Context, job *regionJob) error {
+	err := w.ingestFn(ctx, job)
+	err = injectfailpoint.DXFRandomErrorWithOnePercentWrapper(err)
+	if err != nil {
+		if !w.isRetryableImportTiKVError(err) {
+			return err
+		}
+		metrics.RetryableErrorCount.WithLabelValues(err.Error()).Inc()
+
+		newRegion, nextStage := getNextStageOnIngestError(err)
+		job.convertStageTo(nextStage)
+		if newRegion != nil {
+			job.region = newRegion
+		}
+		job.lastRetryableErr = err
+
+		tidblogutil.Logger(ctx).Warn("meet retryable error when ingesting, will handle the job later",
+			log.ShortError(err), zap.Stringer("job stage", job.stage),
+			job.region.ToZapFields(),
+			logutil.Key("start", job.keyRange.Start),
+			logutil.Key("end", job.keyRange.End))
+		return nil
+	}
+	job.convertStageTo(ingested)
+	return nil
 }
 
 func (w *regionJobBaseWorker) writeWithTimeout(
@@ -368,19 +379,8 @@ func (w *objStoreRegionJobWorker) write(ctx context.Context, job *regionJob) (*t
 	}
 	defer writeCli.Close()
 	dataCommitTS := job.ingestData.GetTS()
-	intest.AssertFunc(func() bool {
-		timeOfTS := oracle.GetTimeFromTS(dataCommitTS)
-		now := time.Now()
-		if timeOfTS.Sub(now) > time.Hour {
-			return false
-		}
-		if now.Sub(timeOfTS) > 24*time.Hour {
-			return false
-		}
-		return true
-	}, "TS used in import should in [now-1d, now+1h], but got %d", dataCommitTS)
-	if dataCommitTS == 0 {
-		return nil, errors.New("data commitTS is 0")
+	if err := validateIngestCommitTS(dataCommitTS); err != nil {
+		return nil, err
 	}
 
 	pairs := make([]*sst.Pair, 0, defaultKVBatchCount)
@@ -486,7 +486,7 @@ func getRegionJobWorkerPool(
 		rcmgrutil.DistTask,
 		local.GetWorkerConcurrency(),
 		func() workerpool.Worker[*regionJob, *regionJob] {
-			return local.newRegionJobWorker(workerCtx, clusterID, sourceChannel, jobFromWorkerCh, jobWg, afterExecuteJob)
+			return local.newRegionJobWorker(workerCtx, clusterID, jobFromWorkerCh, jobWg, afterExecuteJob)
 		},
 	)
 

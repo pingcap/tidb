@@ -387,21 +387,11 @@ type rangeProperties []rangeProperty
 // Encode encodes the range properties into a byte slice.
 func (r rangeProperties) Encode() []byte {
 	b := make([]byte, 0, 1024)
-	idx := 0
 	for _, p := range r {
-		b = append(b, 0, 0, 0, 0)
-		binary.BigEndian.PutUint32(b[idx:], uint32(len(p.Key)))
-		idx += 4
+		b = binary.BigEndian.AppendUint32(b, uint32(len(p.Key)))
 		b = append(b, p.Key...)
-		idx += len(p.Key)
-
-		b = append(b, 0, 0, 0, 0, 0, 0, 0, 0)
-		binary.BigEndian.PutUint64(b[idx:], p.Size)
-		idx += 8
-
-		b = append(b, 0, 0, 0, 0, 0, 0, 0, 0)
-		binary.BigEndian.PutUint64(b[idx:], p.Keys)
-		idx += 8
+		b = binary.BigEndian.AppendUint64(b, p.Size)
+		b = binary.BigEndian.AppendUint64(b, p.Keys)
 	}
 	return b
 }
@@ -643,9 +633,9 @@ func (e *Engine) ingestSSTLoop() {
 		ch  chan struct{}
 	}
 
-	seq := atomic.NewInt32(0)
-	finishedSeq := atomic.NewInt32(0)
+	// seqLock protects the sequence counters, flushQueue and inSyncSeqs.
 	var seqLock sync.Mutex
+	var seq, finishedSeq int32
 	// a flush is finished iff all the compaction&ingest tasks with a lower seq number are finished.
 	flushQueue := make([]flushSeq, 0)
 	// inSyncSeqs is a heap that stores all the finished compaction tasks whose seq is bigger than `finishedSeq + 1`
@@ -702,7 +692,7 @@ func (e *Engine) ingestSSTLoop() {
 						return
 					}
 					seqLock.Lock()
-					finSeq := finishedSeq.Load()
+					finSeq := finishedSeq
 					if metas.seq == finSeq+1 {
 						finSeq = metas.seq
 						finMetaSeq := metasMaxSeq
@@ -723,7 +713,7 @@ func (e *Engine) ingestSSTLoop() {
 							flushChans = append(flushChans, seq.ch)
 						}
 						flushQueue = flushQueue[len(flushChans):]
-						finishedSeq.Store(finSeq)
+						finishedSeq = finSeq
 						e.finishedMetaSeq.Store(finMetaSeq)
 						seqLock.Unlock()
 						for _, c := range flushChans {
@@ -741,7 +731,8 @@ func (e *Engine) ingestSSTLoop() {
 	compactAndIngestSSTs := func(metas []*sstMeta) {
 		if len(metas) > 0 {
 			seqLock.Lock()
-			metaSeq := seq.Add(1)
+			seq++
+			metaSeq := seq
 			seqLock.Unlock()
 			select {
 			case <-e.ctx.Done():
@@ -796,7 +787,8 @@ readMetaLoop:
 				}
 				if len(pendingMetas) > 0 {
 					seqLock.Lock()
-					metaSeq := seq.Add(1)
+					seq++
+					metaSeq := seq
 					flushQueue = append(flushQueue, flushSeq{ch: m.flushCh, seq: metaSeq})
 					seqLock.Unlock()
 					select {
@@ -811,8 +803,8 @@ readMetaLoop:
 				} else {
 					// none remaining metas needed to be ingested
 					seqLock.Lock()
-					curSeq := seq.Load()
-					finSeq := finishedSeq.Load()
+					curSeq := seq
+					finSeq := finishedSeq
 					// if all pending SST files are written, directly do a db.Flush
 					if curSeq == finSeq {
 						seqLock.Unlock()
@@ -918,14 +910,8 @@ func (e *Engine) ingestSSTs(metas []*sstMeta) error {
 	if err := e.sstIngester.ingest(metas); err != nil {
 		return errors.Trace(err)
 	}
-	count := int64(0)
-	size := int64(0)
-	for _, m := range metas {
-		count += m.totalCount
-		size += m.totalSize
-	}
-	e.Length.Add(count)
-	e.TotalSize.Add(size)
+	e.Length.Add(totalCount)
+	e.TotalSize.Add(totalSize)
 	return nil
 }
 
@@ -1175,7 +1161,8 @@ type Writer struct {
 	// if the KVs are append in order, we can directly write the into SST file,
 	// else we must first store them in writeBatch and then batch flush into SST file.
 	isKVSorted bool
-	writer     atomic.Pointer[sstWriter]
+	// writer is protected by Mutex; writerSize and batchSize are atomic for EstimatedSize.
+	writer     *sstWriter
 	writerSize atomic.Uint64
 
 	// bytes buffer for writeBatch
@@ -1194,14 +1181,15 @@ type Writer struct {
 	tikvCodec tikv.Codec
 }
 
+// appendRowsSorted requires w.Mutex to be held.
 func (w *Writer) appendRowsSorted(kvs []common.KvPair) (err error) {
-	writer := w.writer.Load()
+	writer := w.writer
 	if writer == nil {
 		writer, err = w.createSSTWriter()
 		if err != nil {
 			return errors.Trace(err)
 		}
-		w.writer.Store(writer)
+		w.writer = writer
 	}
 
 	keyAdapter := w.engine.keyAdapter
@@ -1288,7 +1276,7 @@ func (w *Writer) AppendRows(ctx context.Context, columnNames []string, rows enco
 	defer w.Unlock()
 
 	// if chunk has _tidb_rowid field, we can't ensure that the rows are sorted.
-	if w.isKVSorted && w.writer.Load() == nil {
+	if w.isKVSorted && w.writer == nil {
 		for _, c := range columnNames {
 			if c == model.ExtraHandleName.L {
 				w.isKVSorted = false
@@ -1315,13 +1303,13 @@ func (w *Writer) flush(ctx context.Context) error {
 		}
 	}
 
-	writer := w.writer.Load()
+	writer := w.writer
 	if writer != nil {
 		meta, err := writer.close()
 		if err != nil {
 			return errors.Trace(err)
 		}
-		w.writer.Store(nil)
+		w.writer = nil
 		w.writerSize.Store(0)
 		w.batchCount = 0
 		if meta != nil && meta.totalSize > 0 {

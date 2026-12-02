@@ -83,8 +83,8 @@ type jobStageTp string
 above diagram shows the state transition of a region job, here are some special
 cases:
   - regionScanned can directly jump to ingested if the keyRange has no data
-  - regionScanned can only transit to wrote. TODO: check if it should be transited
-    to needRescan
+  - regionScanned goes to needRescan if the region has no leader or a retryable
+    write error requires refreshing the region; RequestTooNew retries from regionScanned
   - if a job only partially writes the data, after it becomes ingested, it will
     update its keyRange and transits to regionScanned to continue the remaining
     data
@@ -328,6 +328,24 @@ func newWriteRequest(meta *sst.SSTMeta, resourceGroupName, taskType string) *sst
 	}
 }
 
+func validateIngestCommitTS(dataCommitTS uint64) error {
+	intest.AssertFunc(func() bool {
+		timeOfTS := oracle.GetTimeFromTS(dataCommitTS)
+		now := time.Now()
+		if timeOfTS.Sub(now) > time.Hour {
+			return false
+		}
+		if now.Sub(timeOfTS) > 24*time.Hour {
+			return false
+		}
+		return true
+	}, "TS used in import should in [now-1d, now+1h], but got %d", dataCommitTS)
+	if dataCommitTS == 0 {
+		return errors.New("data commitTS is 0")
+	}
+	return nil
+}
+
 func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWriteResult, err error) {
 	failpoint.Inject("fakeRegionJobs", func() {
 		front := j.injected[0]
@@ -425,19 +443,8 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 		allPeers = append(allPeers, peer)
 	}
 	dataCommitTS := j.ingestData.GetTS()
-	intest.AssertFunc(func() bool {
-		timeOfTS := oracle.GetTimeFromTS(dataCommitTS)
-		now := time.Now()
-		if timeOfTS.Sub(now) > time.Hour {
-			return false
-		}
-		if now.Sub(timeOfTS) > 24*time.Hour {
-			return false
-		}
-		return true
-	}, "TS used in import should in [now-1d, now+1h], but got %d", dataCommitTS)
-	if dataCommitTS == 0 {
-		return nil, errors.New("data commitTS is 0")
+	if err := validateIngestCommitTS(dataCommitTS); err != nil {
+		return nil, err
 	}
 	req.Chunk = &sst.WriteRequest_Batch{
 		Batch: &sst.WriteBatch{
@@ -456,6 +463,10 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 	if j.regionSplitSize <= int64(config.SplitRegionSize) {
 		regionMaxSize = j.regionSplitSize * 4 / 3
 	}
+
+	iter := j.ingestData.NewIter(ctx, j.keyRange.Start, j.keyRange.End, bufferPool)
+	//nolint: errcheck
+	defer iter.Close()
 
 	flushKVs := func() error {
 		req.Chunk.(*sst.WriteRequest_Batch).Batch.Pairs = pairs[:count]
@@ -504,12 +515,11 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 		failpoint.Inject("afterFlushKVs", func() {
 			tidblogutil.Logger(ctx).Info(fmt.Sprintf("afterFlushKVs count=%d,size=%d", count, size))
 		})
+		count = 0
+		size = 0
+		iter.ReleaseBuf()
 		return nil
 	}
-
-	iter := j.ingestData.NewIter(ctx, j.keyRange.Start, j.keyRange.End, bufferPool)
-	//nolint: errcheck
-	defer iter.Close()
 
 	var remainingStartKey []byte
 	for iter.First(); iter.Valid(); iter.Next() {
@@ -535,9 +545,6 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 			if err := flushKVs(); err != nil {
 				return nil, errors.Trace(err)
 			}
-			count = 0
-			size = 0
-			iter.ReleaseBuf()
 		}
 		if totalSize >= regionMaxSize || totalCount >= j.regionSplitKeys {
 			// we will shrink the key range of this job to real written range
@@ -565,9 +572,6 @@ func (local *Ingestor) doWrite(ctx context.Context, j *regionJob) (ret *tikvWrit
 		if err := flushKVs(); err != nil {
 			return nil, errors.Trace(err)
 		}
-		count = 0
-		size = 0
-		iter.ReleaseBuf()
 	}
 
 	var leaderPeerMetas []*sst.SSTMeta

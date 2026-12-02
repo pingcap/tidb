@@ -76,7 +76,6 @@ func newRegionJobWorkerPoolForTest(
 		func() workerpool.Worker[*regionJob, *regionJob] {
 			return &regionJobBaseWorker{
 				ctx:         wctx,
-				jobInCh:     jobToWorkerCh,
 				jobOutCh:    jobFromWorkerCh,
 				jobWg:       jobWg,
 				preRunJobFn: preRunJobFn,
@@ -232,6 +231,88 @@ func TestRegionJobBaseWorker(t *testing.T) {
 		require.Equal(t, regionScanned, outJob.stage)
 		require.ErrorIs(t, outJob.lastRetryableErr, errdef.ErrKVEpochNotMatch)
 		require.Equal(t, &split.RegionInfo{Region: &metapb.Region{Id: 123}}, outJob.region)
+	})
+
+	t.Run("busy ingest returns without retrying or advancing the remaining range", func(t *testing.T) {
+		data := &Engine{}
+		writeResult := &tikvWriteResult{totalBytes: 10, count: 1, remainingStartKey: []byte("m")}
+		job := &regionJob{
+			keyRange:    engineapi.Range{Start: []byte("a"), End: []byte("z")},
+			stage:       wrote,
+			region:      dummyRegion,
+			ingestData:  data,
+			writeResult: writeResult,
+		}
+		var preRunCalls, writeCalls, ingestCalls int
+		worker := &regionJobBaseWorker{
+			preRunJobFn: func(context.Context, *regionJob) error {
+				preRunCalls++
+				return nil
+			},
+			writeFn: func(context.Context, *regionJob) (*tikvWriteResult, error) {
+				writeCalls++
+				return &tikvWriteResult{}, nil
+			},
+			ingestFn: func(context.Context, *regionJob) error {
+				ingestCalls++
+				if ingestCalls == 1 {
+					return &ingestcli.IngestAPIError{Err: errdef.ErrKVServerIsBusy}
+				}
+				return nil
+			},
+		}
+		require.NoError(t, worker.runJob(context.Background(), job))
+		require.Equal(t, 1, preRunCalls)
+		require.Zero(t, writeCalls)
+		require.Equal(t, 1, ingestCalls)
+		require.Equal(t, wrote, job.stage)
+		require.Same(t, writeResult, job.writeResult)
+		require.Equal(t, []byte("a"), job.keyRange.Start)
+		require.ErrorIs(t, job.lastRetryableErr, errdef.ErrKVServerIsBusy)
+		size, count := data.ImportedStatistics()
+		require.Zero(t, size)
+		require.Zero(t, count)
+	})
+
+	t.Run("partial ingest finishes before continuing without rerunning preRun", func(t *testing.T) {
+		data := &Engine{}
+		job := &regionJob{
+			keyRange:   engineapi.Range{Start: []byte("a"), End: []byte("z")},
+			stage:      regionScanned,
+			region:     dummyRegion,
+			ingestData: data,
+		}
+		var calls []string
+		worker := &regionJobBaseWorker{
+			preRunJobFn: func(context.Context, *regionJob) error {
+				calls = append(calls, "preRun")
+				return nil
+			},
+			writeFn: func(_ context.Context, job *regionJob) (*tikvWriteResult, error) {
+				calls = append(calls, "write:"+string(job.keyRange.Start))
+				require.Nil(t, job.writeResult)
+				result := &tikvWriteResult{totalBytes: 10, count: 1}
+				if string(job.keyRange.Start) == "a" {
+					result.remainingStartKey = []byte("m")
+				} else {
+					size, count := data.ImportedStatistics()
+					require.EqualValues(t, 10, size)
+					require.EqualValues(t, 1, count)
+				}
+				return result, nil
+			},
+			ingestFn: func(_ context.Context, job *regionJob) error {
+				calls = append(calls, "ingest:"+string(job.keyRange.Start))
+				return nil
+			},
+		}
+		require.NoError(t, worker.runJob(context.Background(), job))
+		require.Equal(t, []string{"preRun", "write:a", "ingest:a", "write:m", "ingest:m"}, calls)
+		require.Equal(t, ingested, job.stage)
+		require.Equal(t, []byte("m"), job.keyRange.Start)
+		size, count := data.ImportedStatistics()
+		require.EqualValues(t, 20, size)
+		require.EqualValues(t, 2, count)
 	})
 
 	t.Run("regenerate jobs", func(t *testing.T) {

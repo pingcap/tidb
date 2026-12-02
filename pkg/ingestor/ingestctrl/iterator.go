@@ -147,6 +147,18 @@ func (d *dupDetectIter) ReleaseBuf() {
 
 var _ IngestLocalEngineIter = &dupDetectIter{}
 
+func encodeDupIterOptions(keyAdapter common.KeyAdapter, opts *pebble.IterOptions) *pebble.IterOptions {
+	newOpts := &pebble.IterOptions{TableFilter: opts.TableFilter}
+	// Include all row IDs at the lower bound and exclude all at the upper bound.
+	if len(opts.LowerBound) > 0 {
+		newOpts.LowerBound = keyAdapter.Encode(nil, opts.LowerBound, common.MinRowID)
+	}
+	if len(opts.UpperBound) > 0 {
+		newOpts.UpperBound = keyAdapter.Encode(nil, opts.UpperBound, common.MinRowID)
+	}
+	return newOpts
+}
+
 func newDupDetectIter(
 	db *pebble.DB,
 	keyAdapter common.KeyAdapter,
@@ -156,14 +168,7 @@ func newDupDetectIter(
 	dupOpt common.DupDetectOpt,
 	buf *membuf.Buffer,
 ) *dupDetectIter {
-	newOpts := &pebble.IterOptions{TableFilter: opts.TableFilter}
-	if len(opts.LowerBound) > 0 {
-		newOpts.LowerBound = keyAdapter.Encode(nil, opts.LowerBound, common.MinRowID)
-	}
-	if len(opts.UpperBound) > 0 {
-		newOpts.UpperBound = keyAdapter.Encode(nil, opts.UpperBound, common.MinRowID)
-	}
-
+	newOpts := encodeDupIterOptions(keyAdapter, opts)
 	detector := common.NewDupDetector(keyAdapter, dupDB.NewBatch(), logger, dupOpt)
 	iter, err := db.NewIter(newOpts)
 	if err != nil {
@@ -254,14 +259,7 @@ type Iter interface {
 var _ Iter = &dupDBIter{}
 
 func newDupDBIter(dupDB *pebble.DB, keyAdapter common.KeyAdapter, opts *pebble.IterOptions) *dupDBIter {
-	newOpts := &pebble.IterOptions{TableFilter: opts.TableFilter}
-	if len(opts.LowerBound) > 0 {
-		newOpts.LowerBound = keyAdapter.Encode(nil, opts.LowerBound, common.MinRowID)
-	}
-	if len(opts.UpperBound) > 0 {
-		newOpts.UpperBound = keyAdapter.Encode(nil, opts.UpperBound, common.MinRowID)
-	}
-	iter, err := dupDB.NewIter(newOpts)
+	iter, err := dupDB.NewIter(encodeDupIterOptions(keyAdapter, opts))
 	if err != nil {
 		panic("fail to create iterator")
 	}
