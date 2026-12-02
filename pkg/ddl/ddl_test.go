@@ -307,6 +307,11 @@ func (w *worker) StopMViewBuildForTest(ctx context.Context, job *model.Job) erro
 	return w.stopMViewDistTask(ctx, job)
 }
 
+// ShouldRollbackCreateMViewBuildForTest exposes the build error policy.
+func ShouldRollbackCreateMViewBuildForTest(err error) bool {
+	return shouldRollbackCreateMViewBuild(err, 0)
+}
+
 // ExecuteMViewBuildForTest reconnects to a task and returns its build snapshot.
 func (w *worker) ExecuteMViewBuildForTest(ctx context.Context, job *model.Job, tbl *model.TableInfo) (uint64, error) {
 	rc := w.newReorgCtx(job.ID, 0)

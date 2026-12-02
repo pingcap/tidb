@@ -440,6 +440,7 @@ go_test(
         "//pkg/sessionctx/variable",
         "//pkg/sessiontxn",
         "//pkg/statistics",
+        "//pkg/store/driver/error",
         "//pkg/store/gcworker",
         "//pkg/store/helper",
         "//pkg/store/mockstore",

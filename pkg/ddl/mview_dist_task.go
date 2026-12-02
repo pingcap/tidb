@@ -89,6 +89,28 @@ func (w *worker) prepareMViewBuildTask(ctx context.Context, job *model.Job, mvie
 	}, nil
 }
 
+// mviewBuildTaskError marks a failure of a finished build task. Retrying the DDL
+// step would only reload the same task, so the job must roll back instead.
+type mviewBuildTaskError struct{ err error }
+
+func (e *mviewBuildTaskError) Error() string { return e.err.Error() }
+
+// Cause keeps the original error code visible to errors.Cause and job.Error.
+func (e *mviewBuildTaskError) Cause() error { return e.err }
+
+func (e *mviewBuildTaskError) Unwrap() error { return e.err }
+
+func isMViewBuildTaskError(err error) bool {
+	var taskErr *mviewBuildTaskError
+	return goerrors.As(err, &taskErr)
+}
+
+// shouldRollbackCreateMViewBuild reports whether a build error ends the
+// CREATE MATERIALIZED VIEW job instead of retrying the step.
+func shouldRollbackCreateMViewBuild(err error, jobErrCnt int64) bool {
+	return isMViewBuildTaskError(err) || !isRetryableJobError(err, jobErrCnt)
+}
+
 func mviewBuildReadTS(data []byte) (uint64, error) {
 	var meta taskinfo.TaskMeta
 	if err := json.Unmarshal(data, &meta); err != nil {
@@ -100,8 +122,9 @@ func mviewBuildReadTS(data []byte) (uint64, error) {
 	return meta.Plan.QuerySource.ReadTS, nil
 }
 
-// Reuse the import task across owner changes.
-func (w *worker) findOrSubmitMViewDistTask(ctx context.Context, mgr *storage.TaskManager, job *model.Job,
+// Reuse the import task across owner changes. Preparation follows stepCtx so
+// that pausing or cancelling the DDL job stops it before a task is submitted.
+func (w *worker) findOrSubmitMViewDistTask(ctx, stepCtx context.Context, mgr *storage.TaskManager, job *model.Job,
 	mviewTableInfo *model.TableInfo, importJobID int64) (*proto.Task, error) {
 	key := taskkey.ForJob(importJobID)
 	task, err := mgr.GetTaskByKeyWithHistory(ctx, key)
@@ -111,8 +134,11 @@ func (w *worker) findOrSubmitMViewDistTask(ctx context.Context, mgr *storage.Tas
 	if !goerrors.Is(err, storage.ErrTaskNotFound) {
 		return nil, errors.Trace(err)
 	}
-	spec, err := w.prepareMViewBuildTask(ctx, job, mviewTableInfo, importJobID)
+	spec, err := w.prepareMViewBuildTask(kv.WithInternalSourceType(stepCtx, kv.InternalDistTask), job, mviewTableInfo, importJobID)
 	if err != nil {
+		return nil, err
+	}
+	if err := w.isReorgRunnable(stepCtx, true); err != nil {
 		return nil, err
 	}
 	return w.submitMViewDistTask(ctx, mgr, key, spec)
@@ -145,7 +171,7 @@ func (w *worker) executeDistCreateMV(stepCtx context.Context, job *model.Job, mv
 	if err != nil {
 		return errors.Trace(err)
 	}
-	task, err := w.findOrSubmitMViewDistTask(ctx, mgr, job, mviewTableInfo, args.ImportJobID)
+	task, err := w.findOrSubmitMViewDistTask(ctx, stepCtx, mgr, job, mviewTableInfo, args.ImportJobID)
 	if err != nil {
 		return err
 	}
@@ -159,8 +185,11 @@ func (w *worker) executeDistCreateMV(stepCtx context.Context, job *model.Job, mv
 		}
 		var err error
 		finished, err = handle.WaitTaskDoneOrPausedWithResult(waitCtx, task.ID)
-		if finished != nil && (finished.State == proto.TaskStateFailed || finished.State == proto.TaskStateReverted) && finished.Error != nil {
-			return finished.Error
+		if finished != nil && (finished.State == proto.TaskStateFailed || finished.State == proto.TaskStateReverted) {
+			if finished.Error != nil {
+				err = finished.Error
+			}
+			return &mviewBuildTaskError{err: err}
 		}
 		return err
 	})
@@ -172,7 +201,7 @@ func (w *worker) executeDistCreateMV(stepCtx context.Context, job *model.Job, mv
 	}
 	readTS, err := mviewBuildReadTS(finished.Meta)
 	if err != nil {
-		return err
+		return &mviewBuildTaskError{err: err}
 	}
 	return w.setCreateMaterializedViewBuildReadTSInReorgCtx(job.ID, readTS)
 }

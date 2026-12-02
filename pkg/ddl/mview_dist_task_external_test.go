@@ -32,7 +32,9 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -70,6 +72,21 @@ func TestCreateMViewBuildImportJob(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, args.ImportJobID)
 	tk.MustQuery("select group_key, status from mysql.tidb_import_jobs where id = ?", args.ImportJobID).Check(testkit.Rows(" pending"))
+	tk.MustQuery("select count(*) from mysql.tidb_import_jobs").Check(testkit.Rows("1"))
+}
+
+func TestCreateMViewBuildImportJobRetry(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set tidb_mview_enable = on")
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int not null, b int)")
+	tk.MustExec("insert into t values (1, 1)")
+	tk.MustExec("create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewBuildImportJob", "return")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockCreateMViewBuildImportJobErr", "1*return")
+	tk.MustExec("create materialized view mv (a, c) refresh fast next date_add(now(), interval 1 hour) as select a, count(1) from t group by a")
+	// The failed step must not leave an import job that the DDL job does not own.
 	tk.MustQuery("select count(*) from mysql.tidb_import_jobs").Check(testkit.Rows("1"))
 }
 
@@ -218,11 +235,36 @@ func TestMViewBuildReconnectRetry(t *testing.T) {
 			task, err := f.mgr.GetTaskByID(f.ctx, id)
 			require.NoError(t, err)
 			require.Equal(t, state, task.State)
+			type buildResult struct {
+				readTS uint64
+				err    error
+			}
+			retried := make(chan buildResult, 1)
+			retry := func() {
+				readTS, err := worker.ExecuteMViewBuildForTest(f.ctx, f.job, &model.TableInfo{ID: f.job.TableID})
+				retried <- buildResult{readTS: readTS, err: err}
+			}
+			if failure == "resume" {
+				// The retry must resume the paused task before waiting for it.
+				go retry()
+				require.Eventually(t, func() bool {
+					task, err := f.mgr.GetTaskByID(f.ctx, id)
+					return err == nil && task.State == proto.TaskStateResuming
+				}, 10*time.Second, 10*time.Millisecond)
+			}
 			_, err = f.mgr.ExecuteSQLWithNewSession(f.ctx, "update mysql.tidb_global_task set state = %? where id = %?", proto.TaskStateSucceed, id)
 			require.NoError(t, err)
-			readTS, err := worker.ExecuteMViewBuildForTest(f.ctx, f.job, &model.TableInfo{ID: f.job.TableID})
-			require.NoError(t, err)
-			require.EqualValues(t, 100, readTS)
+			if failure != "resume" {
+				retry()
+			}
+			var res buildResult
+			select {
+			case res = <-retried:
+			case <-time.After(10 * time.Second):
+				t.Fatal("MV build retry did not finish")
+			}
+			require.NoError(t, res.err)
+			require.EqualValues(t, 100, res.readTS)
 		})
 	}
 }
@@ -269,18 +311,31 @@ func TestMViewBuildLostSubmitResponse(t *testing.T) {
 }
 
 func TestMViewBuildFailedTask(t *testing.T) {
-	f := newMViewTaskTest(t, nil)
-	key := taskkey.ForJob(f.importJobID)
-	id, err := f.mgr.CreateTask(f.ctx, key, proto.ImportInto, f.store.GetKeyspace(), 1, "", 1, proto.ExtraParams{}, f.meta)
-	require.NoError(t, err)
-	require.NoError(t, f.mgr.FailTask(f.ctx, id, proto.TaskStatePending, plannererrors.ErrWrongValueCountOnRow.GenWithStackByArgs(1)))
-	worker := ddl.NewMViewBuildWorkerForTest(f.ctx, f.store, f.pool)
-	_, err = worker.ExecuteMViewBuildForTest(f.ctx, f.job, &model.TableInfo{ID: f.job.TableID})
-	require.True(t, plannererrors.ErrWrongValueCountOnRow.Equal(err), "%v", err)
-	task, err := f.mgr.GetTaskByKeyWithHistory(f.ctx, key)
-	require.NoError(t, err)
-	require.Equal(t, id, task.ID)
-	require.Equal(t, proto.TaskStateFailed, task.State)
+	for name, tc := range map[string]struct {
+		code *terror.Error
+		err  error
+	}{
+		"non-retryable": {plannererrors.ErrWrongValueCountOnRow, plannererrors.ErrWrongValueCountOnRow.GenWithStackByArgs(1)},
+		// Retrying the DDL step cannot rerun a failed task, even for a
+		// retryable error code.
+		"retryable": {storeerr.ErrTxnAbortedByGC, storeerr.ErrTxnAbortedByGC.GenWithStackByArgs(1, 2)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newMViewTaskTest(t, nil)
+			key := taskkey.ForJob(f.importJobID)
+			id, err := f.mgr.CreateTask(f.ctx, key, proto.ImportInto, f.store.GetKeyspace(), 1, "", 1, proto.ExtraParams{}, f.meta)
+			require.NoError(t, err)
+			require.NoError(t, f.mgr.FailTask(f.ctx, id, proto.TaskStatePending, tc.err))
+			worker := ddl.NewMViewBuildWorkerForTest(f.ctx, f.store, f.pool)
+			_, err = worker.ExecuteMViewBuildForTest(f.ctx, f.job, &model.TableInfo{ID: f.job.TableID})
+			require.True(t, tc.code.Equal(err), "%v", err)
+			require.True(t, ddl.ShouldRollbackCreateMViewBuildForTest(err), "%v", err)
+			task, err := f.mgr.GetTaskByKeyWithHistory(f.ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, id, task.ID)
+			require.Equal(t, proto.TaskStateFailed, task.State)
+		})
+	}
 }
 
 func TestMViewBuildDDLControl(t *testing.T) {

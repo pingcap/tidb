@@ -280,12 +280,19 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 
 	case model.StateWriteReorganization:
 		if w.getReorgCtx(job.ID) == nil && w.usesMViewDistTask() && args.ImportJobID == 0 {
+			// CreateJob runs several statements. A failure after the insert must
+			// not commit an import job whose ID is never saved in the DDL job.
+			jobCtx.mustRollbackTxnOnError = true
 			importJobID, err := importer.CreateJob(jobCtx.stepCtx, w.sess.GetSQLExecutor(),
 				ast.NewCIStr(job.SchemaName).L, mviewTableInfo.Name.L, mviewTableInfo.ID,
 				"", "", &importer.ImportParameters{}, 0)
 			if err != nil {
 				return ver, errors.Trace(err)
 			}
+			failpoint.Inject("mockCreateMViewBuildImportJobErr", func() {
+				// Simulate a failure after the import job row has been written.
+				failpoint.Return(ver, errors.New("mock create materialized view import job error"))
+			})
 			args.ImportJobID = importJobID
 			job.FillArgs(args)
 			// Commit the import job and its ID before preparing the task.
@@ -314,7 +321,7 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 			if dbterror.ErrPausedDDLJob.Equal(err) || dbterror.ErrWaitReorgTimeout.Equal(err) {
 				return ver, nil
 			}
-			if !isRetryableJobError(err, job.ErrorCount) {
+			if shouldRollbackCreateMViewBuild(err, job.ErrorCount) {
 				job.State = model.JobStateRollingback
 			}
 			return ver, errors.Trace(err)
@@ -373,14 +380,15 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 }
 
 func (w *worker) rollbackCreateMaterializedView(jobCtx *jobContext, job *model.Job, mviewTableInfo *model.TableInfo) (ver int64, _ error) {
-	if w.usesMViewDistTask() {
-		// The previous build may still be submitting its task.
-		if w.getReorgCtx(job.ID) != nil {
-			err := w.runReorgJob(jobCtx, &reorgInfo{Job: job, jobCtx: jobCtx}, mviewTableInfo, func() error { return nil })
-			if dbterror.ErrWaitReorgTimeout.Equal(err) {
-				return ver, nil
-			}
+	// The previous build may still be writing rows or submitting its task, so
+	// wait for it before dropping the table.
+	if w.getReorgCtx(job.ID) != nil {
+		err := w.runReorgJob(jobCtx, &reorgInfo{Job: job, jobCtx: jobCtx}, mviewTableInfo, func() error { return nil })
+		if dbterror.ErrWaitReorgTimeout.Equal(err) {
+			return ver, nil
 		}
+	}
+	if w.usesMViewDistTask() {
 		if err := w.stopMViewDistTask(jobCtx.stepCtx, job); err != nil {
 			return ver, err
 		}
