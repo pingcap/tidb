@@ -897,6 +897,9 @@ func (s *Server) onConn(conn *clientConn) {
 	}
 	defer releaseUserConnection()
 
+	// The handshake is complete. Start observing disconnects before publishing
+	// the connection, so KILL and shutdown cannot race with reader startup.
+	conn.pkt.StartReadLoop()
 	if !s.registerConn(conn) {
 		return
 	}

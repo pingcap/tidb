@@ -38,10 +38,10 @@ type BufferedReadConn struct {
 	readErr     error         // Only the reader accesses this retained terminal error.
 	deadline    time.Time     // Protected by mu.
 	readLoopWG  tidbutil.WaitGroupWrapper
-	mu          sync.Mutex // Serializes startup, Close, deadlines, and permanent interruption.
+	mu          sync.Mutex // Serializes Close, deadlines, and permanent interruption.
 	alive       atomic.Int32
 	interrupted atomic.Bool
-	started     bool // Protected by mu.
+	started     bool // Only accessed by the connection owner during startup.
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
@@ -148,11 +148,11 @@ func (conn *BufferedReadConn) observeReadError(err error) {
 
 // StartReadLoop starts exactly one protocol reader after the connection
 // handshake. It returns false if the reader already started or Close ran first.
+// The connection owner must finish startup before publishing the connection to
+// other goroutines. Startup must not run concurrently with Close.
 // The callback must return when Done closes. After a terminal transport error,
 // it may continue serving buffered bytes and the retained error until Close.
 func (conn *BufferedReadConn) StartReadLoop(readLoop func()) bool {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
 	if conn.isClosed() || conn.started {
 		return false
 	}

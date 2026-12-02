@@ -1160,9 +1160,11 @@ func TestKillConnectionReadCannotBeReset(t *testing.T) {
 	require.True(t, ok)
 	client, server := net.Pipe()
 	defer client.Close()
-	conn.bufReadConn = serverutil.NewBufferedReadConn(server)
-	conn.pkt = packetio.New(conn.bufReadConn)
-	conn.pkt.StartReadLoop()
+	bufReadConn := serverutil.NewBufferedReadConn(server)
+	pkt := packetio.New(bufReadConn)
+	pkt.StartReadLoop()
+	conn.bufReadConn = bufReadConn
+	conn.pkt = pkt
 	defer conn.Close()
 
 	// KILL can arrive after Run has entered the reading state but before

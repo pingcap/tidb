@@ -18,14 +18,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -193,6 +196,105 @@ func TestGetConAttrs(t *testing.T) {
 	queryConn := newConn(102, "gw-kill-query")
 	server.KillWithNormalCloseMsg(queryConn.connectionID, true, false, false, normalCloseMsg)
 	require.Empty(t, server.GetNormalClosedConn(keyspaceName, "gw-kill-query"))
+}
+
+type eofObservedConn struct {
+	net.Conn
+	eof chan struct{}
+}
+
+func (c *eofObservedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err == io.EOF {
+		close(c.eof)
+	}
+	return n, err
+}
+
+func TestOnConnStartsReaderBeforeRun(t *testing.T) {
+	extension.Reset()
+	t.Cleanup(extension.Reset)
+	var svr *Server
+	var cc *clientConn
+	eof := make(chan struct{})
+	registered := make(chan bool, 1)
+	eofBeforeRun := make(chan bool, 1)
+	require.NoError(t, extension.Register("reader-startup", extension.WithSessionHandlerFactory(func() *extension.SessionHandler {
+		return &extension.SessionHandler{
+			OnConnectionEvent: func(tp extension.ConnEventTp, _ *extension.ConnEventInfo) {
+				if tp != extension.ConnHandshakeAccepted {
+					return
+				}
+				svr.rwlock.RLock()
+				registered <- svr.clients[cc.connectionID] == cc
+				svr.rwlock.RUnlock()
+				// onConn cannot reach Run until this callback returns. The reader
+				// must already be observing disconnects on this registered connection.
+				select {
+				case <-eof:
+					eofBeforeRun <- true
+				case <-time.After(5 * time.Second):
+					eofBeforeRun <- false
+				}
+			},
+		}
+	})))
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	cfg := util.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	var err error
+	svr, err = NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	svr.SetDomain(dom)
+	t.Cleanup(svr.Close)
+	serverConn, peerConn := net.Pipe()
+	cc = svr.newConn(&eofObservedConn{Conn: serverConn, eof: eof})
+	cc.peerHost = "localhost"
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svr.onConn(cc)
+	}()
+	t.Cleanup(func() {
+		require.NoError(t, peerConn.Close())
+		require.NoError(t, serverConn.Close())
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("onConn did not finish after the peer closed")
+		}
+	})
+
+	require.NoError(t, peerConn.SetDeadline(time.Now().Add(10*time.Second)))
+	packets := packetio.New(util.NewBufferedReadConn(peerConn))
+	packets.SetReadTimeout(10 * time.Second)
+	_, err = packets.ReadPacket()
+	require.NoError(t, err)
+	response := buildHandshakeResponsePacket(mysql.ClientProtocol41, nil, nil)
+	response[8] = mysql.DefaultCollationID
+	require.NoError(t, packets.WritePacket(append(make([]byte, 4), response...)))
+	require.NoError(t, packets.Flush())
+	response, err = packets.ReadPacket()
+	require.NoError(t, err)
+	require.NotEmpty(t, response)
+	require.Equal(t, mysql.OKHeader, response[0])
+
+	select {
+	case ok := <-registered:
+		require.True(t, ok, "handshake-accepted callback must run after registration")
+	case <-time.After(10 * time.Second):
+		t.Fatal("handshake-accepted callback was not reached")
+	}
+	require.NoError(t, peerConn.Close())
+	select {
+	case observed := <-eofBeforeRun:
+		require.True(t, observed, "reader must observe peer EOF before Run starts")
+	case <-time.After(10 * time.Second):
+		t.Fatal("handshake-accepted callback did not finish")
+	}
 }
 
 func TestSeverHealth(t *testing.T) {

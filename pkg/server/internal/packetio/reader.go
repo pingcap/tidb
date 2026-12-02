@@ -54,7 +54,9 @@ type packetReadLoop struct {
 }
 
 // StartReadLoop moves packet decoding to a single background reader after TLS
-// and compression negotiation. The caller must serialize ReadCommand/ReadPacket
+// and compression negotiation. The connection owner must finish startup before
+// publishing the connection or allowing concurrent Close calls.
+// The caller must serialize ReadCommand/ReadPacket
 // with writes and configuration changes, just as before startup. Request and
 // result delivery transfer ownership of the bidirectional sequence counters.
 // Between requests only bounded byte read-ahead runs, without touching packet
