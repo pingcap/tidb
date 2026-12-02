@@ -744,7 +744,7 @@ func TestMaterializedViewOutOfPlaceCutoverFailureKeepsOldAffinityGroup(t *testin
 	require.Equal(t, shadowTableID, newMView.Meta().ID)
 	groups, err = affinity.GetGroups(context.Background(), []string{oldAffinityGroupID})
 	require.NoError(t, err)
-	require.NotContains(t, groups, oldAffinityGroupID)
+	require.Contains(t, groups, oldAffinityGroupID, "old materialized view affinity group stays until delete-range GC")
 }
 
 func TestMaterializedViewShadowManualDrop(t *testing.T) {
