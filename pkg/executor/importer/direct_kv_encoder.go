@@ -76,12 +76,9 @@ func canUseDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) bool {
 			return false
 		}
 	}
-	for _, index := range tbl.Indices() {
-		if index.Meta().State != model.StatePublic {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(tbl.Indices(), func(index table.Index) bool {
+		return index.Meta().State != model.StatePublic
+	})
 }
 
 func newDirectKVEncoder(tableEncoder *TableKVEncoder, tbl table.Table) *directKVEncoder {
