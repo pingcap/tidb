@@ -946,6 +946,9 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-59 (2026-12-02) `json_schema_valid`'s `jsonSchemaValidDisableCacheRefresh`;
+  `TestJSONSchemaValidCache` whole. Deferred: `PanicIfPbCodeUnspecified` (a Rust
+  scalar function always carries a concrete signature).
 - [x] R5-58 (2026-12-02) `GetMemTotalIgnoreErr` and its `GetMemTotalError`; the
   memory-limit validation and the MV backpressure probe read it.
 - [x] R5-57 (2026-12-02) issyncer `failed-fetch-schemas-with-tables` and
