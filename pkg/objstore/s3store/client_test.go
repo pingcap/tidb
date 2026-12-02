@@ -968,4 +968,97 @@ func TestMultipartUploaderReuse(t *testing.T) {
 		payload := strings.Repeat("x", (i+1)*16)
 		require.Equal(t, payload, uploaded["/prefix/"+name])
 	}
+
+	t.Run("ConcurrentMultipartWriter", func(t *testing.T) {
+		var (
+			partsMu  sync.Mutex
+			parts    = make(map[string][]byte)
+			putData  = make(map[string][]byte)
+			complete []string
+			aborted  int
+			failPart bool
+		)
+		s := CreateS3Suite(t)
+		c := &s3Client{
+			svc:          s.MockS3,
+			BucketPrefix: storeapi.NewBucketPrefix("bucket", "prefix/"),
+			options:      &backuppb.S3{Bucket: "bucket"},
+		}
+		s.MockS3.EXPECT().PutObject(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+				b, err := io.ReadAll(in.Body)
+				require.NoError(t, err)
+				putData[*in.Key] = b
+				return &s3.PutObjectOutput{}, nil
+			},
+		)
+		wSmall, err := c.ConcurrentMultipartWriter(ctx, "small", 16, 4)
+		require.NoError(t, err)
+		_, err = wSmall.Write(ctx, []byte("hello"))
+		require.NoError(t, err)
+		require.NoError(t, wSmall.Close(ctx))
+		require.Equal(t, []byte("hello"), putData["prefix/small"])
+
+		s.MockS3.EXPECT().CreateMultipartUpload(gomock.Any(), gomock.Any()).Return(
+			&s3.CreateMultipartUploadOutput{UploadId: aws.String("u1")}, nil,
+		)
+		s.MockS3.EXPECT().UploadPart(gomock.Any(), gomock.Any()).Times(3).DoAndReturn(
+			func(_ context.Context, in *s3.UploadPartInput, _ ...func(*s3.Options)) (*s3.UploadPartOutput, error) {
+				b, err := io.ReadAll(in.Body)
+				require.NoError(t, err)
+				etag := strings.Repeat("e", int(*in.PartNumber))
+				partsMu.Lock()
+				parts[etag] = b
+				partsMu.Unlock()
+				return &s3.UploadPartOutput{ETag: aws.String(etag)}, nil
+			},
+		)
+		s.MockS3.EXPECT().CompleteMultipartUpload(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, in *s3.CompleteMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
+				for idx, p := range in.MultipartUpload.Parts {
+					require.Equal(t, int32(idx+1), *p.PartNumber)
+					complete = append(complete, *p.ETag)
+				}
+				return &s3.CompleteMultipartUploadOutput{}, nil
+			},
+		)
+		wBig, err := c.ConcurrentMultipartWriter(ctx, "big", 16, 4)
+		require.NoError(t, err)
+		payload := []byte("0123456789abcdefABCDEFGHIJKLMNOPtail")
+		_, err = wBig.Write(ctx, payload)
+		require.NoError(t, err)
+		require.NoError(t, wBig.Close(ctx))
+		require.Equal(t, []string{"e", "ee", "eee"}, complete)
+		var rebuilt []byte
+		for _, etag := range complete {
+			rebuilt = append(rebuilt, parts[etag]...)
+		}
+		require.Equal(t, payload, rebuilt)
+
+		// Error path aborts multipart upload cleanly.
+		failPart = true
+		s.MockS3.EXPECT().CreateMultipartUpload(gomock.Any(), gomock.Any()).Return(
+			&s3.CreateMultipartUploadOutput{UploadId: aws.String("u2")}, nil,
+		)
+		s.MockS3.EXPECT().UploadPart(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ *s3.UploadPartInput, _ ...func(*s3.Options)) (*s3.UploadPartOutput, error) {
+				if failPart {
+					return nil, errors.New("injected part failure")
+				}
+				return &s3.UploadPartOutput{ETag: aws.String("ok")}, nil
+			},
+		)
+		s.MockS3.EXPECT().AbortMultipartUpload(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, in *s3.AbortMultipartUploadInput, _ ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+				require.Equal(t, "u2", *in.UploadId)
+				aborted++
+				return &s3.AbortMultipartUploadOutput{}, nil
+			},
+		)
+		wFail, err := c.ConcurrentMultipartWriter(ctx, "fail", 16, 2)
+		require.NoError(t, err)
+		_, _ = wFail.Write(ctx, []byte("0123456789abcdef"))
+		require.ErrorContains(t, wFail.Close(ctx), "injected part failure")
+		require.Equal(t, 1, aborted)
+	})
 }

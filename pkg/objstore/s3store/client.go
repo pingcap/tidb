@@ -16,12 +16,15 @@ package s3store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	goerrors "errors"
 	"io"
 	"path"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -64,6 +67,7 @@ type s3Client struct {
 
 	uploadersMu sync.Mutex
 	uploaders   map[uploaderKey]*manager.Uploader
+	partPools   map[int64]*sync.Pool
 }
 
 var _ s3like.PrefixClient = (*s3Client)(nil)
@@ -196,10 +200,17 @@ func (c *s3Client) PutObject(ctx context.Context, name string, data []byte) erro
 
 func (c *s3Client) buildPutObjectInput(options *backuppb.S3, file string, data []byte) *s3.PutObjectInput {
 	key := c.ObjectKey(file)
+	bucket := c.Bucket
+	if options != nil && options.Bucket != "" {
+		bucket = options.Bucket
+	}
 	input := &s3.PutObjectInput{
 		Body:   bytes.NewReader(data),
-		Bucket: aws.String(options.Bucket),
+		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
+	}
+	if options == nil {
+		return input
 	}
 	if options.Acl != "" {
 		input.ACL = types.ObjectCannedACL(options.Acl)
@@ -556,5 +567,297 @@ func (u *multipartUploader) Upload(ctx context.Context, rd io.Reader) error {
 	if err != nil && strings.Contains(err.Error(), "MaxUploadParts") {
 		return errors.Trace(storeapi.ErrExceedMaxUploadParts)
 	}
+	return errors.Trace(err)
+}
+
+func (c *s3Client) getOrCreatePartPool(partSize int64) *sync.Pool {
+	c.uploadersMu.Lock()
+	defer c.uploadersMu.Unlock()
+	if c.partPools == nil {
+		c.partPools = make(map[int64]*sync.Pool, 2)
+	}
+	if pool, ok := c.partPools[partSize]; ok {
+		return pool
+	}
+	size := int(partSize)
+	pool := &sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, size)
+			return &b
+		},
+	}
+	c.partPools[partSize] = pool
+	return pool
+}
+
+// ConcurrentMultipartWriter buffers incoming writes directly into pooled part
+// slices and uploads full parts concurrently without io.Pipe or per-upload
+// slice pools.
+func (c *s3Client) ConcurrentMultipartWriter(ctx context.Context, name string, partSize int64, concurrency int) (objectio.Writer, error) {
+	if partSize <= 0 {
+		partSize = manager.DefaultUploadPartSize
+	}
+	if concurrency <= 0 {
+		concurrency = manager.DefaultUploadConcurrency
+	}
+	uploadCtx, uploadCancel := context.WithCancel(ctx)
+	return &concurrentMultipartWriter{
+		cli:          c,
+		name:         name,
+		bucket:       aws.String(c.Bucket),
+		key:          aws.String(c.ObjectKey(name)),
+		partSize:     partSize,
+		pool:         c.getOrCreatePartPool(partSize),
+		sem:          make(chan struct{}, concurrency),
+		uploadCtx:    uploadCtx,
+		uploadCancel: uploadCancel,
+		nextPartNum:  1,
+	}, nil
+}
+
+type concurrentMultipartWriter struct {
+	cli          *s3Client
+	name         string
+	bucket       *string
+	key          *string
+	uploadID     *string
+	partSize     int64
+	pool         *sync.Pool
+	sem          chan struct{}
+	uploadCtx    context.Context
+	uploadCancel context.CancelFunc
+
+	curBuf      *[]byte
+	nextPartNum int32
+	closed      bool
+
+	wg      sync.WaitGroup
+	partsMu sync.Mutex
+	parts   []types.CompletedPart
+	hasErr  atomic.Bool
+	errMu   sync.Mutex
+	err     error
+}
+
+func (w *concurrentMultipartWriter) getBuf() *[]byte {
+	bp := w.pool.Get().(*[]byte)
+	*bp = (*bp)[:0]
+	return bp
+}
+
+func (w *concurrentMultipartWriter) putBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	if cap(*bp) == int(w.partSize) {
+		*bp = (*bp)[:0]
+		w.pool.Put(bp)
+	}
+}
+
+func (w *concurrentMultipartWriter) firstErr() error {
+	if !w.hasErr.Load() {
+		return nil
+	}
+	w.errMu.Lock()
+	err := w.err
+	w.errMu.Unlock()
+	return err
+}
+
+func (w *concurrentMultipartWriter) setErr(err error) {
+	if err == nil {
+		return
+	}
+	w.errMu.Lock()
+	if w.err == nil {
+		w.err = err
+		w.hasErr.Store(true)
+		w.uploadCancel()
+	}
+	w.errMu.Unlock()
+}
+
+func (w *concurrentMultipartWriter) initMultipart(ctx context.Context) error {
+	input := &s3.CreateMultipartUploadInput{
+		Bucket: w.bucket,
+		Key:    w.key,
+	}
+	if w.cli.options != nil {
+		if w.cli.options.Acl != "" {
+			input.ACL = types.ObjectCannedACL(w.cli.options.Acl)
+		}
+		if w.cli.options.Sse != "" {
+			input.ServerSideEncryption = types.ServerSideEncryption(w.cli.options.Sse)
+		}
+		if w.cli.options.SseKmsKeyId != "" {
+			input.SSEKMSKeyId = aws.String(w.cli.options.SseKmsKeyId)
+		}
+		if encryptionContext := w.cli.options.GetSseKmsEncryptionContext(); encryptionContext != "" {
+			input.SSEKMSEncryptionContext = aws.String(encryptionContext)
+		}
+		if w.cli.options.StorageClass != "" {
+			input.StorageClass = types.StorageClass(w.cli.options.StorageClass)
+		}
+	}
+	resp, err := w.cli.svc.CreateMultipartUpload(ctx, input)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	w.uploadID = resp.UploadId
+	return nil
+}
+
+func (w *concurrentMultipartWriter) dispatchPart(ctx context.Context) error {
+	if w.curBuf == nil || len(*w.curBuf) == 0 {
+		return nil
+	}
+	if w.uploadID == nil {
+		if err := w.initMultipart(ctx); err != nil {
+			return err
+		}
+	}
+	if int(w.nextPartNum) > storeapi.MaxUploadParts {
+		return errors.Trace(storeapi.ErrExceedMaxUploadParts)
+	}
+	select {
+	case w.sem <- struct{}{}:
+	case <-ctx.Done():
+		return errors.Trace(ctx.Err())
+	case <-w.uploadCtx.Done():
+		if err := w.firstErr(); err != nil {
+			return err
+		}
+		return errors.Trace(w.uploadCtx.Err())
+	}
+	if err := w.firstErr(); err != nil {
+		<-w.sem
+		return err
+	}
+	partNum := w.nextPartNum
+	w.nextPartNum++
+	bp := w.curBuf
+	w.curBuf = nil
+
+	w.wg.Add(1)
+	go func(partNum int32, bp *[]byte) {
+		defer func() {
+			w.putBuf(bp)
+			<-w.sem
+			w.wg.Done()
+		}()
+		if w.firstErr() != nil {
+			return
+		}
+		data := *bp
+		partInput := &s3.UploadPartInput{
+			Body:          bytes.NewReader(data),
+			Bucket:        w.bucket,
+			Key:           w.key,
+			PartNumber:    aws.Int32(partNum),
+			UploadId:      w.uploadID,
+			ContentLength: aws.Int64(int64(len(data))),
+		}
+		var optFns []func(*s3.Options)
+		if w.cli.s3Compatible {
+			optFns = []func(*s3.Options){withContentMD5}
+		}
+		res, err := w.cli.svc.UploadPart(w.uploadCtx, partInput, optFns...)
+		if err != nil {
+			w.setErr(errors.Trace(err))
+			return
+		}
+		w.partsMu.Lock()
+		w.parts = append(w.parts, types.CompletedPart{
+			ETag:       res.ETag,
+			PartNumber: aws.Int32(partNum),
+		})
+		w.partsMu.Unlock()
+	}(partNum, bp)
+	return nil
+}
+
+func (w *concurrentMultipartWriter) Write(ctx context.Context, p []byte) (int, error) {
+	if err := w.firstErr(); err != nil {
+		return 0, err
+	}
+	written := 0
+	for len(p) > 0 {
+		if w.curBuf == nil {
+			w.curBuf = w.getBuf()
+		}
+		avail := int(w.partSize) - len(*w.curBuf)
+		n := min(len(p), avail)
+		*w.curBuf = append(*w.curBuf, p[:n]...)
+		p = p[n:]
+		written += n
+		if len(*w.curBuf) == int(w.partSize) {
+			if err := w.dispatchPart(ctx); err != nil {
+				w.setErr(err)
+				return written, err
+			}
+		}
+	}
+	return written, nil
+}
+
+func (w *concurrentMultipartWriter) Close(ctx context.Context) error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	defer w.uploadCancel()
+
+	// Single-part fast path: object smaller than partSize uploads in 1 PutObject RTT.
+	if w.uploadID == nil {
+		var data []byte
+		if w.curBuf != nil {
+			bp := w.curBuf
+			w.curBuf = nil
+			defer w.putBuf(bp)
+			data = *bp
+		}
+		if err := w.firstErr(); err != nil {
+			return err
+		}
+		return w.cli.PutObject(ctx, w.name, data)
+	}
+
+	if w.curBuf != nil {
+		if len(*w.curBuf) > 0 && w.firstErr() == nil {
+			if err := w.dispatchPart(ctx); err != nil {
+				w.setErr(err)
+			}
+		}
+		if w.curBuf != nil {
+			w.putBuf(w.curBuf)
+			w.curBuf = nil
+		}
+	}
+
+	w.wg.Wait()
+	if err := w.firstErr(); err != nil {
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, _ = w.cli.svc.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+			Bucket:   w.bucket,
+			Key:      w.key,
+			UploadId: w.uploadID,
+		})
+		return err
+	}
+
+	slices.SortFunc(w.parts, func(a, b types.CompletedPart) int {
+		return cmp.Compare(aws.ToInt32(a.PartNumber), aws.ToInt32(b.PartNumber))
+	})
+	completeInput := &s3.CompleteMultipartUploadInput{
+		Bucket:   w.bucket,
+		Key:      w.key,
+		UploadId: w.uploadID,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: w.parts,
+		},
+	}
+	_, err := w.cli.svc.CompleteMultipartUpload(ctx, completeInput)
 	return errors.Trace(err)
 }
