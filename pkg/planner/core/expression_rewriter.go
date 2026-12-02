@@ -2267,8 +2267,9 @@ func (er *expressionRewriter) useCache() bool {
 var maskingStateWriteFuncArgs = map[string]int{ast.SetVar: 2, ast.LastInsertId: 1, ast.GetLock: 1, ast.SetVal: 2}
 
 // enterMaskingStateWrite enters (delta 1) or leaves (delta -1) an expression
-// that keeps its argument in session state. A scalar subquery in the argument
-// is a stored value and masks its own result, as in SET and DO.
+// that keeps its argument in observable state, including session state and shared
+// sequence state. A scalar subquery in the argument is a stored value and masks
+// its own result, as in SET and DO.
 func (er *expressionRewriter) enterMaskingStateWrite(node ast.Node, delta int) {
 	if er.planCtx == nil || er.planCtx.builder == nil {
 		return
@@ -2286,8 +2287,9 @@ func (er *expressionRewriter) enterMaskingStateWrite(node ast.Node, delta int) {
 	er.planCtx.builder.maskScalarSubqueryValue += delta
 }
 
-// checkMaskingStateWrite rejects keeping stored in session state when it reads
-// a column that is masked for the current session.
+// checkMaskingStateWrite rejects keeping stored in observable state, including
+// session state and shared sequence state, when it reads a column that is masked
+// for the current session.
 func (er *expressionRewriter) checkMaskingStateWrite(stored expression.Expression, shape string) {
 	if er.planCtx == nil || er.planCtx.builder == nil {
 		return
