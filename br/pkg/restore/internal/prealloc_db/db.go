@@ -106,7 +106,9 @@ func (db *DB) ExecDDL(ctx context.Context, ddlJob *model.Job) error {
 		return nil
 	}
 
-	if tableInfo != nil {
+	// ALTER DATABASE READ ONLY may omit the database name, so replay it in
+	// the recorded schema even though the job has no table metadata.
+	if tableInfo != nil || ddlJob.Type == model.ActionModifySchemaReadOnly {
 		switchDBSQL := fmt.Sprintf("use %s;", utils.EncloseName(ddlJob.SchemaName))
 		err = db.se.Execute(ctx, switchDBSQL)
 		if err != nil {
