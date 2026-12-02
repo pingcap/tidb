@@ -51,13 +51,9 @@ type KSRuntimeHandle interface {
 	Runtime
 	// Release drops this holder. If it was the last holder, closeIfIdle selects
 	// immediate cleanup (true) or retention for reuse until idle eviction (false).
-	// Immediate cleanup completes before Release returns. Only the first call
-	// to either release method on a handle takes effect.
+	// Immediate cleanup completes before Release returns.
+	// Only the first Release call on a handle takes effect.
 	Release(closeIfIdle bool)
-	// ReleaseAndCloseAsync drops this holder synchronously. If it was the last
-	// holder, it claims the runtime for teardown before returning and closes its
-	// resources asynchronously. New acquisitions wait for teardown to finish.
-	ReleaseAndCloseAsync()
 }
 
 // Server defines the interface for a SQL server.

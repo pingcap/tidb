@@ -670,82 +670,8 @@ func TestEagerRuntimeRelease(t *testing.T) {
 		require.Equal(t, 1, pool.closeCount)
 		require.Equal(t, 1, store.closeCount)
 		handle.Release(false)
-		handle.ReleaseAndCloseAsync()
 		require.Equal(t, 1, pool.closeCount)
 		require.Equal(t, 1, store.closeCount)
-	})
-
-	t.Run("async release retires the last holder before returning", func(t *testing.T) {
-		const ks = "ks-async-release"
-		mgr, entry, store, pool := newRuntimeHandleTestManager(t, ks)
-		factory := unusedRuntimeHandleFactoryGetter(t)
-		first, err := mgr.Acquire(ks, "first", factory)
-		require.NoError(t, err)
-		last, err := mgr.Acquire(ks, "last", factory)
-		require.NoError(t, err)
-		first.ReleaseAndCloseAsync()
-		require.NotContains(t, entry.activeHolders, "first")
-		require.Contains(t, entry.activeHolders, "last")
-		require.Equal(t, runtimeReady, entry.state)
-		require.Zero(t, pool.closeCount, "another holder must prevent teardown")
-
-		closing, finishClose := make(chan struct{}), make(chan struct{})
-		unblock := sync.OnceFunc(func() { close(finishClose) })
-		defer unblock()
-		pool.onClose = func() {
-			close(closing)
-			<-finishClose
-		}
-		released := runRuntimeTestTask(t, "asynchronous release", last.ReleaseAndCloseAsync)
-		awaitRuntimeTestResult(t, released, "release to return before cleanup finishes")
-		mgr.mu.RLock()
-		state, holders := entry.state, len(entry.activeHolders)
-		mgr.mu.RUnlock()
-		require.Equal(t, runtimeDraining, state)
-		require.Zero(t, holders, "the last holder must be removed synchronously")
-		awaitRuntimeTestResult(t, closing, "asynchronous teardown to start")
-		last.Release(true)
-		last.ReleaseAndCloseAsync()
-		require.Equal(t, 1, pool.closeCount)
-		require.Zero(t, store.closeCount)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		observed := &observedRuntimeContext{Context: ctx, waiting: make(chan struct{})}
-		acquireResult := make(chan error, 1)
-		runRuntimeTestTask(t, "acquisition during async teardown", func() {
-			handle, err := mgr.AcquireWithContext(observed, ks, "waiting", factory)
-			if handle != nil {
-				t.Error("acquisition reused a runtime marked for teardown")
-				handle.Release(false)
-			}
-			acquireResult <- err
-		})
-		awaitRuntimeTestResult(t, observed.waiting, "acquisition to wait for teardown")
-		cancel()
-		require.ErrorIs(t, awaitRuntimeTestResult(t, acquireResult, "canceled acquisition"), context.Canceled)
-
-		closeWaits := make(chan struct{}, 2)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeCloseWait",
-			func(string) { closeWaits <- struct{}{} })
-		closed := runRuntimeTestTask(t, "manager shutdown during async teardown", mgr.Close)
-		closedAgain := runRuntimeTestTask(t, "repeated manager shutdown during async teardown", mgr.Close)
-		for range 2 {
-			awaitRuntimeTestResult(t, closeWaits, "manager shutdown to wait for cleanup")
-		}
-		for _, done := range []<-chan struct{}{closed, closedAgain} {
-			select {
-			case <-done:
-				t.Fatal("manager shutdown returned before asynchronous cleanup finished")
-			default:
-			}
-		}
-		unblock()
-		awaitRuntimeTestResult(t, closed, "manager shutdown")
-		awaitRuntimeTestResult(t, closedAgain, "repeated manager shutdown")
-		require.Equal(t, 1, pool.closeCount)
-		require.Equal(t, 1, store.closeCount)
-		require.Empty(t, mgr.GetAllKeyspace())
 	})
 
 	t.Run("eager release leaves a shared runtime available for reuse", func(t *testing.T) {
@@ -990,7 +916,7 @@ func TestRuntimeRetiresBeforeStoreClose(t *testing.T) {
 	if kerneltype.IsClassic() {
 		t.Skip("cross keyspace runtime acquire is supported only in nextgen kernel")
 	}
-	for _, operation := range []string{"eager release", "async release", "idle sweep", "keyspace close"} {
+	for _, operation := range []string{"eager release", "idle sweep", "keyspace close"} {
 		t.Run(operation, func(t *testing.T) {
 			const ks = "ks-retiring"
 			mgr, entry, store, pool := newRuntimeHandleTestManager(t, ks)
@@ -1024,8 +950,6 @@ func TestRuntimeRetiresBeforeStoreClose(t *testing.T) {
 				func(string) { lookupStarted() })
 			closeRuntime := func() { handle.Release(true) }
 			switch operation {
-			case "async release":
-				closeRuntime = handle.ReleaseAndCloseAsync
 			case "idle sweep":
 				handle.Release(false)
 				closeRuntime = func() { mgr.sweepIdleRuntimes(0) }

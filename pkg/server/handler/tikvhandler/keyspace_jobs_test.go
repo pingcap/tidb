@@ -544,18 +544,11 @@ func (r *jobCountTestRuntime) Release(closeIfIdle bool) {
 	}
 }
 
-func (r *jobCountTestRuntime) ReleaseAndCloseAsync() {
-	*r.events = append(*r.events, "release(true)")
-	if r.onRelease != nil {
-		go r.onRelease(true)
-	}
-}
-
 func TestKeyspaceActiveJobsRuntimeCleanup(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	dom.DDL().OwnerManager().CampaignCancel()
 	tk := testkit.NewTestKit(t, store)
-	t.Run("response and admission do not wait for teardown", func(t *testing.T) {
+	t.Run("response and admission wait for teardown", func(t *testing.T) {
 		var events []string
 		releaseStarted := make(chan bool, 1)
 		releaseDone := make(chan struct{})
@@ -600,22 +593,34 @@ func TestKeyspaceActiveJobsRuntimeCleanup(t *testing.T) {
 		}
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("polling response waited for runtime teardown")
+			t.Fatal("polling responded before runtime teardown finished")
+		case <-time.After(100 * time.Millisecond):
 		}
-		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-		require.Equal(t, []string{"put", "release(true)"}, events)
 
 		var acquired bool
 		next := &KeyspaceActiveJobsHandler{acquireRuntime: func(context.Context, string, string) (sqlsvrapi.KSRuntimeHandle, error) {
 			acquired = true
 			return nil, errors.New("keyspace unavailable")
 		}}
-		response = httptest.NewRecorder()
-		next.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
+		nextResponse := httptest.NewRecorder()
+		next.ServeHTTP(nextResponse, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
 			strings.NewReader(`{"keyspaces":["another_ks"]}`)))
+		require.Equal(t, http.StatusTooManyRequests, nextResponse.Code, nextResponse.Body.String())
+		require.False(t, acquired, "admission must remain held until teardown finishes")
+
+		unblock()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("polling did not finish after runtime teardown")
+		}
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-		require.True(t, acquired, "the next poll must be admitted without waiting for teardown")
+		require.Equal(t, []string{"put", "release(true)"}, events)
+		nextResponse = httptest.NewRecorder()
+		next.ServeHTTP(nextResponse, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
+			strings.NewReader(`{"keyspaces":["another_ks"]}`)))
+		require.Equal(t, http.StatusOK, nextResponse.Code, nextResponse.Body.String())
+		require.True(t, acquired, "the next poll must be admitted after teardown finishes")
 	})
 	t.Run("missing keyspace", func(t *testing.T) {
 		if !kv.IsSystemKS(store) {

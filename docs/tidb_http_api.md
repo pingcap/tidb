@@ -1432,13 +1432,13 @@ atomic snapshot.
 PD keyspace lookups, SQL queries, waits for another caller to open or close a
 runtime, and storage-open retry delays honor request cancellation. They share
 one two-minute timeout across the batch, subject to any earlier request deadline.
-Individual runtime and session initialization operations can take longer.
+Individual runtime and session initialization operations and teardown can take longer.
 The handler returns the borrowed session to the pool on success and discards it
 if a query fails, including during result-set cleanup. It then releases its
-runtime holder immediately. If that was the last holder, the runtime is marked
-for closure immediately and its resources are cleaned up asynchronously,
-without waiting for idle eviction. The response and admission of other polls
-do not wait for that cleanup. A runtime still held by DXF remains available to
-that task and follows its holder's release policy. Cold checks and DXF startup
-for the same keyspace still wait for any in-progress teardown before reopening
-the store; different keyspace names can proceed independently.
+runtime holder and closes the runtime immediately if that was the last holder,
+without waiting for idle eviction. Teardown is part of the request's work: the
+response and admission of other polls wait until cleanup finishes, even if the
+request is cancelled or its deadline expires. A runtime still held by DXF remains
+available to that task and follows its holder's release policy. Cold checks and
+DXF startup for the same keyspace still serialize store opening and teardown;
+different keyspace names can proceed independently.

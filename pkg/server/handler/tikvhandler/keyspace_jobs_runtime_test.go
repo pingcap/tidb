@@ -90,13 +90,8 @@ func TestKeyspaceActiveJobsDXFRuntime(t *testing.T) {
 		},
 	)
 	// testkit owns the stores shared by the source domains and cross-keyspace runtimes.
-	storeCloseStarted := make(chan struct{}, 1)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/crossks/skipCloseStore", func(closeStore *bool) {
 		*closeStore = false
-		select {
-		case storeCloseStarted <- struct{}{}:
-		default:
-		}
 	})
 	targetStore, _ := testkit.CreateMockStoreAndDomainForKS(t, targetKS)
 	stores[targetKS] = targetStore
@@ -201,14 +196,7 @@ func TestKeyspaceActiveJobsDXFRuntime(t *testing.T) {
 		w := post(newHandler(), targetKS)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.JSONEq(t, `{"keyspaces":[{"keyspace":"dxf-new","ddl_jobs":0,"import_jobs":0}]}`, w.Body.String())
-		select {
-		case <-storeCloseStarted:
-		case <-time.After(10 * time.Second):
-			t.Fatal("polling retained the idle runtime instead of starting teardown")
-		}
-		// Join the already-started cleanup before checking final state. Runtime
-		// visibility alone does not imply storage cleanup has finished.
-		sysDom.GetCrossKSMgr().Close()
-		require.NotContains(t, sysDom.GetCrossKSMgr().GetAllKeyspace(), targetKS)
+		require.NotContains(t, sysDom.GetCrossKSMgr().GetAllKeyspace(), targetKS,
+			"polling must close the idle runtime")
 	})
 }

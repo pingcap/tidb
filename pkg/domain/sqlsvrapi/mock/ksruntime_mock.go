@@ -73,18 +73,6 @@ func (mr *MockKSRuntimeHandleMockRecorder) Release(arg0 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Release", reflect.TypeOf((*MockKSRuntimeHandle)(nil).Release), arg0)
 }
 
-// ReleaseAndCloseAsync mocks base method.
-func (m *MockKSRuntimeHandle) ReleaseAndCloseAsync() {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "ReleaseAndCloseAsync")
-}
-
-// ReleaseAndCloseAsync indicates an expected call of ReleaseAndCloseAsync.
-func (mr *MockKSRuntimeHandleMockRecorder) ReleaseAndCloseAsync() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseAndCloseAsync", reflect.TypeOf((*MockKSRuntimeHandle)(nil).ReleaseAndCloseAsync))
-}
-
 // Store mocks base method.
 func (m *MockKSRuntimeHandle) Store() kv.Storage {
 	m.ctrl.T.Helper()

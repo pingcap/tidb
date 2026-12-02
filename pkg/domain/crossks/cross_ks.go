@@ -598,7 +598,7 @@ func (m *Manager) releaseEntry(h *runtimeHandle, closeIfIdle bool) (*runtimeEntr
 	return entry, holderCount, shouldClose
 }
 
-func (m *Manager) release(h *runtimeHandle, closeIfIdle, asyncClose bool) {
+func (m *Manager) release(h *runtimeHandle, closeIfIdle bool) {
 	entry, holderCount, shouldClose := m.releaseEntry(h, closeIfIdle)
 	if entry == nil {
 		return
@@ -608,13 +608,7 @@ func (m *Manager) release(h *runtimeHandle, closeIfIdle, asyncClose bool) {
 		zap.String("holderID", h.holderID),
 		zap.Int("activeHolderCount", holderCount))
 	if shouldClose {
-		if asyncClose {
-			// releaseEntry has already claimed teardown. Its placeholder keeps
-			// new acquisitions and manager shutdown waiting until cleanup ends.
-			go m.closeEntry(h.targetKS, entry)
-		} else {
-			m.closeEntry(h.targetKS, entry)
-		}
+		m.closeEntry(h.targetKS, entry)
 	}
 }
 
@@ -763,13 +757,7 @@ func (h *runtimeHandle) AlterTableMode(ctx context.Context, target model.AlterTa
 
 func (h *runtimeHandle) Release(closeIfIdle bool) {
 	h.releaseOnce.Do(func() {
-		h.manager.release(h, closeIfIdle, false)
-	})
-}
-
-func (h *runtimeHandle) ReleaseAndCloseAsync() {
-	h.releaseOnce.Do(func() {
-		h.manager.release(h, true, true)
+		h.manager.release(h, closeIfIdle)
 	})
 }
 

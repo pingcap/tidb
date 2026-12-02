@@ -114,7 +114,7 @@ func (h *KeyspaceActiveJobsHandler) ServeHTTP(w http.ResponseWriter, req *http.R
 		return
 	}
 	// Keep admission until workers actually exit: a started store open or runtime
-	// initialization can outlive request cancellation.
+	// initialization or teardown can outlive request cancellation.
 	admissionHeld := true
 	defer func() {
 		if admissionHeld {
@@ -173,9 +173,9 @@ func (h *KeyspaceActiveJobsHandler) countKeyspace(ctx context.Context, targetKS 
 	if err != nil {
 		return keyspaceJobCounts{}, err
 	}
-	// Retire an idle runtime immediately, but let teardown finish independently
-	// of the response and admission of other active-job requests.
-	defer runtime.ReleaseAndCloseAsync()
+	// Complete last-holder teardown before the worker exits so the response and
+	// admission both include cleanup.
+	defer runtime.Release(true)
 	if err := ctx.Err(); err != nil {
 		return keyspaceJobCounts{}, err
 	}
