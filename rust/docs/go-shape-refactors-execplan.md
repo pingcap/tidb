@@ -946,6 +946,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `tidb_enable_analyze_snapshot` (it sampled at a later fresh ts);
   `injectAnalyzeSnapshot`, `injectBaseCount`, `injectBaseModifyCount`;
   `TestAutoAnalyzeAwareGlobalVariableChange`.
+- [x] R5-68 (2026-12-02) `ConsumeRandomPanic` in projection (five sites; no Go
+  test enables `pkg/executor`'s) and the copr iterator's `checkRespOOM`;
+  `TestRandomPanicConsume`. Found: a coprocessor worker's panic reached the
+  statement as "coprocessor worker panicked: <value>"; Go's
+  `util.GetRecoverError` reports the value itself.
 - [x] R5-67 (2026-12-02) DDL `mockErrEntrySizeTooLarge`
   (`TestDDLJobErrEntrySizeTooLarge`, `TestDDLJobErrorCount`). Found: a job
   update too large to save was returned as a step error (the job retried);

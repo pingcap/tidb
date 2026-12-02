@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/test/aggregate/aggregate_test.go` (`TestAggInDisk`, `TestParallelStreamAggGroupConcat`, `TestIssue20658`, `TestParallelHashAgg`, `TestIssue50849`, `TestStreamAggPendingMemDeltaBatching`), on the mock store through the session, as Go's testkit
+//! Go `pkg/executor/test/aggregate/aggregate_test.go` (`TestAggInDisk`, `TestParallelStreamAggGroupConcat`, `TestIssue20658`, `TestParallelHashAgg`, `TestIssue50849`, `TestStreamAggPendingMemDeltaBatching`, `TestRandomPanicConsume`), on the mock store through the session, as Go's testkit
 //! runs them.
 
 use crate::support::testkit::*;
@@ -397,5 +397,94 @@ fn test_stream_agg_pending_mem_delta_batching() {
             row[1].len(),
             ROWS_PER_GROUP * LARGE_ROW_BYTES + (ROWS_PER_GROUP - 1)
         );
+    }
+}
+
+/// Go `TestRandomPanicConsume`: a panic at any operator's memory consume
+/// (`ConsumeRandomPanic` in aggregation, joins, projection and the
+/// coprocessor iterator) surfaces as the statement's error instead of
+/// hanging or crashing. Go repeats a statement until it fails; the cap only
+/// turns a never-reached site into a failure instead of a spin.
+#[test]
+fn test_random_panic_consume() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_max_chunk_size=32");
+    tk.must_exec("set @@tidb_init_chunk_size=1");
+    tk.must_exec("drop table if exists t;");
+    tk.must_exec("create table t(pk bigint primary key auto_random,a int, index idx(a));");
+    tk.must_exec("SPLIT TABLE t BETWEEN (-9223372036854775808) AND (9223372036854775807) REGIONS 50;");
+    for i in 0..=1000 {
+        tk.must_exec(&format!("insert into t(a) values({i}),({i}),({i})"));
+    }
+    tk.must_exec("drop table if exists s;");
+    tk.must_exec("create table s(pk bigint primary key auto_random,a int, b int, index idx(a));");
+    tk.must_exec("SPLIT TABLE s BETWEEN (-9223372036854775808) AND (9223372036854775807) REGIONS 50;");
+    for i in 0..=1000 {
+        tk.must_exec(&format!("insert into s(a,b) values({i},{i}),({i},{i}),({i},{i})"));
+    }
+
+    let panic = r#"panic("ERROR 1105 (HY000): Out Of Memory Quota![conn=1]")"#;
+    let _agg = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic", &format!("5%{panic}"));
+    let _copr = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/ConsumeRandomPanic", &format!("3%{panic}"));
+    let _join = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic", &format!("3%{panic}"));
+
+    let sqls = [
+        // Without index
+        "select /*+ HASH_AGG() */ /*+ USE_INDEX(t) */ count(a) from t group by a",
+        "select /*+ HASH_AGG() */ /*+ USE_INDEX(t) */ count(distinct a) from t",
+        "select /*+ STREAM_AGG() */ /*+ USE_INDEX(t) */ count(a) from t group by a",
+        "select /*+ USE_INDEX(t) */ a * a, a / a, a + a , a - a from t",
+        "select /*+ HASH_JOIN(t1) */ /*+ USE_INDEX(t1) */ /*+ USE_INDEX(t2) */* from t t1 join t t2 on t1.a=t2.a",
+        "select /*+ MERGE_JOIN(t1) */ /*+ USE_INDEX(t1) */ /*+ USE_INDEX(t2) */* from t t1 join t t2 on t1.a=t2.a",
+        "select /*+ USE_INDEX(t) */ * from t",
+        // With index
+        "select /*+ HASH_AGG() */ /*+ USE_INDEX(t,idx) */ count(a) from t group by a",
+        "select /*+ HASH_AGG() */ /*+ USE_INDEX(t,idx) */ count(distinct a) from t",
+        "select /*+ STREAM_AGG() */ /*+ USE_INDEX(t,idx) */ count(a) from t group by a",
+        "select /*+ USE_INDEX(t,idx) */ a * a, a / a, a + a , a - a from t",
+        "select /*+ HASH_JOIN(t1) */ /*+ USE_INDEX(t1,idx) */ /*+ USE_INDEX(t2,idx) */ * from t t1 join t t2 on t1.a=t2.a",
+        "select /*+ MERGE_JOIN(t1) */ /*+ USE_INDEX(t1,idx) */ /*+ USE_INDEX(t2,idx) */ * from t t1 join t t2 on t1.a=t2.a",
+        "select /*+ INL_JOIN(t2) */ * from t t1 join t t2 on t1.a=t2.a;",
+        "select /*+ INL_HASH_JOIN(t2) */ * from t t1 join t t2 on t1.a=t2.a;",
+        "select /*+ USE_INDEX(t, idx) */ * from t",
+        // With IndexLookUp
+        "select /*+ MERGE_JOIN(t1) */ /*+ USE_INDEX(t1,idx) */ /*+ USE_INDEX(t2,idx) */ * from s t1 join s t2 on t1.a=t2.a",
+        "select /*+ INL_JOIN(t2) */ * from s t1 join s t2 on t1.a=t2.a;",
+        "select /*+ INL_HASH_JOIN(t2) */ * from s t1 join s t2 on t1.a=t2.a;",
+        "select /*+ USE_INDEX(s, idx) */ * from s",
+    ];
+
+    // Test 10 times panic for each Executor.
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut random = |bound: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % bound
+    };
+    for sql in sqls {
+        for _ in 1..=10 {
+            let concurrency = random(4) + 1; // test 1~5 concurrency randomly
+            tk.must_exec(&format!("set @@tidb_executor_concurrency={concurrency}"));
+            tk.must_exec(&format!("set @@tidb_merge_join_concurrency={concurrency}"));
+            tk.must_exec(&format!("set @@tidb_streamagg_concurrency={concurrency}"));
+            let dist_concurrency = random(15) + 1;
+            tk.must_exec(&format!("set @@tidb_distsql_scan_concurrency={dist_concurrency}"));
+            let mut error = None;
+            for _ in 0..1000 {
+                if let Err(err) = tk.exec(sql) {
+                    error = Some(err);
+                    break;
+                }
+            }
+            let error = error.unwrap_or_else(|| panic!("{sql}: no consume panicked in 1000 runs"));
+            let message = error.message.clone();
+            assert!(
+                message == "failpoint panic: ERROR 1105 (HY000): Out Of Memory Quota![conn=1]"
+                    || message == "context canceled",
+                "{sql}: {message}"
+            );
+        }
     }
 }

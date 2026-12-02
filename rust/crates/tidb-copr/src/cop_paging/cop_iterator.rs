@@ -868,9 +868,8 @@ fn recover(
             .map(String::as_str)
             .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap_or("non-string panic payload");
-        Err(QueryResponseError::Source(format!(
-            "coprocessor worker panicked: {message}"
-        )))
+        // Go `util.GetRecoverError(r)`: `errors.Errorf("%v", r)`.
+        Err(QueryResponseError::Source(message.to_owned()))
     })
 }
 

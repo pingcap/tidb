@@ -461,6 +461,7 @@ impl CopPagingState {
     /// while it waits for the consumer.
     fn check_resp_oom(&mut self, consumed: i64) {
         if let Some(tracker) = &self.mem_tracker {
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ConsumeRandomPanic");
             let _ = tracker.consume(consumed);
         }
         self.charged.push_back(consumed);

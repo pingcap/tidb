@@ -329,6 +329,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
         let mut chk = chk?;
         let m_size = chk.memory_usage();
         req.swap_columns(&mut chk);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/ConsumeRandomPanic");
         let consumed = self.consume(chk.memory_usage() - m_size);
         let _ = fetcher_output_ch.send(OutputSlot { output, chk });
         consumed
@@ -351,6 +352,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
             worker_chs.push((input_ch.1, output_ch.1));
 
             let input_chk = tidb_executor_internal_exec::new_first_chunk(self.child().as_ref());
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/ConsumeRandomPanic");
             self.consume(input_chk.memory_usage())?;
             fetcher_input_ch
                 .0
@@ -479,6 +481,7 @@ impl ProjectionInputFetcher {
                 .set_required_rows(isize::try_from(required_rows).unwrap_or(isize::MAX), self.max_chunk_size);
             let m_size = input.chk.memory_usage();
             let err = child.next(&mut input.chk);
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/ConsumeRandomPanic");
             let err = err.and(consume(self.mem_tracker.as_ref(), input.chk.memory_usage() - m_size));
             if err.is_err() || input.chk.num_rows() == 0 {
                 let _ = slot.output.done.0.send(err.map(|()| slot.chk));
@@ -533,6 +536,7 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
             let err = {
                 let m_size = chk.memory_usage() + input.chk.memory_usage();
                 let err = suite.run(&self.ctx, &mut input.chk, &mut chk);
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/ConsumeRandomPanic");
                 let consumed = consume(self.mem_tracker.as_ref(), chk.memory_usage() + input.chk.memory_usage() - m_size);
                 (err, consumed)
             };
@@ -654,6 +658,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
             .as_mut()
             .expect("the serial projection owns its child")
             .next(&mut self.child_chunk);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/ConsumeRandomPanic");
         self.consume(self.child_chunk.memory_usage() - m_size)?;
         fetched?;
         let child_rows = self.child_chunk.num_rows();
