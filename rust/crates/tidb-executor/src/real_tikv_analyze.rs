@@ -159,6 +159,7 @@ fn build_analyze<'a>(
     approximate_counts: &dyn ApproximateTableCountProvider,
     resource_group: &str,
     stats_pool: &dyn StatsSessionPool,
+    snapshot: u64,
     notes: &mut Vec<(bool, u16, String)>,
 ) -> Result<Vec<AnalyzeTask<'a>>, ClusterAnalyzeError> {
     let mut tasks = Vec::with_capacity(plan.col_tasks.len() + plan.idx_tasks.len());
@@ -171,11 +172,12 @@ fn build_analyze<'a>(
             approximate_counts,
             resource_group,
             stats_pool,
+            snapshot,
             notes,
         )?);
     }
     for task in &plan.idx_tasks {
-        tasks.push(build_analyze_index_pushdown(plan, task, vars));
+        tasks.push(build_analyze_index_pushdown(plan, task, vars, snapshot));
     }
     Ok(tasks)
 }
@@ -203,11 +205,20 @@ fn build_analyze_sampling_pushdown<'a>(
     approximate_counts: &dyn ApproximateTableCountProvider,
     resource_group: &str,
     stats_pool: &dyn StatsSessionPool,
+    snapshot: u64,
     notes: &mut Vec<(bool, u16, String)>,
 ) -> Result<AnalyzeTask<'a>, ClusterAnalyzeError> {
     let info = &task.analyze_info;
     let opts = info.v2_options.as_ref().map_or(&plan.opts, |options| &options.filled_opts);
+    let mut snapshot = snapshot;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectAnalyzeSnapshot", |val| {
+        snapshot = val.int() as u64;
+    });
     let (count, modify_count, no_meta) = stats_meta_count_and_modify_count(stats_pool, info.table_id.get_statistics_id())?;
+    let realtime_count = (!no_meta).then_some(count);
+    let (mut count, mut modify_count) = (count, modify_count);
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectBaseCount", |val| count = val.int());
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount", |val| modify_count = val.int());
     let mut options = analyze_options_of(opts);
     if options.num_samples == 0 && options.sample_rate.is_none() {
         // Go `getAdjustedSampleRate`.
@@ -263,12 +274,18 @@ fn build_analyze_sampling_pushdown<'a>(
         selected_columns,
         base_count: count,
         base_modify_count: modify_count,
-        realtime_count: (!no_meta).then_some(count),
+        realtime_count,
+        snapshot,
     })
 }
 
 /// Go `buildAnalyzeIndexPushdown`.
-fn build_analyze_index_pushdown<'a>(plan: &'a Analyze, task: &'a AnalyzeIndexTask, vars: &AnalyzeStatement) -> AnalyzeTask<'a> {
+fn build_analyze_index_pushdown<'a>(
+    plan: &'a Analyze,
+    task: &'a AnalyzeIndexTask,
+    vars: &AnalyzeStatement,
+    snapshot: u64,
+) -> AnalyzeTask<'a> {
     let info = &task.analyze_info;
     let auto_analyze = if vars.auto_analyze { "auto " } else { "" };
     let mut statement = vars.clone();
@@ -289,6 +306,7 @@ fn build_analyze_index_pushdown<'a>(plan: &'a Analyze, task: &'a AnalyzeIndexTas
         base_count: 0,
         base_modify_count: 0,
         realtime_count: None,
+        snapshot,
     }
 }
 
@@ -518,6 +536,10 @@ struct AnalyzeTask<'a> {
     base_modify_count: i64,
     /// The `mysql.stats_meta` count, `None` without a row.
     realtime_count: Option<i64>,
+    /// Go `snapshot`: the statement's read timestamp at the build
+    /// (`getSnapshotTS`), which the task reads at under
+    /// `tidb_enable_analyze_snapshot`.
+    snapshot: u64,
 }
 
 /// Go `statistics.AnalyzeResults`, from a worker to the savers.
@@ -673,6 +695,13 @@ pub fn analyze_exec_next<S: StoreClient>(
     stats_pool: &dyn StatsSessionPool,
 ) -> Result<AnalyzeExecReport, ClusterAnalyzeError> {
     let mut report = AnalyzeExecReport::default();
+    // Go `buildAnalyzeSamplingPushdown`'s `getSnapshotTS`: the statement's
+    // read timestamp, taken as the executor is built.
+    let snapshot = opener
+        .store()
+        .get_timestamp_async()
+        .wait()
+        .map_err(ClusterAnalyzeError::Other)?;
     let tasks = build_analyze(
         plan,
         vars,
@@ -680,6 +709,7 @@ pub fn analyze_exec_next<S: StoreClient>(
         approximate_counts,
         resource_group,
         stats_pool,
+        snapshot,
         &mut report.build_diagnostics,
     )?;
     // Filter the locked tables.
@@ -1070,7 +1100,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             .opener
             .begin()
             .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
-        let sample_ts = sample_transaction.start_ts();
+        // Go `buildResp`: the build's snapshot under
+        // `tidb_enable_analyze_snapshot`, else the latest data.
+        let sample_ts = if statement.analyze_snapshot { task.snapshot } else { sample_transaction.start_ts() };
         let report = {
             let table = col.tbl_info.read();
             crate::cluster_analyze::sampling::analyze_table(
@@ -1113,7 +1145,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             .opener
             .begin_read_only()
             .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
-        let start_ts = transaction.start_ts();
+        let start_ts = if statement.analyze_snapshot { task.snapshot } else { transaction.start_ts() };
         let index = idx.index_info.read().clone();
         let report = analyze_independent_index_with_progress(
             self.opener,

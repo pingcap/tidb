@@ -795,3 +795,63 @@ fn special_index_ndv_has_its_own_analyze_job() {
         ]
     );
 }
+
+/// Go `TestAutoAnalyzeAwareGlobalVariableChange`: auto analyze follows
+/// `@@global.tidb_enable_analyze_snapshot`, reading at the snapshot it was
+/// built at (`injectAnalyzeSnapshot`) and keeping the count / modify count
+/// changes made while it ran (`injectBaseCount`, `injectBaseModifyCount`).
+#[test]
+fn test_auto_analyze_aware_global_variable_change() {
+    let (stack, _users, mut tk) = stack_and_session(2993);
+    assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_enable_analyze_snapshot")), [["0"]]);
+    // We want to test that HandleAutoAnalyze is aware of setting @@global.tidb_enable_analyze_snapshot to 1 and reads data from snapshot.
+    rows(&mut tk, "set @@global.tidb_enable_analyze_snapshot = 1");
+    rows(&mut tk, "set @@global.tidb_analyze_version = 2");
+    rows(&mut tk, "create table t(a int)");
+    trigger_predicate_columns_collection(&stack, &mut tk, "t", &["a"]);
+    drain_stats_ddl_events(&stack.factory, &mut tk);
+    let tid = table_id_of(&mut tk, "t");
+    rows(&mut tk, "insert into t values(1),(2),(3)");
+    rows(&mut tk, "flush stats_delta *.*");
+    tk.update_stats_cache().expect("statsHandle.Update");
+    rows(&mut tk, "analyze table t");
+    let meta = format!("select count, modify_count from mysql.stats_meta where table_id = {tid}");
+    assert_eq!(displayed(rows(&mut tk, &meta)), [["3", "0"]]);
+
+    let original_min_cnt = tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let original_ratio = displayed(rows(&mut tk, "select @@global.tidb_auto_analyze_ratio"))[0][0].clone();
+    rows(&mut tk, "set global tidb_auto_analyze_ratio = 0.001");
+
+    rows(&mut tk, "begin");
+    let start_ts = displayed(rows(&mut tk, "select @@tidb_current_ts"))[0][0].clone();
+    rows(&mut tk, "commit");
+    rows(&mut tk, "insert into t values(4),(5),(6)");
+    rows(&mut tk, "flush stats_delta *.*");
+    tk.update_stats_cache().expect("statsHandle.Update");
+
+    // Simulate that the analyze would start before and finish after the second insert.
+    {
+        let _snapshot = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/injectAnalyzeSnapshot",
+            &format!("return({start_ts})"),
+        );
+        let _count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(3)");
+        let _modify =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount", "return(0)");
+        let refresher = stack.factory.auto_analyze_refresher(Duration::ZERO);
+        stack.factory.handle_auto_analyze_tick(true, Duration::ZERO);
+        refresher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wait_auto_analyze_finished_for_test();
+        // Check the count / modify_count changes during the analyze are not lost.
+        assert_eq!(displayed(rows(&mut tk, &meta)), [["6", "3"]]);
+        // Check the histogram is correct for the snapshot analyze.
+        assert_eq!(
+            displayed(rows(&mut tk, &format!("select distinct_count from mysql.stats_histograms where table_id = {tid}"))),
+            [["3"]]
+        );
+    }
+    tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
+    rows(&mut tk, &format!("set global tidb_auto_analyze_ratio = {original_ratio}"));
+}
