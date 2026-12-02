@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
-	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/dxfmetric"
 	"github.com/pingcap/tidb/pkg/dxf/framework/dxfutil"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
@@ -49,10 +48,6 @@ var (
 	defaultHistorySubtaskTableGcInterval = 24 * time.Hour
 	// DefaultCleanUpInterval is the interval of task cleanup.
 	DefaultCleanUpInterval = 10 * time.Minute
-	// DefaultExpiredFileCleanInterval is the interval of owner-side expired-file cleanup.
-	DefaultExpiredFileCleanInterval = 3 * time.Hour
-	// DefaultKeepTaskInterval is the interval of running task keepers.
-	DefaultKeepTaskInterval = time.Minute
 	// metric scraping mostly happens at 15s intervals, it's meaningless to update
 	// internal collected date more frequently, so we align with that.
 	defaultCollectMetricsInterval = 15 * time.Second
@@ -229,10 +224,7 @@ func (sm *Manager) Start() {
 	sm.wg.Run(sm.scheduleTaskLoop)
 	sm.wg.Run(sm.gcSubtaskHistoryTableLoop)
 	sm.wg.Run(sm.cleanTaskLoop)
-	sm.wg.Run(sm.keepTaskLoop)
-	if kerneltype.IsNextGen() {
-		sm.wg.Run(sm.expiredFileCleanLoop)
-	}
+	sm.startOwnerWorkers()
 	sm.wg.Run(sm.collectLoop)
 	sm.wg.Run(func() {
 		sm.nodeMgr.maintainLiveNodesLoop(sm.ctx, sm.taskMgr)
@@ -244,6 +236,20 @@ func (sm *Manager) Start() {
 		sm.balancer.balanceLoop(sm.ctx, sm)
 	})
 	sm.initialized = true
+}
+
+func (sm *Manager) startOwnerWorkers() {
+	for name, factory := range getOwnerWorkerFactories() {
+		worker := factory(OwnerWorkerParam{Store: sm.store, TaskManager: sm.taskMgr})
+		if worker == nil {
+			continue
+		}
+		sm.wg.Run(func() {
+			sm.logger.Info("owner worker started", zap.String("worker", name))
+			defer sm.logger.Info("owner worker stopped", zap.String("worker", name))
+			worker.Run(sm.ctx)
+		})
+	}
 }
 
 // Cancel cancels the scheduler manager.
@@ -482,106 +488,6 @@ func (sm *Manager) cleanTaskLoop() {
 		case <-ticker.C:
 			sm.drainCleanTaskBatches()
 			sm.orphanCleaner.Trigger(sm.ctx)
-		}
-	}
-}
-
-func (sm *Manager) keepTaskLoop() {
-	sm.logger.Info("task keeper loop start")
-	defer sm.logger.Info("task keeper loop exits")
-	ticker := time.NewTicker(DefaultKeepTaskInterval)
-	defer ticker.Stop()
-	for {
-		sm.runTaskKeepers()
-		select {
-		case <-sm.ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-func (sm *Manager) runTaskKeepers() {
-	keepers := getTaskKeepers()
-	if len(keepers) == 0 {
-		return
-	}
-	tasks, err := sm.taskMgr.GetAllTasks(sm.ctx)
-	if err != nil {
-		sm.logger.Warn("get tasks for task keepers failed", zap.Error(err))
-		return
-	}
-	for _, basicTask := range tasks {
-		keeper, ok := keepers[basicTask.Type]
-		if !ok || basicTask.IsDone() || !keeper.NeedKeep(basicTask) {
-			continue
-		}
-		if err := sm.keepTask(keeper, basicTask.ID); err != nil {
-			if sm.ctx.Err() != nil {
-				return
-			}
-			sm.logger.Warn("keep task failed",
-				zap.Int64("task-id", basicTask.ID),
-				zap.String("task-key", basicTask.Key),
-				zap.Error(err))
-		}
-	}
-}
-
-func (sm *Manager) keepTask(keeper TaskKeeper, taskID int64) error {
-	task, err := sm.taskMgr.GetTaskByID(sm.ctx, taskID)
-	if err != nil {
-		if errors.ErrorEqual(err, storage.ErrTaskNotFound) {
-			return nil
-		}
-		return err
-	}
-	ctx, cancel := context.WithTimeout(sm.ctx, DefaultKeepTaskInterval)
-	defer cancel()
-	return keeper.KeepTask(ctx, task, func() (sqlsvrapi.Runtime, func(), error) {
-		return dxfutil.AcquireTaskRuntime(sm.taskMgr, task.Keyspace, dxfutil.GenHolderID("keeper", task.ID))
-	})
-}
-
-func (sm *Manager) expiredFileCleanLoop() {
-	sm.logger.Info("expired file cleanup loop start")
-	defer sm.logger.Info("expired file cleanup loop exits")
-	sm.runExpiredFileClean()
-	ticker := time.NewTicker(DefaultExpiredFileCleanInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-sm.ctx.Done():
-			return
-		case <-ticker.C:
-			sm.runExpiredFileClean()
-		}
-	}
-}
-
-func (sm *Manager) runExpiredFileClean() {
-	// NextGen deployments use one cluster-wide cloud storage URI for global sort,
-	// so the current global setting covers the conflict files from every task.
-	cloudStorageURI := handle.GetCloudStorageURI(sm.ctx, sm.store)
-	if cloudStorageURI == "" {
-		return
-	}
-
-	factories := getCleanerFactories()
-	for _, factory := range factories {
-		cleaner, ok := factory.ctor().(ExpiredFileCleaner)
-		if !ok {
-			continue
-		}
-		if err := cleaner.CleanExpiredFiles(sm.ctx, sm.taskMgr, cloudStorageURI); err != nil {
-			if sm.ctx.Err() != nil {
-				return
-			}
-			// Expired-file cleanup is owner-wide rather than task-specific.
-			dxfmetric.ScheduleEventCounter.WithLabelValues("-", dxfmetric.EventExpiredFileCleanupFailed).Inc()
-			sm.logger.Warn("expired file cleanup failed",
-				zap.Stringer("task-type", factory.taskType),
-				zap.Error(errors.Trace(err)))
 		}
 	}
 }

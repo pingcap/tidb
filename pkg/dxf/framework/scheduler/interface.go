@@ -16,7 +16,6 @@ package scheduler
 
 import (
 	"context"
-	"maps"
 
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
@@ -277,20 +276,7 @@ type BatchCleaner interface {
 	BatchClean(ctx context.Context, tasks []*proto.Task) error
 }
 
-// ExpiredFileCleaner optionally adds owner-side expired-file cleanup to
-// a Cleaner implementation. Implementations must honor ctx promptly;
-// Manager.Stop waits for an active callback to return after ownership is lost.
-type ExpiredFileCleaner interface {
-	Cleaner
-	CleanExpiredFiles(ctx context.Context, taskInfoGetter storage.TaskCleanupInfoGetter, cloudStorageURI string) error
-}
-
 type cleanerFactoryFn func() Cleaner
-
-type registeredCleanerFactory struct {
-	taskType proto.TaskType
-	ctor     cleanerFactoryFn
-}
 
 var cleanerFactoryMap = struct {
 	syncutil.RWMutex
@@ -313,61 +299,9 @@ func getCleanerFactory(taskType proto.TaskType) cleanerFactoryFn {
 	return cleanerFactoryMap.m[taskType]
 }
 
-// getCleanerFactories returns a snapshot of registered cleaner factories.
-func getCleanerFactories() []registeredCleanerFactory {
-	cleanerFactoryMap.RLock()
-	defer cleanerFactoryMap.RUnlock()
-
-	factories := make([]registeredCleanerFactory, 0, len(cleanerFactoryMap.m))
-	for taskType, ctor := range cleanerFactoryMap.m {
-		factories = append(factories, registeredCleanerFactory{
-			taskType: taskType,
-			ctor:     ctor,
-		})
-	}
-	return factories
-}
-
 // ClearCleanerFactory is only used in test.
 func ClearCleanerFactory() {
 	cleanerFactoryMap.Lock()
 	defer cleanerFactoryMap.Unlock()
 	cleanerFactoryMap.m = make(map[proto.TaskType]cleanerFactoryFn)
-}
-
-// TaskKeeper does owner-side periodic work for the unfinished tasks of a task
-// type. Implementations must be idempotent and return promptly when ctx is done.
-type TaskKeeper interface {
-	// NeedKeep check if the task needs to be kept.
-	NeedKeep(task *proto.TaskBase) bool
-	// KeepTask keeps one task.
-	KeepTask(ctx context.Context, task *proto.Task, acquireRuntime func() (sqlsvrapi.Runtime, func(), error)) error
-}
-
-var taskKeeperMap = struct {
-	syncutil.RWMutex
-	m map[proto.TaskType]TaskKeeper
-}{
-	m: make(map[proto.TaskType]TaskKeeper),
-}
-
-// RegisterTaskKeeper registers the keeper of a task type.
-func RegisterTaskKeeper(taskType proto.TaskType, keeper TaskKeeper) {
-	taskKeeperMap.Lock()
-	defer taskKeeperMap.Unlock()
-	taskKeeperMap.m[taskType] = keeper
-}
-
-// getTaskKeepers returns a snapshot of registered task keepers.
-func getTaskKeepers() map[proto.TaskType]TaskKeeper {
-	taskKeeperMap.RLock()
-	defer taskKeeperMap.RUnlock()
-	return maps.Clone(taskKeeperMap.m)
-}
-
-// ClearTaskKeepers is only used in test.
-func ClearTaskKeepers() {
-	taskKeeperMap.Lock()
-	defer taskKeeperMap.Unlock()
-	taskKeeperMap.m = make(map[proto.TaskType]TaskKeeper)
 }
