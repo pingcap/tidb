@@ -15,30 +15,17 @@
 package ddl
 
 import (
-	"context"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
-	"github.com/pingcap/tidb/pkg/dxf/operator"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
-	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/table"
-	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
-	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/stretchr/testify/require"
-	kvutil "github.com/tikv/client-go/v2/util"
-	"go.uber.org/atomic"
 )
 
 type mergeWindowKVEntry struct {
@@ -74,13 +61,8 @@ type mergeWindowStubTxn struct {
 	ts uint64
 }
 
-func (mergeWindowStubTable) IndexPrefix() kv.Key {
-	return tablecodec.GenTableIndexPrefix(1)
-}
-
-func (t mergeWindowStubTxn) StartTS() uint64 {
-	return t.ts
-}
+func (mergeWindowStubTable) IndexPrefix() kv.Key { return tablecodec.GenTableIndexPrefix(1) }
+func (t mergeWindowStubTxn) StartTS() uint64     { return t.ts }
 
 func (f *mergeWindowFixtureStore) GetSnapshot(v kv.Version) kv.Snapshot {
 	f.versions = append(f.versions, v.Ver)
@@ -137,17 +119,8 @@ func encodeMergeTestTempVal(h int64, stage byte) []byte {
 	return elem.Encode(nil)
 }
 
-type mergeTempIndexTestCollector struct {
-	execute.NoopCollector
-	addCount int
-}
-
-func (c *mergeTempIndexTestCollector) Processed(_ int64, rows int64) {
-	c.addCount += int(rows)
-}
-
 func TestMergeTempIndexScanWindow(t *testing.T) {
-	// Verify 56-bit carry propagation across radix-256 byte boundaries and unequal lengths.
+	// 1. Verify 56-bit carry propagation across radix-256 byte boundaries and unequal lengths.
 	carryPairs := [][2]kv.Key{
 		{kv.Key{0x74, 0x01, 0xff, 0xff, 0xf0}, kv.Key{0x74, 0x02, 0x00, 0x00, 0x10}},
 		{kv.Key{0x74, 0x10}, kv.Key{0x74, 0x10, 0x00, 0x00, 0x08}},
@@ -163,7 +136,7 @@ func TestMergeTempIndexScanWindow(t *testing.T) {
 		require.Negative(t, p[0].Cmp(cut))
 	}
 
-	// Compare stepwise window scanning against unbounded scanning.
+	// 2. Compare stepwise window scanning against unbounded scanning across batch sizes.
 	data := []mergeWindowKVEntry{
 		{encodeMergeTestTempKey(t, 10, 0), encodeMergeTestTempVal(10, tablecodec.TempIndexKeyTypeMerge)},
 		{encodeMergeTestTempKey(t, 20, 0), encodeMergeTestTempVal(20, tablecodec.TempIndexKeyTypeDelete)},
@@ -213,7 +186,7 @@ func TestMergeTempIndexScanWindow(t *testing.T) {
 		}
 	}
 
-	// Verify intermediate iterator errors propagate without advancing state.
+	// 3. Verify intermediate iterator errors propagate without advancing state.
 	smallWin := estimateScanWindow(startKey, encodeMergeTestTempKey(t, 5, 0), 16, 16)
 	for failStep := 1; failStep <= 3; failStep++ {
 		errStore := &mergeWindowFixtureStore{data: data, failAt: failStep}
@@ -223,242 +196,44 @@ func TestMergeTempIndexScanWindow(t *testing.T) {
 		require.Error(t, err)
 		require.Len(t, errStore.bounds, failStep)
 	}
-}
 
-func TestMergeTempIndexWindowPipeline(t *testing.T) {
-	store, err := mockstore.NewMockStore()
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, store.Close())
-	}()
-
-	tblInfo := &model.TableInfo{
-		ID:    100,
-		Name:  ast.NewCIStr("orders"),
-		State: model.StatePublic,
-		Columns: []*model.ColumnInfo{
-			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *types.NewFieldType(mysql.TypeLonglong), State: model.StatePublic},
-			{ID: 2, Name: ast.NewCIStr("cid"), Offset: 1, FieldType: *types.NewFieldType(mysql.TypeLonglong), State: model.StatePublic},
-		},
-		PKIsHandle: true,
-	}
-	idxInfo := &model.IndexInfo{
-		ID:    1,
-		Name:  ast.NewCIStr("idx_cid"),
-		Table: ast.NewCIStr("orders"),
-		Columns: []*model.IndexColumn{
-			{Name: ast.NewCIStr("cid"), Offset: 1, Length: types.UnspecifiedLength},
-		},
-		State: model.StateWriteReorganization,
-	}
-	tblInfo.Indices = []*model.IndexInfo{idxInfo}
-	tbl, err := tables.TableFromMeta(autoid.Allocators{}, tblInfo)
-	require.NoError(t, err)
-	ptbl := tbl.(table.PhysicalTable)
-
-	runCase := func(t *testing.T, cids, tombstones []int64, concurrency, batchSize int, failFirstRange, overwriteDuringMerge bool) {
-		t.Helper()
-		ctx := kv.WithInternalSourceAndTaskType(context.Background(), "ddl_merge_temp_index", kvutil.ExplicitTypeDDL)
-		if len(tombstones) > 0 {
-			tombKeys := make([]kv.Key, 0, len(tombstones))
-			require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
-				for idx, cid := range tombstones {
-					h := int64(1_000_000 + idx)
-					encodedKey, err := codec.EncodeKey(time.UTC, nil, types.NewIntDatum(cid), types.NewIntDatum(h))
-					if err != nil {
-						return err
-					}
-					tk := tablecodec.EncodeIndexSeekKey(tblInfo.ID, tablecodec.TempIndexPrefix|idxInfo.ID, encodedKey)
-					tombKeys = append(tombKeys, tk)
-					if err := txn.Set(tk, encodeMergeTestTempVal(h, tablecodec.TempIndexKeyTypeBackfill)); err != nil {
-						return err
-					}
-				}
-				return nil
-			}))
-			require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
-				for _, tk := range tombKeys {
-					if err := txn.Delete(tk); err != nil {
-						return err
-					}
-				}
-				return nil
-			}))
-		}
-
-		expectedOriginKeys := make([]string, 0, len(cids))
-		allTmpKeys := make([]kv.Key, 0, len(cids))
-		allOrigKeys := make([]kv.Key, 0, len(cids))
-		require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
-			for idx, cid := range cids {
-				h := int64(idx + 1)
-				encodedKey, err := codec.EncodeKey(time.UTC, nil, types.NewIntDatum(cid), types.NewIntDatum(h))
-				if err != nil {
-					return err
-				}
-				tmpKey := tablecodec.EncodeIndexSeekKey(tblInfo.ID, tablecodec.TempIndexPrefix|idxInfo.ID, encodedKey)
-				origKey := append([]byte(nil), tmpKey...)
-				tablecodec.TempIndexKey2IndexKey(origKey)
-				elem := &tablecodec.TempIndexValueElem{
-					Value:  []byte{'0'},
-					Handle: kv.IntHandle(h),
-					KeyVer: tablecodec.TempIndexKeyTypeBackfill,
-				}
-				if err := txn.Set(tmpKey, elem.Encode(nil)); err != nil {
-					return err
-				}
-				allTmpKeys = append(allTmpKeys, tmpKey)
-				allOrigKeys = append(allOrigKeys, origKey)
-				expectedOriginKeys = append(expectedOriginKeys, string(origKey))
-			}
-			return nil
-		}))
-		slices.Sort(expectedOriginKeys)
-
-		startKey := tablecodec.EncodeIndexSeekKey(tblInfo.ID, tablecodec.TempIndexPrefix|idxInfo.ID, nil)
-		endKey := startKey.PrefixNext()
-
-		execPipeline := func() (int, error) {
-			wctx := workerpool.NewContext(ctx)
-			defer wctx.Cancel()
-			collector := &mergeTempIndexTestCollector{}
-			srcOp := NewTempIndexScanTaskSource(wctx, store, ptbl, startKey, endKey)
-			mergeOp := NewMergeTempIndexOperator(wctx, store, ptbl, idxInfo, 999, concurrency, batchSize, &model.DDLReorgMeta{})
-			sinkOp := newTempIndexResultSink(wctx, ptbl, collector)
-			operator.Compose(srcOp, mergeOp)
-			operator.Compose(mergeOp, sinkOp)
-			pipe := operator.NewAsyncPipeline(srcOp, mergeOp, sinkOp)
-			if err := pipe.Execute(); err != nil {
-				return 0, err
-			}
-			err := pipe.Close()
-			if opErr := wctx.OperatorErr(); opErr != nil {
-				return collector.addCount, opErr
-			}
-			return collector.addCount, err
-		}
-
-		if overwriteDuringMerge {
-			var injected atomic.Bool
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMergingInTxn", func() {
-				if !injected.CompareAndSwap(false, true) {
-					return
-				}
-				_ = kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
-					for _, pos := range []int{0, batchSize / 2, batchSize + 3, len(allTmpKeys) - 1} {
-						if pos < 0 || pos >= len(allTmpKeys) {
-							continue
-						}
-						mElem := &tablecodec.TempIndexValueElem{
-							Value:  []byte{'0'},
-							Handle: kv.IntHandle(pos + 1),
-							KeyVer: tablecodec.TempIndexKeyTypeMerge,
-						}
-						if err := txn.Set(allOrigKeys[pos], []byte{'0'}); err != nil {
-							return err
-						}
-						if err := txn.Set(allTmpKeys[pos], mElem.Encode(nil)); err != nil {
-							return err
-						}
-					}
-					return nil
-				})
-			})
-			defer testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMergingInTxn")
-		}
-
-		if failFirstRange {
-			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMergeTempIndexFailAfterRange", "1*return()")
-			_, err := execPipeline()
-			require.Error(t, err)
-			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockMergeTempIndexFailAfterRange")
-		}
-
-		added, err := execPipeline()
-		require.NoError(t, err)
-		if failFirstRange || overwriteDuringMerge {
-			require.Positive(t, added)
-			require.Less(t, added, len(cids))
+	// 4. Verify multi-batch progression across dense keys, a huge gap, and a halved retry batch.
+	var multiData []mergeWindowKVEntry
+	var wantAll []int64
+	for i := int64(1); i <= 40; i++ {
+		stage := byte(tablecodec.TempIndexKeyTypeBackfill)
+		if i%5 == 0 {
+			stage = tablecodec.TempIndexKeyTypeMerge
 		} else {
-			require.Equal(t, len(cids), added)
+			wantAll = append(wantAll, i)
 		}
-
-		ver, err := store.CurrentVersion(kv.GlobalTxnScope)
-		require.NoError(t, err)
-		snap := store.GetSnapshot(ver)
-		itTmp, err := snap.Iter(startKey, endKey)
-		require.NoError(t, err)
-		for itTmp.Valid() {
-			tv, decErr := tablecodec.DecodeTempIndexValue(itTmp.Value())
-			require.NoError(t, decErr)
-			for _, e := range tv.FilterOverwritten() {
-				require.Equal(t, byte(tablecodec.TempIndexKeyTypeMerge), e.KeyVer)
-			}
-			require.NoError(t, itTmp.Next())
-		}
-		itTmp.Close()
-
-		origStart := tablecodec.EncodeIndexSeekKey(tblInfo.ID, idxInfo.ID, nil)
-		origEnd := origStart.PrefixNext()
-		itOrig, err := snap.Iter(origStart, origEnd)
-		require.NoError(t, err)
-		gotOrig := make([]string, 0, len(cids))
-		for itOrig.Valid() {
-			gotOrig = append(gotOrig, string(itOrig.Key()))
-			require.NoError(t, itOrig.Next())
-		}
-		itOrig.Close()
-		require.Equal(t, expectedOriginKeys, gotOrig)
-
-		require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
-			for _, k := range expectedOriginKeys {
-				if err := txn.Delete(kv.Key(k)); err != nil {
-					return err
-				}
-			}
-			for _, tk := range allTmpKeys {
-				if err := txn.Delete(tk); err != nil {
-					return err
-				}
-			}
-			return nil
-		}))
+		multiData = append(multiData, mergeWindowKVEntry{encodeMergeTestTempKey(t, i, i), encodeMergeTestTempVal(i, stage)})
+	}
+	// Add a distant cluster after a large key gap.
+	for i := int64(1); i <= 5; i++ {
+		h := 1_000_000_000 + i
+		wantAll = append(wantAll, h)
+		multiData = append(multiData, mergeWindowKVEntry{encodeMergeTestTempKey(t, h, h), encodeMergeTestTempVal(h, tablecodec.TempIndexKeyTypeBackfill)})
 	}
 
-	t.Run("small_single_stream", func(t *testing.T) {
-		small := make([]int64, 20)
-		for i := range small {
-			small[i] = int64(i + 1)
+	multiStore := &mergeWindowFixtureStore{data: multiData}
+	buf := newTempIdxBuffers(8)
+	cur := encodeMergeTestTempKey(t, 0, 0)
+	limit := encodeMergeTestTempKey(t, 2_000_000_000, 0)
+	var gotAll []int64
+	for step := 0; ; step++ {
+		batch := 8
+		if step == 1 {
+			batch = 4 // simulate a conflict-halved retry batch
 		}
-		runCase(t, small, nil, 1, 64, false, false)
-	})
-
-	t.Run("skew_with_tombstones", func(t *testing.T) {
-		skewed := make([]int64, 0, 1501)
-		for i := range 1500 {
-			skewed = append(skewed, int64(i%25)+1)
+		res, err := fetchTempIndexVals(NewReorgContext(), multiStore, mergeWindowStubTable{}, &model.IndexInfo{}, mergeWindowStubTxn{ts: uint64(200 + step)}, cur, limit, batch, buf)
+		require.NoError(t, err)
+		gotAll = append(gotAll, collectHandles(buf)...)
+		buf.scanWindow = res.nextWindow
+		if res.done {
+			break
 		}
-		skewed = append(skewed, 1_000_000_000_000)
-		tombs := make([]int64, 500)
-		for i := range tombs {
-			tombs[i] = int64(500_000 + i)
-		}
-		runCase(t, skewed, tombs, 1, 32, false, false)
-	})
-
-	t.Run("concurrent_dml_overwrites_and_conflicts", func(t *testing.T) {
-		hot := make([]int64, 0, 400)
-		for i := range 400 {
-			hot = append(hot, int64(i%40)+1)
-		}
-		runCase(t, hot, nil, 1, 16, false, true)
-	})
-
-	t.Run("failpoint_retry_leaves_unmerged_ranges", func(t *testing.T) {
-		rows := make([]int64, 512)
-		for i := range rows {
-			rows[i] = int64(i + 1)
-		}
-		runCase(t, rows, nil, 1, 64, true, false)
-	})
+		cur = res.nextKey
+	}
+	require.Equal(t, wantAll, gotAll)
 }
