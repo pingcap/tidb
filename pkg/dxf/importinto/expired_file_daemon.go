@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/dxfmetric"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
-	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
 
@@ -33,20 +32,13 @@ type expiredFileDaemon struct {
 	param scheduler.DaemonParam
 }
 
-func (d *expiredFileDaemon) logger() *zap.Logger {
-	if d.param.Logger != nil {
-		return d.param.Logger
-	}
-	return logutil.BgLogger()
-}
-
 func (d *expiredFileDaemon) Run(ctx context.Context) {
 	scheduler.RunPeriodic(ctx, DefaultExpiredFileCleanInterval, d.clean)
 }
 
 func (d *expiredFileDaemon) clean(ctx context.Context) {
 	if err := d.runOnce(ctx); err != nil && ctx.Err() == nil {
-		d.logger().Warn("expired file cleanup failed", zap.Error(err))
+		d.param.Logger.Warn("expired file cleanup failed", zap.Error(err))
 	}
 }
 

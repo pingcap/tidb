@@ -31,21 +31,23 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/kv"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
 
 const (
-	// gcBarrierTTL covers several renewal rounds and a DXF owner switch.
-	gcBarrierTTL = 5 * time.Minute
 	// gcBarrierInterval is the cadence for renewing active query snapshot barriers.
 	gcBarrierInterval = time.Minute
-	// gcBarrierTaskTimeout bounds each metadata lookup and PD RPC so one stalled
-	// call cannot block a renewal worker indefinitely.
-	gcBarrierTaskTimeout = 15 * time.Second
 	// gcBarrierConcurrency bounds concurrent metadata fetches and per-keyspace
 	// PD renewals within a round so slow calls do not starve later tasks past gcBarrierTTL.
 	gcBarrierConcurrency = 8
+)
+
+var (
+	// gcBarrierTTL covers several renewal rounds and a DXF owner switch.
+	gcBarrierTTL = 5 * time.Minute
+	// gcBarrierTaskTimeout bounds each metadata lookup and PD RPC so one stalled
+	// call cannot block a renewal worker indefinitely.
+	gcBarrierTaskTimeout = 15 * time.Second
 )
 
 type querySnapshotTarget struct {
@@ -60,34 +62,10 @@ type querySnapshotTarget struct {
 // gcBarrierTTL once renewal stops.
 type gcBarrierDaemon struct {
 	param scheduler.DaemonParam
-	// barrierTTL and taskTimeout override the defaults in tests when non-zero.
-	barrierTTL  time.Duration
-	taskTimeout time.Duration
 
 	mu sync.Mutex
 	// ksIDs caches keyspace name -> keyspace ID for this ownership term.
 	ksIDs map[string]uint32
-}
-
-func (d *gcBarrierDaemon) logger() *zap.Logger {
-	if d.param.Logger != nil {
-		return d.param.Logger
-	}
-	return logutil.BgLogger()
-}
-
-func (d *gcBarrierDaemon) ttl() time.Duration {
-	if d.barrierTTL > 0 {
-		return d.barrierTTL
-	}
-	return gcBarrierTTL
-}
-
-func (d *gcBarrierDaemon) timeout() time.Duration {
-	if d.taskTimeout > 0 {
-		return d.taskTimeout
-	}
-	return gcBarrierTaskTimeout
 }
 
 // needKeep selects the steps that still read at ReadTS.
@@ -124,7 +102,7 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 	tasks, err := d.param.TaskManager.GetAllTasks(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			d.logger().Warn("get tasks for gc barrier daemon failed", zap.Error(err))
+			d.param.Logger.Warn("get tasks for gc barrier daemon failed", zap.Error(err))
 		}
 		return
 	}
@@ -148,12 +126,12 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 		byKS = make(map[string]map[uint64]querySnapshotTarget)
 	)
 	runBounded(ctx, eligible, func(taskID int64) {
-		callCtx, cancel := context.WithTimeout(ctx, d.timeout())
+		callCtx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
 		defer cancel()
 		target, need, err := d.readTaskSnapshot(callCtx, taskID)
 		if err != nil {
 			if ctx.Err() == nil {
-				d.logger().Warn("read query snapshot metadata failed", zap.Int64("task-id", taskID), zap.Error(err))
+				d.param.Logger.Warn("read query snapshot metadata failed", zap.Int64("task-id", taskID), zap.Error(err))
 			}
 			return
 		}
@@ -192,14 +170,14 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			callCtx, cancel := context.WithTimeout(ctx, d.timeout())
+			callCtx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
 			err := d.setGCBarrier(callCtx, target.keyspace, target.readTS)
 			cancel()
 			if err == nil {
 				return
 			}
 			if ctx.Err() == nil {
-				d.logger().Warn("keep query snapshot failed",
+				d.param.Logger.Warn("keep query snapshot failed",
 					zap.String("keyspace", target.keyspace),
 					zap.Int64("task-id", target.taskID),
 					zap.Uint64("read-ts", target.readTS),
@@ -281,7 +259,7 @@ func (d *gcBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string,
 			d.mu.Unlock()
 		}
 	}
-	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, gcBarrierID(readTS), readTS, d.ttl())
+	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, gcBarrierID(readTS), readTS, gcBarrierTTL)
 	return errors.Trace(err)
 }
 

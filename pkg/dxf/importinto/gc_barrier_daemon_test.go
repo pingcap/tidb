@@ -37,6 +37,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
 )
 
 type nonPDStorage struct {
@@ -84,7 +85,7 @@ func TestGCBarrierDaemonFilter(t *testing.T) {
 					taskMgr.EXPECT().GetTaskByID(gomock.Any(), int64(1)).Return(&proto.Task{TaskBase: fresh, Meta: []byte("{}")}, nil)
 				}
 			}
-			d := &gcBarrierDaemon{param: scheduler.DaemonParam{TaskManager: taskMgr}}
+			d := &gcBarrierDaemon{param: scheduler.DaemonParam{TaskManager: taskMgr, Logger: zap.NewNop()}}
 			d.runOnce(context.Background())
 		})
 	}
@@ -133,6 +134,7 @@ func TestGCBarrierDaemonSetsBarrier(t *testing.T) {
 			param: scheduler.DaemonParam{
 				Store:       store,
 				TaskManager: taskMgr,
+				Logger:      zap.NewNop(),
 			},
 			ksIDs: make(map[string]uint32),
 		}
@@ -149,7 +151,7 @@ func TestGCBarrierDaemonSetsBarrier(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ver.Ver, res.NewTxnSafePoint)
 
-	d := &gcBarrierDaemon{param: scheduler.DaemonParam{Store: nonPDStorage{}}}
+	d := &gcBarrierDaemon{param: scheduler.DaemonParam{Store: nonPDStorage{}, Logger: zap.NewNop()}}
 	require.ErrorContains(t, d.setGCBarrier(ctx, "", ver.Ver), "GC barrier requires a storage with PD")
 }
 
@@ -285,7 +287,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		}).Times(len(readTSs))
 
 		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr},
+			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
 			ksIDs: make(map[string]uint32),
 		}
 		d.runOnce(context.Background())
@@ -319,7 +321,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		}).Times(3)
 
 		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr},
+			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
 			ksIDs: make(map[string]uint32),
 		}
 		d.runOnce(context.Background())
@@ -361,11 +363,14 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			return healthyFull, nil
 		}).Times(2)
 
+		origTTL, origTimeout := gcBarrierTTL, gcBarrierTaskTimeout
+		gcBarrierTTL, gcBarrierTaskTimeout = ttl, taskTimeout
+		t.Cleanup(func() {
+			gcBarrierTTL, gcBarrierTaskTimeout = origTTL, origTimeout
+		})
 		d := &gcBarrierDaemon{
-			param:       scheduler.DaemonParam{Store: store, TaskManager: taskMgr},
-			barrierTTL:  ttl,
-			taskTimeout: taskTimeout,
-			ksIDs:       make(map[string]uint32),
+			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
+			ksIDs: make(map[string]uint32),
 		}
 		start := time.Now()
 		d.runOnce(context.Background())
@@ -433,10 +438,12 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			}
 		})
 
+		origTTL := gcBarrierTTL
+		gcBarrierTTL = ttl
+		t.Cleanup(func() { gcBarrierTTL = origTTL })
 		d := &gcBarrierDaemon{
-			param:      scheduler.DaemonParam{Store: store, TaskManager: taskMgr},
-			barrierTTL: ttl,
-			ksIDs:      make(map[string]uint32),
+			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
+			ksIDs: make(map[string]uint32),
 		}
 		d.runOnce(context.Background())
 		// Second round verifies keyspace ID cache hits (no extra LoadKeyspace calls).

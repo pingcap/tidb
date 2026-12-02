@@ -24,18 +24,19 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestExpiredFileDaemon(t *testing.T) {
 	original := vardef.CloudStorageURI.Load()
 	t.Cleanup(func() { vardef.CloudStorageURI.Store(original) })
-	daemon := newExpiredFileDaemon(scheduler.DaemonParam{})
+	daemon := newExpiredFileDaemon(scheduler.DaemonParam{Logger: zap.NewNop()})
 	if kerneltype.IsNextGen() {
 		require.NotNil(t, daemon)
 	} else {
 		require.Nil(t, daemon)
 	}
-	expired := &expiredFileDaemon{}
+	expired := &expiredFileDaemon{param: scheduler.DaemonParam{Logger: zap.NewNop()}}
 	vardef.CloudStorageURI.Store("")
 	require.NoError(t, expired.runOnce(context.Background()))
 	vardef.CloudStorageURI.Store("unsupported://sort")

@@ -21,7 +21,6 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/conflictpath"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort/orphandata"
-	"github.com/pingcap/tidb/pkg/util/logutil"
 )
 
 type orphanDataActiveProducerChecker struct {
@@ -41,14 +40,10 @@ type orphanDataDaemon struct {
 }
 
 func (d *orphanDataDaemon) Run(ctx context.Context) {
-	logger := d.param.Logger
-	if logger == nil {
-		logger = logutil.BgLogger()
-	}
 	cleaner := orphandata.NewCleaner(orphandata.Config{
 		ActiveProducerChecker: orphanDataActiveProducerChecker{taskMgr: d.param.TaskManager},
 		GetStorageURI:         func() string { return handle.GetCloudStorageURI(ctx, d.param.Store) },
-		Logger:                logger,
+		Logger:                d.param.Logger,
 		RetainedPrefixes:      []string{conflictpath.StoragePrefix},
 	})
 	// Stop publishing this owner's last measurement when ownership ends.
