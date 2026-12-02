@@ -386,6 +386,9 @@ func BuildIndexInfo(
 		}
 		return buildNgramBloomIndexInfo(tblInfo, indexName, indexPartSpecifications, indexOption, state)
 	}
+	if indexOption != nil && indexOption.NgramGramSize != nil {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("GRAM_SIZE requires a NGRAM_BLOOM index")
+	}
 	if err := checkTooLongIndex(indexName); err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -493,13 +496,27 @@ func buildNgramBloomIndexInfo(
 	if !types.IsString(col.GetType()) || col.IsGenerated() || col.Hidden {
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires a non-generated text column")
 	}
-	return &model.IndexInfo{
+	idx := &model.IndexInfo{
 		Name:    name,
 		Tp:      pmodel.IndexTypeNgramBloom,
 		State:   state,
 		Comment: option.Comment,
 		Columns: []*model.IndexColumn{{Name: col.Name, Offset: col.Offset, Length: types.UnspecifiedLength}},
-	}, nil
+	}
+	if option.NgramGramSize != nil {
+		idx.NgramGramSize = *option.NgramGramSize
+		if idx.NgramGramSize != 2 && idx.NgramGramSize != 3 {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM GRAM_SIZE must be 2 or 3")
+		}
+	}
+	// TiFlash stores one Bloom filter per column in a DMFile pack.
+	for _, existing := range tbl.Indices {
+		if existing.IsNgramBloomIndex() && existing.FindColumnByName(col.Name.L) != nil &&
+			existing.EffectiveNgramGramSize() != idx.EffectiveNgramGramSize() {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM indexes on the same column must use the same GRAM_SIZE")
+		}
+	}
+	return idx, nil
 }
 
 func buildMetadataOnlyIndexInfo(
@@ -527,6 +544,9 @@ func buildFullTextIndexInfo(
 	}
 	if len(indexPartSpecifications) == 0 {
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("FULLTEXT index must specify at least one column")
+	}
+	if indexOption != nil && indexOption.NgramGramSize != nil {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("FULLTEXT index does not support GRAM_SIZE")
 	}
 	indexColumns := make([]*model.IndexColumn, 0, len(indexPartSpecifications))
 	seenColumns := make(map[string]struct{}, len(indexPartSpecifications))

@@ -16,6 +16,7 @@ package ddl_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -127,4 +128,52 @@ func TestNgramBloomIndexMultiSchemaChange(t *testing.T) {
 	tk.MustQuery("select index_name from information_schema.statistics where table_schema='test' and table_name='t' order by index_name").Check(testkit.Rows("regular_idx", "search_idx"))
 	tk.MustExec("alter table t drop index search_idx, drop index regular_idx")
 	tk.MustQuery("select count(*) from information_schema.statistics where table_schema='test' and table_name='t'").Check(testkit.Rows("0"))
+}
+
+func TestNgramBloomGramSize(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table grams(a text, b text)")
+	tk.MustExec("alter table grams set tiflash replica 1")
+	tk.MustExecToErr("alter table grams add fulltext index ft(a) using ngram_bloom gram_size 2")
+	tk.MustContainErrMsg("create table invalid(a text, index n1(a) using ngram_bloom, index n2(a) using ngram_bloom gram_size 2)", "same GRAM_SIZE")
+	tk.MustExec("create index n2 on grams(a) using ngram_bloom gram_size=2 comment 'bigrams'")
+	tk.MustExec("alter table grams add index n2_again(a) using ngram_bloom gram_size 2")
+	tk.MustContainErrMsg("create index n3 on grams(a) using ngram_bloom gram_size 3", "same GRAM_SIZE")
+	tk.MustContainErrMsg("alter table grams add index n_default(a) using ngram_bloom", "same GRAM_SIZE")
+	tk.MustExec("alter table grams add index n_default(b) using ngram_bloom, add index n3(b) using ngram_bloom gram_size 3")
+
+	tk.MustQuery("show create table grams").MultiCheckContain([]string{
+		"KEY `n2` (`a`) USING NGRAM_BLOOM GRAM_SIZE 2 COMMENT 'bigrams'",
+		"KEY `n_default` (`b`) USING NGRAM_BLOOM,",
+		"KEY `n3` (`b`) USING NGRAM_BLOOM GRAM_SIZE 3",
+	})
+	tk.MustQuery("show index from grams where Key_name = 'n2'").CheckContain("NGRAM_BLOOM")
+	tk.MustExec("create table grams_copy like grams")
+	tk.MustQuery("show create table grams_copy").CheckContain("USING NGRAM_BLOOM GRAM_SIZE 2")
+
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), pmodel.NewCIStr("test"), pmodel.NewCIStr("grams"))
+	require.NoError(t, err)
+	for name, rawSize := range map[string]uint64{"n_default": 0, "n2": 2, "n3": 3} {
+		idx := tbl.Meta().FindIndexByName(name)
+		require.NotNil(t, idx)
+		encoded, err := json.Marshal(idx)
+		require.NoError(t, err)
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(encoded, &fields))
+		if rawSize == 0 {
+			require.NotContains(t, fields, "ngram_gram_size")
+			require.EqualValues(t, 3, idx.EffectiveNgramGramSize())
+		} else {
+			var wireSize uint64
+			require.NoError(t, json.Unmarshal(fields["ngram_gram_size"], &wireSize))
+			require.Equal(t, rawSize, wireSize)
+			require.Equal(t, rawSize, idx.EffectiveNgramGramSize())
+		}
+	}
+	tk.MustExec("alter table grams drop index n2, drop index n2_again")
+	tk.MustContainErrMsg("alter table grams add index one(a) using ngram_bloom gram_size 2, add index two(a) using ngram_bloom", "same GRAM_SIZE")
+	tk.MustQuery("show create table grams").CheckNotContain("KEY `one`")
+	tk.MustExec("create index n3_a on grams(a) using ngram_bloom gram_size 3")
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/parser/types"
@@ -200,6 +201,32 @@ func (parser *Parser) warnIgnoredIndexParser(option *ast.IndexOption) {
 	if option.ParserName.O != "" {
 		parser.lexer.AppendWarn(parser.lexer.Errorf("The WITH PARSER clause is only supported for FULLTEXT indexes."))
 	}
+}
+
+// mergeIndexOptions combines an index method before the key parts and options after them.
+// For CREATE INDEX a trailing method wins, whereas table constraints give the prefix precedence.
+func (parser *Parser) mergeIndexOptions(prefixValue, suffixValue interface{}, preferPrefix bool) (*ast.IndexOption, bool) {
+	prefix, _ := prefixValue.(*ast.IndexOption)
+	option, _ := suffixValue.(*ast.IndexOption)
+	if option == nil {
+		option = prefix
+	} else if prefix != nil {
+		if preferPrefix || option.Tp == model.IndexTypeInvalid {
+			option.Tp = prefix.Tp
+		}
+		if prefix.NgramGramSize != nil {
+			if option.NgramGramSize != nil {
+				parser.lexer.AppendError(parser.lexer.Errorf("GRAM_SIZE specified more than once"))
+				return nil, false
+			}
+			option.NgramGramSize = prefix.NgramGramSize
+		}
+	}
+	if option != nil && option.NgramGramSize != nil && option.Tp != model.IndexTypeNgramBloom {
+		parser.lexer.AppendError(parser.lexer.Errorf("GRAM_SIZE requires USING NGRAM_BLOOM"))
+		return nil, false
+	}
+	return option, true
 }
 
 func checkASTDepth(stmt ast.StmtNode) error {

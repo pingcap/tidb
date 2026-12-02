@@ -421,6 +421,7 @@ var tokenMap = map[string]int{
 	"GENERATED":                generated,
 	"GET_FORMAT":               getFormat,
 	"GLOBAL":                   global,
+	"GRAM_SIZE":                gramSize,
 	"GRANT":                    grant,
 	"GRANTS":                   grants,
 	"GROUP_CONCAT":             groupConcat,

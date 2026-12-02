@@ -1049,6 +1049,11 @@ func TestAddIndexArgs(t *testing.T) {
 		inArgs.IndexArgs[0].IsVector = false
 		inArgs.IndexArgs[0].IsPK = false
 		for _, action := range []ActionType{ActionAddFullTextIndex, ActionAddNgramBloomIndex} {
+			inArgs.IndexArgs[0].IndexOption.NgramGramSize = nil
+			if action == ActionAddNgramBloomIndex {
+				size := uint64(2)
+				inArgs.IndexArgs[0].IndexOption.NgramGramSize = &size
+			}
 			j2 := &Job{}
 			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, action)))
 

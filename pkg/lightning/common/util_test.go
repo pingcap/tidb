@@ -317,4 +317,8 @@ CREATE TABLE multi_indexes (
 	single, multi := common.BuildAddIndexSQL("`test`.`assets`", cur, info)
 	require.Equal(t, "ALTER TABLE `test`.`assets` ADD KEY `n`(`label`) USING NGRAM_BLOOM COMMENT 'asset labels'", single)
 	require.Equal(t, []string{single}, multi)
+	info.Indices[0].NgramGramSize = 2
+	single, multi = common.BuildAddIndexSQL("`test`.`assets`", cur, info)
+	require.Equal(t, "ALTER TABLE `test`.`assets` ADD KEY `n`(`label`) USING NGRAM_BLOOM GRAM_SIZE 2 COMMENT 'asset labels'", single)
+	require.Equal(t, []string{single}, multi)
 }
