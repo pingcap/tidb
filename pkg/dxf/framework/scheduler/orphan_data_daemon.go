@@ -37,15 +37,19 @@ func (c orphanDataActiveProducerChecker) HasActiveProducers(ctx context.Context)
 	return summary.Total > 0, nil
 }
 
-type orphanDataWorker struct {
-	param OwnerWorkerParam
+type orphanDataDaemon struct {
+	param OwnerDaemonParam
 }
 
-func (w *orphanDataWorker) Run(ctx context.Context) {
+func (d *orphanDataDaemon) Run(ctx context.Context) {
+	logger := d.param.Logger
+	if logger == nil {
+		logger = logutil.BgLogger()
+	}
 	cleaner := orphandata.NewCleaner(orphandata.Config{
-		ActiveProducerChecker: orphanDataActiveProducerChecker{taskMgr: w.param.TaskManager},
-		GetStorageURI:         func() string { return handle.GetCloudStorageURI(ctx, w.param.Store) },
-		Logger:                logutil.ErrVerboseLogger(),
+		ActiveProducerChecker: orphanDataActiveProducerChecker{taskMgr: d.param.TaskManager},
+		GetStorageURI:         func() string { return handle.GetCloudStorageURI(ctx, d.param.Store) },
+		Logger:                logger,
 		RetainedPrefixes:      []string{conflictpath.StoragePrefix},
 	})
 	// Stop publishing this owner's last measurement when ownership ends.
@@ -63,13 +67,13 @@ func (w *orphanDataWorker) Run(ctx context.Context) {
 	}
 }
 
-func newOrphanDataWorker(param OwnerWorkerParam) OwnerWorker {
+func newOrphanDataDaemon(param OwnerDaemonParam) OwnerDaemon {
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
-	return &orphanDataWorker{param: param}
+	return &orphanDataDaemon{param: param}
 }
 
 func init() {
-	RegisterOwnerWorker("orphan-data-cleaner", newOrphanDataWorker)
+	RegisterOwnerDaemon("orphan-data-cleaner", newOrphanDataDaemon)
 }

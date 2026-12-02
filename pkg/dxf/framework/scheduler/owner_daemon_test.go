@@ -24,38 +24,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type ownerWorkerFunc func(context.Context)
+type ownerDaemonFunc func(context.Context)
 
-func (f ownerWorkerFunc) Run(ctx context.Context) { f(ctx) }
+func (f ownerDaemonFunc) Run(ctx context.Context) { f(ctx) }
 
-func isolateOwnerWorkers(t *testing.T) {
+func isolateOwnerDaemons(t *testing.T) {
 	t.Helper()
-	ownerWorkerFactories.Lock()
-	previous := ownerWorkerFactories.factories
-	ownerWorkerFactories.factories = make(map[string]OwnerWorkerFactory)
-	ownerWorkerFactories.Unlock()
+	ownerDaemonFactories.Lock()
+	previous := ownerDaemonFactories.factories
+	ownerDaemonFactories.factories = make(map[string]OwnerDaemonFactory)
+	ownerDaemonFactories.Unlock()
 	t.Cleanup(func() {
-		ownerWorkerFactories.Lock()
-		ownerWorkerFactories.factories = previous
-		ownerWorkerFactories.Unlock()
+		ownerDaemonFactories.Lock()
+		ownerDaemonFactories.factories = previous
+		ownerDaemonFactories.Unlock()
 	})
 }
 
-func TestOwnerWorkers(t *testing.T) {
-	isolateOwnerWorkers(t)
+func TestOwnerDaemons(t *testing.T) {
+	isolateOwnerDaemons(t)
 	slowStarted := make(chan struct{}, 1)
 	ticks := make(chan struct{}, 4)
 	var created atomic.Int32
-	RegisterOwnerWorker("slow", func(OwnerWorkerParam) OwnerWorker {
+	RegisterOwnerDaemon("slow", func(param OwnerDaemonParam) OwnerDaemon {
+		require.NotNil(t, param.Logger)
 		created.Add(1)
-		return ownerWorkerFunc(func(ctx context.Context) {
+		return ownerDaemonFunc(func(ctx context.Context) {
 			slowStarted <- struct{}{}
 			<-ctx.Done()
 		})
 	})
-	RegisterOwnerWorker("periodic", func(OwnerWorkerParam) OwnerWorker {
+	RegisterOwnerDaemon("periodic", func(param OwnerDaemonParam) OwnerDaemon {
+		require.NotNil(t, param.Logger)
 		created.Add(1)
-		return ownerWorkerFunc(func(ctx context.Context) {
+		return ownerDaemonFunc(func(ctx context.Context) {
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
 			for {
@@ -71,22 +73,22 @@ func TestOwnerWorkers(t *testing.T) {
 			}
 		})
 	})
-	RegisterOwnerWorker("disabled", func(OwnerWorkerParam) OwnerWorker { return nil })
+	RegisterOwnerDaemon("disabled", func(OwnerDaemonParam) OwnerDaemon { return nil })
 	for range 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		t.Cleanup(cancel)
 		mgr := NewManager(ctx, nil, nil, "1", proto.NodeResourceForTest)
-		mgr.startOwnerWorkers()
+		mgr.startOwnerDaemons()
 		select {
 		case <-slowStarted:
 		case <-ctx.Done():
-			t.Fatal("slow worker did not start")
+			t.Fatal("slow daemon did not start")
 		}
 		for range 2 {
 			select {
 			case <-ticks:
 			case <-ctx.Done():
-				t.Fatal("blocked worker prevented periodic work")
+				t.Fatal("blocked daemon prevented periodic work")
 			}
 		}
 		cancel()

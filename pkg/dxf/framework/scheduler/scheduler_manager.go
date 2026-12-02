@@ -174,7 +174,7 @@ func (sm *Manager) Start() {
 	sm.wg.Run(sm.scheduleTaskLoop)
 	sm.wg.Run(sm.gcSubtaskHistoryTableLoop)
 	sm.wg.Run(sm.cleanTaskLoop)
-	sm.startOwnerWorkers()
+	sm.startOwnerDaemons()
 	sm.wg.Run(sm.collectLoop)
 	sm.wg.Run(func() {
 		sm.nodeMgr.maintainLiveNodesLoop(sm.ctx, sm.taskMgr)
@@ -188,16 +188,21 @@ func (sm *Manager) Start() {
 	sm.initialized = true
 }
 
-func (sm *Manager) startOwnerWorkers() {
-	for name, factory := range getOwnerWorkerFactories() {
-		worker := factory(OwnerWorkerParam{Store: sm.store, TaskManager: sm.taskMgr})
-		if worker == nil {
+func (sm *Manager) startOwnerDaemons() {
+	for name, factory := range getOwnerDaemonFactories() {
+		logger := sm.logger.With(zap.String("daemon", name))
+		daemon := factory(OwnerDaemonParam{
+			Store:       sm.store,
+			TaskManager: sm.taskMgr,
+			Logger:      logger,
+		})
+		if daemon == nil {
 			continue
 		}
 		sm.wg.Run(func() {
-			sm.logger.Info("owner worker started", zap.String("worker", name))
-			defer sm.logger.Info("owner worker stopped", zap.String("worker", name))
-			worker.Run(sm.ctx)
+			logger.Info("owner daemon started")
+			defer logger.Info("owner daemon stopped")
+			daemon.Run(sm.ctx)
 		})
 	}
 }

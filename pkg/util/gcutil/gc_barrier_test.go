@@ -25,12 +25,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type nonPDStorage struct {
+	kv.Storage
+}
+
 func TestGCBarrier(t *testing.T) {
 	store, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()
 	ctx := context.Background()
-	ctl := store.(kv.StorageWithPD).GetPDClient().GetGCInternalController(uint32(store.GetCodec().GetKeyspaceID()))
+	ksID := uint32(store.GetCodec().GetKeyspaceID())
+	pdCli := store.(kv.StorageWithPD).GetPDClient()
+	ctl := pdCli.GetGCInternalController(ksID)
+	gcStates := pdCli.GetGCStatesClient(ksID)
 	ver, err := store.CurrentVersion(kv.GlobalTxnScope)
 	require.NoError(t, err)
 	ts := ver.Ver
@@ -40,9 +47,17 @@ func TestGCBarrier(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ts, res.NewTxnSafePoint)
 
-	require.NoError(t, gcutil.DeleteGCBarrier(ctx, store, "test-barrier"))
-	require.NoError(t, gcutil.DeleteGCBarrier(ctx, store, "test-barrier"))
+	_, err = gcStates.DeleteGCBarrier(ctx, "test-barrier")
+	require.NoError(t, err)
 	res, err = ctl.AdvanceTxnSafePoint(ctx, ts+100)
 	require.NoError(t, err)
 	require.Equal(t, ts+100, res.NewTxnSafePoint)
+
+	require.NoError(t, gcutil.SetGCBarrierForKeyspace(ctx, store, ksID, "test-ks-barrier", ts+100, time.Hour))
+	res, err = ctl.AdvanceTxnSafePoint(ctx, ts+200)
+	require.NoError(t, err)
+	require.Equal(t, ts+100, res.NewTxnSafePoint)
+
+	err = gcutil.SetGCBarrierForKeyspace(ctx, nonPDStorage{}, ksID, "test-non-pd", ts, time.Hour)
+	require.ErrorContains(t, err, "GC barrier requires a storage with PD")
 }

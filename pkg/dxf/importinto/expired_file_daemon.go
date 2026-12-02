@@ -28,12 +28,19 @@ import (
 
 const expiredFileCleanInterval = 3 * time.Hour
 
-type expiredFileWorker struct {
-	param scheduler.OwnerWorkerParam
+type expiredFileDaemon struct {
+	param scheduler.OwnerDaemonParam
 }
 
-func (w *expiredFileWorker) Run(ctx context.Context) {
-	w.clean(ctx)
+func (d *expiredFileDaemon) logger() *zap.Logger {
+	if d.param.Logger != nil {
+		return d.param.Logger
+	}
+	return logutil.BgLogger()
+}
+
+func (d *expiredFileDaemon) Run(ctx context.Context) {
+	d.clean(ctx)
 	ticker := time.NewTicker(expiredFileCleanInterval)
 	defer ticker.Stop()
 	for {
@@ -41,36 +48,36 @@ func (w *expiredFileWorker) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.clean(ctx)
+			d.clean(ctx)
 		}
 	}
 }
 
-func (w *expiredFileWorker) clean(ctx context.Context) {
-	if err := w.runOnce(ctx); err != nil && ctx.Err() == nil {
-		logutil.BgLogger().Warn("expired file cleanup failed", zap.Error(err))
+func (d *expiredFileDaemon) clean(ctx context.Context) {
+	if err := d.runOnce(ctx); err != nil && ctx.Err() == nil {
+		d.logger().Warn("expired file cleanup failed", zap.Error(err))
 	}
 }
 
-func (w *expiredFileWorker) runOnce(ctx context.Context) error {
-	uri := handle.GetCloudStorageURI(ctx, w.param.Store)
+func (d *expiredFileDaemon) runOnce(ctx context.Context) error {
+	uri := handle.GetCloudStorageURI(ctx, d.param.Store)
 	if uri == "" {
 		return nil
 	}
-	err := (&ImportCleaner{}).CleanExpiredFiles(ctx, w.param.TaskManager, uri)
+	err := (&ImportCleaner{}).CleanExpiredFiles(ctx, d.param.TaskManager, uri)
 	if err != nil && ctx.Err() == nil {
 		dxfmetric.ScheduleEventCounter.WithLabelValues("-", dxfmetric.EventExpiredFileCleanupFailed).Inc()
 	}
 	return err
 }
 
-func newExpiredFileWorker(param scheduler.OwnerWorkerParam) scheduler.OwnerWorker {
+func newExpiredFileDaemon(param scheduler.OwnerDaemonParam) scheduler.OwnerDaemon {
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
-	return &expiredFileWorker{param: param}
+	return &expiredFileDaemon{param: param}
 }
 
 func init() {
-	scheduler.RegisterOwnerWorker("expired-file-cleaner", newExpiredFileWorker)
+	scheduler.RegisterOwnerDaemon("expired-file-cleaner", newExpiredFileDaemon)
 }

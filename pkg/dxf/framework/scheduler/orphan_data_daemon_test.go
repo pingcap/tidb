@@ -30,15 +30,15 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-func TestOrphanDataWorker(t *testing.T) {
-	worker := newOrphanDataWorker(OwnerWorkerParam{})
+func TestOrphanDataDaemon(t *testing.T) {
+	daemon := newOrphanDataDaemon(OwnerDaemonParam{})
 	if kerneltype.IsNextGen() {
-		require.NotNil(t, worker)
+		require.NotNil(t, daemon)
 	} else {
-		require.Nil(t, worker)
+		require.Nil(t, daemon)
 	}
 
-	isolateOwnerWorkers(t)
+	isolateOwnerDaemons(t)
 	originalURI := vardef.CloudStorageURI.Load()
 	vardef.CloudStorageURI.Store("s3://bucket")
 	t.Cleanup(func() { vardef.CloudStorageURI.Store(originalURI) })
@@ -50,18 +50,18 @@ func TestOrphanDataWorker(t *testing.T) {
 		// Tasks awaiting normal cleanup must prevent orphan deletion too.
 		return &storage.ActiveTaskSummary{Total: 1}, nil
 	})
-	RegisterOwnerWorker("orphan-data-cleaner", func(param OwnerWorkerParam) OwnerWorker {
-		return &orphanDataWorker{param: param}
+	RegisterOwnerDaemon("orphan-data-cleaner", func(param OwnerDaemonParam) OwnerDaemon {
+		return &orphanDataDaemon{param: param}
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 	mgr := NewManager(ctx, nil, taskMgr, "1", proto.NodeResourceForTest)
 	metrics.GlobalSortOrphanDataSize.WithLabelValues().Set(42)
-	mgr.startOwnerWorkers()
+	mgr.startOwnerDaemons()
 	select {
 	case <-started:
 	case <-ctx.Done():
-		t.Fatal("orphan data worker did not run immediately")
+		t.Fatal("orphan data daemon did not run immediately")
 	}
 	cancel()
 	waitManagerLoops(t, mgr)

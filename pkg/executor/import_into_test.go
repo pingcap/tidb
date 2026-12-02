@@ -647,7 +647,7 @@ func TestImportQueryRouting(t *testing.T) {
 	vardef.CloudStorageURI.Store("s3://query-sort")
 	tk.MustExec("insert into query_route_dst values (1)")
 	require.ErrorContains(t, tk.ExecToErr(sql), "target table is not empty")
-	// Only the owner keeper creates the query snapshot's GC barrier.
+	// Only the owner daemon creates the query snapshot's GC barrier.
 	gcStates := store.(kv.StorageWithPD).GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID()))
 	state, err := gcStates.GetGCState(context.Background(), pdgc.ExcludeGCBarriers(false))
 	require.NoError(t, err)

@@ -26,16 +26,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestExpiredFileWorker(t *testing.T) {
+func TestExpiredFileDaemon(t *testing.T) {
 	original := vardef.CloudStorageURI.Load()
 	t.Cleanup(func() { vardef.CloudStorageURI.Store(original) })
-	worker := newExpiredFileWorker(scheduler.OwnerWorkerParam{})
+	daemon := newExpiredFileDaemon(scheduler.OwnerDaemonParam{})
 	if kerneltype.IsNextGen() {
-		require.NotNil(t, worker)
+		require.NotNil(t, daemon)
 	} else {
-		require.Nil(t, worker)
+		require.Nil(t, daemon)
 	}
-	expired := &expiredFileWorker{}
+	expired := &expiredFileDaemon{}
 	vardef.CloudStorageURI.Store("")
 	require.NoError(t, expired.runOnce(context.Background()))
 	vardef.CloudStorageURI.Store("unsupported://sort")

@@ -23,12 +23,21 @@ import (
 	pdgc "github.com/tikv/pd/client/clients/gc"
 )
 
-// SetGCBarrier keeps GC of the store's keyspace from advancing past ts for ttl,
-// until DeleteGCBarrier is called with the same id. Setting an existing id
-// replaces its ts and ttl. On a keyspace without keyspace-level GC, PD applies
-// the barrier to the unified GC state.
+// SetGCBarrier keeps GC of the store's keyspace from advancing past ts for ttl.
+// Setting an existing id replaces its ts and ttl. On a keyspace without
+// keyspace-level GC, PD applies the barrier to the unified GC state.
 func SetGCBarrier(ctx context.Context, store kv.Storage, id string, ts uint64, ttl time.Duration) error {
-	cli, err := gcStatesClient(store)
+	return SetGCBarrierForKeyspace(ctx, store, uint32(store.GetCodec().GetKeyspaceID()), id, ts, ttl)
+}
+
+// SetGCBarrierForKeyspace keeps GC of keyspaceID from advancing past ts for ttl,
+// using the PD client of store. Setting an existing id replaces its ts and ttl.
+// On a keyspace without keyspace-level GC, PD applies the barrier to the unified
+// GC state.
+func SetGCBarrierForKeyspace(
+	ctx context.Context, store kv.Storage, keyspaceID uint32, id string, ts uint64, ttl time.Duration,
+) error {
+	cli, err := gcStatesClient(store, keyspaceID)
 	if err != nil {
 		return err
 	}
@@ -36,21 +45,10 @@ func SetGCBarrier(ctx context.Context, store kv.Storage, id string, ts uint64, t
 	return errors.Trace(err)
 }
 
-// DeleteGCBarrier removes the barrier set by SetGCBarrier. Deleting a missing
-// barrier is not an error.
-func DeleteGCBarrier(ctx context.Context, store kv.Storage, id string) error {
-	cli, err := gcStatesClient(store)
-	if err != nil {
-		return err
-	}
-	_, err = cli.DeleteGCBarrier(ctx, id)
-	return errors.Trace(err)
-}
-
-func gcStatesClient(store kv.Storage) (pdgc.GCStatesClient, error) {
+func gcStatesClient(store kv.Storage, keyspaceID uint32) (pdgc.GCStatesClient, error) {
 	s, ok := store.(kv.StorageWithPD)
 	if !ok {
 		return nil, errors.New("GC barrier requires a storage with PD")
 	}
-	return s.GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID())), nil
+	return s.GetPDClient().GetGCStatesClient(keyspaceID), nil
 }
