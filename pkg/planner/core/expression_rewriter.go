@@ -2259,12 +2259,12 @@ func (er *expressionRewriter) useCache() bool {
 	return er.sctx.IsUseCache()
 }
 
-// maskingStateWriteFuncArgs maps the functions that keep arguments in session
+// maskingStateWriteFuncArgs maps the functions that keep arguments in observable
 // state to the number of those leading arguments. SETVAR is what a user
 // variable assignment is rewritten to, and can also be called by name: it
 // keeps its value under its name, which is evaluated for every row as well.
 // GET_LOCK keeps the lock name in the session and in the lock it holds.
-var maskingStateWriteFuncArgs = map[string]int{ast.SetVar: 2, ast.LastInsertId: 1, ast.GetLock: 1}
+var maskingStateWriteFuncArgs = map[string]int{ast.SetVar: 2, ast.LastInsertId: 1, ast.GetLock: 1, ast.SetVal: 2}
 
 // enterMaskingStateWrite enters (delta 1) or leaves (delta -1) an expression
 // that keeps its argument in session state. A scalar subquery in the argument
