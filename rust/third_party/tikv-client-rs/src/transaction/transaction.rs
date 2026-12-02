@@ -91,6 +91,10 @@ pub static PREWRITE_MAX_BACKOFF: atomic::AtomicU64 = atomic::AtomicU64::new(40_0
 /// matching client-go's mutable `transaction.CommitMaxBackoff` surface.
 pub static COMMIT_MAX_BACKOFF: atomic::AtomicU64 = atomic::AtomicU64::new(40_000);
 const COMMIT_SECONDARY_MAX_BACKOFF: u64 = 41_000;
+/// client-go `TsoMaxBackoff`.
+pub(crate) const TSO_MAX_BACKOFF: u64 = 15_000;
+/// client-go `keepAliveMaxBackoff`.
+const KEEP_ALIVE_MAX_BACKOFF: u64 = 20_000;
 const PIPELINED_FLUSH_MAX_BACKOFF: u64 = 20_000;
 const CLEANUP_MAX_BACKOFF: u64 = 20_000;
 #[doc(hidden)]
@@ -2118,12 +2122,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.set_lock_resolver_context(self.lock_resolver_context.clone());
     }
 
-    /// client-go `txn.store.getTimestampWithRetry`: a timestamp from the
-    /// store's oracle.
+    /// client-go `LockKeysWithWaitTime`'s `txn.store.GetTimestampWithRetry(
+    /// retry.NewBackofferWithVars(context.Background(), TsoMaxBackoff, nil),
+    /// txn.scope)`.
     async fn store_timestamp(&self) -> Result<Timestamp> {
+        let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::default(), TSO_MAX_BACKOFF);
         self.lock_resolver_context
             .store_oracle
-            .get_timestamp(&self.rpc)
+            .get_timestamp_with_retry(&self.rpc, &mut bo)
             .await
     }
 
@@ -6356,7 +6362,15 @@ impl<PdC: PdClient> Transaction<PdC> {
                         {
                             break;
                         }
-                        let now = match store_oracle.get_timestamp(&rpc).await {
+                        // client-go `keepAlive`: `GetTimestampWithRetry` on
+                        // `NewBackofferWithVars(context.Background(),
+                        // keepAliveMaxBackoff, c.txn.vars)`.
+                        let mut bo = RetryBackoffer::with_variables(
+                            crate::async_util::Cancellation::default(),
+                            KEEP_ALIVE_MAX_BACKOFF,
+                            commit_settings.variables.clone(),
+                        );
+                        let now = match store_oracle.get_timestamp_with_retry(&rpc, &mut bo).await {
                             Ok(now) => now,
                             Err(error) => {
                                 log::warn!(error:% = error; "keepAlive get tso fail");
@@ -7146,26 +7160,24 @@ impl<PdC: PdClient> Clone for Committer<PdC> {
 }
 
 impl<PdC: PdClient> Committer<PdC> {
-    /// client-go `c.store.getTimestampWithRetry(bo)` on a Backoffer made from
-    /// the current ctx.
-    async fn store_timestamp(&self) -> Result<Timestamp> {
-        self.store_timestamp_with_bo(&crate::trace::BoSpanSlot::from_current())
+    /// client-go `c.store.GetTimestampWithRetry(bo, c.txn.GetScope())`.
+    async fn store_timestamp_with_retry(&self, bo: &mut RetryBackoffer) -> Result<Timestamp> {
+        self.lock_resolver_context
+            .store_oracle
+            .get_timestamp_with_retry(&self.rpc, bo)
             .await
     }
 
-    /// client-go `c.store.getTimestampWithRetry(bo)`: a timestamp from the
-    /// store's oracle. Its span becomes `bo`'s ctx, under which PD reports.
-    async fn store_timestamp_with_bo(&self, bo: &crate::trace::BoSpanSlot) -> Result<Timestamp> {
-        let span = bo.start_span("TiKVStore.getTimestampWithRetry");
-        let result = crate::trace::with_bo_span_slot(
-            bo.clone(),
-            self.lock_resolver_context
-                .store_oracle
-                .get_timestamp(&self.rpc),
-        )
-        .await;
-        drop(span);
-        result
+    /// client-go `retry.NewBackofferWithVars(ctx, maxSleep, c.txn.vars)`,
+    /// with `bo`'s span as its ctx.
+    fn new_txn_backoffer(&self, bo: &crate::trace::BoSpanSlot, max_sleep_ms: u64) -> RetryBackoffer {
+        let mut backoffer = RetryBackoffer::with_variables(
+            crate::async_util::Cancellation::default(),
+            max_sleep_ms,
+            self.settings.variables.clone(),
+        );
+        backoffer.share_client_span_slot(bo.clone());
+        backoffer
     }
 
     fn attach_resource_group_name<R: StoreRequest>(&self, request: &mut R) {
@@ -7494,7 +7506,10 @@ impl<PdC: PdClient> Committer<PdC> {
         {
             let started = Instant::now();
             let latest = self
-                .get_timestamp_for_commit_with_bo(&prewrite_bo)
+                .get_timestamp_for_commit_with_bo(
+                    &prewrite_bo,
+                    PREWRITE_MAX_BACKOFF.load(atomic::Ordering::Relaxed),
+                )
                 .await?
                 .version();
             // client-go `commitDetail.GetLatestTsTime`.
@@ -7813,7 +7828,12 @@ impl<PdC: PdClient> Committer<PdC> {
     /// and the TTL manager must be closed without sending another heartbeat.
     async fn send_pipelined_heartbeat(&self) -> Result<bool> {
         let primary = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
-        let now = match self.store_timestamp().await {
+        // client-go `keepAlive`: `GetTimestampWithRetry` on
+        // `NewBackofferWithVars(context.Background(), keepAliveMaxBackoff,
+        // c.txn.vars)`.
+        let mut bo =
+            self.new_txn_backoffer(&crate::trace::BoSpanSlot::from_current(), KEEP_ALIVE_MAX_BACKOFF);
+        let now = match self.store_timestamp_with_retry(&mut bo).await {
             Ok(now) => now,
             Err(error) => {
                 log::warn!(error:% = error; "keepAlive get tso fail");
@@ -9268,16 +9288,23 @@ impl<PdC: PdClient> Committer<PdC> {
 
     /// client-go `txn.GetTimestampForCommit(NewBackoffer(ctx, ...))`.
     async fn get_timestamp_for_commit(&self) -> Result<Timestamp> {
-        self.get_timestamp_for_commit_with_bo(&crate::trace::BoSpanSlot::from_current())
+        // client-go `GetTimestampForCommit(retry.NewBackofferWithVars(ctx,
+        // TsoMaxBackoff, c.txn.vars), ...)`.
+        self.get_timestamp_for_commit_with_bo(&crate::trace::BoSpanSlot::from_current(), TSO_MAX_BACKOFF)
             .await
     }
 
     /// client-go `txn.GetTimestampForCommit(bo, ...)`.
+    /// `bo` and `max_sleep_ms` are the ctx span and budget of the caller's
+    /// Backoffer.
     async fn get_timestamp_for_commit_with_bo(
         &self,
         bo: &crate::trace::BoSpanSlot,
+        max_sleep_ms: u64,
     ) -> Result<Timestamp> {
-        let first = self.store_timestamp_with_bo(bo).await?;
+        let first = self
+            .store_timestamp_with_retry(&mut self.new_txn_backoffer(bo, max_sleep_ms))
+            .await?;
         let expected = self.settings.commit_wait_until_tso;
         if expected == 0 || first.version() > expected {
             return Ok(first);
@@ -9314,7 +9341,6 @@ impl<PdC: PdClient> Committer<PdC> {
                 timeout.as_millis().try_into().unwrap_or(u64::MAX),
             );
             backoffer.share_client_span_slot(bo.copied());
-            let lag_bo = backoffer.client_span_slot();
             let mut last = first.clone();
             while last.version() <= expected {
                 if backoffer
@@ -9331,7 +9357,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     });
                 }
                 attempts = attempts.saturating_add(1);
-                last = self.store_timestamp_with_bo(&lag_bo).await?;
+                last = self.store_timestamp_with_retry(&mut backoffer).await?;
             }
             Ok(last)
         }
@@ -9395,7 +9421,12 @@ impl<PdC: PdClient> Committer<PdC> {
         if !matches!(error, Error::AssertionFailed(_)) {
             return error;
         }
-        let timestamp = match self.get_timestamp_for_commit().await {
+        // client-go `checkSchemaOnAssertionFail`: `GetTimestampWithRetry(
+        // retry.NewBackofferWithVars(ctx, TsoMaxBackoff, c.txn.vars), ...)`,
+        // not `GetTimestampForCommit`.
+        let mut bo =
+            self.new_txn_backoffer(&crate::trace::BoSpanSlot::from_current(), TSO_MAX_BACKOFF);
+        let timestamp = match self.store_timestamp_with_retry(&mut bo).await {
             Ok(timestamp) => timestamp,
             Err(timestamp_error) => return timestamp_error,
         };
@@ -10192,7 +10223,12 @@ impl<PdC: PdClient> Committer<PdC> {
                             // are deliberately not repeated at this boundary.
                             // client-go `actionCommit` retries on its batch
                             // Backoffer, whose ctx the commit's sends set.
-                            commit_version = self.get_timestamp_for_commit_with_bo(bo).await?;
+                            commit_version = self
+                                .get_timestamp_for_commit_with_bo(
+                                    bo,
+                                    COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed),
+                                )
+                                .await?;
                             continue;
                         } else {
                             return Err(Error::KeyError(key_err));

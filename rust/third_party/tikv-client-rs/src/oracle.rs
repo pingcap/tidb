@@ -444,6 +444,57 @@ impl StoreOracle {
         }
     }
 
+    /// client-go `KVStore.getTimestampWithRetry` (global scope): the
+    /// oracle's timestamp, retried with `BoPDRPC` until `bo`'s budget is
+    /// spent. The call reports under a `TiKVStore.getTimestampWithRetry`
+    /// span that becomes `bo`'s ctx.
+    pub async fn get_timestamp_with_retry<PdC: crate::PdClient + ?Sized>(
+        &self,
+        pd: &std::sync::Arc<PdC>,
+        bo: &mut crate::retry::RetryBackoffer,
+    ) -> crate::Result<crate::Timestamp> {
+        let slot = bo.client_span_slot();
+        let span = slot.start_span("TiKVStore.getTimestampWithRetry");
+        let result = async {
+            loop {
+                let mut result =
+                    crate::trace::with_bo_span_slot(slot.clone(), self.get_timestamp(pd)).await;
+                // "mockGetTSErrorInRetry should wait MockCommitErrorOnce
+                // first, then will run into retry() logic. Then
+                // mockGetTSErrorInRetry will return retryable error when
+                // first retry."
+                if crate::util::eval_failpoint_async("mockGetTSErrorInRetry", |value| value)
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .is_some_and(|value| value == "true")
+                    && crate::util::eval_failpoint("mockCommitErrorOpt", |_| ())
+                        .ok()
+                        .flatten()
+                        .is_none()
+                {
+                    result = Err(crate::Error::PdServerTimeout(crate::error::new_pd_server_timeout(
+                        "mock PD timeout",
+                    )));
+                }
+                match result {
+                    Ok(timestamp) => return Ok(timestamp),
+                    Err(error) => bo
+                        .backoff(
+                            crate::retry::BO_PD_RPC,
+                            format!("get timestamp failed: {error}"),
+                        )
+                        .await
+                        .map_err(crate::Error::from)?,
+                }
+            }
+        }
+        .await;
+        drop(span);
+        result
+    }
+
     /// client-go `getTimestampWithRetry`'s oracle call, global scope.
     pub async fn get_timestamp<PdC: crate::PdClient + ?Sized>(
         &self,
@@ -468,5 +519,45 @@ impl StoreOracle {
                 Ok(timestamp)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod store_oracle_retry_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::oracles::MockOracle;
+    use super::StoreOracle;
+    use crate::async_util::Cancellation;
+    use crate::retry::RetryBackoffer;
+    use crate::TimestampExt;
+
+    /// client-go `getTimestampWithRetry`: an oracle error is backed off as
+    /// `BoPDRPC` and the call retried within the Backoffer's budget.
+    #[tokio::test]
+    async fn get_timestamp_with_retry_backs_off_pd_rpc_until_the_oracle_answers() {
+        let oracle = Arc::new(MockOracle::new());
+        oracle.disable();
+        let store = StoreOracle::default();
+        store.set(oracle.clone());
+        let pd = Arc::new(crate::mock::MockPdClient::default());
+
+        let recovered = Arc::clone(&oracle);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            recovered.enable();
+        });
+        let mut bo = RetryBackoffer::new(Cancellation::default(), 15_000);
+        let timestamp = store.get_timestamp_with_retry(&pd, &mut bo).await.unwrap();
+        assert!(timestamp.version() > 0);
+        assert!(bo.times_by_type().get("pdRPC").copied().unwrap_or(0) >= 1, "{:?}", bo.times_by_type());
+
+        // An oracle that never answers fails once the budget is spent.
+        oracle.disable();
+        let mut bo = RetryBackoffer::new(Cancellation::default(), 600);
+        let error = store.get_timestamp_with_retry(&pd, &mut bo).await.unwrap_err();
+        // client-go `BoPDRPC` gives up with its `ErrPDServerTimeout`.
+        assert!(matches!(error, crate::Error::PdServerTimeout(_)), "{error:?}");
     }
 }

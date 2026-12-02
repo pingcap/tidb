@@ -448,9 +448,15 @@ impl<PdC: PdClient> Client<PdC> {
     /// # });
     /// ```
     pub async fn current_timestamp(&self) -> Result<Timestamp> {
+        // client-go `KVStore.CurrentTimestamp` (and `Begin`): `getTimestampWithRetry`
+        // on `retry.NewBackofferWithVars(context.Background(), TsoMaxBackoff, nil)`.
+        let mut bo = crate::retry::RetryBackoffer::new(
+            crate::async_util::Cancellation::default(),
+            super::transaction::TSO_MAX_BACKOFF,
+        );
         self.lock_resolver_context
             .store_oracle
-            .get_timestamp(&self.pd)
+            .get_timestamp_with_retry(&self.pd, &mut bo)
             .await
     }
 

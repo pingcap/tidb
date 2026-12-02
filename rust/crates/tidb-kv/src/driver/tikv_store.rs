@@ -541,6 +541,16 @@ impl<PdC: PdClient> TikvStore<PdC> {
         }
     }
 
+    /// Go `KVStore.CurrentTimestamp(oracle.GlobalTxnScope)`, the timestamp
+    /// `KVStore.Begin` takes when given no start timestamp:
+    /// `getTimestampWithRetry` on a `TsoMaxBackoff` Backoffer, waited for on
+    /// the caller.
+    pub fn current_timestamp(&self) -> Result<u64, String> {
+        self.block_on(self.store.current_timestamp())
+            .map(|timestamp| tikv_client::TimestampExt::version(&timestamp))
+            .map_err(|error| error.to_string())
+    }
+
     /// Go `store.GetOracle().GetTimestampAsync(ctx, &oracle.Option{TxnScope:
     /// oracle.GlobalTxnScope})`: a timestamp request dispatched now on the
     /// store's oracle, waited for by [`StoreTimestampFuture::wait`].

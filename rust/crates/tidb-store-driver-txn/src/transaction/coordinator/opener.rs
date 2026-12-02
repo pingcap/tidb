@@ -337,10 +337,11 @@ where
     ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         let start_ts = match start_ts {
             Some(start_ts) => start_ts,
+            // Go `KVStore.Begin`: `getTimestampWithRetry` on a
+            // `TsoMaxBackoff` Backoffer.
             None => self
                 .store
-                .get_timestamp_async()
-                .wait()
+                .current_timestamp()
                 .map_err(tidb_kv::Error::from)?,
         };
         if start_ts == 0 {
