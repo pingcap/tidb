@@ -77,7 +77,7 @@ func TestQueryGCDaemonFilter(t *testing.T) {
 				}
 			}
 			d := &queryGCBarrierDaemon{param: scheduler.OwnerDaemonParam{TaskManager: taskMgr}}
-			require.NoError(t, d.runOnce(context.Background()))
+			d.runOnce(context.Background())
 		})
 	}
 }
@@ -128,7 +128,7 @@ func TestQueryGCBarrierDaemonSetsBarrier(t *testing.T) {
 			},
 			ksIDs: make(map[string]uint32),
 		}
-		require.NoError(t, d.runOnce(ctx))
+		d.runOnce(ctx)
 	}
 
 	runForQuery(nil, proto.StepInit)

@@ -86,28 +86,30 @@ func queryGCBarrierID(readTS uint64) string {
 
 // Run implements scheduler.OwnerDaemon.
 func (d *queryGCBarrierDaemon) Run(ctx context.Context) {
+	d.runOnce(ctx)
 	ticker := time.NewTicker(queryGCBarrierInterval)
 	defer ticker.Stop()
 	for {
-		if err := d.runOnce(ctx); err != nil && ctx.Err() == nil {
-			d.logger().Warn("get tasks for query gc barrier daemon failed", zap.Error(err))
-		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			d.runOnce(ctx)
 		}
 	}
 }
 
-func (d *queryGCBarrierDaemon) runOnce(ctx context.Context) error {
+func (d *queryGCBarrierDaemon) runOnce(ctx context.Context) {
 	tasks, err := d.param.TaskManager.GetAllTasks(ctx)
 	if err != nil {
-		return err
+		if ctx.Err() == nil {
+			d.logger().Warn("get tasks for query gc barrier daemon failed", zap.Error(err))
+		}
+		return
 	}
 	for _, basic := range tasks {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return
 		}
 		if basic.Type != proto.ImportInto || basic.IsDone() || !d.needKeep(basic) {
 			continue
@@ -116,7 +118,6 @@ func (d *queryGCBarrierDaemon) runOnce(ctx context.Context) error {
 			d.logger().Warn("keep query snapshot failed", zap.Int64("task-id", basic.ID), zap.Error(err))
 		}
 	}
-	return nil
 }
 
 func (d *queryGCBarrierDaemon) keepTask(ctx context.Context, taskID int64) error {
