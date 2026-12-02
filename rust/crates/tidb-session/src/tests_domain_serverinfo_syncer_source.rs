@@ -596,6 +596,31 @@ fn closest_adaptive_balances_zones_and_updates_existing_sessions() {
     assert!(!topology.adaptive_enabled());
 }
 
+/// Go `TestReplicaRead`'s `GetReplicaReadUnadjusted`: the session's
+/// `tidb_replica_read` as set, even for a statement replica read cannot
+/// serve (which reads the leader otherwise).
+#[test]
+fn get_replica_read_unadjusted_returns_the_session_value() {
+    use tidb_kv::ReplicaReadType;
+    let session = crate::Session::new();
+    assert_eq!(
+        session.effective_replica_read(ReplicaReadType::Follower, false),
+        ReplicaReadType::Leader
+    );
+    let _unadjusted = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/sessionctx/variable/GetReplicaReadUnadjusted",
+        "return(true)",
+    );
+    assert_eq!(
+        session.effective_replica_read(ReplicaReadType::Follower, false),
+        ReplicaReadType::Follower
+    );
+    assert_eq!(
+        session.effective_replica_read(ReplicaReadType::Leader, false),
+        ReplicaReadType::Leader
+    );
+}
+
 #[test]
 fn cluster_metadata_instance_uses_local_status_identity_without_discovery() {
     use crate::Session;

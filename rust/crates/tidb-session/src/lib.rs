@@ -1675,6 +1675,9 @@ impl Session {
         mode: tidb_kv::ReplicaReadType,
         read_only: bool,
     ) -> tidb_kv::ReplicaReadType {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessionctx/variable/GetReplicaReadUnadjusted").is_some() {
+            return mode;
+        }
         if !read_only || self.stmt_rc_check_ts() || self.rc_write_check_ts() {
             return tidb_kv::ReplicaReadType::Leader;
         }
