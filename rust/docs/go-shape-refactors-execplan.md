@@ -981,6 +981,18 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
+- [x] R5-71 (2026-12-03) DDL failpoints mockClearTablePlacementAndBundlesErr,
+  mockRecoverTableCommitErr, updateVersionAndTableInfoErrInStateDeleteReorganization,
+  mockVerifyRemainDataSuccess, with Go TestRecoverTableByJobIDFail /
+  ByTableNameFail, TestFlashbackSchema, TestReorgPartitionFailures "notify
+  after finalization retry" and TestAlterAddConstraintStateChange.
+  clearTablePlacementAndBundles is its own Go-named step. The serial test
+  binary never called client-go's EnableFailpoints (Go's main_test does),
+  so client failpoints such as mockCommitError were inert there. Deferred:
+  testIndexMergeIntersectionConcurrency (sequential reader),
+  mockGetCurrentVersionFailed (fresh version read only after a restart).
+  Open: Go removes a recovered table's gc_delete_range rows inside the step
+  txn (mustRollbackTxnOnError); Rust deletes them through the session pool.
 - [x] R-name (2026-12-03) named-class renames and citation fixes:
   `tidb_sqlexec::exec_sql` (Go `ExecSQL`); 104 `StmtCtx.X`/`TxnCtx.X`
   citations name the Go type (`StatementContext.X`/`TransactionContext.X`);

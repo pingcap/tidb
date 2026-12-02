@@ -802,32 +802,24 @@ fn recover_table(
             &[tidb_sqlescape::SqlArg::Signed(drop_job_id)],
         )
         .map_err(DdlPlanError::from_mysql_error)?;
-    // Go `clearTablePlacementAndBundles`.
-    {
-        let mut table = table.write();
-        if table.placement_policy_ref.take().is_some() {
-            placement_bundles.push(tidb_placement::new_bundle(table.id));
-        }
-        if let Some(partition) = table.partition.as_ref() {
-            for ordinal in 0..partition.read().definitions.len() {
-                let mut cleared = None;
-                partition.read().definitions.update(ordinal, |definition| {
-                    if definition.placement_policy_ref.take().is_some() {
-                        cleared = Some(definition.id);
-                    }
-                });
-                if let Some(id) = cleared {
-                    placement_bundles.push(tidb_placement::new_bundle(id));
-                }
-            }
-        }
-    }
+    clear_table_placement_and_bundles(&table, placement_bundles)?;
     let mut table_info = table.read().clone_like_go();
     table_info.state = SchemaState::PUBLIC;
     table_info.update_ts = start_ts;
     let meta = txn.meta();
     meta.create_table_and_set_auto_id(schema_id, &table_info, auto_ids)
         .map_err(|error| job_meta_error(&meta, error))?;
+
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockRecoverTableCommitErr").is_some_and(|val| val.bool())
+        && MOCK_RECOVER_TABLE_COMMIT_ERR_ONCE
+            .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+            .is_ok()
+    {
+        // Go ignores an Enable error here: the step's error is the label
+        // rule update's.
+        let _ = tidb_failpoint::enable("tikvclient/mockCommitErrorOpt", "return(true)");
+    }
+
     label_rules
         .push(
             label_rules::update_label_rules(
@@ -841,6 +833,42 @@ fn recover_table(
         )
         .map_err(|error| cancel_ddl_job(active, error))
 }
+
+/// Go `clearTablePlacementAndBundles`: the recovered table and its
+/// partitions lose their placement references, and each one cleared gets an
+/// empty bundle. Go's `PutRuleBundlesWithDefaultRetry` here is the step's
+/// `deliver_placement_bundles`, which puts these with the step's other
+/// bundles before the step commits.
+fn clear_table_placement_and_bundles(
+    table: &GoShared<tidb_model::TableInfo>,
+    placement_bundles: &mut Vec<tidb_placement::Bundle>,
+) -> Result<(), DdlPlanError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr").is_some() {
+        return Err(DdlPlanError::plain_refusal("mock error for clearTablePlacementAndBundles"));
+    }
+    let mut table = table.write();
+    if table.placement_policy_ref.take().is_some() {
+        placement_bundles.push(tidb_placement::new_bundle(table.id));
+    }
+    if let Some(partition) = table.partition.as_ref() {
+        for ordinal in 0..partition.read().definitions.len() {
+            let mut cleared = None;
+            partition.read().definitions.update(ordinal, |definition| {
+                if definition.placement_policy_ref.take().is_some() {
+                    cleared = Some(definition.id);
+                }
+            });
+            if let Some(id) = cleared {
+                placement_bundles.push(tidb_placement::new_bundle(id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Go `mockRecoverTableCommitErrOnce`: `mockRecoverTableCommitErr` mocks the
+/// commit error once.
+static MOCK_RECOVER_TABLE_COMMIT_ERR_ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Go `finishRecoverTable` / `finishRecoverSchema`: a recover job that found
 /// GC on enables it again, however it ended.

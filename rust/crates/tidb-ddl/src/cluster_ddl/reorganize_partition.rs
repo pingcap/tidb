@@ -945,6 +945,9 @@ pub(super) fn on_reorganize_partition(
             if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail5") {
                 return Err(error);
             }
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/updateVersionAndTableInfoErrInStateDeleteReorganization").is_some() {
+                return Err(DdlPlanError::plain_refusal("Injected error in StateDeleteReorganization"));
+            }
             active.job.schema_state = SchemaState::NONE;
             // `SetSchemaDiffForReorganizePartition` /
             // `SetSchemaDiffForPartitionModify`.

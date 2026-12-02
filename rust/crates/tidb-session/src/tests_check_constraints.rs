@@ -558,3 +558,30 @@ fn a_local_temporary_table_reuses_a_permanent_constraint_name() {
         .run("set @@global.tidb_enable_check_constraint = default")
         .unwrap();
 }
+
+/// Go `TestAlterAddConstraintStateChange` (`pkg/ddl/constraint_test.go`):
+/// `mockVerifyRemainDataSuccess` skips the remaining-rows check, so the
+/// constraint is added over a row it refuses. Go stores that row at write
+/// reorganization by clearing the shared table's in-memory constraints for
+/// the insert; this port's tables are immutable schema objects, so the row is
+/// stored before the ALTER instead (inserts always check: Go gates only
+/// exchange-partition checks on `tidb_enable_check_constraint`).
+#[test]
+fn test_alter_add_constraint_state_change() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("set @@global.tidb_enable_check_constraint = 1");
+    tk.must_exec("create table t (a int)");
+    tk.must_exec("insert into t values(12), (1)");
+
+    // StateNone -> StateWriteOnly -> StateWriteReorganization
+    let _skip = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockVerifyRemainDataSuccess", "return(true)");
+    tk.must_exec("alter table t add constraint c0 check ( a > 10)");
+    tk.must_query("select * from t").check(["12", "1"]);
+    tk.must_query("show create table t").check([
+        "t CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  CONSTRAINT `c0` CHECK ((`a` > 10))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+    ]);
+    tk.must_exec("alter table t drop constraint c0");
+    tk.must_exec("delete from t where a = 1");
+}

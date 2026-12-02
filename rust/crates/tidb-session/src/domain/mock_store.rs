@@ -345,6 +345,11 @@ impl NodeConn {
     fn mock_store(&self) -> &Arc<MockStoreDomain> {
         self.store.as_ref().expect("a session on a mock store")
     }
+    /// The channel a test build's DDL sends each schema change event to.
+    pub(crate) fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+        self.mock_store().stack.factory.ddl_event_ch()
+    }
+
     /// Go `statstestutil.HandleNextDDLEventWithTxn` for the pending events.
     pub(crate) fn handle_ddl_events(&self) -> Result<(), String> {
         // Go `statstestutil.HandleNextDDLEventWithTxn`, for every event the

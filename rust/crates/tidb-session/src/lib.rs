@@ -3043,6 +3043,12 @@ impl Session {
             .unwrap_or_else(|error| panic!("handle DDL events: {error}"));
     }
 
+    /// Go `dom.StatsHandle().DDL().DDLEventCh()` on this session's node.
+    #[doc(hidden)]
+    pub fn stats_ddl_event_ch_for_test(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+        self.node().stats_ddl_event_ch()
+    }
+
     /// Go testkit's `dom.StatsHandle().GetPhysicalTableStats(id, tblInfo)`
     /// on this session's node, without caching a miss's `PseudoTable`.
     #[doc(hidden)]

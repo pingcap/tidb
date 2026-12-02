@@ -343,6 +343,12 @@ impl TestKit {
         assert_eq!(error.error_string(), msg, "sql: {sql}");
     }
 
+    /// Go `dom.StatsHandle().DDL().DDLEventCh()`: the channel a test build's
+    /// DDL sends each schema change event to.
+    pub fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+        self.session.stats_ddl_event_ch_for_test()
+    }
+
     /// Go `tk.MustContainErrMsg(sql, msg)`.
     pub fn must_contain_err_msg(&mut self, sql: &str, msg: &str) {
         let error = self.must_exec_to_err(sql);

@@ -320,3 +320,66 @@ fn test_reorg_partition_rollback() {
         " PARTITION `pMax` VALUES LESS THAN (MAXVALUE))"
     )]);
 }
+
+/// Go `TestReorgPartitionFailures` "notify after finalization retry": the
+/// final metadata update fails once
+/// (`updateVersionAndTableInfoErrInStateDeleteReorganization`), the step is
+/// retried, and the statistics handle hears of the reorganization once, only
+/// after the final update.
+#[test]
+fn test_reorg_partition_failures_notify_after_finalization_retry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tidb_model::{ActionType, SchemaState};
+    let create = "create table t (a int unsigned PRIMARY KEY, b varchar(255), c int, key (b), key (c,b)) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30), partition pMax values less than (MAXVALUE))";
+    let alter = "alter table t reorganize partition p1,p2 into (partition p1 values less than (17), partition p1b values less than (24), partition p2 values less than (30))";
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec(create);
+    let events = tk.stats_ddl_event_ch();
+    while events.try_recv().is_ok() {}
+    let finalization_attempts = Arc::new(AtomicUsize::new(0));
+    let final_updates = Arc::new(AtomicUsize::new(0));
+    let notified_before_update = Arc::new(AtomicBool::new(false));
+    let _step = {
+        let (attempts, notified, events) =
+            (Arc::clone(&finalization_attempts), Arc::clone(&notified_before_update), events.clone());
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ == ActionType::ACTION_REORGANIZE_PARTITION && job.schema_state == SchemaState::PUBLIC {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                if !events.is_empty() {
+                    notified.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    // Fail once before publishing the final metadata, then let the job retry.
+    let _fail = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/updateVersionAndTableInfoErrInStateDeleteReorganization",
+        "1*return()",
+    );
+    let _update = {
+        let (updates, notified, events) =
+            (Arc::clone(&final_updates), Arc::clone(&notified_before_update), events.clone());
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", move |arg| {
+            let (job, _) = arg.downcast_mut::<(tidb_model::Job, Option<String>)>().expect("Go's (job, &err)");
+            if job.type_ == ActionType::ACTION_REORGANIZE_PARTITION && job.schema_state == SchemaState::NONE {
+                updates.fetch_add(1, Ordering::SeqCst);
+                if !events.is_empty() {
+                    notified.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    tk.must_exec(alter);
+    assert_eq!(finalization_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(final_updates.load(Ordering::SeqCst), 1);
+    assert!(
+        !notified_before_update.load(Ordering::SeqCst),
+        "statistics must not be notified before the final metadata update can fail"
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events.try_recv().unwrap().action_type(), ActionType::ACTION_REORGANIZE_PARTITION);
+    tk.must_exec("admin check table t");
+}

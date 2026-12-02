@@ -4787,6 +4787,10 @@ impl CheckConstraintValidator for KvTableIndexBackfiller {
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), DdlPlanError> {
+        // Inject a fail-point to skip the remaining records check.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockVerifyRemainDataSuccess").is_some_and(|val| val.bool()) {
+            return Ok(());
+        }
         use tidb_hack::GoToLower;
         let constraint_name = plan.constraint_name.go_to_lower();
         let expr_string = plan
