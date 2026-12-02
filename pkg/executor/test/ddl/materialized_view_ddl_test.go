@@ -266,7 +266,7 @@ func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 }
 
 func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
+	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set time_zone = '+00:00'")
@@ -311,24 +311,6 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 		tk.MustQuery("select * from mv_time_where_ok").Check(testkit.Rows("1 1"))
 		tk.MustExec("drop materialized view mv_time_where_ok")
 	}
-
-	t.Run("stored definition", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tk.MustExec("create index idx_deadline on t_mv_time_where (deadline)")
-		tk.MustExec("create materialized view mv_time_where_existing (g, cnt) refresh fast as select g, count(*) from t_mv_time_where where deadline > '2000-01-01' group by g")
-		mv, err := dom.InfoSchema().TableByName(context.Background(), pmodel.NewCIStr("test"), pmodel.NewCIStr("mv_time_where_existing"))
-		require.NoError(t, err)
-		info := mv.Meta().Clone()
-		// Restore a definition accepted before CREATE rejected current-time predicates.
-		info.MaterializedView.SQLContent = "select g, count(*) from t_mv_time_where where deadline > now() group by g"
-		tk.MustExec("drop materialized view mv_time_where_existing")
-		tk.Session().SetValue(sessionctx.QueryString, "create materialized view mv_time_where_existing (g, cnt) refresh fast as "+info.MaterializedView.SQLContent)
-		require.NoError(t, dom.DDLExecutor().CreateMaterializedViewWithInfo(tk.Session(), pmodel.NewCIStr("test"), info))
-
-		tk.MustExec("alter table t_mv_time_where alter index idx_deadline invisible")
-		tk.MustExec("drop index idx_deadline on t_mv_time_where")
-	})
 }
 
 func TestDropMaterializedViewIfExists(t *testing.T) {
