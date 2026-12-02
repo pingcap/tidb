@@ -89,35 +89,26 @@ func (w *worker) prepareMViewBuildTask(ctx context.Context, job *model.Job, mvie
 	}, nil
 }
 
-// mviewBuildTaskError marks a failure of a finished build task. Retrying the DDL
-// step would only reload the same task, so the job must roll back instead.
-type mviewBuildTaskError struct{ err error }
-
-func (e *mviewBuildTaskError) Error() string { return e.err.Error() }
-
-// Cause keeps the original error code visible to errors.Cause and job.Error.
-func (e *mviewBuildTaskError) Cause() error { return e.err }
-
-func (e *mviewBuildTaskError) Unwrap() error { return e.err }
-
-func isMViewBuildTaskError(err error) bool {
-	var taskErr *mviewBuildTaskError
-	return goerrors.As(err, &taskErr)
-}
-
-// shouldRollbackCreateMViewBuild reports whether a build error ends the
-// CREATE MATERIALIZED VIEW job instead of retrying the step.
-func shouldRollbackCreateMViewBuild(err error, jobErrCnt int64) bool {
-	return isMViewBuildTaskError(err) || !isRetryableJobError(err, jobErrCnt)
+// A failed task cannot be rerun by retrying the DDL step.
+func (w *worker) mviewBuildTaskFailed(ctx context.Context, importJobID int64) bool {
+	if importJobID == 0 || !w.usesMViewDistTask() {
+		return false
+	}
+	mgr, err := storage.GetDXFSvcTaskMgr()
+	if err != nil {
+		return false
+	}
+	task, err := mgr.GetTaskByKeyWithHistory(ctx, taskkey.ForJob(importJobID))
+	return err == nil && (task.State == proto.TaskStateFailed || task.State == proto.TaskStateReverted)
 }
 
 func mviewBuildReadTS(data []byte) (uint64, error) {
 	var meta taskinfo.TaskMeta
 	if err := json.Unmarshal(data, &meta); err != nil {
-		return 0, err
+		return 0, dbterror.ErrInvalidDDLJob.GenWithStack("create materialized view: invalid build task metadata: %s", err.Error())
 	}
 	if meta.Plan.QuerySource == nil || meta.Plan.QuerySource.ReadTS == 0 {
-		return 0, errors.New("MV build task has no read timestamp")
+		return 0, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: build task has no read timestamp")
 	}
 	return meta.Plan.QuerySource.ReadTS, nil
 }
@@ -185,11 +176,8 @@ func (w *worker) executeDistCreateMV(stepCtx context.Context, job *model.Job, mv
 		}
 		var err error
 		finished, err = handle.WaitTaskDoneOrPausedWithResult(waitCtx, task.ID)
-		if finished != nil && (finished.State == proto.TaskStateFailed || finished.State == proto.TaskStateReverted) {
-			if finished.Error != nil {
-				err = finished.Error
-			}
-			return &mviewBuildTaskError{err: err}
+		if finished != nil && finished.Error != nil && (finished.State == proto.TaskStateFailed || finished.State == proto.TaskStateReverted) {
+			return finished.Error
 		}
 		return err
 	})
@@ -201,7 +189,7 @@ func (w *worker) executeDistCreateMV(stepCtx context.Context, job *model.Job, mv
 	}
 	readTS, err := mviewBuildReadTS(finished.Meta)
 	if err != nil {
-		return &mviewBuildTaskError{err: err}
+		return err
 	}
 	return w.setCreateMaterializedViewBuildReadTSInReorgCtx(job.ID, readTS)
 }

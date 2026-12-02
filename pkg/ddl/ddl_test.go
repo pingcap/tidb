@@ -307,9 +307,9 @@ func (w *worker) StopMViewBuildForTest(ctx context.Context, job *model.Job) erro
 	return w.stopMViewDistTask(ctx, job)
 }
 
-// ShouldRollbackCreateMViewBuildForTest exposes the build error policy.
-func ShouldRollbackCreateMViewBuildForTest(err error) bool {
-	return shouldRollbackCreateMViewBuild(err, 0)
+// MViewBuildTaskFailedForTest checks the persisted build task state.
+func (w *worker) MViewBuildTaskFailedForTest(ctx context.Context, importJobID int64) bool {
+	return w.mviewBuildTaskFailed(ctx, importJobID)
 }
 
 // ExecuteMViewBuildForTest reconnects to a task and returns its build snapshot.

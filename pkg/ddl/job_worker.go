@@ -104,13 +104,10 @@ type jobContext struct {
 	// per job step fields, they will be changed on each call of transitOneJobStep.
 	// stepCtx is initilaized and destroyed for each job step except reorg job,
 	// which returns timeout error periodically.
-	stepCtx              context.Context
-	stepCtxCancel        context.CancelCauseFunc
-	reorgTimeoutOccurred bool
-	inInnerRunOneJobStep bool // Only used for multi-schema change DDL job.
-	// mustRollbackTxnOnError requires an errored or cancelled step to discard its
-	// entire transaction before persisting the updated job. Internal SQL can flush
-	// statement buffers, and multi-schema batches can update multiple tables.
+	stepCtx                context.Context
+	stepCtxCancel          context.CancelCauseFunc
+	reorgTimeoutOccurred   bool
+	inInnerRunOneJobStep   bool // Only used for multi-schema change DDL job.
 	mustRollbackTxnOnError bool
 	// multiSchemaDiff accumulates related-table updates while sub-jobs cross
 	// the non-revertible boundary in the same transaction.

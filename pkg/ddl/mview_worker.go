@@ -318,7 +318,7 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 			if dbterror.ErrPausedDDLJob.Equal(err) || dbterror.ErrWaitReorgTimeout.Equal(err) {
 				return ver, nil
 			}
-			if shouldRollbackCreateMViewBuild(err, job.ErrorCount) {
+			if !isRetryableJobError(err, job.ErrorCount) || w.mviewBuildTaskFailed(jobCtx.stepCtx, args.ImportJobID) {
 				job.State = model.JobStateRollingback
 			}
 			return ver, errors.Trace(err)

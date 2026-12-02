@@ -311,31 +311,54 @@ func TestMViewBuildLostSubmitResponse(t *testing.T) {
 }
 
 func TestMViewBuildFailedTask(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewBuildImportJob", "return")
 	for name, tc := range map[string]struct {
-		code *terror.Error
-		err  error
+		state proto.TaskState
+		code  *terror.Error
+		err   error
 	}{
-		"non-retryable": {plannererrors.ErrWrongValueCountOnRow, plannererrors.ErrWrongValueCountOnRow.GenWithStackByArgs(1)},
-		// Retrying the DDL step cannot rerun a failed task, even for a
-		// retryable error code.
-		"retryable": {storeerr.ErrTxnAbortedByGC, storeerr.ErrTxnAbortedByGC.GenWithStackByArgs(1, 2)},
+		"non-retryable": {proto.TaskStateFailed, plannererrors.ErrWrongValueCountOnRow, plannererrors.ErrWrongValueCountOnRow.GenWithStackByArgs(1)},
+		"retryable":     {proto.TaskStateReverted, storeerr.ErrTxnAbortedByGC, storeerr.ErrTxnAbortedByGC.GenWithStackByArgs(1, 2)},
+		"unknown":       {proto.TaskStateFailed, nil, errors.New("import job cancelled by user")},
+		"no error":      {proto.TaskStateReverted, nil, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newMViewTaskTest(t, nil)
 			key := taskkey.ForJob(f.importJobID)
 			id, err := f.mgr.CreateTask(f.ctx, key, proto.ImportInto, f.store.GetKeyspace(), 1, "", 1, proto.ExtraParams{}, f.meta)
 			require.NoError(t, err)
-			require.NoError(t, f.mgr.FailTask(f.ctx, id, proto.TaskStatePending, tc.err))
 			worker := ddl.NewMViewBuildWorkerForTest(f.ctx, f.store, f.pool)
+			require.False(t, worker.MViewBuildTaskFailedForTest(f.ctx, f.importJobID))
+			require.NoError(t, f.mgr.FailTask(f.ctx, id, proto.TaskStatePending, tc.err))
+			_, err = f.mgr.ExecuteSQLWithNewSession(f.ctx, "update mysql.tidb_global_task set state = %? where id = %?", tc.state, id)
+			require.NoError(t, err)
 			_, err = worker.ExecuteMViewBuildForTest(f.ctx, f.job, &model.TableInfo{ID: f.job.TableID})
-			require.True(t, tc.code.Equal(err), "%v", err)
-			require.True(t, ddl.ShouldRollbackCreateMViewBuildForTest(err), "%v", err)
+			require.Error(t, err)
+			if tc.code != nil {
+				require.True(t, tc.code.Equal(err), "%v", err)
+			}
+			require.True(t, worker.MViewBuildTaskFailedForTest(f.ctx, f.importJobID))
 			task, err := f.mgr.GetTaskByKeyWithHistory(f.ctx, key)
 			require.NoError(t, err)
 			require.Equal(t, id, task.ID)
-			require.Equal(t, proto.TaskStateFailed, task.State)
+			require.Equal(t, tc.state, task.State)
 		})
 	}
+
+	t.Run("invalid snapshot", func(t *testing.T) {
+		f := newMViewTaskTest(t, nil)
+		key := taskkey.ForJob(f.importJobID)
+		meta, err := json.Marshal(taskinfo.TaskMeta{JobID: f.importJobID})
+		require.NoError(t, err)
+		id, err := f.mgr.CreateTask(f.ctx, key, proto.ImportInto, f.store.GetKeyspace(), 1, "", 1, proto.ExtraParams{}, meta)
+		require.NoError(t, err)
+		_, err = f.mgr.ExecuteSQLWithNewSession(f.ctx, "update mysql.tidb_global_task set state = %? where id = %?", proto.TaskStateSucceed, id)
+		require.NoError(t, err)
+		worker := ddl.NewMViewBuildWorkerForTest(f.ctx, f.store, f.pool)
+		require.False(t, worker.MViewBuildTaskFailedForTest(f.ctx, f.importJobID))
+		_, err = worker.ExecuteMViewBuildForTest(f.ctx, f.job, &model.TableInfo{ID: f.job.TableID})
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "%v", err)
+	})
 }
 
 func TestMViewBuildDDLControl(t *testing.T) {
