@@ -952,6 +952,9 @@ func (local *Backend) FlushAllEngines(parentCtx context.Context) (err error) {
 // CleanupAllLocalEngines performs best-effort cleanup for all local engines.
 // Failures are logged internally and not returned to the caller.
 func (local *Backend) CleanupAllLocalEngines(ctx context.Context) {
+	if local == nil || local.engineMgr == nil {
+		return
+	}
 	local.engineMgr.cleanupAllLocalEngines(ctx)
 }
 
@@ -1850,7 +1853,7 @@ func (local *Backend) GetImportedKVCount(engineUUID uuid.UUID) int64 {
 // invalid. Caller must use SetTSBeforeImportEngine to set a valid TS before import
 // the engine.
 func (local *Backend) ResetEngineSkipAllocTS(ctx context.Context, engineUUID uuid.UUID) error {
-	return local.engineMgr.resetEngine(ctx, engineUUID, true)
+	return local.engineMgr.resetEngine(ctx, engineUUID, 0)
 }
 
 // SetTSBeforeImportEngine allocates a new TS for the engine before it is imported.
@@ -1910,6 +1913,12 @@ func (local *Backend) UnsafeImportAndReset(ctx context.Context, engineUUID uuid.
 	failpoint.Inject("mockUnsafeImportAndResetError", func() {
 		failpoint.Return(errors.New("mock unsafe import and reset error"))
 	})
+	// Allocate before import so a failed allocation leaves data and import counters unchanged.
+	physical, logical, err := local.engineMgr.GetTS(ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	nextTS := oracle.ComposeTS(physical, logical)
 	// DO NOT call be.abstract.CloseEngine()! The engine should still be writable after
 	// calling UnsafeImportAndReset().
 	logger := log.Wrap(tidblogutil.Logger(ctx)).With(
@@ -1920,7 +1929,7 @@ func (local *Backend) UnsafeImportAndReset(ctx context.Context, engineUUID uuid.
 	if err := closedEngine.Import(ctx, regionSplitSize, regionSplitKeys); err != nil {
 		return err
 	}
-	return local.engineMgr.resetEngine(ctx, engineUUID, false)
+	return local.engineMgr.resetEngine(ctx, engineUUID, nextTS)
 }
 
 func engineSSTDir(storeDir string, engineUUID uuid.UUID) string {

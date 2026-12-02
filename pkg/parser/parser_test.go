@@ -116,7 +116,7 @@ func TestSimple(t *testing.T) {
 		"delayed", "high_priority", "low_priority",
 		"cumeDist", "denseRank", "firstValue", "lag", "lastValue", "lead", "nthValue", "ntile",
 		"over", "percentRank", "rank", "row", "rows", "rowNumber", "window", "linear",
-		"match", "until", "placement", "tablesample", "failedLoginAttempts", "passwordLockTime",
+		"masking", "match", "until", "placement", "tablesample", "failedLoginAttempts", "passwordLockTime",
 		// TODO: support the following keywords
 		// "with",
 	}
@@ -5941,6 +5941,9 @@ func TestPrivilege(t *testing.T) {
 		{"GRANT EXECUTE ON PROCEDURE mydb.myproc TO 'someuser'@'somehost'", true, "GRANT EXECUTE ON PROCEDURE `mydb`.`myproc` TO `someuser`@`somehost`"},
 		{"GRANT APPLICATION_PASSWORD_ADMIN,AUDIT_ADMIN ON *.* TO 'root'@'localhost'", true, "GRANT APPLICATION_PASSWORD_ADMIN, AUDIT_ADMIN ON *.* TO `root`@`localhost`"},
 		{"GRANT LOAD FROM S3, SELECT INTO S3, INVOKE LAMBDA, INVOKE SAGEMAKER, INVOKE COMPREHEND ON *.* TO 'root'@'localhost'", true, "GRANT LOAD FROM S3, SELECT INTO S3, INVOKE LAMBDA, INVOKE SAGEMAKER, INVOKE COMPREHEND ON *.* TO `root`@`localhost`"},
+		{"GRANT CREATE MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT CREATE MASKING POLICY ON *.* TO `security_admin`@`%`"},
+		{"GRANT ALTER MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT ALTER MASKING POLICY ON *.* TO `security_admin`@`%`"},
+		{"GRANT DROP MASKING POLICY ON *.* TO 'security_admin'@'%'", true, "GRANT DROP MASKING POLICY ON *.* TO `security_admin`@`%`"},
 		{"GRANT PROXY ON 'localuser'@'localhost' TO 'externaluser'@'somehost'", true, "GRANT PROXY ON `localuser`@`localhost` TO `externaluser`@`somehost`"},
 		{"GRANT PROXY ON ''@'' TO 'root'@'localhost' WITH GRANT OPTION", true, "GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION"},
 		{"GRANT PROXY ON 'proxied_user' TO 'proxy_user1', 'proxy_user2'", true, "GRANT PROXY ON `proxied_user`@`%` TO `proxy_user1`@`%`, `proxy_user2`@`%`"},
@@ -5964,6 +5967,9 @@ func TestPrivilege(t *testing.T) {
 		{"REVOKE EXECUTE ON FUNCTION db.func FROM 'user'@'localhost'", true, "REVOKE EXECUTE ON FUNCTION `db`.`func` FROM `user`@`localhost`"},
 		{"REVOKE EXECUTE ON PROCEDURE db.func FROM 'user'@'localhost'", true, "REVOKE EXECUTE ON PROCEDURE `db`.`func` FROM `user`@`localhost`"},
 		{"REVOKE APPLICATION_PASSWORD_ADMIN,AUDIT_ADMIN ON *.* FROM 'root'@'localhost'", true, "REVOKE APPLICATION_PASSWORD_ADMIN, AUDIT_ADMIN ON *.* FROM `root`@`localhost`"},
+		{"REVOKE CREATE MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE CREATE MASKING POLICY ON *.* FROM `security_admin`@`%`"},
+		{"REVOKE ALTER MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE ALTER MASKING POLICY ON *.* FROM `security_admin`@`%`"},
+		{"REVOKE DROP MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE DROP MASKING POLICY ON *.* FROM `security_admin`@`%`"},
 		{"revoke all privileges, grant option from u1", true, "REVOKE ALL, GRANT OPTION ON *.* FROM `u1`@`%`"},                             // special case syntax
 		{"revoke all privileges, grant option from u1, u2, u3", true, "REVOKE ALL, GRANT OPTION ON *.* FROM `u1`@`%`, `u2`@`%`, `u3`@`%`"}, // special case syntax
 	}
@@ -8992,6 +8998,99 @@ func TestTableAffinityOption(t *testing.T) {
 	}
 
 	RunTest(t, table, false, false)
+}
+
+func TestTableAffinityPolicy(t *testing.T) {
+	table := []testCase{
+		{"alter table t AFFINITY_POLICY = 'fixed'", true, "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'"},
+		{"alter table t affinity_policy 'AUTO'", true, "ALTER TABLE `t` AFFINITY_POLICY = 'AUTO'"},
+		{"alter table t affinity_policy = \"fixed\"", true, "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'"},
+		{"alter table t AFFINITY_POLICY = ''", true, "ALTER TABLE `t` AFFINITY_POLICY = ''"},
+		{"alter table t partition p0 AFFINITY_POLICY = 'auto'", true, "ALTER TABLE `t` PARTITION `p0` AFFINITY_POLICY = 'auto'"},
+		{"alter table t partition `p 1` affinity_policy 'Fixed'", true, "ALTER TABLE `t` PARTITION `p 1` AFFINITY_POLICY = 'Fixed'"},
+		{"alter table t algorithm=default affinity_policy='fixed'", true, "ALTER TABLE `t` ALGORITHM = DEFAULT AFFINITY_POLICY = 'fixed'"},
+		{"alter table t algorithm=default partition p0 affinity_policy='auto'", true, "ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p0` AFFINITY_POLICY = 'auto'"},
+		// AFFINITY_POLICY remains an ordinary identifier outside the policy clause.
+		{"create table affinity_policy (affinity_policy int)", true, "CREATE TABLE `affinity_policy` (`affinity_policy` INT)"},
+		{"call affinity_policy()", true, "CALL `affinity_policy`()"},
+		{"call affinity_policy", true, "CALL `affinity_policy`()"},
+		{"select affinity_policy()", true, "SELECT AFFINITY_POLICY()"},
+
+		// The value is a string.
+		{"alter table t AFFINITY_POLICY = DEFAULT", false, ""},
+		{"alter table t AFFINITY_POLICY = fixed", false, ""},
+		{"alter table t AFFINITY_POLICY = 1", false, ""},
+		{"alter table t AFFINITY_POLICY", false, ""},
+		// A policy is the only action, with an optional leading ALGORITHM.
+		{"create table t (a int) AFFINITY_POLICY = 'fixed'", false, ""},
+		{"create table t (a int) partition by hash(a) (partition p0 AFFINITY_POLICY = 'fixed')", false, ""},
+		{"alter table t `affinity_policy` = 'fixed'", false, ""},
+		{"alter table t partition p0 unknown_option = 'fixed'", false, ""},
+		{"alter table t partition p0, p1 AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t AFFINITY_POLICY = 'fixed', AFFINITY_POLICY = 'auto'", false, ""},
+		{"alter table t AFFINITY_POLICY = 'fixed', add column c int", false, ""},
+		{"alter table t add column c int AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t lock=none partition p0 AFFINITY_POLICY = 'auto'", false, ""},
+		{"alter table t read write AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t algorithm=default, read write partition p0 AFFINITY_POLICY = 'auto'", false, ""},
+	}
+
+	for _, tc := range table {
+		t.Run(tc.src, func(t *testing.T) {
+			RunTest(t, []testCase{tc}, false, false)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		tableName string
+		policy    string
+		plainSQL  string
+	}{
+		{"special comment identifier", "*/", "fixed", "ALTER TABLE `*/` AFFINITY_POLICY = 'fixed'"},
+		{"special comment value", "t", "*/", "ALTER TABLE `t` AFFINITY_POLICY = '*/'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := &ast.AlterTableStmt{
+				Table: &ast.TableName{Name: ast.NewCIStr(tc.tableName)},
+				Specs: []*ast.AlterTableSpec{{Tp: ast.AlterTableAffinityPolicy, AffinityPolicy: tc.policy}},
+			}
+			var sql strings.Builder
+			require.ErrorContains(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags|RestoreTiDBSpecialComment, &sql)), "comment terminator")
+			require.Empty(t, sql.String())
+
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags, &sql)))
+			require.Equal(t, tc.plainSQL, sql.String())
+		})
+	}
+
+	for _, tc := range []struct {
+		name        string
+		mode        mysql.SQLMode
+		escapeFlag  RestoreFlags
+		literal     string
+		restoredLit string
+	}{
+		{"default mode", mysql.ModeNone, 0, `'fi\\xed'`, `'fi\\xed'`},
+		{"explicit escaping", mysql.ModeNone, RestoreStringEscapeBackslash, `'fi\\xed'`, `'fi\\xed'`},
+		{"no backslash escapes", mysql.ModeNoBackslashEscapes, 0, `'fi\xed'`, `'fi\xed'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := parser.New()
+			p.SetSQLMode(tc.mode)
+			stmt, err := p.ParseOneStmt("alter table t affinity_policy="+tc.literal, "", "")
+			require.NoError(t, err)
+			spec := stmt.(*ast.AlterTableStmt).Specs[0]
+			require.Equal(t, `fi\xed`, spec.AffinityPolicy)
+
+			var sql strings.Builder
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags|tc.escapeFlag, &sql)))
+			reparsed, err := p.ParseOneStmt(sql.String(), "", "")
+			require.NoError(t, err)
+			require.Equal(t, spec.AffinityPolicy, reparsed.(*ast.AlterTableStmt).Specs[0].AffinityPolicy)
+			require.Equal(t, "ALTER TABLE `t` AFFINITY_POLICY = "+tc.restoredLit, sql.String())
+		})
+	}
 }
 
 func TestSplitPartition(t *testing.T) {
