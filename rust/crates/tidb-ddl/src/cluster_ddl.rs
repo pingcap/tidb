@@ -84,10 +84,6 @@ const CATALOG_CHARSET: &str = "utf8mb4";
 /// The catalog collation paired with [`CATALOG_CHARSET`].
 const CATALOG_COLLATION: &str = "utf8mb4_bin";
 
-// Go's job scheduler owns one process-local atomic sequence allocator shared
-// by all workers. It is intentionally not reconstructed from history after a
-// restart.
-static DDL_HISTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A validated `CREATE TABLE` recipe whose final metadata waits for `DBInfo`.
 #[derive(Clone)]
@@ -2761,6 +2757,7 @@ fn step_session(worker: &DdlStepWorker) -> crate::job_txn::StepSession {
         start_mode: worker.start_mode,
         step_ctx: std::sync::Arc::clone(&worker.step_ctx),
         schema_ver: std::sync::Arc::clone(&worker.schema_ver),
+        seq_allocator: std::sync::Arc::clone(&worker.seq_allocator),
     }
 }
 
@@ -3564,7 +3561,7 @@ fn finish_persisted_ddl_job(
     if let Some(binlog) = active.job.binlog_info.as_ref() {
         binlog.write().finished_ts = start_ts;
     }
-    active.job.sequence_number = DDL_HISTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+    active.job.sequence_number = session.seq_allocator.fetch_add(1, Ordering::SeqCst) + 1;
     // Preserve the submitted raw args, including invalid args on cancellation.
     // Completed jobs have a freshly decoded, empty private Args field.
     let encoded = active

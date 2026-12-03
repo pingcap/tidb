@@ -212,6 +212,9 @@ pub struct StepSession {
     pub step_ctx: JobStepContextRef,
     /// Go `jobContext.schemaVersionManager`, the DDL's one.
     pub schema_ver: std::sync::Arc<crate::SchemaVersionManager>,
+    /// Go `worker.seqAllocator`: the owner's job scheduler's counter of
+    /// finished jobs (`job.SeqNum`).
+    pub seq_allocator: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Go `jobContext`'s per-step state, shared by a step's worker and every
@@ -417,5 +420,6 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
         start_mode,
         step_ctx: Default::default(),
         schema_ver: std::sync::Arc::new(crate::SchemaVersionManager::new(std::sync::Arc::new(UnusedStore))),
+        seq_allocator: Default::default(),
     }
 }

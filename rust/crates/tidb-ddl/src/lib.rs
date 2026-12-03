@@ -51,6 +51,7 @@ pub mod ddl_running_jobs;
 pub mod job_control;
 mod job_ctx;
 pub use job_ctx::SchemaVersionManager;
+pub use job_submitter::LimitJobCh;
 pub mod job_txn;
 mod job_submitter;
 pub mod ddl_affinity;

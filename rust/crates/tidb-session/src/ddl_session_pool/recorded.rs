@@ -115,6 +115,7 @@ impl RecordedDdlSession {
                 schema_ver: std::sync::Arc::new(tidb_ddl::SchemaVersionManager::new(std::sync::Arc::new(
                     tidb_store_driver_txn::meta_txn::MetaStore::new(std::sync::Arc::new(self.opener.clone()), Duration::from_secs(20)),
                 ))),
+                seq_allocator: Default::default(),
                 advisory_locks: Default::default(),
             },
         ))

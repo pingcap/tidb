@@ -54,6 +54,8 @@ pub struct DdlStepWorker {
     pub step_ctx: crate::job_txn::JobStepContextRef,
     /// Go `jobContext.schemaVersionManager`, the DDL's one.
     pub schema_ver: Arc<crate::SchemaVersionManager>,
+    /// Go `worker.seqAllocator` (the job scheduler's).
+    pub seq_allocator: Arc<std::sync::atomic::AtomicU64>,
     /// The advisory locks `w.sess` holds for this delivery (Go
     /// `GetAdvisoryLock`); dropping the worker at the end of the delivery
     /// releases them (Go `deliveryJob`'s `ReleaseAllAdvisoryLocks`).

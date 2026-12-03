@@ -58,3 +58,17 @@ fn test_ddl_job_error_count() {
     .check(["1 8025 5"]);
     tk.must_query("select * from ddl_error_table;").check_empty();
 }
+
+/// Go `TestTiDBDownBeforeUpdateGlobalVersion`: the owner goes down once
+/// right after a step committed; its recovery waits for exactly that
+/// version.
+#[test]
+fn test_tidb_down_before_update_global_version() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t(a int)");
+
+    let _down = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDownBeforeUpdateGlobalVersion", "return(true)");
+    let _check = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkDownBeforeUpdateGlobalVersion", "return(true)");
+    tk.must_exec("alter table t add column b int");
+}

@@ -1862,14 +1862,12 @@ impl Session {
     }
 
     /// Go `recordLastDDLInfo`: the query of a DDL job this session waited for
-    /// and its sequence number -- Go's `seqAllocator`, a per-process counter
-    /// of finished jobs.
-    pub fn record_last_ddl_info(&mut self, query: &str) {
-        static DDL_JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = DDL_JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    /// and its `job.SeqNum` (the owner's job scheduler's count of finished
+    /// jobs).
+    pub fn record_last_ddl_info(&mut self, query: &str, seq_num: u64) {
         self.vars.last_ddl_info = tidb_sessionstates::LastDDLInfo {
             query: query.to_owned(),
-            seq_num: seq,
+            seq_num,
         };
     }
 
@@ -3048,6 +3046,12 @@ impl Session {
     #[doc(hidden)]
     pub fn mock_tiflash_stores_for_test(&self) -> Vec<(u64, String)> {
         self.node().mock_tiflash_stores()
+    }
+
+    /// Go `dom.DDL()` of this session's mock store.
+    #[doc(hidden)]
+    pub fn ddl_for_test(&self) -> Arc<dyn tidb_ddl::worker::ClusterDdl> {
+        self.node().ddl()
     }
 
     /// Go `s.cluster.MockRegionManager` of this session's mock store.

@@ -350,6 +350,11 @@ impl NodeConn {
         self.mock_store().stack.mock_tiflash_stores.clone()
     }
 
+    /// Go `dom.DDL()` of this mock store's domain.
+    pub(crate) fn ddl(&self) -> Arc<dyn tidb_ddl::worker::ClusterDdl> {
+        Arc::clone(&self.mock_store().stack.factory.ddl)
+    }
+
     /// Go `cluster.MockRegionManager` of this mock store.
     pub(crate) fn mock_region_manager(&self) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
         Arc::clone(&self.mock_store().stack.mock_region_manager)

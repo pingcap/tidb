@@ -357,6 +357,9 @@ pub enum ClusterDdlReport {
         /// Go `job.Warning`: what the change did differently from what was
         /// written, for the caller to raise as a statement warning.
         warnings: Vec<tidb_context::SqlWarn>,
+        /// Go `job.SeqNum` of the finished job (Go `recordLastDDLInfo`); 0
+        /// for a change no history job carries.
+        seq_num: u64,
     },
     /// `IF [NOT] EXISTS` was already satisfied, so nothing was written.
     AlreadySatisfied {
@@ -426,6 +429,10 @@ pub trait IndexBackfiller: Sync {
 
     /// Go `ddlCtx.schemaVersionManager`: the DDL's one, shared by every job.
     fn schema_version_manager(&self) -> Arc<crate::SchemaVersionManager>;
+
+    /// Go `jobScheduler.seqAllocator`: the owner term's counter of finished
+    /// jobs.
+    fn seq_allocator(&self) -> Arc<std::sync::atomic::AtomicU64>;
 
     /// Go `jobCtx.store`'s region cache and PD client. `None` for a worker
     /// without one.
@@ -1008,6 +1015,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         start_mode: backfiller.start_mode(),
         step_ctx: Default::default(),
         schema_ver: backfiller.schema_version_manager(),
+        seq_allocator: backfiller.seq_allocator(),
         advisory_locks: Default::default(),
     };
     let mut schema_state = crate::cluster_ddl::DdlJobSchemaState::new(
@@ -1049,6 +1057,32 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     outcome
 }
 
+/// Go `mockDDLErrOnce`: the schema version a mocked owner crash left
+/// unsynced (`mockDownBeforeUpdateGlobalVersion`), checked when its
+/// recovery waits (`checkDownBeforeUpdateGlobalVersion`).
+pub static MOCK_DDL_ERR_ONCE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Go `transitOneJobStepAndWaitSync`'s `mockDownBeforeUpdateGlobalVersion`:
+/// the owner "goes down" once right after a step committed, before waiting
+/// for its version.
+fn mock_down_before_update_global_version(report: &ClusterDdlReport) -> Result<(), ClusterDdlError> {
+    let mut down = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDownBeforeUpdateGlobalVersion", |val| {
+        if val.bool() && MOCK_DDL_ERR_ONCE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            let schema_ver = match report {
+                ClusterDdlReport::Applied { schema_version, .. } => *schema_version,
+                _ => 0,
+            };
+            MOCK_DDL_ERR_ONCE.store(schema_ver, std::sync::atomic::Ordering::SeqCst);
+            down = true;
+        }
+    });
+    if down {
+        return Err(ClusterDdlError::NotCommitted("mock down before update global version".to_owned()));
+    }
+    Ok(())
+}
+
 /// Go `jobScheduler.transitOneJobStepAndWaitSync`: recover the previous
 /// version barrier, execute the delivered object, and wait for this step.
 #[allow(clippy::too_many_arguments)]
@@ -1065,6 +1099,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     wait_retry: &dyn Fn(Duration) -> Result<(), String>,
     reorg_slot: &add_index_reorg::ReorgSlot,
 ) -> Result<(), ClusterDdlError> {
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStepAndWaitSync", &mut ());
     let ddl_job_id = job_w.job.as_ref().unwrap().read().id;
     let mut step_committed = false;
     loop {
@@ -1126,9 +1161,20 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                     // MDL recovery only waits for its retained row.
                     notify_schema_version(notifier, version);
                 }
+                // Go `waitVersionSynced` / `waitVersionSyncedWithoutMDL`.
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkDownBeforeUpdateGlobalVersion", |val| {
+                    if val.bool() {
+                        let once = MOCK_DDL_ERR_ONCE.load(std::sync::atomic::Ordering::SeqCst);
+                        if once > 0 && once != version {
+                            panic!("check down before update global version failed");
+                        }
+                        MOCK_DDL_ERR_ONCE.store(-1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
                 schema_sync
                     .wait_version_synced(ddl_job_id, version)
                     .map_err(ClusterDdlError::SchemaSync)?;
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitVersionSynced", &mut ());
                 check_owner().map_err(ClusterDdlError::SchemaSync)?;
                 schema_state.synced_version = Some(version);
                 schema_state.pending_version = None;
@@ -1190,6 +1236,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                     }
                 }
                 let mut job = committed.job;
+                mock_down_before_update_global_version(&committed.report)?;
                 tidb_failpoint::inject_call(
                     "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
                     &mut ((*job).clone(), 0_i64),
@@ -1199,6 +1246,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 return Ok(());
             }
             DdlPhaseOutcome::Committed(committed) => {
+                mock_down_before_update_global_version(&committed.report)?;
                 // Reorganization outcomes are read by exactly one step.
                 schema_state.reorg.clear();
                 if let ClusterDdlReport::Applied { schema_version, .. } = &committed.report {
@@ -1657,6 +1705,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     // Go `transitOneJobStep`: a version generated in this step stays locked
     // until the step commits, and every exit unlocks it.
     let schema_ver = Arc::clone(&schema_state.worker.schema_ver);
+    let seq_allocator = Arc::clone(&schema_state.worker.seq_allocator);
     let _unlock_schema_version = UnlockSchemaVersion(Arc::clone(&schema_ver), phase.ddl_job_id);
     let plan = {
         let mut snapshot = SnapshotMetaSnapshot::new(
@@ -1774,7 +1823,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             &crate::job_txn::StepSession {
                 pool: Arc::clone(&sess_pool), buffer: buffer.clone(),
                 sql: Arc::clone(&step_sql), start_mode: backfiller.start_mode(),
-                step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver),
+                step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver), seq_allocator: Arc::clone(&seq_allocator),
             }, start_ts, write.ddl_job_id, write.schema_version, owner_id,
         );
         if let Err(error) = registered {
@@ -1816,6 +1865,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                     schema_version: planned_version,
                     created_id: write.created_id,
                     warnings: write.warnings.clone(),
+                    seq_num: 0,
                 },
                 persisted_job_terminal,
                 run_error,

@@ -29,7 +29,7 @@ pub use executor::ExecutorStore;
 
 use tidb_ddl_build::partition_reorg::KvTablePartitionReorg;
 use tidb_ddl_build::table_backfill::KvTableBackfill;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1139,6 +1139,8 @@ where
             let _ = worker.stop_tx.send(());
             self.notify();
             let _ = worker.handle.join();
+            // Go `jobScheduler.close`, once its worker pools are closed.
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterSchedulerClose", &mut ());
         }
     }
 
@@ -1199,6 +1201,9 @@ where
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
         // on a worker of its own, beside jobs on other schema objects.
         let running_jobs = Arc::new(crate::ddl_running_jobs::RunningJobs::new());
+        // Go `jobScheduler.seqAllocator`: a new scheduler, so a new count, on
+        // every owner term.
+        let seq_allocator: Arc<AtomicU64> = Arc::default();
         let reorg_cnt = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4)
             .clamp(1, REORG_WORKER_CNT);
         let reorg_worker_pool = WorkerPool::new(reorg_cnt);
@@ -1318,6 +1323,7 @@ where
                             let auto_ids = auto_ids.get().cloned();
                             let running_jobs = Arc::clone(&running_jobs);
                             let schema_ver = Arc::clone(&schema_ver);
+                            let seq_allocator = Arc::clone(&seq_allocator);
                             let pool = Arc::clone(target_pool);
                             let job_desc = job.to_string();
                             move || {
@@ -1333,6 +1339,7 @@ where
                                 };
                                 let backfiller =
                                     KvTableIndexBackfiller::new(&row_ids, &session_pool, &schema_ver)
+                                        .with_seq_allocator(seq_allocator)
                                         .with_region_store(region_store)
                                         .with_auto_ids(auto_ids)
                                         .with_start_mode(start_mode)
@@ -2030,6 +2037,7 @@ where
                         schema_version: job.last_schema_version,
                         created_id,
                         warnings: synced_job_warnings(&job),
+                        seq_num: job.sequence_number,
                     });
                 }
                 if let Some(error) = job.error.as_ref() {
@@ -3750,6 +3758,7 @@ where
     /// A second call finds every worker already taken.
     fn stop(&self) {
         self.server_state_cancel.cancel();
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel", &mut ());
         let _ = self.min_job_id_stop.send(());
         if let Some(worker) = take_slot(&self.min_job_id_worker) {
             let _ = worker.join();
@@ -4481,6 +4490,8 @@ struct KvTableIndexBackfiller {
     owner: Option<(Arc<dyn tidb_owner::Manager>, Arc<AtomicBool>)>,
     /// Go `ddlCtx.schemaVersionManager`.
     schema_ver: Arc<crate::SchemaVersionManager>,
+    /// Go `jobScheduler.seqAllocator` of the delivering owner term.
+    seq_allocator: Arc<AtomicU64>,
 }
 
 impl KvTableIndexBackfiller {
@@ -4491,6 +4502,7 @@ impl KvTableIndexBackfiller {
     ) -> Self {
         Self {
             schema_ver: Arc::clone(schema_ver),
+            seq_allocator: Arc::default(),
             row_ids: Arc::clone(row_ids),
             session_pool: Arc::clone(session_pool),
             region_store: None,
@@ -4498,6 +4510,11 @@ impl KvTableIndexBackfiller {
             start_mode: crate::StartMode::Normal,
             owner: None,
         }
+    }
+
+    fn with_seq_allocator(mut self, seq_allocator: Arc<AtomicU64>) -> Self {
+        self.seq_allocator = seq_allocator;
+        self
     }
 
     fn with_owner(mut self, owner: Arc<dyn tidb_owner::Manager>, stop: Arc<AtomicBool>) -> Self {
@@ -4541,6 +4558,10 @@ impl IndexBackfiller for KvTableIndexBackfiller {
 
     fn schema_version_manager(&self) -> Arc<crate::SchemaVersionManager> {
         Arc::clone(&self.schema_ver)
+    }
+
+    fn seq_allocator(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.seq_allocator)
     }
 
     fn check_owner(&self) -> Result<(), String> {
