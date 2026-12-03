@@ -262,6 +262,10 @@ struct UnistoreConnections {
     /// The node's status listener: the recording server served its CLUSTER_*
     /// tables' TiDB tasks there.
     _status: crate::http_status::StatusServer,
+    /// Go `BootstrapSession`'s `dom.InitDistTaskLoop()`, as the server's
+    /// main holds it: IMPORT INTO's prechecks run on the task manager's
+    /// sessions.
+    _dist_task_loop: tidb_domain_core::domain::dist_task::DistTaskLoop,
     users: Arc<ConfiguredUserStore>,
     sessions: BTreeMap<String, UnistoreSession>,
     current: String,
@@ -382,9 +386,12 @@ impl ReplayBackend for UnistoreConnections {
             stack.factory.session_manager(),
         );
         let status = crate::node_status::serve_status_for_test(&config, &stack.factory);
+        // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`.
+        let dist_task_loop = stack.factory.init_dist_task_loop()?;
         let mut pool = UnistoreConnections {
             stack,
             _status: status,
+            _dist_task_loop: dist_task_loop,
             users,
             sessions: BTreeMap::new(),
             current: DEFAULT_CONNECTION.to_owned(),
